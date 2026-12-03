@@ -207,3 +207,608 @@ What to change:
 5. Small deltas: reader dropout 0.1 (ours 0); keep 24 slots (16 + 8).
 6. Later: the paper's continual-learning setup (memory trained with GRPO on
    agent trajectories, K=8) is a natural fit for agent memory in Antfly.
+
+## 7. Gemmarilla code: pooled store, data parallelism, Stage 3, evaluation, handoff (2026-12-02/03)
+
+Written and CPU-tested on the workstation so the H100 machines only run GPU
+work. Phase 0 (store, data parallelism) landed 2026-12-02; the second pass
+(2026-12-03) added `--recipe stage3`, the personalization recipes, checkpoint
+retention, the evaluation arms with scoring and the soundness verdict, and the
+Zig handoff export. Decisions recorded with it: the overlong document is
+truncated and listed (default kept); the full precompute runs on the 2-GPU VM
+unless the step-5 projection puts it over 12 h there.
+
+### 7.1 What exists
+
+Files (`zig/pkg/inference/scripts/memorilla/`): `gemma_soft_memory.py`
+(trainer, recipes, store and projection subcommands), `gemma_vector_store.py`
+(official embedding, store writer/reader, reference vectors),
+`gemma_soft_eval.py` (evaluation arms, scoring, epoch selection, handoff),
+`tiny_gemma_fixtures.py` and `conftest.py` (tiny random-weight models built
+from the local configs and tokenizers, tiny Memorilla-Data splits including
+the eight benchmarks), tests `test_gemma_soft_memory.py`,
+`test_gemma_vector_store.py`, `test_gemma_soft_distributed.py` (torchrun/gloo
+on the CPU), `test_gemma_soft_eval.py` (Stage 3 to handoff on the CPU) and
+`test_gemma_soft_memory_gpu.py` (skipped below two GPUs).
+
+Trainer flags:
+- `--device cuda|cpu` (default cuda; under torchrun rank `r` uses
+  `cuda:$LOCAL_RANK`; cpu is FP32 with gloo, used by the tests). GPU math is
+  unchanged: BF16 autocast, BF16 frozen models, FP32 trainables.
+- `--effective-batch` (default 128; 64 for Stage 3) with `--batch` = the
+  per-rank micro-batch; `--accum` is derived (`micro x accum x world =
+  effective`) or checked, and a bad combination is an error.
+- `--reader-streams pooled` with `--vector-store DIR`: the reader's keys are
+  the stored document vectors of the row's collection (every document,
+  original order, no cap; NarrativeQA rows read ~1,575 keys) and its query is
+  the row's stored question vector, as upstream's collator does
+  (`store.documents(collection_id)`, `store.question(row)`); FP16 values are
+  read exactly as FP32. Reader input width 768, no encoder loaded, chunking
+  forced to `none`, defaults 16 soft slots and 0 copy slots (copy slots are an
+  error), no copy head or stream-type embedding in the optimizer.
+  `--recipe stage2-replay-pooled` (or `--recipe stage2-replay
+  --reader-streams pooled`) is the pooled replay preset: the ten Stage 2
+  configs + enwiki:200000, chunking none, reader dropout 0.1.
+- `--recipe stage3`, `--recipe personalization-pv4|pmv2` (section 7.6) and
+  the flags they set when not given: `--epochs`, `--lr`, `--warmup-ratio`
+  (a fraction of the run's optimizer steps; overrides `--warmup-steps`),
+  `--effective-batch`, `--max-tokens`, `--max-answer-tokens`,
+  `--eval-every-epochs` (validation every fraction of an epoch; `--eval-every`
+  0 turns step-based validation off) and `--validation-slice 0` (every
+  validation row).
+- `--keep-checkpoints` (default 3) and `--save-every`: retention, section 7.2.
+- `--deterministic`: deterministic kernels where they exist (equivalence
+  runs; recorded under `distributed`, not part of the training math).
+- `MEMORILLA_ASSET_ROOT`: every default path moves below it:
+  `models/embeddinggemma2`, `models/gemma-4-e4b-it`, `upstream`,
+  `data/memorilla-data`, `vectors/embeddinggemma2-768` and the choice scorer
+  `models/qwen3-embedding-4b`. Explicit flags win.
+
+Subcommands of `gemma_soft_memory.py`: `train`, `eval`, `probe`,
+`precompute`, `verify-store`, `subset` (seeded small parquet copies for
+probes), `reference-vectors`, `compare-vectors`, `compare-runs` (training
+equivalence of two run directories) and `project-time` (stage wall-clock from
+measured runs, plus the full precompute's and the evaluation's hours).
+`gemma_soft_eval.py`: `generate`, `score`, `select-epochs`, `export`,
+`project`.
+
+### 7.2 Data parallelism (torchrun)
+
+- Every rank loads the frozen decoder (BF16 on GPU, FP32 on CPU); only the
+  precompute job loads the encoder. The trainable reader (plus copy head and
+  stream-type rows when present) is synchronized by one FP32 all-reduce (sum)
+  of the gradients after accumulation (`manual-fp32-all-reduce-sum-after-accumulation-v1`);
+  all ranks then clip and step identically. Parameters are broadcast from
+  rank 0 after init/resume and checked by checksum at every checkpoint.
+- Every rank walks the single-GPU epoch order (`mixture_order`, unchanged).
+  A global step is the next `effective` usable examples from the cursor
+  (a prompt that does not fit `--max-tokens` is skipped, decided by a cheap
+  sound bound and tokenized only near the limit); rank `r` takes the
+  contiguous slice `[r x micro x accum, (r+1) x micro x accum)` cut into
+  micro-batches of `micro`, so with the single-GPU micro-batch every
+  micro-batch holds exactly the single-GPU examples. The cursor counts
+  global examples. A short final step leaves the last ranks short or idle.
+- Loss normalization. Before: each micro-batch's loss was its mean token CE,
+  backpropagated as `loss / accum` (the mean of per-micro-batch means, as
+  upstream's Lightning loop). Now (`loss_normalization` in protocol.json):
+  the token CE is SUMMED over the labeled tokens of every rank and
+  micro-batch and divided by the global labeled-token count, which is
+  all-reduced before the forward passes; the logged `ce` is that global
+  token mean. Copy-slot pointer and gate losses (not used by pooled runs) are
+  per-micro-batch means weighted by cases over the global cases. This
+  changes the single-GPU math, so the abandoned local Stage 1 run can no
+  longer `--resume` (its protocol lacks the new entries).
+- Reader dropout (0.1): with dropout on, each example is read alone,
+  unpadded, under its own RNG seeded by `sha256(seed, epoch position)`
+  (`fork_rng`; the global RNG is untouched), so masks depend on the example,
+  not on world size or micro-batch, and the pinned upstream reader is not
+  edited. Cost: B small reader calls per micro-batch instead of one.
+- Only rank 0 writes protocol.json, result.json, resume.pt, candidates and
+  logs. protocol.json records `distributed` (world size, per-rank micro-batch
+  and accumulation, slice rule, gradient sync, deterministic kernels), and
+  resume ignores it together with `batch`, `gradient_accumulation` and
+  `vector_store_path`; `effective_batch`, the loss normalization and the
+  store's identity (manifest digests) must match. A run resumes on another
+  GPU count with the same effective batch (tested 2 -> 1 processes).
+- SIGTERM: a handler sets a flag that every rank all-reduces (MAX) before
+  every micro-batch slot of a step (each rank walks all `accum` slots, empty
+  ones included, so the collective counts always match) and before every
+  validation batch. A signal on any rank therefore stops all of them within
+  one micro-batch: the step in progress is abandoned before its optimizer
+  step (gradients dropped, cursor not advanced), rank 0 saves the last
+  completed step, all ranks pass a barrier and exit 143 (`result.json`
+  `stopped`). An evaluation that was due or interrupted is recorded as
+  `pending_evaluation` and runs first after `--resume`. The worst-case delay
+  is one micro-batch plus one checkpoint write (a pooled reader with AdamW
+  state is ~230 MB), well inside torchrun's 30 s grace. Resume with the same
+  command plus `--resume`.
+- Checkpoints: every `--save-every` steps, every epoch end and the final
+  step write `checkpoints/step-NNNNNNN.pt` atomically (`.partial`, fsync,
+  rename), then `resume.pt` is swapped atomically to a hard link of it (a
+  durable copy where links are unsupported), so a kill mid-save never leaves
+  a torn `resume.pt`. Retention keeps the last `--keep-checkpoints` (3) plus
+  every epoch end and the final step (`protected_checkpoints`,
+  `retained_checkpoints` in result.json); each epoch also writes an
+  `epoch-NN/` candidate directory (upstream naming, 0-based).
+- Validation is distributed: each rank scores a contiguous share of each
+  split's leading `--validation-slice` rows (0: every row) and the (CE sum,
+  tokens, rows) are all-reduced, so no rank waits on another and nothing can
+  deadlock.
+- The lexical-target projection rescale now reads a fixed 4 rows of the
+  epoch order (not `--batch` rows), so it does not depend on the micro-batch.
+
+CPU equivalence (tiny real `Gemma4ForConditionalGeneration`, pooled streams,
+dropout 0.1, 8 steps of 8 examples, `test_gemma_soft_distributed.py`): 1
+process (micro 2, accumulation 4) vs 2 gloo processes (micro 2,
+accumulation 2): identical examples and cursors, losses equal to 1e-6 for
+the first three steps, max loss difference 2.9e-5, validation difference
+1e-5, reader weights 1.4e-5 norm-relative after 8 steps. That is the FP32
+noise floor of this problem: two single-process runs that differ only in the
+CPU thread count differ by 2.2e-5 (loss) and 8.1e-6 (weights), because AdamW
+turns summation-order rounding into lr-sized steps where gradients are near
+zero (after one step the weights agree to 5e-9). The tests use 1e-4. A
+SIGTERM on rank 1 alone stops both ranks at the same step; resuming that run
+on ONE process reproduces the uninterrupted run within the same tolerance.
+
+### 7.3 The pooled vector: Antfly's EmbeddingGemma 2 embedding
+
+Read from `zig/pkg/inference/src/{architectures,models}/embedding_gemma2.zig`,
+`pipelines/embedding_gemma2.zig`, `pipelines/embedding.zig`,
+`server/model_manager.zig` and the `/embeddings` OpenAPI text:
+- Text: the official task prompt concatenated without separator:
+  `"title: none | text: " + document` (RETRIEVAL_DOCUMENT) and
+  `"task: search result | query: " + question` (RETRIEVAL_QUERY). Documents
+  are embedded verbatim (upstream embeds `str(doc)`), questions as
+  `str(question).strip()` (upstream's rule).
+- Tokens (corrected 2026-12-03 by the Antfly CPU check,
+  `phase0-local/antfly-cpu/`): Antfly tokenizes Gemma models with
+  SentencePiece over `tokenizer.model`, not HF `tokenizer.json`
+  (`server/model_manager.zig` `tokenizerGemmaCompat` /
+  `tokenizerKindWithArtifacts`, taken whenever the model directory's path
+  contains "gemma", which every normal install path does). Its 6,410
+  user-defined pieces (HTML tags such as `<b>` and `</td>`, runs of spaces,
+  tabs and newlines) match whole, where tokenizer.json splits them; the
+  model's normalization is otherwise identity (spaces become U+2581, no dummy
+  prefix, byte fallback). The ids are BOS + `encode(prompt + text)` + EOS
+  (`AntflyTokenizer`, kind `sentencepiece-tokenizer.model-bos-encode-eos-v1`),
+  and the precompute, `reference-vectors` and every test path use them
+  (sentencepiece 0.2.3). The limit is `min(max_position_embeddings, 8192)` =
+  8192 tokens INCLUDING prompt, BOS and EOS, and Antfly REJECTS longer input
+  (`reject_truncation` and `strict_max_length` are set for embedding_gemma2;
+  OpenAPI: "Overflow is rejected without truncation"). Texts containing
+  `<|image|>`, `<|audio|>` or `<|video|>` are rejected on CUDA (none occur
+  in Memorilla-Data).
+- Vector: masked mean over the attention mask (prompt, BOS and EOS included)
+  of the final RMS-normalized 512-wide states, then the bias-free 512->768
+  `embedding_projection`, then L2 normalization; all 768 dimensions kept
+  (Matryoshka truncation not applied). Stored as little-endian FP16.
+
+HF vs Antfly differences found: (0) the tokenization above (HF
+`tokenizer.json` moved 9 of 101 reference documents, screenplay-style
+NarrativeQA texts, to cosines down to 0.958 against Antfly). (1)
+HF/sentence-transformers projects every token to 768 and then means; Antfly
+means first (identical in exact arithmetic, the store follows Antfly). (2)
+HF has no effective length limit
+(tokenizer `model_max_length` 1e30, RoPE domain 262,144) where Antfly rejects
+above 8192 tokens. (3) In BF16, HF multiplies token embeddings by sqrt(512)
+rounded to BF16 (22.625) where Antfly's native path uses the F32 value
+(22.627); the reference check decides whether the GPU store is close enough.
+Overlong policy (a user decision, default `--overlong truncate`): the store
+needs a vector for every document, so a document over the limit is
+truncated (BOS + the first 8190 SentencePiece tokens + EOS) and listed in
+the split manifest's `overlong` (questions in `overlong_questions`);
+`--overlong error` refuses instead. Antfly would reject it at index time.
+Counted with SentencePiece (`phase0-local/overlong-sentencepiece.json`):
+every document (first row of each collection) and question over 4,000 UTF-8
+bytes was tokenized (313 documents, no question); since this
+SentencePiece model emits at most one token per UTF-8 byte, nothing shorter
+can reach 8192. Memorilla-Data has exactly one overlong input, the same as
+under tokenizer.json: enwiki train row 1,175,920 (collection 9,235,200,
+document 0), 15,699 characters, 15,418 tokens. The longest document
+(narrativeqa train row 18,238, 170,296 characters) is 5,635 tokens (5,762
+with tokenizer.json); no question comes near the limit.
+
+Local EmbeddingGemma 2 weights: `model.safetensors` sha256
+`197a32965d4b1105faf060417baa899e193fb73cd401f42ec9295234d5553d79` matches
+the pinned revision `914f7f89142e33e77833254d9c9b90c3cef7303b`.
+
+### 7.4 Store format and size
+
+`<store>/<config>/<split>/`: one unit per parquet row group;
+`units/uNNNNN.documents.f16` (FP16 [n, 768]: the documents of the
+collections first seen in that row group, collection after collection, each
+collection's documents in order; collections shared by rows are stored
+once, as upstream), `units/uNNNNN.questions.f16` (FP16 [rows, 768], one per
+row; identical question texts embedded once), `units/uNNNNN.collections.i64`
+(int64 [c, 2] collection id, document count) and `units/uNNNNN.json` (the
+completion marker, written last, with sha256 of the unit files and its
+throughput). Finalize writes `collections.i64` (int64 [C, 4]: collection id
+ascending, unit, start, count), `row_collection.i32` (int32 [R]: row ->
+collection position) and `manifest.json` (counts, shapes, dtypes, sha256 of
+every file, encoder weights' sha256, the tokenizer (`tokenizer`: kind and
+sha256 of `tokenizer.model`), prompts, pooling and overlong rules);
+`store.json` at the root lists the finalized splits with their manifest
+sha256 and the tokenizer. Unit markers record the tokenizer too. Reading a
+split (`VectorStore`, so the trainer, evaluation and `compare-vectors
+--store`), `verify-store` (also against the encoder's `tokenizer.model`),
+the trainer (against `--encoder`'s `tokenizer.model` when present), resuming
+a unit and finalizing all refuse a store built with another tokenizer; the
+store recipe is now `...-sentencepiece-...-v2` and protocol.json's
+`vector_store` entry carries the tokenizer. `compare-vectors` records the
+reference's tokenizer and refuses to compare a store with a reference
+tokenized another way. Random access from `(config, split, row)`:
+`row_collection[row]` ->
+`(unit, start, count)` -> a memory-mapped slice of the unit's documents
+file; the question is row `row - unit.row_start` of the unit's questions
+file. All files are little-endian raw arrays.
+
+Precompute: units are processed in contiguous, cost-balanced ranges per
+torchrun rank (cost = the row group's uncompressed document bytes scaled to
+the rows it owns), resumable per unit marker, deterministic (length-bucketed
+batches inside fixed 65,536-document chunks; a 2-process CPU run writes
+byte-identical files to a 1-process run), logged per unit with docs/s and
+tokens/s and an ETA per rank. `verify-store` re-hashes every file.
+
+Targets (`precompute --recipes all`, the union of stage1, stage2-replay,
+stage3 and eval; `lamp4`, `lamp7` and `pubmedqa` have no validation split),
+from the parquet files (`--plan-only --count-documents`,
+`.benchmark-results/memorilla/gemma-soft/phase0-local/store-plan.jsonl`):
+
+| config | splits | rows | collections | documents |
+|---|---|---:|---:|---:|
+| enwiki | train, validation | 1,989,826 | 1,989,826 | 3,448,200 |
+| squad_v2 | train, validation | 92,749 | 92,749 | 162,449 |
+| drop | train, validation | 86,935 | 86,935 | 232,287 |
+| coqa | train, validation | 116,630 | 116,630 | 401,071 |
+| pubmedqa | train, test | 1,000 | 1,000 | 3,888 |
+| quail | train, validation | 12,410 | 12,410 | 51,804 |
+| pwc | train, validation | 259,705 | 259,705 | 1,180,232 |
+| cnn_dailymail | train, validation | 300,481 | 300,481 | 2,813,666 |
+| samsum | train, validation | 15,549 | 15,549 | 23,370 |
+| dialogsum | train, validation | 12,960 | 12,960 | 22,781 |
+| msmarco | train, validation | 559,708 | 559,708 | 5,882,909 |
+| triviaqa | train, validation, test | 156,328 | 156,328 | 25,964,544 |
+| narrativeqa | train, validation, test | 46,765 | 1,572 | 2,368,689 |
+| factkg | train, validation, test | 108,674 | 108,674 | 14,450,943 |
+| pv4 | train, validation, test | 21,050 | 268 | 53,600 |
+| pmv2 | train, validation, test | 25,580 | 1,733 | 198,961 |
+| lamp4 | train, test | 14,452 | 14,452 | 3,987,706 |
+| lamp7 | train, test | 11,937 | 11,937 | 211,870 |
+| total (41 splits) | | 3,832,739 | 3,742,917 | 61,458,970 |
+
+61,458,970 document vectors + 3,832,739 question vectors = 65,291,709
+vectors x 1,536 bytes = 100.3 GB (93.4 GiB), which confirms the plan's 65.3M
+/ ~100 GB (the 65.3M counts questions too; per-collection documents equal
+upstream's Qwen store index exactly). Estimated encoder input with
+SentencePiece ids: ~4.02 B document tokens including prompt, BOS and EOS
+(mean ~65 per document; a seeded 3,000-document and 3,000-question sample
+per split, `phase0-local/token-estimate-sentencepiece.json`; tokenizer.json
+counts 0.09% more), plus ~0.09 B question tokens; 8-GPU hours = tokens / (8
+x measured tokens/s per GPU).
+
+### 7.5 Reference vectors (Phase 0 check against Antfly, cosine > 0.999)
+
+`reference-vectors` selects (seed 20261202) 100 documents and 50 questions
+from twelve config/splits (enwiki, squad_v2, cnn_dailymail, msmarco, pwc and
+coqa validation; triviaqa, narrativeqa, factkg, pmv2, pv4 and lamp4 test),
+bucketing documents short (< 300 characters), medium and long (>= 2,000),
+plus every document over 12,000 characters in narrativeqa/enwiki train (the
+overlong 15,699-character enwiki passage and the 170,296-character
+narrativeqa document, which fits). It writes `cases.jsonl` (config, split, row, collection id,
+document index, exact text, prompt, task type, tokens, `antfly_expected`
+vector|reject), `vectors.f32` (little-endian F32 [N, 768], case order) and
+`manifest.json`. `compare-vectors` reports cosine min/mean/worst and
+passes above 0.999; the other side is a vectors file (`--other`), the
+store's own rows (`--store`) or an Antfly endpoint (`--antfly-url
+http://HOST:PORT/ai/v1 --model NAME`: `POST /embeddings` with `task_type`,
+`dimensions 768`, `error_policy per_item`; rejected items count as expected
+for the overlong cases). No Antfly server was started or called here.
+
+Computed on the workstation (CPU, FP32, the pinned local weights): the
+first set, `phase0-local/reference-vectors/` (tokenizer.json; superseded,
+kept), has 152 cases: 102 documents (32 short, 59 medium, 9 long, 2 long
+candidates; ten configs) and 50 questions (5 per source; 14 to 119 tokens),
+1 overlong (the enwiki passage; `antfly_expected: reject`), manifest
+`encoder.matches_pinned_weights: true`; on 24 cases HF's own order (project
+every token, then mean) agreed to cosine 0.9999998. The current set,
+`.benchmark-results/memorilla/gemma-soft/phase0-local/reference-vectors-sentencepiece/`,
+holds the same 152 cases (`--from-cases`, same order) with SentencePiece ids
+(manifest `tokenizer.kind` sentencepiece, recipe v2; 14 vectors changed).
+
+Against stock Antfly's own output (the CPU check's "gemma path" run,
+`antfly-cpu/compare/other-vectors.f32`; `compare-vectors --reference
+reference-vectors-sentencepiece --other ...`, report in
+`reference-vectors-sentencepiece/compare-antfly-cpu/`):
+
+| set | compared | min cosine | mean cosine | rejected (expected) | pass |
+|---|---:|---:|---:|---:|---|
+| tokenizer.json reference (before) | 151 | 0.9584405 | 0.9990675 | 1 | no (9 documents < 0.999) |
+| SentencePiece reference (now) | 151 | 0.999999999907 | 0.999999999999 | 1 | yes |
+
+Worst five now (float64 cosine): 0.999999999907 (narrativeqa document,
+5,635 tokens), then 0.999999999997 (factkg, triviaqa and squad_v2
+documents) and 0.999999999998 (enwiki document). The overlong enwiki case
+(15,418 tokens) is rejected by Antfly with INPUT_TOO_LONG, as expected.
+`fetch_antfly` now records a failed HTTP batch (status, body) for its rows
+and continues with the other batches.
+
+### 7.6 Stage 3 and the personalization recipes
+
+`--recipe stage3` mirrors the pinned upstream `configs/stage3_multitask.yaml`
+(its sha256 and values are copied into protocol.json `upstream_recipe`): the
+train splits of pv4, pmv2, factkg, triviaqa, narrativeqa, pubmedqa, lamp4 and
+lamp7 (314,941 rows), lr 1e-4, warmup 10% of the optimizer steps, effective
+batch 64 (2 x 8 x 4 upstream), decoder length 2048, five epochs, validation
+every quarter epoch on the whole validation splits, reader dropout 0.1, AdamW
+(weight decay 0.01), clip 1.0, cosine to 10%, `--init` = the Stage 2
+candidate. Like upstream `train.py`, training uses the helpful system prompt
+and no suffix for every dataset; the benchmark prompts and generation limits
+apply at evaluation (section 7.7). No depot data. Each epoch draws a new
+seeded order (`epoch_seed`), so 5 epochs = 1,749,705 examples, 27,340 steps
+at 64.
+
+`--recipe personalization-pv4` / `personalization-pmv2` mirror
+`configs/personalization_pv4.yaml` / `_pmv2.yaml`: PV4 or PMv2 alone, five
+epochs, lr 1e-4, warmup 10%, effective batch 16 (upstream 2 x 2 x 4), length
+2048, validation once per epoch, `--init $RUNS/stage3/epoch-04` (the last
+Stage 3 epoch, upstream's `init_memory`).
+
+Deviations from upstream (also listed in protocol.json `deviations`):
+1. Decoder Gemma 4 E4B, frozen (upstream Qwen3-8B); reader 768 -> 2560.
+2. Document and question vectors: the official EmbeddingGemma 2 768-wide
+   embeddings with task prompts (upstream Qwen3-Embedding-4B, no prompt).
+3. enwiki replay (section 5.1): 35,000 rows per epoch (10.0% of the rows), a
+   fresh seeded sample each epoch, plus enwiki validation in every
+   evaluation. Upstream has no replay.
+4. Memory placeholder: Gemma 4's `<|image|>` soft token (258880) with the pad
+   token's per-layer input, rows injected in the scaled embedding space
+   (upstream adds a `<|memory|>` token).
+5. Labels: the answer tokens and the closing `<turn|>` (upstream labels every
+   token after the prompt, including the template's trailing newline).
+6. Length: an example whose prompt alone exceeds 2048 tokens is skipped
+   (upstream right-truncates it, and it then carries no labels); answers are
+   cut at 2048 tokens exactly like upstream's right truncation.
+7. Loss: token cross-entropy summed over the optimizer step's labeled tokens
+   on every rank, divided by their all-reduced count (upstream: the mean of
+   per-micro-batch means, DDP-averaged); validation is likewise a global
+   token mean.
+8. Data order: a seeded deterministic mixture with a row-group-local
+   shuffle, a new order each epoch (upstream: the DataLoader's global
+   shuffle each epoch).
+9. Learning rate: linear warmup from 1/ramp (upstream `LinearLR` from 1e-8),
+   then the same cosine decay to 10%.
+10. Precision: FP32 reader weights under BF16 autocast (upstream casts the
+    memory module to BF16 under `bf16-mixed`).
+11. Validation runs at the first step boundary after each quarter epoch
+    (Lightning validates at quarter-epoch batch counts).
+12. Epoch checkpoints are `epoch-NN/` candidate directories with
+    `reader.safetensors` (upstream `epoch-NN/memory.pt`).
+
+Epoch selection (`gemma_soft_eval.py select-epochs`): for every benchmark
+with a validation split (pv4, pmv2, factkg, triviaqa, narrativeqa) the epoch
+whose soft arm scores best on that split's primary metric (accuracy for
+PMv2, PV4 and FactKG, exact match for TriviaQA, ROUGE-L for NarrativeQA),
+ties to the earlier epoch, which is upstream's documented rule ("pick the
+epoch per benchmark on its validation split where one exists"). PV4 and
+PMv2 choose among their personalization run's epochs the same way. Upstream
+states no rule for benchmarks without a validation split (pubmedqa, lamp4,
+lamp7); its only fixed choice is the last epoch (`epoch-04`), which the
+personalization configs start from, so those three use the last Stage 3
+epoch. The restatement row also reads the last Stage 3 epoch.
+
+### 7.7 Evaluation arms, scoring and the soundness verdict
+
+`gemma_soft_eval.py generate` (greedy, batched on the GPU with left padding
+and a KV cache, `logits_to_keep=1`; under torchrun each rank takes a
+contiguous share of the rows and appends to its own
+`rows.rank-RR-of-WW.jsonl`, resumable by row name) runs, with the frozen
+Gemma 4 E4B and the pinned upstream `memorilla.benchmarks` prompts and limits:
+- `closed-book`: upstream `evaluate_baselines.py` without documents (the
+  benchmark's `BaselineProtocol` system prompt, suffix and budget);
+- `rag-5`: the same prompt with the top 5 chunks (Memorilla-Data's documents:
+  the paper's chunks) in the user turn, most similar first, ranked by cosine
+  of the stored EmbeddingGemma 2 vectors to the row's stored question vector
+  (upstream ranks with its Qwen vectors), front-truncated to 32,768 - budget
+  - 32 tokens as upstream;
+- `soft`: upstream `evaluate.py`: the benchmark's Memorilla system prompt
+  with the 16 reader rows, its suffix, `max_length` (right truncation as
+  upstream's collator) and budget; the reader is the benchmark's entry in
+  `selection.json` (`--selection`) or `--candidate`;
+- `soft-noise`: `soft` with every stored document vector replaced by
+  per-row seeded Gaussian noise of the same norm (the FactKG noise test).
+Test splits are the full ones (`--require-full` checks the counts against the
+data: TriviaQA 500, PubMedQA 100, NarrativeQA 10,557, FactKG 9,041, PMv2
+5,000, PV4 4,237, LaMP-4 1,925, LaMP-7 1,500). Restatement is
+`--benchmarks enwiki --arms soft`: 512 seeded enwiki validation rows
+(seed 23), 512 new tokens, ROUGE-L; it runs after every stage.
+
+`gemma_soft_eval.py score` merges the shards and scores through
+`qwen_hybrid_eval.score_arm` with the pinned upstream `memorilla.metrics`
+(choice scoring of PMv2, PV4 and FactKG with Qwen3-Embedding-4B, the same
+`paper-choice-embed` rule and table format; polarity for PubMedQA; exact match
+for TriviaQA; generation metrics otherwise; METEOR only when NLTK's data is
+present, never downloaded), writes per-row primary scores
+(`per_row.jsonl`), paired bootstrap 95% intervals (`paired_bootstrap_ci`,
+10,000 resamples, seed 23) for soft - closed-book, soft - RAG-5 and
+soft-noise - soft, NarrativeQA question types (who, which, what, why, how,
+where, when) and, with `--report-doc-tokens`, document tokens per query
+(collection tokens, the 16 memory rows, RAG-5 prompt tokens). Each benchmark
+gets `result.json` and `result.md`; the root gets a summary `result.json` /
+`result.md` with the noise test, restatement and the pre-registered verdict:
+sound when soft beats closed-book with a CI lower bound above 0 on TriviaQA,
+NarrativeQA and FactKG and soft is not significantly below closed-book (CI
+upper bound >= 0) on any benchmark (`incomplete` until all eight are scored).
+
+### 7.8 Handoff export
+
+`gemma_soft_eval.py export --stage3 RUN --selection selection.json` writes:
+- `readers/<run>-epoch-NN/reader.safetensors` (+ its candidate.json and
+  protocol.json) for every selected Stage 3 epoch and the PV4/PMv2
+  personalization readers;
+- `protocol.json`: the Stage 3 protocol plus every recipe string (pooled-row
+  rule, prompts of the store, chunking, placeholder, injection, prompt,
+  labels), the benchmark prompts and the per-benchmark checkpoint choice;
+- `prompts/<benchmark>.json` (`system`, `suffix`, `max_new_tokens`,
+  `max_length`; the Zig `--set-prompt` file);
+- `reference/<benchmark>/` for the first 40 test rows of each benchmark (320
+  cases) in the Qwen `--soft-set` layout: `cases.json` (`{"cases": [{name,
+  question, documents, offset, ...}]}` plus row, collection id, document ids,
+  `memory_offset`, prompt ids, generated ids, answer, expected answer,
+  reader), `vectors.f32` (the cases' document vectors, FP16-exact F32,
+  case order), `questions.f32` (one row per case) and `memories.f32` (16 rows
+  per case: the rows the decoder received);
+- `candidate.json` with the sha256 of every file.
+The CPU test checks the digests and that the exported memory rows equal the
+selected reader's output for the stored vectors.
+
+### 7.9 Commands for the 2-GPU VM, in order
+
+Assumed layout: `export MEMORILLA_ASSET_ROOT=/data/memorilla` holding
+`models/embeddinggemma2` (pinned revision), `models/gemma-4-e4b-it`,
+`models/qwen3-embedding-4b` (choice scoring), `upstream` (pinned),
+`data/memorilla-data` (the `data/` folder only) and an empty `vectors/`;
+`RUNS=/data/runs/gemmarilla`; `S=zig/pkg/inference/scripts/memorilla`;
+`PY=python -u` from the uv venv (torch 2.9, transformers 5.22.2,
+sentencepiece 0.2.3, pyarrow, safetensors, PyYAML, rouge-score 0.1.2, nltk
+with its wordnet and punkt data, pytest). Copy the workstation's NEW
+reference set
+`.benchmark-results/memorilla/gemma-soft/phase0-local/reference-vectors-sentencepiece/`
+(SentencePiece ids; not the older `reference-vectors/`) to
+`$RUNS/phase0/reference-cpu/`.
+
+1. CPU suite: the Gemma test files only (every test must pass; the GPU file
+   skips without GPUs). The whole directory would also run
+   `test_qwen_hybrid_eval.py`, one of whose tests fails on transformers 5.22
+   independently of this work.
+   ```
+   CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 python -m pytest -q $S/test_gemma_soft_memory.py $S/test_gemma_vector_store.py $S/test_gemma_soft_distributed.py $S/test_gemma_soft_eval.py $S/test_gemma_memory.py $S/test_gemma_soft_memory_gpu.py
+   ```
+2. GPU equivalence (1 GPU vs 2 GPUs, real models, 8 steps of 128, dropout
+   0.1; losses within 1e-3, reader weights within 1e-4 norm-relative):
+   `GEMMA_SOFT_GPU_EQUIVALENCE_DIR=$RUNS/phase0/equivalence python -m pytest -q $S/test_gemma_soft_memory_gpu.py`.
+   Plain command form:
+   ```
+   E=$RUNS/phase0/equivalence
+   $PY $S/gemma_soft_memory.py subset --splits enwiki/train,enwiki/validation --train-rows 2048 --eval-rows 64 --output $E/data
+   CUDA_VISIBLE_DEVICES=0 $PY $S/gemma_soft_memory.py precompute --data-root $E/data --vector-store $E/store --splits enwiki/train,enwiki/validation
+   T="$S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --data-root $E/data --vector-store $E/store --batch 8 --effective-batch 128 --max-steps 8 --eval-every 8 --save-every 8 --validation-slice 64 --skip-initial-eval --deterministic --allow-shared-gpu"
+   CUDA_VISIBLE_DEVICES=0 torchrun --standalone --nproc_per_node 1 $T --output $E/run-1gpu
+   CUDA_VISIBLE_DEVICES=0,1 torchrun --standalone --nproc_per_node 2 $T --output $E/run-2gpu
+   $PY $S/gemma_soft_memory.py compare-runs $E/run-1gpu $E/run-2gpu --loss-tolerance 1e-3 --weight-tolerance 1e-4 --output $E/equivalence.json
+   ```
+3. Probe (fresh pooled reader, injected-memory round trip on one validation
+   row; uses the equivalence store):
+   `$PY $S/gemma_soft_memory.py probe --reader-streams pooled --data-root $E/data --vector-store $E/store --config enwiki --index 0 --output $RUNS/phase0/probe.json`
+4. Reference-vector check of the VM's GPU path (BF16) against the
+   workstation's CPU FP32 SentencePiece vectors (copied from
+   `reference-vectors-sentencepiece/`; those already match stock Antfly's CPU
+   output to cosine 0.9999999999):
+   ```
+   $PY $S/gemma_soft_memory.py reference-vectors --from-cases $RUNS/phase0/reference-cpu --device cuda --dtype bfloat16 --output $RUNS/phase0/reference-gpu
+   $PY $S/gemma_soft_memory.py compare-vectors --reference $RUNS/phase0/reference-cpu --other $RUNS/phase0/reference-gpu/vectors.f32 --output $RUNS/phase0/compare-gpu-vs-cpu
+   ```
+   After step 6, the store's own rows: `compare-vectors --reference
+   $RUNS/phase0/reference-cpu --store $MEMORILLA_ASSET_ROOT/vectors/embeddinggemma2-768`.
+   Against Antfly (needs a running Antfly inference server with EmbeddingGemma
+   2; only with the user's approval): `compare-vectors --reference
+   $RUNS/phase0/reference-cpu --antfly-url http://HOST:PORT/ai/v1 --model
+   <embedder name>`.
+5. Micro-batch tuning and throughput, with the real recipes, on seeded subsets
+   of every recipe split (the subset store also measures the precompute):
+   ```
+   P=$RUNS/phase0/throughput
+   $PY $S/gemma_soft_memory.py subset --recipes stage1,stage2-replay,stage3 --train-rows 2048 --eval-rows 128 --output $P/data
+   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py precompute --data-root $P/data --vector-store $P/store --recipes stage1,stage2-replay,stage3 > $P/precompute.log
+   C="--data-root $P/data --vector-store $P/store --max-steps 10 --skip-initial-eval --save-every 1000"
+   for MB in 8 16 32; do
+     torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --batch $MB $C --eval-every 1000 --output $P/stage1-mb$MB > $P/stage1-mb$MB.log
+   done
+   # MB = the largest micro-batch near 70 GB (max_memory_gib in result.json)
+   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage2-replay-pooled --init $P/stage1-mb$MB --batch $MB $C --eval-every 1000 --output $P/stage2-mb$MB
+   for MB3 in 4 8 16; do   # Stage 3: decoder length 2048, effective batch 64
+     torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage3 --init $P/stage2-mb$MB --batch $MB3 $C --output $P/stage3-mb$MB3 > $P/stage3-mb$MB3.log
+   done
+   # MB3 = the largest Stage 3 micro-batch near 70 GB; personalization (effective 16):
+   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe personalization-pv4 --init $P/stage3-mb$MB3 --batch 8 $C --output $P/personal-mb8
+   # evaluation throughput sample (real budgets; every arm, noise, restatement)
+   G="$S/gemma_soft_eval.py generate --data-root $P/data --vector-store $P/store --candidate $P/stage3-mb$MB3 --output $P/eval-sample"
+   torchrun --standalone --nproc_per_node 2 $G --first 64
+   torchrun --standalone --nproc_per_node 2 $G --benchmarks factkg --arms soft-noise --first 64
+   torchrun --standalone --nproc_per_node 2 $G --benchmarks enwiki --arms soft --first 32
+   $PY $S/gemma_soft_memory.py project-time --run stage1=$P/stage1-mb$MB --run stage2-replay=$P/stage2-mb$MB --run stage3=$P/stage3-mb$MB3 --run personalization=$P/personal-mb8 --precompute-store $P/store --eval-sample $P/eval-sample --target-gpus 2 8 --skip-steps 3 --output $P/projection.json
+   ```
+   `projection.json` holds the hours per stage (training plus, for Stage 3
+   and personalization, the in-training validation: 20 passes over 48,002
+   validation rows and 5 over PMv2's 2,059), the evaluation's GPU hours
+   (`evaluation`: the three test arms on the full splits, the FactKG noise
+   arm, restatement and the epoch selection, i.e. the soft arm on the five
+   validation splits for five Stage 3 epochs plus the personalization
+   epochs, about 317,000 generations in all) and `precompute` (encoder
+   tokens/s per GPU, hours at 2 and 8 GPUs, `run_on`). Projections assume
+   linear data-parallel scaling; the 8-GPU node confirms.
+6. Full precompute (all 41 splits, ~100 GB) on this 2-GPU VM, unless step 5's
+   `precompute.hours_on_2_gpus` is above 12; then run the same command on the
+   8-GPU node with `--nproc_per_node 8`. Then verify:
+   ```
+   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py precompute --recipes all > $RUNS/phase0/precompute.log
+   $PY $S/gemma_soft_memory.py verify-store --recipes all
+   $PY $S/gemma_soft_memory.py compare-vectors --reference $RUNS/phase0/reference-cpu --store $MEMORILLA_ASSET_ROOT/vectors/embeddinggemma2-768 --output $RUNS/phase0/compare-store-vs-cpu
+   ```
+   Interrupted ranks resume from the unit markers by rerunning the same
+   command; `--finalize-only` rewrites the indices.
+
+### 7.10 Phases 1-3, evaluation and handoff (8-GPU node)
+
+Every training command is requeueable: rerun it with `--resume` after a
+preemption. `MB`/`MB3` come from step 5; `T8="torchrun --standalone
+--nproc_per_node 8"`; `EV="$T8 $S/gemma_soft_eval.py generate"`;
+`SC="$PY $S/gemma_soft_eval.py score --scorer-device cuda"`.
+```
+# Phase 1: Stage 1 (15,468 steps), then restatement
+$T8 $S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --batch $MB --save-every 500 --output $RUNS/stage1
+$EV --benchmarks enwiki --arms soft --candidate $RUNS/stage1 --output $RUNS/eval/stage1 && $SC --output $RUNS/eval/stage1
+# Phase 2: Stage 2 with replay (12,063 steps), then restatement
+$T8 $S/gemma_soft_memory.py train --recipe stage2-replay-pooled --init $RUNS/stage1 --batch $MB --save-every 500 --output $RUNS/stage2
+$EV --benchmarks enwiki --arms soft --candidate $RUNS/stage2 --output $RUNS/eval/stage2 && $SC --output $RUNS/eval/stage2
+# Phase 3: Stage 3 (5 epochs, 27,340 steps) and the personalization runs
+$T8 $S/gemma_soft_memory.py train --recipe stage3 --init $RUNS/stage2 --batch $MB3 --save-every 500 --output $RUNS/stage3
+$T8 $S/gemma_soft_memory.py train --recipe personalization-pv4 --init $RUNS/stage3/epoch-04 --batch 2 --output $RUNS/personalization-pv4
+$T8 $S/gemma_soft_memory.py train --recipe personalization-pmv2 --init $RUNS/stage3/epoch-04 --batch 2 --output $RUNS/personalization-pmv2
+# epoch selection on the validation splits
+for E in $RUNS/stage3/epoch-*; do
+  $EV --split validation --benchmarks pv4,pmv2,factkg,triviaqa,narrativeqa --arms soft --candidate $E --output $RUNS/eval/validation/stage3/$(basename $E)
+  $SC --output $RUNS/eval/validation/stage3/$(basename $E)
+done
+for K in pv4 pmv2; do for E in $RUNS/personalization-$K/epoch-*; do
+  $EV --split validation --benchmarks $K --arms soft --candidate $E --output $RUNS/eval/validation/$K/$(basename $E)
+  $SC --output $RUNS/eval/validation/$K/$(basename $E)
+done; done
+# write the pre-registered rule into this plan BEFORE generating test rows
+$PY $S/gemma_soft_eval.py select-epochs --run stage3=$RUNS/stage3 --run pv4=$RUNS/personalization-pv4 --run pmv2=$RUNS/personalization-pmv2 --validation-root $RUNS/eval/validation --output $RUNS/eval/selection.json
+# test splits: three arms, FactKG noise, restatement of the Stage 3 reader
+$EV --selection $RUNS/eval/selection.json --require-full --output $RUNS/eval/test
+$EV --selection $RUNS/eval/selection.json --benchmarks factkg --arms soft-noise --output $RUNS/eval/test
+$EV --selection $RUNS/eval/selection.json --benchmarks enwiki --arms soft --output $RUNS/eval/test
+$SC --output $RUNS/eval/test --report-doc-tokens     # result.json / result.md + soundness verdict
+# handoff for the Zig port
+$PY $S/gemma_soft_eval.py export --stage3 $RUNS/stage3 --selection $RUNS/eval/selection.json --output $RUNS/handoff
+```
+Personalization uses `--batch 2` on 8 GPUs (2 x 1 x 8 = 16).
+
+### 7.11 What remains
+
+- On the VM: steps 1-6 of section 7.9 and, with the user's approval, the
+  Antfly embedder comparison on the GPU (the CPU comparison is done:
+  section 7.5). On the 8-GPU node: section 7.10.
+- The GPU (BF16) store is still to be checked against the SentencePiece
+  reference (step 4) and, after the full precompute, `compare-vectors
+  --store`.
+- The live token-stream readers (`--reader-streams tokens|dual`, the earlier
+  encoder-LoRA runs) still tokenize encoder input with `tokenizer.json`; they
+  never read the store, and switching them would change their cached
+  features, so they were left as they are.
+- Not run here (GPU only): NCCL collectives, the CUDA dropout RNG, BF16
+  numerics, batched generation speed and Qwen3-Embedding-4B choice scoring
+  (tests use a deterministic fake embedder for it).
+- The Zig port reads the handoff; its document width is 768 and its memory
+  width 2560 (the Qwen `--soft-set` verifier assumes 2560-wide documents).

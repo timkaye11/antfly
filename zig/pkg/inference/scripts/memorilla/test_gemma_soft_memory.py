@@ -22,16 +22,35 @@ from pathlib import Path
 import gemma_soft_memory
 import pytest
 import torch
+import gemma_vector_store as vector_store
 from encoder_lora import (
     CopyHead,
     MemoryTokenSnapper,
     atomic_checkpoint,
     feature_channel,
+    pad_document_batch,
     pointer_losses,
 )
-from gemma_memory import pooled_query
+from gemma_memory import pooled_query, reader_config
 from gemma_soft_memory import (
+    ASSET_LAYOUT,
+    ASSET_ROOT_ENV,
+    STORE_RECIPES,
+    Distributed,
+    Trainer,
+    all_reduce_gradients,
+    build_reader,
+    contiguous_share,
+    default_assets,
+    example_seed,
+    labeled_tokens,
+    plan_step,
+    rank_slice,
+    resolve_accumulation,
+    store_targets,
     CHUNK_TOKENS,
+    DROPOUT_RNG,
+    LOSS_NORMALIZATION,
     HELPFUL_PROMPT,
     IGNORE_INDEX,
     LEGACY_OPTIONS,
@@ -948,28 +967,40 @@ def protocol_from(args, stored, rows):
     return build_protocol(args, parts, rows, total, steps, env)
 
 
-def test_stage1_protocol_is_unchanged_without_the_new_flags():
+def test_stage1_protocol_keeps_its_entries_and_adds_the_new_loss_normalization():
+    """The legacy Stage 1 protocol's entries are unchanged, the Phase 0 math
+    entries are added, and the abandoned local run can no longer resume (its
+    loss was the mean of per-micro-batch means)."""
     if not STAGE1_PROTOCOL.exists():
         pytest.skip("the Stage 1 run's protocol.json is not on this machine")
     raw = STAGE1_PROTOCOL.read_text()
     stored = json.loads(raw)
     args = stage1_args()
     assert {k: getattr(args, k) for k in LEGACY_OPTIONS} == LEGACY_OPTIONS
+    assert (args.memory_slots, args.copy_slots) == (24, 8)
     assert not options_active(args)
     protocol = protocol_from(args, stored, [d["rows"] for d in stored["datasets"]])
-    assert list(protocol) == list(stored)
+    assert [k for k in protocol if k in stored] == list(stored)
     differing = [k for k in stored if protocol[k] != stored[k]]
     assert differing in ([], ["script_sha256"])
-    kept, change = resume_protocol(stored, protocol)
-    assert json.dumps(kept, indent=2, allow_nan=False) + "\n" == raw
-    assert change == (protocol["script_sha256"] if differing else None)
-    # Any new option is recorded and makes a resume of the Stage 1 run fail.
+    added = [k for k in protocol if k not in stored]
+    assert added == [
+        "device_type",
+        "loss_normalization",
+        "memory_scale_peek_rows",
+        "copy_loss_normalization",
+        "distributed",
+        "checkpointing",
+    ]
+    assert protocol["loss_normalization"] == LOSS_NORMALIZATION
+    assert protocol["distributed"]["world_size"] == 1
+    with pytest.raises(ValueError):
+        resume_protocol(stored, protocol)
     dropout = protocol_from(stage1_args("--reader-dropout", "0.1"), stored, [1979809])
     assert (
         dropout["reader_config"]["dropout"] == 0.1 and dropout["reader_dropout"] == 0.1
     )
-    with pytest.raises(ValueError):
-        resume_protocol(stored, dropout)
+    assert dropout["reader_dropout_rng"] == DROPOUT_RNG
 
 
 def test_resume_protocol_keeps_the_starting_script_and_init_entries():
@@ -1278,3 +1309,561 @@ def test_upstream_metrics_are_pinned_and_match_rouge_score_with_stemming(tmp_pat
     fallback = EvalMetrics(tmp_path / "missing")
     assert fallback.module is None and fallback.name.startswith("local fallback")
     assert fallback.corpus(["a"], ["a"]) == {}
+
+
+# ----------------------------------------------------------------------------
+# Gemmarilla Phase 0: data parallelism, loss normalization, pooled options
+
+
+def test_accumulation_multiplies_to_the_effective_batch_or_errors():
+    assert resolve_accumulation(128, 4, None, 1) == 32
+    assert resolve_accumulation(128, 8, None, 2) == 8
+    assert resolve_accumulation(128, 16, None, 8) == 1
+    assert resolve_accumulation(64, 4, 2, 8) == 2
+    for bad in (
+        (128, 3, None, 1),  # 128 is not a multiple of 3
+        (128, 16, None, 16),  # 16 x 16 > 128
+        (128, 4, 16, 1),  # explicit accumulation multiplies to 64
+        (128, 4, 0, 2),
+        (0, 4, None, 1),
+        (128, 0, None, 1),
+    ):
+        with pytest.raises(ValueError):
+            resolve_accumulation(*bad)
+
+
+def test_rank_slices_are_the_single_gpu_micro_batches_in_contiguous_runs():
+    for count, micro, accum, world in (
+        (128, 4, 4, 8),
+        (128, 8, 8, 2),
+        (29, 4, 2, 4),  # a short final step leaves the last ranks short
+        (5, 2, 3, 2),
+        (0, 2, 2, 2),
+    ):
+        single = rank_slice(count, micro, accum * world, 1, 0)
+        assert single == [(s, min(s + micro, count)) for s in range(0, count, micro)]
+        joined = [
+            r
+            for rank in range(world)
+            for r in rank_slice(count, micro, accum, world, rank)
+        ]
+        assert joined == single
+        for rank in range(world):
+            ranges = rank_slice(count, micro, accum, world, rank)
+            assert len(ranges) <= accum
+            if ranges:
+                assert ranges[0][0] == rank * micro * accum
+                assert all(a[1] == b[0] for a, b in zip(ranges, ranges[1:]))
+    with pytest.raises(ValueError):
+        rank_slice(8, 2, 2, 2, 2)
+
+
+def test_plan_step_cursor_counts_global_examples_and_skips():
+    unusable = {3, 4, 10}
+
+    def fits(position):
+        return position not in unusable
+
+    steps, cursor, skipped = [], 0, 0
+    while cursor < 14:
+        positions, cursor, count = plan_step(cursor, 14, 4, fits)
+        steps.append(positions)
+        skipped += count
+    assert steps == [[0, 1, 2, 5], [6, 7, 8, 9], [11, 12, 13]]
+    assert cursor == 14 and skipped == 3
+    # A resume at a step's saved cursor reproduces the remaining steps.
+    assert plan_step(6, 14, 4, fits) == ([6, 7, 8, 9], 10, 0)
+    assert plan_step(14, 14, 4, fits) == ([], 14, 0)
+
+
+def test_contiguous_validation_shares_cover_every_row_once():
+    for count in (0, 1, 7, 256):
+        for world in (1, 2, 3, 8):
+            shares = [contiguous_share(count, world, r) for r in range(world)]
+            assert shares[0][0] == 0 and shares[-1][1] == count
+            assert all(a[1] == b[0] for a, b in zip(shares, shares[1:]))
+
+
+def test_global_token_normalization_is_the_same_for_any_rank_split():
+    torch.manual_seed(0)
+    head = nn.Linear(6, 11, bias=False)
+    examples = []
+    for answer in (1, 5, 2, 9, 3, 4, 7, 1):  # labeled tokens vary per example
+        labels = torch.full((12,), IGNORE_INDEX)
+        labels[2 : 2 + answer] = torch.randint(0, 11, (answer,))
+        examples.append((torch.randn(12, 6), labels))
+    total = sum(int((labels[1:] != IGNORE_INDEX).sum()) for _, labels in examples)
+
+    def summed_gradient(ranks):
+        """Each simulated rank accumulates its micro-batches of 2 with the
+        global token count; the rank gradients are then summed."""
+        grads = []
+        for owned in ranks:
+            head.zero_grad()
+            for start in range(0, len(owned), 2):
+                chosen = owned[start : start + 2]
+                hidden = torch.stack([examples[i][0] for i in chosen])
+                labels = torch.stack([examples[i][1] for i in chosen])
+                ce_sum, _ = answer_cross_entropy(
+                    hidden, labels, head, 30.0, reduction="sum"
+                )
+                (ce_sum / total).backward()
+            grads.append(head.weight.grad.clone())
+        return torch.stack(grads).sum(dim=0)
+
+    single = summed_gradient([list(range(8))])
+    two = summed_gradient([[0, 1, 2, 3], [4, 5, 6, 7]])
+    four = summed_gradient([[0, 1], [2, 3], [4, 5], [6, 7]])
+    assert torch.allclose(single, two, atol=1e-7) and torch.allclose(
+        single, four, atol=1e-7
+    )
+    # It equals the token mean over the whole step ...
+    hidden = torch.stack([e[0] for e in examples])
+    labels = torch.stack([e[1] for e in examples])
+    head.zero_grad()
+    answer_cross_entropy(hidden, labels, head, 30.0)[0].backward()
+    assert torch.allclose(single, head.weight.grad, atol=1e-7)
+    # ... which the previous mean of per-micro-batch means is not.
+    head.zero_grad()
+    for start in range(0, 8, 2):
+        loss, _ = answer_cross_entropy(
+            hidden[start : start + 2], labels[start : start + 2], head, 30.0
+        )
+        (loss / 4).backward()
+    assert not torch.allclose(single, head.weight.grad, atol=1e-5)
+    with pytest.raises(ValueError):
+        answer_cross_entropy(hidden, labels, head, 30.0, reduction="none")
+
+
+def test_labeled_tokens_count_what_the_loss_counts():
+    tokenizer = FakeTokenizer()
+    example = build_decoder_example(
+        tokenizer, "Where is it?", "In the hall", 4, PLACEHOLDER_ID, EOS_IDS, 256, 1024
+    )
+    labels = torch.tensor([example["labels"]])
+    head = nn.Linear(4, 3000, bias=False)
+    _, count = answer_cross_entropy(
+        torch.randn(1, labels.shape[1], 4), labels, head, None
+    )
+    assert labeled_tokens(example) == count > 0
+
+
+class PeerRank(Distributed):
+    """Rank 0 of a world of two identical ranks: a sum all-reduce doubles."""
+
+    def __init__(self):
+        super().__init__(0, 2, 0, "cpu")
+
+    def all_reduce(self, tensor, op="sum"):
+        if op == "sum":
+            tensor.mul_(2)
+        return tensor
+
+
+def test_all_reduce_gradients_sums_ranks_and_keeps_unused_gradients_none():
+    module, unused = nn.Linear(3, 2), nn.Linear(2, 2)
+    module(torch.ones(1, 3)).sum().backward()
+    expected = module.weight.grad.clone()
+    parameters = [*module.parameters(), *unused.parameters()]
+    all_reduce_gradients(parameters, PeerRank())
+    assert torch.equal(module.weight.grad, 2 * expected)
+    assert unused.weight.grad is None and unused.bias.grad is None
+    all_reduce_gradients(parameters, Distributed())  # world 1: untouched
+    assert torch.equal(module.weight.grad, 2 * expected)
+
+
+def pooled_reader_trainer(dropout):
+    """A bare Trainer around a real pinned upstream reader (768 -> 32)."""
+    upstream = gemma_soft_memory.DEFAULT_ASSETS["upstream_source"]
+    if not (upstream / "memorilla" / "memory.py").exists():
+        pytest.skip("the pinned upstream Memorilla source is not on this machine")
+    trainer = Trainer.__new__(Trainer)
+    trainer.reader = build_reader(upstream, reader_config(16, 768, 32), 23)
+    set_reader_dropout(trainer.reader, dropout)
+    trainer.reader_dropout, trainer.seed, trainer.slots = dropout, 23, 16
+    trainer.device, trainer.noise, trainer.stream_type = torch.device("cpu"), None, None
+    return trainer
+
+
+def encoded_cases(counts, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    docs = [
+        nn.functional.normalize(torch.randn(1, n, 768, generator=generator), dim=-1)
+        for n in counts
+    ]
+    batch, mask = pad_document_batch(docs)
+    queries = nn.functional.normalize(
+        torch.randn(len(counts), 768, generator=generator), dim=-1
+    )
+    return {"docs": batch, "mask": mask, "queries": queries, "types": None}
+
+
+def cases_of(encoded, chosen):
+    longest = max(int((~encoded["mask"][c]).sum()) for c in chosen)
+    return {
+        "docs": encoded["docs"][chosen, :longest],
+        "mask": encoded["mask"][chosen, :longest],
+        "queries": encoded["queries"][chosen],
+        "types": None,
+    }
+
+
+def test_reader_dropout_masks_follow_the_example_not_the_micro_batch():
+    trainer = pooled_reader_trainer(0.1)
+    trainer.reader.train()
+    encoded = encoded_cases([3, 7, 1, 5])
+    positions = [40, 41, 42, 43]
+    state = torch.get_rng_state()
+    together = trainer.reader_memories(encoded, positions)
+    assert torch.equal(torch.get_rng_state(), state)  # the global RNG is untouched
+    for groups in ([[0, 1], [2, 3]], [[0], [1], [2], [3]], [[3, 1], [0, 2]]):
+        for group in groups:
+            alone = trainer.reader_memories(
+                cases_of(encoded, group), [positions[c] for c in group]
+            )
+            assert torch.allclose(alone, together[group], atol=1e-5)
+    # Another epoch position draws another mask; eval mode applies none.
+    moved = trainer.reader_memories(encoded, [50, 41, 42, 43])
+    assert not torch.allclose(moved[0], together[0], atol=1e-3)
+    assert torch.allclose(moved[1:], together[1:], atol=1e-5)
+    trainer.reader.eval()
+    plain = trainer.reader_memories(encoded, positions)
+    assert torch.allclose(plain, trainer.reader_memories(encoded), atol=1e-6)
+    assert not torch.allclose(plain, together, atol=1e-3)
+    assert example_seed(23, 40) == example_seed(23, 40)
+    assert len({example_seed(23, 40), example_seed(23, 41), example_seed(24, 40)}) == 3
+
+
+def test_resume_ignores_the_data_parallel_layout_but_not_the_training_math():
+    base = {
+        "schema": "s",
+        "script_sha256": "a",
+        "effective_batch": 128,
+        "batch": 4,
+        "gradient_accumulation": 32,
+        "distributed": {"world_size": 1},
+        "vector_store_path": "/a",
+        "loss_normalization": LOSS_NORMALIZATION,
+    }
+    moved = {
+        **base,
+        "batch": 16,
+        "gradient_accumulation": 1,
+        "distributed": {"world_size": 8},
+        "vector_store_path": "/b",
+    }
+    kept, change = resume_protocol(base, moved)
+    assert kept["distributed"] == {"world_size": 8} and change is None
+    with pytest.raises(ValueError):
+        resume_protocol(base, {**moved, "effective_batch": 64})
+    with pytest.raises(ValueError):
+        resume_protocol(base, {**moved, "loss_normalization": "mean-of-means"})
+
+
+def test_pooled_streams_never_rechunk_and_default_to_sixteen_soft_slots():
+    def parse(*argv):
+        return resolve_options(
+            build_parser().parse_args(["train", "--output", "o", *argv])
+        )
+
+    pooled = parse("--recipe", "stage2-replay-pooled", "--init", "s1")
+    assert (pooled.chunking, pooled.reader_streams, pooled.reader_dropout) == (
+        "none",
+        "pooled",
+        0.1,
+    )
+    assert (pooled.memory_slots, pooled.copy_slots) == (16, 0)
+    assert recipe_parts(pooled) == [(n, None) for n in STAGE2_CONFIGS] + [
+        ("enwiki", REPLAY_CAP)
+    ]
+    replay = parse(
+        "--recipe", "stage2-replay", "--init", "s1", "--reader-streams", "pooled"
+    )
+    assert (replay.chunking, replay.reader_streams, replay.reader_dropout) == (
+        "none",
+        "pooled",
+        0.1,
+    )
+    stage1 = parse(
+        "--recipe", "stage1", "--reader-streams", "pooled", "--reader-dropout", "0.1"
+    )
+    assert (stage1.chunking, stage1.memory_slots, stage1.copy_slots) == ("none", 16, 0)
+    assert options_active(stage1) and stage1.effective_batch == 128
+    assert stage1.accum is None  # derived from --effective-batch at launch
+    legacy = parse("--recipe", "stage1")
+    assert (legacy.memory_slots, legacy.copy_slots, legacy.reader_streams) == (
+        24,
+        8,
+        "tokens",
+    )
+    with pytest.raises(ValueError):
+        parse(
+            "--recipe",
+            "stage1",
+            "--reader-streams",
+            "pooled",
+            "--chunking",
+            "sentence128",
+        )
+    with pytest.raises(ValueError):
+        parse("--recipe", "stage1", "--reader-streams", "pooled", "--copy-slots", "8")
+    identity = {"schema": "x", "recipe": "r", "splits": []}
+    protocol = option_protocol(stage1, recipe_parts(stage1), [1979809], identity)
+    assert (
+        protocol["reader_streams"] == "pooled" and protocol["vector_store"] == identity
+    )
+    assert protocol["pooled_row_recipe"] == vector_store.RECIPE
+    assert protocol["chunk_tokens"] is None and protocol["stream_type"] is None
+    assert protocol["mixture"][0]["examples"] == 1979809
+
+
+def test_store_targets_enumerate_the_recipe_splits(tmp_path):
+    for recipe in STORE_RECIPES.values():
+        for config, splits in recipe.items():
+            for split in splits:
+                if (config, split) == ("lamp4", "validation"):
+                    continue
+                directory = tmp_path / "data" / config
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / f"{split}-00000-of-00001.parquet").touch()
+    targets, absent = store_targets(tmp_path)
+    assert absent == [("lamp4", "validation")] and len(targets) == 43
+    stage1, _ = store_targets(tmp_path, "stage1")
+    assert stage1 == [("enwiki", "train"), ("enwiki", "validation")]
+    stage2, _ = store_targets(tmp_path, "stage2-replay")
+    assert len(stage2) == 22 and ("enwiki", "train") in stage2
+    explicit, missing = store_targets(tmp_path, splits="squad_v2/validation,nope/test")
+    assert explicit == [("squad_v2", "validation")] and missing == [("nope", "test")]
+    with pytest.raises(ValueError):
+        store_targets(tmp_path, "stage9")
+
+
+def test_asset_root_relocates_every_default_path(monkeypatch, tmp_path):
+    paths = default_assets({ASSET_ROOT_ENV: str(tmp_path)})
+    assert paths == {k: tmp_path / v for k, v in ASSET_LAYOUT.items()}
+    assert default_assets({}) == gemma_soft_memory.WORKSTATION_ASSETS
+    monkeypatch.setenv(ASSET_ROOT_ENV, str(tmp_path))
+    parser = build_parser()
+    train = parser.parse_args(["train", "--output", "o"])
+    for name in ("encoder", "decoder", "upstream_source", "data_root", "vector_store"):
+        assert getattr(train, name) == paths[name]
+    for command in (["precompute"], ["reference-vectors"], ["subset", "--output", "o"]):
+        parsed = parser.parse_args(command)
+        assert parsed.data_root == paths["data_root"]
+    assert parser.parse_args(["precompute"]).vector_store == paths["vector_store"]
+    assert parser.parse_args(["reference-vectors"]).encoder == paths["encoder"]
+    probe = parser.parse_args(["probe"])
+    assert (probe.decoder, probe.upstream_source) == (
+        paths["decoder"],
+        paths["upstream_source"],
+    )
+    assert parser.parse_args(
+        ["train", "--output", "o", "--data-root", "/d"]
+    ).data_root == Path("/d")
+    monkeypatch.delenv(ASSET_ROOT_ENV)
+    evaluation = build_parser().parse_args(
+        ["eval", "--candidate", "c", "--output", "o"]
+    )
+    assert evaluation.decoder == gemma_soft_memory.WORKSTATION_ASSETS["decoder"]
+    assert evaluation.device == "cuda"
+
+
+def test_asset_root_drives_the_cli_end_to_end(tiny_assets, tmp_path):
+    import subprocess
+    import sys
+
+    root = tmp_path / "assets"
+    (root / "data").mkdir(parents=True)
+    (root / "data" / "memorilla-data").symlink_to(tiny_assets["data"])
+    (root / "models").mkdir()
+    (root / "models" / "embeddinggemma2").symlink_to(tiny_assets["encoder"])
+    script = Path(gemma_soft_memory.__file__)
+    env = {
+        **__import__("os").environ,
+        ASSET_ROOT_ENV: str(root),
+        "CUDA_VISIBLE_DEVICES": "",
+        "HF_HUB_OFFLINE": "1",
+    }
+    done = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "precompute",
+            "--device",
+            "cpu",
+            "--splits",
+            "enwiki/validation",
+            "--batch-tokens",
+            "2048",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert done.returncode == 0, done.stderr[-2000:]
+    manifest = json.loads(
+        (
+            root / ASSET_LAYOUT["vector_store"] / "enwiki/validation/manifest.json"
+        ).read_text()
+    )
+    assert manifest["rows"] == 8 and manifest["encoder"]["path"] == str(
+        root / "models" / "embeddinggemma2"
+    )
+
+
+def test_surely_fits_never_admits_a_prompt_that_does_not_fit():
+    decoder = gemma_soft_memory.DEFAULT_ASSETS["decoder"]
+    if not (decoder / "tokenizer.json").exists():
+        pytest.skip("the local Gemma 4 tokenizer is not on this machine")
+    from transformers import AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(decoder, local_files_only=True)
+    trainer = Trainer.__new__(Trainer)
+    trainer.models = {"tokenizer_d": tokenizer}
+    trainer.slots, trainer.eos_ids, trainer.max_answer_tokens = 16, (1, 106), 256
+    trainer.placeholder = tokenizer.decode([PLACEHOLDER_ID])
+    trainer.prompt_overhead = len(
+        tokenizer.encode(
+            render_prompt(tokenizer, "", 16, trainer.placeholder),
+            add_special_tokens=False,
+        )
+    )
+    questions = [
+        "Who?",
+        "What did the committee decide about the bridge in 1931 and why? " * 3,
+        "日本語の質問はどうなりますか。" * 4,
+        "Emoji 🙂🙃 and accents: café naïve façade " * 5,
+        "  spaced   out\n\nquestion\t ",
+        "x" * 300,
+    ]
+    admitted = 0
+    for limit in (40, 60, 90, 140, 400, 1024):
+        trainer.max_tokens = limit
+        for question in questions:
+            row = {"question": question, "answer": "An answer."}
+            if trainer.surely_fits(row):
+                admitted += 1
+                assert trainer.decoder_batch([row])[0] is not None, (limit, question)
+    assert admitted > len(questions)  # the bound admits most prompts at 1024
+
+
+# ----------------------------------------------------------------------------
+# Stage 3, personalization, epochs and checkpoint retention
+
+
+def test_stage3_and_personalization_take_upstream_settings_unless_given():
+    def parse(*argv):
+        return resolve_options(
+            build_parser().parse_args(["train", "--output", "o", *argv])
+        )
+
+    stage3 = parse("--recipe", "stage3", "--init", "s2")
+    assert (stage3.lr, stage3.warmup_ratio, stage3.effective_batch, stage3.epochs) == (
+        1e-4,
+        0.1,
+        64,
+        5,
+    )
+    assert (stage3.max_tokens, stage3.max_answer_tokens) == (2048, 2048)
+    assert (stage3.eval_every, stage3.eval_every_epochs, stage3.validation_slice) == (
+        0,
+        0.25,
+        0,
+    )
+    assert (stage3.reader_streams, stage3.chunking, stage3.reader_dropout) == (
+        "pooled",
+        "none",
+        0.1,
+    )
+    assert (stage3.memory_slots, stage3.copy_slots) == (16, 0)
+    assert recipe_parts(stage3) == [
+        (c, None) for c in gemma_soft_memory.STAGE3_CONFIGS
+    ] + [("enwiki", gemma_soft_memory.STAGE3_REPLAY_CAP)]
+    share = gemma_soft_memory.STAGE3_REPLAY_CAP / (
+        314_941 + gemma_soft_memory.STAGE3_REPLAY_CAP
+    )
+    assert 0.095 < share < 0.105
+    pv4 = parse("--recipe", "personalization-pv4", "--init", "e4")
+    assert (pv4.effective_batch, pv4.epochs, pv4.eval_every_epochs) == (16, 5, 1.0)
+    assert recipe_parts(pv4) == [("pv4", None)]
+    override = parse(
+        "--recipe", "stage3", "--effective-batch", "16", "--epochs", "2", "--lr", "5e-5"
+    )
+    assert (override.effective_batch, override.epochs, override.lr) == (16, 2, 5e-5)
+    stage1 = parse("--recipe", "stage1", "--reader-streams", "pooled")
+    assert (stage1.lr, stage1.warmup_steps, stage1.warmup_ratio, stage1.epochs) == (
+        3e-4,
+        500,
+        None,
+        1,
+    )
+    assert (stage1.max_tokens, stage1.max_answer_tokens, stage1.eval_every) == (
+        1024,
+        256,
+        2000,
+    )
+    assert gemma_soft_memory.warmup_steps(stage3, 24_605) == 2460
+    assert gemma_soft_memory.warmup_steps(stage1, 15_468) == 500
+    with pytest.raises(ValueError):
+        parse("--recipe", "stage3", "--eval-every-epochs", "1.5")
+    with pytest.raises(ValueError):
+        parse("--recipe", "stage3", "--warmup-ratio", "1.0")
+
+
+def test_epoch_orders_reshuffle_and_resample_capped_configs(tmp_path):
+    write_split(tmp_path, "squad_v2", "train", [5, 4])
+    write_split(tmp_path, "enwiki", "train", [6, 6, 6])
+    splits = [
+        ParquetSplit(tmp_path, "squad_v2", "train"),
+        ParquetSplit(tmp_path, "enwiki", "train"),
+    ]
+    parts = [("squad_v2", None), ("enwiki", 4)]
+    order = gemma_soft_memory.EpochOrder(splits, parts, 23, 3)
+    assert order.size == 13 and order.total == 39
+    first = mixture_order([(s.group_sizes, c) for s, (_, c) in zip(splits, parts)], 23)
+    assert torch.equal(order.order(0)[0], first[0])  # epoch 0 keeps the run seed
+    epochs = [
+        [
+            (order.row(p)["config"], order.row(p)["row"])
+            for p in range(e * 13, (e + 1) * 13)
+        ]
+        for e in range(3)
+    ]
+    for rows in epochs:
+        assert sorted(r for c, r in rows if c == "squad_v2") == list(range(9))
+        assert sum(c == "enwiki" for c, _ in rows) == 4
+    assert epochs[0] != epochs[1] != epochs[2]
+    enwiki = [{r for c, r in rows if c == "enwiki"} for rows in epochs]
+    assert len(enwiki[0] | enwiki[1] | enwiki[2]) > 4  # fresh replay rows
+    assert (
+        order.epoch_end(0) == 13
+        and order.epoch_end(13) == 26
+        and order.epoch_end(38) == 39
+    )
+    assert gemma_soft_memory.epoch_seed(23, 0) == 23
+    assert gemma_soft_memory.epoch_seed(23, 1) != gemma_soft_memory.epoch_seed(23, 2)
+
+
+def test_quarter_epoch_boundaries_fire_once_each():
+    crossed = gemma_soft_memory.crossed_fraction
+    steps = [0, 16, 32, 48, 64, 80, 88, 104, 120, 136, 152, 168, 176]
+    fired = [b for a, b in zip(steps, steps[1:]) if crossed(a, b, 88, 0.25)]
+    assert fired == [32, 48, 80, 88, 120, 136, 168, 176]
+    assert not crossed(0, 88, 88, None) and crossed(0, 88, 88, 1.0)
+    assert not crossed(10, 10, 88, 0.25)
+
+
+def test_checkpoint_keeper_keeps_the_last_three_and_protected_steps(tmp_path):
+    keeper = gemma_soft_memory.CheckpointKeeper(tmp_path, 3)
+    for step in (100, 200, 300, 400, 500, 600):
+        keeper.save(step, {"step": step}, protect=step == 200)
+        assert torch.load(tmp_path / "resume.pt", weights_only=True)["step"] == step
+    assert keeper.steps() == [200, 400, 500, 600]
+    assert (tmp_path / "resume.pt").stat().st_ino == keeper.path(600).stat().st_ino
+    assert not list(tmp_path.rglob("*.partial")) and not list(
+        tmp_path.glob("*link-partial")
+    )
+    again = gemma_soft_memory.CheckpointKeeper(tmp_path, 3, [200])
+    again.save(700, {"step": 700})
+    assert again.steps() == [200, 500, 600, 700]

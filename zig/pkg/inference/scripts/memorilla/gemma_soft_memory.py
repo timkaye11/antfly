@@ -99,6 +99,30 @@ started without them keeps a byte-identical ``protocol.json`` and resumes;
 - ``--reader-dropout``: dropout of the reader's attention and feed-forward
   blocks in train mode (the paper's 0.1; legacy 0).
 
+Gemmarilla Phase 0 (docs/plans/memorilla-gemma-pair.md section 7):
+
+- ``--reader-streams pooled``: the reader's keys are the precomputed official
+  EmbeddingGemma 2 document vectors of the row's collection (768 wide, FP16,
+  every document, original order; ``gemma_vector_store.py``) and its query
+  is the row's stored question vector, as upstream reads its precomputed
+  embeddings; the reader input width is 768, no encoder is loaded, chunking
+  is ``none`` (documents are pre-chunked per config), and the defaults are
+  16 soft slots and 0 copy slots. ``--recipe stage2-replay-pooled`` (or
+  ``stage2-replay --reader-streams pooled``) is the pooled replay preset.
+- ``--device`` (default cuda) and ``torchrun`` data parallelism: every rank
+  loads the frozen decoder and walks the single-GPU example order; rank
+  ``r`` takes the contiguous slice ``[r * micro * accum, (r + 1) * micro *
+  accum)`` of every global step (``micro * accum * world =
+  --effective-batch``). The loss is the token cross-entropy SUMMED over the
+  labeled tokens of all ranks and micro-batches divided by the all-reduced
+  global labeled-token count; reader gradients are summed with one manual
+  FP32 all-reduce. Reader dropout masks come from a per-example RNG seeded by
+  ``(seed, epoch position)``, so they do not depend on world size or
+  micro-batch. Rank 0 alone writes; SIGTERM saves a coordinated checkpoint.
+- ``precompute`` / ``verify-store`` / ``reference-vectors`` /
+  ``compare-vectors`` / ``compare-runs`` subcommands; ``MEMORILLA_ASSET_ROOT``
+  relocates every default asset path.
+
 Evaluation scores with the hash-pinned upstream ``memorilla.metrics``
 (``clean_generation``, exact match, whitespace token F1, ROUGE-1/L with
 Porter stemming, corpus BLEU-1/4) when its source tree and ``rouge_score``
@@ -113,17 +137,21 @@ import argparse
 import bisect
 import collections
 import contextlib
+import datetime
 import hashlib
 import importlib.metadata
 import itertools
 import json
 import math
+import os
 import re
+import signal
 import string
 import sys
 import time
 from pathlib import Path
 
+import gemma_vector_store as vector_store
 import torch
 from encoder_lora import (
     COPY_HEAD_TEMPERATURE,
@@ -137,6 +165,7 @@ from encoder_lora import (
     digest,
     feature_channel,
     frozen_versions,
+    inject_lora,
     lora_targets,
     pad_document_batch,
     pad_token_embeddings,
@@ -147,23 +176,26 @@ from encoder_lora import (
     save_json,
     token_ids_embeddings,
 )
+from gemma_memory import DEFAULT_ASSETS as WORKSTATION_MODEL_ASSETS
 from gemma_memory import (
-    DEFAULT_ASSETS,
     DEFAULT_MEMORY_SLOTS,
     DEFAULT_TAP_LAYER,
     ENCODER_WIDTH,
     FEATURE_RECIPE,
     MEMORY_SLOT_CHOICES,
     QUERY_POOLING,
+    EncoderTaps,
     assemble_features,
-    build_reader,
+    decoder_eos_ids,
+    encoder_special_counts,
     gpu_compute_processes,
-    load_models,
+    import_upstream_memory,
     model_identity,
     pooled_query,
-    read_memories,
     reader_config,
+    record_pad_id,
 )
+from gemma_vector_store import split_complete, split_files
 from reference import UPSTREAM_MEMORY_SHA256, UPSTREAM_REVISION
 from torch import nn
 from torch.nn import functional as F
@@ -191,20 +223,181 @@ STAGE2_CONFIGS = (
     "msmarco",
 )
 EVAL_CONFIGS = ("squad_v2", "drop", "triviaqa")
+# Upstream configs/stage3_multitask.yaml, in its order.
+STAGE3_CONFIGS = (
+    "pv4",
+    "pmv2",
+    "factkg",
+    "triviaqa",
+    "narrativeqa",
+    "pubmedqa",
+    "lamp4",
+    "lamp7",
+)
 REPLAY_CAP = 200_000  # docs/plans/memorilla-gemma-pair.md section 5.1
+# Stage 3 enwiki replay: ~10% of the rows of an epoch (35,000 of 314,941 +
+# 35,000), a fresh seeded sample every epoch (section 5.1).
+STAGE3_REPLAY_CAP = 35_000
 RECIPES = {
     "stage1": STAGE1_CONFIGS,
     "stage2": STAGE2_CONFIGS,
     "stage2-replay": (*STAGE2_CONFIGS, "enwiki"),
+    "stage2-replay-pooled": (*STAGE2_CONFIGS, "enwiki"),
+    "stage3": (*STAGE3_CONFIGS, "enwiki"),
+    "personalization-pv4": ("pv4",),
+    "personalization-pmv2": ("pmv2",),
     "depot": None,
 }
-RECIPE_CAPS = {"stage2-replay": {"enwiki": REPLAY_CAP}}
-DEFAULT_DATA_ROOT = (
-    Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
-    / ".benchmark-assets/memorilla/data/memorilla-data"
+RECIPE_CAPS = {
+    "stage2-replay": {"enwiki": REPLAY_CAP},
+    "stage2-replay-pooled": {"enwiki": REPLAY_CAP},
+    "stage3": {"enwiki": STAGE3_REPLAY_CAP},
+}
+# Recipes that start from a previous stage (``--init`` required).
+INIT_RECIPES = (
+    "stage2",
+    "stage2-replay",
+    "stage2-replay-pooled",
+    "stage3",
+    "personalization-pv4",
+    "personalization-pmv2",
 )
-SHARD_NAME = re.compile(r"-(\d+)-of-(\d+)\.parquet$")
+# Training settings each flag takes when it is not given. Stages 1-2 keep
+# the values every earlier run used; Stage 3 and the personalization runs
+# mirror the pinned upstream configs (lr 1e-4, warmup 10% of the steps, five
+# epochs, decoder length 2048 with no separate answer cap, effective batch
+# 2 x 8 x 4 = 64 and 2 x 2 x 4 = 16, validation every quarter epoch and every
+# epoch) and validate on the whole validation splits (``0``), as upstream.
+TRAINING_DEFAULTS = {
+    "lr": 3e-4,
+    "warmup_steps": 500,
+    "warmup_ratio": None,
+    "effective_batch": 128,
+    "epochs": 1,
+    "max_tokens": 1024,
+    "max_answer_tokens": 256,
+    "eval_every": 2000,
+    "eval_every_epochs": None,
+    "validation_slice": 256,
+}
+RECIPE_TRAINING = {
+    "stage3": {
+        "lr": 1e-4,
+        "warmup_ratio": 0.1,
+        "effective_batch": 64,
+        "epochs": 5,
+        "max_tokens": 2048,
+        "max_answer_tokens": 2048,
+        "eval_every": 0,
+        "eval_every_epochs": 0.25,
+        "validation_slice": 0,
+    },
+    **{
+        name: {
+            "lr": 1e-4,
+            "warmup_ratio": 0.1,
+            "effective_batch": 16,
+            "epochs": 5,
+            "max_tokens": 2048,
+            "max_answer_tokens": 2048,
+            "eval_every": 0,
+            "eval_every_epochs": 1.0,
+            "validation_slice": 0,
+        }
+        for name in ("personalization-pv4", "personalization-pmv2")
+    },
+}
+# The pinned upstream recipe each Gemmarilla recipe mirrors.
+UPSTREAM_RECIPES = {
+    "stage1": "configs/stage1_enwiki.yaml",
+    "stage2-replay-pooled": "configs/stage2_mixture.yaml",
+    "stage3": "configs/stage3_multitask.yaml",
+    "personalization-pv4": "configs/personalization_pv4.yaml",
+    "personalization-pmv2": "configs/personalization_pmv2.yaml",
+}
+# Every deviation of ``--recipe stage3`` (and the personalization recipes)
+# from upstream, recorded in protocol.json and the plan doc section 7.
+STAGE3_DEVIATIONS = (
+    "decoder: frozen Gemma 4 E4B (upstream Qwen3-8B); reader 768 -> 2560",
+    "document and question vectors: official EmbeddingGemma 2 768-wide"
+    " embeddings with task prompts (upstream Qwen3-Embedding-4B, no prompt)",
+    "enwiki replay: 35,000 rows per epoch (~10% of rows), a fresh seeded sample"
+    " each epoch, plus enwiki validation in every evaluation (upstream: none)",
+    "memory placeholder: Gemma 4's <|image|> soft token (258880) with the pad"
+    " token's per-layer input, rows injected in the scaled embedding space"
+    " (upstream: an added <|memory|> token)",
+    "labels: the answer tokens and the closing <turn|> (upstream: every token"
+    " after the prompt, including the template's trailing newline)",
+    "length: an example whose prompt alone exceeds 2048 tokens is skipped"
+    " (upstream right-truncates it and it carries no labels); answers are cut"
+    " at 2048 tokens like upstream's right truncation",
+    "loss: token cross-entropy summed over the optimizer step's labeled tokens"
+    " on all ranks / their all-reduced count (upstream: mean of per-micro-batch"
+    " means, DDP-averaged); validation likewise a global token mean",
+    "data order: seeded deterministic mixture, row-group-local shuffle, a new"
+    " order each epoch (upstream: DataLoader global shuffle each epoch)",
+    "learning rate: linear warmup from 1/ramp (upstream LinearLR from 1e-8),"
+    " then the same cosine decay to 10%",
+    "precision: FP32 reader weights under BF16 autocast (upstream casts the"
+    " memory module to BF16 under bf16-mixed)",
+    "validation: at the first step boundary after each quarter epoch"
+    " (Lightning validates at quarter-epoch batch counts)",
+    "checkpoints: epoch-NN candidate directories with reader.safetensors"
+    " (upstream epoch-NN/memory.pt)",
+)
+# Upstream gives no selection rule for a benchmark without a validation
+# split; its only fixed choice is the last epoch, which the personalization
+# configs start from (init_memory: runs/stage3/epoch-04).
+NO_VALIDATION_SELECTION = "last-stage3-epoch"
+# Splits the pooled vector store must hold for each use (``precompute
+# --recipes``): training splits plus the validation splits the trainer
+# evaluates, Stage 3's benchmarks with every split, and the evaluation sets.
+STORE_RECIPES = {
+    "stage1": {c: ("train", "validation") for c in STAGE1_CONFIGS},
+    "stage2-replay": {c: ("train", "validation") for c in (*STAGE2_CONFIGS, "enwiki")},
+    "stage3": {c: ("train", "validation", "test") for c in STAGE3_CONFIGS},
+    "eval": {
+        **{c: ("validation", "test") for c in STAGE3_CONFIGS},
+        **{c: ("validation",) for c in (*EVAL_CONFIGS, "enwiki")},
+    },
+}
+# Default asset paths: the workstation layout, or with MEMORILLA_ASSET_ROOT
+# set every path below that root (no code edits on a cluster or VM).
+ASSET_ROOT_ENV = "MEMORILLA_ASSET_ROOT"
+WORKSTATION_ASSETS = {
+    **WORKSTATION_MODEL_ASSETS,
+    "data_root": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
+    / ".benchmark-assets/memorilla/data/memorilla-data",
+    "vector_store": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
+    / ".benchmark-assets/memorilla/vectors/embeddinggemma2-768",
+    # Choice scoring (PMv2, PV4, FactKG), as the paper: Qwen3-Embedding-4B.
+    "scorer": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
+    / ".benchmark-assets/memorilla/models/qwen3-embedding-4b",
+}
+ASSET_LAYOUT = {
+    "encoder": "models/embeddinggemma2",
+    "decoder": "models/gemma-4-e4b-it",
+    "upstream_source": "upstream",
+    "data_root": "data/memorilla-data",
+    "vector_store": "vectors/embeddinggemma2-768",
+    "scorer": "models/qwen3-embedding-4b",
+}
+
+
+def default_assets(environ=None):
+    """Default asset paths: below ``$MEMORILLA_ASSET_ROOT`` (layout
+    ``ASSET_LAYOUT``) when it is set, else the workstation paths."""
+    environ = os.environ if environ is None else environ
+    root = environ.get(ASSET_ROOT_ENV)
+    if root:
+        return {key: Path(root) / relative for key, relative in ASSET_LAYOUT.items()}
+    return dict(WORKSTATION_ASSETS)
+
+
+DEFAULT_ASSETS = default_assets()
+DEFAULT_DATA_ROOT = DEFAULT_ASSETS["data_root"]
 COLUMNS = ("question", "answer", "documents")
+POOLED_COLUMNS = ("question", "answer")  # training reads vectors, not documents
 OPTIONAL_COLUMNS = ("collection_id",)  # read when the split has it
 MAX_NEW_TOKENS = 24
 VALIDATION_SLICE = 256
@@ -218,7 +411,16 @@ RECIPE_PRESETS = {
         "chunking": "sentence128",
         "reader_streams": "dual",
         "reader_dropout": 0.1,
-    }
+    },
+    "stage2-replay-pooled": {
+        "chunking": "none",
+        "reader_streams": "pooled",
+        "reader_dropout": 0.1,
+    },
+    **{
+        name: {"chunking": "none", "reader_streams": "pooled", "reader_dropout": 0.1}
+        for name in ("stage3", "personalization-pv4", "personalization-pmv2")
+    },
 }
 OPTION_DEFAULTS = {"max_chunks": 512, "token_chunks": 8, "encoder_chunk_batch": 64}
 CHUNKING_CHOICES = ("none", "sentence128")
@@ -231,8 +433,43 @@ SENTENCE_RULE = (
     "terminal-punctuation-closers-before-space-or-last-char-before-newline-v1"
 )
 SENTENCE_END = re.compile(r"[.!?]+[\"'\u201d\u2019)\]]*(?=\s)|\S(?=[ \t\r\f\v]*\n)")
-STREAM_CHOICES = ("tokens", "dual")
+STREAM_CHOICES = ("tokens", "dual", "pooled")
 STREAM_TYPE_FILE = "stream-type.safetensors"
+# Pooled streams (Gemmarilla): precomputed official EmbeddingGemma 2 vectors.
+POOLED_WIDTH = vector_store.EMBEDDING_DIM
+POOLED_SLOTS, POOLED_COPY_SLOTS = 16, 0
+POOLED_CHUNK_RULE = "precomputed-per-document-vectors-no-rechunking-v1"
+POOLED_KEY_RULE = (
+    "every-document-of-the-row-collection-original-order-fp16-store-as-fp32-v1"
+)
+POOLED_QUERY_RULE = "row-aligned-store-question-vector-fp16-as-fp32-v1"
+POOLED_FEATURE_RECIPE = "official-embeddinggemma2-768-document-vectors-v1"
+# Data parallelism and loss normalization (the same for every world size).
+LOSS_NORMALIZATION = (
+    "sum-of-labeled-token-ce-over-ranks-and-micro-batches"
+    "-divided-by-all-reduced-global-labeled-token-count-v1"
+)
+COPY_LOSS_NORMALIZATION = "per-micro-batch-means-weighted-by-cases-over-global-cases-v1"
+RANK_SLICE_RULE = (
+    "rank-r-contiguous-micro-times-accum-slice-of-single-gpu-step-order-v1"
+)
+GRADIENT_SYNC = "manual-fp32-all-reduce-sum-after-accumulation-v1"
+DROPOUT_RNG = "per-example-fork-rng-seed-sha256-seed-epoch-position-v1"
+MEMORY_SCALE_PEEK = 4  # rows of the epoch order the lexical-target init reads
+PROMPT_MARGIN = 16  # tokens of slack in the cheap prompt-fits bound
+DEFAULT_EFFECTIVE_BATCH = 128
+PREEMPTED_EXIT = 143
+EPOCH_ORDER_RULE = "mixture-order-seed-for-epoch-0-sha256-seed-epoch-after-v1"
+CHECKPOINT_DIR = "checkpoints"
+CHECKPOINT_WRITE_RULE = (
+    "checkpoints/step-NNNNNNN.pt written to .partial, fsynced, renamed;"
+    " resume.pt replaced atomically by a hard link (or copy) to it"
+)
+SIGTERM_RULE = (
+    "flag all-reduced before every micro-batch and validation batch; on a"
+    " signal the step in progress is abandoned (no optimizer step) and the"
+    " last completed step is saved"
+)
 FEATURE_CACHE_SCHEMA = "antfly.memorilla.gemma-soft-pooled-chunks.v1"
 POOLED_ROW_RECIPE = "mean-final-norm-512-over-attention-mask-l2-fp16-bf16-per-chunk-v1"
 CHUNK_CAP_RULE = "drop-lowest-pooled-cosine-to-pooled-question-original-order-v1"
@@ -258,28 +495,20 @@ UPSTREAM_METRIC_SOURCES = {
 # data
 
 
-def split_files(root, config, split):
-    """Sorted parquet shards of ``data/<config>/<split>-*.parquet``."""
-    return sorted((Path(root) / "data" / config).glob(f"{split}-*.parquet"))
-
-
-def split_complete(files):
-    """Whether ``<split>-XXXXX-of-YYYYY.parquet`` shards cover every index
-    (upstream ``data.split_complete``); unnamed files count as complete."""
-    shards = [m for f in files if (m := SHARD_NAME.search(f.name))]
-    if not shards:
-        return bool(files)
-    totals = {int(m.group(2)) for m in shards}
-    return len(totals) == 1 and {int(m.group(1)) for m in shards} == set(
-        range(totals.pop())
-    )
-
-
 class ParquetSplit:
     """Lazy row access to one ``config/split``: shards -> row groups, one row
-    group decoded at a time (``question``, ``answer``, ``documents``)."""
+    group decoded at a time (``question``, ``answer``, ``documents``; pooled
+    training passes ``columns=POOLED_COLUMNS`` and never decodes documents)."""
 
-    def __init__(self, root, config, split, cache_groups=1):
+    def __init__(
+        self,
+        root,
+        config,
+        split,
+        cache_groups=1,
+        columns=COLUMNS,
+        optional=OPTIONAL_COLUMNS,
+    ):
         import pyarrow.parquet as pq
 
         self.config, self.split = config, split
@@ -297,7 +526,7 @@ class ParquetSplit:
         self.cache = collections.OrderedDict()
         self.cache_groups = max(1, int(cache_groups))
         names = pq.ParquetFile(self.files[0]).schema_arrow.names
-        self.columns = [*COLUMNS, *(c for c in OPTIONAL_COLUMNS if c in names)]
+        self.columns = [*columns, *(c for c in optional if c in names)]
 
     def __len__(self):
         return self.offsets[-1]
@@ -571,25 +800,37 @@ def noise_rows(rows, valid, generator):
 # prompt, labels, copy targets
 
 
-def memory_messages(question, slots, placeholder, answer=None, system=HELPFUL_PROMPT):
-    """Upstream chat layout: system prompt + ``\\nMemory`` + placeholders +
-    ``Memory``; user = question; optional assistant answer."""
+def memory_messages(
+    question, slots, placeholder, answer=None, system=HELPFUL_PROMPT, suffix=""
+):
+    """Upstream chat layout (``data.build_messages``): system prompt +
+    ``\\nMemory`` + placeholders + ``Memory``; user = the stripped question +
+    ``suffix`` (a benchmark's answer-format suffix at evaluation, empty in
+    training as upstream); optional assistant answer."""
     if not isinstance(question, str) or slots < 1:
         raise ValueError("prompt needs a question text and positive slot count")
     messages = [
         {"role": "system", "content": f"{system}\nMemory{placeholder * slots}Memory"},
-        {"role": "user", "content": question.strip()},
+        {"role": "user", "content": question.strip() + suffix},
     ]
     if answer is not None:
         messages.append({"role": "assistant", "content": str(answer).strip()})
     return messages
 
 
-def render_prompt(tokenizer, question, slots, placeholder, answer=None):
+def render_prompt(
+    tokenizer,
+    question,
+    slots,
+    placeholder,
+    answer=None,
+    system=HELPFUL_PROMPT,
+    suffix="",
+):
     """Chat-template text; with ``answer`` the full training text, without it
     the generation prompt (assistant header appended)."""
     return tokenizer.apply_chat_template(
-        memory_messages(question, slots, placeholder, answer),
+        memory_messages(question, slots, placeholder, answer, system, suffix),
         tokenize=False,
         add_generation_prompt=answer is None,
     )
@@ -739,12 +980,15 @@ def inject_memory(text_model, input_ids, memory_mask, memories, pad_id):
     return embeds, per_layer
 
 
-def answer_cross_entropy(hidden, labels, lm_head, softcap):
-    """Mean token cross-entropy at the labeled positions only -> ``(loss,
-    count)``. ``hidden[t]`` predicts ``labels[t + 1]``; the logits are
-    computed for those rows alone (FP32 after the final softcap)."""
+def answer_cross_entropy(hidden, labels, lm_head, softcap, reduction="mean"):
+    """Token cross-entropy at the labeled positions only -> ``(loss,
+    count)``, the mean (default) or the ``sum`` over those tokens.
+    ``hidden[t]`` predicts ``labels[t + 1]``; the logits are computed for
+    those rows alone (FP32 after the final softcap)."""
     if hidden.ndim != 3 or labels.shape != hidden.shape[:2]:
         raise ValueError("loss needs hidden [B, L, W] and labels [B, L]")
+    if reduction not in ("mean", "sum"):
+        raise ValueError("reduction must be mean or sum")
     targets = labels[:, 1:]
     keep = targets != IGNORE_INDEX
     count = int(keep.sum())
@@ -755,8 +999,14 @@ def answer_cross_entropy(hidden, labels, lm_head, softcap):
         logits = lm_head(rows.to(lm_head.weight.dtype)).float()
         if softcap is not None:
             logits = torch.tanh(logits / softcap) * softcap
-        loss = F.cross_entropy(logits, targets[keep])
+        loss = F.cross_entropy(logits, targets[keep], reduction=reduction)
     return loss, count
+
+
+def labeled_tokens(example):
+    """Labeled tokens of one decoder example (what ``answer_cross_entropy``
+    counts: every label after position 0 that is not IGNORE_INDEX)."""
+    return sum(1 for label in example["labels"][1:] if label != IGNORE_INDEX)
 
 
 def lr_scale(step, total, warmup, floor=0.1):
@@ -912,6 +1162,7 @@ def import_upstream_metrics(source_root):
         for module, file in ((benchmarks, "benchmarks.py"), (metrics, "metrics.py")):
             code = compile(sources[file], str(root / file), "exec")
             exec(code, module.__dict__)  # noqa: S102
+        metrics.upstream_benchmarks = benchmarks  # the pinned registry
         return metrics
     finally:
         for key, value in previous.items():
@@ -1024,7 +1275,420 @@ def eval_split_name(root, config, requested):
 
 
 # ----------------------------------------------------------------------------
+# devices, data parallelism and batch arithmetic
+
+
+def autocast(device):
+    """BF16 autocast on CUDA (the GPU recipe); FP32 on the CPU."""
+    if torch.device(device).type == "cuda":
+        return torch.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def model_dtype(device):
+    """Frozen-model dtype: BF16 on CUDA, FP32 on the CPU."""
+    return torch.bfloat16 if torch.device(device).type == "cuda" else torch.float32
+
+
+def synchronize(device):
+    if torch.device(device).type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def max_memory_gib(device):
+    if torch.device(device).type != "cuda":
+        return 0.0
+    return round(torch.cuda.max_memory_allocated(device) / 2**30, 2)
+
+
+class Distributed:
+    """The torchrun process group (or a single process): rank, world size,
+    this rank's device and the collectives the trainer uses."""
+
+    def __init__(self, rank=0, world=1, local_rank=0, device="cpu", initialized=False):
+        self.rank, self.world, self.local_rank = int(rank), int(world), int(local_rank)
+        self.device = torch.device(device)
+        self.initialized = initialized
+
+    @property
+    def main(self):
+        return self.rank == 0
+
+    def all_reduce(self, tensor, op="sum"):
+        if self.world > 1:
+            import torch.distributed as dist
+
+            ops = {
+                "sum": dist.ReduceOp.SUM,
+                "max": dist.ReduceOp.MAX,
+                "min": dist.ReduceOp.MIN,
+            }
+            dist.all_reduce(tensor, op=ops[op])
+        return tensor
+
+    def broadcast(self, tensor, source=0):
+        if self.world > 1:
+            import torch.distributed as dist
+
+            dist.broadcast(tensor, src=source)
+        return tensor
+
+    def barrier(self):
+        if self.world > 1:
+            import torch.distributed as dist
+
+            dist.barrier()
+
+    def close(self):
+        if self.initialized:
+            import torch.distributed as dist
+
+            if dist.is_initialized():
+                dist.destroy_process_group()
+            self.initialized = False
+
+
+def setup_distributed(device_name, timeout_minutes=60):
+    """Rank, world and device from the torchrun environment; joins the
+    process group (NCCL on CUDA, gloo on the CPU) when the world is > 1."""
+    rank, world, local = vector_store.launch_environment()
+    if device_name == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA required (or pass --device cpu)")
+        device = torch.device("cuda", local)
+        torch.cuda.set_device(device)
+        backend = "nccl"
+    elif device_name == "cpu":
+        device, backend = torch.device("cpu"), "gloo"
+    else:
+        raise ValueError("device must be cuda or cpu")
+    initialized = False
+    if world > 1:
+        import torch.distributed as dist
+
+        if not dist.is_initialized():
+            dist.init_process_group(
+                backend, timeout=datetime.timedelta(minutes=timeout_minutes)
+            )
+            initialized = True
+    return Distributed(rank, world, local, device, initialized)
+
+
+def resolve_accumulation(effective, micro, accum, world):
+    """Per-rank gradient accumulation with ``micro * accum * world ==
+    effective``: derived when ``accum`` is None, checked otherwise."""
+    if effective < 1 or micro < 1 or world < 1:
+        raise ValueError("effective batch, micro-batch and world size must be positive")
+    if accum is None:
+        if effective % (micro * world):
+            raise ValueError(
+                f"effective batch {effective} is not a multiple of micro-batch"
+                f" {micro} x world size {world}"
+            )
+        accum = effective // (micro * world)
+    if accum < 1 or micro * accum * world != effective:
+        raise ValueError(
+            f"micro-batch {micro} x accumulation {accum} x world size {world}"
+            f" = {micro * accum * world}, not the effective batch {effective}"
+        )
+    return accum
+
+
+def rank_slice(count, micro, accum, world, rank):
+    """Micro-batch ``(start, end)`` ranges of ``rank`` inside a global step of
+    ``count`` examples in single-GPU order: the contiguous examples
+    ``[rank * micro * accum, (rank + 1) * micro * accum)`` cut into
+    micro-batches of ``micro`` (a short final step leaves later ranks short or
+    empty). Over the ranks these are exactly the single-GPU micro-batches of
+    ``micro`` with accumulation ``accum * world``."""
+    if not 0 <= rank < world:
+        raise ValueError("rank outside the world")
+    span = micro * accum
+    start = min(rank * span, count)
+    end = min(start + span, count)
+    return [(s, min(s + micro, end)) for s in range(start, end, micro)]
+
+
+def plan_step(cursor, total, effective, fits):
+    """The next global step in epoch order: positions of the next
+    ``effective`` usable examples (``fits(position)``) from ``cursor`` ->
+    ``(positions, new cursor, skipped)``. The cursor counts global examples."""
+    positions, skipped = [], 0
+    while len(positions) < effective and cursor < total:
+        if fits(cursor):
+            positions.append(cursor)
+        else:
+            skipped += 1
+        cursor += 1
+    return positions, cursor, skipped
+
+
+def contiguous_share(count, world, rank):
+    """``[start, end)`` of ``rank``'s contiguous share of ``count`` items."""
+    return count * rank // world, count * (rank + 1) // world
+
+
+def example_seed(seed, position):
+    """Dropout RNG seed of the example at epoch-order ``position``."""
+    data = f"gemma-soft-reader-dropout:{int(seed)}:{int(position)}".encode()
+    return int.from_bytes(hashlib.sha256(data).digest()[:8], "little") & ((1 << 63) - 1)
+
+
+@contextlib.contextmanager
+def seeded_rng(device, seed):
+    """Run a block with the device's default generator seeded to ``seed``
+    and restore it afterwards (the reader's dropout uses that generator)."""
+    device = torch.device(device)
+    if device.type == "cuda":
+        index = (
+            device.index if device.index is not None else torch.cuda.current_device()
+        )
+        with torch.random.fork_rng(devices=[index], device_type="cuda"):
+            torch.cuda.default_generators[index].manual_seed(int(seed))
+            yield
+    else:
+        with torch.random.fork_rng(devices=[]):
+            torch.default_generator.manual_seed(int(seed))
+            yield
+
+
+def all_reduce_gradients(parameters, distributed):
+    """Sum every parameter's gradient over the ranks (one FP32 buffer); a
+    parameter whose gradient is None on every rank stays None."""
+    if distributed.world == 1:
+        return
+    parameters = list(parameters)
+    device = distributed.device
+    pieces = [
+        (p.grad if p.grad is not None else torch.zeros_like(p)).reshape(-1).float()
+        for p in parameters
+    ]
+    present = torch.tensor(
+        [float(p.grad is not None) for p in parameters], device=device
+    )
+    flat = torch.cat([*(x.to(device) for x in pieces), present])
+    distributed.all_reduce(flat)
+    offset = 0
+    for parameter in parameters:
+        size = parameter.numel()
+        values = flat[offset : offset + size].view_as(parameter).to(parameter.dtype)
+        parameter.grad = values.clone()
+        offset += size
+    for parameter, flag in zip(parameters, flat[offset:].tolist()):
+        if flag == 0:
+            parameter.grad = None
+
+
+def broadcast_modules(modules, distributed, source=0):
+    """Rank ``source``'s parameters and buffers to every rank (in place)."""
+    if distributed.world == 1:
+        return
+    with torch.no_grad():
+        for module in modules:
+            if module is None:
+                continue
+            for tensor in module.state_dict().values():
+                distributed.broadcast(tensor, source)
+
+
+def parameter_checksum(modules):
+    """Float64 ``(sum, sum of squares, weighted sum)`` over the modules'
+    parameters (a cheap identity check across ranks)."""
+    total = torch.zeros(3, dtype=torch.float64)
+    for module in modules:
+        if module is None:
+            continue
+        for tensor in module.state_dict().values():
+            values = tensor.detach().double().cpu().reshape(-1)
+            ramp = torch.linspace(1.0, 2.0, values.numel(), dtype=torch.float64)
+            total += torch.stack(
+                [values.sum(), values.square().sum(), (values * ramp).sum()]
+            )
+    return total
+
+
+def assert_same_parameters(modules, distributed):
+    """Raise unless every rank holds bit-identical-looking parameters."""
+    if distributed.world == 1:
+        return
+    local = parameter_checksum(modules).to(distributed.device)
+    high, low = local.clone(), local.clone()
+    distributed.all_reduce(high, "max")
+    distributed.all_reduce(low, "min")
+    if not torch.equal(high, low):
+        raise RuntimeError("ranks hold different trainable parameters")
+
+
+class StopRequest:
+    """SIGTERM (scheduler preemption) -> a flag the training loop checks at
+    every optimizer-step boundary (all ranks agree through an all-reduce)."""
+
+    def __init__(self):
+        self.requested, self.previous = None, {}
+
+    def __enter__(self):
+        for signum in (signal.SIGTERM,):
+            self.previous[signum] = signal.signal(signum, self._handle)
+        return self
+
+    def _handle(self, signum, _frame):
+        self.requested = signal.Signals(signum).name
+
+    def __exit__(self, *_exc):
+        for signum, handler in self.previous.items():
+            signal.signal(signum, handler)
+        return False
+
+
+class Preempted(Exception):
+    """Training stopped at a step boundary on SIGTERM after a checkpoint."""
+
+
+# ----------------------------------------------------------------------------
 # models and encoding
+
+
+def build_reader(source_root, config, seed):
+    """A freshly initialized FP32 upstream reader for ``config`` (dropout 0;
+    ``set_reader_dropout`` turns it on)."""
+    memory_module = import_upstream_memory(source_root)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        reader = memory_module(**config)
+    reader = reader.float()
+    return set_reader_dropout(reader, 0.0)
+
+
+def read_memories(reader, docs, mask, queries, slots):
+    with autocast(docs.device):
+        memories = reader(docs, mask, queries)
+    if memories.shape[1:] != (slots, reader.config.output_dim):
+        raise ValueError("reader memory geometry changed")
+    return memories
+
+
+def load_models(
+    encoder_dir,
+    decoder_dir,
+    tap,
+    rank,
+    alpha,
+    targets,
+    train_encoder,
+    device,
+    need_encoder=True,
+):
+    """Frozen decoder (BF16 on CUDA, FP32 on the CPU), its tokenizer and
+    embedding table and, unless pooled streams read a precomputed store, the
+    encoder text model with adapters and taps (``gemma_memory.load_models``
+    made device-aware)."""
+    from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
+
+    device, dtype = torch.device(device), model_dtype(device)
+    tokenizer_d = AutoTokenizer.from_pretrained(decoder_dir, local_files_only=True)
+    decoder = (
+        AutoModelForCausalLM.from_pretrained(
+            decoder_dir, local_files_only=True, dtype=dtype
+        )
+        .requires_grad_(False)
+        .to(device)
+        .eval()
+    )
+    models = {
+        "tokenizer_d": tokenizer_d,
+        "decoder": decoder,
+        "embedding": decoder.get_input_embeddings(),
+        "eos_ids": decoder_eos_ids(decoder_dir, tokenizer_d),
+        "pad_id": record_pad_id(tokenizer_d),
+        "adapters": {},
+        "attention": {
+            "decoder": getattr(
+                decoder.config.get_text_config(), "_attn_implementation", None
+            )
+        },
+    }
+    if not need_encoder:
+        return models
+    tokenizer_e = AutoTokenizer.from_pretrained(encoder_dir, local_files_only=True)
+    tokenizer_e.padding_side = "right"
+    encoder = AutoModel.from_pretrained(encoder_dir, local_files_only=True, dtype=dtype)
+    text_model = encoder.language_model.requires_grad_(False).to(device)
+    del encoder
+    if text_model.config.hidden_size != ENCODER_WIDTH:
+        raise ValueError("encoder text width is not 512")
+    adapters = inject_lora(text_model, rank, alpha, train_encoder, targets)
+    expected = text_model.config.num_hidden_layers * len(targets)
+    if len(adapters) != expected or any(
+        not name.startswith("layers.") or ".self_attn." not in name for name in adapters
+    ):
+        raise ValueError("adapters did not land on every text attention projection")
+    models.update(
+        tokenizer_e=tokenizer_e,
+        text_model=text_model,
+        adapters=adapters,
+        taps=EncoderTaps(text_model, tap),
+        specials=encoder_special_counts(tokenizer_e),
+    )
+    models["attention"]["encoder"] = getattr(
+        text_model.config, "_attn_implementation", None
+    )
+    return models
+
+
+class PooledCaseEncoder:
+    """Pooled streams: each case's reader keys are the stored document
+    vectors of its collection (every document, original order) and its query
+    is the row's stored question vector (``gemma_vector_store``). No encoder
+    runs; there are no token rows and no copy sources."""
+
+    def __init__(self, store, device):
+        self.store, self.device = store, torch.device(device)
+        self.selected = self.selection_calls = 0
+        self.chunks_dropped = self.chunk_calls = 0
+        self.cache = None
+
+    def encode(self, rows, grad=False):
+        if grad:
+            raise ValueError("pooled rows come from the frozen vector store")
+        docs, queries, stats = [], [], []
+        for row in rows:
+            vectors = self.store.split(row["config"], row["split"])
+            index = int(row["row"])
+            if row.get("collection_id") is not None and vectors.collection_id(
+                index
+            ) != int(row["collection_id"]):
+                raise ValueError(
+                    f"{row['config']}/{row['split']} row {index}: the store's"
+                    " collection differs from the parquet row's"
+                )
+            keys = torch.from_numpy(vectors.documents(index).astype("float32"))
+            if keys.ndim != 2 or keys.shape[0] < 1 or keys.shape[1] != POOLED_WIDTH:
+                raise ValueError("stored document vectors must be [n >= 1, 768]")
+            docs.append(keys.unsqueeze(0))
+            queries.append(torch.from_numpy(vectors.question(index).astype("float32")))
+            count = int(keys.shape[0])
+            stats.append(
+                {
+                    "chunks": count,
+                    "pooled_rows": count,
+                    "token_chunks": 0,
+                    "token_rows": 0,
+                    "read_tokens": 0,
+                    "document_tokens": None,
+                }
+            )
+        batch, mask = pad_document_batch(docs)
+        return {
+            "docs": batch.to(self.device),
+            "mask": mask.to(self.device),
+            "queries": torch.stack(queries).to(self.device),
+            "sources": None,
+            "source_ids": None,
+            "source_mask": None,
+            "doc_ids": None,
+            "types": None,
+            "stats": stats,
+        }
 
 
 def decoder_parts(decoder):
@@ -1313,7 +1977,7 @@ class SoftCaseEncoder:
     def run_taps(self, sequences, grad):
         context = contextlib.nullcontext() if grad else torch.no_grad()
         tokens = self.encoder_batch(sequences)
-        with context, torch.autocast("cuda", dtype=torch.bfloat16):
+        with context, autocast(tokens["input_ids"].device):
             final, tap = self.models["taps"].run(tokens)
         return final, tap, tokens["attention_mask"]
 
@@ -1654,7 +2318,7 @@ def decoder_hidden(
     decoder, text_model, input_ids, attention_mask, memory_mask, rows, pad_id
 ):
     embeds, per_layer = inject_memory(text_model, input_ids, memory_mask, rows, pad_id)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with autocast(input_ids.device):
         out = decoder.model(
             inputs_embeds=embeds,
             per_layer_inputs=per_layer,
@@ -1670,7 +2334,7 @@ def generate_with_memory(
 ):
     """Greedy continuation of one injected prompt [1, L] with a KV cache."""
     embeds, per_layer = inject_memory(text_model, input_ids, memory_mask, rows, pad_id)
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with autocast(input_ids.device):
         out = decoder(inputs_embeds=embeds, per_layer_inputs=per_layer, use_cache=True)
     cache, new_ids = out.past_key_values, []
     next_id = int(out.logits[0, -1].float().argmax())
@@ -1679,7 +2343,7 @@ def generate_with_memory(
         if next_id in eos_ids:
             break
         step = torch.tensor([[next_id]], device=input_ids.device)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with autocast(input_ids.device):
             out = decoder(input_ids=step, past_key_values=cache, use_cache=True)
         cache = out.past_key_values
         next_id = int(out.logits[0, -1].float().argmax())
@@ -1700,7 +2364,9 @@ def recipe_parts(args):
         return parse_datasets(args.datasets)
     if args.recipe is None:
         raise SystemExit(
-            "choose --recipe stage1|stage2|stage2-replay or pass --datasets"
+            "choose --recipe "
+            + "|".join(r for r in RECIPES if r != "depot")
+            + " or pass --datasets"
         )
     caps = RECIPE_CAPS.get(args.recipe, {})
     return [(name, caps.get(name)) for name in RECIPES[args.recipe]]
@@ -1708,8 +2374,16 @@ def recipe_parts(args):
 
 def resolve_options(args):
     """Fill the paper options left unset (None) on the command line: the
-    recipe preset (``stage2-replay``) else the legacy values."""
-    preset = RECIPE_PRESETS.get(args.recipe, {})
+    recipe preset (``stage2-replay``, ``stage2-replay-pooled``) else the
+    legacy values. Pooled streams never re-chunk (the documents are already
+    chunked per config), so with ``--reader-streams pooled`` the chunking
+    resolves to ``none`` whatever the preset says, and the slot defaults
+    become 16 soft and 0 copy slots (legacy: 24 and 8)."""
+    preset = dict(RECIPE_PRESETS.get(args.recipe, {}))
+    if (
+        getattr(args, "reader_streams", None) or preset.get("reader_streams")
+    ) == "pooled":
+        preset.update(reader_streams="pooled", chunking="none")
     for key, legacy in LEGACY_OPTIONS.items():
         if getattr(args, key, None) is None:
             setattr(args, key, preset.get(key, legacy))
@@ -1720,13 +2394,56 @@ def resolve_options(args):
         STREAM_CHOICES
     ):
         raise ValueError("unknown chunking or reader stream mode")
+    pooled = args.reader_streams == "pooled"
+    if pooled and args.chunking != "none":
+        raise ValueError(
+            "pooled streams read precomputed per-document vectors: use --chunking none"
+        )
+    if hasattr(args, "memory_slots") and args.memory_slots is None:
+        args.memory_slots = POOLED_SLOTS if pooled else DEFAULT_MEMORY_SLOTS
+    if hasattr(args, "copy_slots") and args.copy_slots is None:
+        args.copy_slots = POOLED_COPY_SLOTS if pooled else 8
+    if pooled and getattr(args, "copy_slots", 0):
+        raise ValueError("pooled streams have no token rows: --copy-slots must be 0")
     if not 0 <= float(args.reader_dropout) < 1:
         raise ValueError("reader dropout must be within [0, 1)")
     if not 1 <= args.token_chunks <= args.max_chunks or args.encoder_chunk_batch < 1:
         raise ValueError(
             "need 1 <= --token-chunks <= --max-chunks and a positive chunk batch"
         )
+    resolve_training(args)
     return args
+
+
+def resolve_training(args):
+    """Fill the training settings left unset: the recipe's
+    ``RECIPE_TRAINING`` (Stage 3, personalization) else ``TRAINING_DEFAULTS``.
+    Only train arguments carry these fields."""
+    if not hasattr(args, "epochs"):
+        return args
+    recipe = RECIPE_TRAINING.get(args.recipe, {})
+    for key, default in TRAINING_DEFAULTS.items():
+        if getattr(args, key, None) is None:
+            setattr(args, key, recipe.get(key, default))
+    if args.epochs < 1:
+        raise ValueError("--epochs must be positive")
+    if args.warmup_ratio is not None and not 0 <= args.warmup_ratio < 1:
+        raise ValueError("--warmup-ratio must be within [0, 1)")
+    if args.eval_every_epochs is not None and not 0 < args.eval_every_epochs <= 1:
+        raise ValueError("--eval-every-epochs must be within (0, 1]")
+    if args.validation_slice < 0 or args.eval_every < 0:
+        raise ValueError("--validation-slice and --eval-every must not be negative")
+    if args.keep_checkpoints < 1:
+        raise ValueError("--keep-checkpoints must be positive")
+    return args
+
+
+def warmup_steps(args, steps):
+    """Warmup length: ``--warmup-ratio`` of the run's optimizer steps (upstream
+    ``warmup_ratio``) when set, else ``--warmup-steps``."""
+    if args.warmup_ratio is not None:
+        return int(args.warmup_ratio * steps)
+    return int(args.warmup_steps)
 
 
 def options_active(args):
@@ -1737,9 +2454,11 @@ def options_active(args):
     )
 
 
-def option_protocol(args, parts, split_rows):
+def option_protocol(args, parts, split_rows, store_identity=None):
     """Protocol entries of the paper options ({} for a legacy run) including
-    the training mixture (examples per config and share)."""
+    the training mixture (examples per config and share); pooled runs add the
+    vector store identity (recipe, encoder digest, split manifest digests)
+    and its path (``vector_store_path``, ignored on resume)."""
     if not options_active(args):
         return {}
     examples = [
@@ -1747,6 +2466,37 @@ def option_protocol(args, parts, split_rows):
         for (_, cap), rows in zip(parts, split_rows)
     ]
     total = max(sum(examples), 1)
+    mixture = [
+        {
+            "config": name,
+            "cap": cap,
+            "examples": count,
+            "share": round(count / total, 5),
+        }
+        for (name, cap), count in zip(parts, examples)
+    ]
+    if args.reader_streams == "pooled":
+        return {
+            "chunking": "none",
+            "chunk_rule": POOLED_CHUNK_RULE,
+            "chunk_tokens": None,
+            "sentence_rule": None,
+            "reader_streams": "pooled",
+            "max_chunks": None,
+            "chunk_cap_rule": None,
+            "pooled_row_recipe": vector_store.RECIPE,
+            "pooled_key_rule": POOLED_KEY_RULE,
+            "token_chunks": None,
+            "token_chunk_rule": None,
+            "stream_type": None,
+            "slot_routing": SLOT_ROUTING,
+            "encoder_chunk_batch": None,
+            "encoder_frozen_for_pooled_rows": True,
+            "reader_dropout": float(args.reader_dropout),
+            "vector_store": store_identity,
+            "vector_store_path": str(getattr(args, "vector_store", None)),
+            "mixture": mixture,
+        }
     dual = args.reader_streams == "dual"
     sentences = args.chunking == "sentence128"
     return {
@@ -1773,15 +2523,7 @@ def option_protocol(args, parts, split_rows):
         "encoder_chunk_batch": args.encoder_chunk_batch,
         "encoder_frozen_for_pooled_rows": dual,
         "reader_dropout": float(args.reader_dropout),
-        "mixture": [
-            {
-                "config": name,
-                "cap": cap,
-                "examples": count,
-                "share": round(count / total, 5),
-            }
-            for (name, cap), count in zip(parts, examples)
-        ],
+        "mixture": mixture,
     }
 
 
@@ -1807,6 +2549,8 @@ def write_candidate(
     copy_slots,
     train_encoder,
     stream_type=None,
+    reader_streams=None,
+    extra=None,
 ):
     from safetensors.torch import save_file
 
@@ -1837,6 +2581,8 @@ def write_candidate(
         "copy_slots": copy_slots,
         "train_encoder": train_encoder,
         **({"reader_streams": "dual"} if dual else {}),
+        **({"reader_streams": "pooled"} if reader_streams == "pooled" else {}),
+        **(extra or {}),
         **{
             field: digest(output / file)
             for field, file in candidate_files(train_encoder, dual)
@@ -1916,7 +2662,7 @@ def emit(event, **fields):
 
 class Trainer:
     """Shared state of ``train``, ``eval`` and ``probe``: models, reader, copy
-    head, encoder, decoder parts and the per-batch loss."""
+    head, encoder (or pooled store), decoder parts and the per-batch loss."""
 
     def __init__(
         self,
@@ -1925,12 +2671,22 @@ class Trainer:
         protocol_copy=None,
         tap=None,
         train_encoder=False,
+        device=None,
+        store=None,
     ):
+        self.device = torch.device(device or getattr(args, "device", None) or "cuda")
+        self.reader_streams = getattr(args, "reader_streams", None) or "tokens"
+        pooled = self.reader_streams == "pooled"
         slots = protocol_slots if protocol_slots is not None else args.memory_slots
         copy_slots = protocol_copy if protocol_copy is not None else args.copy_slots
+        if pooled and copy_slots:
+            raise ValueError(
+                "pooled streams have no token rows: --copy-slots must be 0"
+            )
         self.layout = slot_layout(slots, copy_slots)
         self.slots, self.copy_slots = slots, copy_slots
         self.train_encoder = train_encoder
+        self.seed = int(getattr(args, "seed", 23))
         targets = lora_targets(getattr(args, "lora_targets", "q_proj,v_proj"))
         tap = tap or getattr(args, "tap_layer", DEFAULT_TAP_LAYER)
         self.models = load_models(
@@ -1941,6 +2697,8 @@ class Trainer:
             args.alpha,
             targets,
             train_encoder,
+            self.device,
+            need_encoder=not pooled,
         )
         self.targets = targets
         decoder = self.models["decoder"]
@@ -1949,40 +2707,81 @@ class Trainer:
             self.models["tokenizer_d"], decoder, PLACEHOLDER_ID
         )
         self.eos_ids = tuple(self.models["eos_ids"])
+        width = int(decoder.config.get_text_config().hidden_size)
+        self.reader_config = reader_config(
+            slots, POOLED_WIDTH if pooled else ENCODER_WIDTH, width
+        )
         self.reader = (
-            build_reader(args.upstream_source, slots, args.seed)
-            .cuda()
+            build_reader(args.upstream_source, self.reader_config, args.seed)
+            .to(self.device)
             .requires_grad_(True)
         )
         self.reader_dropout = float(getattr(args, "reader_dropout", 0.0) or 0.0)
         if self.reader_dropout:
             set_reader_dropout(self.reader, self.reader_dropout)
-        self.copy_head = CopyHead(width=self.reader.config.output_dim).cuda()
-        self.snapper = MemoryTokenSnapper(self.models["embedding"])
-        self.reader_streams = getattr(args, "reader_streams", None) or "tokens"
+            self.reader_config["dropout"] = self.reader_dropout
+        self.copy_head = CopyHead(width=self.reader.config.output_dim).to(self.device)
+        self.snapper = (
+            MemoryTokenSnapper(self.models["embedding"]) if copy_slots else None
+        )
         self.stream_type = (
-            StreamTypeEmbedding().cuda() if self.reader_streams == "dual" else None
+            StreamTypeEmbedding().to(self.device)
+            if self.reader_streams == "dual"
+            else None
         )
-        self.encoder = SoftCaseEncoder(
-            self.models,
-            args.doc_tokens,
-            args.max_docs,
-            args.max_rows,
-            chunk=getattr(args, "encoder_chunk_batch", None)
-            or OPTION_DEFAULTS["encoder_chunk_batch"],
-            chunking=getattr(args, "chunking", None) or "none",
-            reader_streams=self.reader_streams,
-            max_chunks=getattr(args, "max_chunks", OPTION_DEFAULTS["max_chunks"]),
-            token_chunks=getattr(args, "token_chunks", None)
-            or OPTION_DEFAULTS["token_chunks"],
-            count_document_tokens=bool(getattr(args, "report_doc_tokens", False)),
-        )
+        if pooled:
+            if store is None:
+                raise ValueError("pooled streams need a vector store (--vector-store)")
+            self.encoder = PooledCaseEncoder(store, self.device)
+        else:
+            self.encoder = SoftCaseEncoder(
+                self.models,
+                args.doc_tokens,
+                args.max_docs,
+                args.max_rows,
+                chunk=getattr(args, "encoder_chunk_batch", None)
+                or OPTION_DEFAULTS["encoder_chunk_batch"],
+                chunking=getattr(args, "chunking", None) or "none",
+                reader_streams=self.reader_streams,
+                max_chunks=getattr(args, "max_chunks", OPTION_DEFAULTS["max_chunks"]),
+                token_chunks=getattr(args, "token_chunks", None)
+                or OPTION_DEFAULTS["token_chunks"],
+                count_document_tokens=bool(getattr(args, "report_doc_tokens", False)),
+            )
         self.noise = None  # CPU generator of the noise-document test (eval)
         self.max_answer_tokens, self.max_tokens = (
             args.max_answer_tokens,
             args.max_tokens,
         )
+        # Cheap upper bound of a prompt's length: the template around an
+        # empty question plus one token per UTF-8 byte of the question.
+        tokenizer = self.models["tokenizer_d"]
+        self.prompt_overhead = len(
+            tokenizer.encode(
+                render_prompt(tokenizer, "", self.slots, self.placeholder),
+                add_special_tokens=False,
+            )
+        )
         decoder.config.use_cache = False
+
+    def trainable_modules(self):
+        """Modules whose parameters train (and are synchronized across ranks)."""
+        modules = [self.reader]
+        if self.copy_slots:
+            modules.append(self.copy_head)
+        if self.stream_type is not None:
+            modules.append(self.stream_type)
+        return modules
+
+    def frozen_models(self):
+        models = [self.models["decoder"]]
+        if "text_model" in self.models:
+            models.insert(0, self.models["text_model"])
+        return models
+
+    def close(self):
+        if "taps" in self.models:
+            self.models["taps"].close()
 
     def decoder_batch(self, rows):
         examples = []
@@ -2000,29 +2799,56 @@ class Trainer:
             examples.append(example)
         return examples
 
-    def reader_memories(self, encoded):
+    def surely_fits(self, row):
+        """True when the row's prompt certainly fits ``max_tokens`` (no
+        tokenization: at most one token per UTF-8 byte of the question)."""
+        question = str(row["question"]).strip().encode("utf-8")
+        return self.prompt_overhead + len(question) + PROMPT_MARGIN < self.max_tokens
+
+    def reader_memories(self, encoded, positions=None):
         """Reader output for encoded cases: the key rows (noise-replaced in
-        the noise test) plus the stream-type rows in dual mode."""
+        the noise test) plus the stream-type rows in dual mode. In train mode
+        with reader dropout and ``positions`` (epoch positions) every case is
+        read alone, unpadded, under its own RNG seeded from ``(seed,
+        position)``: its dropout masks do not depend on the micro-batch."""
         docs = encoded["docs"]
         if self.noise is not None:
             docs = noise_rows(docs, ~encoded["mask"], self.noise)
         if self.stream_type is not None:
             docs = docs + self.stream_type(encoded["types"])
-        return read_memories(
-            self.reader, docs, encoded["mask"], encoded["queries"], self.slots
-        )
+        mask, queries = encoded["mask"], encoded["queries"]
+        if not (self.reader.training and self.reader_dropout and positions is not None):
+            return read_memories(self.reader, docs, mask, queries, self.slots)
+        if len(positions) != docs.shape[0]:
+            raise ValueError("one epoch position per case")
+        memories = []
+        for case, position in enumerate(positions):
+            valid = int((~mask[case]).sum())
+            with seeded_rng(self.device, example_seed(self.seed, position)):
+                memories.append(
+                    read_memories(
+                        self.reader,
+                        docs[case : case + 1, :valid],
+                        mask[case : case + 1, :valid],
+                        queries[case : case + 1],
+                        self.slots,
+                    )
+                )
+        return torch.cat(memories, dim=0)
 
     def copy_sources(self, encoded):
         """Copy-head source rows (noise-replaced in the noise test: they carry
         the documents' tokens too)."""
-        if self.noise is None:
+        if self.noise is None or encoded["sources"] is None:
             return encoded["sources"]
         return noise_rows(encoded["sources"], encoded["source_mask"], self.noise)
 
-    def losses(self, rows, examples, grad):
-        """One micro-batch -> dict of FP32 loss tensors and statistics."""
+    def losses(self, rows, examples, grad, positions=None):
+        """One micro-batch -> dict of FP32 loss tensors and statistics:
+        ``ce`` (mean over its labeled tokens), ``ce_sum`` (their sum) and,
+        with copy slots, the pointer and gate means."""
         encoded = self.encoder.encode(rows, grad and self.train_encoder)
-        memories = self.reader_memories(encoded)
+        memories = self.reader_memories(encoded, positions)
         rows_out, copy_logits, gate_logits = memory_rows_train(
             memories,
             self.copy_head,
@@ -2031,7 +2857,7 @@ class Trainer:
             self.copy_slots,
         )
         input_ids, attention_mask, labels, memory_mask = (
-            t.cuda() for t in collate_decoder(examples, self.pad_id)
+            t.to(self.device) for t in collate_decoder(examples, self.pad_id)
         )
         hidden = decoder_hidden(
             self.models["decoder"],
@@ -2042,12 +2868,17 @@ class Trainer:
             rows_out,
             self.pad_id,
         )
-        ce, count = answer_cross_entropy(hidden, labels, self.lm_head, self.softcap)
+        ce_sum, count = answer_cross_entropy(
+            hidden, labels, self.lm_head, self.softcap, reduction="sum"
+        )
+        source_mask = encoded["source_mask"]
         result = {
-            "ce": ce,
+            "ce": ce_sum / count,
+            "ce_sum": ce_sum,
             "answer_tokens": count,
             "decoder_tokens": int(attention_mask.sum()),
-            "encoder_tokens": int(encoded["source_mask"].sum()),
+            "encoder_tokens": int(source_mask.sum()) if source_mask is not None else 0,
+            "key_rows": int((~encoded["mask"]).sum()),
             "stats": encoded["stats"],
         }
         if self.copy_slots:
@@ -2064,7 +2895,7 @@ class Trainer:
                 self.copy_slots,
                 encoded["source_ids"].shape[1],
             )
-            match, copyable = match.cuda(), copyable.cuda()
+            match, copyable = match.to(self.device), copyable.to(self.device)
             pointer, gate = pointer_losses(
                 copy_logits, gate_logits, match, copyable, encoded["source_mask"]
             )
@@ -2077,7 +2908,8 @@ class Trainer:
         return result
 
     def modes(self, training):
-        self.models["text_model"].train(training and self.train_encoder)
+        if "text_model" in self.models:
+            self.models["text_model"].train(training and self.train_encoder)
         self.reader.train(training)  # reader dropout acts in train mode only
         self.copy_head.train(training)
         self.models["decoder"].train(
@@ -2088,11 +2920,12 @@ class Trainer:
     def infer_rows(self, row):
         encoded = self.encoder.encode([row], False)
         memories = self.reader_memories(encoded)[0]
+        sources = self.copy_sources(encoded)
         rows_out, record = memory_rows_infer(
             memories,
             self.copy_head,
-            self.copy_sources(encoded)[0],
-            encoded["source_ids"][0],
+            None if sources is None else sources[0],
+            None if encoded["source_ids"] is None else encoded["source_ids"][0],
             self.snapper,
             self.models["embedding"],
             self.copy_slots,
@@ -2108,7 +2941,7 @@ class Trainer:
             ),
             add_special_tokens=False,
         )
-        input_ids = torch.tensor([prompt], device="cuda")
+        input_ids = torch.tensor([prompt], device=self.device)
         memory_mask = input_ids == PLACEHOLDER_ID
         new_ids = generate_with_memory(
             self.models["decoder"],
@@ -2124,6 +2957,7 @@ class Trainer:
         return {
             "answer": text,
             "token_ids": new_ids,
+            "prompt_ids": prompt,
             "finish_reason": "eos" if new_ids[-1] in self.eos_ids else "length",
             "memory_inputs": encoded["stats"][0],
             **record,
@@ -2147,16 +2981,39 @@ def memory_input_summary(stats, compact=False):
     return summary
 
 
-def validation_loss(trainer, splits, batch, limit=VALIDATION_SLICE):
-    """Mean answer-token CE over the first ``limit`` rows of each split."""
+def validation_loss(
+    trainer,
+    splits,
+    batch,
+    limit=VALIDATION_SLICE,
+    distributed=None,
+    should_stop=None,
+):
+    """Answer-token CE over the first ``limit`` rows of each split (``0``:
+    every row): the sum over labeled tokens divided by their count. With
+    ``distributed`` every rank scores a contiguous share of the rows and the
+    sums are all-reduced; every rank runs the same number of batch
+    iterations (the shares differ by at most one row), so the optional
+    ``should_stop`` collective (SIGTERM agreement) cannot deadlock either; it
+    raises ``Preempted`` when it reports a stop."""
+    distributed = distributed or Distributed(device=trainer.device)
+    was_training = trainer.reader.training
     trainer.modes(False)
     report = {}
     with torch.no_grad():
         for split in splits:
-            total, tokens, used = 0.0, 0, 0
-            indices = list(range(min(limit, len(split))))
-            for start in range(0, len(indices), batch):
-                rows = [split.row(i) for i in indices[start : start + batch]]
+            count = len(split) if not limit else min(limit, len(split))
+            start, end = contiguous_share(count, distributed.world, distributed.rank)
+            widest = math.ceil(count / distributed.world)
+            sums = torch.zeros(3, dtype=torch.float64, device=distributed.device)
+            for iteration in range(math.ceil(widest / batch)):
+                if should_stop is not None and should_stop():
+                    trainer.modes(was_training)
+                    raise Preempted("SIGTERM during validation")
+                first = start + iteration * batch
+                rows = [split.row(i) for i in range(first, min(first + batch, end))]
+                if not rows:
+                    continue
                 examples = trainer.decoder_batch(rows)
                 pairs = [(r, e) for r, e in zip(rows, examples) if e is not None]
                 if not pairs:
@@ -2164,15 +3021,19 @@ def validation_loss(trainer, splits, batch, limit=VALIDATION_SLICE):
                 losses = trainer.losses(
                     [r for r, _ in pairs], [e for _, e in pairs], False
                 )
-                total += float(losses["ce"]) * losses["answer_tokens"]
-                tokens += losses["answer_tokens"]
-                used += len(pairs)
+                sums += torch.tensor(
+                    [float(losses["ce_sum"]), losses["answer_tokens"], len(pairs)],
+                    dtype=torch.float64,
+                    device=distributed.device,
+                )
+            distributed.all_reduce(sums)
+            total, tokens, used = sums.tolist()
             report[split.config] = {
                 "loss": round(total / max(tokens, 1), 5),
-                "answer_tokens": tokens,
-                "examples": used,
+                "answer_tokens": int(tokens),
+                "examples": int(used),
             }
-    trainer.modes(True)
+    trainer.modes(was_training)
     return report
 
 
@@ -2186,12 +3047,27 @@ def build_protocol(args, parts, split_rows, total_examples, steps, env):
     disk (``encoder``/``decoder`` identities, the trainer's ``layout``,
     ``targets``, ``placeholder``, ``pad_id``, ``softcap``, ``eos_ids``, the
     ``script_sha256`` and the library ``versions``). The paper options are
-    appended only when active (``option_protocol``), so a legacy run's
-    protocol is unchanged byte for byte."""
-    effective = args.batch * args.accum
-    config = reader_config(args.memory_slots)
+    appended only when active (``option_protocol``). Since the Gemmarilla
+    Phase 0 change every protocol also records the loss normalization, the
+    dropout RNG and the data-parallel layout (``distributed_protocol``), so
+    runs started before it cannot resume (their loss was the mean of
+    per-micro-batch means). ``env["reader_config"]`` (the trainer's, with its
+    widths) overrides the default 512 -> 2560 geometry."""
+    world = int(env.get("world_size", 1))
+    effective = int(
+        getattr(args, "effective_batch", None) or args.batch * args.accum * world
+    )
+    config = dict(env.get("reader_config") or reader_config(args.memory_slots))
     if float(getattr(args, "reader_dropout", 0.0) or 0.0):
         config["dropout"] = float(args.reader_dropout)
+    pooled = getattr(args, "reader_streams", None) == "pooled"
+    device_type = env.get("device_type", "cuda")
+    precision = (
+        "BF16 autocast encoder/reader/decoder; FP32 reader, copy head, adapters;"
+        " FP16->BF16 feature channel"
+        if device_type == "cuda"
+        else "FP32 everywhere (CPU device: no autocast, FP32 frozen models)"
+    )
     protocol = {
         "schema": SCHEMA,
         "arm": "gemma-soft-memory",
@@ -2203,7 +3079,7 @@ def build_protocol(args, parts, split_rows, total_examples, steps, env):
         "data_root": str(args.data_root),
         "total_examples": total_examples,
         "steps": steps,
-        "epochs": 1,
+        "epochs": int(getattr(args, "epochs", 1) or 1),
         "encoder": env["encoder"],
         "decoder": env["decoder"],
         "upstream_memory_sha256": UPSTREAM_MEMORY_SHA256,
@@ -2213,8 +3089,8 @@ def build_protocol(args, parts, split_rows, total_examples, steps, env):
         "copy_slots": args.copy_slots,
         "slot_layout": env["layout"],
         "tap_layer": args.tap_layer,
-        "feature_recipe": FEATURE_RECIPE,
-        "query_pooling": QUERY_POOLING,
+        "feature_recipe": POOLED_FEATURE_RECIPE if pooled else FEATURE_RECIPE,
+        "query_pooling": POOLED_QUERY_RULE if pooled else QUERY_POOLING,
         "document_space_prefix": True,
         "doc_tokens": args.doc_tokens,
         "max_docs": args.max_docs,
@@ -2233,7 +3109,9 @@ def build_protocol(args, parts, split_rows, total_examples, steps, env):
         "lr": args.lr,
         "encoder_lr": args.encoder_lr,
         "weight_decay": 0.01,
-        "warmup_steps": args.warmup_steps,
+        "warmup_steps": warmup_steps(args, steps)
+        if getattr(args, "warmup_ratio", None) is not None
+        else args.warmup_steps,
         "schedule": "linear-warmup-cosine-to-10pct",
         "clip_grad_norm": 1.0,
         "save_every": args.save_every,
@@ -2257,17 +3135,101 @@ def build_protocol(args, parts, split_rows, total_examples, steps, env):
         "eos_ids": list(env["eos_ids"]),
         "decoder_frozen": True,
         "decoder_gradient_checkpointing": True,
-        "precision": "BF16 autocast encoder/reader/decoder; FP32 reader, copy head, adapters; FP16->BF16 feature channel",
+        "precision": precision,
         "script_sha256": env["script_sha256"],
         "development_only": True,
         "rollout_qualified": False,
         "versions": env["versions"],
     }
-    protocol.update(option_protocol(args, parts, split_rows))
+    protocol.update(distributed_protocol(args, world, device_type))
+    protocol.update(option_protocol(args, parts, split_rows, env.get("vector_store")))
+    protocol.update(recipe_protocol(args, env))
     return protocol
 
 
+def upstream_recipe(source_root, recipe):
+    """The pinned upstream YAML a recipe mirrors -> ``{"file", "sha256",
+    "values"}`` (None when the recipe mirrors none or the file is absent)."""
+    relative = UPSTREAM_RECIPES.get(recipe)
+    path = Path(source_root) / relative if relative else None
+    if path is None or not path.exists():
+        return None
+    import yaml
+
+    return {
+        "file": relative,
+        "sha256": digest(path),
+        "values": yaml.safe_load(path.read_text()),
+    }
+
+
+def recipe_protocol(args, env):
+    """Multi-epoch recipes (Stage 3, personalization): the upstream recipe
+    they mirror, every deviation, the epoch and validation schedule and the
+    epoch-selection rule. Empty for single-epoch runs."""
+    if int(getattr(args, "epochs", 1) or 1) == 1 and args.recipe not in RECIPE_TRAINING:
+        return {}
+    return {
+        "upstream_recipe": env.get("upstream_recipe"),
+        "deviations": list(STAGE3_DEVIATIONS),
+        "training_prompt": "system HELPFUL_PROMPT, no suffix (as upstream train.py)",
+        "warmup_ratio": args.warmup_ratio,
+        "epoch_examples": env.get("epoch_examples"),
+        "epoch_order_rule": EPOCH_ORDER_RULE,
+        "eval_every_epochs": args.eval_every_epochs,
+        "validation_rows": "all"
+        if args.validation_slice == 0
+        else args.validation_slice,
+        "epoch_checkpoints": "epoch-NN/ (reader.safetensors, candidate.json)",
+        "epoch_selection": {
+            "with_validation": "best primary metric of the soft arm on the"
+            " benchmark's validation split, ties to the earlier epoch",
+            "without_validation": NO_VALIDATION_SELECTION,
+        },
+    }
+
+
+def distributed_protocol(args, world, device_type):
+    """Training-math entries (compared on resume) and the data-parallel
+    layout (``distributed``: recorded, ignored on resume)."""
+    entries = {
+        "device_type": device_type,
+        "loss_normalization": LOSS_NORMALIZATION,
+        "memory_scale_peek_rows": MEMORY_SCALE_PEEK,
+    }
+    if args.copy_slots:
+        entries["copy_loss_normalization"] = COPY_LOSS_NORMALIZATION
+    if float(getattr(args, "reader_dropout", 0.0) or 0.0):
+        entries["reader_dropout_rng"] = DROPOUT_RNG
+    entries["distributed"] = {
+        "world_size": int(world),
+        "per_rank_micro_batch": int(args.batch),
+        "per_rank_accumulation": int(args.accum),
+        "rank_slice": RANK_SLICE_RULE,
+        "gradient_sync": GRADIENT_SYNC,
+        "deterministic_kernels": bool(getattr(args, "deterministic", False)),
+    }
+    entries["checkpointing"] = {
+        "save_every": args.save_every,
+        "keep_last": int(getattr(args, "keep_checkpoints", 3) or 3),
+        "kept_always": "every epoch end and the final step",
+        "write": CHECKPOINT_WRITE_RULE,
+        "sigterm": SIGTERM_RULE,
+    }
+    return entries
+
+
 INIT_KEYS = ("init_source", "init_new_tensors")
+# Per-rank layout and store location: they never change the training math.
+RESUME_IGNORED = (
+    "batch",
+    "gradient_accumulation",
+    "distributed",
+    "vector_store_path",
+    "checkpointing",
+    "save_every",
+    "eval_every",
+)
 
 
 def resume_protocol(previous, protocol):
@@ -2275,8 +3237,10 @@ def resume_protocol(previous, protocol):
     digest or None)``. Everything must match except ``script_sha256`` (the
     script that started the run stays recorded; a different resuming script
     is returned for ``result.json``) and the ``--init`` entries written after
-    the first save (kept from ``previous``: resume.pt supersedes ``--init``)."""
-    ignored = (*INIT_KEYS, "script_sha256")
+    the first save (kept from ``previous``: resume.pt supersedes ``--init``)
+    and the data-parallel layout (``RESUME_IGNORED``): a run resumes on
+    another GPU count or micro-batch with the same effective batch."""
+    ignored = (*INIT_KEYS, "script_sha256", *RESUME_IGNORED)
 
     def core(p):
         return {k: v for k, v in p.items() if k not in ignored}
@@ -2290,51 +3254,248 @@ def resume_protocol(previous, protocol):
     return kept, protocol["script_sha256"] if changed else None
 
 
+def input_summary(inputs, distributed):
+    """``memory_input_summary(compact=True)`` over every rank's cases."""
+    keys = ["chunks", "pooled_rows", "token_chunks", "token_rows", "read_tokens"]
+    device = distributed.device
+    sums = torch.tensor(
+        [float(len(inputs)), float(sum(s.get("chunks_dropped", 0) for s in inputs))]
+        + [float(sum(s[k] for s in inputs)) for k in keys],
+        dtype=torch.float64,
+        device=device,
+    )
+    high = torch.tensor(
+        [float(max((s["chunks"] for s in inputs), default=0))],
+        dtype=torch.float64,
+        device=device,
+    )
+    distributed.all_reduce(sums)
+    distributed.all_reduce(high, "max")
+    count, dropped, *totals = sums.tolist()
+    if not count:
+        return {}
+    summary = {f"{k}_mean": round(t / count, 2) for k, t in zip(keys, totals)}
+    summary["chunks_max"] = int(high.item())
+    summary["chunks_dropped"] = int(dropped)
+    return summary
+
+
 def train(args):
     resolve_options(args)
+    if getattr(args, "deterministic", False):
+        # Must precede the first CUDA call (cuBLAS reads it at init).
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+    distributed = setup_distributed(args.device)
+    try:
+        return run_training(args, distributed)
+    finally:
+        distributed.close()
+
+
+def epoch_seed(seed, epoch):
+    """Mixture-order seed of ``epoch``: the run seed for epoch 0 (so a
+    one-epoch run keeps its order), a sha256-derived seed after it."""
+    if int(epoch) == 0:
+        return int(seed)
+    data = f"gemma-soft-epoch-order:{int(seed)}:{int(epoch)}".encode()
+    return int.from_bytes(hashlib.sha256(data).digest()[:8], "little") & ((1 << 63) - 1)
+
+
+class EpochOrder:
+    """Training rows over ``epochs`` epochs: epoch ``e`` streams its own
+    ``mixture_order`` (seed ``epoch_seed(seed, e)``; capped configs draw a
+    fresh sample each epoch); a global position ``p`` is row ``p % size`` of
+    epoch ``p // size``. Every epoch has the same size."""
+
+    def __init__(self, splits, parts, seed, epochs):
+        self.splits, self.seed, self.epochs = splits, int(seed), int(epochs)
+        self.parts = [(s.group_sizes, cap) for s, (_, cap) in zip(splits, parts)]
+        self.cached = {}
+        self.size = int(self.order(0)[0].numel())
+        if self.size == 0:
+            raise ValueError("the mixture has no examples")
+
+    def order(self, epoch):
+        if epoch not in self.cached:
+            self.cached = {
+                epoch: mixture_order(self.parts, epoch_seed(self.seed, epoch))
+            }
+        return self.cached[epoch]
+
+    @property
+    def total(self):
+        return self.size * self.epochs
+
+    def row(self, position):
+        epoch, index = divmod(int(position), self.size)
+        labels, rows = self.order(epoch)
+        return self.splits[int(labels[index])].row(int(rows[index]))
+
+    def epoch_end(self, position):
+        return (int(position) // self.size + 1) * self.size
+
+
+def crossed_fraction(previous, current, size, fraction):
+    """Whether the cursor moved over a ``fraction``-of-an-epoch boundary
+    (``previous < boundary <= current``)."""
+    if not fraction or current <= previous:
+        return False
+    parts = max(1, round(1 / fraction))
+    for epoch in range(previous // size, current // size + 1):
+        for k in range(1, parts + 1):
+            boundary = epoch * size + round(k * size / parts)
+            if previous < boundary <= current:
+                return True
+    return False
+
+
+def link_or_copy(source, target):
+    """Atomically make ``target`` a hard link to ``source`` (a durable copy
+    where hard links are unsupported)."""
+    import shutil
+
+    target = Path(target)
+    temporary = target.with_name(target.name + ".link-partial")
+    if temporary.exists():
+        temporary.unlink()
+    try:
+        os.link(source, temporary)
+    except OSError:
+        shutil.copyfile(source, temporary)
+        with open(temporary, "rb+") as stream:
+            os.fsync(stream.fileno())
+    os.replace(temporary, target)
+
+
+class CheckpointKeeper:
+    """Step checkpoints under ``checkpoints/step-NNNNNNN.pt`` (atomic write),
+    ``resume.pt`` swapped atomically to the newest, and retention: the last
+    ``keep`` plus every protected step (epoch ends, the final step)."""
+
+    def __init__(self, output, keep, protected=()):
+        self.output, self.keep = Path(output), int(keep)
+        self.directory = self.output / CHECKPOINT_DIR
+        self.protected = {int(s) for s in protected}
+
+    def path(self, step):
+        return self.directory / f"step-{int(step):07d}.pt"
+
+    def steps(self):
+        found = []
+        for path in self.directory.glob("step-*.pt"):
+            try:
+                found.append(int(path.stem.split("-")[1]))
+            except (IndexError, ValueError):
+                continue
+        return sorted(found)
+
+    def save(self, step, state, protect=False):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if protect:
+            self.protected.add(int(step))
+        path = self.path(step)
+        atomic_checkpoint(path, state)
+        link_or_copy(path, self.output / "resume.pt")
+        self.prune()
+        return path
+
+    def prune(self):
+        steps = self.steps()
+        kept = set(steps[-self.keep :]) | self.protected
+        for step in steps:
+            if step not in kept:
+                self.path(step).unlink(missing_ok=True)
+        return sorted(kept & set(self.steps()))
+
+
+def run_training(args, distributed):
+    device, main = distributed.device, distributed.main
+    args.accum = resolve_accumulation(
+        args.effective_batch, args.batch, args.accum, distributed.world
+    )
     if not 1 <= args.batch <= 64 or not 1 <= args.accum <= 256:
         raise ValueError("batch must be 1..64 and accumulation 1..256")
     if not 0 < args.lr <= 1e-2 or not 0 < args.encoder_lr <= 1e-2:
         raise ValueError("learning rates must be within (0, 1e-2]")
-    if args.validation_slice < 1:
-        raise ValueError("validation slice must be positive")
-    if args.reader_streams == "dual" and args.encoder_lora:
+    pooled = args.reader_streams == "pooled"
+    if args.reader_streams in ("dual", "pooled") and args.encoder_lora:
         raise SystemExit(
-            "--reader-streams dual keeps the pooled store on the frozen encoder;"
-            " --encoder-lora is not supported with it"
+            f"--reader-streams {args.reader_streams} keeps the pooled rows on the"
+            " frozen encoder; --encoder-lora is not supported with it"
         )
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required")
-    if gpu_compute_processes() and not args.allow_shared_gpu:
+    if (
+        device.type == "cuda"
+        and distributed.world == 1
+        and not args.allow_shared_gpu
+        and gpu_compute_processes()
+    ):
         raise RuntimeError("GPU already occupied; refusing a competing training run")
     torch.manual_seed(args.seed)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = False
+    if device.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+    if args.deterministic:
+        # Equivalence checks: deterministic kernels where they exist (same
+        # math; recorded under ``distributed``, ignored on resume).
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
     parts = recipe_parts(args)
-    if args.recipe in ("stage2", "stage2-replay") and args.init is None:
+    if args.recipe in INIT_RECIPES and args.init is None and not args.resume:
         raise SystemExit(
-            f"--recipe {args.recipe} needs --init DIR (the Stage 1 candidate)"
+            f"--recipe {args.recipe} needs --init DIR (the previous stage's"
+            " candidate or epoch directory)"
         )
-    args.output.mkdir(parents=True, exist_ok=args.resume)
+    if main:
+        args.output.mkdir(parents=True, exist_ok=args.resume)
+    distributed.barrier()
     import transformers
 
-    splits = [ParquetSplit(args.data_root, name, "train") for name, _ in parts]
-    labels, rows_order = mixture_order(
-        [(s.group_sizes, cap) for s, (_, cap) in zip(splits, parts)], args.seed
-    )
-    total_examples = int(labels.numel())
-    effective = args.batch * args.accum
-    steps = schedule_steps(total_examples, effective, args.max_steps)
+    columns = POOLED_COLUMNS if pooled else COLUMNS
+    splits = [
+        ParquetSplit(args.data_root, name, "train", columns=columns)
+        for name, _ in parts
+    ]
+    order = EpochOrder(splits, parts, args.seed, args.epochs)
+    total_examples = order.total
+    effective = int(args.effective_batch)
+    steps = args.epochs * math.ceil(order.size / effective)
+    if args.max_steps is not None:
+        steps = min(steps, args.max_steps)
+    warmup = warmup_steps(args, steps)
     validation = []
     for name, _ in parts:
         try:
-            validation.append(ParquetSplit(args.data_root, name, "validation"))
-        except FileNotFoundError:
-            emit(
-                "warning",
-                message=f"{name} has no validation split; skipped in evaluations",
+            validation.append(
+                ParquetSplit(args.data_root, name, "validation", columns=columns)
             )
-    trainer = Trainer(args, train_encoder=args.encoder_lora)
+        except FileNotFoundError:
+            if main:
+                emit(
+                    "warning",
+                    message=f"{name} has no validation split; skipped in evaluations",
+                )
+    store, store_identity = None, None
+    if pooled:
+        store = vector_store.VectorStore(args.vector_store)
+        used = [*splits, *validation]
+        # VectorStore refuses splits built with another tokenizer kind; when
+        # the encoder directory is present its tokenizer.model must match too.
+        store_identity = store.identity([(s.config, s.split) for s in used])
+        model = Path(args.encoder) / vector_store.TOKENIZER_FILE
+        if model.exists() and (
+            store_identity["tokenizer"]["sha256"] != vector_store.sha256_file(model)
+        ):
+            raise ValueError(
+                f"the vector store was built with another tokenizer.model than {model}"
+            )
+        for split in used:
+            if len(store.split(split.config, split.split)) != len(split):
+                raise ValueError(
+                    f"{split.config}/{split.split}: the vector store's row count"
+                    " differs from the parquet split"
+                )
+    trainer = Trainer(args, train_encoder=args.encoder_lora, device=device, store=store)
     protocol = build_protocol(
         args,
         parts,
@@ -2342,7 +3503,12 @@ def train(args):
         total_examples,
         steps,
         {
-            "encoder": model_identity(args.encoder),
+            "encoder": {
+                "source": "pooled vector store",
+                "weights_sha256": store_identity["encoder_weights_sha256"],
+            }
+            if pooled
+            else model_identity(args.encoder),
             "decoder": model_identity(args.decoder),
             "layout": trainer.layout,
             "targets": trainer.targets,
@@ -2355,13 +3521,20 @@ def train(args):
                 "torch": str(torch.__version__),
                 "transformers": str(transformers.__version__),
             },
+            "reader_config": trainer.reader_config,
+            "world_size": distributed.world,
+            "device_type": device.type,
+            "vector_store": store_identity,
+            "epoch_examples": order.size,
+            "upstream_recipe": upstream_recipe(args.upstream_source, args.recipe),
         },
     )
     script_change = None
     if args.resume:
         previous = json.loads((args.output / "protocol.json").read_text())
         protocol, script_change = resume_protocol(previous, protocol)
-    save_json(args.output / "protocol.json", protocol)
+    if main:
+        save_json(args.output / "protocol.json", protocol)
     decoder = trainer.models["decoder"]
     decoder.gradient_checkpointing_enable(
         gradient_checkpointing_kwargs={"use_reentrant": False}
@@ -2377,8 +3550,9 @@ def train(args):
         protocol["init_source"] = source
         if trainer.stream_type is not None:
             protocol["init_new_tensors"] = new_tensors
-        save_json(args.output / "protocol.json", protocol)
-        emit("init", source=source, path=str(args.init), new_tensors=new_tensors)
+        if main:
+            save_json(args.output / "protocol.json", protocol)
+            emit("init", source=source, path=str(args.init), new_tensors=new_tensors)
     reader, copy_head = trainer.reader, trainer.copy_head
     projection = list(reader.memory_projection.parameters())
     projection_ids = {id(p) for p in projection}
@@ -2389,8 +3563,11 @@ def train(args):
             "name": "reader_body",
         },
         {"params": projection, "lr": args.lr, "name": "projection"},
-        {"params": list(copy_head.parameters()), "lr": args.lr, "name": "copy_head"},
     ]
+    if args.copy_slots:  # a pooled reader has no copy slots and no copy head
+        groups.append(
+            {"params": list(copy_head.parameters()), "lr": args.lr, "name": "copy_head"}
+        )
     stream_type = trainer.stream_type
     if stream_type is not None:
         groups.append(
@@ -2415,7 +3592,7 @@ def train(args):
     base_lr = {g["name"]: g["lr"] for g in groups}
     optimizer = torch.optim.AdamW(groups, weight_decay=0.01)
     trainable = [p for g in optimizer.param_groups for p in g["params"]]
-    frozen = frozen_versions(trainer.models["text_model"], decoder)
+    frozen = frozen_versions(*trainer.frozen_models())
     result_path = args.output / "result.json"
     result = {
         "schema": SCHEMA,
@@ -2428,6 +3605,8 @@ def train(args):
         "evaluations": [],
         "skipped_examples": 0,
         "cursor": 0,
+        "epoch_checkpoints": [],
+        "protected_checkpoints": [],
     }
     start_step = 0
     if args.resume:
@@ -2442,96 +3621,197 @@ def train(args):
             stream_type.load_state_dict(state["stream_type"], strict=True)
         optimizer.load_state_dict(state["optimizer"])
         torch.set_rng_state(state["cpu_rng"])
-        torch.cuda.set_rng_state_all(state["cuda_rng"])
+        # Neither RNG reaches the training math (dropout masks are seeded per
+        # example), so a resume on another device count skips the CUDA state.
+        cuda_rng = state.get("cuda_rng")
+        if device.type == "cuda" and isinstance(cuda_rng, torch.Tensor):
+            torch.cuda.set_rng_state(cuda_rng, device)
         result, start_step = state["result"], int(state["step"])
         result["completed"] = False
+        result.pop("stopped", None)
+        result.setdefault("epoch_checkpoints", [])
+        result.setdefault("protected_checkpoints", [])
         base_lr["projection"] = args.lr * result.get("memory_scale_factor", 1.0)
+        result.setdefault("resumes", []).append(
+            {
+                "step": start_step,
+                "world_size": distributed.world,
+                "per_rank_micro_batch": args.batch,
+                "per_rank_accumulation": args.accum,
+            }
+        )
         if script_change is not None:
             # protocol.json keeps the digest of the script that started the run.
             result.setdefault("script_resumes", []).append(
                 {"step": start_step, "script_sha256": script_change}
             )
-    save_json(result_path, result)
+    if main:
+        save_json(result_path, result)
+    keeper = CheckpointKeeper(
+        args.output, args.keep_checkpoints, result["protected_checkpoints"]
+    )
     cursor = {"value": int(result["cursor"])}
+    planned = {}  # epoch position -> (row, example) built while planning a step
 
-    def next_rows(count):
-        """``count`` rows from the epoch order at the cursor, skipping rows
-        whose prompt does not fit; -> ``(rows, examples)``."""
-        rows, examples = [], []
-        while len(rows) < count and cursor["value"] < total_examples:
-            index = cursor["value"]
-            cursor["value"] += 1
-            row = splits[int(labels[index])].row(int(rows_order[index]))
-            example = trainer.decoder_batch([row])[0]
-            if example is None:
-                result["skipped_examples"] += 1
-                continue
-            rows.append(row)
-            examples.append(example)
-        if not rows:
-            raise RuntimeError("the epoch order is exhausted")
-        return rows, examples
+    def fits(position):
+        row = order.row(position)
+        if trainer.surely_fits(row):
+            return True
+        example = trainer.decoder_batch([row])[0]
+        planned[position] = (row, example)
+        return example is not None
 
-    def evaluate(step):
+    def example_of(position):
+        if position in planned:
+            return planned[position]
+        row = order.row(position)
+        example = trainer.decoder_batch([row])[0]
+        if example is None:
+            raise RuntimeError("a planned example does not fit the decoder budget")
+        return row, example
+
+    stop = StopRequest()
+
+    def stop_agreed():
+        """All ranks learn together whether any rank got SIGTERM (one tiny
+        all-reduce; every rank calls this the same number of times)."""
+        flag = torch.tensor(
+            [float(stop.requested is not None)], dtype=torch.float64, device=device
+        )
+        distributed.all_reduce(flag, "max")
+        return bool(flag.item() > 0)
+
+    def evaluate(step, interruptible=False):
         started = time.monotonic()
-        report = validation_loss(trainer, validation, args.batch, args.validation_slice)
+        report = validation_loss(
+            trainer,
+            validation,
+            args.batch,
+            args.validation_slice,
+            distributed,
+            should_stop=stop_agreed if interruptible else None,
+        )
         evaluation = {
             "step": step,
             "cursor": cursor["value"],
+            "epoch": round(cursor["value"] / order.size, 4),
             "validation": report,
             "seconds": round(time.monotonic() - started, 1),
         }
         result["evaluations"].append(evaluation)
-        save_json(result_path, result)
-        emit("evaluation", **evaluation)
+        result.pop("pending_evaluation", None)
+        if main:
+            save_json(result_path, result)
+            emit("evaluation", **evaluation)
         assert_frozen(frozen)
 
-    def checkpoint(step):
-        assert_frozen(frozen)
-        result["cursor"] = cursor["value"]
-        atomic_checkpoint(
-            args.output / "resume.pt",
-            {
-                "step": step,
-                "reader": {k: v.detach().cpu() for k, v in reader.state_dict().items()},
-                "copy_head": copy_head_state(copy_head),
-                "adapters": adapter_state(trainer.models["adapters"])
-                if args.encoder_lora
-                else None,
-                **(
-                    {
-                        "stream_type": {
-                            k: v.detach().cpu()
-                            for k, v in stream_type.state_dict().items()
-                        }
+    def state_of(step):
+        return {
+            "step": step,
+            "reader": {k: v.detach().cpu() for k, v in reader.state_dict().items()},
+            "copy_head": copy_head_state(copy_head),
+            "adapters": adapter_state(trainer.models["adapters"])
+            if args.encoder_lora
+            else None,
+            **(
+                {
+                    "stream_type": {
+                        k: v.detach().cpu() for k, v in stream_type.state_dict().items()
                     }
-                    if stream_type is not None
-                    else {}
-                ),
-                "optimizer": optimizer.state_dict(),
-                "cpu_rng": torch.get_rng_state(),
-                "cuda_rng": torch.cuda.get_rng_state_all(),
-                "result": result,
-            },
-        )
-        save_json(result_path, result)
-        emit(
-            "checkpoint",
-            step=step,
-            cursor=cursor["value"],
-            path=str(args.output / "resume.pt"),
-        )
+                }
+                if stream_type is not None
+                else {}
+            ),
+            "optimizer": optimizer.state_dict(),
+            "cpu_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state(device)
+            if device.type == "cuda"
+            else None,
+            "result": result,
+        }
 
-    emit(
-        "start",
-        steps=steps,
-        total_examples=total_examples,
-        effective_batch=effective,
-        start_step=start_step,
-        cursor=cursor["value"],
-        recipe=args.recipe,
-        datasets=protocol["datasets"],
+    def checkpoint(step, protect=False):
+        assert_frozen(frozen)
+        assert_same_parameters(trainer.trainable_modules(), distributed)
+        result["cursor"] = cursor["value"]
+        if protect and step not in result["protected_checkpoints"]:
+            result["protected_checkpoints"].append(step)
+        if main:
+            path = keeper.save(step, state_of(step), protect)
+            result["retained_checkpoints"] = keeper.prune()
+            save_json(result_path, result)
+            emit(
+                "checkpoint",
+                step=step,
+                cursor=cursor["value"],
+                path=str(path),
+                retained=result["retained_checkpoints"],
+            )
+        distributed.barrier()
+
+    def epoch_checkpoint(epoch, step):
+        """``epoch-NN/``: the reader after epoch ``epoch`` (0-based, upstream
+        naming) as a candidate directory."""
+        directory = args.output / f"epoch-{epoch:02d}"
+        entry = {
+            "epoch": epoch,
+            "step": step,
+            "cursor": cursor["value"],
+            "directory": directory.name,
+        }
+        if main:
+            directory.mkdir(parents=True, exist_ok=True)
+            save_json(directory / "protocol.json", {**protocol, "epoch": epoch})
+            write_candidate(
+                directory,
+                reader,
+                trainer.models["adapters"],
+                copy_head,
+                args.memory_slots,
+                args.copy_slots,
+                args.encoder_lora,
+                stream_type,
+                args.reader_streams,
+                extra={"epoch": epoch, "step": step, "run": str(args.output)},
+            )
+            emit("epoch-checkpoint", **entry)
+        result["epoch_checkpoints"].append(entry)
+        if step not in result["protected_checkpoints"]:
+            result["protected_checkpoints"].append(step)
+        keeper.protected.add(int(step))
+        distributed.barrier()
+
+    if main:
+        emit(
+            "start",
+            steps=steps,
+            epochs=args.epochs,
+            epoch_examples=order.size,
+            total_examples=total_examples,
+            effective_batch=effective,
+            warmup_steps=warmup,
+            world_size=distributed.world,
+            per_rank_micro_batch=args.batch,
+            per_rank_accumulation=args.accum,
+            device=str(device),
+            start_step=start_step,
+            cursor=cursor["value"],
+            recipe=args.recipe,
+            datasets=protocol["datasets"],
+        )
+    stats_keys = (
+        "ce_sum",
+        "pointer",
+        "gate",
+        "gate_mean",
+        "copyable_cases",
+        "examples",
+        "answer_tokens",
+        "decoder_tokens",
+        "encoder_tokens",
+        "key_rows",
     )
+    last_step, saved, evaluated = start_step, start_step, start_step
     try:
         if (
             not args.resume
@@ -2539,107 +3819,238 @@ def train(args):
             and args.memory_scale_init == "lexical-target"
         ):
             # Fold the scaled token-embedding norm into the fresh projection so
-            # the soft rows start at the decoder's own input scale.
+            # the soft rows start at the decoder's own input scale (from the
+            # first MEMORY_SCALE_PEEK epoch rows on every rank; rank 0's
+            # factor is broadcast).
             trainer.modes(False)
-            peek = [
-                splits[int(labels[i])].row(int(rows_order[i]))
-                for i in range(min(args.batch, total_examples))
-            ]
+            peek = [order.row(i) for i in range(min(MEMORY_SCALE_PEEK, order.size))]
             with torch.no_grad():
                 encoded = trainer.encoder.encode(peek, False)
                 memories = trainer.reader_memories(encoded)
                 examples = [e for e in trainer.decoder_batch(peek) if e is not None]
                 ids, mask, *_ = collate_decoder(examples, trainer.pad_id)
-                rows_e = trainer.text.embed_tokens(ids.cuda())[
-                    mask.cuda().bool()
+                rows_e = trainer.text.embed_tokens(ids.to(device))[
+                    mask.to(device).bool()
                 ].float()
                 target_norm = float(rows_e.norm(dim=-1).mean())
-            result["memory_scale_factor"] = rescale_memory_projection(
-                reader, list(memories), target_norm
+            factor = rescale_memory_projection(reader, list(memories), target_norm)
+            shared = torch.tensor(
+                [factor, target_norm], dtype=torch.float64, device=device
             )
+            distributed.broadcast(shared)
+            factor, target_norm = shared.tolist()
+            result["memory_scale_factor"] = factor
             result["memory_scale_target_norm"] = target_norm
-            base_lr["projection"] = args.lr * result["memory_scale_factor"]
-            emit(
-                "memory-scale-init",
-                factor=result["memory_scale_factor"],
-                target_norm=target_norm,
-            )
+            base_lr["projection"] = args.lr * factor
+            if main:
+                emit("memory-scale-init", factor=factor, target_norm=target_norm)
             del memories, encoded
+        broadcast_modules(trainer.trainable_modules(), distributed)
+        assert_same_parameters(trainer.trainable_modules(), distributed)
         if not args.resume and not args.skip_initial_eval:
             evaluate(0)
-        for step in range(start_step, steps):
-            trainer.modes(True)
-            optimizer.zero_grad(set_to_none=True)
-            scale = lr_scale(step, steps, args.warmup_steps)
-            for group in optimizer.param_groups:
-                group["lr"] = base_lr[group["name"]] * scale
-            started = time.monotonic()
-            totals = collections.defaultdict(float)
-            counts = collections.defaultdict(int)
-            inputs = []
-            for _ in range(args.accum):
-                rows, examples = next_rows(args.batch)
-                losses = trainer.losses(rows, examples, True)
-                loss = losses["ce"]
-                if args.copy_slots:
-                    loss = (
-                        loss
-                        + args.copy_pointer_weight * losses["pointer"]
-                        + args.copy_gate_weight * losses["gate"]
-                    )
-                if not torch.isfinite(loss):
-                    raise RuntimeError("nonfinite training loss")
-                (loss / args.accum).backward()
-                totals["loss"] += float(loss.detach()) / args.accum
-                totals["ce"] += float(losses["ce"].detach()) / args.accum
-                if args.copy_slots:
-                    totals["pointer"] += float(losses["pointer"].detach()) / args.accum
-                    totals["gate"] += float(losses["gate"].detach()) / args.accum
-                    totals["gate_mean"] += losses["gate_mean"] / args.accum
-                    counts["copyable_cases"] += losses["copyable_cases"]
-                counts["examples"] += len(rows)
-                counts["answer_tokens"] += losses["answer_tokens"]
-                counts["decoder_tokens"] += losses["decoder_tokens"]
-                counts["encoder_tokens"] += losses["encoder_tokens"]
-                inputs.extend(losses["stats"])
-                del losses, loss
-            reader_grad = (
-                sum(
-                    float(p.grad.float().square().sum())
-                    for p in reader.parameters()
-                    if p.grad is not None
+        with stop:
+            if result.get("pending_evaluation") is not None:
+                # A SIGTERM interrupted this evaluation before the last save.
+                evaluate(int(result["pending_evaluation"]), interruptible=True)
+            step = start_step
+            while step < steps and cursor["value"] < total_examples:
+                trainer.modes(True)
+                optimizer.zero_grad(set_to_none=True)
+                scale = lr_scale(step, steps, warmup)
+                for group in optimizer.param_groups:
+                    group["lr"] = base_lr[group["name"]] * scale
+                started = time.monotonic()
+                planned.clear()
+                before = cursor["value"]
+                positions, next_cursor, skipped = plan_step(
+                    before, order.epoch_end(before), effective, fits
                 )
-                ** 0.5
-            )
-            if not math.isfinite(reader_grad) or reader_grad == 0:
-                raise RuntimeError("missing or nonfinite reader gradient")
-            assert_frozen(frozen)
-            norm = float(
-                torch.nn.utils.clip_grad_norm_(trainable, 1.0, error_if_nonfinite=True)
-            )
-            optimizer.step()
-            torch.cuda.synchronize()
-            row = {
-                "step": step + 1,
-                **{k: round(v, 5) for k, v in totals.items()},
-                **dict(counts),
-                "grad_norm": round(norm, 4),
-                "reader_grad": round(reader_grad, 4),
-                "lr_scale": round(scale, 5),
-                "cursor": cursor["value"],
-                "skipped": result["skipped_examples"],
-                "seconds": round(time.monotonic() - started, 3),
-                "max_memory_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2),
-            }
-            if options_active(args):
-                row.update(memory_input_summary(inputs, compact=True))
-            result["history"].append(row)
-            emit("step", **row)
-            done = step + 1 == steps
-            if (step + 1) % args.eval_every == 0 or done:
-                evaluate(step + 1)
-            if (step + 1) % args.save_every == 0 or done:
-                checkpoint(step + 1)
+                if not positions:
+                    # Only unusable rows were left in this epoch.
+                    cursor["value"] = next_cursor
+                    result["skipped_examples"] += skipped
+                    if next_cursor % order.size == 0:
+                        epoch_checkpoint(next_cursor // order.size - 1, last_step)
+                        checkpoint(last_step, protect=True)
+                        saved = last_step
+                    continue
+                slices = rank_slice(
+                    len(positions),
+                    args.batch,
+                    args.accum,
+                    distributed.world,
+                    distributed.rank,
+                )
+                batches = []
+                for first, end in slices:
+                    chunk = positions[first:end]
+                    pairs = [example_of(p) for p in chunk]
+                    batches.append(
+                        (chunk, [r for r, _ in pairs], [e for _, e in pairs])
+                    )
+                tokens = torch.tensor(
+                    [float(sum(labeled_tokens(e) for _, _, ex in batches for e in ex))],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                distributed.all_reduce(tokens)
+                global_tokens = float(tokens.item())
+                if global_tokens <= 0:
+                    raise RuntimeError("the global step has no labeled tokens")
+                local = dict.fromkeys(stats_keys, 0.0)
+                inputs = []
+                for slot in range(args.accum):
+                    # Every rank checks before every micro-batch slot (also the
+                    # empty ones of a short final step): a SIGTERM abandons
+                    # the step in progress and saves the last completed one.
+                    if stop_agreed():
+                        optimizer.zero_grad(set_to_none=True)
+                        raise Preempted("SIGTERM")
+                    if slot >= len(batches):
+                        continue
+                    chunk, rows, examples = batches[slot]
+                    losses = trainer.losses(rows, examples, True, positions=chunk)
+                    if losses["answer_tokens"] != sum(
+                        labeled_tokens(e) for e in examples
+                    ):
+                        raise RuntimeError("labeled-token count differs from the plan")
+                    loss = losses["ce_sum"] / global_tokens
+                    weight = len(chunk) / len(positions)
+                    if args.copy_slots:
+                        loss = loss + weight * (
+                            args.copy_pointer_weight * losses["pointer"]
+                            + args.copy_gate_weight * losses["gate"]
+                        )
+                        local["pointer"] += weight * float(losses["pointer"].detach())
+                        local["gate"] += weight * float(losses["gate"].detach())
+                        local["gate_mean"] += weight * losses["gate_mean"]
+                        local["copyable_cases"] += losses["copyable_cases"]
+                    if not torch.isfinite(loss):
+                        raise RuntimeError("nonfinite training loss")
+                    loss.backward()
+                    local["ce_sum"] += float(losses["ce_sum"].detach())
+                    local["examples"] += len(rows)
+                    for key in (
+                        "answer_tokens",
+                        "decoder_tokens",
+                        "encoder_tokens",
+                        "key_rows",
+                    ):
+                        local[key] += losses[key]
+                    inputs.extend(losses["stats"])
+                    del losses, loss
+                all_reduce_gradients(trainable, distributed)
+                totals = torch.tensor(
+                    [local[k] for k in stats_keys], dtype=torch.float64, device=device
+                )
+                distributed.all_reduce(totals)
+                totals = dict(zip(stats_keys, totals.tolist()))
+                reader_grad = (
+                    sum(
+                        float(p.grad.float().square().sum())
+                        for p in reader.parameters()
+                        if p.grad is not None
+                    )
+                    ** 0.5
+                )
+                if not math.isfinite(reader_grad) or reader_grad == 0:
+                    raise RuntimeError("missing or nonfinite reader gradient")
+                assert_frozen(frozen)
+                norm = float(
+                    torch.nn.utils.clip_grad_norm_(
+                        trainable, 1.0, error_if_nonfinite=True
+                    )
+                )
+                optimizer.step()
+                synchronize(device)
+                cursor["value"] = next_cursor
+                result["skipped_examples"] += skipped
+                flags = torch.tensor(
+                    [float(stop.requested is not None), max_memory_gib(device)],
+                    dtype=torch.float64,
+                    device=device,
+                )
+                distributed.all_reduce(flags, "max")
+                stopping, peak = bool(flags[0].item() > 0), float(flags[1].item())
+                seconds = time.monotonic() - started
+                ce = totals["ce_sum"] / global_tokens
+                loss_value = ce
+                if args.copy_slots:
+                    loss_value += (
+                        args.copy_pointer_weight * totals["pointer"]
+                        + args.copy_gate_weight * totals["gate"]
+                    )
+                step += 1
+                last_step = step
+                row = {
+                    "step": step,
+                    "epoch": before // order.size,
+                    "loss": round(loss_value, 6),
+                    "ce": round(ce, 6),
+                    **(
+                        {
+                            "pointer": round(totals["pointer"], 5),
+                            "gate": round(totals["gate"], 5),
+                            "gate_mean": round(totals["gate_mean"], 5),
+                            "copyable_cases": int(totals["copyable_cases"]),
+                        }
+                        if args.copy_slots
+                        else {}
+                    ),
+                    "examples": int(totals["examples"]),
+                    "answer_tokens": int(totals["answer_tokens"]),
+                    "decoder_tokens": int(totals["decoder_tokens"]),
+                    "encoder_tokens": int(totals["encoder_tokens"]),
+                    "key_rows": int(totals["key_rows"]),
+                    "grad_norm": round(norm, 4),
+                    "reader_grad": round(reader_grad, 4),
+                    "lr_scale": round(scale, 5),
+                    "cursor": cursor["value"],
+                    "skipped": result["skipped_examples"],
+                    "seconds": round(seconds, 3),
+                    "examples_per_second": round(totals["examples"] / seconds, 2),
+                    "decoder_tokens_per_second": round(
+                        totals["decoder_tokens"] / seconds, 1
+                    ),
+                    "max_memory_gib": peak,
+                }
+                if options_active(args):
+                    row.update(input_summary(inputs, distributed))
+                result["history"].append(row)
+                if main:
+                    emit("step", **row)
+                done = step == steps or cursor["value"] >= total_examples
+                epoch_done = cursor["value"] % order.size == 0
+                if epoch_done:
+                    epoch_checkpoint(cursor["value"] // order.size - 1, step)
+                wants_eval = (
+                    (args.eval_every and step % args.eval_every == 0)
+                    or crossed_fraction(
+                        before, cursor["value"], order.size, args.eval_every_epochs
+                    )
+                    or done
+                )
+                if wants_eval:
+                    # Recorded first: a SIGTERM now or during the evaluation
+                    # leaves it pending, and the resumed run runs it first.
+                    result["pending_evaluation"] = step
+                if stopping:
+                    raise Preempted("SIGTERM")
+                if wants_eval:
+                    evaluate(step, interruptible=True)
+                    evaluated = step
+                if (
+                    (args.save_every and step % args.save_every == 0)
+                    or done
+                    or epoch_done
+                ):
+                    checkpoint(step, protect=epoch_done or done)
+                    saved = step
+        if last_step > evaluated and result.get("pending_evaluation") is None:
+            evaluate(last_step)
+        if last_step > saved:
+            checkpoint(last_step, protect=True)
         result["completed"] = True
         result["frozen_base_versions_unchanged"] = True
         result["selection"] = {
@@ -2651,24 +4062,48 @@ def train(args):
                 chunk_calls=trainer.encoder.chunk_calls,
                 chunks_dropped=trainer.encoder.chunks_dropped,
             )
-        result["candidate"] = write_candidate(
-            args.output,
-            reader,
-            trainer.models["adapters"],
-            copy_head,
-            args.memory_slots,
-            args.copy_slots,
-            args.encoder_lora,
-            stream_type,
-        )
-        save_json(result_path, result)
-        emit("completed", steps=steps, cursor=cursor["value"], output=str(args.output))
+        if main:
+            result["candidate"] = write_candidate(
+                args.output,
+                reader,
+                trainer.models["adapters"],
+                copy_head,
+                args.memory_slots,
+                args.copy_slots,
+                args.encoder_lora,
+                stream_type,
+                args.reader_streams,
+            )
+            save_json(result_path, result)
+            emit(
+                "completed",
+                steps=last_step,
+                cursor=cursor["value"],
+                output=str(args.output),
+            )
+        distributed.barrier()
+    except Preempted as stopped:
+        # The step in progress (if any) was abandoned before its optimizer
+        # step: save the last completed step, then exit for a requeue.
+        if last_step > saved or result.get("pending_evaluation") is not None:
+            checkpoint(last_step, protect=last_step in result["protected_checkpoints"])
+        result["stopped"] = {
+            "signal": str(stopped),
+            "step": last_step,
+            "cursor": cursor["value"],
+            "pending_evaluation": result.get("pending_evaluation"),
+        }
+        if main:
+            save_json(result_path, result)
+            emit("preempted", **result["stopped"], path=str(args.output / "resume.pt"))
+        raise SystemExit(PREEMPTED_EXIT) from None
     except BaseException as exc:
         result["error"] = {"type": type(exc).__name__, "message": str(exc)}
-        save_json(result_path, result)
+        if main:
+            save_json(result_path, result)
         raise
     finally:
-        trainer.models["taps"].close()
+        trainer.close()
 
 
 # ----------------------------------------------------------------------------
@@ -2687,11 +4122,16 @@ def load_for_inference(args):
             protocol = json.loads((directory / "protocol.json").read_text())
     else:
         protocol = None
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA required")
-    if gpu_compute_processes() and not args.allow_shared_gpu:
-        raise RuntimeError("GPU already occupied; refusing a competing run")
-    torch.backends.cuda.matmul.allow_tf32 = False
+    device_name = getattr(args, "device", None) or "cuda"
+    if device_name == "cuda":
+        if not torch.cuda.is_available():
+            raise RuntimeError("CUDA required (or pass --device cpu)")
+        if gpu_compute_processes() and not args.allow_shared_gpu:
+            raise RuntimeError("GPU already occupied; refusing a competing run")
+        torch.backends.cuda.matmul.allow_tf32 = False
+        device = torch.device("cuda", torch.cuda.current_device())
+    else:
+        device = torch.device("cpu")
     defaults = {
         "doc_tokens": 256,
         "max_docs": 16,
@@ -2709,15 +4149,24 @@ def load_for_inference(args):
     # part of the trained reader and always comes from the protocol.
     # The pooled stream reads the whole collection unless --max-chunks caps it
     # (the training cap is not inherited).
+    # Without a candidate ``--reader-streams`` picks the plumbing geometry.
     stored = protocol or {}
+    requested = getattr(args, "reader_streams", None)
     for key, default in {**LEGACY_OPTIONS, **OPTION_DEFAULTS}.items():
         if key == "max_chunks":
             continue
-        if key == "reader_streams" or getattr(args, key, None) is None:
+        if key == "reader_streams":
+            value = stored.get(key) if protocol is not None else requested
+            setattr(args, key, default if value is None else value)
+        elif getattr(args, key, None) is None:
             value = stored.get(key)
             setattr(args, key, default if value is None else value)
     args.max_chunks = getattr(args, "max_chunks", None)
     args.reader_dropout = 0.0  # inference: dropout is inactive in eval mode
+    pooled = args.reader_streams == "pooled"
+    if pooled:
+        args.chunking = "none"
+    store = vector_store.VectorStore(args.vector_store) if pooled else None
     if protocol is not None:
         args.lora_targets = ",".join(protocol["target_modules"])
         args.seed = int(protocol["seed"])
@@ -2727,6 +4176,8 @@ def load_for_inference(args):
             int(protocol["copy_slots"]),
             int(protocol["tap_layer"]),
             False,
+            device=device,
+            store=store,
         )
         source, _ = load_trained(
             args.candidate,
@@ -2737,7 +4188,18 @@ def load_for_inference(args):
         )
     else:
         args.seed = 23
-        trainer = Trainer(args, DEFAULT_MEMORY_SLOTS, 8, DEFAULT_TAP_LAYER, False)
+        slots, copy_slots = (
+            (POOLED_SLOTS, POOLED_COPY_SLOTS) if pooled else (DEFAULT_MEMORY_SLOTS, 8)
+        )
+        trainer = Trainer(
+            args,
+            slots,
+            copy_slots,
+            DEFAULT_TAP_LAYER,
+            False,
+            device=device,
+            store=store,
+        )
         source = "fresh-untrained-reader"
     trainer.modes(False)
     return trainer, protocol, source
@@ -2900,7 +4362,7 @@ def evaluate_candidate(args):
             )
             save_json(args.output / "result.json", report)
     finally:
-        trainer.models["taps"].close()
+        trainer.close()
     return report
 
 
@@ -2952,7 +4414,483 @@ def probe(args):
             save_json(args.output, report)
         return report
     finally:
-        trainer.models["taps"].close()
+        trainer.close()
+
+
+# ----------------------------------------------------------------------------
+# pooled vector store, reference vectors and run comparison commands
+
+# Default reference sources: several configs, short to long documents.
+REFERENCE_SOURCES = (
+    ("enwiki", "validation"),
+    ("squad_v2", "validation"),
+    ("cnn_dailymail", "validation"),
+    ("msmarco", "validation"),
+    ("pwc", "validation"),
+    ("triviaqa", "test"),
+    ("narrativeqa", "test"),
+    ("factkg", "test"),
+    ("pmv2", "test"),
+    ("pv4", "test"),
+    ("lamp4", "test"),
+    ("coqa", "validation"),
+)
+# Scanned for documents over 12,000 characters: the one Memorilla-Data
+# document over Antfly's 8192-token limit (enwiki train row 1,175,920:
+# 15,699 characters, 15,418 tokens) and the longest document (narrativeqa
+# train, 170,296 characters but only 5,762 tokens).
+REFERENCE_OVERLONG_SOURCES = (("narrativeqa", "train"), ("enwiki", "train"))
+# Training examples per stage for time projections (Memorilla-Data counts):
+# stage1 = enwiki train; stage2-replay = the ten Stage 2 train splits plus
+# 200,000 enwiki rows; stage3 = 5 epochs x (the eight benchmark train splits,
+# 314,941 rows, + 35,000 enwiki replay rows); personalization = PV4 + PMv2
+# train x 5 epochs.
+STAGE_EXAMPLES = {
+    "stage1": 1_979_809,
+    "stage2-replay": 1_543_993,
+    "stage3": 1_749_705,
+    "personalization": 167_895,
+}
+
+
+def parse_split_list(spec):
+    """``"enwiki/train,squad_v2/validation"`` -> ``[("enwiki", "train"), ...]``."""
+    pairs = []
+    for item in str(spec).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        config, _, split = item.partition("/")
+        if not config or not split:
+            raise ValueError(f"expected config/split, got {item!r}")
+        pairs.append((config, split))
+    return pairs
+
+
+def store_targets(root, recipes="all", splits=None):
+    """Splits the store must hold -> ``(present targets, absent splits)``:
+    explicit ``splits`` or the union of ``STORE_RECIPES`` entries (``all`` =
+    every recipe), restricted to the complete splits under ``root``."""
+    available = set(vector_store.available_splits(root))
+    if splits:
+        wanted = set(parse_split_list(splits))
+    else:
+        names = list(STORE_RECIPES) if recipes == "all" else recipes.split(",")
+        unknown = [n for n in names if n not in STORE_RECIPES]
+        if unknown:
+            raise ValueError(
+                f"unknown store recipes {unknown}; use {list(STORE_RECIPES)}"
+            )
+        wanted = {
+            (config, split)
+            for name in names
+            for config, split_names in STORE_RECIPES[name].items()
+            for split in split_names
+        }
+    return sorted(wanted & available), sorted(wanted - available)
+
+
+def precompute(args):
+    targets, absent = store_targets(args.data_root, args.recipes, args.splits)
+    rank, _, _ = vector_store.launch_environment()
+    if rank == 0:
+        emit(
+            "store-targets",
+            targets=[f"{c}/{s}" for c, s in targets],
+            absent=[f"{c}/{s}" for c, s in absent],
+        )
+    if args.plan_only:
+        if rank == 0:
+            return vector_store.plan_report(
+                args.data_root, targets, count_docs=args.count_documents, log=emit
+            )
+        return None
+    return vector_store.run_precompute(args, targets, log=emit)
+
+
+def verify_store(args):
+    targets, _ = store_targets(args.data_root, args.recipes, args.splits)
+    model = Path(args.encoder) / vector_store.TOKENIZER_FILE
+    expected = vector_store.sha256_file(model) if model.exists() else None
+    return vector_store.verify_targets(
+        args.vector_store, targets, log=emit, tokenizer_sha256=expected
+    )
+
+
+def reference_vectors(args):
+    if args.from_cases is not None:
+        # The same cases (e.g. the workstation's CPU set) on another device.
+        keep = ("kind", "config", "split", "row", "collection_id", "document_index")
+        cases = [
+            {
+                **{k: c[k] for k in keep},
+                "text": c["text"],
+                "length_bucket": c.get("length_bucket"),
+            }
+            for c in vector_store.read_cases(args.from_cases)
+        ]
+    else:
+        sources = parse_split_list(args.sources) if args.sources else REFERENCE_SOURCES
+        overlong = (
+            parse_split_list(args.overlong_sources)
+            if args.overlong_sources
+            else REFERENCE_OVERLONG_SOURCES
+        )
+        cases = vector_store.select_reference_cases(
+            args.data_root,
+            sources,
+            documents=args.documents,
+            questions=args.questions,
+            seed=args.seed,
+            overlong_sources=overlong,
+            overlong_chars=args.overlong_chars,
+        )
+    emit(
+        "reference-cases",
+        documents=sum(c["kind"] == "document" for c in cases),
+        questions=sum(c["kind"] == "question" for c in cases),
+    )
+    dtype = {"float32": torch.float32, "bfloat16": torch.bfloat16}[args.dtype]
+    embedder = vector_store.OfficialEmbedder.load(
+        args.encoder,
+        device=args.device,
+        dtype=dtype,
+        max_tokens=args.max_tokens,
+        overlong="truncate",
+    )
+    manifest = vector_store.write_reference(
+        embedder,
+        cases,
+        args.output,
+        vector_store.encoder_identity(args.encoder),
+        batch_tokens=args.batch_tokens,
+        log=emit,
+    )
+    emit(
+        "reference-written",
+        output=str(args.output),
+        **{k: manifest[k] for k in ("cases", "documents", "questions", "overlong")},
+        encoder_matches_pinned=manifest["encoder"]["matches_pinned_weights"],
+    )
+    return manifest
+
+
+def compare_vectors_command(args):
+    reference_dir = Path(args.reference)
+    cases = vector_store.read_cases(reference_dir)
+    reference = vector_store.read_vectors(reference_dir / "vectors.f32", len(cases))
+    reference_manifest = json.loads((reference_dir / "manifest.json").read_text())
+    reference_tokenizer = reference_manifest.get("tokenizer")
+    errors = {}
+    if args.store is not None:
+        # A store is SentencePiece-only; so must its reference be.
+        vector_store.check_tokenizer(reference_manifest, f"reference {reference_dir}")
+    elif (reference_tokenizer or {}).get("kind") != vector_store.TOKENIZER_KIND:
+        emit(
+            "warning",
+            message="the reference vectors were not tokenized the way Antfly"
+            " tokenizes (SentencePiece); expect differences on HTML and"
+            " whitespace runs",
+        )
+    if args.other is not None:
+        other, source = (
+            vector_store.read_vectors(args.other, len(cases)),
+            str(args.other),
+        )
+    elif args.store is not None:
+        other = vector_store.store_case_vectors(
+            vector_store.VectorStore(args.store), cases
+        )
+        source = f"vector store {args.store}"
+    elif args.antfly_url:
+        other, errors = vector_store.fetch_antfly(
+            args.antfly_url, args.model, cases, args.http_batch
+        )
+        source = f"{args.antfly_url} model {args.model}"
+    else:
+        raise SystemExit(
+            "pass --other FILE, --store DIR or --antfly-url URL --model NAME"
+        )
+    report = vector_store.compare_vectors(cases, reference, other, args.threshold)
+    report.update(
+        reference=str(reference_dir),
+        reference_manifest_sha256=vector_store.sha256_file(
+            reference_dir / "manifest.json"
+        ),
+        reference_tokenizer=reference_tokenizer,
+        other=source,
+        errors={str(k): v for k, v in errors.items()},
+    )
+    if args.output is not None:
+        args.output.mkdir(parents=True, exist_ok=True)
+        if args.other is None:
+            vector_store.write_array(args.output / "other-vectors.f32", other, "<f4")
+        save_json(args.output / "compare.json", report)
+    emit("compare", **{k: v for k, v in report.items() if k != "worst"})
+    for row in report["worst"]:
+        emit("worst", **row)
+    if not report["passed"]:
+        raise SystemExit(1)
+    return report
+
+
+def subset(args):
+    """Seeded small copies of the splits the recipes read (train rows per
+    config, evaluation rows per validation/test split) for throughput probes
+    and the GPU equivalence run."""
+    targets, _ = store_targets(args.data_root, args.recipes, args.splits)
+    specs = [
+        (config, split, args.train_rows if split == "train" else args.eval_rows)
+        for config, split in targets
+    ]
+    written = vector_store.write_subset(args.data_root, args.output, specs, args.seed)
+    for entry in written:
+        emit("subset", **entry)
+    save_json(
+        Path(args.output) / "subset.json",
+        {
+            "source": str(args.data_root),
+            "seed": args.seed,
+            "train_rows": args.train_rows,
+            "eval_rows": args.eval_rows,
+            "splits": written,
+        },
+    )
+    return written
+
+
+def run_state(directory):
+    """``(history, evaluations, trainable tensors)`` of a run directory (its
+    resume.pt; reader, copy head and stream-type tensors)."""
+    directory = Path(directory)
+    result = json.loads((directory / "result.json").read_text())
+    state = torch.load(directory / "resume.pt", map_location="cpu", weights_only=True)
+    tensors = {f"reader.{k}": v for k, v in state["reader"].items()}
+    for key in ("copy_head", "stream_type"):
+        for name, value in (state.get(key) or {}).items():
+            tensors[f"{key}.{name}"] = value
+    return result["history"], result["evaluations"], tensors, int(state["step"])
+
+
+def compare_runs(first, second, loss_tolerance=1e-3, weight_tolerance=1e-4):
+    """Training-equivalence report of two runs: per-step loss differences,
+    validation-loss differences and norm-relative reader weight differences
+    (overall ``||a - b|| / ||a||`` over every trainable tensor, plus the worst
+    single tensor)."""
+    history_a, evals_a, tensors_a, step_a = run_state(first)
+    history_b, evals_b, tensors_b, step_b = run_state(second)
+    if step_a != step_b or [r["step"] for r in history_a] != [
+        r["step"] for r in history_b
+    ]:
+        raise ValueError("the runs stopped at different steps")
+    if set(tensors_a) != set(tensors_b):
+        raise ValueError("the runs hold different trainable tensors")
+    losses = [
+        {
+            "step": a["step"],
+            "loss_a": a["loss"],
+            "loss_b": b["loss"],
+            "difference": abs(a["loss"] - b["loss"]),
+            "examples_a": a["examples"],
+            "examples_b": b["examples"],
+            "cursor_a": a["cursor"],
+            "cursor_b": b["cursor"],
+        }
+        for a, b in zip(history_a, history_b)
+    ]
+    validation = []
+    for a, b in zip(evals_a, evals_b):
+        for config in a["validation"]:
+            va, vb = a["validation"][config]["loss"], b["validation"][config]["loss"]
+            validation.append(
+                {
+                    "step": a["step"],
+                    "config": config,
+                    "a": va,
+                    "b": vb,
+                    "difference": abs(va - vb),
+                }
+            )
+    difference = reference = 0.0
+    per_tensor = {}
+    for name in sorted(tensors_a):
+        a, b = tensors_a[name].double(), tensors_b[name].double()
+        d, r = float((a - b).norm()), float(a.norm())
+        difference += d * d
+        reference += r * r
+        per_tensor[name] = d / r if r > 0 else d
+    relative = math.sqrt(difference) / max(math.sqrt(reference), 1e-30)
+    worst = max(per_tensor.items(), key=lambda item: item[1])
+    max_loss = max((row["difference"] for row in losses), default=0.0)
+    max_validation = max((row["difference"] for row in validation), default=0.0)
+    same_data = all(
+        r["examples_a"] == r["examples_b"] and r["cursor_a"] == r["cursor_b"]
+        for r in losses
+    )
+    return {
+        "first": str(first),
+        "second": str(second),
+        "steps": step_a,
+        "loss_tolerance": loss_tolerance,
+        "weight_tolerance": weight_tolerance,
+        "max_loss_difference": max_loss,
+        "max_validation_difference": max_validation,
+        "weight_relative_difference": relative,
+        "worst_tensor": {"name": worst[0], "relative_difference": worst[1]},
+        "same_examples_and_cursor": same_data,
+        "losses": losses,
+        "validation": validation,
+        "passed": bool(
+            same_data
+            and max_loss <= loss_tolerance
+            and max_validation <= loss_tolerance
+            and relative <= weight_tolerance
+        ),
+    }
+
+
+def compare_runs_command(args):
+    report = compare_runs(
+        args.first, args.second, args.loss_tolerance, args.weight_tolerance
+    )
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        save_json(args.output, report)
+    emit(
+        "compare-runs",
+        **{k: v for k, v in report.items() if k not in ("losses", "validation")},
+    )
+    if not report["passed"]:
+        raise SystemExit(1)
+    return report
+
+
+# Validation inside training: (evaluations, rows per evaluation). Stage 3
+# validates every quarter of 5 epochs on the five benchmark validation splits
+# plus enwiki (48,002 rows); personalization once per epoch on PV4 (1,755)
+# or PMv2 (2,059; the larger is used). Stages 1-2 validate 256 rows per
+# config, which is negligible.
+FULL_VALIDATION = {"stage3": (20, 48_002), "personalization": (5, 2_059)}
+# Encoder input of the full store with Antfly's SentencePiece ids: ~4.02 B
+# document tokens (prompt, BOS and EOS included; a seeded sample of 3,000
+# documents and 3,000 questions per split) + ~0.09 B question tokens
+# (phase0-local/token-estimate-sentencepiece.json; tokenizer.json: +0.09%).
+STORE_TOKENS_ESTIMATE = 4_100_000_000
+PRECOMPUTE_MOVE_HOURS = 12.0  # plan section 7: above this on 2 GPUs, use 8
+
+
+def precompute_projection(store, target_gpus):
+    """Full-precompute wall clock from a measured store's unit markers: the
+    encoder tokens per second of one GPU (each unit runs on one rank) times
+    the store's estimated tokens, and the plan's 2-GPU/8-GPU rule."""
+    tokens = seconds = units = 0
+    for marker in Path(store).glob("*/*/units/u*.json"):
+        data = json.loads(marker.read_text())
+        tokens += data["document_tokens"] + data["question_tokens"]
+        seconds += data["seconds"]
+        units += 1
+    if not units or seconds <= 0:
+        raise ValueError(f"no completed units under {store}")
+    rate = tokens / seconds
+    hours = {
+        str(g): round(STORE_TOKENS_ESTIMATE / (rate * g) / 3600, 2) for g in target_gpus
+    }
+    two = STORE_TOKENS_ESTIMATE / (rate * 2) / 3600
+    return {
+        "units_measured": units,
+        "tokens_measured": tokens,
+        "tokens_per_second_per_gpu": round(rate, 1),
+        "store_tokens_estimate": STORE_TOKENS_ESTIMATE,
+        "hours": hours,
+        "hours_on_2_gpus": round(two, 2),
+        "rule": f"run on the 2-GPU VM unless it takes over {PRECOMPUTE_MOVE_HOURS} h there",
+        "run_on": "2-GPU VM" if two <= PRECOMPUTE_MOVE_HOURS else "8-GPU node",
+    }
+
+
+def project_time(args):
+    """Per-GPU throughput of measured runs -> wall-clock projections of the
+    stages at ``--target-gpus`` (linear data-parallel scaling; the first
+    ``--skip-steps`` steps are warm-up and excluded)."""
+    examples = dict(STAGE_EXAMPLES)
+    for item in args.examples or []:
+        name, _, value = item.partition("=")
+        examples[name] = int(value)
+    projections, measured = [], []
+    for item in args.run or []:
+        name, _, directory = item.partition("=")
+        if name not in examples:
+            raise ValueError(f"unknown stage {name!r}; known: {sorted(examples)}")
+        directory = Path(directory)
+        result = json.loads((directory / "result.json").read_text())
+        protocol = json.loads((directory / "protocol.json").read_text())
+        world = int(protocol.get("distributed", {}).get("world_size", 1))
+        rows = result["history"][args.skip_steps :]
+        if not rows:
+            raise ValueError(f"{directory} has no steps after the warm-up")
+        seconds = sum(r["seconds"] for r in rows)
+        count = sum(r["examples"] for r in rows)
+        per_gpu = count / seconds / world
+        entry = {
+            "stage": name,
+            "run": str(directory),
+            "world_size": world,
+            "per_rank_micro_batch": protocol.get("distributed", {}).get(
+                "per_rank_micro_batch", protocol.get("batch")
+            ),
+            "steps_measured": len(rows),
+            "seconds_per_step": round(seconds / len(rows), 3),
+            "examples_per_second_per_gpu": round(per_gpu, 3),
+            "max_memory_gib": max(r.get("max_memory_gib", 0) for r in rows),
+        }
+        # Training-time validation (Stage 3: 20 evaluations of every
+        # validation row; personalization: 5): GPU seconds per validated row
+        # from the run's last evaluation, scaled to the full splits.
+        validation_hours = 0.0
+        evaluations = result.get("evaluations") or []
+        if name in FULL_VALIDATION and evaluations:
+            last = evaluations[-1]
+            rows_done = sum(v["examples"] for v in last["validation"].values())
+            if rows_done:
+                per_row = last["seconds"] * world / rows_done
+                count, rows = FULL_VALIDATION[name]
+                validation_hours = count * rows * per_row / 3600
+                entry["validation_gpu_seconds_per_row"] = round(per_row, 4)
+        measured.append(entry)
+        for gpus in args.target_gpus:
+            hours = examples[name] / (per_gpu * gpus) / 3600
+            projections.append(
+                {
+                    "stage": name,
+                    "gpus": gpus,
+                    "examples": examples[name],
+                    "hours": round(hours + validation_hours / gpus, 2),
+                    "training_hours": round(hours, 2),
+                    "validation_hours": round(validation_hours / gpus, 2),
+                    "gpu_hours": round(hours * gpus + validation_hours, 1),
+                }
+            )
+    report = {"measured": measured, "projections": projections, "scaling": "linear"}
+    if getattr(args, "precompute_store", None) is not None:
+        report["precompute"] = precompute_projection(
+            args.precompute_store, args.target_gpus
+        )
+        emit("precompute-projection", **report["precompute"])
+    if getattr(args, "eval_sample", None) is not None:
+        import gemma_soft_eval
+
+        report["evaluation"] = gemma_soft_eval.eval_projection(
+            args.eval_sample, args.target_gpus
+        )
+        emit("eval-projection", **report["evaluation"])
+    for row in measured:
+        emit("throughput", **row)
+    for row in projections:
+        emit("projection", **row)
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        save_json(args.output, report)
+    return report
 
 
 # ----------------------------------------------------------------------------
@@ -2965,23 +4903,64 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    def assets(p):
-        p.add_argument("--encoder", type=Path, default=DEFAULT_ASSETS["encoder"])
-        p.add_argument("--decoder", type=Path, default=DEFAULT_ASSETS["decoder"])
+    paths = default_assets()  # $MEMORILLA_ASSET_ROOT is read at parse time
+
+    def asset_paths(p, *names):
+        flags = {
+            "encoder": "--encoder",
+            "decoder": "--decoder",
+            "upstream_source": "--upstream-source",
+            "data_root": "--data-root",
+            "vector_store": "--vector-store",
+        }
+        for name in names:
+            p.add_argument(
+                flags[name],
+                type=Path,
+                default=paths[name],
+                help=f"default {paths[name]} (${ASSET_ROOT_ENV}/{ASSET_LAYOUT[name]}"
+                f" when ${ASSET_ROOT_ENV} is set)",
+            )
+
+    def device(p, default="cuda"):
         p.add_argument(
-            "--upstream-source", type=Path, default=DEFAULT_ASSETS["upstream_source"]
+            "--device",
+            choices=("cuda", "cpu"),
+            default=default,
+            help="cuda (torchrun: cuda:$LOCAL_RANK) or cpu (FP32, gloo); default"
+            f" {default}",
         )
-        p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+
+    def assets(p):
+        asset_paths(
+            p, "encoder", "decoder", "upstream_source", "data_root", "vector_store"
+        )
+        device(p)
         p.add_argument("--allow-shared-gpu", action="store_true")
-        p.add_argument("--batch", type=int, default=4)
+        p.add_argument(
+            "--batch",
+            type=int,
+            default=4,
+            help="micro-batch per rank (train) or per forward (eval)",
+        )
 
     def geometry(p, required_defaults):
         d = (lambda v: v) if required_defaults else (lambda v: None)
         p.add_argument("--doc-tokens", type=int, default=d(256))
         p.add_argument("--max-docs", type=int, default=d(16))
         p.add_argument("--max-rows", type=int, default=d(4096))
-        p.add_argument("--max-answer-tokens", type=int, default=d(256))
-        p.add_argument("--max-tokens", type=int, default=d(1024))
+        # Training resolves these from the recipe (TRAINING_DEFAULTS /
+        # RECIPE_TRAINING); eval and probe from the candidate's protocol.
+        p.add_argument(
+            "--max-answer-tokens",
+            type=int,
+            help="answer tokens per training example (default 256; Stage 3 2048)",
+        )
+        p.add_argument(
+            "--max-tokens",
+            type=int,
+            help="decoder tokens per example (default 1024; Stage 3 2048)",
+        )
         p.add_argument("--rank", type=int, default=d(8))
         p.add_argument("--alpha", type=int, default=d(16))
 
@@ -3022,14 +5001,16 @@ def build_parser():
                 " and pooled rows across runs (always cached in memory within a"
                 " run)",
             )
+        p.add_argument(
+            "--reader-streams",
+            choices=STREAM_CHOICES,
+            help="dual: [pooled rows of every chunk; token rows of the top"
+            " chunks] with a stream-type embedding; pooled: the precomputed"
+            " official 768-wide document and question vectors of --vector-store"
+            " only (default tokens, or the recipe preset; eval and probe take the"
+            " candidate's and use this only without --candidate)",
+        )
         if training:
-            p.add_argument(
-                "--reader-streams",
-                choices=STREAM_CHOICES,
-                help="dual: [pooled rows of every chunk; token rows of the top"
-                " chunks] with a stream-type embedding (default tokens, or the"
-                " recipe preset)",
-            )
             p.add_argument(
                 "--reader-dropout",
                 type=float,
@@ -3047,15 +5028,28 @@ def build_parser():
         "--recipe",
         choices=tuple(RECIPES),
         help="stage2-replay = the ten Stage 2 configs + enwiki:200000, implying"
-        " --chunking sentence128 --reader-streams dual --reader-dropout 0.1",
+        " --chunking sentence128 --reader-streams dual --reader-dropout 0.1;"
+        " stage2-replay-pooled = the same mixture with --reader-streams pooled"
+        " --chunking none --reader-dropout 0.1; stage3 = the eight benchmark"
+        " train splits + enwiki:35000 per epoch, upstream's Stage 3 settings;"
+        " personalization-pv4|pmv2 = PV4 or PMv2 alone from the last Stage 3"
+        " epoch",
     )
     t.add_argument(
         "--datasets", help="config[:cap],... overriding the recipe's configs"
     )
     t.add_argument("--init", type=Path, help="candidate or run directory to start from")
     t.add_argument("--output", type=Path, required=True)
-    t.add_argument("--memory-slots", type=int, default=DEFAULT_MEMORY_SLOTS)
-    t.add_argument("--copy-slots", type=int, default=8)
+    t.add_argument(
+        "--memory-slots",
+        type=int,
+        help=f"default {POOLED_SLOTS} with pooled streams, else {DEFAULT_MEMORY_SLOTS}",
+    )
+    t.add_argument(
+        "--copy-slots",
+        type=int,
+        help=f"default {POOLED_COPY_SLOTS} with pooled streams (required), else 8",
+    )
     t.add_argument(
         "--cross-layers",
         type=int,
@@ -3066,18 +5060,56 @@ def build_parser():
     t.add_argument("--tap-layer", type=int, default=DEFAULT_TAP_LAYER)
     t.add_argument("--encoder-lora", action="store_true")
     t.add_argument("--lora-targets", default="q_proj,v_proj")
-    t.add_argument("--accum", type=int, default=32)
+    t.add_argument(
+        "--accum",
+        type=int,
+        help="gradient accumulation per rank (default: --effective-batch /"
+        " (--batch x world size); must multiply to it)",
+    )
+    t.add_argument(
+        "--effective-batch",
+        type=int,
+        help="examples per optimizer step over all ranks (default 128; Stage 3"
+        " 64; personalization 16)",
+    )
     t.add_argument("--max-steps", type=int)
-    t.add_argument("--lr", type=float, default=3e-4)
+    t.add_argument(
+        "--epochs",
+        type=int,
+        help="passes over the mixture (default 1; Stage 3 and personalization 5)",
+    )
+    t.add_argument("--lr", type=float, help="peak learning rate (3e-4; Stage 3 1e-4)")
     t.add_argument("--encoder-lr", type=float, default=1e-4)
-    t.add_argument("--warmup-steps", type=int, default=500)
+    t.add_argument("--warmup-steps", type=int, help="warmup steps (default 500)")
+    t.add_argument(
+        "--warmup-ratio",
+        type=float,
+        help="warmup as a fraction of the optimizer steps (upstream"
+        " warmup_ratio; Stage 3 0.1); overrides --warmup-steps",
+    )
     t.add_argument("--save-every", type=int, default=1000)
-    t.add_argument("--eval-every", type=int, default=2000)
+    t.add_argument(
+        "--keep-checkpoints",
+        type=int,
+        default=3,
+        help="step checkpoints kept besides every epoch end and the final step",
+    )
+    t.add_argument(
+        "--eval-every",
+        type=int,
+        help="validate every N steps (default 2000; 0 = off; Stage 3 uses"
+        " --eval-every-epochs)",
+    )
+    t.add_argument(
+        "--eval-every-epochs",
+        type=float,
+        help="validate every fraction of an epoch (Stage 3 0.25, personalization 1)",
+    )
     t.add_argument(
         "--validation-slice",
         type=int,
-        default=VALIDATION_SLICE,
-        help="leading validation rows per config at every evaluation",
+        help="leading validation rows per config at every evaluation (default"
+        f" {VALIDATION_SLICE}; 0 = every row, the Stage 3 default)",
     )
     t.add_argument("--copy-pointer-weight", type=float, default=1.0)
     t.add_argument("--copy-gate-weight", type=float, default=3.0)
@@ -3087,6 +5119,12 @@ def build_parser():
         default="lexical-target",
     )
     t.add_argument("--skip-initial-eval", action="store_true")
+    t.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="deterministic kernels where available (equivalence tests;"
+        " slower; does not change the training math)",
+    )
     t.add_argument("--seed", type=int, default=23)
     t.add_argument("--resume", action="store_true")
 
@@ -3148,19 +5186,218 @@ def build_parser():
     p.add_argument("--index", type=int, default=0)
     p.add_argument("--max-new-tokens", type=int, default=256)
     p.add_argument("--output", type=Path)
+
+    def store_selection(q):
+        q.add_argument(
+            "--recipes",
+            default="all",
+            help=f"comma list of {list(STORE_RECIPES)} or all (the union)",
+        )
+        q.add_argument(
+            "--splits", help="explicit config/split,... (overrides --recipes)"
+        )
+
+    c = sub.add_parser(
+        "precompute",
+        help="pooled vector store: one official EmbeddingGemma 2 vector (768,"
+        " FP16) per document and per question; torchrun shards the row-group"
+        " units in contiguous cost-balanced ranges; resumable per unit",
+    )
+    asset_paths(c, "encoder", "data_root", "vector_store")
+    device(c)
+    store_selection(c)
+    c.add_argument(
+        "--dtype",
+        choices=("auto", "bfloat16", "float32"),
+        default="auto",
+        help="encoder compute dtype (auto: BF16 on CUDA, FP32 on the CPU)",
+    )
+    c.add_argument(
+        "--batch-tokens",
+        type=int,
+        default=131072,
+        help="padded tokens per encoder batch (length-bucketed)",
+    )
+    c.add_argument("--max-batch", type=int, default=1024)
+    c.add_argument(
+        "--max-tokens",
+        type=int,
+        default=vector_store.MAX_TOKENS,
+        help="Antfly's limit incl. prompt, BOS and EOS (8192)",
+    )
+    c.add_argument(
+        "--overlong",
+        choices=vector_store.OVERLONG_RULES,
+        default="truncate",
+        help="longer inputs (Antfly rejects them): truncate to BOS + 8190 + EOS"
+        " and list them in the manifest, or error",
+    )
+    c.add_argument("--verify", action="store_true", help="re-hash completed units")
+    c.add_argument(
+        "--finalize-only", action="store_true", help="only (re)write the indices"
+    )
+    c.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="print the targets with rows, collections and units; no encoder",
+    )
+    c.add_argument(
+        "--count-documents",
+        action="store_true",
+        help="with --plan-only: exact document counts (reads the documents)",
+    )
+    c.add_argument(
+        "--limit-units",
+        type=int,
+        help="only the first N units over all targets (throughput probes; no finalize)",
+    )
+    c.add_argument("--barrier-hours", type=float, default=12.0)
+
+    v = sub.add_parser(
+        "verify-store",
+        help="re-hash a finalized store and check its tokenizer (SentencePiece,"
+        " the encoder's tokenizer.model)",
+    )
+    asset_paths(v, "encoder", "data_root", "vector_store")
+    store_selection(v)
+
+    r = sub.add_parser(
+        "reference-vectors",
+        help="seeded real documents/questions with Python official vectors"
+        " (cases.jsonl + vectors.f32) for the Antfly embedder check",
+    )
+    asset_paths(r, "encoder", "data_root")
+    device(r, "cpu")
+    r.add_argument(
+        "--output",
+        type=Path,
+        default=Path(
+            ".benchmark-results/memorilla/gemma-soft/phase0-local/reference-vectors"
+        ),
+    )
+    r.add_argument("--documents", type=int, default=100)
+    r.add_argument("--questions", type=int, default=50)
+    r.add_argument("--seed", type=int, default=20261202)
+    r.add_argument(
+        "--sources",
+        help="config/split,... (default: "
+        + ",".join(f"{c}/{s}" for c, s in REFERENCE_SOURCES)
+        + ")",
+    )
+    r.add_argument(
+        "--overlong-sources",
+        help="config/split,... scanned for documents over --overlong-chars"
+        " (default narrativeqa/train,enwiki/train)",
+    )
+    r.add_argument("--overlong-chars", type=int, default=12000)
+    r.add_argument(
+        "--from-cases",
+        type=Path,
+        help="recompute the vectors of an existing reference set's cases.jsonl"
+        " (e.g. on the GPU in BF16) instead of selecting cases",
+    )
+    r.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
+    r.add_argument("--max-tokens", type=int, default=vector_store.MAX_TOKENS)
+    r.add_argument("--batch-tokens", type=int, default=16384)
+
+    m = sub.add_parser(
+        "compare-vectors",
+        help="cosine of reference vectors against another vectors file or an"
+        " Antfly embed endpoint (pass > --threshold)",
+    )
+    m.add_argument("--reference", type=Path, required=True)
+    m.add_argument("--other", type=Path, help="little-endian F32 [N, 768], case order")
+    m.add_argument(
+        "--store",
+        type=Path,
+        help="compare the pooled vector store's own rows for the cases",
+    )
+    m.add_argument(
+        "--antfly-url",
+        help="inference API base, e.g. http://HOST:PORT/ai/v1 (POST /embeddings)",
+    )
+    m.add_argument("--model", help="Antfly embedder model name")
+    m.add_argument("--http-batch", type=int, default=16)
+    m.add_argument("--threshold", type=float, default=0.999)
+    m.add_argument("--output", type=Path)
+
+    u = sub.add_parser(
+        "subset",
+        help="seeded small parquet copies of the store-recipe splits (probes)",
+    )
+    asset_paths(u, "data_root")
+    store_selection(u)
+    u.add_argument("--output", type=Path, required=True)
+    u.add_argument("--train-rows", type=int, default=4096)
+    u.add_argument("--eval-rows", type=int, default=256)
+    u.add_argument("--seed", type=int, default=23)
+
+    k = sub.add_parser(
+        "compare-runs",
+        help="training equivalence of two runs (losses, validation, reader weights)",
+    )
+    k.add_argument("first", type=Path)
+    k.add_argument("second", type=Path)
+    k.add_argument("--loss-tolerance", type=float, default=1e-3)
+    k.add_argument("--weight-tolerance", type=float, default=1e-4)
+    k.add_argument("--output", type=Path)
+
+    j = sub.add_parser(
+        "project-time",
+        help="stage wall-clock projections from measured runs' throughput",
+    )
+    j.add_argument(
+        "--run",
+        action="append",
+        help=f"STAGE=DIR (stages: {sorted(STAGE_EXAMPLES)})",
+    )
+    j.add_argument("--examples", action="append", help="STAGE=N overrides")
+    j.add_argument("--target-gpus", type=int, nargs="+", default=[8])
+    j.add_argument("--skip-steps", type=int, default=2)
+    j.add_argument(
+        "--precompute-store",
+        type=Path,
+        help="a measured (subset) store: adds the full precompute's hours and"
+        " where to run it",
+    )
+    j.add_argument(
+        "--eval-sample",
+        type=Path,
+        help="a gemma_soft_eval.py generate sample: adds the evaluation's GPU hours",
+    )
+    j.add_argument("--output", type=Path)
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == "train":
-        if not args.encoder.is_dir() or not args.decoder.is_dir():
-            raise SystemExit("encoder and decoder directories are required")
+        if not args.decoder.is_dir():
+            raise SystemExit("the decoder directory is required")
+        streams = args.reader_streams or RECIPE_PRESETS.get(args.recipe, {}).get(
+            "reader_streams"
+        )
+        if streams != "pooled" and not args.encoder.is_dir():
+            raise SystemExit("the encoder directory is required")
         train(args)
     elif args.command == "eval":
         evaluate_candidate(args)
-    else:
+    elif args.command == "probe":
         probe(args)
+    elif args.command == "precompute":
+        precompute(args)
+    elif args.command == "verify-store":
+        verify_store(args)
+    elif args.command == "reference-vectors":
+        reference_vectors(args)
+    elif args.command == "compare-vectors":
+        compare_vectors_command(args)
+    elif args.command == "compare-runs":
+        compare_runs_command(args)
+    elif args.command == "subset":
+        subset(args)
+    else:
+        project_time(args)
 
 
 if __name__ == "__main__":
