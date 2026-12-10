@@ -165,6 +165,17 @@ pub fn addCommands(ctx: Context, install_default: bool) *std.Build.Step.Compile 
         while (imports.next()) |entry| train_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
         const train = b.addExecutable(.{ .name = "antfly-inference-inkling2-train-cuda", .root_module = train_root });
         ctx.step("inkling2-train-cuda", "Build the native CUDA Inkling 2 attention and vocabulary LoRA trainer").dependOn(&b.addInstallArtifact(train, .{}).step);
+
+        const features_root = b.createModule(.{
+            .root_source_file = ctx.path("src/qwen4_training_features.zig"),
+            .target = ctx.target,
+            .optimize = ctx.optimize,
+            .link_libc = ctx.backend.link_libc,
+        });
+        imports = ctx.graph.inference_mod.import_table.iterator();
+        while (imports.next()) |entry| features_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        const features = b.addExecutable(.{ .name = "antfly-inference-qwen4-training-features", .root_module = features_root });
+        ctx.step("qwen4-training-features", "Capture Qwen4 supervised text features on CUDA").dependOn(&b.addInstallArtifact(features, .{}).step);
     }
 
     if (ctx.backend.enable_metal) {
