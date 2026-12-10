@@ -1371,6 +1371,21 @@ const DirectGgufArtifact = struct {
         };
     }
 
+    fn siblingProjector(self: *const DirectGgufArtifact) !?[]u8 {
+        if (self.catalog.receipt != null) {
+            const relative = std.mem.trimStart(u8, self.requested_path[self.catalog.model_dir_path.len..], std.fs.path.sep_str);
+            if (std.fs.path.dirname(relative)) |dir| {
+                const name = try std.fmt.allocPrint(self.allocator, "{s}/mmproj.gguf", .{dir});
+                defer self.allocator.free(name);
+                for (name) |*byte| if (std.fs.path.isSep(byte.*)) {
+                    byte.* = '/';
+                };
+                return self.catalog.resolve(name);
+            }
+        }
+        return self.catalog.resolve("mmproj.gguf");
+    }
+
     fn takePath(self: *DirectGgufArtifact) []u8 {
         const path = self.path.?;
         self.path = null;
@@ -1436,6 +1451,13 @@ fn loadDirectory(allocator: std.mem.Allocator, model_dir_path: []const u8, purpo
             direct.catalog.model_dir_path,
             manifest.gguf_path.?,
         ));
+        if (manifest.isDiffusionGemmaGguf()) {
+            manifest.gguf_projector_path = try direct.siblingProjector();
+            manifest.tokenizer_json_path = try direct.catalog.resolve("tokenizer.json");
+            manifest.vocab_txt_path = try direct.catalog.resolve("vocab.txt");
+            manifest.tokenizer_config_path = try direct.catalog.resolve("tokenizer_config.json");
+            manifest.special_tokens_map_path = try direct.catalog.resolve("special_tokens_map.json");
+        }
         try applyImplicitModelTypeHints(&manifest, model_dir_path);
         try finalizeEmbeddingProfile(&manifest);
         return manifest;
@@ -1852,6 +1874,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         manifest.gguf_path = direct.takePath();
         manifest.managed_publication = if (direct.catalog.receipt) |receipt| receipt.publication_generation else null;
         try applyListingGgufArchitecture(&manifest);
+        if (manifest.isDiffusionGemmaGguf()) manifest.gguf_projector_path = try direct.siblingProjector();
         try applyImplicitModelTypeHints(&manifest, model_dir_path);
         return manifest;
     }
@@ -8421,7 +8444,7 @@ fn buildTestGgufWithGpt2Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     return data.toOwnedSlice(allocator);
 }
 
-fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator, architecture: []const u8) ![]u8 {
+pub fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator, architecture: []const u8) ![]u8 {
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
 
@@ -8493,6 +8516,41 @@ test "DiffusionGemma GGUF discovery and execution infer the generator role witho
             defer manifest.deinit();
             try std.testing.expect(manifest.isDiffusionGemmaGguf());
             try std.testing.expectEqual(ModelType.generator, manifest.model_type);
+        }
+    }
+}
+
+test "DiffusionGemma direct discovery uses the published sibling projector in a nested directory" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "quant", .default_dir);
+    const gguf = try buildTestGgufWithGemma4Tokenizer(a, "diffusion-gemma");
+    defer a.free(gguf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "quant/model.gguf", .data = gguf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "quant/mmproj.gguf", .data = gguf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "mmproj.gguf", .data = "unrelated" });
+    const files = [_]managed_receipt.ArtifactReceipt{
+        .{ .path = "quant/model.gguf", .size = gguf.len },
+        .{ .path = "quant/mmproj.gguf", .size = gguf.len },
+    };
+    const file = try tmp.dir.realPathFileAlloc(io, "quant/model.gguf", a);
+    defer a.free(file);
+    const projector_path = try tmp.dir.realPathFileAlloc(io, "quant/mmproj.gguf", a);
+    defer a.free(projector_path);
+    for (1..files.len + 1) |published| {
+        const receipt = try std.json.Stringify.valueAlloc(a, managed_receipt.DownloadReceipt{ .version = 1, .artifacts = files[0..published] }, .{});
+        defer a.free(receipt);
+        try tmp.dir.writeFile(io, .{ .sub_path = managed_receipt.complete_filename, .data = receipt });
+        inline for (.{ loadFromDir, loadListingFromDir }) |load| {
+            var man = try load(a, file);
+            defer man.deinit();
+            if (published == 1) {
+                try std.testing.expect(man.gguf_projector_path == null);
+            } else {
+                try std.testing.expectEqualStrings(projector_path, man.gguf_projector_path.?);
+            }
         }
     }
 }
