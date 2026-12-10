@@ -1529,7 +1529,8 @@ Use `--targets all` to train the four attention projections in each of the
 and traverses all 48 visits in CUDA. A shared adapter receives every tied
 visit's gradient before one AdamW update. The native path uses cuBLASLt
 and resident CUDA kernels for tensor arithmetic, loss, and the optimizer.
-Python is used for offline comparisons and checkpoint materialization.
+The same Zig executable merges the trained adapter into a serving checkpoint.
+Training and merging require no Python packages.
 
 The default `--targets head` mode caches the final BF16 decoder features for
 the supervised tokens and trains only `model.llm.unembed`.
@@ -1540,6 +1541,8 @@ zig build -Dcuda=true -Doptimize=ReleaseFast inference-inkling2-train-cuda
 zig-out/bin/antfly-inference-inkling2-train-cuda \
   "$INKLING2_MODEL_DIR" "$TRAIN_JSONL" "$OUTPUT_DIR" \
   --targets all --eval-dataset "$EVAL_JSONL" --rank 8 --steps 32
+zig-out/bin/antfly-inference-inkling2-train-cuda merge-adapter \
+  "$INKLING2_MODEL_DIR" "$OUTPUT_DIR" "$MERGED_MODEL_DIR"
 zig build -Dcuda=true -Doptimize=ReleaseFast inference-test-cuda-frozen-head-training
 ```
 
@@ -1548,8 +1551,7 @@ supervise. Each update consumes one conversation. The command writes
 PEFT-compatible A and B tensors, the adapter config, and a results
 file to a fresh output directory. It reloads the tensors and verifies
 the loss after export. Both target modes export the unpadded Transformers
-`lm_head`. The native checkpoint materializer in
-`scripts/inkling2/merge_attention_adapter.py` accepts either export.
+`lm_head`. The CUDA merge command accepts either export and verifies the frozen byte ranges before publishing the checkpoint.
 Full training accepts up to 2,304 input tokens, excluding the final label.
 
 ### Native Inkling decoder backward qualification

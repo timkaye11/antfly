@@ -80,43 +80,54 @@ fn capture(a: std.mem.Allocator, io: std.Io, gpu: *Device, model: *core.Model, t
     }
 }
 
-pub fn main(init: std.process.Init) !void {
-    const a = init.gpa;
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 4 or args.len % 2 != 0) {
-        std.debug.print("usage: {s} MODEL_DIR INPUT.jsonl FEATURES.bin [INPUT.jsonl FEATURES.bin ...]\n", .{args[0]});
-        return error.InvalidArguments;
-    }
-    var man = try manifest.loadFromDir(a, args[1]);
+pub const Dataset = struct { input: []const u8, output: []const u8 };
+
+pub fn writeDatasets(a: std.mem.Allocator, io: std.Io, model_dir: []const u8, datasets: []const Dataset) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var man = try manifest.loadFromDir(a, model_dir);
     defer man.deinit();
     if (!core.nvfp4.matchesRelease(a, &man)) return error.UnsupportedRelease;
-    const hf = try HF.loadFromDir(a, .cwd(), init.io, man.tokenizer_json_path orelse return error.MissingTokenizer);
+    const hf = try HF.loadFromDir(a, .cwd(), io, man.tokenizer_json_path orelse return error.MissingTokenizer);
     defer hf.deinitSelf();
     var gpu: Device = undefined;
     try gpu.initWithNvfp4(a, true);
     defer gpu.deinit();
-    var model = core.Model{ .modelopt = try core.nvfp4.load(a, init.arena.allocator(), &man, &gpu) };
+    var model = core.Model{ .modelopt = try core.nvfp4.load(a, arena.allocator(), &man, &gpu) };
     if (model.modelopt.needs_dense_staging) gpu.dense_staging = try gpu.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
 
-    var i: usize = 2;
-    while (i < args.len) : (i += 2) {
-        const data = try std.Io.Dir.cwd().readFileAlloc(init.io, args[i], a, .limited(64 << 20));
+    for (datasets) |dataset| {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, dataset.input, a, .limited(64 << 20));
         defer a.free(data);
-        const out = try std.Io.Dir.cwd().createFile(init.io, args[i + 1], .{ .exclusive = true });
-        errdefer std.Io.Dir.cwd().deleteFile(init.io, args[i + 1]) catch {};
-        defer out.close(init.io);
+        const out = try std.Io.Dir.cwd().createFile(io, dataset.output, .{ .exclusive = true });
+        errdefer std.Io.Dir.cwd().deleteFile(io, dataset.output) catch {};
+        defer out.close(io);
         var lines = std.mem.splitScalar(u8, data, '\n');
         var count: usize = 0;
         var line_no: usize = 0;
         while (lines.next()) |line| {
             line_no += 1;
             if (std.mem.trim(u8, line, " \r\t").len == 0) continue;
-            capture(a, init.io, &gpu, &model, hf.tokenizer(), line, out) catch |err| {
-                std.log.err("{s}:{d}: {s}", .{ args[i], line_no, @errorName(err) });
+            capture(a, io, &gpu, &model, hf.tokenizer(), line, out) catch |err| {
+                std.log.err("{s}:{d}: {s}", .{ dataset.input, line_no, @errorName(err) });
                 return err;
             };
             count += 1;
         }
         if (count == 0) return error.EmptyTrainingDataset;
     }
+}
+
+pub fn main(init: std.process.Init) !void {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    if (args.len < 4 or args.len % 2 != 0) {
+        std.debug.print("usage: {s} MODEL_DIR INPUT.jsonl FEATURES.bin [INPUT.jsonl FEATURES.bin ...]\n", .{args[0]});
+        return error.InvalidArguments;
+    }
+    const datasets = try arena.alloc(Dataset, (args.len - 2) / 2);
+    for (datasets, 0..) |*dataset, index| {
+        dataset.* = .{ .input = args[2 + index * 2], .output = args[3 + index * 2] };
+    }
+    try writeDatasets(init.gpa, init.io, args[1], datasets);
 }
