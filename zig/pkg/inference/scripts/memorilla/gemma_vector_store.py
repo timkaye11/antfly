@@ -820,7 +820,14 @@ def finalize_split(root, store, config, split, encoder, settings):
         "files": files,
         "finalized": now(),
     }
-    write_json(directory / "manifest.json", manifest)
+    # Training resume and evaluation pin the manifest bytes. Rebuilding an
+    # unchanged index must not invalidate them just because time has passed.
+    path = directory / "manifest.json"
+    if path.exists():
+        previous = json.loads(path.read_text())
+        if previous == {**manifest, "finalized": previous.get("finalized")}:
+            return previous
+    write_json(path, manifest)
     return manifest
 
 
@@ -1548,10 +1555,13 @@ def finalize_targets(args, targets, settings, log=log_event):
         directory = Path(args.vector_store) / config / split
         # Keep the compute dtype the units recorded when re-finalizing.
         previous = directory / "manifest.json"
+        split_settings = dict(settings)
         if settings["dtype"] == "unknown" and previous.exists():
-            settings["dtype"] = json.loads(previous.read_text()).get("compute_dtype")
+            split_settings["dtype"] = json.loads(previous.read_text()).get(
+                "compute_dtype"
+            )
         manifest = finalize_split(
-            args.data_root, args.vector_store, config, split, encoder, settings
+            args.data_root, args.vector_store, config, split, encoder, split_settings
         )
         manifests.append(manifest)
         log(

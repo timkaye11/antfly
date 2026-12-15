@@ -2355,6 +2355,13 @@ def generate_with_memory(
 
 
 def recipe_parts(args):
+    replay = getattr(args, "enwiki_replay_rows", None)
+    if replay is not None and (
+        replay < 0 or args.recipe not in RECIPE_CAPS or args.datasets
+    ):
+        raise ValueError(
+            "--enwiki-replay-rows needs a replay recipe, a nonnegative cap and no --datasets override"
+        )
     if args.recipe == "depot":
         raise SystemExit(
             "recipe 'depot' (Stage-3 analog on the depot corpus via gemma_memory's"
@@ -2368,7 +2375,7 @@ def recipe_parts(args):
             + "|".join(r for r in RECIPES if r != "depot")
             + " or pass --datasets"
         )
-    caps = RECIPE_CAPS.get(args.recipe, {})
+    caps = RECIPE_CAPS.get(args.recipe, {}) if replay is None else {"enwiki": replay}
     return [(name, caps.get(name)) for name in RECIPES[args.recipe]]
 
 
@@ -3169,9 +3176,15 @@ def recipe_protocol(args, env):
     epoch-selection rule. Empty for single-epoch runs."""
     if int(getattr(args, "epochs", 1) or 1) == 1 and args.recipe not in RECIPE_TRAINING:
         return {}
+    deviations = list(STAGE3_DEVIATIONS)
+    parts = recipe_parts(args)
+    if args.recipe != "stage3" or dict(parts).get("enwiki") != STAGE3_REPLAY_CAP:
+        deviations = [d for d in deviations if not d.startswith("enwiki replay:")]
+        if "enwiki" in dict(parts):
+            deviations.append(f"enwiki replay: cap per epoch = {dict(parts)['enwiki']}")
     return {
         "upstream_recipe": env.get("upstream_recipe"),
-        "deviations": list(STAGE3_DEVIATIONS),
+        "deviations": deviations,
         "training_prompt": "system HELPFUL_PROMPT, no suffix (as upstream train.py)",
         "warmup_ratio": args.warmup_ratio,
         "epoch_examples": env.get("epoch_examples"),
@@ -3410,6 +3423,10 @@ class CheckpointKeeper:
 
 def run_training(args, distributed):
     device, main = distributed.device, distributed.main
+    if args.resume and not (args.output / "resume.pt").is_file():
+        raise FileNotFoundError(
+            f"no resume.pt in {args.output}, start in a fresh output directory without --resume"
+        )
     args.accum = resolve_accumulation(
         args.effective_batch, args.batch, args.accum, distributed.world
     )
@@ -3847,11 +3864,11 @@ def run_training(args, distributed):
             del memories, encoded
         broadcast_modules(trainer.trainable_modules(), distributed)
         assert_same_parameters(trainer.trainable_modules(), distributed)
-        if not args.resume and not args.skip_initial_eval:
-            evaluate(0)
         with stop:
+            if not args.resume and not args.skip_initial_eval:
+                result["pending_evaluation"] = 0
             if result.get("pending_evaluation") is not None:
-                # A SIGTERM interrupted this evaluation before the last save.
+                # Initial validation and any interrupted evaluation are resumable.
                 evaluate(int(result["pending_evaluation"]), interruptible=True)
             step = start_step
             while step < steps and cursor["value"] < total_examples:
@@ -3889,13 +3906,19 @@ def run_training(args, distributed):
                     batches.append(
                         (chunk, [r for r, _ in pairs], [e for _, e in pairs])
                     )
-                tokens = torch.tensor(
-                    [float(sum(labeled_tokens(e) for _, _, ex in batches for e in ex))],
-                    dtype=torch.float64,
-                    device=device,
-                )
+                # Reduce replay counts with the loss denominator, including
+                # empty ranks on the short last step. No extra collective.
+                counts = [0, 0, 0]
+                for _, rows, examples in batches:
+                    for case, example in zip(rows, examples):
+                        n = labeled_tokens(example)
+                        counts[0] += n
+                        if case["config"] == "enwiki":
+                            counts[1] += n
+                            counts[2] += 1
+                tokens = torch.tensor(counts, dtype=torch.float64, device=device)
                 distributed.all_reduce(tokens)
-                global_tokens = float(tokens.item())
+                global_tokens, enwiki_tokens, enwiki_rows = tokens.tolist()
                 if global_tokens <= 0:
                     raise RuntimeError("the global step has no labeled tokens")
                 local = dict.fromkeys(stats_keys, 0.0)
@@ -4000,6 +4023,9 @@ def run_training(args, distributed):
                     ),
                     "examples": int(totals["examples"]),
                     "answer_tokens": int(totals["answer_tokens"]),
+                    "enwiki_examples": int(enwiki_rows),
+                    "enwiki_answer_tokens": int(enwiki_tokens),
+                    "enwiki_token_share": round(enwiki_tokens / global_tokens, 6),
                     "decoder_tokens": int(totals["decoder_tokens"]),
                     "encoder_tokens": int(totals["encoder_tokens"]),
                     "key_rows": int(totals["key_rows"]),
@@ -4085,7 +4111,11 @@ def run_training(args, distributed):
     except Preempted as stopped:
         # The step in progress (if any) was abandoned before its optimizer
         # step: save the last completed step, then exit for a requeue.
-        if last_step > saved or result.get("pending_evaluation") is not None:
+        if (
+            (last_step == 0 and not args.resume)
+            or last_step > saved
+            or result.get("pending_evaluation") is not None
+        ):
             checkpoint(last_step, protect=last_step in result["protected_checkpoints"])
         result["stopped"] = {
             "signal": str(stopped),
@@ -4449,6 +4479,8 @@ STAGE_EXAMPLES = {
     "stage1": 1_979_809,
     "stage2-replay": 1_543_993,
     "stage3": 1_749_705,
+    "personalization-pv4": 15_058 * 5,
+    "personalization-pmv2": 18_521 * 5,
     "personalization": 167_895,
 }
 
@@ -4490,8 +4522,18 @@ def store_targets(root, recipes="all", splits=None):
     return sorted(wanted & available), sorted(wanted - available)
 
 
-def precompute(args):
+def requested_targets(args):
     targets, absent = store_targets(args.data_root, args.recipes, args.splits)
+    if args.require_full:
+        optional = {(c, "validation") for c in ("lamp4", "lamp7", "pubmedqa")}
+        missing = set(absent) - (set() if args.splits else optional)
+        if missing or not targets:
+            raise ValueError(f"missing or incomplete parquet splits: {sorted(missing)}")
+    return targets, absent
+
+
+def precompute(args):
+    targets, absent = requested_targets(args)
     rank, _, _ = vector_store.launch_environment()
     if rank == 0:
         emit(
@@ -4509,7 +4551,7 @@ def precompute(args):
 
 
 def verify_store(args):
-    targets, _ = store_targets(args.data_root, args.recipes, args.splits)
+    targets, _ = requested_targets(args)
     model = Path(args.encoder) / vector_store.TOKENIZER_FILE
     expected = vector_store.sha256_file(model) if model.exists() else None
     return vector_store.verify_targets(
@@ -4638,7 +4680,7 @@ def subset(args):
     """Seeded small copies of the splits the recipes read (train rows per
     config, evaluation rows per validation/test split) for throughput probes
     and the GPU equivalence run."""
-    targets, _ = store_targets(args.data_root, args.recipes, args.splits)
+    targets, _ = requested_targets(args)
     specs = [
         (config, split, args.train_rows if split == "train" else args.eval_rows)
         for config, split in targets
@@ -4765,12 +4807,17 @@ def compare_runs_command(args):
     return report
 
 
-# Validation inside training: (evaluations, rows per evaluation). Stage 3
-# validates every quarter of 5 epochs on the five benchmark validation splits
-# plus enwiki (48,002 rows); personalization once per epoch on PV4 (1,755)
-# or PMv2 (2,059; the larger is used). Stages 1-2 validate 256 rows per
-# config, which is negligible.
-FULL_VALIDATION = {"stage3": (20, 48_002), "personalization": (5, 2_059)}
+# Full commands include initial validation, scheduled passes and the final
+# step. Only the throughput probes skip the initial pass. Stage 2 has ten
+# validation splits (including replay, excluding PubMedQA).
+FULL_VALIDATION = {
+    "stage1": (9, 256),
+    "stage2-replay": (8, 10 * 256),
+    "stage3": (21, 48_002),
+    "personalization-pv4": (6, 1_755),
+    "personalization-pmv2": (6, 2_059),
+    "personalization": (6, 1_755 + 2_059),
+}
 # Encoder input of the full store with Antfly's SentencePiece ids: ~4.02 B
 # document tokens (prompt, BOS and EOS included; a seeded sample of 3,000
 # documents and 3,000 questions per split) + ~0.09 B question tokens
@@ -4808,6 +4855,42 @@ def precompute_projection(store, target_gpus):
     }
 
 
+def choose_batch(args):
+    """Pick the fastest completed probe that fits the target training layout."""
+    if args.target_gpus < 1 or args.skip_steps < 0 or args.max_memory_gib <= 0:
+        raise ValueError("invalid batch selection limits")
+    best = None
+    for directory in args.runs:
+        if not (directory / "candidate.json").is_file():
+            continue
+        result = json.loads((directory / "result.json").read_text())
+        protocol = json.loads((directory / "protocol.json").read_text())
+        if protocol["recipe"] != args.recipe:
+            raise ValueError(f"unexpected recipe in {directory}")
+        batch = protocol["batch"]
+        rows = result["history"][args.skip_steps :]
+        if not result["completed"] or not rows:
+            continue
+        effective = RECIPE_TRAINING.get(args.recipe, TRAINING_DEFAULTS)[
+            "effective_batch"
+        ]
+        if protocol["effective_batch"] != effective or effective % (
+            batch * args.target_gpus
+        ):
+            continue
+        peak = max(r["max_memory_gib"] for r in result["history"])
+        if not 0 < peak <= args.max_memory_gib:
+            continue
+        rate = sum(r["examples"] for r in rows) / sum(r["seconds"] for r in rows)
+        rate /= protocol["distributed"]["world_size"]
+        best = max(best or (0, 0), (rate, batch))
+    if best is None:
+        raise ValueError(
+            f"no completed {args.recipe} probe fits the memory and batch limits"
+        )
+    return best[1]
+
+
 def project_time(args):
     """Per-GPU throughput of measured runs -> wall-clock projections of the
     stages at ``--target-gpus`` (linear data-parallel scaling; the first
@@ -4843,9 +4926,7 @@ def project_time(args):
             "examples_per_second_per_gpu": round(per_gpu, 3),
             "max_memory_gib": max(r.get("max_memory_gib", 0) for r in rows),
         }
-        # Training-time validation (Stage 3: 20 evaluations of every
-        # validation row; personalization: 5): GPU seconds per validated row
-        # from the run's last evaluation, scaled to the full splits.
+        # GPU seconds per validated row, scaled to the full command schedule.
         validation_hours = 0.0
         evaluations = result.get("evaluations") or []
         if name in FULL_VALIDATION and evaluations:
@@ -4855,6 +4936,7 @@ def project_time(args):
                 per_row = last["seconds"] * world / rows_done
                 count, rows = FULL_VALIDATION[name]
                 validation_hours = count * rows * per_row / 3600
+                entry["validation_examples"] = count * rows
                 entry["validation_gpu_seconds_per_row"] = round(per_row, 4)
         measured.append(entry)
         for gpus in args.target_gpus:
@@ -5038,6 +5120,11 @@ def build_parser():
     t.add_argument(
         "--datasets", help="config[:cap],... overriding the recipe's configs"
     )
+    t.add_argument(
+        "--enwiki-replay-rows",
+        type=int,
+        help="override the replay recipe's EnWiki cap per epoch (0 keeps validation only)",
+    )
     t.add_argument("--init", type=Path, help="candidate or run directory to start from")
     t.add_argument("--output", type=Path, required=True)
     t.add_argument(
@@ -5188,6 +5275,11 @@ def build_parser():
     p.add_argument("--output", type=Path)
 
     def store_selection(q):
+        q.add_argument(
+            "--require-full",
+            action="store_true",
+            help="fail on missing or incomplete requested splits",
+        )
         q.add_argument(
             "--recipes",
             default="all",
@@ -5342,6 +5434,15 @@ def build_parser():
     k.add_argument("--weight-tolerance", type=float, default=1e-4)
     k.add_argument("--output", type=Path)
 
+    b = sub.add_parser(
+        "choose-batch", help="print the fastest compatible probe micro-batch"
+    )
+    b.add_argument("runs", type=Path, nargs="+")
+    b.add_argument("--recipe", required=True, choices=tuple(RECIPES))
+    b.add_argument("--target-gpus", type=int, default=8)
+    b.add_argument("--max-memory-gib", type=float, default=70)
+    b.add_argument("--skip-steps", type=int, default=3)
+
     j = sub.add_parser(
         "project-time",
         help="stage wall-clock projections from measured runs' throughput",
@@ -5396,6 +5497,8 @@ def main(argv=None):
         compare_runs_command(args)
     elif args.command == "subset":
         subset(args)
+    elif args.command == "choose-batch":
+        print(choose_batch(args))
     else:
         project_time(args)
 

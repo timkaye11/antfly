@@ -21,6 +21,7 @@ Qwen3-Embedding-4B on the GPU)."""
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import gemma_soft_eval as ev
 import gemma_soft_memory as gsm
@@ -177,31 +178,107 @@ def test_rag_arm_retrieves_by_pooled_cosine_and_noise_replaces_documents(
     assert torch.equal(noisy, again)  # per-row seeded noise
 
 
+def test_rank_zero_owns_generation_metadata_and_resume_checks_identity(
+    tiny_assets, tiny_benchmarks, tmp_path, monkeypatch
+):
+    args = eval_args(
+        tiny_assets,
+        tiny_benchmarks,
+        "generate",
+        "--device",
+        "cpu",
+        "--vector-store",
+        str(tiny_benchmarks["store"]),
+        "--benchmarks",
+        "triviaqa",
+        "--arms",
+        "closed-book",
+        "--output",
+        str(tmp_path),
+    )
+    split, indices = ev.eval_rows(args, "triviaqa", "test")
+    protocol = ev.target_protocol("triviaqa", args.upstream_source)
+    writes = []
+    save = ev.save_json
+
+    def track(path, value):
+        writes.append(path)
+        save(path, value)
+
+    monkeypatch.setattr(ev, "save_json", track)
+
+    def prepare(rank):
+        return ev.generation_metadata(args, "triviaqa", split, indices, protocol, rank)
+
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(prepare, reversed(range(8))))
+    assert writes == [tmp_path / "triviaqa" / "generation.json"]
+    assert all(r == results[0] for r in results)
+    assert prepare(0) == results[0] and len(writes) == 1
+    args.max_new_tokens = 1
+    with pytest.raises(ValueError, match="fresh output"):
+        prepare(1)
+    args.first, args.require_full = 1, True
+    with pytest.raises(ValueError, match="require-full"):
+        ev.eval_rows(args, "triviaqa", "test")
+    # Other ranks may still be appending when a resumed worker starts.
+    peer = ev.shard_path(tmp_path, 1, 2)
+    peer.write_text('{"name":')
+    row = '{"name":"triviaqa:test:0","row":0}\n'
+    ev.shard_path(tmp_path, 0, 2).write_text(row)
+    assert len(ev.read_rows(tmp_path, rank=0, world=2)) == 1
+    peer.write_text(row)
+    with pytest.raises(ValueError, match="duplicate"):
+        ev.read_rows(tmp_path)
+
+
 def test_soundness_verdict_and_eval_projection(tmp_path):
-    def report(low, high):
+    def report(target, low, high):
+        n = ev.EXPECTED_TEST_ROWS[target]
         return {
+            "split": "test",
+            "split_rows": n,
+            "rows_selected": n,
+            "arms": {a: {"rows": n, "complete": True} for a in ev.ARMS},
             "intervals": {
+                "soft-minus-rag-5": {"rows": n},
                 "soft-minus-closed-book": {
-                    "rows": 10,
+                    "rows": n,
                     "ci_low": low,
                     "ci_high": high,
                     "mean_delta": (low + high) / 2,
-                }
-            }
+                },
+            },
         }
 
-    good = {t: report(0.5, 3.0) for t in gsm.STAGE3_CONFIGS}
+    good = {t: report(t, 0.5, 3.0) for t in gsm.STAGE3_CONFIGS}
     assert ev.soundness(good)["verdict"] == "sound"
-    weak = dict(good, triviaqa=report(-0.5, 2.0))
+    for field in (
+        {"rows_selected": 1},
+        {"split": "validation"},
+        {"budget_override": 3},
+    ):
+        incomplete = dict(good, triviaqa={**good["triviaqa"], **field})
+        assert ev.soundness(incomplete)["verdict"] == "incomplete"
+    incomplete = dict(good, triviaqa=report("triviaqa", 1, 1))
+    incomplete["triviaqa"]["intervals"]["soft-minus-closed-book"]["rows"] = 1
+    assert ev.soundness(incomplete)["verdict"] == "incomplete"
+    weak = dict(good, triviaqa=report("triviaqa", -0.5, 2.0))
     assert ev.soundness(weak)["verdict"] == "not sound"
-    harmful = dict(good, lamp7=report(-4.0, -1.0))
+    harmful = dict(good, lamp7=report("lamp7", -4.0, -1.0))
     assert ev.soundness(harmful)["verdict"] == "not sound"
-    fine = dict(good, lamp7=report(-4.0, 0.5))  # not significantly below
+    fine = dict(good, lamp7=report("lamp7", -4.0, 0.5))  # not significantly below
     assert ev.soundness(fine)["verdict"] == "sound"
     partial = {t: good[t] for t in ("triviaqa", "factkg")}
     verdict = ev.soundness(partial)
     assert verdict["verdict"] == "incomplete" and "narrativeqa" in verdict["missing"]
-    for target, arm, seconds in (("triviaqa", "soft", 0.5), ("triviaqa", "rag-5", 1.0)):
+    for target, arm, seconds in (
+        ("triviaqa", "soft", 0.5),
+        ("triviaqa", "rag-5", 1.0),
+        ("enwiki", "soft", 0.5),
+        ("pv4", "soft", 1.0),
+        ("pmv2", "soft", 1.0),
+    ):
         directory = tmp_path / target / arm
         directory.mkdir(parents=True)
         (directory / "rows.rank-00-of-01.jsonl").write_text(
@@ -214,7 +291,72 @@ def test_soundness_verdict_and_eval_projection(tmp_path):
     jobs = {(j["kind"], j["target"], j["arm"]): j for j in projection["jobs"]}
     assert jobs[("test", "triviaqa", "soft")]["gpu_hours"] == round(500 * 0.5 / 3600, 2)
     assert jobs[("selection", "triviaqa", "soft")]["rows"] == 5 * 17_444
+    assert jobs[("personalization", "pv4", "soft")]["rows"] == 5 * 1755
+    assert jobs[("personalization", "pmv2", "soft")]["rows"] == 5 * 2059
+    assert jobs[("restatement", "enwiki", "soft")]["rows"] == 3 * 512
+    assert projection["generations"] == 318_152
     assert "narrativeqa/soft" in projection["unmeasured"]
+
+
+def test_strict_score_requires_all_auxiliary_jobs(tmp_path, monkeypatch):
+    args = ev.build_parser().parse_args(
+        ["score", "--output", str(tmp_path), "--require-full"]
+    )
+    args.benchmarks = ",".join(ev.TARGETS)
+    reports = {}
+    for t, n in ev.EXPECTED_TEST_ROWS.items():
+        reports[t] = {
+            "primary_metric": "accuracy",
+            "split": "test",
+            "rows_selected": n,
+            "split_rows": n,
+            "arms": {
+                a: {"rows": n, "complete": True, "metrics": {"accuracy": 100}}
+                for a in ev.ARMS
+            },
+            "intervals": {
+                "soft-minus-closed-book": {
+                    "rows": n,
+                    "ci_low": 1,
+                    "ci_high": 2,
+                    "mean_delta": 1.5,
+                },
+                "soft-minus-rag-5": {
+                    "rows": n,
+                    "ci_low": 1,
+                    "ci_high": 2,
+                    "mean_delta": 1.5,
+                },
+            },
+        }
+    reports["enwiki"] = {
+        "primary_metric": "rougeL",
+        "split": "validation",
+        "rows_selected": 512,
+        "split_rows": 10017,
+        "indices_sha256": ev.fingerprint(q.sample_rows(10017, 512, 23)),
+        "budget_override": None,
+        "max_new_tokens": 512,
+        "arms": {"soft": {"rows": 512, "complete": True, "metrics": {"rougeL": 50}}},
+        "intervals": {},
+    }
+    monkeypatch.setattr(ev, "score_target", lambda args, t, *_: reports[t])
+    with pytest.raises(ValueError, match="factkg/soft-noise"):
+        ev.score(args)
+    assert (
+        json.loads((tmp_path / "result.json").read_text())["soundness"]["verdict"]
+        == "incomplete"
+    )
+    reports["factkg"]["intervals"]["noise-minus-soft"] = {
+        "rows": 9041,
+        "ci_low": -2,
+        "ci_high": -1,
+        "mean_delta": -1.5,
+    }
+    assert ev.score(args)["soundness"]["verdict"] == "sound"
+    reports["enwiki"]["indices_sha256"] = "wrong sample"
+    with pytest.raises(ValueError, match="enwiki/soft"):
+        ev.score(args)
 
 
 def test_expected_test_rows_match_the_local_data():
@@ -333,6 +475,10 @@ def test_stage3_personalization_evaluation_selection_and_handoff(
         stage3 / "checkpoints" / f"step-{ends[-1]:07d}.pt"
     ).stat().st_ino
     assert result["cursor"] == 2 * size
+    assert (
+        sum(step["enwiki_examples"] for step in result["history"])
+        == 2 * protocol["mixture"][-1]["examples"]
+    )
     train(
         [
             "--recipe",
@@ -399,23 +545,30 @@ def test_stage3_personalization_evaluation_selection_and_handoff(
                 scorer=ev.ChoiceScorer(embed=fake_embed),
             )
     selection_path = tmp_path / "selection.json"
-    selection = ev.select_epochs(
-        ev.build_parser().parse_args(
-            [
-                "select-epochs",
-                "--data-root",
-                str(data),
-                "--run",
-                f"stage3={stage3}",
-                "--run",
-                f"pv4={pv4}",
-                "--validation-root",
-                str(validation),
-                "--output",
-                str(selection_path),
-            ]
-        )
+    select_args = ev.build_parser().parse_args(
+        [
+            "select-epochs",
+            "--data-root",
+            str(data),
+            "--run",
+            f"stage3={stage3}",
+            "--run",
+            f"pv4={pv4}",
+            "--validation-root",
+            str(validation),
+            "--output",
+            str(selection_path),
+        ]
     )
+    report_path = validation / "pv4" / "epoch-00" / "pv4" / "result.json"
+    original = report_path.read_text()
+    partial = json.loads(original)
+    partial["arms"]["soft"]["complete"] = False
+    report_path.write_text(json.dumps(partial))
+    with pytest.raises(ValueError, match="mismatched validation"):
+        ev.select_epochs(select_args)
+    report_path.write_text(original)
+    selection = ev.select_epochs(select_args)
     chosen = selection["benchmarks"]
     for target in ("pubmedqa", "lamp4", "lamp7"):
         assert chosen[target]["rule"] == gsm.NO_VALIDATION_SELECTION
@@ -488,8 +641,8 @@ def test_stage3_personalization_evaluation_selection_and_handoff(
         ),
         scorer=ev.ChoiceScorer(embed=fake_embed),
     )
-    assert summary["soundness"]["verdict"] in ("sound", "not sound")
-    assert set(summary["soundness"]["checks"]) == set(gsm.STAGE3_CONFIGS)
+    assert summary["soundness"]["verdict"] == "incomplete"
+    assert set(summary["soundness"]["missing"]) == set(gsm.STAGE3_CONFIGS)
     assert summary["noise_test"]["noise_minus_soft"]["rows"] == 4
     assert summary["restatement"]["rows"] == 3
     factkg = json.loads((test / "factkg" / "result.json").read_text())

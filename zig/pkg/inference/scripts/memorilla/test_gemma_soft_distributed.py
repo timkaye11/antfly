@@ -144,6 +144,10 @@ def test_two_ranks_reproduce_one_rank_with_reader_dropout(
     assert two["reader_config"]["embedding_dim"] == 768
     assert two["reader_config"]["output_dim"] == 64 and two["memory_slots"] == 16
     result = json.loads((output / "result.json").read_text())
+    for step in result["history"]:
+        assert step["enwiki_token_share"] == 1
+        assert step["enwiki_answer_tokens"] == step["answer_tokens"]
+        assert step["enwiki_examples"] == step["examples"] == 8
     assert result["completed"] and set(result["trainable_parameters"]) == {
         "reader_body",
         "projection",
@@ -152,6 +156,30 @@ def test_two_ranks_reproduce_one_rank_with_reader_dropout(
     assert candidate["reader_streams"] == "pooled" and candidate["copy_slots"] == 0
     evaluations = [e["validation"]["enwiki"] for e in result["evaluations"]]
     assert [e["examples"] for e in evaluations] == [4, 4, 4]
+
+
+def test_resume_after_preemption_during_initial_validation(
+    tiny_assets, tiny_store, tmp_path, monkeypatch
+):
+    output = tmp_path / "initial"
+    argv = train_argv(tiny_assets, tiny_store, output)[1:]
+    with monkeypatch.context() as patch:
+
+        def interrupted(*args, **kwargs):
+            assert kwargs["should_stop"] is not None
+            raise gemma_soft_memory.Preempted("SIGTERM during validation")
+
+        patch.setattr(gemma_soft_memory, "validation_loss", interrupted)
+        with pytest.raises(SystemExit) as exc:
+            gemma_soft_memory.main(argv)
+        assert exc.value.code == 143
+    assert (output / "resume.pt").is_file()
+    status = json.loads((output / "result.json").read_text())
+    assert status["stopped"]["step"] == status["pending_evaluation"] == 0
+    gemma_soft_memory.main([*argv, "--resume"])
+    result = json.loads((output / "result.json").read_text())
+    assert result["completed"]
+    assert [e["step"] for e in result["evaluations"]] == [0, 4, 8]
 
 
 def child_with_rank(parent, rank):

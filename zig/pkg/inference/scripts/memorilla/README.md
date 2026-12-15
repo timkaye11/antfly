@@ -1647,6 +1647,10 @@ runs a compute process unless `--allow-shared-gpu` is given. Tests:
 
 ### Summarizing reader: soft slots through the frozen Gemma 4
 
+For Gemmarilla training use the [pooled reader launch plan](../../../../../docs/plans/memorilla-gemma-pair.md#79-commands-for-the-2-gpu-vm-in-order).
+It uses 16 soft slots and precomputed vectors. The experiments below describe
+the earlier per-token and copy-slot recipes.
+
 `gemma_soft_memory.py` is Memorilla's own training recipe on the
 EmbeddingGemma 2 / Gemma 4 E4B pair: the reader's memory slots are trained
 THROUGH the frozen decoder on Memorilla-Data (Stage 1 `enwiki`

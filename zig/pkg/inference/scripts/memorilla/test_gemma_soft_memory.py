@@ -1634,6 +1634,13 @@ def test_store_targets_enumerate_the_recipe_splits(tmp_path):
     assert len(stage2) == 22 and ("enwiki", "train") in stage2
     explicit, missing = store_targets(tmp_path, splits="squad_v2/validation,nope/test")
     assert explicit == [("squad_v2", "validation")] and missing == [("nope", "test")]
+    strict = build_parser().parse_args(
+        ["verify-store", "--require-full", "--data-root", str(tmp_path)]
+    )
+    assert gemma_soft_memory.requested_targets(strict) == (targets, absent)
+    strict.splits = "nope/test"
+    with pytest.raises(ValueError, match="incomplete parquet"):
+        gemma_soft_memory.requested_targets(strict)
     with pytest.raises(ValueError):
         store_targets(tmp_path, "stage9")
 
@@ -1809,6 +1816,104 @@ def test_stage3_and_personalization_take_upstream_settings_unless_given():
         parse("--recipe", "stage3", "--eval-every-epochs", "1.5")
     with pytest.raises(ValueError):
         parse("--recipe", "stage3", "--warmup-ratio", "1.0")
+
+
+def test_replay_caps_and_validation_only_control():
+    parser = build_parser()
+
+    def parse(recipe, cap, *extra):
+        return resolve_options(
+            parser.parse_args(
+                [
+                    "train",
+                    "--recipe",
+                    recipe,
+                    "--output",
+                    "o",
+                    "--enwiki-replay-rows",
+                    str(cap),
+                    *extra,
+                ]
+            )
+        )
+
+    for recipe in ("stage2-replay-pooled", "stage3"):
+        assert recipe_parts(parse(recipe, 100))[-1] == ("enwiki", 100)
+        assert recipe_parts(parse(recipe, 0))[-1] == ("enwiki", 0)
+    labels, _ = mixture_order([([5], None), ([6], 0)], 23)
+    assert labels.tolist() == [0] * 5
+    for args in [
+        parse("stage3", -1),
+        parse("stage1", 5),
+        parse("stage3", 5, "--datasets", "enwiki"),
+    ]:
+        with pytest.raises(ValueError, match="enwiki-replay-rows"):
+            recipe_parts(args)
+    deviations = gemma_soft_memory.recipe_protocol(parse("stage3", 100), {})[
+        "deviations"
+    ]
+    assert "35,000" not in str(deviations) and "cap per epoch = 100" in str(deviations)
+
+
+def test_choose_batch_and_project_full_training_schedule(tmp_path):
+    parser = build_parser()
+    probes = []
+    for mb, seconds, peak in [(16, 1, 60), (8, 2, 71), (4, 3, 60), (2, 4, 50)]:
+        run = tmp_path / str(mb)
+        run.mkdir()
+        probes.append(str(run))
+        (run / "candidate.json").write_text("{}")
+        (run / "protocol.json").write_text(
+            json.dumps(
+                {
+                    "recipe": "stage3",
+                    "effective_batch": 64,
+                    "batch": mb,
+                    "distributed": {"world_size": 2},
+                }
+            )
+        )
+        (run / "result.json").write_text(
+            json.dumps(
+                {
+                    "completed": True,
+                    "history": [
+                        {"examples": 64, "seconds": seconds, "max_memory_gib": peak}
+                    ]
+                    * 10,
+                    "evaluations": [
+                        {"seconds": 5, "validation": {"a": {"examples": 10}}}
+                    ],
+                }
+            )
+        )
+    args = parser.parse_args(["choose-batch", "--recipe", "stage3", *probes])
+    assert gemma_soft_memory.choose_batch(args) == 4
+    args.max_memory_gib = 40
+    with pytest.raises(ValueError, match="no completed"):
+        gemma_soft_memory.choose_batch(args)
+    command = ["project-time"]
+    for stage in (
+        "stage1",
+        "stage2-replay",
+        "stage3",
+        "personalization-pv4",
+        "personalization-pmv2",
+        "personalization",
+    ):
+        command += ["--run", f"{stage}={probes[2]}"]
+    report = gemma_soft_memory.project_time(parser.parse_args(command))
+    assert [r["validation_examples"] for r in report["measured"]] == [
+        9 * 256,
+        8 * 2560,
+        21 * 48002,
+        6 * 1755,
+        6 * 2059,
+        6 * (1755 + 2059),
+    ]
+    assert report["projections"][2]["validation_hours"] == round(
+        21 * 48002 / 8 / 3600, 2
+    )
 
 
 def test_epoch_orders_reshuffle_and_resample_capped_configs(tmp_path):

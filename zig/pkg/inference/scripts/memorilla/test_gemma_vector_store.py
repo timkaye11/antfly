@@ -229,6 +229,9 @@ def test_precompute_resumes_from_unit_markers_and_verify_catches_damage(
         ]
     )
     assert gemma_soft_memory.verify_store(verify)
+    before = vs.VectorStore(store).identity([("enwiki", "train")])
+    gemma_soft_memory.precompute(precompute_args(tiny_assets, store, "--finalize-only"))
+    assert vs.VectorStore(store).identity([("enwiki", "train")]) == before
     data = bytearray((units / "u00002.questions.f16").read_bytes())
     data[100] ^= 0x01
     (units / "u00002.questions.f16").write_bytes(bytes(data))

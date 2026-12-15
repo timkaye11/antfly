@@ -51,6 +51,7 @@ handoff (readers, protocol, Zig reference rows).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import shutil
 import sys
@@ -466,9 +467,20 @@ def eval_rows(args, target, split_name):
         indices = q.sample_rows(total, RESTATEMENT_ROWS, RESTATEMENT_SEED)
     else:
         indices = list(range(total))
-    expected = EXPECTED_TEST_ROWS.get(target) if split_name == "test" else None
-    if args.require_full and expected is not None and total != expected:
-        raise ValueError(f"{target}/test has {total} rows, expected {expected}")
+    if args.require_full:
+        if split_name not in ("test", "validation"):
+            raise ValueError("--require-full is for validation and test splits")
+        expected = (
+            EXPECTED_TEST_ROWS if split_name == "test" else VALIDATION_ROWS
+        ).get(target)
+        if args.first or args.limit or args.max_new_tokens:
+            raise ValueError(
+                "--require-full excludes sampling and generation budget overrides"
+            )
+        if expected is not None and total != expected:
+            raise ValueError(
+                f"{target}/{split_name} has {total} rows, expected {expected}"
+            )
     return split, indices
 
 
@@ -476,13 +488,23 @@ def shard_path(directory, rank, world):
     return Path(directory) / f"rows.rank-{rank:02d}-of-{world:02d}.jsonl"
 
 
-def read_rows(directory):
-    """Merged rows of every shard of one arm directory (last write wins)."""
+def read_rows(directory, *, rank=None, world=None):
+    """Merge completed shards. During generation never read a peer's live file."""
     rows = {}
     for path in sorted(Path(directory).glob("rows.rank-*.jsonl")):
+        if (
+            rank is not None
+            and path.name.endswith(f"-of-{world:02d}.jsonl")
+            and path != shard_path(directory, rank, world)
+        ):
+            continue
         for line in path.read_text().splitlines():
             if line.strip():
                 row = json.loads(line)
+                if row["name"] in rows:
+                    raise ValueError(
+                        f"duplicate evaluation row {row['name']} in {directory}"
+                    )
                 rows[row["name"]] = row
     return sorted(rows.values(), key=lambda r: r["row"])
 
@@ -497,10 +519,64 @@ def reader_for(target, args):
         )
         if entry is None:
             raise ValueError(f"selection.json has no reader for {target}")
-        return Path(entry["reader"])
+        directory = Path(entry["reader"])
+        if (
+            "reader_sha256" in entry
+            and vs.sha256_file(directory / "reader.safetensors")
+            != entry["reader_sha256"]
+        ):
+            raise ValueError(f"selected reader changed for {target}")
+        return directory
     if args.candidate is None:
         raise ValueError("soft arms need --candidate or --selection")
     return Path(args.candidate)
+
+
+def fingerprint(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def generation_metadata(args, target, split, indices, protocol, rank):
+    """One immutable contract per target, shared by all arms and rank counts."""
+    reader = reader_for(target, args) if args.selection or args.candidate else None
+    weights = None
+    if reader is not None:
+        weights = reader / (
+            "reader.safetensors"
+            if (reader / "candidate.json").exists()
+            else "resume.pt"
+        )
+    metadata = {
+        "schema": SCHEMA,
+        "target": target,
+        "split": split.split,
+        "rows": len(indices),
+        "split_rows": len(split),
+        "indices_sha256": fingerprint(indices),
+        "expected_test_rows": EXPECTED_TEST_ROWS.get(target),
+        "protocol": protocol,
+        "budget_override": args.max_new_tokens,
+        "decoder": gsm.model_identity(args.decoder),
+        "data_root": str(args.data_root),
+        "store_sha256": vs.sha256_file(
+            args.vector_store / target / split.split / "manifest.json"
+        ),
+        "selection": str(args.selection) if args.selection else None,
+        "candidate": str(args.candidate) if args.candidate else None,
+        "reader": str(reader) if reader else None,
+        "reader_sha256": vs.sha256_file(weights) if weights else None,
+        "rag_top_k": RAG_TOP_K,
+        "noise_base": NOISE_BASE,
+    }
+    path = args.output / target / "generation.json"
+    if path.exists():
+        if fingerprint(json.loads(path.read_text())) != fingerprint(metadata):
+            raise ValueError(
+                f"{path} differs from this run, use a fresh output directory"
+            )
+    elif rank == 0:
+        save_json(path, metadata)
+    return metadata
 
 
 def generate(args):
@@ -516,6 +592,8 @@ def generate(args):
             )
             split_name = args.split or default_split(target)
             split, indices = eval_rows(args, target, split_name)
+            metadata = generation_metadata(args, target, split, indices, protocol, rank)
+            run_id = fingerprint(metadata)
             start, end = gsm.contiguous_share(len(indices), world, rank)
             mine = indices[start:end]
             for arm in args.arms.split(","):
@@ -526,7 +604,13 @@ def generate(args):
                 directory = Path(args.output) / target / arm
                 directory.mkdir(parents=True, exist_ok=True)
                 path = shard_path(directory, rank, world)
-                done = {r["name"] for r in read_rows(directory)}
+                existing = read_rows(directory, rank=rank, world=world)
+                if any(
+                    r.get("generation_id") != run_id or r["arm"] != arm
+                    for r in existing
+                ):
+                    raise ValueError(f"incompatible generation rows in {directory}")
+                done = {r["name"] for r in existing}
                 if arm in MEMORY_ARMS:
                     evaluator.load_reader(reader_for(target, args))
                 todo = [i for i in mine if f"{target}:{split_name}:{i}" not in done]
@@ -545,6 +629,7 @@ def generate(args):
                     records, _ = evaluator.run_batch(protocol, arm, rows)
                     with path.open("a") as stream:
                         for record in records:
+                            record["generation_id"] = run_id
                             stream.write(json.dumps(record, ensure_ascii=False) + "\n")
                 emit(
                     "generated",
@@ -556,22 +641,6 @@ def generate(args):
                     rows=len(todo),
                     skipped_done=len(mine) - len(todo),
                     seconds=round(time.perf_counter() - started, 1),
-                )
-                save_json(
-                    Path(args.output) / target / "generation.json",
-                    {
-                        "schema": SCHEMA,
-                        "target": target,
-                        "split": split_name,
-                        "rows": len(indices),
-                        "split_rows": len(split),
-                        "expected_test_rows": EXPECTED_TEST_ROWS.get(target),
-                        "protocol": {k: v for k, v in protocol.items()},
-                        "selection": str(args.selection) if args.selection else None,
-                        "candidate": str(args.candidate) if args.candidate else None,
-                        "rag_top_k": RAG_TOP_K,
-                        "noise_base": NOISE_BASE,
-                    },
                 )
     finally:
         evaluator.close()
@@ -691,6 +760,19 @@ def score_target(args, target, scorer, tokenizer=None):
     protocol = scoring_protocol(target_protocol(target, args.upstream_source), metrics)
     arms = [a for a in ARMS if (directory / a).is_dir()]
     rows = {arm: read_rows(directory / arm) for arm in arms}
+    run_id = fingerprint(generation)
+    if generation["target"] != target:
+        raise ValueError(f"wrong target in {directory}/generation.json")
+    for arm, records in rows.items():
+        for r in records:
+            if (
+                r.get("generation_id") != run_id
+                or r["arm"] != arm
+                or r["name"] != f"{target}:{generation['split']}:{r['row']}"
+                or not 0 <= r["row"] < generation["split_rows"]
+                or (arm in MEMORY_ARMS and r["reader"] != generation["reader"])
+            ):
+                raise ValueError(f"incompatible evaluation row in {directory / arm}")
     table = None
     if protocol["scoring"] == q.CHOICE_SCORING:
         table = scorer.table(directory, [r for arm in arms for r in rows[arm]])
@@ -708,6 +790,11 @@ def score_target(args, target, scorer, tokenizer=None):
         "target": target,
         "split": generation["split"],
         "rows_selected": generation["rows"],
+        "indices_sha256": generation["indices_sha256"],
+        "max_new_tokens": generation["protocol"]["max_new_tokens"],
+        "split_rows": generation["split_rows"],
+        "reader_sha256": generation["reader_sha256"],
+        "budget_override": generation["budget_override"],
         "expected_test_rows": generation.get("expected_test_rows"),
         "metrics_implementation": "pinned upstream memorilla.metrics via"
         " qwen_hybrid_eval.score_arm",
@@ -721,7 +808,11 @@ def score_target(args, target, scorer, tokenizer=None):
             continue
         scored = q.score_arm(protocol, rows[arm], "full", metrics, table)
         scored["prompt_truncated"] = sum(r["prompt_truncated"] for r in rows[arm])
-        scored["complete"] = len(rows[arm]) == generation["rows"]
+        scored["complete"] = (
+            scored["rows"] == generation["rows"]
+            and fingerprint([r["row"] for r in rows[arm]])
+            == generation["indices_sha256"]
+        )
         report["arms"][arm] = scored
         per_row[arm] = q.per_row_scores(protocol, rows[arm], "full", metrics, table)
         with (directory / arm / "per_row.jsonl").open("w") as stream:
@@ -747,6 +838,20 @@ def score_target(args, target, scorer, tokenizer=None):
     return report
 
 
+def full_coverage(report, split, expected, arms):
+    if (
+        report.get("split") != split
+        or report.get("split_rows") != expected
+        or report.get("rows_selected") != expected
+    ):
+        return False
+    for arm in arms:
+        result = report.get("arms", {}).get(arm, {})
+        if not result.get("complete") or result.get("rows") != expected:
+            return False
+    return True
+
+
 def soundness(reports):
     """The pre-registered verdict over the per-benchmark reports."""
     checks, missing = {}, []
@@ -756,7 +861,17 @@ def soundness(reports):
             .get("intervals", {})
             .get("soft-minus-closed-book")
         )
-        if not ci or not ci.get("rows"):
+        report = reports.get(target) or {}
+        expected = EXPECTED_TEST_ROWS[target]
+        if (
+            not full_coverage(
+                report, "test", expected, ("closed-book", "rag-5", "soft")
+            )
+            or report.get("budget_override") is not None
+            or not ci
+            or ci.get("rows") != expected
+            or report["intervals"].get("soft-minus-rag-5", {}).get("rows") != expected
+        ):
             missing.append(target)
             continue
         checks[target] = {
@@ -829,13 +944,41 @@ def score(args, scorer=None):
     restatement = reports.get("enwiki")
     if restatement and "soft" in restatement["arms"]:
         summary["restatement"] = {
+            "split": restatement["split"],
             "rows": restatement["arms"]["soft"]["rows"],
             "rougeL": restatement["arms"]["soft"]["metrics"].get("rougeL"),
-            "max_new_tokens": RESTATEMENT_ROWS,
+            "max_new_tokens": restatement["max_new_tokens"],
         }
+    if args.require_full:
+        verdict = summary["soundness"]
+        missing = verdict.get("missing", [])
+        if (
+            not noise
+            or noise["rows"] != EXPECTED_TEST_ROWS["factkg"]
+            or not reports["factkg"]["arms"]["soft-noise"]["complete"]
+        ):
+            missing.append("factkg/soft-noise")
+        if (
+            not restatement
+            or restatement["split"] != "validation"
+            or restatement["budget_override"] is not None
+            or restatement["rows_selected"] != RESTATEMENT_ROWS
+            or restatement["indices_sha256"]
+            != fingerprint(
+                q.sample_rows(
+                    restatement["split_rows"], RESTATEMENT_ROWS, RESTATEMENT_SEED
+                )
+            )
+            or not restatement["arms"].get("soft", {}).get("complete")
+        ):
+            missing.append("enwiki/soft")
+        if missing:
+            verdict.update(verdict="incomplete", missing=missing)
     save_json(root / "result.json", summary)
     (root / "result.md").write_text(summary_markdown(summary))
     emit("scored", targets=targets, verdict=summary["soundness"]["verdict"])
+    if args.require_full and summary["soundness"]["verdict"] == "incomplete":
+        raise ValueError(f"incomplete test scores: {summary['soundness']['missing']}")
     return summary
 
 
@@ -916,8 +1059,10 @@ def summary_markdown(summary):
     if summary.get("restatement"):
         lines += [
             "",
-            f"Restatement (enwiki validation, {summary['restatement']['rows']} rows,"
-            f" 512 new tokens): ROUGE-L {summary['restatement']['rougeL']}",
+            (
+                f"Restatement (enwiki {summary['restatement']['split']}, {summary['restatement']['rows']} rows,"
+                f" {summary['restatement']['max_new_tokens']} new tokens): ROUGE-L {summary['restatement']['rougeL']}"
+            ),
         ]
     verdict = summary["soundness"]
     lines += ["", f"Soundness: **{verdict['verdict']}**. Rule: {verdict['rule']}."]
@@ -946,6 +1091,22 @@ def select_epochs(args):
     runs = dict(item.split("=", 1) for item in args.run)
     if "stage3" not in runs:
         raise ValueError("--run stage3=DIR is required")
+    if args.require_full and set(runs) != {"stage3", *PERSONALIZED}:
+        raise ValueError("full selection requires stage3, pv4 and pmv2 runs")
+    candidates = {}
+    for key, run in runs.items():
+        protocol = json.loads((Path(run) / "protocol.json").read_text())
+        count = protocol["epochs"]
+        epochs = epoch_dirs(run)
+        if not epochs or [d.name for d in epochs] != [
+            f"epoch-{i:02d}" for i in range(count)
+        ]:
+            raise ValueError(f"{run} needs all {count} epoch candidates")
+        if args.require_full and (
+            count != 5 or protocol["recipe"] != PERSONALIZED.get(key, key)
+        ):
+            raise ValueError(f"expected five epochs of {key} in {run}")
+        candidates[key] = epochs
     root = Path(args.validation_root)
     selection = {
         "schema": SCHEMA,
@@ -960,20 +1121,31 @@ def select_epochs(args):
     }
     for target in gsm.STAGE3_CONFIGS:
         key = target if target in runs and target in PERSONALIZED else "stage3"
-        epochs = epoch_dirs(runs[key])
-        if not epochs:
-            raise ValueError(f"{runs[key]} has no epoch-NN candidates")
-        has_validation = bool(gsm.split_files(args.data_root, target, "validation"))
+        epochs = candidates[key]
+        has_validation = target in VALIDATION_ROWS
         if not has_validation:
             chosen, scores = epochs[-1], None
             rule = gsm.NO_VALIDATION_SELECTION
         else:
             scores = {}
+            expected = len(open_split(args.data_root, target, "validation", False))
+            if args.require_full and expected != VALIDATION_ROWS[target]:
+                raise ValueError(f"incomplete validation data for {target}")
             for directory in epochs:
                 path = root / key / directory.name / target / "result.json"
                 if not path.exists():
                     raise FileNotFoundError(f"missing validation result {path}")
                 report = json.loads(path.read_text())
+                if (
+                    report.get("target") != target
+                    or not full_coverage(report, "validation", expected, ("soft",))
+                    or report.get("reader_sha256")
+                    != vs.sha256_file(directory / "reader.safetensors")
+                    or (args.require_full and report.get("budget_override") is not None)
+                ):
+                    raise ValueError(
+                        f"incomplete or mismatched validation result {path}"
+                    )
                 scores[directory.name] = report["arms"]["soft"]["metrics"][
                     PRIMARY_METRIC[target]
                 ]
@@ -982,6 +1154,7 @@ def select_epochs(args):
             rule = "best-validation-primary-metric"
         selection["benchmarks"][target] = {
             "reader": str(chosen),
+            "reader_sha256": vs.sha256_file(chosen / "reader.safetensors"),
             "run": key,
             "epoch": chosen.name,
             "rule": rule,
@@ -989,9 +1162,12 @@ def select_epochs(args):
             "validation_scores": scores,
         }
     selection["benchmarks"]["enwiki"] = {
-        "reader": str(epoch_dirs(runs["stage3"])[-1]),
+        "reader": str(candidates["stage3"][-1]),
+        "reader_sha256": vs.sha256_file(
+            candidates["stage3"][-1] / "reader.safetensors"
+        ),
         "run": "stage3",
-        "epoch": epoch_dirs(runs["stage3"])[-1].name,
+        "epoch": candidates["stage3"][-1].name,
         "rule": "last-stage3-epoch (restatement)",
     }
     save_json(args.output, selection)
@@ -1017,7 +1193,7 @@ def export(args):
     readers, names = {}, {}
     for target in gsm.STAGE3_CONFIGS:
         entry = selection["benchmarks"][target]
-        source = Path(entry["reader"])
+        source = reader_for(target, args)
         name = f"{entry['run']}-{source.name}"
         names[target] = name
         if name not in readers:
@@ -1202,9 +1378,11 @@ def eval_projection(sample_root, target_gpus=(2, 8), selection_epochs=5):
         for arm in ("closed-book", "rag-5", "soft"):
             jobs.append(("test", target, arm, rows))
     jobs.append(("noise", "factkg", "soft-noise", EXPECTED_TEST_ROWS["factkg"]))
-    jobs.append(("restatement", "enwiki", "soft", RESTATEMENT_ROWS))
+    jobs.append(("restatement", "enwiki", "soft", 3 * RESTATEMENT_ROWS))
     for target, rows in VALIDATION_ROWS.items():
         jobs.append(("selection", target, "soft", rows * selection_epochs))
+        if target in PERSONALIZED:
+            jobs.append(("personalization", target, "soft", rows * selection_epochs))
     lines, totals = [], {}
     for kind, target, arm, rows in jobs:
         seconds = rate.get((target, arm)) or rate.get((target, "soft"))
@@ -1223,6 +1401,7 @@ def eval_projection(sample_root, target_gpus=(2, 8), selection_epochs=5):
         )
     total = sum(totals.values())
     return {
+        "generations": sum(count for _, _, _, count in jobs),
         "measured_seconds_per_row": {
             f"{t}/{a}": round(s, 4) for (t, a), s in rate.items()
         },
@@ -1297,6 +1476,11 @@ def build_parser():
     s.add_argument("--resamples", type=int, default=q.BOOTSTRAP_RESAMPLES)
     s.add_argument("--bootstrap-seed", type=int, default=23)
     s.add_argument("--report-doc-tokens", action="store_true")
+    s.add_argument(
+        "--require-full",
+        action="store_true",
+        help="require all test arms, noise and restatement",
+    )
 
     e = sub.add_parser(
         "select-epochs", help="per-benchmark reader choice -> selection.json"
@@ -1306,6 +1490,11 @@ def build_parser():
         "--run", action="append", required=True, help="stage3=DIR, pv4=DIR, pmv2=DIR"
     )
     e.add_argument("--validation-root", type=Path, required=True)
+    e.add_argument(
+        "--require-full",
+        action="store_true",
+        help="require all three five-epoch runs and full validation budgets",
+    )
     e.add_argument("--output", type=Path, required=True)
 
     x = sub.add_parser("export", help="the Zig handoff bundle and reference rows")

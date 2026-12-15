@@ -1,8 +1,10 @@
 # Latent memory for the EmbeddingGemma 2 / Gemma 4 pair
 
-Status: step 1 (compatibility probes) done 2026-11-12. Companion to
-`memorilla-copy17-native.md`, whose reader, copy head, snapping and serving
-path this plan reuses with a different encoder/decoder pair.
+**Launch status, 2026-12-15.** Start Gemmarilla at [section 7.9](#79-commands-for-the-2-gpu-vm-in-order).
+Section 7 is the active plan. Sections 1–6 record earlier experiments and
+proposals. Start from a fresh pooled reader with 16 soft slots and frozen
+EmbeddingGemma 2 and Gemma 4 E4B. GPU equivalence, BF16 parity and throughput
+are pending. The older local Stage 1 checkpoint is incompatible.
 
 ## 1. Why the recipe transfers
 
@@ -267,8 +269,9 @@ Trainer flags:
 Subcommands of `gemma_soft_memory.py`: `train`, `eval`, `probe`,
 `precompute`, `verify-store`, `subset` (seeded small parquet copies for
 probes), `reference-vectors`, `compare-vectors`, `compare-runs` (training
-equivalence of two run directories) and `project-time` (stage wall-clock from
-measured runs, plus the full precompute's and the evaluation's hours).
+equivalence of two run directories), `choose-batch` (probe selection) and
+`project-time` (stage wall-clock from measured runs, plus the full
+precompute's and the evaluation's hours).
 `gemma_soft_eval.py`: `generate`, `score`, `select-epochs`, `export`,
 `project`.
 
@@ -320,8 +323,10 @@ measured runs, plus the full precompute's and the evaluation's hours).
   `stopped`). An evaluation that was due or interrupted is recorded as
   `pending_evaluation` and runs first after `--resume`. The worst-case delay
   is one micro-batch plus one checkpoint write (a pooled reader with AdamW
-  state is ~230 MB), well inside torchrun's 30 s grace. Resume with the same
-  command plus `--resume`.
+  state is ~230 MB). Measure this on the target volume against torchrun's
+  30 s grace. Initial validation also participates in signal checks. A stop there or
+  before the first update saves step zero. A kill during model loading can
+  still leave no checkpoint. Resume only when `resume.pt` exists.
 - Checkpoints: every `--save-every` steps, every epoch end and the final
   step write `checkpoints/step-NNNNNNN.pt` atomically (`.partial`, fsync,
   rename), then `resume.pt` is swapped atomically to a hard link of it (a
@@ -639,6 +644,16 @@ sound when soft beats closed-book with a CI lower bound above 0 on TriviaQA,
 NarrativeQA and FactKG and soft is not significantly below closed-book (CI
 upper bound >= 0) on any benchmark (`incomplete` until all eight are scored).
 
+Rank 0 alone writes each target's generation.json. Each shard row records
+the generation settings' digest, including selected indices, store manifest,
+decoder identity, budget and reader weights. Rerun an interrupted generation
+with the same arguments, optionally changing the number of ranks. A different
+reader or protocol needs a fresh directory. Start fresh for outputs predating
+these digests. Scoring checks row identities, duplicate rows, full split sizes
+and paired coverage. A sample or a shortened generation budget cannot earn a
+soundness verdict. Strict final scoring also requires the noise arm and the
+fixed 512-row EnWiki sample. A missing job stops the launch sequence.
+
 ### 7.8 Handoff export
 
 `gemma_soft_eval.py export --stage3 RUN --selection selection.json` writes:
@@ -668,7 +683,7 @@ Assumed layout: `export MEMORILLA_ASSET_ROOT=/data/memorilla` holding
 `models/qwen3-embedding-4b` (choice scoring), `upstream` (pinned),
 `data/memorilla-data` (the `data/` folder only) and an empty `vectors/`;
 `RUNS=/data/runs/gemmarilla`; `S=zig/pkg/inference/scripts/memorilla`;
-`PY=python -u` from the uv venv (torch 2.9, transformers 5.22.2,
+`PY="python -u"` from the uv venv (torch 2.9, transformers 5.22.2,
 sentencepiece 0.2.3, pyarrow, safetensors, PyYAML, rouge-score 0.1.2, nltk
 with its wordnet and punkt data, pytest). Copy the workstation's NEW
 reference set
@@ -676,17 +691,61 @@ reference set
 (SentencePiece ids; not the older `reference-vectors/`) to
 `$RUNS/phase0/reference-cpu/`.
 
+Use Bash from the repository root with the venv activated. Keep the inner
+`data/` folder, for example `$MEMORILLA_ASSET_ROOT/data/memorilla-data/data/enwiki/`.
+The large upstream embeddings folder is unused. For the first run use a fresh
+run root. Keep the asset and run paths consistent on both hosts.
+
+```bash
+set -euo pipefail
+export MEMORILLA_ASSET_ROOT=/data/memorilla HF_HUB_OFFLINE=1
+RUNS=/data/runs/gemmarilla
+S=zig/pkg/inference/scripts/memorilla
+PY="python -u"
+E=$RUNS/phase0/equivalence
+P=$RUNS/phase0/throughput
+mkdir -p "$RUNS/phase0"
+test -s "$RUNS/phase0/reference-cpu/manifest.json"
+$PY $S/gemma_soft_memory.py precompute --recipes all --plan-only --require-full > "$RUNS/phase0/splits.jsonl"
+python - "$RUNS/phase0" "$MEMORILLA_ASSET_ROOT" <<'CHECK'
+import hashlib, json, sys
+from pathlib import Path
+phase, assets = map(Path, sys.argv[1:])
+plan = json.loads((phase / "splits.jsonl").read_text().splitlines()[-1])
+assert (plan["splits"], plan["rows"], plan["collections"]) == (41, 3832739, 3742917)
+ref = phase / "reference-cpu"
+manifest = json.loads((ref / "manifest.json").read_text())
+assert manifest["cases"] == 152 and manifest["tokenizer"]["file"] == "tokenizer.model"
+for name, entry in manifest["files"].items():
+    assert hashlib.sha256((ref / name).read_bytes()).hexdigest() == entry["sha256"], name
+encoder = assets / "models/embeddinggemma2"
+assert hashlib.sha256((encoder / "tokenizer.model").read_bytes()).hexdigest() == manifest["tokenizer"]["sha256"]
+with (encoder / "model.safetensors").open("rb") as weights:
+    assert hashlib.file_digest(weights, "sha256").hexdigest() == manifest["encoder"]["weights_sha256"]["model.safetensors"]
+for model in ("gemma-4-e4b-it", "qwen3-embedding-4b"):
+    assert any((assets / "models" / model).glob("*.safetensors")), model
+CHECK
+```
+
 1. CPU suite: the Gemma test files only (every test must pass; the GPU file
    skips without GPUs). The whole directory would also run
    `test_qwen_hybrid_eval.py`, one of whose tests fails on transformers 5.22
    independently of this work.
    ```
-   CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 python -m pytest -q $S/test_gemma_soft_memory.py $S/test_gemma_vector_store.py $S/test_gemma_soft_distributed.py $S/test_gemma_soft_eval.py $S/test_gemma_memory.py $S/test_gemma_soft_memory_gpu.py
+   CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 python -m pytest -q -rs $S/test_gemma_soft_memory.py $S/test_gemma_vector_store.py $S/test_gemma_soft_distributed.py $S/test_gemma_soft_eval.py $S/test_gemma_memory.py $S/test_gemma_soft_memory_gpu.py
    ```
 2. GPU equivalence (1 GPU vs 2 GPUs, real models, 8 steps of 128, dropout
    0.1; losses within 1e-3, reader weights within 1e-4 norm-relative):
-   `GEMMA_SOFT_GPU_EQUIVALENCE_DIR=$RUNS/phase0/equivalence python -m pytest -q $S/test_gemma_soft_memory_gpu.py`.
-   Plain command form:
+   Run on a dedicated VM with devices 0 and 1 available. The pytest wrapper
+   sets device visibility. Verify that the GPU test actually ran.
+
+   ```bash
+   python -c 'import torch; assert torch.cuda.device_count() >= 2'
+   GEMMA_SOFT_GPU_EQUIVALENCE_DIR=$E python -m pytest -q -rs $S/test_gemma_soft_memory_gpu.py
+   python -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["passed"] and r["steps"] == 8' "$E/equivalence.json"
+   ```
+
+   Equivalent plain commands for a fresh directory (choose one method):
    ```
    E=$RUNS/phase0/equivalence
    $PY $S/gemma_soft_memory.py subset --splits enwiki/train,enwiki/validation --train-rows 2048 --eval-rows 64 --output $E/data
@@ -713,87 +772,128 @@ reference set
    2; only with the user's approval): `compare-vectors --reference
    $RUNS/phase0/reference-cpu --antfly-url http://HOST:PORT/ai/v1 --model
    <embedder name>`.
-5. Micro-batch tuning and throughput, with the real recipes, on seeded subsets
-   of every recipe split (the subset store also measures the precompute):
+5. Run the two-GPU throughput probes in a new directory. The script makes
+   the subset and its store, sweeps five recipes independently, samples all
+   generation arms on training rows and exercises the real choice scorer.
+
+   ```bash
+   bash "$S/gemma_phase0_throughput.sh" "$P"
+   cat "$P/projection.json"
    ```
-   P=$RUNS/phase0/throughput
-   $PY $S/gemma_soft_memory.py subset --recipes stage1,stage2-replay,stage3 --train-rows 2048 --eval-rows 128 --output $P/data
-   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py precompute --data-root $P/data --vector-store $P/store --recipes stage1,stage2-replay,stage3 > $P/precompute.log
-   C="--data-root $P/data --vector-store $P/store --max-steps 10 --skip-initial-eval --save-every 1000"
-   for MB in 8 16 32; do
-     torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --batch $MB $C --eval-every 1000 --output $P/stage1-mb$MB > $P/stage1-mb$MB.log
-   done
-   # MB = the largest micro-batch near 70 GB (max_memory_gib in result.json)
-   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage2-replay-pooled --init $P/stage1-mb$MB --batch $MB $C --eval-every 1000 --output $P/stage2-mb$MB
-   for MB3 in 4 8 16; do   # Stage 3: decoder length 2048, effective batch 64
-     torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe stage3 --init $P/stage2-mb$MB --batch $MB3 $C --output $P/stage3-mb$MB3 > $P/stage3-mb$MB3.log
-   done
-   # MB3 = the largest Stage 3 micro-batch near 70 GB; personalization (effective 16):
-   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py train --recipe personalization-pv4 --init $P/stage3-mb$MB3 --batch 8 $C --output $P/personal-mb8
-   # evaluation throughput sample (real budgets; every arm, noise, restatement)
-   G="$S/gemma_soft_eval.py generate --data-root $P/data --vector-store $P/store --candidate $P/stage3-mb$MB3 --output $P/eval-sample"
-   torchrun --standalone --nproc_per_node 2 $G --first 64
-   torchrun --standalone --nproc_per_node 2 $G --benchmarks factkg --arms soft-noise --first 64
-   torchrun --standalone --nproc_per_node 2 $G --benchmarks enwiki --arms soft --first 32
-   $PY $S/gemma_soft_memory.py project-time --run stage1=$P/stage1-mb$MB --run stage2-replay=$P/stage2-mb$MB --run stage3=$P/stage3-mb$MB3 --run personalization=$P/personal-mb8 --precompute-store $P/store --eval-sample $P/eval-sample --target-gpus 2 8 --skip-steps 3 --output $P/projection.json
-   ```
-   `projection.json` holds the hours per stage (training plus, for Stage 3
-   and personalization, the in-training validation: 20 passes over 48,002
-   validation rows and 5 over PMv2's 2,059), the evaluation's GPU hours
-   (`evaluation`: the three test arms on the full splits, the FactKG noise
-   arm, restatement and the epoch selection, i.e. the soft arm on the five
-   validation splits for five Stage 3 epochs plus the personalization
-   epochs, about 317,000 generations in all) and `precompute` (encoder
-   tokens/s per GPU, hours at 2 and 8 GPUs, `run_on`). Projections assume
-   linear data-parallel scaling; the 8-GPU node confirms.
+
+   `choose-batch` picks the fastest successful probe after three warm-up
+   steps with peak allocation at most 70 GiB and an integral accumulation
+   count on eight GPUs. A CUDA out-of-memory error stops only that sweep.
+   Any other failure or no compatible probe stops the script. It writes
+   `batches.txt` in Stage 1, Stage 2, Stage 3, PV4, PMv2 order. Confirm
+   memory and throughput on eight GPUs before scaling up. Keep trial
+   outputs separate from full runs.
+
+   `projection.json` includes initial and final validation. Stages 1 and 2
+   have 9 and 8 passes respectively. Stage 3 has 21 passes over 48,002 rows.
+   Each personalization run has six passes (PV4 1,755 rows and PMv2 2,059).
+   Generation covers 318,152 rows, including five epochs on both sets of
+   personalization validation runs and restatement after all three stages.
+   These are linear scaling estimates. Allow extra time for loading, scoring,
+   checkpoint I/O, replay pilots and export. Inspect `evaluation.unmeasured`
+   and `precompute.run_on`.
+
 6. Full precompute (all 41 splits, ~100 GB) on this 2-GPU VM, unless step 5's
    `precompute.hours_on_2_gpus` is above 12; then run the same command on the
    8-GPU node with `--nproc_per_node 8`. Then verify:
    ```
-   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py precompute --recipes all > $RUNS/phase0/precompute.log
-   $PY $S/gemma_soft_memory.py verify-store --recipes all
+   torchrun --standalone --nproc_per_node 2 $S/gemma_soft_memory.py precompute --recipes all --require-full > $RUNS/phase0/precompute.log
+   $PY $S/gemma_soft_memory.py verify-store --recipes all --require-full
    $PY $S/gemma_soft_memory.py compare-vectors --reference $RUNS/phase0/reference-cpu --store $MEMORILLA_ASSET_ROOT/vectors/embeddinggemma2-768 --output $RUNS/phase0/compare-store-vs-cpu
    ```
    Interrupted ranks resume from the unit markers by rerunning the same
-   command; `--finalize-only` rewrites the indices.
+   command. Rebuilding identical indices preserves split manifest digests.
 
 ### 7.10 Phases 1-3, evaluation and handoff (8-GPU node)
 
-Every training command is requeueable: rerun it with `--resume` after a
-preemption. `MB`/`MB3` come from step 5; `T8="torchrun --standalone
---nproc_per_node 8"`; `EV="$T8 $S/gemma_soft_eval.py generate"`;
-`SC="$PY $S/gemma_soft_eval.py score --scorer-device cuda"`.
-```
+Transfer the finalized store and `$P/batches.txt` to the training node,
+or mount the shared volume. Repeat the setup block in §7.9 and verify the
+store on the training host. Resume a preempted training run with the same
+command plus `--resume` if `resume.pt` exists. Otherwise use a fresh output
+directory. Run each phase separately and inspect the validation reports
+before proceeding. Never initialize Stage 1 from a probe.
+
+```bash
+read -r MB1 MB2 MB3 MBPV4 MBPMV2 < "$P/batches.txt"
+T8="torchrun --standalone --nproc_per_node 8"
+EV="$T8 $S/gemma_soft_eval.py generate"
+SC="$PY $S/gemma_soft_eval.py score --scorer-device cuda"
 # Phase 1: Stage 1 (15,468 steps), then restatement
-$T8 $S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --batch $MB --save-every 500 --output $RUNS/stage1
+$T8 $S/gemma_soft_memory.py train --recipe stage1 --reader-streams pooled --reader-dropout 0.1 --batch $MB1 --save-every 500 --output $RUNS/stage1
 $EV --benchmarks enwiki --arms soft --candidate $RUNS/stage1 --output $RUNS/eval/stage1 && $SC --output $RUNS/eval/stage1
 # Phase 2: Stage 2 with replay (12,063 steps), then restatement
-$T8 $S/gemma_soft_memory.py train --recipe stage2-replay-pooled --init $RUNS/stage1 --batch $MB --save-every 500 --output $RUNS/stage2
+$T8 $S/gemma_soft_memory.py train --recipe stage2-replay-pooled --init $RUNS/stage1 --batch $MB2 --save-every 500 --output $RUNS/stage2
 $EV --benchmarks enwiki --arms soft --candidate $RUNS/stage2 --output $RUNS/eval/stage2 && $SC --output $RUNS/eval/stage2
 # Phase 3: Stage 3 (5 epochs, 27,340 steps) and the personalization runs
 $T8 $S/gemma_soft_memory.py train --recipe stage3 --init $RUNS/stage2 --batch $MB3 --save-every 500 --output $RUNS/stage3
-$T8 $S/gemma_soft_memory.py train --recipe personalization-pv4 --init $RUNS/stage3/epoch-04 --batch 2 --output $RUNS/personalization-pv4
-$T8 $S/gemma_soft_memory.py train --recipe personalization-pmv2 --init $RUNS/stage3/epoch-04 --batch 2 --output $RUNS/personalization-pmv2
+$T8 $S/gemma_soft_memory.py train --recipe personalization-pv4 --init $RUNS/stage3/epoch-04 --batch $MBPV4 --output $RUNS/personalization-pv4
+$T8 $S/gemma_soft_memory.py train --recipe personalization-pmv2 --init $RUNS/stage3/epoch-04 --batch $MBPMV2 --output $RUNS/personalization-pmv2
 # epoch selection on the validation splits
 for E in $RUNS/stage3/epoch-*; do
-  $EV --split validation --benchmarks pv4,pmv2,factkg,triviaqa,narrativeqa --arms soft --candidate $E --output $RUNS/eval/validation/stage3/$(basename $E)
+  $EV --require-full --split validation --benchmarks pv4,pmv2,factkg,triviaqa,narrativeqa --arms soft --candidate $E --output $RUNS/eval/validation/stage3/$(basename $E)
   $SC --output $RUNS/eval/validation/stage3/$(basename $E)
 done
 for K in pv4 pmv2; do for E in $RUNS/personalization-$K/epoch-*; do
-  $EV --split validation --benchmarks $K --arms soft --candidate $E --output $RUNS/eval/validation/$K/$(basename $E)
+  $EV --require-full --split validation --benchmarks $K --arms soft --candidate $E --output $RUNS/eval/validation/$K/$(basename $E)
   $SC --output $RUNS/eval/validation/$K/$(basename $E)
 done; done
-# write the pre-registered rule into this plan BEFORE generating test rows
-$PY $S/gemma_soft_eval.py select-epochs --run stage3=$RUNS/stage3 --run pv4=$RUNS/personalization-pv4 --run pmv2=$RUNS/personalization-pmv2 --validation-root $RUNS/eval/validation --output $RUNS/eval/selection.json
+# Freeze the selection from validation before generating any final test rows
+$PY $S/gemma_soft_eval.py select-epochs --require-full --run stage3=$RUNS/stage3 --run pv4=$RUNS/personalization-pv4 --run pmv2=$RUNS/personalization-pmv2 --validation-root $RUNS/eval/validation --output $RUNS/eval/selection.json
 # test splits: three arms, FactKG noise, restatement of the Stage 3 reader
 $EV --selection $RUNS/eval/selection.json --require-full --output $RUNS/eval/test
 $EV --selection $RUNS/eval/selection.json --benchmarks factkg --arms soft-noise --output $RUNS/eval/test
 $EV --selection $RUNS/eval/selection.json --benchmarks enwiki --arms soft --output $RUNS/eval/test
-$SC --output $RUNS/eval/test --report-doc-tokens     # result.json / result.md + soundness verdict
+$SC --require-full --output $RUNS/eval/test --report-doc-tokens     # result.json / result.md + soundness verdict
 # handoff for the Zig port
 $PY $S/gemma_soft_eval.py export --stage3 $RUNS/stage3 --selection $RUNS/eval/selection.json --output $RUNS/handoff
 ```
-Personalization uses `--batch 2` on 8 GPUs (2 x 1 x 8 = 16).
+Personalization uses a per-rank batch of 1 or 2 on eight GPUs for an
+effective batch of 16. The maximum per-rank batch is 16 for Stages 1–2
+and 8 for Stage 3.
+
+#### Replay pilots before Stages 2 and 3
+
+The loss averages over all labeled tokens in each optimizer step. A CPU audit
+sampled 16,384 rows per setting from complete batches of the first epoch,
+using seed 23 for the mixture and batch sampling. Longer EnWiki targets give
+replay a large share of the labels.
+
+| Recipe | Default rows | EnWiki label share | Trial rows | EnWiki label share |
+|---|---:|---:|---:|---:|
+| Stage 2 | 200,000 | 41.2% | 50,000 | 14.2% |
+| Stage 3 | 35,000 | 61.0% | 5,000 | 18.9% |
+
+These shares measure exposure. Compare quality on the same starting
+checkpoint and step budget before choosing a cap for a full run.
+A cap of zero retains EnWiki validation. Each history row records
+`enwiki_examples`, `enwiki_answer_tokens` and `enwiki_token_share`.
+
+```bash
+replay_pilot() {
+  local recipe=$1 init=$2 batch=$3 cap=$4
+  local trial="$RUNS/pilots/$recipe-$cap"
+  $T8 $S/gemma_soft_memory.py train --recipe "$recipe" --init "$init" --batch "$batch" \
+    --enwiki-replay-rows "$cap" --max-steps 200 --warmup-ratio 0.1 \
+    --skip-initial-eval --validation-slice 256 --output "$trial"
+  $EV --split validation --benchmarks triviaqa,narrativeqa,factkg,enwiki --arms soft \
+    --candidate "$trial" --limit 512 --eval-seed 23 --output "$trial/eval"
+  $SC --output "$trial/eval"
+}
+# After Stage 1
+for cap in 200000 50000; do replay_pilot stage2-replay-pooled "$RUNS/stage1" "$MB2" "$cap"; done
+# After Stage 2
+for cap in 35000 5000; do replay_pilot stage3 "$RUNS/stage2" "$MB3" "$cap"; done
+```
+
+Compare validation QA and EnWiki ROUGE-L in each trial's `eval/result.md`.
+If a lower cap improves QA while preserving restatement, record that choice
+and add `--enwiki-replay-rows CAP` to the corresponding full command. Start
+from the previous full stage and recalculate the step budget for that cap.
 
 ### 7.11 What remains
 
