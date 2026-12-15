@@ -66,6 +66,7 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
     fn deinit(_: *@This()) void {}
 };
 const A = std.mem.Allocator;
+const BackendType = @import("../backends/backends.zig").BackendType;
 
 pub const Profile = common.Profile;
 /// `encoder` is the stock managed encoder (both passes), `decoder` the
@@ -147,6 +148,7 @@ pub const OwnedResult = struct {
     /// `span_soft_only`: no span pass ran; the decoder read the soft rows
     /// alone under the released prompt.
     soft_only: bool = false,
+    context_source: enum { supplied_documents, supplied_embeddings, supplied_embeddings_and_documents } = .supplied_documents,
     response_lease: memory.AdmissionLease,
 
     pub fn deinit(self: *OwnedResult) void {
@@ -450,6 +452,21 @@ pub fn recordText(a: A, tokenizer: tok.Tokenizer, ids: []const i32) ![]u8 {
 
 const Range = struct { start: usize, end: usize };
 
+fn appendPooledTexts(a: A, tokenizer: tok.Tokenizer, texts: *std.ArrayListUnmanaged([]const u8), document: []const u8, limits: platform.resource_policy.InferenceRequestLimits) !void {
+    const count = try tokenCount(a, tokenizer, document);
+    if (count <= qualified.max_text_tokens) {
+        try common.validateInputTokenLimit(limits, count);
+        return texts.append(a, document);
+    }
+    const chunks = try chunkDocument(a, tokenizer, document, chunk_max_tokens);
+    defer a.free(chunks);
+    for (chunks) |chunk| {
+        const text = document[chunk.start..chunk.end];
+        try common.validateInputTokenLimit(limits, try tokenCount(a, tokenizer, text));
+        try texts.append(a, text);
+    }
+}
+
 fn tokenCount(a: A, tokenizer: tok.Tokenizer, text: []const u8) !usize {
     const ids = try tokenizer.encode(a, text);
     defer a.free(ids);
@@ -544,15 +561,20 @@ pub fn chunkDocument(a: A, tokenizer: tok.Tokenizer, text: []const u8, max_token
 /// shape; no model, reader or GPU state is consulted. The identity is the
 /// stock encoder's: both passes run on it.
 pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
+    return validateInputsWithCount(profile, question, documents, documents.len, identity, max_new_tokens);
+}
+
+pub fn validateInputsWithCount(profile: Profile, question: []const u8, documents: []const []const u8, document_count: usize, identity: []const u8, max_new_tokens: usize) !void {
     try (platform.inference_settings.Memorilla{ .enabled = true, .profiles = &.{profile} }).validate();
     if (profile.reader_kind != .hybrid_research or profile.released_memory_module_path == null) return error.UnsupportedMemorillaProfile;
     if (question.len > grounding.max_document_bytes) return error.MemorillaTextLimitExceeded;
     _ = try qualified.canonicalQuestion(question);
-    if (!std.mem.eql(u8, identity, &qualified.executionIdentity(encoder_profile))) return error.IncompatibleMemorillaProducer;
+    if (!std.mem.eql(u8, identity, &qualified.executionIdentity(encoder_profile)) and
+        !std.mem.eql(u8, identity, &qualified.executionIdentityForBackend(encoder_profile, .metal))) return error.IncompatibleMemorillaProducer;
     if (max_new_tokens == 0 or max_new_tokens > profile.max_new_tokens) return error.MemorillaGenerationLimitExceeded;
-    if (documents.len == 0) return error.EmptyMemorillaCollection;
-    if (documents.len > profile.max_documents) return error.MemorillaCollectionBudgetExceeded;
-    try grounding.validateSources(documents, documents.len);
+    if (document_count == 0) return error.EmptyMemorillaCollection;
+    if (document_count > profile.max_documents) return error.MemorillaCollectionBudgetExceeded;
+    if (documents.len != 0) try grounding.validateSources(documents, documents.len);
 }
 
 fn requireLimits(limits: memory.Limits) !void {
@@ -595,7 +617,7 @@ const Preflight = struct {
     }
 };
 
-fn preflightEncoder(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: selection.ResolvedModel, canonical: []const u8, documents: []const []const u8, control: Control) !Preflight {
+fn preflightEncoder(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: selection.ResolvedModel, canonical: []const u8, documents: []const []const u8, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control) !Preflight {
     try control.check();
     var assets = try common.acquireGenerationAssets(a, io, manager, selected, encoder_profile, control);
     defer assets.deinit();
@@ -622,13 +644,7 @@ fn preflightEncoder(a: A, io: std.Io, manager: *manager_mod.ModelManager, select
     errdefer soft.deinit(a);
     for (documents) |document| {
         try control.check();
-        if (try tokenCount(a, tokenizer, document) <= qualified.max_text_tokens) {
-            try soft.append(a, document);
-            continue;
-        }
-        const chunks = try chunkDocument(a, tokenizer, document, chunk_max_tokens);
-        defer a.free(chunks);
-        for (chunks) |chunk| try soft.append(a, document[chunk.start..chunk.end]);
+        try appendPooledTexts(a, tokenizer, &soft, document, request_limits);
     }
     if (soft.items.len == 0) return error.EmptyMemorillaCollection;
     if (soft.items.len > qualified.max_documents) return error.MemorillaCollectionBudgetExceeded;
@@ -658,10 +674,17 @@ pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
 
 fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     try control.check();
-    try validateInputs(profile, question, documents, identity, max_new_tokens);
-    try common.validateRequestLimits(options.request_limits, documents.len, max_new_tokens);
+    const document_count = if (options.span_soft_only and documents.len == 0 and options.stored_documents != null)
+        options.stored_documents.?.len
+    else
+        documents.len;
+    try validateInputsWithCount(profile, question, documents, document_count, identity, max_new_tokens);
+    try common.validateRequestLimits(options.request_limits, document_count, max_new_tokens);
     try requireLimits(limits);
-    try qualified.requireCudaEnvironment();
+    const serving_backend = try manager_mod.memorillaServingBackend(manager, control);
+    if (!std.mem.eql(u8, identity, &qualified.executionIdentityForBackend(encoder_profile, serving_backend)))
+        return error.IncompatibleMemorillaProducer;
+    if (serving_backend == .cuda) try qualified.requireCudaEnvironment();
     if (paths.encoder.publication == null or paths.decoder.publication == null) return error.MemorillaManagedProducerRequired;
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
@@ -672,9 +695,10 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // A span-window bundle (plan 8.11) replaces the copy17 record half.
     if (try readSpanProtocol(platform.allocator.reclaimingScratch(a), profile.memory_module_path)) |span_protocol| {
         if (options.span_soft_only)
-            return generateSoftOnlyImpl(a, io, manager, profile, paths, canonical, documents, max_new_tokens, limits, control, options, span_protocol, released_directory);
-        return generateSpanImpl(a, io, manager, profile, paths, canonical, documents, max_new_tokens, limits, control, options, span_protocol, released_directory);
+            return generateSoftOnlyImpl(a, io, manager, profile, paths, canonical, documents, max_new_tokens, limits, control, options, span_protocol, released_directory, serving_backend);
+        return generateSpanImpl(a, io, manager, profile, paths, canonical, documents, max_new_tokens, limits, control, options, span_protocol, released_directory, serving_backend);
     }
+    if (serving_backend != .cuda) return error.UnsupportedMemorillaProfile;
     // Read modes (and the soft-only comparison) are span-bundle features.
     if (options.span_read_mode != null or options.span_soft_only) return error.UnsupportedMemorillaReadMode;
     // Stored soft-half vectors are a span-bundle feature.
@@ -694,7 +718,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     const merged_prompt = try mergedSystemPrompt(backing, exact_prompt);
     defer backing.free(merged_prompt);
 
-    var preflight = try preflightEncoder(backing, io, manager, paths.encoder, canonical, documents, encoder_control);
+    var preflight = try preflightEncoder(backing, io, manager, paths.encoder, canonical, documents, options.request_limits, encoder_control);
     defer preflight.deinit();
     try common.validateInputTokenLimit(options.request_limits, preflight.question_tokens);
 
@@ -804,7 +828,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         var soft_scope = try execution.Scope.acquire(control, .{ .mutex = &reader.execution_mutex });
         defer soft_scope.deinit();
         var soft_physical: PhysicalBudgetScope = if (comptime @import("build_options").enable_cuda)
-            try reader.compute.beginMemorillaDeviceBudget(soft_request.backendTotalBytes())
+            try reader.compute.?.beginMemorillaDeviceBudget(soft_request.backendTotalBytes())
         else
             return error.CudaNotEnabled;
         defer soft_physical.deinit();
@@ -1127,7 +1151,7 @@ fn prepareRead(a: A, tokenizer: tok.Tokenizer, documents: []const []const u8, ca
 /// the larger. `pool_documents`: the soft half pools `documents` (no stored
 /// chunk vectors). `reads`: false prepares no span read at all (the
 /// soft-only request), only the question and the pooled texts.
-fn preflightSpan(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: selection.ResolvedModel, canonical: []const u8, documents: []const []const u8, protocol: *const span_window.Protocol, mode: ?span_window.ReadMode, pool_documents: bool, reads: bool, control: Control) !SpanPreflight {
+fn preflightSpan(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: selection.ResolvedModel, canonical: []const u8, documents: []const []const u8, protocol: *const span_window.Protocol, mode: ?span_window.ReadMode, pool_documents: bool, reads: bool, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control) !SpanPreflight {
     try control.check();
     var assets = try common.acquireGenerationAssets(a, io, manager, selected, encoder_profile, control);
     defer assets.deinit();
@@ -1154,13 +1178,7 @@ fn preflightSpan(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected:
     if (pool_documents) {
         for (documents) |document| {
             try control.check();
-            if (try tokenCount(a, tokenizer, document) <= qualified.max_text_tokens) {
-                try soft.append(a, document);
-                continue;
-            }
-            const chunks = try chunkDocument(a, tokenizer, document, chunk_max_tokens);
-            defer a.free(chunks);
-            for (chunks) |chunk| try soft.append(a, document[chunk.start..chunk.end]);
+            try appendPooledTexts(a, tokenizer, &soft, document, request_limits);
         }
         if (soft.items.len == 0) return error.EmptyMemorillaCollection;
         if (soft.items.len > qualified.max_documents) return error.MemorillaCollectionBudgetExceeded;
@@ -1240,7 +1258,7 @@ fn spanPassHead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_mo
         defer logits.deinit();
         return span_window.bestSpan(logits.start, logits.end, bounds, protocol.max_span_tokens);
     }
-    var head_handle = try decoder_model.memorilla_span_head_device_cache.acquire(decoder_model.allocator, io, manager, profile.memory_module_path, limits, control);
+    var head_handle = try decoder_model.memorilla_span_head_device_cache.acquireForBackend(decoder_model.allocator, io, manager, profile.memory_module_path, limits, control, decoder_model.session.backend());
     defer head_handle.deinit();
     const owner = head_handle.owner();
     head_sha256.* = owner.sha256;
@@ -1302,7 +1320,7 @@ fn finishSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_
     return ms;
 }
 
-fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8) !OwnedResult {
+fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
     const encoder_control = paths.encoder.bind(control);
     const decoder_control = paths.decoder.bind(control);
     const policy = options.span_gate_policy orelse protocol.gate_policy;
@@ -1331,7 +1349,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     defer if (bench_user) |text| backing.free(text);
     const user_text: []const u8 = if (bench_user) |text| pythonStrip(text) else canonical;
 
-    var preflight = try preflightSpan(backing, io, manager, paths.encoder, canonical, documents, &protocol, mode, !(cascade and options.stored_documents != null), true, encoder_control);
+    var preflight = try preflightSpan(backing, io, manager, paths.encoder, canonical, documents, &protocol, mode, options.stored_documents == null, true, options.request_limits, encoder_control);
     defer preflight.deinit();
     try common.validateInputTokenLimit(options.request_limits, preflight.question_tokens);
     // Admitted for the widest read the request can take (worst case wide);
@@ -1351,8 +1369,8 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     defer closed_text.deinit();
     try common.validateInputTokenLimit(options.request_limits, @max(open_text.input_ids.len, closed_text.input_ids.len));
     if (options.prepared_text) |callback| try callback(options.context, &open_text);
-    const open_plan = try decode.ResourcePlan.create(config, .cuda, open_text.input_ids.len, open_text.rendered.len, admitted_open_rows, max_new_tokens, bounded);
-    const closed_plan = try decode.ResourcePlan.create(config, .cuda, closed_text.input_ids.len, closed_text.rendered.len, slots, max_new_tokens, bounded);
+    const open_plan = try decode.ResourcePlan.create(config, try decode.kvBackend(serving_backend), open_text.input_ids.len, open_text.rendered.len, admitted_open_rows, max_new_tokens, bounded);
+    const closed_plan = try decode.ResourcePlan.create(config, try decode.kvBackend(serving_backend), closed_text.input_ids.len, closed_text.rendered.len, slots, max_new_tokens, bounded);
 
     // Admission: either decoder plan plus the embedding-lookup transients;
     // the released reader over the pooled rows plus the composed memory rows
@@ -1392,6 +1410,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     var encoder_handle = try common.acquireResidentModel(manager, paths.encoder.path, encoder_control);
     defer encoder_handle.release();
     const encoder_model = encoder_handle.get();
+    if (encoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try notify(options, .encoder_loaded, manager);
     var timer = SpanTimer.start(io);
@@ -1448,6 +1467,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     var decoder_handle = try common.acquireResidentModel(manager, paths.decoder.path, decoder_control);
     defer decoder_handle.release();
     const decoder_model = decoder_handle.get();
+    if (decoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try notify(options, .decoder_loaded, manager);
 
@@ -1486,7 +1506,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         // prompt and plan.
         var narrowed = try decode.prepareText(backing, assets.tokenizer(), template, config, user_text, .{ .system_prompt = open_system, .memory_rows = open_rows }, bounded, decoder_control);
         errdefer narrowed.deinit();
-        const narrowed_plan = try decode.ResourcePlan.create(config, .cuda, narrowed.input_ids.len, narrowed.rendered.len, open_rows, max_new_tokens, bounded);
+        const narrowed_plan = try decode.ResourcePlan.create(config, try decode.kvBackend(serving_backend), narrowed.input_ids.len, narrowed.rendered.len, open_rows, max_new_tokens, bounded);
         reservation.deinit();
         reservation = try narrowed_plan.reserve(&decoder_budget);
         open_text.deinit();
@@ -1537,7 +1557,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     // The released reader produces the soft rows and stays borrowed through
     // generation: its backend carries the composed memory rows (the decoder
     // compute must hold only resident weights when generation starts).
-    var soft_handle = try decoder_model.memorilla_reader_cache.acquire(decoder_model.allocator, io, manager, released_directory, limits, control);
+    var soft_handle = try decoder_model.memorilla_reader_cache.acquireForBackend(decoder_model.allocator, io, manager, released_directory, limits, control, serving_backend);
     defer soft_handle.deinit();
     var soft_clean = false;
     defer if (!soft_clean) soft_handle.invalidate();
@@ -1546,15 +1566,16 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     if (!reader.bundle.release or reader.bundle.config.num_memories != slots or reader.bundle.config.output_dim != config.hidden_size) return error.UnsupportedMemorillaProfile;
     const soft_module_sha256 = reader.bundle.weights_sha256;
     var soft_backend = try reader.computeBackendWithBudget(&soft_budget);
+    defer if (serving_backend == .metal) soft_backend.deinit();
     soft_backend.execution_control = control;
     soft_backend.execution_budget = &soft_budget;
     var soft_scope = try execution.Scope.acquire(control, .{ .mutex = &reader.execution_mutex });
     defer soft_scope.deinit();
-    var soft_physical: PhysicalBudgetScope = if (comptime @import("build_options").enable_cuda)
-        try reader.compute.beginMemorillaDeviceBudget(soft_request.backendTotalBytes())
-    else
-        return error.CudaNotEnabled;
-    defer soft_physical.deinit();
+    var soft_physical: ?PhysicalBudgetScope = null;
+    if (comptime @import("build_options").enable_cuda) {
+        if (serving_backend == .cuda) soft_physical = try reader.compute.?.beginMemorillaDeviceBudget(soft_request.backendTotalBytes());
+    }
+    defer if (soft_physical) |*physical| physical.deinit();
     try soft_scope.bind(soft_backend);
     const output = blk: {
         defer {
@@ -1572,26 +1593,37 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
             defer soft_backend.free(query);
             try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
             try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
-            try factory.requireMemorillaCudaExecution(&soft_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&soft_backend);
             const memories = try memory_pipeline.forward(&soft_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = rows, .max_document_rows = qualified.max_documents }, null);
             defer soft_backend.free(memories);
-            try factory.requireMemorillaCudaExecution(&soft_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&soft_backend);
             break :inner try soft_backend.toFloat32(memories, backing);
         };
         defer backing.free(soft_rows);
         if (soft_rows.len != slots * config.hidden_size) return error.InvalidMemorillaMemoryRows;
         timer.mark("soft_rows");
         try control.check();
-        var decoder_backend = try factory.getCoordinatedCudaComputeBackend(decoder_model.session, &decoder_budget, @intFromPtr(&reservation));
+        // Take the model lock before leasing its shared Metal provider, as
+        // other generation routes do. The Metal compute is exclusive until
+        // deinit, so its calls can use the request-local lock.
+        var metal_scope = if (serving_backend == .metal)
+            try execution.Scope.acquire(decoder_control, .{ .mutex = decoder_model.nativeGenerationMutex(), .lane = &decoder_model.native_reader_execution_lane })
+        else
+            null;
+        defer if (metal_scope) |*scope| scope.deinit();
+        var metal_mutex: std.atomic.Mutex = .unlocked;
+        const decoder_mutex = if (metal_scope != null) &metal_mutex else decoder_model.nativeGenerationMutex();
+        const decoder_lane = if (metal_scope != null) null else &decoder_model.native_reader_execution_lane;
+        var decoder_backend = try factory.getMemorillaDecoderBackend(decoder_model.session, backing, &decoder_budget, @intFromPtr(&reservation));
         defer decoder_backend.deinit();
         // The window's decoder input-embedding rows (gate open only).
         const window_values: []f32 = if (gate == .closed) &.{} else rows: {
             decoder_backend.execution_control = decoder_control;
             decoder_backend.execution_budget = &decoder_budget;
-            var decoder_scope = try execution.Scope.acquire(control, .{ .mutex = decoder_model.nativeGenerationMutex(), .lane = &decoder_model.native_reader_execution_lane });
+            var decoder_scope = try execution.Scope.acquire(control, .{ .mutex = decoder_mutex, .lane = decoder_lane });
             defer decoder_scope.deinit();
             try decoder_scope.bind(decoder_backend);
-            try factory.requireMemorillaCudaExecution(&decoder_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&decoder_backend);
             const wide = try backing.alloc(i64, window_rows);
             defer backing.free(wide);
             for (record_ids, wide) |id, *w| {
@@ -1607,7 +1639,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
                 backing.free(values);
                 return error.UnexpectedEmbeddingTable;
             }
-            try factory.requireMemorillaCudaExecution(&decoder_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&decoder_backend);
             break :rows values;
         };
         defer if (gate == .open) backing.free(window_values);
@@ -1624,8 +1656,8 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         const rows_ct = try soft_backend.fromFloat32Shape(composed, &.{ @intCast(memory_rows), @intCast(config.hidden_size) });
         defer soft_backend.free(rows_ct);
         timer.mark("window_rows");
-        var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_model.nativeGenerationMutex());
-        decoder.execution_lane = &decoder_model.native_reader_execution_lane;
+        var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_mutex);
+        decoder.execution_lane = decoder_lane;
         defer timer.mark("generate");
         break :blk try decode.generate(a, decoder, text, .{ .backend = &soft_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens, .teacher_forced_ids = options.teacher_forced_ids, .trace = options.trace, .ignore_eos = options.ignore_eos, .draft_text = span_draft, .draft_context = if (gate == .open) record_text else null }, &reservation, bounded, decoder_control);
     };
@@ -1673,13 +1705,14 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         .record_gate = gate,
         .canonicalized = canonicalized,
         .memory_tokens = if (gate == .open) open_rows else slots,
-        .encoder_execution_identity = qualified.executionIdentity(encoder_profile),
-        .decoder_execution_identity = qualified.executionIdentity(decoder_profile),
+        .encoder_execution_identity = qualified.executionIdentityForBackend(encoder_profile, serving_backend),
+        .decoder_execution_identity = qualified.executionIdentityForBackend(decoder_profile, serving_backend),
         .module_sha256 = head_sha256,
         .soft_module_sha256 = soft_module_sha256,
         .candidate_sha256 = pins.?.candidate,
         .adapter_sha256 = pins.?.adapter,
         .document_count = documents.len,
+        .context_source = if (stored_documents != null) .supplied_embeddings_and_documents else .supplied_documents,
         .soft_rows = pooled.document_count,
         .question_tokens = preflight.question_tokens,
         .citations = citations,
@@ -1778,10 +1811,8 @@ fn bundlePins(a: A, directory: []const u8) !BundlePins {
 /// a draft. It is stock Memorilla over the same pooled vectors, for
 /// side-by-side comparison with the hybrid. Only the closed plan is
 /// admitted; nothing of the record half (adapters, span head) is touched.
-fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8) !OwnedResult {
-    // Exclusive with a read mode; stored soft-half vectors are a cascade
-    // research input this comparison does not take.
-    if (options.span_read_mode != null or options.stored_documents != null or options.stored_question != null) return error.UnsupportedMemorillaReadMode;
+fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
+    if (options.span_read_mode != null or options.stored_question != null) return error.UnsupportedMemorillaReadMode;
     const encoder_control = paths.encoder.bind(control);
     const decoder_control = paths.decoder.bind(control);
 
@@ -1796,7 +1827,7 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     defer if (bench_user) |text| backing.free(text);
     const user_text: []const u8 = if (bench_user) |text| pythonStrip(text) else canonical;
 
-    var preflight = try preflightSpan(backing, io, manager, paths.encoder, canonical, documents, &protocol, null, true, false, encoder_control);
+    var preflight = try preflightSpan(backing, io, manager, paths.encoder, canonical, documents, &protocol, null, options.stored_documents == null, false, options.request_limits, encoder_control);
     defer preflight.deinit();
     try common.validateInputTokenLimit(options.request_limits, preflight.question_tokens);
 
@@ -1812,7 +1843,7 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     defer closed_text.deinit();
     try common.validateInputTokenLimit(options.request_limits, closed_text.input_ids.len);
     if (options.prepared_text) |callback| try callback(options.context, &closed_text);
-    const closed_plan = try decode.ResourcePlan.create(config, .cuda, closed_text.input_ids.len, closed_text.rendered.len, slots, max_new_tokens, bounded);
+    const closed_plan = try decode.ResourcePlan.create(config, try decode.kvBackend(serving_backend), closed_text.input_ids.len, closed_text.rendered.len, slots, max_new_tokens, bounded);
 
     // Admission: the closed decoder plan; the released reader over the
     // pooled rows plus the 16 memory rows it uploads.
@@ -1839,21 +1870,33 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     var encoder_handle = try common.acquireResidentModel(manager, paths.encoder.path, encoder_control);
     defer encoder_handle.release();
     const encoder_model = encoder_handle.get();
+    if (encoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try notify(options, .encoder_loaded, manager);
     var timer = SpanTimer.start(io);
-    var pooled = try encoder.encode(backing, &encoder_handle, preflight.soft_texts, canonical, limits, encoder_control);
-    defer pooled.deinit();
+    const stored_documents = if (options.stored_documents) |rows| try common.storedRows(backing, rows, qualified.max_documents) else null;
+    defer if (stored_documents) |values| backing.free(values);
+    var encoded = if (stored_documents == null)
+        try encoder.encode(backing, &encoder_handle, preflight.soft_texts, canonical, limits, encoder_control)
+    else
+        try encoder.encodeQuestion(backing, &encoder_handle, canonical, limits, encoder_control);
+    defer encoded.deinit();
     timer.mark("pooled");
-    if (!std.mem.eql(u8, pooled.question_text, canonical)) return error.NonCanonicalMemorillaQuestion;
-    try encoder.requireProducer(pooled.producer, paths.encoder.publication.?, encoder_profile);
-    if (pooled.question_tokens != preflight.question_tokens or pooled.document_count != preflight.soft_texts.len) return error.InvalidMemorillaTokens;
+    if (!std.mem.eql(u8, encoded.question_text, canonical)) return error.NonCanonicalMemorillaQuestion;
+    try encoder.requireProducer(encoded.producer, paths.encoder.publication.?, encoder_profile);
+    if (encoded.question_tokens != preflight.question_tokens or encoded.document_count != preflight.soft_texts.len) return error.InvalidMemorillaTokens;
+    const pooled = SoftInputs{
+        .documents = stored_documents orelse encoded.documents,
+        .document_count = if (options.stored_documents) |rows| rows.len else encoded.document_count,
+        .question = encoded.question,
+    };
     try notify(options, .question_encoded, manager);
     try control.check();
 
     var decoder_handle = try common.acquireResidentModel(manager, paths.decoder.path, decoder_control);
     defer decoder_handle.release();
     const decoder_model = decoder_handle.get();
+    if (decoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try notify(options, .decoder_loaded, manager);
     try paths.encoder.verify(a, io);
@@ -1863,7 +1906,7 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     defer native_guard.deinit();
 
     // The released reader, borrowed through generation as on the span path.
-    var soft_handle = try decoder_model.memorilla_reader_cache.acquire(decoder_model.allocator, io, manager, released_directory, limits, control);
+    var soft_handle = try decoder_model.memorilla_reader_cache.acquireForBackend(decoder_model.allocator, io, manager, released_directory, limits, control, serving_backend);
     defer soft_handle.deinit();
     var soft_clean = false;
     defer if (!soft_clean) soft_handle.invalidate();
@@ -1872,15 +1915,16 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     if (!reader.bundle.release or reader.bundle.config.num_memories != slots or reader.bundle.config.output_dim != config.hidden_size) return error.UnsupportedMemorillaProfile;
     const soft_module_sha256 = reader.bundle.weights_sha256;
     var soft_backend = try reader.computeBackendWithBudget(&soft_budget);
+    defer if (serving_backend == .metal) soft_backend.deinit();
     soft_backend.execution_control = control;
     soft_backend.execution_budget = &soft_budget;
     var soft_scope = try execution.Scope.acquire(control, .{ .mutex = &reader.execution_mutex });
     defer soft_scope.deinit();
-    var soft_physical: PhysicalBudgetScope = if (comptime @import("build_options").enable_cuda)
-        try reader.compute.beginMemorillaDeviceBudget(soft_request.backendTotalBytes())
-    else
-        return error.CudaNotEnabled;
-    defer soft_physical.deinit();
+    var soft_physical: ?PhysicalBudgetScope = null;
+    if (comptime @import("build_options").enable_cuda) {
+        if (serving_backend == .cuda) soft_physical = try reader.compute.?.beginMemorillaDeviceBudget(soft_request.backendTotalBytes());
+    }
+    defer if (soft_physical) |*physical| physical.deinit();
     try soft_scope.bind(soft_backend);
     const output = blk: {
         defer {
@@ -1898,22 +1942,33 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
             defer soft_backend.free(query);
             try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
             try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
-            try factory.requireMemorillaCudaExecution(&soft_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&soft_backend);
             const memories = try memory_pipeline.forward(&soft_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = rows, .max_document_rows = qualified.max_documents }, null);
             defer soft_backend.free(memories);
-            try factory.requireMemorillaCudaExecution(&soft_backend);
+            if (serving_backend == .cuda) try factory.requireMemorillaCudaExecution(&soft_backend);
             break :inner try soft_backend.toFloat32(memories, backing);
         };
         defer backing.free(soft_rows);
         if (soft_rows.len != slots * config.hidden_size) return error.InvalidMemorillaMemoryRows;
         timer.mark("soft_rows");
         try control.check();
-        var decoder_backend = try factory.getCoordinatedCudaComputeBackend(decoder_model.session, &decoder_budget, @intFromPtr(&reservation));
+        // Take the model lock before leasing its shared Metal provider, as
+        // other generation routes do. The Metal compute is exclusive until
+        // deinit, so its calls can use the request-local lock.
+        var metal_scope = if (serving_backend == .metal)
+            try execution.Scope.acquire(decoder_control, .{ .mutex = decoder_model.nativeGenerationMutex(), .lane = &decoder_model.native_reader_execution_lane })
+        else
+            null;
+        defer if (metal_scope) |*scope| scope.deinit();
+        var metal_mutex: std.atomic.Mutex = .unlocked;
+        const decoder_mutex = if (metal_scope != null) &metal_mutex else decoder_model.nativeGenerationMutex();
+        const decoder_lane = if (metal_scope != null) null else &decoder_model.native_reader_execution_lane;
+        var decoder_backend = try factory.getMemorillaDecoderBackend(decoder_model.session, backing, &decoder_budget, @intFromPtr(&reservation));
         defer decoder_backend.deinit();
         const rows_ct = try soft_backend.fromFloat32Shape(soft_rows, &.{ @intCast(slots), @intCast(config.hidden_size) });
         defer soft_backend.free(rows_ct);
-        var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_model.nativeGenerationMutex());
-        decoder.execution_lane = &decoder_model.native_reader_execution_lane;
+        var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_mutex);
+        decoder.execution_lane = decoder_lane;
         defer timer.mark("generate");
         break :blk try decode.generate(a, decoder, &closed_text, .{ .backend = &soft_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens, .teacher_forced_ids = options.teacher_forced_ids, .trace = options.trace, .ignore_eos = options.ignore_eos }, &reservation, bounded, decoder_control);
     };
@@ -1948,13 +2003,13 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         .record_gate = .closed,
         .canonicalized = false,
         .memory_tokens = slots,
-        .encoder_execution_identity = qualified.executionIdentity(encoder_profile),
-        .decoder_execution_identity = qualified.executionIdentity(decoder_profile),
+        .encoder_execution_identity = qualified.executionIdentityForBackend(encoder_profile, serving_backend),
+        .decoder_execution_identity = qualified.executionIdentityForBackend(decoder_profile, serving_backend),
         .module_sha256 = pins.head,
         .soft_module_sha256 = soft_module_sha256,
         .candidate_sha256 = pins.candidate,
         .adapter_sha256 = pins.adapter,
-        .document_count = documents.len,
+        .document_count = if (documents.len == 0) pooled.document_count else documents.len,
         .soft_rows = pooled.document_count,
         .question_tokens = preflight.question_tokens,
         .citations = citations,
@@ -1963,6 +2018,7 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         .min_snap_cosine = 1,
         .timings = timer.timings,
         .soft_only = true,
+        .context_source = if (stored_documents != null) .supplied_embeddings else .supplied_documents,
         .response_lease = response_lease,
     };
 }
@@ -2301,6 +2357,24 @@ const WordCountTokenizer = struct {
     }
     fn deinit(_: *anyopaque) void {}
 };
+
+test "Memorilla hybrid pooled passages respect the operator input token limit" {
+    const a = std.testing.allocator;
+    const tokenizer = WordCountTokenizer.handle();
+    const limits: platform.resource_policy.InferenceRequestLimits = .{ .max_input_tokens_per_item = 3 };
+    try common.validateInputTokenLimit(limits, try tokenCount(a, tokenizer, "Question?"));
+    var texts: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer texts.deinit(a);
+    try appendPooledTexts(a, tokenizer, &texts, "Two words", limits);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, appendPooledTexts(a, tokenizer, &texts, "Three distinct words", limits));
+    try std.testing.expectEqual(@as(usize, 1), texts.items.len);
+
+    const word = "word ";
+    var oversized: [word.len * qualified.max_text_tokens]u8 = undefined;
+    for (0..qualified.max_text_tokens) |i| @memcpy(oversized[i * word.len ..][0..word.len], word);
+    try std.testing.expectError(error.InferenceInputTokensExceeded, appendPooledTexts(a, tokenizer, &texts, &oversized, limits));
+    try std.testing.expectEqual(@as(usize, 1), texts.items.len);
+}
 
 test "Memorilla hybrid chunker packs sentences greedily within the token bound" {
     const a = std.testing.allocator;

@@ -3341,6 +3341,8 @@ pub const LoadedModel = struct {
     embedding_prototype_cache: ?*@import("../extractors/embedding_prototypes.zig").Cache = null,
     embedding_prototype_cache_lease: ?runtime.tier.memory.AdmissionLease = null,
     embedding_prototype_cache_mutex: std.atomic.Mutex = .unlocked,
+    memorilla_pooled_cache: ?*@import("../pipelines/memorilla_encoder.zig").PooledCache = null,
+    memorilla_pooled_cache_lease: ?runtime.tier.memory.AdmissionLease = null,
     memorilla_reader_cache: @import("memorilla_reader_cache.zig").Cache = .{},
     /// Research (encoder-LoRA) reader for the same decoder; the two caches
     /// are independent so a research profile never evicts the released reader.
@@ -3502,7 +3504,7 @@ pub const LoadedModel = struct {
                 return err;
             },
         };
-        const identity = qualified.executionIdentity(profile);
+        const identity = qualified.executionIdentityForBackend(profile, self.session.backend());
         if (!std.mem.eql(u8, &expected, &actual) or self.embedding_identity == null or
             !std.mem.eql(u8, &identity, &self.embedding_identity.?))
         {
@@ -3544,6 +3546,33 @@ pub const LoadedModel = struct {
         }
         self.embedding_prototype_cache = cache;
         self.embedding_prototype_cache_lease = lease;
+        return cache;
+    }
+
+    pub fn getMemorillaPooledCache(self: *LoadedModel, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !*@import("../pipelines/memorilla_encoder.zig").PooledCache {
+        const Cache = @import("../pipelines/memorilla_encoder.zig").PooledCache;
+        try control.lock(&self.embedding_prototype_cache_mutex);
+        const existing = self.memorilla_pooled_cache;
+        self.embedding_prototype_cache_mutex.unlock();
+        if (existing) |cache| return cache;
+        // This optional cache should never evict another model to get space.
+        const model_manager = self.model_manager;
+        var lease = try model_manager.admissionController().tryAcquire(.cpu, model_manager.physicalRunLimits(.cpu, limits), .{ .host_weight_bytes = @sizeOf(Cache) }, true);
+        errdefer lease.release();
+        const cache = try self.allocator.create(Cache);
+        errdefer self.allocator.destroy(cache);
+        cache.key = null;
+        cache.question_tokens = 0;
+        try control.lock(&self.embedding_prototype_cache_mutex);
+        if (self.memorilla_pooled_cache) |published| {
+            self.embedding_prototype_cache_mutex.unlock();
+            self.allocator.destroy(cache);
+            lease.release();
+            return published;
+        }
+        self.memorilla_pooled_cache = cache;
+        self.memorilla_pooled_cache_lease = lease;
+        self.embedding_prototype_cache_mutex.unlock();
         return cache;
     }
 
@@ -4217,6 +4246,8 @@ pub const LoadedModel = struct {
         std.debug.assert(self.native_reader_stream.context == null and self.native_reader_stream.users == 0);
         if (self.embedding_prototype_cache) |cache| self.allocator.destroy(cache);
         if (self.embedding_prototype_cache_lease) |*lease| lease.release();
+        if (self.memorilla_pooled_cache) |cache| self.allocator.destroy(cache);
+        if (self.memorilla_pooled_cache_lease) |*lease| lease.release();
         if (self.projector_store) |store| {
             store.close();
             self.projector_store = null;
@@ -10244,7 +10275,7 @@ pub const ModelManager = struct {
                 },
                 .preserve_inline_specials = if (sp_tok) |sp| sp.preserve_inline_specials_after_literal_bos else false,
             } else null,
-            .embedding_identity = if (man.memorilla_profile) |profile| @import("../models/memorilla_qualification.zig").executionIdentity(profile) else if (embedding_snapshot) |snapshot| eg2_identity.forBackend(snapshot.digest, session.backend()) else null,
+            .embedding_identity = if (man.memorilla_profile) |profile| @import("../models/memorilla_qualification.zig").executionIdentityForBackend(profile, session.backend()) else if (embedding_snapshot) |snapshot| eg2_identity.forBackend(snapshot.digest, session.backend()) else null,
             .embedding_validation = if (embedding_snapshot) |snapshot| .{ .value = snapshot } else null,
             .manifest = man,
             .hf_tok = hf_tok,
@@ -10312,7 +10343,15 @@ pub const ModelManager = struct {
         // still-resident eviction victim and emits a predictable resource
         // warning. Skip that speculative work; generation prepares the runtime
         // lazily after publication has reclaimed the victim.
-        if (build_options.enable_metal and
+        // The shared-BF16 Memorilla profile prepares only its admitted
+        // request slots. The generic prewarm can treat an encoder's
+        // unaligned embedding table as a tied decoder output projection.
+        const qualification = @import("../models/memorilla_qualification.zig");
+        const memorilla_shared_weights = if (model.manifest.memorilla_profile) |profile|
+            qualification.researchBf16Matrices() or qualification.metalQ4Decoder(profile)
+        else
+            false;
+        if (build_options.enable_metal and !memorilla_shared_weights and
             self.canPrewarmBeforeModelPublication() and
             shouldUseMetalWholeModelExecutor(session))
         {
@@ -11920,10 +11959,19 @@ fn estimateBaseModelLoadAdmission(
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
     if (man.memorilla_profile) |profile| {
-        if (backend_runtime.backend != .cuda) return error.MemorillaRequiresCuda;
+        if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedMemorillaBackend;
         const qualified = @import("../models/memorilla_qualification.zig");
         try qualified.requireRecipe(profile, man);
-        const amounts = try qualified.residencyPlan(man.allocator, profile, model_path);
+        var amounts = try qualified.residencyPlan(man.allocator, profile, model_path);
+        if (qualified.metalQ4Decoder(profile) and backend_runtime.backend != .metal)
+            return error.UnsupportedMemorillaBackend;
+        if (backend_runtime.backend == .metal and (qualified.metalQ4Decoder(profile) or qualified.researchBf16Matrices())) {
+            amounts = qualified.metalSharedWeightResidencyPlan(amounts.resident.host_weight_bytes);
+        } else if (backend_runtime.backend == .metal) {
+            // The Metal store keeps widened host weights for lazy device upload.
+            amounts.peak.host_weight_bytes = try std.math.add(usize, amounts.peak.host_weight_bytes, amounts.peak.backend_weight_bytes);
+            amounts.resident.host_weight_bytes = amounts.peak.host_weight_bytes;
+        }
         return .{ .peak = amounts.peak, .resident = amounts.resident };
     }
     const weights = try estimateModelArtifactBytes(man);
@@ -12321,15 +12369,30 @@ fn memorillaBackendOrder(
         scratch[0] = .cuda;
         return scratch;
     };
-    return error.MemorillaRequiresCuda;
+    for (candidates) |candidate| if (candidate == .metal) {
+        scratch[0] = .metal;
+        return scratch;
+    };
+    return error.UnsupportedMemorillaBackend;
 }
 
-test "Memorilla managed models require CUDA without changing ordinary fallback order" {
+pub fn memorillaServingBackend(manager: *const ModelManager, control: InferenceExecutionControl) !backends.BackendType {
+    const sessions = &manager.session_manager;
+    var available_scratch: backends.BackendOrderBuffer = undefined;
+    const available = try sessions.executionBackendOrder(&available_scratch, sessions.preferred_backends, control);
+    var required_scratch: [1]backends.BackendType = undefined;
+    const candidates = try sessions.requiredBackendCandidates(available, &required_scratch);
+    var scratch: [1]backends.BackendType = undefined;
+    return (try memorillaBackendOrder(.qwen3_encoder_f32_v1, candidates, &scratch))[0];
+}
+
+test "Memorilla managed models allow Metal without changing ordinary fallback order" {
     var scratch: [1]backends.BackendType = undefined;
     const ordinary: []const backends.BackendType = &.{ .native, .cuda, .metal };
     try std.testing.expectEqualSlices(backends.BackendType, ordinary, try memorillaBackendOrder(null, ordinary, &scratch));
     try std.testing.expectEqualSlices(backends.BackendType, &.{.cuda}, try memorillaBackendOrder(.qwen3_encoder_f32_v1, ordinary, &scratch));
-    try std.testing.expectError(error.MemorillaRequiresCuda, memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{ .native, .metal }, &scratch));
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.metal}, try memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{ .native, .metal }, &scratch));
+    try std.testing.expectError(error.UnsupportedMemorillaBackend, memorillaBackendOrder(.qwen3_decoder_f32_kv_f32_v1, &.{.native}, &scratch));
 }
 
 fn loadSessionForPreferredBackends(

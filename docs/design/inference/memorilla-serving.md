@@ -478,8 +478,9 @@ verified against and its candidate the same. Any mismatch returns 409
 `InvalidMemorillaEncoderLora`).
 
 Requests have the research shape: `document_texts` (1 to 64, the same
-per-text and total limits), no `document_embeddings` (400) and no
-`source_verified` (409). `encoder_execution_identity` must be the stock
+per-text and total limits) in latent mode. Copy17 hybrid profiles reject
+`document_embeddings` (400). Span-window hybrid profiles can reuse stored
+vectors as described below. `encoder_execution_identity` must be the stock
 encoder's identity (`executionIdentity(qwen3_encoder_f32_v1)`), because both
 passes run on it; the research encoder identity returns 409. The server
 computes the pooled document vectors and the question vector itself.
@@ -631,3 +632,66 @@ Before enabling a deployment, evaluate representative answer quality and measure
 capacity for its workload. The released reader's exact latent-only operational
 QA remains unqualified. Serving stays disabled by default; database collection
 integration and Gemma training remain [separate work](../../plans/memorilla-native-memory.md).
+
+
+## Reuse indexed embeddings with a span-window profile
+
+Retrieve passages from your index, then send their normalized 2,560-component
+vectors in `document_embeddings` and their original passage texts in
+`document_texts`. Keep both arrays in the same ranked order and preserve the
+configured encoder's `model_identity` as `encoder_execution_identity`.
+The server pools the question and feeds the stored document vectors directly
+to the soft reader. Each vector must correspond to the passage at the same
+index. The caller is responsible for that correspondence.
+
+The span head still needs the original text. It reads token-level features
+from the leading passages and produces citation offsets into the supplied
+texts. A pooled document vector cannot supply those features or offsets.
+An upstream NER step can help filter or rank passages before this request.
+To extract entities or relations from the text, use [the extraction API](../../../specs/openapi/inference/api.yaml).
+With `read_mode: "none"`, you can omit `document_texts` and generate from
+the indexed vectors alone.
+
+## Metal hybrid span-window serving
+
+On macOS, build inference with `-Dmetal=true` and set
+`ANTFLY_INFERENCE_REQUIRED_BACKEND=metal`. Use a `hybrid_research` profile
+whose pinned protocol has `record_kind: span-window`, with the managed
+Qwen3 encoder and decoder and the released memory-module bundle. Both the
+span-window and `read_mode: none` paths use the Metal profile. Supply the
+`model_identity` returned by that encoder on the same Metal server as
+`encoder_execution_identity`.
+
+The default Metal profile widens the checkpoint weights to F32. On Apple
+silicon, set `ANTFLY_MEMORILLA_RESEARCH_BF16_MATRICES=1` to keep the pinned
+Qwen3 matrices in BF16 and share their storage with the GPU. Token lookup
+stages only the rows it needs. Both modes use F32 decoder KV and F32
+normalization, residuals and reader arithmetic. The BF16 mode has its own
+encoder and decoder execution identities. Leave
+`ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL` unset on Metal.
+
+Set finite host, device, combined, KV and scratch limits and provision
+memory for both working sets. The two pinned BF16 checkpoints total
+about 23 GiB before the reader, request scratch and KV. The standalone
+released and copy17 research profiles still require CUDA.
+
+The playground launcher accepts `BACKEND=metal RESEARCH=1` for BF16 and
+`BACKEND=metal RESEARCH=0` for F32, with the same bundle and tokenizer inputs
+as the CUDA launcher. Metal serving remains experimental.
+
+
+For the optional Q4_K_M decoder, pull the managed bundle
+`hf:Qwen/Qwen3-8B-GGUF:memorilla-q4-k-m-gguf-bundle-v1`. It combines
+[Qwen's pinned Q4_K_M weights](https://huggingface.co/Qwen/Qwen3-8B-GGUF/blob/7c41481f57cb95916b40956ab2f0b139b296d974/Qwen3-8B-Q4_K_M.gguf)
+with the dense decoder's pinned tokenizer, chat template and configuration.
+Select the managed bundle as the decoder and set
+`ANTFLY_MEMORILLA_METAL_Q4_DECODER=1`. The decoder keeps F32 KV and
+publishes a distinct execution identity. Encoder precision remains
+independently selected by `ANTFLY_MEMORILLA_RESEARCH_BF16_MATRICES`.
+
+In the playground, set `BACKEND=metal DECODER_PRECISION=q4_k_m` and
+`DECODER_DIR` to that managed directory. The launcher defaults to BF16 for
+the encoder in this mode. The BF16 encoder and Q4_K_M decoder combination uses
+19 GiB for process and combined admission and 17 GiB for Metal admission. These
+limits cover span encoding while the decoder, trained head and released reader
+are resident. Omit `DECODER_PRECISION` to keep the dense decoder.
