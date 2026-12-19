@@ -196,6 +196,19 @@ const Timing = struct {
     start: std.Io.Timestamp,
     first_us: i64 = 0,
     block: usize,
+    mode: TrialMode,
+    inspected: usize = 0,
+    passes: [3]Pass = undefined,
+    pass_count: usize = 0,
+
+    const Pass = struct { document: usize, margin: f64 };
+
+    fn note(self: *Timing, ev: copy.Evidence, count: usize) void {
+        self.passes[self.pass_count] = .{ .document = ev.document, .margin = ev.margin };
+        self.pass_count += 1;
+        self.inspected += count;
+    }
+
     fn elapsed(self: Timing) i64 {
         return @intCast(@divTrunc(self.start.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds, 1000));
     }
@@ -414,7 +427,17 @@ const Runner = struct {
         const fresh = if (self.enc != null and cached == null) try encode(self.sp.?, self.enc.?, texts) else null;
         defer if (fresh) |v| a.free(v);
         const vectors: ?[]const f32 = cached orelse fresh;
-        const evidence = if (self.loaded) |h| try copy.select(tmp, io, h, self.sp.?, &self.enc.?.cb, factory.getEmbeddingGemma2Config(self.enc.?.session).?, texts, vectors.?) else null;
+        const evidence = if (self.loaded) |h| blk: {
+            const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
+            if (timing) |t| {
+                if (t.mode == .top5 or t.mode == .adaptive) {
+                    break :blk try self.searchRanked(tmp, texts, vectors.?, t);
+                }
+            }
+            const ev = try copy.select(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?);
+            if (timing) |t| t.note(ev, @min(2, request.documents.len));
+            break :blk ev;
+        } else null;
         const qa = self.qa orelse {
             const ev = evidence.?;
             return .{ .answer = if (ev.open) ev.span_text else "UNKNOWN", .evidence = ev };
@@ -473,12 +496,44 @@ const Runner = struct {
         const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
         return .{ .reader = reader, .prompt_ids = ids, .generated_ids = try tmp.dupe(i64, generated), .answer = if (reject) "UNKNOWN" else trimmed, .evidence = evidence };
     }
+
+    // Benchmark only. The trained head has two document embeddings. Keep
+    // that layout and compare span-minus-null margins across disjoint groups.
+    // Only the copy stage sees a subset. The reader uses the full ranking.
+    fn searchRanked(self: Runner, tmp: std.mem.Allocator, texts: []const []const u8, vectors: []const f32, t: *Timing) !copy.Evidence {
+        if (texts.len < 6) return error.BadDocumentCount;
+        const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
+        var best: ?copy.Evidence = null;
+        while (t.inspected < 5) {
+            const start = t.inspected;
+            const n: usize = @min(2, 5 - start);
+            var group: [3][]const u8 = undefined;
+            group[0] = texts[0];
+            @memcpy(group[1..][0..n], texts[start + 1 ..][0..n]);
+            var rows: [3 * 768]f32 = undefined;
+            @memcpy(rows[0..768], vectors[0..768]);
+            @memcpy(rows[768..][0 .. n * 768], vectors[(start + 1) * 768 ..][0 .. n * 768]);
+            var ev = try copy.select(tmp, self.io, self.loaded.?, self.sp.?, &self.enc.?.cb, cfg, group[0 .. n + 1], rows[0 .. (n + 1) * 768]);
+            ev.document += start;
+            t.note(ev, n);
+            // Adaptive search stops at the first span that beats no answer.
+            // Keep the usual learned gate as an additional lower bound.
+            if (t.mode == .adaptive) {
+                ev.threshold = @max(0, ev.threshold);
+                ev.open = ev.open and ev.margin > 0;
+                if (ev.open) return ev;
+            }
+            if (best == null or ev.margin > best.?.margin) best = ev;
+        }
+        return best.?;
+    }
 };
 
 // Local experiment only. Rank once per question, then reuse exactly the same
 // nested prefixes. Never reuse decoder KV, reader outputs or span features.
+const TrialMode = enum { rag, pooled, copy, top5, adaptive };
 const Trial = struct {
-    mode: enum { rag, pooled, copy },
+    mode: TrialMode,
     count: usize,
     block: usize = 1024,
 };
@@ -521,20 +576,22 @@ const Ranked = struct {
     fn measure(self: Ranked, tmp: std.mem.Allocator, runner: Runner, trial: Trial) ![]const u8 {
         if (trial.count == 0 or trial.count > self.indices.len or trial.block < 128 or trial.block > 16384) return error.InvalidArgument;
         var selected = runner;
-        if (trial.mode != .copy) selected.loaded = null;
+        if (trial.mode == .pooled or trial.mode == .rag) selected.loaded = null;
         if (trial.mode == .rag) {
             selected.qa.?.soft = null;
             selected.enc = null;
         }
         const req = Request{ .question = self.request.question, .documents = self.request.documents[0..trial.count] };
         const rows = if (trial.mode == .rag) null else self.vectors[0 .. (trial.count + 1) * 768];
-        var timer = Timing{ .io = runner.io, .start = std.Io.Timestamp.now(runner.io, .awake), .block = trial.block };
+        var timer = Timing{ .io = runner.io, .start = std.Io.Timestamp.now(runner.io, .awake), .block = trial.block, .mode = trial.mode };
         const result = try selected.answerFromMemory(tmp, req, rows, &timer);
         const elapsed = timer.elapsed();
         // Return IDs for independent validation, outside the timed interval.
         return std.json.Stringify.valueAlloc(tmp, .{
             .first_us = timer.first_us,
             .total_us = elapsed,
+            .inspected = timer.inspected,
+            .passes = timer.passes[0..timer.pass_count],
             .answer = result.answer,
             .prompt_ids = result.prompt_ids,
             .generated_ids = result.generated_ids,

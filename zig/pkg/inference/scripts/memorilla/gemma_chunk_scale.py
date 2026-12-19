@@ -37,6 +37,22 @@ def pieces(tok, text):
     return tok.encode(text, add_special_tokens=False).ids
 
 
+def chunks(tok, source, ids):
+    docs = []
+    for offset in range(0, len(ids) - 255, 256):
+        block = ids[offset : offset + 256]
+        text = tok.decode(block, skip_special_tokens=False)
+        # A boundary inside a Unicode byte sequence can create U+FFFD.
+        if (
+            text in source
+            and pieces(tok, text) == block
+            and "<|" not in text
+            and "|>" not in text
+        ):
+            docs.append(text)
+    return docs
+
+
 def collections(tok, path):
     rows = [
         r
@@ -49,23 +65,12 @@ def collections(tok, path):
         ids = pieces(tok, source)
         if len(ids) < max(SIZES) * 256:
             continue
-        docs = []
-        for offset in range(0, len(ids) - 255, 256):
-            block = ids[offset : offset + 256]
-            text = tok.decode(block, skip_special_tokens=False)
-            # A boundary inside a Unicode byte sequence can create U+FFFD.
-            if (
-                text in source
-                and pieces(tok, text) == block
-                and "<|" not in text
-                and "|>" not in text
-            ):
-                docs.append(text)
+        docs = chunks(tok, source, ids)
         if len(docs) >= max(SIZES):
             yield row, docs
 
 
-def validate(tok, prompt, row, docs, mode, output):
+def validate(tok, prompt, row, docs, mode, output, shortlist=2):
     ids = output["prompt_ids"]
     generated = output["generated_ids"]
     if not 0 < output["first_us"] <= output["total_us"]:
@@ -98,7 +103,7 @@ def validate(tok, prompt, row, docs, mode, output):
         if ids.count(258880) != 16 or (mode == "copy") != (ev is not None):
             raise ValueError("wrong memory mode")
         if ev and (
-            ev["document"] not in (0, 1)
+            ev["document"] not in range(shortlist)
             or ev["window_text"] not in docs[ev["document"]]
         ):
             raise ValueError("evidence outside shortlist")

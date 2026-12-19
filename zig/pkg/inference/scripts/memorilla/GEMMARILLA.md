@@ -509,3 +509,72 @@ A fresh process ran just the 10-chunk workload, warming up on the reserved quest
 Single-pass and blocked RAG generated identical IDs on 12/12 questions. Using the single-pass baseline in this repeat, the ratio of median total times was 6.6× for Gemmarilla and 4.8× with the copy head. The two runs have different warm-ups and schedules, so use within-run comparisons.
 
 The faster RAG baseline in this repeat was blocked prefill. Relative to that baseline, standard Gemmarilla was **5.4×** faster and the copy variant was **3.9×** faster. All four conditions reproduced the generated IDs from their corresponding main-run modes on all 12 questions. Even the slowest copy call in the repeat completed before the fastest blocked RAG call.
+
+### Copying from more than two passages
+
+This experiment holds the pooled reader at **25 ranked chunks of 256 tokens** and varies how many of those chunks the copy head inspects. It uses the general Stage 3 epoch-04 reader, frozen dual-layer head and Gemma 4 E4B IT. It changes neither the serving policy nor the trained weights.
+
+| Mode | Search and decision |
+| --- | --- |
+| Standard | Use the 16 pooled slots only. |
+| Top two | Score ranks 1 and 2 together and apply the trained gate. |
+| Top five | Score ranks 1–2, 3–4 and 5 in separate passes. Take the largest span score minus its own pass's no-answer score, breaking ties by earlier pass. Apply the trained gate. |
+| Adaptive | Visit the same groups in order. Stop when a span beats the no-answer score and passes the trained gate. Otherwise use only the pooled slots. |
+
+The frozen head supports two document positions. Comparing margins across groups is a heuristic. The fifth passage is always scored alone, so passage rank and group size are confounded. Each mode that copies injects at most one 32-token excerpt. The decoder generates the final answer greedily with a 64-token limit. A closed gate still allows an answer.
+
+Use the same CUDA runner, model directories and semantic study cache as above. Set `DATA` to the directory containing `triviaqa/validation-*.parquet`. Use a fresh private `OUT` directory. The input sample contains source text and the results contain predictions and excerpts.
+
+```sh
+umask 077
+mkdir -p "$OUT"
+DEPTH=zig/pkg/inference/scripts/memorilla/gemma_copy_depth.py
+python "$DEPTH" prepare --data "$DATA" --cache "$SEM/cache" \
+  --encoder "$ENCODER" --decoder "$DECODER" --sample "$OUT/sample.jsonl"
+ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=mma python "$DEPTH" run \
+  --exe "$RUN" --encoder "$ENCODER" --decoder "$DECODER" \
+  --head "$STUDY/dual" --bundle "$GEMMARILLA" \
+  --sample "$OUT/sample.jsonl" --output "$OUT/runs.jsonl"
+python "$DEPTH" score --sample "$OUT/sample.jsonl" --output "$OUT/runs.jsonl" \
+  > "$OUT/summary.json"
+```
+
+The driver shuffles TriviaQA validation with seed 23 and excludes earlier semantic-study question texts and source collections. It keeps whole 256-token chunks that round-trip through both tokenizers, with identical IDs. It takes the first 201 eligible collections and reserves the first for warm-up. The input draw uses no check for whether the answer occurs in a chunk. A separate audit found no repeated question text among the 200 measured rows or overlap with the earlier copy training, calibration, development and audit questions after ignoring case and whitespace.
+
+Each question is embedded and ranked once. All four methods run in shuffled order, with a fresh decoder cache and a new search for each copy mode. Timings on the shared DGX Spark include finding and injecting the excerpt, filling the decoder cache and generating the answer. The timing boundary and CUDA profile match the context sweep above. The driver checks prompt IDs, evidence locations, search margins, early exits and generated IDs on identical prompts.
+
+#### Results on the shared DGX Spark
+
+All 200 questions ran in all four modes. The table uses single-reference normalized exact match and token F1. Latencies are in milliseconds. Each percentage in the last column is the fraction of complete answers below 500 ms.
+
+| Mode | Exact | EM | F1 | First token median | Total median | Total p95 | Under 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standard | 106/200 | 53.0% | 60.86 | 94 | 273 | 672 | 91.5% |
+| Top two | 108/200 | 54.0% | 62.50 | 191 | 381 | 755 | 82.0% |
+| Top five | 102/200 | 51.0% | 59.20 | 306 | 495 | 978 | 53.5% |
+| Adaptive | 109/200 | 54.5% | 62.66 | 193 | 382 | 765 | 79.5% |
+
+Differences are paired on question. Intervals are 95% percentile intervals from 10,000 paired bootstrap samples with seed 23. They describe sampling uncertainty on these validation questions, with no correction for multiple comparisons. Changed answers use SQuAD normalization.
+
+| Comparison | Changed answers | Exact wins / losses | EM change in points [95% CI] | F1 change in points [95% CI] |
+| --- | ---: | ---: | ---: | ---: |
+| Top two vs standard | 73 | 19 / 17 | +1.00 [-5.00, +7.00] | +1.64 [-3.98, +7.49] |
+| Top five vs standard | 64 | 12 / 16 | -2.00 [-7.50, +3.00] | -1.66 [-6.53, +3.04] |
+| Top five vs top two | 53 | 9 / 15 | -3.00 [-8.00, +1.50] | -3.30 [-8.18, +1.40] |
+| Adaptive vs standard | 75 | 20 / 17 | +1.50 [-4.50, +7.50] | +1.81 [-3.92, +7.80] |
+| Adaptive vs top two | 2 | 1 / 0 | +0.50 [+0.00, +1.50] | +0.17 [-1.00, +1.50] |
+| Adaptive vs top five | 55 | 16 / 9 | +3.50 [-1.00, +8.50] | +3.47 [-1.43, +8.37] |
+
+The normalized answer string occurs in at least one of the first two chunks for 145 questions, the first five for 161 and the first 25 for 181. The following counts track where that string survives. A match can describe the wrong entity and an alias can be correct without matching.
+
+| Mode | Excerpts injected | Answer in selected chunk | Answer in excerpt | Rank 1 / 2 / 3 / 4 / 5 selected |
+| --- | ---: | ---: | ---: | --- |
+| Top two | 200 | 118 | 76 | 171 / 29 / 0 / 0 / 0 |
+| Top five | 200 | 89 | 65 | 64 / 9 / 55 / 14 / 58 |
+| Adaptive | 200 | 117 | 76 | 165 / 29 / 5 / 1 / 0 |
+
+Top five added 16 questions with a matching answer in reach, but only three of those matches survived into the excerpt. In the full sample the top-five policy chose rank five 58 times, and just 15 of those excerpts contained the answer. The data cannot separate the effects of passage quality and comparing the fifth passage's score against pairs.
+
+Adaptive stopped after two chunks 194 times and after four chunks six times. It never needed the fifth chunk and never declined the excerpt. Its single extra exact match over top two gives little evidence for switching policies. All pairwise accuracy intervals include zero. The standard reader was fastest, and top two remains the simpler option when an excerpt is useful. The next experiment should test whether a better selection rule can preserve useful excerpts and avoid displacing correct pooled answers.
+
+Other GPU processes were visible during part of the run. As a sensitivity check, 102 question groups showed only the benchmark process in at least two five-second GPU samples and no other compute process in the samples from five seconds before each group through five seconds after it. Their median total times were 274, 377, 486 and 376 ms in table order. This check is approximate and cannot exclude short-lived contention. No answer hit the generation limit. This is a long-collection TriviaQA diagnostic and does not establish a deployment latency guarantee or an accuracy ranking on other tasks.
