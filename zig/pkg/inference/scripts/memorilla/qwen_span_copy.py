@@ -848,7 +848,8 @@ def evaluate(head, reader: CacheReader, args) -> dict:
     return result
 
 
-def train(args) -> dict:
+def fit_span_head(args, *, width: int, schema: str) -> tuple[SpanHead, dict]:
+    """Fit cached token features. Each model family exports its own protocol."""
     args.output.mkdir(parents=True, exist_ok=True)
     # Leave-one-out: the excluded sources leave both caches, so neither the
     # head nor its exported gate threshold sees them.
@@ -859,6 +860,7 @@ def train(args) -> dict:
         raise ValueError("no examples left after --exclude-sources")
     torch.manual_seed(args.seed)
     head = SpanHead(
+        width=width,
         hidden=args.hidden,
         layers=args.layers,
         heads=args.heads,
@@ -871,7 +873,7 @@ def train(args) -> dict:
     per_epoch = math.ceil(len(train_reader.meta) / args.batch)
     total = per_epoch * args.epochs
     result = {
-        "schema": SCHEMA_TRAIN,
+        "schema": schema,
         "config": {k: (str(v) if isinstance(v, Path) else v) for k, v in vars(args).items() if k != "func"},
         "head": head.config,
         "train_examples": len(train_reader.meta),
@@ -899,10 +901,10 @@ def train(args) -> dict:
                 loss = marginal_nll(start, starts, mask) + marginal_nll(end, ends, mask)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                norm = float(nn.utils.clip_grad_norm_(head.parameters(), 1.0))
+                norm = float(nn.utils.clip_grad_norm_(head.parameters(), 1.0, error_if_nonfinite=True))
                 optimizer.step()
                 step += 1
-                window_loss += float(loss)
+                window_loss += float(loss.detach())
                 window_n += 1
                 if step % args.log_every == 0:
                     row = {
@@ -926,6 +928,11 @@ def train(args) -> dict:
         {k: v.detach().cpu().contiguous() for k, v in head.state_dict().items()},
         str(args.output / "span-head.safetensors"),
     )
+    return head, result
+
+
+def train(args) -> dict:
+    head, result = fit_span_head(args, width=FEATURE_WIDTH, schema=SCHEMA_TRAIN)
     final = result["evaluations"][-1]
     exported = export_candidate(args, head, final["gate_threshold"], result)
     result["candidate"] = str(exported)

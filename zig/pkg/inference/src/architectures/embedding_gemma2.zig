@@ -825,6 +825,20 @@ fn packedPerLayerInputs(cb: *const ComputeBackend, cfg: Config, embeddings: CT, 
 }
 
 pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize) !CT {
+    return forwardText(cb, allocator, cfg, ids, mask, batch, seq, null);
+}
+
+const Tap = struct { layer: usize, rows: []f32 };
+
+/// Native span readers use the pre-projection, final-normalized states and
+/// one intermediate residual stream (one-based layer number).
+pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
+    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+        intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
+    return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
+}
+
+fn forwardText(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, batch: usize, seq: usize, tap: ?Tap) !CT {
     if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm) return error.UnsupportedEmbeddingGemma2Backend;
     if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
@@ -837,7 +851,7 @@ pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: C
     defer cb.free(raw);
     const embeddings = try scaled(cb, raw, @sqrt(@as(f32, @floatFromInt(cfg.hidden_size))));
     defer cb.free(embeddings);
-    return forwardEmbeddingsCT(cb, allocator, cfg, embeddings, mask, batch, seq);
+    return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, null, null, tap);
 }
 
 /// Already scaled hard-token embeddings with unscaled projected media tokens.
@@ -1137,6 +1151,10 @@ pub fn compactVisibility(a: std.mem.Allocator, original: Visibility) !Visibility
 const CompactRun = struct { visibility: Visibility, output: CompactOutput };
 
 fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun) !CT {
+    return forwardWithTap(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, compact, null);
+}
+
+fn forwardWithTap(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, embeddings: CT, mask: []const i64, batch: usize, seq: usize, dimensions: ?usize, compact: ?CompactRun, tap: ?Tap) !CT {
     if (cb.kind() != .native and cb.kind() != .metal and cb.kind() != .wasm) return error.UnsupportedEmbeddingGemma2Backend;
     if (cb.kind() == .metal and (cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame())) return error.EmbeddingGemma2ExternalFrame;
     if (batch == 0 or seq == 0 or seq > max_tokens) return error.InvalidEmbeddingInputLength;
@@ -1254,6 +1272,14 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
         if (owns_hidden) cb.free(hidden);
         hidden = next;
         owns_hidden = true;
+        if (tap) |capture| {
+            if (layer + 1 == capture.layer) {
+                const states = try cb.toFloat32(hidden, allocator);
+                defer allocator.free(states);
+                if (states.len != capture.rows.len) return error.InvalidInputShape;
+                @memcpy(capture.rows, states);
+            }
+        }
         if (cb.kind() == .native and packed_ple != null and (layer + 1 == cfg.num_hidden_layers or (layer + 1) % cpu_ple_group == 0)) {
             cb.free(packed_ple.?);
             packed_ple = null;
@@ -1299,6 +1325,7 @@ fn forwardEmbeddingsImpl(cb: *const ComputeBackend, allocator: std.mem.Allocator
     const nw = try globalWeight(cb, .final_norm);
     defer cb.free(nw);
     const normalized = try cb.rmsNorm(hidden, nw, cfg.hidden_size, cfg.rms_norm_eps);
+    if (tap != null) return normalized;
     defer cb.free(normalized);
     const projection = try cb.getWeight("language_model.embedding_projection.weight");
     defer cb.free(projection);

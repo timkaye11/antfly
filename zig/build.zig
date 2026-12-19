@@ -922,6 +922,18 @@ pub fn create(b: *std.Build) ?Artifacts {
     const json_bench_step = b.step("json-bench", "Build and install json_bench");
     json_bench_step.dependOn(&b.addInstallArtifact(json_bench, .{}).step);
 
+    const reader_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/inference/src/bench/gemmarilla.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    reader_mod.addImport("inference_internal", inference_graph.inference_internal_mod);
+    inference_graph.identities.addImports(reader_mod);
+    const reader = b.addExecutable(.{ .name = "antfly-gemmarilla", .root_module = reader_mod });
+    b.step("inference-gemmarilla", "Build the offline pooled reader and Gemma 4 soft-prompt runner")
+        .dependOn(&b.addInstallArtifact(reader, .{}).step);
+
     const tokenizer_bench_mod = b.createModule(.{
         .root_source_file = b.path("bench/tokenizer_benchmark.zig"),
         .target = target,

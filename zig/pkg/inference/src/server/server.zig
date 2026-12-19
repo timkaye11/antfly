@@ -1255,7 +1255,12 @@ pub fn httpBodyLimitBytesFromMib(mib: usize) error{InvalidHttpBodyLimit}!usize {
 /// linked/direct execution as well as HTTP and discovery; zero is invalid.
 pub const RequestLimits = platform.resource_policy.InferenceRequestLimits;
 
+pub const gemmarilla_service = @import("gemmarilla_service.zig");
+
 pub const NodeConfig = struct {
+    /// Optional resident runner owned by the embedding application. Must
+    /// outlive the node and all requests. No route is installed by default.
+    gemmarilla: ?*gemmarilla_service.Service = null,
     memorilla: platform.inference_settings.Memorilla = .{},
     audio_readers: []const transcribing_api.NamedConfig = &.{},
     chunking_limits: @import("../pipelines/media_chunk_limits.zig").Limits = .{},
@@ -26699,6 +26704,9 @@ pub const Node = struct {
         const router = api.ServerRouter(Node).init(self);
         var prefixed = AiPrefixedServer(prefix, @TypeOf(server.*)){ .inner = server, .node = self };
         try router.register(&prefixed);
+        if (self.config.gemmarilla != null) {
+            try prefixed.post(gemmarilla_service.route, httpx.Handler.bind(self, generateGemmarilla));
+        }
         // Antfarm implementation detail, intentionally absent from OpenAPI/SDKs.
         // The AI prefix retains the host's inference authentication and permissions.
         try prefixed.get("/_antfarm/readers", httpx.Handler.bind(self, antfarmReaders));
@@ -26720,6 +26728,12 @@ pub const Node = struct {
     fn registerRootOperationalRoutes(self: *Node, server: anytype) !void {
         try server.get("/healthz", healthzHandler);
         try server.get("/readyz", httpx.Handler.bind(self, readyzHandler));
+    }
+
+    fn generateGemmarilla(self: *Node, ctx: *httpx.Context) anyerror!httpx.Response {
+        if (try self.acquireSlot(ctx)) |response| return response;
+        defer self.releaseSlot();
+        return self.config.gemmarilla.?.handle(ctx);
     }
 
     /// Registers every inference route on a caller-owned httpx server.
@@ -31753,6 +31767,7 @@ fn inferenceHttpRouteAdmission(comptime method: []const u8, comptime path: []con
             std.mem.eql(u8, path, "/generate") or
             std.mem.eql(u8, path, "/generate/batch") or
             std.mem.eql(u8, path, "/memorilla/generate") or
+            std.mem.eql(u8, path, gemmarilla_service.route) or
             std.mem.eql(u8, path, "/models/instances") or
             std.mem.eql(u8, path, "/_antfarm/readers/apple") or
             std.mem.eql(u8, path, "/predict") or
@@ -32815,6 +32830,47 @@ test "Memorilla HTTP rejects unsupported and ambiguous wire options" {
     , .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(i64, 64), parsed.value.max_new_tokens.value);
+}
+
+test "Gemmarilla HTTP registration is opt-in and a busy runner releases admission" {
+    const a = std.testing.allocator;
+    var node = try Node.init(a, .{});
+    defer node.deinit();
+    const path = ai_api_prefix ++ gemmarilla_service.route;
+    var disabled = RecordingServer{ .allocator = a };
+    defer disabled.deinit();
+    try node.registerAiRoutesOn(ai_api_prefix, &disabled);
+    try std.testing.expect(!disabled.hasRoute(.post, path));
+
+    const Echo = struct {
+        fn infer(_: *const anyopaque, _: std.mem.Allocator, input: gemmarilla_service.Request) !gemmarilla_service.Reply {
+            return .{ .answer = input.documents[0] };
+        }
+    };
+    var service = gemmarilla_service.Service{ .context = &node, .infer = Echo.infer };
+    node.config.gemmarilla = &service;
+    var enabled = RecordingServer{ .allocator = a };
+    defer enabled.deinit();
+    try node.registerAiRoutesOn(ai_api_prefix, &enabled);
+    try std.testing.expect(enabled.hasRoute(.post, path));
+    const handler = httpx.Handler.wrap(&node, httpx.Handler.bind(&node, Node.generateGemmarilla), admittedInferenceHandler);
+    var request = try httpx.Request.init(a, .POST, path);
+    defer request.deinit();
+    request.body =
+        \\{"question":"Where?","documents":["Berlin"]}
+    ;
+    for ([_]u16{ 503, 200, 400 }) |status| {
+        if (status == 503) try std.testing.expect(service.busy.tryLock());
+        defer if (status == 503) service.busy.unlock();
+        if (status == 400) request.body = "{}";
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try handler.invoke(&ctx);
+        defer response.deinit();
+        try std.testing.expectEqual(status, response.status.code);
+        try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
+        try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightRequests());
+    }
 }
 
 test "Memorilla HTTP defaults disabled and validates inputs before model admission" {

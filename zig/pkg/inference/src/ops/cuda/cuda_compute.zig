@@ -4807,8 +4807,37 @@ pub const CudaCompute = struct {
         requested_dim: usize,
         control: ?InferenceExecutionControl,
     ) ![]f32 {
+        return self.runEmbeddingGemma2WithStates(allocator, config, input, attention_mask, batch, sequence, requested_dim, control, null);
+    }
+
+    /// Optional token-level readback for an unpadded, single text request.
+    /// Read either the projected rows or both residual and final norm rows.
+    pub const TokenStates = union(enum) {
+        projected: []f32,
+        dual: struct { layer: usize, intermediate: []f32, final: []f32 },
+    };
+
+    pub fn runEmbeddingGemma2WithStates(
+        self: *CudaCompute,
+        allocator: std.mem.Allocator,
+        config: embedding_gemma2_model.Config,
+        input: EmbeddingGemma2Input,
+        attention_mask: []const i64,
+        batch: usize,
+        sequence: usize,
+        requested_dim: usize,
+        control: ?InferenceExecutionControl,
+        states: ?TokenStates,
+    ) ![]f32 {
         try config.validate();
         if (!config.isOfficialTextTopology()) return error.UnsupportedEmbeddingGemma2Topology;
+        if (states) |out| {
+            if (batch != 1 or sequence > 8192 or input != .token_ids or std.mem.indexOfScalar(i64, attention_mask, 0) != null) return error.InvalidEmbeddingGemma2Shape;
+            switch (out) {
+                .projected => |v| if (v.len != sequence * config.outputDim()) return error.InvalidEmbeddingGemma2Shape,
+                .dual => |v| if (v.layer == 0 or v.layer > config.num_hidden_layers or v.intermediate.len != sequence * config.hidden_size or v.final.len != v.intermediate.len) return error.InvalidEmbeddingGemma2Shape,
+            }
+        }
         const request = embedding_gemma2_arch.Request{
             .input = switch (input) {
                 .token_ids => |values| .{ .token_ids = values },
@@ -4974,7 +5003,8 @@ pub const CudaCompute = struct {
         const mask_kind: u8 = if (all_attention_tokens_valid) 0 else if (prefix_mask) 1 else 2;
         const arena_row_bytes = rows * @max(intermediate, 2048) * 2;
         const joined_bytes = rows * @max(4096, intermediate * 2) * 2;
-        const arena = if (self.embedding_gemma2_policy.graph_replay and batch <= 4 and rows <= 4096)
+        // Host readbacks must never be captured or bypassed by a pooled graph.
+        const arena = if (states == null and self.embedding_gemma2_policy.graph_replay and batch <= 4 and rows <= 4096)
             try self.embedding_gemma2_execution.arena(&self.ctx, batch, encoder_sequence, mask_kind, .{ rows * 8, batch * 4, rows * hidden * 2, rows * hidden * 2, arena_row_bytes, arena_row_bytes, arena_row_bytes, arena_row_bytes, if (self.embedding_gemma2_policy.packed_projections) joined_bytes else 0, batch * config.outputDim() * 4, if (self.embedding_gemma2_policy.packed_projections) rows * hidden * embeddingGemma2PleGroup(rows, hidden, config.num_hidden_layers) * 2 else 0 })
         else
             null;
@@ -5042,44 +5072,44 @@ pub const CudaCompute = struct {
                 if (replay) {
                     try self.ctx.launchGraph(entry.graph);
                     self.stats.cuda_graph_capture_replays += 1;
-                } else try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                } else try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                 replay_sample = replay;
             } else if (entry.warm and !entry.disabled) capture: {
                 self.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED) catch {
                     entry.disabled = true;
-                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                     break :capture;
                 };
                 self.stats.cuda_graph_capture_begins += 1;
-                runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control) catch |err| {
+                runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states) catch |err| {
                     if (self.ctx.endStreamCapture()) |graph| self.ctx.destroyGraph(graph) else |_| {}
                     entry.captureFailed(err);
                     if (err == error.Cancelled or err == error.Timeout) return err;
                     // Capture records rather than executes these layers. A
                     // backend which declines capture can still run eagerly.
-                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                     break :capture;
                 };
                 const graph = self.ctx.endStreamCapture() catch {
                     entry.disabled = true;
-                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                     break :capture;
                 };
                 defer self.ctx.destroyGraph(graph);
                 entry.graph = self.ctx.instantiateGraph(graph) catch {
                     entry.disabled = true;
-                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                    try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                     break :capture;
                 };
                 self.stats.cuda_graph_capture_instantiates += 1;
                 try self.ctx.launchGraph(entry.graph);
             } else {
-                try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+                try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
                 entry.warm = true;
                 entry.attention_workspace = self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr;
                 entry.weight_generation = self.embedding_gemma2_execution.weight_generation;
             }
-        } else try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control);
+        } else try runEmbeddingGemma2Encoder(self, module, config, batch, encoder_sequence, all_attention_tokens_valid, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, control, states);
         if (control) |value| try value.check();
         const compact = if (requested_dim == config.outputDim()) full else compact: {
             const output = try allocBuf(&owned, allocator, self, batch * requested_dim * 4);
@@ -11338,7 +11368,16 @@ fn embeddingGemma2PleGroup(rows: usize, hidden: usize, layers: usize) usize {
     return if (group >= 2) group else 0;
 }
 
-fn runEmbeddingGemma2Encoder(self: *CudaCompute, module: *embedding_gemma2_cuda.Module, config: embedding_gemma2_model.Config, batch: usize, encoder_sequence: usize, all_attention_tokens_valid: bool, mask: buffer_mod.DeviceBuffer, sequence_lengths: buffer_mod.DeviceBuffer, immutable: buffer_mod.DeviceBuffer, hidden_buf: buffer_mod.DeviceBuffer, a: buffer_mod.DeviceBuffer, bbuf: buffer_mod.DeviceBuffer, c: buffer_mod.DeviceBuffer, d: buffer_mod.DeviceBuffer, joined: buffer_mod.DeviceBuffer, ple: buffer_mod.DeviceBuffer, full: buffer_mod.DeviceBuffer, control: ?InferenceExecutionControl) !void {
+fn readTokenRows(self: *CudaCompute, buf: buffer_mod.DeviceBuffer, out: []f32) !void {
+    // CUDA text rows use BF16. Ignore right-padding rows in tiled kernels.
+    const tmp = try self.allocator.alloc(u16, out.len);
+    defer self.allocator.free(tmp);
+    try copyToHostTrackedAndSync(self, buf, std.mem.sliceAsBytes(tmp));
+    noteDownloadBucket(&self.stats, tmp.len * 2);
+    for (out, tmp) |*v, bits| v.* = @bitCast(@as(u32, bits) << 16);
+}
+
+fn runEmbeddingGemma2Encoder(self: *CudaCompute, module: *embedding_gemma2_cuda.Module, config: embedding_gemma2_model.Config, batch: usize, encoder_sequence: usize, all_attention_tokens_valid: bool, mask: buffer_mod.DeviceBuffer, sequence_lengths: buffer_mod.DeviceBuffer, immutable: buffer_mod.DeviceBuffer, hidden_buf: buffer_mod.DeviceBuffer, a: buffer_mod.DeviceBuffer, bbuf: buffer_mod.DeviceBuffer, c: buffer_mod.DeviceBuffer, d: buffer_mod.DeviceBuffer, joined: buffer_mod.DeviceBuffer, ple: buffer_mod.DeviceBuffer, full: buffer_mod.DeviceBuffer, control: ?InferenceExecutionControl, states: ?CudaCompute.TokenStates) !void {
     const hidden: usize = config.hidden_size;
     const intermediate: usize = config.intermediate_size;
     const rows = batch * encoder_sequence;
@@ -11438,9 +11477,14 @@ fn runEmbeddingGemma2Encoder(self: *CudaCompute, module: *embedding_gemma2_cuda.
             try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
             try module.launchScaleDevice(&self.ctx, hidden_buf, hidden_buf, try weight(self, try embedding_gemma2_arch.layerWeightName(&name_buf, layer_index, "layer_scalar")), @intCast(rows * hidden));
         }
+        if (states) |out| if (out == .dual and out.dual.layer == layer_index + 1) try readTokenRows(self, hidden_buf, out.dual.intermediate);
     }
     try module.launchRmsNorm(&self.ctx, a, hidden_buf, try weight(self, embedding_gemma2_arch.WeightNames.final_norm), @intCast(rows), @intCast(hidden), config.rms_norm_eps);
     try embeddingGemma2Matmul(self, module, bbuf, a, try weight(self, embedding_gemma2_arch.WeightNames.output_projection), rows, hidden, config.outputDim());
+    if (states) |out| switch (out) {
+        .dual => |v| try readTokenRows(self, a, v.final),
+        .projected => |v| try readTokenRows(self, bbuf, v),
+    };
     try module.launchMeanL2(&self.ctx, full, bbuf, mask, @intCast(batch), @intCast(encoder_sequence), config.outputDim());
 }
 

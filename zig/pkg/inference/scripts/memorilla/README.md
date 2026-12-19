@@ -3,7 +3,7 @@
 These tools export the released memory modules, generate independent PyTorch
 references, and compare native CPU or CUDA execution. They implement the initial
 compatibility work in the [integration plan](../../../../../docs/plans/memorilla-native-memory.md).
-Database collection scanning and Gemma memory training are subsequent stages.
+For the trained Gemma reader, see [native inference](GEMMARILLA.md) and the [browser comparison](../../web/memory/README.md).
 
 The source contract is Memorilla commit
 `d8f18891a50bf33c18f04fe5167c22f51e58c9cd`, release revision

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 308" role="img" aria-labelledby="title desc">
+ <title id="title">Two ways to give Gemma a document collection</title>
+ <desc id="desc">The question and document vectors feed cosine retrieval or a learned reader. Retrieval fetches five text chunks. The reader makes sixteen embeddings. Both paths also supply the question as text.</desc>
+ <defs>
+  <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#516460"/></marker>
+  <rect id="slot" width="8" height="23" rx="2"/>
+  <g id="four"><use href="#slot"/><use href="#slot" x="11"/><use href="#slot" x="22"/><use href="#slot" x="33"/></g>
+ </defs>
+ <rect width="920" height="308" rx="16" fill="#f6f6f0"/>
+ <g fill="white" stroke="#bdcbc6">
+  <rect x="22" y="102" width="184" height="100" rx="10"/>
+  <rect x="260" y="46" width="190" height="76" rx="10"/>
+  <rect x="260" y="177" width="190" height="76" rx="10"/>
+  <rect x="500" y="46" width="212" height="76" rx="10"/>
+  <rect x="500" y="177" width="212" height="76" rx="10"/>
+  <rect x="764" y="102" width="134" height="100" rx="10" fill="#152f2d"/>
+ </g>
+ <g fill="none" stroke="#516460" stroke-width="2" marker-end="url(#arr)">
+  <path d="M206 152H232V84H253"/><path d="M232 152V215H253"/>
+  <path d="M450 84H493"/><path d="M450 215H493"/>
+  <path d="M712 84H738V136H757"/><path d="M712 215H738V168H757"/>
+ </g>
+ <g font-family="system-ui,sans-serif" text-anchor="middle" fill="#152f2d" font-size="17">
+  <text x="114" y="137">Question vector</text><text x="114" y="159">+ document</text><text x="114" y="181">vectors</text>
+  <g font-weight="bold"><text x="355" y="34" fill="#6451bb">RAG-5</text><text x="355" y="165" fill="#087962">Gemmarilla</text></g>
+  <text x="355" y="79">Rank by cosine</text><text x="355" y="102">Fetch the text</text>
+  <text x="355" y="210">Reader attends</text><text x="355" y="232">to every chunk</text>
+  <text x="606" y="108">5 text passages</text><text x="606" y="239">16 memory tokens</text>
+  <text x="831" y="148" fill="white" font-weight="bold">Gemma 4</text><text x="831" y="172" fill="white">E4B</text>
+  <text x="460" y="289" fill="#506562">Both prompts include the question as text.</text>
+ </g>
+ <g stroke="#6451bb" stroke-width="5" stroke-linecap="round"><path d="M532 64H678M532 75H660M532 86H670"/></g>
+ <g fill="#087962" transform="translate(520 190)"><use href="#four"/><use href="#four" x="44"/><use href="#four" x="88"/><use href="#four" x="132"/></g>
+</svg>

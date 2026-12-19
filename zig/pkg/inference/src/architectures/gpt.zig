@@ -13356,7 +13356,7 @@ pub fn computePleVectors(
     // Token-identity path: look up concatenated per-layer token embeddings,
     // then scale by sqrt(ple_dim) (Gemma4TextScaledWordEmbedding).
     const token_w = getModelEmbeddingWeight(cb, config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
         else => return err,
     };
     defer cb.free(token_w);
@@ -13380,7 +13380,7 @@ pub fn computePleVectorsFromTokenTensor(
     const ple_total_dim: usize = ple_dim * num_layers;
 
     const token_w = getModelEmbeddingWeight(cb, config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelEmbeddingWeight(cb, config, "model.embed_tokens_per_layer.weight"),
         else => return err,
     };
     defer cb.free(token_w);
@@ -13409,14 +13409,14 @@ fn computePleVectorsFromTokenEmbeddingTensorPath(
 ) !?CT {
     if (cb.kind() != .cuda) return null;
     const proj_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_model_proj.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
         else => return err,
     };
     defer cb.free(proj_w);
     const model_proj_raw = try cb.linearNoBias(hidden, proj_w, total, config.hidden_size, ple_total_dim);
 
     const proj_norm_base_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_proj_norm.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
         else => return err,
     };
     defer cb.free(proj_norm_base_w);
@@ -13463,7 +13463,7 @@ fn computePleVectorsFromTokenPath(
     // Context-aware path: project hidden → all-layer PLE space,
     // then scale by 1/sqrt(hidden_size).
     const proj_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_model_proj.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_model_projection.weight"),
         else => return err,
     };
     defer cb.free(proj_w);
@@ -13474,7 +13474,7 @@ fn computePleVectorsFromTokenPath(
     // [total, ple_total_dim] → [total*num_layers, ple_dim] so weight [ple_dim] matches,
     // then reshape back after normalization.
     const proj_norm_base_w = getModelWeight(cb, config, "model.per_layer_input.per_layer_proj_norm.weight") catch |err| switch (err) {
-        error.MissingWeight => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
+        error.MissingWeight, error.WeightNotFound => try getModelWeight(cb, config, "model.per_layer_projection_norm.weight"),
         else => return err,
     };
     defer cb.free(proj_norm_base_w);
@@ -13567,7 +13567,7 @@ pub fn applyPle(
     // 1. Gate: project hidden → ple_dim and apply the model's configured activation.
     const gate_name = std.fmt.bufPrint(buf, "model.layers.{d}.per_layer_input.inp_gate.weight", .{layer}) catch return error.NameTooLong;
     const gate_w = getModelWeight(cb, config, gate_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.per_layer_input_gate.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
@@ -13596,7 +13596,7 @@ pub fn applyPle(
     var proj_buf: [256]u8 = undefined;
     const proj_name = std.fmt.bufPrint(&proj_buf, "model.layers.{d}.per_layer_input.proj.weight", .{layer}) catch return error.NameTooLong;
     const proj_w = getModelWeight(cb, config, proj_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.per_layer_projection.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
@@ -13608,7 +13608,7 @@ pub fn applyPle(
     var norm_name_buf: [256]u8 = undefined;
     const norm_name = std.fmt.bufPrint(&norm_name_buf, "model.layers.{d}.per_layer_input.post_norm.weight", .{layer}) catch return error.NameTooLong;
     const post_norm_base_w = getModelWeight(cb, config, norm_name) catch |err| switch (err) {
-        error.MissingWeight => blk: {
+        error.MissingWeight, error.WeightNotFound => blk: {
             var fallback_buf: [256]u8 = undefined;
             const fallback = std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.post_per_layer_input_norm.weight", .{layer}) catch return error.NameTooLong;
             break :blk try getModelWeight(cb, config, fallback);
