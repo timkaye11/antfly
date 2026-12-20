@@ -77,9 +77,13 @@ pub const prompt_prefix = "<|im_start|>user\n";
 pub const prompt_suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nAnswer: (";
 pub const body_tail = "\n\nThink it through briefly, then answer with the option letter only.";
 
-/// Noul options, true FIRST (the reverse of the typed-decision label order).
+/// Predicate options in public API order. Joint prompts reverse this order.
 pub const noul_true_default = "Yes";
 pub const noul_false_default = "No";
+pub const predicate_options = [_]Option{
+    .{ .key = "true", .description = noul_true_default },
+    .{ .key = "false", .description = noul_false_default },
+};
 
 /// Full prompt text for one question. `codes` are the checkpoint's option codes.
 pub fn render(a: std.mem.Allocator, codes: []const []const u8, state: []const u8, question: Question) ![]u8 {
@@ -336,9 +340,8 @@ pub fn questionsFromPublic(a: std.mem.Allocator, request: anytype) ![]Question {
                 option.* = .{ .key = label, .description = description };
             },
             .noul => {
-                if (options.len != 2) return error.InvalidGlideQuestion;
-                options[0] = .{ .key = "true", .description = noul_true_default };
-                options[1] = .{ .key = "false", .description = noul_false_default };
+                if (options.len != predicate_options.len) return error.InvalidGlideQuestion;
+                @memcpy(options, &predicate_options);
             },
             .score => for (options, question.labels, question.descriptions, 0..) |*option, key, description, i| {
                 const label: []const u8 = if (i < policy.level_labels.len) policy.level_labels[i] else description;

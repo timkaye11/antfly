@@ -76,8 +76,13 @@ const Record = struct {
                 if (opt.key.len == 0) return error.InvalidGlideTrainingExample;
                 for (q.options[0..i]) |prev| if (std.mem.eql(u8, prev.key, opt.key)) return error.DuplicateGlideOption;
             }
-            if (q.kind == .noul and (q.options.len != 2 or !std.mem.eql(u8, q.options[0].key, "true") or
-                !std.mem.eql(u8, q.options[1].key, "false"))) return error.InvalidGlideQuestion;
+            if (q.kind == .noul) {
+                if (q.options.len != prompt.predicate_options.len) return error.InvalidGlideQuestion;
+                for (q.options, prompt.predicate_options) |option, expected| {
+                    if (!std.mem.eql(u8, option.key, expected.key)) return error.InvalidGlideQuestion;
+                    if (!std.mem.eql(u8, option.description, expected.description)) return error.UnsupportedPredicateDescription;
+                }
+            }
             out.* = .{ .kind = q.kind, .name = "", .instructions = q.instruction, .options = q.options };
         }
         return result;
@@ -143,7 +148,7 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     if (!head.config.joint) return error.ExpectedJointDecider;
-    const tok = try train.loadTokenizer(a, io, model);
+    const tok = try train.loadTokenizer(a, io, model, &head.config);
     defer tok.deinitTokenizer();
     const path = try std.fs.path.join(a, &.{ stage.path, "teacher.jsonl" });
     defer a.free(path);
@@ -173,6 +178,32 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
     if (count == 0) return error.EmptyGlideTrainingSplit;
     try stage.publish(output);
     std.debug.print("Exported {d} teacher decisions to {s}/teacher.jsonl\n", .{ count, output });
+}
+
+test "GLiDE CUDA predicate training and typed serving render identical joint prompts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try @import("antfly_decisions").parse(a,
+        \\{"model":"decider","input":"Help!","questions":[{"name":"urgent","type":"predicate","instructions":"Escalate?"}]}
+    );
+    const record = try std.json.parseFromSliceLeaky(Record, a,
+        \\{"text":"Help!","questions":[{"kind":"noul","instruction":"Escalate?","options":[{"key":"true","description":"Yes"},{"key":"false","description":"No"}],"target":0}]}
+    , .{});
+    const codes = &.{ "A", "B" };
+    var serving: std.ArrayList(u8) = .empty;
+    var training: std.ArrayList(u8) = .empty;
+    try prompt.renderJoint(a, &serving, codes, request.items[0].input, try prompt.questionsFromPublic(a, request));
+    try prompt.renderJoint(a, &training, codes, record.text, try record.prompts(a));
+    try std.testing.expectEqualStrings(serving.items, training.items);
+    var options = prompt.predicate_options;
+    record.questions[0].options = &options;
+    for (&options) |*option| {
+        const previous = option.description;
+        option.description = "Custom";
+        try std.testing.expectError(error.UnsupportedPredicateDescription, record.prompts(a));
+        option.description = previous;
+    }
 }
 
 test "GLiDE CUDA joint distillation preserves public ordering and mixes only labeled questions" {

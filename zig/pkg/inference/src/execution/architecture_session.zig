@@ -4951,7 +4951,9 @@ pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
     const compute: *cuda_compute_mod.CudaCompute = owner.backend_data.cuda.compute;
     const eager = (owner.arch_config == .whisper and compute.capability_profile == .transformer_seq2seq) or
         (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
-    if (!eager or compute.lazy_host_store != null or compute.gemma4.a4b_inference != null or
+    // Host-offloaded NF4 projections expand during the forward. The load
+    // snapshot cannot replace the plan's simultaneous F16 expansion reserve.
+    if (!eager or compute.lazy_host_store != null or compute.offloaded_nf4.count() != 0 or compute.gemma4.a4b_inference != null or
         compute.resident_training_cache or compute.stats.resident_weight_bytes == 0) return null;
     return @max(compute.stats.resident_weight_bytes, compute.ctx.device_allocations.snapshot().physical_live);
 }
@@ -8589,13 +8591,15 @@ fn runGlideReadout(
         if (attention_mask[at] != 1 or (head.config.joint and input_ids[at] != glide_mod.marker_id)) return error.InvalidGlideReadoutIndex;
     }
 
+    const shape = [3]usize{ batch, seq_len, real_tokens };
+    try prepareGlideReadout(cb, shape);
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
     const logits = if (head.config.joint) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
     } else blk: {
-        const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, .{ batch, seq_len, real_tokens }, readout_index, images[0..image_count], false);
+        const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, shape, readout_index, images[0..image_count], false);
         defer allocator.free(hidden_rows);
         glide_mod.trace.mark("backbone forward");
         const values = try allocator.alloc(f32, batch * glide_mod.max_options);
@@ -8640,13 +8644,17 @@ pub fn glideTrainingFeatureRows(session: Session, cb: *ops.ComputeBackend, a: st
         real_tokens += row.len;
     }
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    return glideReadoutRows(self, cb, a, ids, mask, .{ rows.len, seq_len, real_tokens }, readout, images, last_ffn_input);
+    const shape = [3]usize{ rows.len, seq_len, real_tokens };
+    try prepareGlideReadout(cb, shape);
+    return glideReadoutRows(self, cb, a, ids, mask, shape, readout, images, last_ffn_input);
+}
+
+fn prepareGlideReadout(cb: *ops.ComputeBackend, shape: [3]usize) !void {
+    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+        try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
 }
 
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
-    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
-        try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, shape);
-
     if (images.len > 0) {
         if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
         return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
@@ -23810,6 +23818,32 @@ test "GLiDE CUDA qualification admits supported decoder sizes and rejects incomp
     manifest.glide_unsupported = false;
     manifest.glide_declared = false;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+}
+
+test "GLiDE CUDA managed residency preserves the NF4 expansion reserve" {
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    device.backend.capability_profile = .lightonocr3;
+    device.backend.stats.resident_weight_bytes = mib(3311);
+    var arch = ArchSession{
+        .allocator = a,
+        .arch_config = .{ .gpt = .{ .family = .qwen3_5 } },
+        .backend_type = .cuda,
+        .backend_data = .{ .cuda = .{ .compute = device.backend } },
+    };
+    const session = Session{ .ptr = &arch, .vtable = &arch_vtable };
+    // The dense path can shrink its lease. The same snapshot would leave
+    // too little room for three simultaneous 170 MiB FFN matrices.
+    const measured = getEagerCudaMediaResidentBytes(session).?;
+    const planned = measured + 5 * mib(170);
+    try std.testing.expect(try retainedCudaMirrorWeightBytes(planned, measured) < measured + 3 * mib(170));
+    var weight = try Tensor.initFloat32(a, "projection", &.{ 1, 2 }, &.{ 1, -1 });
+    defer weight.deinit();
+    _ = try device.backend.insertOffloadedNf4("projection", &weight);
+    try std.testing.expect(session.executionCapabilities().measured_resident_weights == null);
+    try std.testing.expect(getEagerCudaMediaResidentBytes(session) == null);
 }
 
 test "GLiDE CUDA admission covers chunk scratch and bounds long attention" {

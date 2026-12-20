@@ -357,13 +357,16 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
 
 pub const exportTeacher = @import("decider_training.zig").exportTeacher;
 
-pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8) !Tokenizer {
+pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8, config: *const glide.DecisionConfig) !Tokenizer {
     const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
     defer a.free(path);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
     defer a.free(bytes);
     const tokenizer = try hf.HfTokenizer.loadFromBytes(a, bytes);
-    return tokenizer.tokenizer();
+    const tok = tokenizer.tokenizer();
+    errdefer tok.deinitTokenizer();
+    if (config.joint) try prompt.validateJointTokenizer(a, tok, config);
+    return tok;
 }
 
 pub fn run(a: A, io: std.Io, cfg: Config) !void {
@@ -386,7 +389,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer if (group) |*active| active.deinit();
     const collective: ?*parallel.Group = if (group) |*active| active else null;
     const cwd = std.Io.Dir.cwd();
-    const tok = try loadTokenizer(a, io, cfg.model_dir);
+    const tok = try loadTokenizer(a, io, cfg.model_dir, &head.config);
     defer tok.deinitTokenizer();
     if (head.config.joint and cfg.target == .vision) return error.UnsupportedGlideImages;
     if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head);

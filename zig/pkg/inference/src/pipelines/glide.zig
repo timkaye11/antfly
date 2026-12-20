@@ -156,7 +156,8 @@ pub fn execute(
 
 /// Render and tokenize every prompt under a host preprocessing permit. This
 /// needs no execution lock, so callers prepare before serializing on the
-/// model.
+/// model. Joint callers validate the tokenizer against the checkpoint once
+/// when loading it. Each encoded prompt still checks its own marker count.
 pub fn prepare(
     a: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -215,7 +216,6 @@ pub fn prepare(
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(scratch);
     if (config.joint) {
-        try prompt.validateJointTokenizer(scratch, tok, config);
         const limit = @min(config.max_len, options.max_input_tokens orelse config.max_len);
         for (states, 0..) |state, item| {
             try prepareJoint(&plan, &text, tok, config, state, item, questions, item * questions.len, limit, options.split_joint, control);

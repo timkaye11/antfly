@@ -237,17 +237,54 @@ test "Decider CUDA v1.2 joint token and probability parity" {
     manager.required_backend = .cuda;
     const session = try manager.loadModel(dir);
     defer session.close();
-    // Bisect three questions into [1,2] and keep both groups in request order.
-    const split = try pipeline.execute(a, gpa, session, tok, &config, states[0..1], questions, null, .{ .max_input_tokens = cases[0].ids.len - 1 });
-    try std.testing.expectEqual(2, split.execution_chunks);
+    // Only the short middle state fits all three questions. The other two
+    // split into [1,2] and sort in reverse item order within both groups.
+    const split_states = [_][]const u8{ "Our servers crashed and all customers are offline. Please help now!", "Thanks!", "I need a refund." };
+    try std.testing.expectEqual(3, questions.len);
+    try std.testing.expectEqual(questions[0].options.len, questions[2].options.len);
+    const short = try pipeline.execute(a, gpa, session, tok, &config, split_states[1..2], questions, null, .{});
+    const split = try pipeline.execute(a, gpa, session, tok, &config, &split_states, questions, null, .{ .max_input_tokens = short.prompt_tokens });
+    try std.testing.expectEqual(3, split.execution_chunks);
+    try std.testing.expectEqual(split_states.len * questions.len, split.probabilities.len);
+    // Compare each chunk with an independent request using exactly its own
+    // questions. Unsplit logits can differ because full attention is joint.
+    var total_tokens: usize = 0;
+    for (0..split_states.len) |item| {
+        var tokens: usize = 0;
+        var start: usize = 0;
+        while (start < questions.len) {
+            const end = if (item != 1 and start == 0) @as(usize, 1) else questions.len;
+            const reference = if (item == 1) short else try pipeline.execute(a, gpa, session, tok, &config, split_states[item..][0..1], questions[start..end], null, .{ .split_joint = false });
+            tokens += reference.prompt_tokens;
+            for (reference.probabilities, start..) |want, q| {
+                const got = split.probabilities[item * questions.len + q];
+                try std.testing.expectEqual(want.len, got.len);
+                for (want, got) |p, actual| try std.testing.expectApproxEqAbs(p, actual, 0.01);
+            }
+            start = end;
+        }
+        try std.testing.expectEqual(tokens, split.item_tokens[item]);
+        total_tokens += tokens;
+    }
+    try std.testing.expectEqual(total_tokens, split.prompt_tokens);
     try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states[0..1], questions, null, .{
         .max_input_tokens = cases[0].ids.len - 1,
         .split_joint = false,
     }));
-    for (split.probabilities, questions) |probs, q| try std.testing.expectEqual(q.options.len, probs.len);
     try std.testing.expectError(error.InferenceInputTokensExceeded, pipeline.prepare(a, gpa, session, tok, &config, states, questions, null, .{ .max_input_tokens = 1 }));
     for ([_]usize{ 1, pipeline.default_token_budget }) |budget| {
         const result = try pipeline.execute(a, gpa, session, tok, &config, states, questions, null, .{ .token_budget = budget });
+        // Joint serving must update the same geometry that retires idle
+        // CUDA buffers when switching from single rows to a padded batch.
+        if (budget == 1 or result.execution_chunks == 1) {
+            var cb = try @import("architectures/session_factory.zig").getComputeBackend(session, gpa);
+            defer cb.deinit();
+            const compute: *@import("ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            const longest = std.mem.max(usize, result.item_tokens);
+            const batch = if (budget == 1) @as(usize, 1) else states.len;
+            const real = if (budget == 1) longest else result.prompt_tokens;
+            try std.testing.expectEqual([3]usize{ batch, longest, real }, compute.glide.request_shape orelse return error.MissingReadoutShape);
+        }
         var max_error: f64 = 0;
         var flips: usize = 0;
         for (cases, 0..) |case, i| {

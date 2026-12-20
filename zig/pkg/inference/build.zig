@@ -1806,7 +1806,7 @@ pub fn build(b: *std.Build) void {
     // The real-checkpoint parity test links the complete session loader.
     // Keep it out of the smaller operator regression test closure.
     inline for (.{
-        .{ "glide", "GLiDE CUDA", 8, "Run focused GLiDE CUDA qualification and operator regressions" },
+        .{ "glide", "GLiDE CUDA", 9, "Run focused GLiDE CUDA qualification and operator regressions" },
         .{ "decider", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
     }) |suite| {
         const cuda_tests = b.addTest(.{

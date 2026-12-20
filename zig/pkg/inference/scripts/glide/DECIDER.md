@@ -51,7 +51,10 @@ questions. For example, a training line can combine gold and teacher labels.
 ```
 
 - Use `choice` (default), `score` or `noul` and 2 to 255 ordered options.
-  For `noul`, list `true` then `false`. Both zero-based `target` and
+  For `noul`, list `true` with description `Yes`, then `false` with description
+  `No`. Training and teacher export reject custom predicate descriptions
+  because the typed API always uses these defaults. Put any additional
+  criteria in the instruction. Both zero-based `target` and
   `teacher_probs` follow the supplied order. The trainer handles the checkpoint's
   reversed predicate codes. Supply one finite probability per option summing to one.
 - A single label source has full weight. When both are present, `teacher_weight`
