@@ -70,12 +70,8 @@ pub const Record = struct {
     options: []const prompt.Option,
     target: usize,
 };
-pub const Label = struct {
-    options: usize,
-    target: usize,
-    /// Empty for hard supervision. Otherwise already in the head's option order.
-    distribution: []const f64 = &.{},
-};
+const classification = @import("cuda_masked_cross_entropy.zig");
+pub const Label = classification.Label;
 pub const Dataset = struct {
     global_options: usize = 0,
     digest: [32]u8 = @splat(0),
@@ -263,7 +259,7 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
     var loss: f64 = 0;
     var correct: usize = 0;
     for (labels, 0..) |label, row| {
-        if (label.options < 2 or label.options > width or label.target >= label.options) return error.InvalidGlideObjective;
+        try label.validate(width);
         const scores = logits[row * width ..][0..label.options];
         var probs: [glide.max_options]f64 = undefined;
         for (scores) |v| if (!std.math.isFinite(v)) return error.NonFiniteTrainingUpdate;
@@ -275,15 +271,8 @@ pub fn objective(logits: []const f32, width: usize, labels: []const Label, tempe
         if (soft.len == 0) {
             loss += (@as(f64, scores[best]) - scores[label.target]) / temperature - @log(probs[best]);
         } else {
-            if (soft.len != label.options) return error.InvalidTeacherDistribution;
-            var mass: f64 = 0;
             var gap: f64 = 0;
-            for (soft, scores) |p, score| {
-                if (!std.math.isFinite(p) or p < 0 or p > 1) return error.InvalidTeacherDistribution;
-                mass += p;
-                gap += p * (@as(f64, scores[best]) - score);
-            }
-            if (@abs(mass - 1) > 1e-10) return error.InvalidTeacherDistribution;
+            for (soft, scores) |p, score| gap += p * (@as(f64, scores[best]) - score);
             loss += gap / temperature - @log(probs[best]);
         }
         if (seed) |g| for (probs[0..label.options], 0..) |p, i| {
@@ -309,22 +298,16 @@ fn evaluate(head: *const glide.Head, dataset: Dataset) !Metrics {
     return total;
 }
 
-fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: []const f32, labels: []const Label, head: *const glide.Head, capture: ?[]const u8) !f64 {
-    const rows: i32 = @intCast(labels.len);
+fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, batches: *classification.Batches, start: usize, head: *const glide.Head, capture: ?[]const u8) !f64 {
+    const batch = try batches.get(start);
+    defer batch.deinit(cb);
+    const rows: i32 = @intCast(batch.rows);
     const width: i32 = @intCast(head.hidden_size);
     const slot = &trainer.owner.regular_params.items[0];
-    const options: i32 = @intCast(slot.weights.len / head.hidden_size);
-    const x = try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = hidden, .shape = &.{ rows, width } } }, .{});
-    defer cb.free(x);
-    const logits = try cb.primDotGeneral(x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
+    const options: i32 = @intCast(batches.width);
+    const logits = try cb.primDotGeneral(batch.x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
     defer cb.free(logits);
-    const values = try cb.toFloat32(logits, a);
-    defer a.free(values);
-    const seed = try a.alloc(f32, values.len);
-    defer a.free(seed);
-    const m = try objective(values, @intCast(options), labels, head.config.temperature, seed);
-    const dy = try cb.residentTrainingPrimitive(&.{ .upload_f32 = .{ .values = seed, .shape = &.{ rows, options } } }, .{});
-    defer cb.free(dy);
+    const loss = try batches.lossAndVjp(batch, logits);
     // Contract the batch axis in dLogits and X. The resident instruction
     // returns an optimizer-owned CUDA tensor without a gradient readback.
     const dw = try cb.residentTrainingInstruction(&.{
@@ -332,9 +315,9 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
         .inputs = .{ Shape.init(.f32, &.{ rows, options }), Shape.init(.f32, &.{ rows, width }), .{}, .{} },
         .output = Shape.init(.f32, &.{ options, width }),
         .num_inputs = 2,
-    }, &.{ dy, x }, .{});
+    }, &.{ batch.dy, batch.x }, .{});
     defer cb.free(dw);
-    const result = try trainer.submitResident(trainer.identity(), @floatCast(m.nll), &.{.{ .name = "weight", .value = .{ .tensor = dw } }}, null);
+    const result = try trainer.submitResident(trainer.identity(), @floatCast(loss), &.{.{ .name = "weight", .value = .{ .tensor = dw } }}, null);
     if (!result.optimizer_stepped) return error.MissingGlideOptimizerUpdate;
     if (capture) |dir| {
         const path = try std.fmt.allocPrint(a, "{s}/step-{d}.safetensors", .{ dir, result.identity.optimizer_step });
@@ -352,7 +335,7 @@ fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, hidden: [
         const shape = &.{ glide.max_options, head.hidden_size };
         try checkpoint.save(a, path, &.{ .{ .name = "gradient", .shape = shape, .data = full_gradient }, .{ .name = "weight", .shape = shape, .data = full_weights } });
     }
-    return m.nll;
+    return loss;
 }
 
 pub const exportTeacher = @import("decider_training.zig").exportTeacher;
@@ -430,13 +413,15 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     defer stage.deinit();
     var losses: std.ArrayList(f64) = .empty;
     defer losses.deinit(a);
+    var batches = try classification.Batches.init(a, &cb, train.hidden.items, train.labels.items, active_options, local.batch_size, head.config.temperature, classification.Batches.cache_limit);
+    defer batches.deinit();
     if (trace_timing) try cb.synchronize();
     const updates_start = if (trace_timing) platform.time.monotonicNs() else 0;
     for (0..cfg.epochs) |_| {
         var i: usize = 0;
         while (i < train.labels.items.len) {
             const end = @min(i + local.batch_size, train.labels.items.len);
-            const loss = try update(a, &cb, &trainer, train.hidden.items[i * head.hidden_size .. end * head.hidden_size], train.labels.items[i..end], head, if (cfg.capture_trajectory) stage.path else null);
+            const loss = try update(a, &cb, &trainer, &batches, i, head, if (cfg.capture_trajectory) stage.path else null);
             try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
             i = end;
         }

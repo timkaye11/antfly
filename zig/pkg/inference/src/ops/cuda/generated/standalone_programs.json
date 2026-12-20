@@ -822,6 +822,7 @@
       "antfly_softcapped_sparse_cross_entropy_f32",
       "antfly_softcapped_log_softmax_nll_vjp_wide_f32",
       "antfly_round_f32_through_bf16",
+      "antfly_masked_dense_cross_entropy_warp_f32",
       "antfly_sparse_cross_entropy_f32"
     ],
     "nvcc_flags": [
