@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Prepare Decider training fixtures and check fresh exports against held-out data."""
+
+import argparse
+import filecmp
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+FIXTURES = Path(__file__).resolve().parents[2] / "testdata/finetune/glide"
+
+
+def records(path):
+    return [json.loads(line) for line in Path(path).read_text().splitlines() if line]
+
+
+def validate(probs, options):
+    if (
+        len(probs) != len(options)
+        or not all(0 <= p <= 1 for p in probs)
+        or not math.isclose(sum(probs), 1, abs_tol=1e-6)
+    ):
+        raise ValueError("Invalid decision distribution")
+
+
+def prepare(args):
+    root = args.output.resolve()
+    if args.epochs < 1:
+        raise ValueError("Expected at least one epoch")
+    root.mkdir(parents=True)
+    joint = args.teacher is not None
+    if joint:
+        train = args.teacher.resolve()
+        original = records(FIXTURES / "decider_train.jsonl")
+        for source, row in zip(original, records(train), strict=True):
+            for question in row["questions"]:
+                validate(question.pop("teacher_probs"), question["options"])
+            if source != row:
+                raise ValueError("Teacher changed the example or option order")
+        evaluation = FIXTURES / "decider_eval.jsonl"
+    else:
+        train, evaluation = root / "train.jsonl", root / "eval.jsonl"
+        for split, dest in (("train", train), ("eval", evaluation)):
+            with dest.open("w") as out:
+                for row in records(FIXTURES / f"routing_{split}.jsonl"):
+                    text = row.pop("text")
+                    print(json.dumps({"text": text, "questions": [row]}), file=out)
+    job = dict(
+        model_dir=str(args.model.resolve()),
+        train_file=str(train),
+        eval_file=str(evaluation),
+        output_dir=str(root / "run"),
+        method=args.method,
+        capture_trajectory=not args.timing,
+        rank=2 if joint else 4,
+        alpha=4 if joint else 3,
+        learning_rate=0.0001 if joint else 0.001,
+        teacher_weight=0.4 if joint else 0,
+        epochs=args.epochs,
+        batch_size=3 if joint else 6,
+    )
+    path = root / "job.json"
+    with path.open("x") as out:
+        json.dump(job, out, indent=2)
+    print(path)
+
+
+def expected_decisions(job, report):
+    """Recompute individual decisions before merging, in the caller's option order."""
+    from safetensors.torch import load_file
+    from check_decider_publisher import adapter_tail
+
+    base, run = Path(job["model_dir"]), Path(job["output_dir"])
+    features = load_file(run / "features.safetensors")["eval"]
+    temperature = json.loads((base / "decision_config.json").read_text())["temperature"]
+    if job["method"] == "readout":
+        logits = features @ load_file(run / "readout.safetensors")["weight"].T
+    else:
+        head = load_file(base / "readout.safetensors")["weight"].float()
+        forward = adapter_tail(job, report, head)
+        logits = forward(features, load_file(run / "adapter_model.safetensors"))
+    questions = (q for row in records(job["eval_file"]) for q in row["questions"])
+    for q, row in zip(questions, logits, strict=True):
+        probs = (row[: len(q["options"])].double() / temperature).softmax(0).tolist()
+        yield probs[::-1] if q.get("kind") == "noul" else probs
+
+
+def check_reload(job, scored):
+    run = Path(job["output_dir"])
+    report = json.loads((run / "report.json").read_text())
+    predictions = list(expected_decisions(job, report))
+    losses, correct, flips, max_dprob = [], 0, 0, 0.0
+    for row, result in zip(records(job["eval_file"]), scored, strict=True):
+        if result["text"] != row["text"]:
+            raise ValueError("State mismatch")
+        for q, answer in zip(row["questions"], result["questions"], strict=True):
+            probs = answer["teacher_probs"]
+            # The exporter materializes the protocol's default question kind.
+            question = {"kind": "choice", **q}
+            if question != {k: v for k, v in answer.items() if k != "teacher_probs"}:
+                raise ValueError("Question or option mismatch")
+            validate(probs, q["options"])
+            want = predictions[len(losses)]
+            validate(want, q["options"])
+            max_dprob = max(
+                max_dprob, max(abs(p - w) for p, w in zip(probs, want, strict=True))
+            )
+            winner = max(range(len(probs)), key=probs.__getitem__)
+            flips += winner != max(range(len(want)), key=want.__getitem__)
+            losses.append(-math.log(probs[q["target"]]))
+            correct += winner == q["target"]
+    nll = sum(losses) / len(losses)
+    expected = report["final_eval"]
+    diff = abs(nll - expected["nll"])
+    print(
+        json.dumps(
+            dict(
+                rows=len(losses),
+                correct=correct,
+                nll=nll,
+                nll_error=diff,
+                flips=flips,
+                max_dprob=max_dprob,
+            )
+        )
+    )
+    if (
+        len(losses) != expected["rows"]
+        or flips
+        or max_dprob > 0.01
+        or correct != expected["correct"]
+        or not diff <= 0.01
+    ):
+        raise ValueError("Reloaded evaluation differs from training")
+
+
+def reload(args):
+    job = json.loads(args.job.read_text())
+    if not job["capture_trajectory"]:
+        raise ValueError("Reload validation requires a captured trajectory")
+    base, run = Path(job["model_dir"]), Path(job["output_dir"])
+    output = args.job.parent / "reload"
+    with tempfile.TemporaryDirectory(dir=args.job.parent) as temp:
+        model = Path(temp) / "model"
+        if job["method"] == "readout":
+            model.mkdir()
+            for path in base.iterdir():
+                if path.is_file() and path.name not in (
+                    "release-manifest.json",
+                    "readout.safetensors",
+                ):
+                    try:
+                        os.link(path, model / path.name)
+                    except OSError:
+                        shutil.copyfile(path, model / path.name)
+            shutil.copyfile(run / "readout.safetensors", model / "readout.safetensors")
+        else:
+            subprocess.run([args.merge, base, run, model], check=True)
+        env = os.environ.copy()
+        env.pop("ANTFLY_DECIDER_CUDA_NF4", None)
+        subprocess.run(
+            [args.trainer, "--teacher", model, job["eval_file"], output],
+            env=env,
+            check=True,
+        )
+    check_reload(job, records(output / "teacher.jsonl"))
+
+
+def compare(args):
+    """Require the optimization to preserve the complete native trajectory."""
+    jobs = [json.loads(path.read_text()) for path in (args.before, args.after)]
+    runs = [Path(job.pop("output_dir")) for job in jobs]
+    if runs[0].samefile(runs[1]):
+        raise ValueError("Expected two separate training runs")
+    for job in jobs:
+        for key in ("train_file", "eval_file"):
+            job[key] = Path(job[key]).read_bytes()
+    if jobs[0] != jobs[1]:
+        raise ValueError("Different job configurations or examples")
+    reports = [json.loads((run / "report.json").read_text()) for run in runs]
+    losses = [report.pop("step_nll") for report in reports]
+    if reports[0] != reports[1] or reports[0]["updates"] != len(losses[0]):
+        raise ValueError("Different training reports")
+    errors = [abs(a - b) for a, b in zip(*losses, strict=True)]
+    if not all(error <= 1e-12 for error in errors):
+        raise ValueError("Step loss changed")
+    files = [{p.name for p in run.glob("*.safetensors")} for run in runs]
+    expected = {
+        "readout.safetensors"
+        if jobs[0]["method"] == "readout"
+        else "adapter_model.safetensors"
+    }
+    if jobs[0]["capture_trajectory"]:
+        expected.add("features.safetensors")
+        expected.update(f"step-{step + 1}.safetensors" for step in range(len(errors)))
+        if jobs[0]["method"] != "readout":
+            expected.add("initial.safetensors")
+    if files[0] != files[1] or not expected.issubset(files[0]):
+        raise ValueError("Missing or inconsistent training artifacts")
+    for name in sorted(files[0]):
+        if not filecmp.cmp(runs[0] / name, runs[1] / name, shallow=False):
+            raise ValueError(f"Tensor file changed: {name}")
+    print(
+        json.dumps(
+            dict(
+                updates=len(errors),
+                max_loss_error=max(errors),
+                identical_files=len(files[0]),
+            )
+        )
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    setup = commands.add_parser("prepare")
+    setup.add_argument("model", type=Path)
+    setup.add_argument("output", type=Path)
+    setup.add_argument("method", choices=("readout", "lora", "qlora"))
+    setup.add_argument(
+        "--teacher",
+        type=Path,
+        help="Use the joint fixture with exported teacher labels",
+    )
+    setup.add_argument("--epochs", required=True, type=int)
+    setup.add_argument(
+        "--timing", action="store_true", help="Disable trajectory capture"
+    )
+    setup.set_defaults(run=prepare)
+    verify = commands.add_parser("reload")
+    verify.add_argument("job", type=Path)
+    verify.add_argument("--trainer", required=True, type=Path)
+    verify.add_argument("--merge", required=True, type=Path)
+    verify.set_defaults(run=reload)
+    diff = commands.add_parser("compare")
+    diff.add_argument("before", type=Path)
+    diff.add_argument("after", type=Path)
+    diff.set_defaults(run=compare)
+    args = parser.parse_args()
+    args.run(args)
