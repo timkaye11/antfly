@@ -46,8 +46,13 @@ def prepare(args):
     root = args.output.resolve()
     if args.epochs < 1:
         raise ValueError("Expected at least one epoch")
-    root.mkdir(parents=True)
     joint = args.teacher is not None
+    rate = args.learning_rate
+    if rate is None:
+        rate = 0.0001 if joint else 0.001
+    if not math.isfinite(rate) or rate <= 0:
+        raise ValueError("Expected a positive finite learning rate")
+    root.mkdir(parents=True)
     if joint:
         train = args.teacher.resolve()
         original = records(FIXTURES / "decider_train.jsonl")
@@ -73,7 +78,7 @@ def prepare(args):
         capture_trajectory=not args.timing,
         rank=2 if joint else 4,
         alpha=4 if joint else 3,
-        learning_rate=0.0001 if joint else 0.001,
+        learning_rate=rate,
         teacher_weight=0.4 if joint else 0,
         epochs=args.epochs,
         batch_size=3 if joint else 6,
@@ -243,6 +248,9 @@ if __name__ == "__main__":
         help="Use the joint fixture with exported teacher labels",
     )
     setup.add_argument("--epochs", required=True, type=int)
+    setup.add_argument(
+        "--learning-rate", type=float, help="Override the fixture's learning rate"
+    )
     setup.add_argument(
         "--timing", action="store_true", help="Disable trajectory capture"
     )

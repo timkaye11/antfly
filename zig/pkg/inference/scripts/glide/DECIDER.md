@@ -106,7 +106,162 @@ Each job writes `report.json` with train and evaluation metrics.
 Adapter training freezes the decision head. To train both, merge the adapters
 first and use the merged directory as the base for a separate readout job.
 
-### Flash training checks on GB10
+### CUDA training loop
+
+The decision head and final-block adapters use the same masked dense
+cross-entropy program for gold, teacher and mixed labels. One warp handles
+each decision. The Tile generator supplies the maximum and sum reductions.
+Probabilities and losses use F64 arithmetic. The F32 logit gradients stay
+on the device. The host reads one F64 loss per decision to check finiteness
+and report the batch mean before the optimizer commits an update.
+
+The trainer keeps frozen features and dense targets resident when they fit
+within 64 MiB per rank. Larger splits stream through reusable batch buffers.
+For multi-epoch adapter runs, a separate 64 MiB budget covers the frozen
+gate and up projection outputs across the training split. The first epoch
+computes those outputs on demand. Subsequent epochs reuse them for identical
+feature batches. If the split exceeds that budget, the graph recomputes both
+projections. The adapter paths and the down projection run on every update.
+
+To exercise reuse and the partial batch path together, use at least two
+epochs and a training split that leaves a short last batch. For timing, disable
+trajectory capture and set `ANTFLY_TRAIN_WINDOW=1` for adapters or
+`ANTFLY_GLIDE_TRAIN_TIMING=1` for the head. Divide `elapsed_ns` or
+`update_ns` by the number of updates. These windows exclude checkpoint
+loading, feature extraction, input staging for cached splits, evaluation
+and export. Include those costs separately when comparing complete jobs.
+
+#### Qualification of the resident training changes
+
+The shared cross-entropy image gains one warp entry. The only new
+production source file is `src/finetune/cuda_masked_cross_entropy.zig`.
+The reduction phases use `antfly_tile.native_statistics.CudaShuffle`, and
+the projection cache uses the existing seeded graph cut and resident
+program compiler. NVCC 13.0.88 reproduced the PTX after removing the
+extra trailing newline. For
+SM121, ptxas reported 40 registers, no spills and no barriers.
+
+A host simulation of the generated kernel covered 4,160 gradient elements
+at widths 2 through 255. The largest absolute row loss error was 3.6e-15
+and the F32 gradients matched the scalar reference. A separate PyTorch CPU
+check with captured Flash features found identical losses and adapter
+gradients with cached and recomputed projections over four rank-8 updates
+each for LoRA and QLoRA. On GB10, 72 tests passed, including resident and
+streaming loss, short batches and frozen cache reuse. The cuDNN vision
+attention test skipped. Require a device when running the CUDA suite.
+
+```sh
+ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false
+```
+
+### Training results on one GB10
+
+The [per-run results](cuda-gb10-decider-training.json) separate training
+arithmetic, publisher agreement, reloads and timing. These small synthetic
+fixtures exercise the implementation. They cannot establish deployment
+quality for a particular routing task.
+
+Across the 22 jobs, PyTorch reproduced all 1,272 local updates at native
+weights. The maximum absolute errors were 3.82e-6 for gradients, 7.46e-9
+for updated weights and 3.18e-7 for step loss. Independent trajectories
+passed in 15 of the 22 jobs. The separate raw-prompt check passed in
+3 of 15 dense jobs. All 15 agreed on every final winner. The gradient
+gate failed in 11 jobs, with a worst relative L2 error of 23.37% for
+27B LoRA at 48 updates. Using identical features brought the worst
+relative error across the same jobs below 0.005%. The 48-update Flash
+readout failed only the initial winner check.
+
+**Fresh reloads.** A separate process scored every joint and 96-update
+high-rate export after replacing the head or merging the adapter.
+All 12 reloads preserved all 90 predictions across repeated fixtures.
+Maximum absolute probability and mean NLL differences were 0.000296
+and 0.0000515. These checks use native teacher export on the held-out
+examples. They do not exercise the HTTP gateway.
+
+**Joint decisions.** All six Flash and 27B runs passed independent PyTorch
+replay over four updates. The pre-optimization and optimized trainers
+produced 40 byte-identical tensor files across readout, LoRA and QLoRA.
+The largest change in reported step NLL was 3.34e-16. All three Flash
+students learned from the 27B teacher and retained 3/3 held-out winners.
+Training NLL fell but held-out NLL rose in all three Flash runs.
+
+**Routing.** All six 96-update runs at 0.001 reached 12/12 held-out
+decisions. PyTorch replay at native weights passed every update,
+including the optimizer check with identical gradients. Independently
+evolving weights can accumulate enough drift to fail the shared
+`atol=2e-5, rtol=2e-4` tensor check. The table gives the first failing
+gradient comparison when that happened.
+
+| Model | Method | Final held-out NLL | Independent replay at 96 updates |
+| --- | --- | ---: | --- |
+| Flash | Readout | 0.11924 | Pass |
+| Flash | LoRA | 0.000272 | Step 62 |
+| Flash | QLoRA | 0.000261 | Pass |
+| 27B | Readout | 0.25660 | Step 12 |
+| 27B | LoRA | 0.05701 | Step 37 |
+| 27B | QLoRA | 0.01910 | Step 39 |
+
+The six standalone 48-update runs reproduced every step loss and all
+288 snapshots from the first half of the longer runs. At 48 updates,
+all Flash methods passed independent replay and scored 12/12. The 27B
+readout, LoRA and QLoRA scores were 11/12, 10/12 and 9/12. Each 27B
+method failed independent replay at the same step as its longer run.
+
+The original Flash LoRA trajectory matched the optimized one through the
+first failing comparison. Only 32 gradient elements at step 68 differed
+between native builds, by at most 4.55e-13. The final adapter was identical.
+
+The four cases that exceeded tolerance at 0.001 passed independent
+96-step replay at the trainer's default learning rate of 0.0001. At this
+rate, Flash LoRA scored 7/12 and 27B readout, LoRA and QLoRA scored
+9/12, 7/12 and 3/12 respectively. Use this control to test arithmetic.
+Select a learning rate on a separate validation set for a real task.
+These runs used PyTorch 2.13.0+cu130. The earlier GLiDE qualification
+used 2.14.1+cu130, so the comparisons span different reference builds.
+
+**Publisher agreement.** Both dense Flash joint runs passed the raw-prompt
+check. On 27B, all eight joint winners matched, but the last batch's
+gradient relative L2 error reached 11.37% for readout and 14.79% for LoRA
+on both builds. Substituting native features in the same PyTorch check
+reduced the errors to zero and 0.0011%. With routing data, three of 36
+initial Flash winners differed from the publisher. All 36 matched after
+training. The 96-step 27B LoRA run passed the publisher check. The 27B
+readout gradient differed by 12.42%. Keep these failures separate from
+replay on captured native features.
+
+**Distributed checks.** On Flash, a single NCCL rank reproduced both
+48-update readout and LoRA exports exactly. Two processes on one GPU
+using `scripts/test_cuda_ranks.sh` retained 12/12 decisions in both runs.
+Maximum absolute step NLL differences from single-process training were
+5.76e-7 for readout and 2.84e-6 for LoRA. The two-process check simulates
+the transport. Multi-GPU NCCL correctness and scaling remain open.
+
+#### Update timing
+
+On the same GB10, builds of `aeff11f5d2` and `2fb5e0c3c3` used the
+pinned Nix Zig 0.17.0 toolchain, ReleaseFast, CUDA enabled and Metal
+disabled. Each job ran 96 routing updates without trajectory capture.
+Runs alternated order by pair. The table shows milliseconds per update
+in execution pairs, with the original build in the first column of
+measurements. All ten pairs exported byte-identical final tensors.
+
+| Model | Trainer | Original ms | Optimized ms |
+| --- | --- | ---: | ---: |
+| Flash | Readout | 0.250, 0.253, 0.203 | 0.232, 0.230, 0.223 |
+| Flash | LoRA | 4.16, 4.11, 4.16 | 2.82, 3.05, 3.01 |
+| Flash | QLoRA | 3.34 | 2.35 |
+| 27B | Readout | 0.235 | 0.231 |
+| 27B | LoRA | 27.28, 11.53 | 7.57, 6.64 |
+
+Flash LoRA's median improved by 1.38×. Both 27B LoRA pairs improved,
+with substantial variation in baseline time. The readout results overlap
+on Flash and the single 27B pair was close. Treat single pairs as pilots.
+These are update windows on a shared system. Some runs overlapped CPU
+weight packing. The first 27B LoRA pair took about 72 seconds per job
+including model load, feature extraction, evaluation and export. No
+paired 27B QLoRA timing was taken.
+
+### Reproduce Decider training checks on GB10
 
 For a short qualification run, set `"capture_trajectory": true` in the job.
 This saves frozen features, gradients and weights at each step. Keep these
@@ -121,7 +276,67 @@ python3 scripts/glide/check_adapter_training.py "$R/job.json" --device cuda
 python3 scripts/glide/check_adapter_training.py "$R/job.json" --local-replay
 ```
 
-A smoke run used five training decisions across two joint states, three
+From `zig/pkg/inference`, set `TRAIN` and `MERGE` to the absolute paths of
+the CUDA training and merge binaries. Use a fresh worktree-local directory
+`R` and unmodified checkpoints `FLASH` and `LARGE` (27B). The following
+commands exercise 27B to Flash distillation, a partial last batch and the
+second epoch's frozen cache. The teacher sees the two training states only.
+Four decisions use 40% teacher supervision and one uses only the teacher.
+
+```sh
+mkdir -p "$R"
+S=scripts/glide
+"$TRAIN" --teacher "$LARGE" testdata/finetune/glide/decider_train.jsonl "$R/teacher"
+python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/joint" lora \
+    --epochs 2 --teacher "$R/teacher/teacher.jsonl"
+job="$R/joint/job.json"
+"$TRAIN" "$job"
+python3 "$S/check_adapter_training.py" "$job" --device cuda
+python3 "$S/check_adapter_training.py" "$job" --device cuda --local-replay
+python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
+```
+
+Repeat with each checkpoint and method in a new directory. Use
+`check_readout_training.py` without `--device` for readout. Omit
+`--teacher` and use `--epochs 12` or `--epochs 24` for the 48 or 96
+update routing jobs. They use GLiDE's 24 training and 12 held-out rows,
+batch size 6, learning rate 0.001, rank 4 and alpha 3. Pass
+`--learning-rate 0.0001` for the trainer's default rate. The reload check
+starts a fresh teacher process on the held-out states, verifies the option
+order and requires unchanged winners, maximum probability error at most
+0.01 and mean negative log likelihood (NLL) within 0.01. Allow space for
+a temporary full checkpoint when merging adapters.
+
+For independent dense checks, use the trusted publisher package from the
+same revision, Transformers, PyTorch and safetensors. Capture once per
+checkpoint and dataset. The script keys the capture by release manifest,
+configuration, tokenizer, head and split contents. Keep the captured
+features private.
+
+```sh
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_publisher.py" capture "$R" "$job"
+python3 "$S/check_decider_publisher.py" check "$R" "$job"
+```
+
+The publisher runs the raw prompts in BF16. The initial check uses its
+actual logits. The final check applies the exported head to its hidden
+states or recomputes the final MLP with FP32 adapters at its residual.
+The gradient check compares the last batch at identical pre-update
+weights, first with publisher features and then with native features.
+It requires relative L2 error at most 5% for every trainable tensor.
+Both probability checks require zero winner changes and maximum absolute
+error at most 0.05. The dense publisher has no NF4 equivalent.
+
+For a strict before/after comparison, prepare identical jobs in separate
+directories, run the two trainer builds, then pass both job paths to
+`qualify_decider.py compare`. This checks every safetensors file byte for
+byte and allows 1e-12 error in each step loss. For timing only, prepare
+fresh jobs with `--timing` and enable the update window described above.
+
+### Earlier Flash control
+
+Before the resident loss and projection cache changes, a smoke run used
+five training decisions across two joint states, three
 evaluation decisions in a separate state, one epoch and batches of three
 then two. Four training labels mixed 40% teacher probabilities with gold.
 One used only the teacher. Flash supplied both teacher and student weights.
@@ -138,7 +353,7 @@ absolute tolerance. Independent CPU QLoRA replay passed.
 After reloading each head or merged checkpoint, serving and training
 evaluation loss differed by less than 0.00005. All three runs reduced
 training loss and increased evaluation loss. Use a larger held-out set
-to assess quality. The 27B training path remains unqualified.
+to assess quality.
 
 ## Experimental NF4 inference
 

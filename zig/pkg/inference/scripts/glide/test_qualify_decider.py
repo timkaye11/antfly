@@ -35,7 +35,7 @@ class QualificationTest(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.root = Path(home.name)
 
-    def prepare(self, teacher=None):
+    def prepare(self, teacher=None, rate=None):
         args = Namespace(
             model=self.root,
             output=self.root / "job",
@@ -43,6 +43,7 @@ class QualificationTest(unittest.TestCase):
             method="lora",
             epochs=2,
             timing=False,
+            learning_rate=rate,
         )
         with contextlib.redirect_stdout(io.StringIO()):
             qual.prepare(args)
@@ -60,6 +61,11 @@ class QualificationTest(unittest.TestCase):
         self.assertTrue(all(len(r["questions"]) == 1 for r in train + evaluation))
         with self.assertRaises(FileExistsError):
             self.prepare()
+
+    def test_learning_rate_control(self):
+        with self.assertRaisesRegex(ValueError, "learning rate"):
+            self.prepare(rate=math.inf)
+        self.assertEqual(self.prepare(rate=0.0001)["learning_rate"], 0.0001)
 
     def test_teacher_must_preserve_option_order(self):
         rows = qual.records(qual.FIXTURES / "decider_train.jsonl")
