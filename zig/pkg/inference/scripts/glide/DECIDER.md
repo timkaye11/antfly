@@ -3,8 +3,8 @@
 Use a local, unmodified BF16 safetensors checkpoint with Antfly's typed decision
 API and the CUDA backend. Keep the tokenizer, config, shard index, all model
 shards, `readout.safetensors`, `decision_config.json` and `joint_config.json`
-together. The typed API supports text decisions. The local CUDA trainer
-and teacher exporter also accept still images. Training and optional NF4
+together. The CUDA decisions API, trainer and teacher exporter accept
+text and still images. Training and optional NF4
 inference start from these same dense files. GGUF and prequantized
 checkpoints are unsupported.
 
@@ -76,7 +76,8 @@ questions. For example, a training line can combine gold and teacher labels.
 
 ### Image-conditioned decisions
 
-Provide `image_paths` in the order the model should see the images. Paths
+Provide `image_paths` in the order the model should see the images. The
+training state can omit `text` when it has at least one image. Paths
 are local to the split file or absolute. The exporter writes absolute paths,
 so keep the resulting JSONL private and make the assets available to the
 student. The split digest covers the prepared patches and token IDs.
@@ -87,9 +88,52 @@ student. The split digest covers the prepared patches and token IDs.
 
 An image request runs separately, with one vision span per image before
 the escaped state. All questions use the same patches. Decider v1.2 uses
-64–1,600 merged tokens per image. Readout, LoRA and QLoRA keep the
-vision tower frozen. The GLiDE vision adapter target and public image
-serving remain unavailable for Decider.
+64–1,600 merged tokens per image. Readout and decoder adapters keep the
+vision tower frozen.
+
+For `POST /ai/v1/decisions`, use a user message with ordered
+`input_image` parts containing inline data URLs and optional `input_text`.
+The server checks for `visual.patch_embed.proj.weight` in the selected
+checkpoint before advertising image inputs. The local training file
+paths above are never needed by the client.
+
+### Experimental vision LoRA
+
+**The independent vision gradient check fails on both checkpoints.**
+On 27B the first gradient pointed against the publisher gradient.
+Use a separate validation set and keep the base model for comparison.
+For image-conditioned fine-tuning with a frozen tower, leave `target`
+at its default.
+
+Antfly can train low-rank adapters inside the image encoder on either
+checkpoint. Set `"method": "lora", "target": "vision"` in the job below.
+At least one training state must have images. The decoder and decision
+head stay frozen. The default target is the last encoder block's
+`mlp.linear_fc2` projection. To select more projections, add these fields
+to the job.
+
+```json
+{
+  "vision_layers": "all",
+  "vision_modules": ["attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2", "merger.linear_fc1", "merger.linear_fc2"]
+}
+```
+
+`vision_layers` selects `last` or `all` for the 24 Flash or 27 large
+encoder blocks. The two merger projections occur once per model. The
+full list above targets 98 matrices on Flash and 110 on 27B. Training
+stores FP32 adapter factors and rounds effective projections to BF16.
+Merge the adapter into the original dense checkpoint with `merge-glide`.
+This target supports LoRA only.
+
+Each update counts decisions. Questions that share a state and update
+share a forward and backward pass. The trainer places loss gradients
+at their respective markers and differentiates each decoder layer once
+in reverse order. If an update boundary falls between questions, both
+forwards retain the whole joint prompt. Text-only decisions contribute
+to the batch loss with zero vision gradient. Optimizer moments still
+advance. Long states can require substantial memory for saved activations
+and quadratic attention matrices. Start with small images and batches.
 
 ### Teacher export
 
@@ -129,6 +173,7 @@ Each job writes `report.json` with train and evaluation metrics.
 | `readout` (default) | Active rows of the 255-way decision head | Replace `readout.safetensors` in a private copy of the base checkpoint and discard the stale release manifest |
 | `lora` | Final decoder block's gate, up and down MLP adapters | Merge into the original base with `merge-glide` |
 | `qlora` | Same adapters over frozen NF4 projections | Merge into the original base to materialize dense F16 projections |
+| `lora` with `target: vision` | Selected image encoder and merger projections | Merge into the original base to materialize BF16 projections |
 
 Adapter training freezes the decision head. To train both, merge the adapters
 first and use the merged directory as the base for a separate readout job.
@@ -302,17 +347,81 @@ checkpoint reloads.
 | LoRA | 5.48% | 5.40% | 6.45% | 8.24% |
 | QLoRA | N/A | 5.54% | N/A | 0.99% |
 
+### Vision LoRA checks on one GB10
+
+The [vision measurements](cuda-gb10-decider-vision.json) cover the last
+encoder block's `mlp.linear_fc2` with rank 2, alpha 4, batch size 3 and
+two epochs at 0.0001. The two held-out questions were already correct
+before training. Both checkpoints retained those winners after six
+updates and a fresh merge. Flash held-out NLL changed from 0.0007610 to
+0.0007577. On 27B it changed from 0.0004840 to 0.0004843.
+
+The checks answer different questions.
+
+- Recomputing the low-rank chain rule in PyTorch from native dense
+  gradients gave maximum absolute factor gradient error 2.55e-9.
+  AdamW replay differed by at most 7.46e-9. Both text-only batches
+  had zero dense and factor gradients. Both merged BF16 projections
+  matched PyTorch reconstruction exactly.
+- Starting independently from the images, the first update's dense
+  gradient exceeded 5% relative L2 error in all four comparisons below.
+  The precision control uses half-precision operands and FP32 outputs
+  for frozen decoder projections. The vision model still runs in BF16.
+  Using FP32 throughout the Flash vision tower with the same decoder
+  control gave 58.21% relative error. The reference loaded weights
+  through a pinned buffer.
+- The CUDA HTTP server retained all nine winners per base model on
+  the mixed text, image and joint fixture against the BF16 publisher.
+  The largest probability difference was 7.02e-5. Both merged models
+  also retained their two held-out winners against the pre-merge
+  training logits, within 7.40e-6. These checks used the direct
+  `/ai/v1/decisions` endpoint.
+
+| Checkpoint | BF16 relative L2 | BF16 cosine | Precision control relative L2 | Precision control cosine |
+| --- | ---: | ---: | ---: | ---: |
+| Flash | 50.87% | 0.873 | 48.66% | 0.883 |
+| 27B | 278.56% | -0.370 | 191.86% | -0.707 |
+
+At initialization the B factor is zero, so only B has a nonzero
+gradient. Projecting the BF16 reference gradient through the initial A
+factor gave 53.43% relative error and 0.862 cosine similarity on Flash,
+and 224.04% relative error and -0.256 cosine similarity on 27B.
+The independent check requires both the dense gradient and the B
+gradient to pass the 5% limit.
+
+To isolate the error, a temporary diagnostic build saved each decoder
+layer's input, incoming gradient and input gradient on the first image
+state. Both first-update files were byte-identical to their uninstrumented
+counterparts. The PyTorch replay used half-precision decoder projections,
+BF16 frozen vision projections and an FP32 target projection. The table
+reports relative L2 errors against PyTorch.
+
+| Check on the same native activations | Flash | 27B |
+| --- | ---: | ---: |
+| Gradient from the two question markers | 0.0080% | 0.0040% |
+| Largest per-layer decoder input gradient error, given each native incoming gradient | 0.88% | 2.07% |
+| Target projection gradient, given the native last vision block's incoming gradient | 0.0021% | 0.00093% |
+| Target projection gradient, propagating the marker gradients through the full decoder and merger | 17.46% | 48.89% |
+
+Scaling decoder gradients by 4,096 during the PyTorch replay increased
+the last row to 23.76% and 51.94%. The trainer does not use this scaling.
+Individual CUDA operator comparisons for rotary embeddings, delta
+attention, normalization, GELU and softmax had maximum absolute error
+below 1.5e-6. These controls leave the end-to-end error unresolved.
+
+Two additional Flash jobs exercised all six projection types on an
+image-only predicate and choice, and `attn.proj` on all 24 blocks plus
+`merger.linear_fc2` using mixed teacher labels. The latter split the
+two questions over separate optimizer updates. Every selected projection
+received nonzero B-factor gradients at both updates.
+
 ### Remaining single-GPU training work
 
-1. Trace the first divergent features and updates above. Keep the
+1. Resolve the vision gradient direction discrepancy and trace the
+   first divergent features and updates above. Keep the
    independent trajectory, publisher and local arithmetic checks separate.
-2. Extend vision LoRA to the joint decoder. GLiDE's vision trainer
-   currently differentiates a single readout through its repeated decoder
-   schedule. Decider needs gradients from each question at its marker,
-   one visit per layer and the joint full-attention mask. Verify the
-   gradients and merged vision projections on both checkpoints.
-3. Qualify image decisions through the public API and check merged
-   models on a larger, independent routing and image validation set.
+2. Check merged models on a larger, independent routing and image
+   validation set and measure memory use at larger image sizes.
 
 ### Earlier single-request training results
 
@@ -502,6 +611,42 @@ The fixture reuses the repository's Qwen OCR images. To include teacher
 labels, first export `testdata/finetune/glide/decider_images_train.jsonl`
 with `--teacher`, then pass both `--images` and `--teacher PATH/teacher.jsonl`
 to the preparation script.
+
+For vision LoRA, prepare a fresh job for each checkpoint. The local
+replay uses the captured dense gradients. The independent reference
+requires a first batch containing images and the trusted publisher
+package. Run its two precision checks separately. Both are expected
+to report a failed 5% limit on this fixture.
+
+```sh
+python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/vision" lora --images --vision --epochs 2
+job="$R/vision/job.json"
+"$TRAIN" "$job"
+python3 "$S/check_vision_training.py" updates "$job"
+python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job"
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision matched
+```
+
+The reload check uses a temporary checkpoint. For HTTP checks, set
+`MODELS_DIR` to the local models directory and `MERGED_ID` to a fresh
+model name. Save the merged checkpoint and capture the base reference
+before starting the CUDA server.
+
+```sh
+"$MERGE" "$FLASH" "$R/vision/run" "$MODELS_DIR/$MERGED_ID"
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_publisher.py" capture "$R" "$job"
+```
+
+Serve the original checkpoint under `BASE_ID` and the merged checkpoint
+under `MERGED_ID`. The second check reads the trained evaluation logits
+from the job directory. Use `--url` to override the default
+`http://127.0.0.1:8090/ai/v1`.
+
+```sh
+python3 "$S/qualify_decider.py" serve "$job" --model "$BASE_ID" --reference "$R"
+python3 "$S/qualify_decider.py" serve "$job" --model "$MERGED_ID"
+```
 
 For a strict before/after comparison, prepare identical jobs in separate
 directories, run the two trainer builds, then pass both job paths to

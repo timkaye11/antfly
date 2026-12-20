@@ -16,6 +16,7 @@
 
 """Regression checks for the Decider qualification fixtures and reload gates."""
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -36,12 +37,13 @@ class QualificationTest(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.root = Path(home.name)
 
-    def prepare(self, teacher=None, rate=None, images=False):
+    def prepare(self, teacher=None, rate=None, images=False, vision=False):
         args = Namespace(
             model=self.root,
             output=self.root / "job",
             teacher=teacher,
             images=images,
+            vision=vision,
             feature_batch_rows=None,
             method="lora",
             epochs=2,
@@ -70,6 +72,39 @@ class QualificationTest(unittest.TestCase):
             self.prepare(rate=math.inf)
         self.assertEqual(self.prepare(rate=0.0001)["learning_rate"], 0.0001)
 
+    def test_vision_requires_image_fixture(self):
+        with self.assertRaisesRegex(ValueError, "lora and --images"):
+            self.prepare(vision=True)
+        self.assertEqual(self.prepare(images=True, vision=True)["target"], "vision")
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
+        "reference dependencies unavailable",
+    )
+    def test_vision_reload_uses_final_logits_and_public_predicate_order(self):
+        import torch
+        from safetensors.torch import save_file
+
+        job = self.prepare(images=True, vision=True)
+        run = Path(job["output_dir"])
+        run.mkdir()
+        (self.root / "decision_config.json").write_text('{"temperature": 2}')
+        split = self.root / "joint.jsonl"
+        split.write_text(
+            '{"questions":[{"kind":"noul","options":["true","false"]},{"options":["a","b"]}]}'
+        )
+        job["eval_file"] = str(split)
+        report = {"target": "vision", "final_eval": {"rows": 2}}
+        logits = torch.full((2, 255), 100.0)
+        logits[:, :2] = torch.tensor([0.0, 2.0])
+        save_file({"logits": logits}, run / "eval_logits.safetensors")
+        first, second = qual.expected_decisions(job, report)
+        self.assertEqual(first, second[::-1])
+        self.assertAlmostEqual(first[0], 1 / (1 + math.exp(-1)))
+        report["final_eval"]["rows"] = 3
+        with self.assertRaisesRegex(ValueError, "vision evaluation"):
+            list(qual.expected_decisions(job, report))
+
     def test_images_exercise_mixed_rows_two_images_and_multiple_markers(self):
         job = self.prepare(images=True)
         rows = qual.records(job["train_file"])
@@ -80,6 +115,110 @@ class QualificationTest(unittest.TestCase):
         for row in rows + qual.records(job["eval_file"]):
             for path in row.get("image_paths", []):
                 self.assertTrue((qual.FIXTURES / path).is_file())
+
+    @unittest.skipUnless(
+        all(
+            importlib.util.find_spec(module)
+            for module in ("PIL", "torch", "safetensors")
+        ),
+        "image reference dependencies unavailable",
+    )
+    def test_public_image_request_preserves_order_and_accepts_image_only_state(self):
+        job = self.prepare(images=True)
+        split = Path(job["train_file"])
+        first, text, _, pair = qual.records(split)
+        self.assertEqual(qual.public_request(text, split)["input"], text["text"])
+        self.assertEqual(len(qual.public_request(first, split)["questions"]), 2)
+        del pair["text"]
+        request = qual.public_request(pair, split)
+        parts = request["input"][0]["content"]
+        self.assertEqual(len(parts), 2)
+        for name, part in zip(pair["image_paths"], parts, strict=True):
+            self.assertEqual(part["type"], "input_image")
+            prefix, encoded = part["image_url"].split(",", 1)
+            self.assertEqual(prefix, "data:image/png;base64")
+            self.assertEqual(
+                base64.b64decode(encoded), (split.parent / name).read_bytes()
+            )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
+        "reference dependencies unavailable",
+    )
+    def test_vision_reference_keeps_joint_prompt_across_batch_boundary(self):
+        import torch
+        from check_decider_vision import first_gradient
+
+        job = self.prepare(images=True, vision=True)
+        (self.root / "joint_config.json").write_text("{}")
+        image, text, *_ = qual.records(job["train_file"])
+        split = self.root / "partial.jsonl"
+        split.write_text("\n".join(map(json.dumps, [text, image])))
+        job["train_file"] = str(split)
+        seen = []
+
+        def encode(request):
+            seen.append(len(request["questions"]))
+            return Namespace(markers=[1, 3], image="images" in request)
+
+        def pad(chunks, pad_id):
+            return {"present": torch.tensor(float(chunks[0].image))}
+
+        class Backbone(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.visual = torch.nn.Linear(1, 2, bias=False)
+                torch.nn.init.zeros_(self.visual.weight)
+
+            def forward(self, present, use_cache):
+                x = present * torch.arange(1, 5, dtype=torch.float32).view(1, 4, 1)
+                return Namespace(last_hidden_state=self.visual(x))
+
+        model = Namespace(
+            encoder=Namespace(encode=encode, pad_id=0),
+            backbone=Backbone(),
+            device="cpu",
+            readout=torch.nn.Identity(),
+            temperature=1,
+        )
+        with patch.dict("sys.modules", {"pplx_decider.model": Namespace(left_pad=pad)}):
+            loss, grads = first_gradient(model, job, ["visual.weight"])
+        # Two text labels and the first image label share the denominator.
+        # Both image questions are encoded, but only marker 1 contributes.
+        self.assertEqual(seen, [2, 2])
+        self.assertAlmostEqual(loss, math.log(2))
+        torch.testing.assert_close(
+            grads["visual.weight"], torch.tensor([[-1 / 3], [1 / 3]])
+        )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
+        "reference dependencies unavailable",
+    )
+    def test_vision_gradient_check_rejects_reversed_direction(self):
+        import torch
+        from safetensors.torch import save_file
+        from check_decider_vision import compare
+
+        target = "visual.blocks.23.mlp.linear_fc2.weight"
+        grad = torch.ones(2, 3)
+        save_file(
+            {target + ".lora_A": torch.ones(1, 3)}, self.root / "initial.safetensors"
+        )
+        tensors = {
+            "grad." + target: grad,
+            "grad." + target + ".lora_B": torch.full((2, 1), 6.0),
+        }
+        save_file(tensors, self.root / "step-1.safetensors")
+        report = {"step_nll": [0.5], "rank": 1, "alpha": 2}
+        with contextlib.redirect_stdout(io.StringIO()):
+            compare(self.root, report, 0.5, {target: grad})
+            with self.assertRaisesRegex(ValueError, "relative L2"):
+                compare(self.root, report, 0.5, {target: -grad})
+            tensors["grad." + target + ".lora_B"].neg_()
+            save_file(tensors, self.root / "step-1.safetensors")
+            with self.assertRaisesRegex(ValueError, "relative L2"):
+                compare(self.root, report, 0.5, {target: grad})
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),

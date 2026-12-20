@@ -17,6 +17,7 @@
 """Prepare Decider training fixtures and check fresh exports against held-out data."""
 
 import argparse
+import base64
 import filecmp
 import json
 import math
@@ -44,6 +45,8 @@ def validate(probs, options):
 
 def prepare(args):
     root = args.output.resolve()
+    if args.vision and (not args.images or args.method != "lora"):
+        raise ValueError("Vision adapters require lora and --images")
     if args.epochs < 1:
         raise ValueError("Expected at least one epoch")
     joint = args.teacher is not None or args.images
@@ -97,6 +100,8 @@ def prepare(args):
         epochs=args.epochs,
         batch_size=3 if joint else 6,
     )
+    if args.vision:
+        job["target"] = "vision"
     if args.feature_batch_rows is not None:
         job["feature_batch_rows"] = args.feature_batch_rows
     path = root / "job.json"
@@ -111,18 +116,111 @@ def expected_decisions(job, report):
     from check_decider_publisher import adapter_tail
 
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
-    features = load_file(run / "features.safetensors")["eval"]
     temperature = json.loads((base / "decision_config.json").read_text())["temperature"]
-    if job["method"] == "readout":
-        logits = features @ load_file(run / "readout.safetensors")["weight"].T
+    if job.get("target") == "vision":
+        logits = load_file(run / "eval_logits.safetensors")["logits"]
+        if report.get("target") != "vision" or logits.shape != (
+            report["final_eval"]["rows"],
+            255,
+        ):
+            raise ValueError("Invalid vision evaluation capture")
     else:
-        head = load_file(base / "readout.safetensors")["weight"].float()
-        forward = adapter_tail(job, report, head)
-        logits = forward(features, load_file(run / "adapter_model.safetensors"))
-    questions = (q for row in records(job["eval_file"]) for q in row["questions"])
+        features = load_file(run / "features.safetensors")["eval"]
+        if job["method"] == "readout":
+            logits = features @ load_file(run / "readout.safetensors")["weight"].T
+        else:
+            head = load_file(base / "readout.safetensors")["weight"].float()
+            forward = adapter_tail(job, report, head)
+            logits = forward(features, load_file(run / "adapter_model.safetensors"))
+    yield from probabilities(job["eval_file"], logits, temperature)
+
+
+def probabilities(path, logits, temperature):
+    questions = (q for row in records(path) for q in row["questions"])
     for q, row in zip(questions, logits, strict=True):
         probs = (row[: len(q["options"])].double() / temperature).softmax(0).tolist()
         yield probs[::-1] if q.get("kind") == "noul" else probs
+
+
+def public_request(row, split):
+    from check_cuda_http import public_question
+    from check_decider_publisher import request
+    from check_image_decisions import public_input
+    from PIL import Image
+
+    raw = request(row, split)
+    parts = []
+    for name in raw.get("images", []):
+        with Image.open(name) as image:
+            mime = Image.MIME[image.format]
+        data = base64.b64encode(Path(name).read_bytes()).decode("ascii")
+        parts.append({"image_url": {"url": f"data:{mime};base64,{data}"}})
+    state = raw["state"]
+    if parts:
+        state = public_input(parts + ([state] if state else []))
+    questions = []
+    for name, question in raw["questions"].items():
+        if question["type"] == "choice":
+            question["criteria"] = {k: v or k for k, v in question["criteria"].items()}
+        questions.append(public_question(name, question))
+    return {"input": state, "questions": questions}
+
+
+def serve(args):
+    """Compare a running decisions endpoint to raw publisher or pre-merge logits."""
+    from check_cuda_http import check_answers
+    from check_decider_publisher import identity
+    from check_image_decisions import post
+    from safetensors.torch import load_file
+
+    job = json.loads(args.job.read_text())
+    if args.reference:
+        path = args.reference / (identity(job) + ".safetensors")
+        reference = load_file(path)
+        temp = json.loads(
+            (Path(job["model_dir"]) / "decision_config.json").read_text()
+        )["temperature"]
+        splits = {
+            job[s + "_file"]: probabilities(
+                job[s + "_file"], reference[s + "_logits"], temp
+            )
+            for s in ("train", "eval")
+        }
+    else:
+        report = json.loads((Path(job["output_dir"]) / "report.json").read_text())
+        splits = {job["eval_file"]: expected_decisions(job, report)}
+    maximum, count, tokens = 0.0, 0, 0
+    for split, predictions in splits.items():
+        for row in records(split):
+            body = public_request(row, split)
+            expected = {}
+            for i, q in enumerate(row["questions"]):
+                probs = next(predictions)
+                validate(probs, q["options"])
+                kind = q.get("kind", "choice")
+                gold = {"type": kind}
+                if kind == "noul":
+                    gold["noul"] = probs[0]
+                else:
+                    keys = [
+                        o["key"] if kind == "choice" else str(k)
+                        for k, o in enumerate(q["options"])
+                    ]
+                    gold["probabilities"] = dict(zip(keys, probs, strict=True))
+                    winner = probs.index(max(probs))
+                    if kind == "score":
+                        gold["score"] = winner
+                        gold["expected_level"] = sum(k * p for k, p in enumerate(probs))
+                    else:
+                        gold["choice"] = keys[winner]
+                expected[str(i)] = gold
+            response = post(args.url, args.model, body)
+            maximum = max(maximum, check_answers(response["answers"], expected, 0.01))
+            tokens += response["usage"]["input_tokens"]
+            count += len(expected)
+        if next(predictions, None) is not None:
+            raise ValueError("Extra reference decisions")
+    print(json.dumps(dict(decisions=count, tokens=tokens, max_dprob=maximum)))
 
 
 def check_reload(job, scored):
@@ -131,7 +229,7 @@ def check_reload(job, scored):
     predictions = list(expected_decisions(job, report))
     losses, correct, flips, max_dprob = [], 0, 0, 0.0
     for row, result in zip(records(job["eval_file"]), scored, strict=True):
-        if result["text"] != row["text"]:
+        if result["text"] != row.get("text", ""):
             raise ValueError("State mismatch")
         root = Path(job["eval_file"]).parent
         expected_images = [
@@ -222,7 +320,7 @@ def compare(args):
     for job, report in zip(jobs, reports, strict=True):
         # Older joint trainers always extracted one state at a time. New
         # reports record the effective value even if the job used a default.
-        if report.get("joint"):
+        if report.get("joint") and report.get("target") != "vision":
             actual = report.setdefault("feature_batch_rows", 1)
             if job.setdefault("feature_batch_rows", actual) != actual:
                 raise ValueError("Feature batch size differs from training report")
@@ -243,7 +341,11 @@ def compare(args):
         else "adapter_model.safetensors"
     }
     if jobs[0]["capture_trajectory"]:
-        expected.add("features.safetensors")
+        expected.add(
+            "eval_logits.safetensors"
+            if jobs[0].get("target") == "vision"
+            else "features.safetensors"
+        )
         expected.update(f"step-{step + 1}.safetensors" for step in range(len(errors)))
         if jobs[0]["method"] != "readout":
             expected.add("initial.safetensors")
@@ -271,6 +373,11 @@ if __name__ == "__main__":
     setup.add_argument("output", type=Path)
     setup.add_argument("method", choices=("readout", "lora", "qlora"))
     setup.add_argument(
+        "--vision",
+        action="store_true",
+        help="Experimental image LoRA on vision projections. Independent gradient checks failed on both models.",
+    )
+    setup.add_argument(
         "--images",
         action="store_true",
         help="Use the mixed text and OCR image fixtures",
@@ -296,6 +403,16 @@ if __name__ == "__main__":
     verify.add_argument("--trainer", required=True, type=Path)
     verify.add_argument("--merge", required=True, type=Path)
     verify.set_defaults(run=reload)
+    http = commands.add_parser("serve")
+    http.add_argument("job", type=Path)
+    http.add_argument("--url", default="http://127.0.0.1:8090/ai/v1")
+    http.add_argument("--model", required=True)
+    http.add_argument(
+        "--reference",
+        type=Path,
+        help="Use the base checkpoint's publisher capture instead of trained outputs",
+    )
+    http.set_defaults(run=serve)
     diff = commands.add_parser("compare")
     diff.add_argument("before", type=Path)
     diff.add_argument("after", type=Path)

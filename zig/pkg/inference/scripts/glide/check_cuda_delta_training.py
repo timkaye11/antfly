@@ -205,10 +205,8 @@ def compare(name, actual, expected):
     print(name, (actual - expected).abs().max().item())
 
 
-def qualify_rotary(launch, vision):
-    n, heads, group, dim, rotary = (
-        (17, 16, 1, 72, 72) if vision else (131, 4, 6, 256, 64)
-    )
+def qualify_rotary(launch, vision, dim, group):
+    n, heads, rotary = (17, 16, dim) if vision else (131, 4, 64)
     theta = 10000.0 if vision else 10000000.0
     x = torch.randn(n, heads, dim, device="cuda", requires_grad=True)
     p = torch.randint(0, 64, (2 if vision else 3, n), device="cuda", dtype=torch.int)
@@ -322,10 +320,12 @@ def main():
         )
 
     try:
-        for dims in [(1, 1, 1, 1), (7, 3, 3, 2), (131, 16, 3, 5)]:
+        for dims in [(1, 1, 1, 1), (7, 3, 3, 2), (131, 16, 3, 5), (131, 16, 2, 5)]:
             qualify(launch, *dims)
-        qualify_rotary(launch, True)
-        qualify_rotary(launch, False)
+        for width in (72, 64):
+            qualify_rotary(launch, True, width, 1)
+        for group in (6, 4):
+            qualify_rotary(launch, False, 256, group)
         qualify_pointwise(launch)
     finally:
         check(driver.cuModuleUnload(module))

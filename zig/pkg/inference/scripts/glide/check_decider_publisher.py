@@ -42,7 +42,7 @@ def request(row, split_file):
         elif kind != "noul":
             raise ValueError(kind)
         questions[str(i)] = item
-    result = {"state": row["text"], "questions": questions}
+    result = {"state": row.get("text", ""), "questions": questions}
     if row.get("image_paths"):
         result["images"] = [
             str(Path(split_file).parent / name) for name in row["image_paths"]
@@ -83,10 +83,21 @@ def match_precision(model, job):
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
     torch.set_float32_matmul_precision("highest")
 
+    class FrozenProjection(torch.autograd.Function):
+        # mm(out_dtype=...) has no PyTorch derivative. Vision training
+        # differentiates the input only, through the frozen decoder.
+        @staticmethod
+        def forward(ctx, x, weight):
+            ctx.save_for_backward(weight)
+            return torch.mm(x.half(), weight.T, out_dtype=torch.float32)
+
+        @staticmethod
+        def backward(ctx, grad):
+            (weight,) = ctx.saved_tensors
+            return torch.mm(grad.half(), weight, out_dtype=torch.float32), None
+
     def linear(x, layer):
-        y = torch.mm(
-            x.reshape(-1, x.size(-1)).half(), layer.weight.T, out_dtype=torch.float32
-        )
+        y = FrozenProjection.apply(x.reshape(-1, x.size(-1)), layer.weight)
         if layer.bias is not None:
             y = y + layer.bias
         return y.view(*x.shape[:-1], layer.out_features)
@@ -204,6 +215,8 @@ def adapter_tail(job, report, head):
 
 
 def check(job, reference, precision="publisher"):
+    if job.get("target") == "vision":
+        raise ValueError("Run check_decider_vision.py for vision LoRA gradients")
     if job["method"] not in ("lora", "readout") and not (
         precision == "matched" and job["method"] == "qlora"
     ):
