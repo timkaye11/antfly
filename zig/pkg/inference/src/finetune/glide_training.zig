@@ -387,7 +387,6 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const cwd = std.Io.Dir.cwd();
     const tok = try loadTokenizer(a, io, cfg.model_dir, &head.config);
     defer tok.deinitTokenizer();
-    if (head.config.joint and cfg.target == .vision) return error.UnsupportedGlideImages;
     if (cfg.target == .vision) return @import("glide_vision.zig").run(a, io, local, collective, session, &cb, tok, head);
     const trace_timing = platform.env.getenvBoolDefault("ANTFLY_GLIDE_TRAIN_TIMING", false);
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;

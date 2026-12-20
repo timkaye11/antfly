@@ -57,8 +57,8 @@ const Question = struct {
     }
 };
 
-const Record = struct {
-    text: []const u8,
+pub const Record = struct {
+    text: []const u8 = "",
     questions: []Question,
     image_paths: []const []const u8 = &.{},
 
@@ -68,6 +68,21 @@ const Record = struct {
         errdefer media.deinit();
         const plan = try pipeline.prepare(arena, scratch, session, tok, config, &.{r.text}, questions, null, .{ .split_joint = false, .images = media.rows });
         return .{ plan, questions, media };
+    }
+
+    pub fn labels(r: Record, a: A, weight: f64) ![]train.Label {
+        const result = try a.alloc(train.Label, r.questions.len);
+        for (r.questions, result) |q, *out| out.* = try q.label(a, weight);
+        return result;
+    }
+
+    /// Retain one unsplit state for the vision forward and its reverse pass.
+    pub fn visionExample(r: Record, arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, head: *const glide.Head) !train.PreparedExample {
+        var plan, _, var media = try r.prepare(arena, scratch, io, file, session, tok, &head.config);
+        defer plan.deinit();
+        errdefer media.deinit();
+        const tokens = try scratch.dupe(i32, plan.prepared[0].ids);
+        return .{ .tokens = tokens, .media = media, .digest = train.exampleDigest(tokens, media.tensors) };
     }
 
     fn prompts(r: Record, arena: A) ![]prompt.Question {

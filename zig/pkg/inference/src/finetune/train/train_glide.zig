@@ -47,10 +47,11 @@ fn help() void {
     std.debug.print(
         \\usage: antfly inference finetune train glide <job.json>
         \\       antfly inference finetune train glide --teacher <decider-dir> <input.jsonl> <output-dir>
-        \\Perplexity Decider uses text and a questions array with target and/or teacher_probs.
+        \\Perplexity Decider takes text, image_paths or both and a questions array
+        \\with target and/or teacher_probs. GLiDE-27B also accepts images alongside text.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
-        \\GLiDE-27B examples can include image_paths alongside text.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
+        \\Decider vision LoRA is experimental. Independent gradient checks failed on both models.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
         \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
         \\merger.linear_fc1 and merger.linear_fc2.

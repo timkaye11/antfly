@@ -19,6 +19,7 @@
 const std = @import("std");
 const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
+const decider = @import("decider_training.zig");
 const ops = @import("../ops/ops.zig");
 const parallel = @import("../ops/cuda/data_parallel.zig");
 const kernels = @import("../ops/cuda/bidirectional_delta_training.zig");
@@ -330,7 +331,41 @@ const VisionLayer = struct {
     }
 };
 
-const Row = struct { record: train.Record, digest: [32]u8 };
+const Example = struct {
+    record: union(enum) { single: train.Record, joint: decider.Record },
+    digest: [32]u8 = undefined,
+    labels: []const train.Label = &.{},
+    images: bool = false,
+
+    fn prepare(self: *const Example, j: Job, a: A, file: []const u8) !train.PreparedExample {
+        return switch (self.record) {
+            .single => |r| train.prepareExample(a, j.a, j.io, file, j.session, j.tok, j.head, r),
+            .joint => |r| r.visionExample(a, j.a, j.io, file, j.session, j.tok, j.head),
+        };
+    }
+};
+
+// Batch and shard decisions. Each selected marker still sees every question
+// in the original state, including those assigned to another update.
+const Row = struct {
+    example: *const Example,
+    marker: usize,
+
+    fn label(r: Row) train.Label {
+        return r.example.labels[r.marker];
+    }
+};
+
+fn stateEnd(rows: []const Row, start: usize) usize {
+    var end = start + 1;
+    while (end < rows.len and rows[end].example == rows[start].example) end += 1;
+    return end;
+}
+
+fn visualPrefix(c: Model) []const u8 {
+    return if (std.mem.eql(u8, c.weight_prefix, "language_model")) "visual" else "model.visual";
+}
+
 const Split = struct { file: []const u8, rows: []const Row };
 const Job = struct {
     a: A,
@@ -342,6 +377,7 @@ const Job = struct {
     c: Model,
     adapters: []Adapter,
     first: usize,
+    teacher_weight: f64,
 
     fn load(j: Job, tmp: A, file: []const u8, ids: *train.Digests, training: bool) !Split {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(j.io, file, tmp, .limited(64 * 1024 * 1024));
@@ -349,14 +385,24 @@ const Job = struct {
         var rows: std.ArrayList(Row) = .empty;
         var any = false;
         while (lines.next()) |line| {
-            const r = try std.json.parseFromSliceLeaky(train.Record, tmp, line, .{});
+            const example = try tmp.create(Example);
+            example.* = .{ .record = if (j.head.config.joint)
+                .{ .joint = try std.json.parseFromSliceLeaky(decider.Record, tmp, line, .{}) }
+            else
+                .{ .single = try std.json.parseFromSliceLeaky(train.Record, tmp, line, .{}) } };
             var arena = std.heap.ArenaAllocator.init(j.a);
             defer arena.deinit();
-            var ex = try train.prepareExample(arena.allocator(), j.a, j.io, file, j.session, j.tok, j.head, r);
+            var ex = try example.prepare(j, arena.allocator(), file);
             defer ex.deinit(j.a);
             if (training) try ids.put(ex.digest, {}) else if (ids.contains(ex.digest)) return error.OverlappingGlideTrainingSplit;
             any = any or ex.media.count > 0;
-            try rows.append(tmp, .{ .record = r, .digest = ex.digest });
+            example.digest = ex.digest;
+            example.images = ex.media.count > 0;
+            example.labels = switch (example.record) {
+                .single => |r| try tmp.dupe(train.Label, &.{.{ .options = r.options.len, .target = r.target }}),
+                .joint => |r| try r.labels(tmp, if (training) j.teacher_weight else 0),
+            };
+            for (0..example.labels.len) |marker| try rows.append(tmp, .{ .example = example, .marker = marker });
         }
         if (rows.items.len == 0) return error.EmptyGlideTrainingSplit;
         if (training and !any) return error.GlideVisionTrainingRequiresImages;
@@ -367,16 +413,17 @@ const Job = struct {
     fn vision(j: Job, f: *Frame, image: Image, i: usize, x: CT, dy: ?CT) !CT {
         const merge = i == j.c.vision_num_hidden_layers;
         var buf: [100]u8 = undefined;
-        const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = image.n, .pos = image.pos, .prefix = if (merge) "model.visual.merger" else try std.fmt.bufPrint(&buf, "model.visual.blocks.{d}", .{i}) };
+        const l = VisionLayer{ .f = f, .c = j.c, .adapters = j.adapters, .n = image.n, .pos = image.pos, .prefix = if (merge) try std.fmt.bufPrint(&buf, "{s}.merger", .{visualPrefix(j.c)}) else try std.fmt.bufPrint(&buf, "{s}.blocks.{d}", .{ visualPrefix(j.c), i }) };
         return if (merge) l.run(x, dy, true) else l.run(x, dy, false);
     }
-    fn row(j: Job, file: []const u8, r: Row, denominator: usize) !train.Metrics {
+    fn state(j: Job, file: []const u8, rows: []const Row, denominator: usize, capture: ?[]f32) !train.Metrics {
         var arena = std.heap.ArenaAllocator.init(j.a);
         defer arena.deinit();
         const a = arena.allocator();
-        var ex = try train.prepareExample(a, j.a, j.io, file, j.session, j.tok, j.head, r.record);
+        const example = rows[0].example;
+        var ex = try example.prepare(j, a, file);
         defer ex.deinit(j.a);
-        if (!std.mem.eql(u8, &ex.digest, &r.digest)) return error.GlideTrainingInputChanged;
+        if (!std.mem.eql(u8, &ex.digest, &example.digest)) return error.GlideTrainingInputChanged;
         const cb = j.d.cb;
         var tape = Frame{ .d = j.d };
         defer tape.deinit();
@@ -385,7 +432,9 @@ const Job = struct {
         const c = j.c;
         const h = c.hidden_size;
         const ids = try a.alloc(i64, n);
-        const readout: usize = @intCast(try prompt.packReadoutRow(&j.head.config, ex.tokens, 0, ids, try a.alloc(i64, n)));
+        try prompt.packRow(&j.head.config, ex.tokens, 0, ids, try a.alloc(i64, n));
+        const markers = try a.alloc(i64, example.labels.len);
+        try prompt.readoutIndices(&j.head.config, ex.tokens, markers);
         const modes = try a.alloc(u8, n);
         for (ids, modes) |id, *m| m.* = if (id == c.image_token_index) plan.image_modality else plan.text_modality;
         const grids = try a.alloc(plan.VisionGrid, ex.media.count);
@@ -416,10 +465,12 @@ const Job = struct {
             if (!try cb.copyRows2D(j.a, hidden, span.token_offset, x, 0, span.token_count, h)) return error.UnsupportedResidentQwenVision;
         }
 
-        var checkpoints: [88]CT = undefined;
+        const midloop = j.head.config.midloop;
+        const visits: usize = c.num_hidden_layers + @as(usize, if (midloop) 24 else 0);
+        const checkpoints = try a.alloc(CT, visits);
         var skip: ?CT = null;
-        for (&checkpoints, 0..) |*saved, i| {
-            const step = decoder.layerStep(i, true);
+        for (checkpoints, 0..) |*saved, i| {
+            const step = decoder.layerStep(i, midloop);
             var f = Frame{ .d = j.d };
             defer f.deinit();
             saved.* = hidden;
@@ -434,30 +485,48 @@ const Job = struct {
             if (!backward and !step.save_input) cb.free(tape.take(hidden));
             hidden = try tape.own(f.take(out));
         }
-        const last = try tape.own(try cb.sliceRows2D(j.a, hidden, readout, 1, h));
         const w = try tape.own(try gpt.getModelWeight(cb, c, "model.norm.weight"));
-        const final = try tape.norm(last, w, null, null, h, c.norm_eps, c.norm_weight_offset);
-        const values = try cb.toFloat32(final, a);
-        const options = r.record.options.len;
-        const scores = try a.alloc(f32, options);
-        const seed = try a.alloc(f32, options);
-        try j.head.applyOptions(values, 1, options, scores);
-        const m = try train.objective(scores, options, &.{.{ .options = options, .target = r.record.target }}, j.head.config.temperature, if (backward) seed else null);
+        var dy: CT = undefined;
+        if (backward) {
+            const zeros = try a.alloc(f32, n * h);
+            @memset(zeros, 0);
+            dy = try upload(&tape, zeros, n, h);
+        }
+        var m = train.Metrics{ .nll = 0, .correct = 0, .rows = rows.len };
+        // Scatter the final norm adjoints at distinct question markers before
+        // running one joint decoder VJP. Text-only decisions still count in
+        // the denominator, but have no path to the vision parameters.
+        for (rows, 0..) |r, index| {
+            var f = Frame{ .d = j.d };
+            defer f.deinit();
+            const readout: usize = @intCast(markers[r.marker]);
+            const last = try f.own(try cb.sliceRows2D(j.a, hidden, readout, 1, h));
+            const final = try f.norm(last, w, null, null, h, c.norm_eps, c.norm_weight_offset);
+            const values = try cb.toFloat32(final, j.a);
+            defer j.a.free(values);
+            const label = r.label();
+            var scores: [glide.max_options]f32 = undefined;
+            var seed: [glide.max_options]f32 = undefined;
+            try j.head.applyOptions(values, 1, label.options, scores[0..label.options]);
+            if (capture) |logits| @memcpy(logits[index * glide.max_options ..][0..label.options], scores[0..label.options]);
+            const loss = try train.objective(scores[0..label.options], label.options, &.{label}, j.head.config.temperature, if (backward) seed[0..label.options] else null);
+            m.nll += loss.nll;
+            m.correct += loss.correct;
+            if (!backward) continue;
+            const d = try j.a.alloc(f32, h);
+            defer j.a.free(d);
+            @memset(d, 0);
+            for (seed[0..label.options], 0..) |s, i| for (d, j.head.readout[i * h ..][0..h]) |*v, weight| {
+                v.* += s * weight / @as(f32, @floatFromInt(denominator));
+            };
+            const grad = try f.norm(last, w, null, try upload(&f, d, 1, h), h, c.norm_eps, c.norm_weight_offset);
+            if (!try cb.copyRows2D(j.a, dy, readout, grad, 0, 1, h)) return error.UnsupportedResidentQwenVision;
+        }
         if (!backward) return m;
-        const d = try a.alloc(f32, h);
-        @memset(d, 0);
-        for (seed, 0..) |s, i| for (d, j.head.readout[i * h ..][0..h]) |*v, weight| {
-            v.* += s * weight / @as(f32, @floatFromInt(denominator));
-        };
-        const grad = try tape.norm(last, w, null, try upload(&tape, d, 1, h), h, c.norm_eps, c.norm_weight_offset);
-        const zeros = try a.alloc(f32, n * h);
-        @memset(zeros, 0);
-        var dy = try upload(&tape, zeros, n, h);
-        if (!try cb.copyRows2D(j.a, dy, readout, grad, 0, 1, h)) return error.UnsupportedResidentQwenVision;
         var visit: usize = checkpoints.len;
         while (visit != 0) {
             visit -= 1;
-            const step = decoder.layerStep(visit, true);
+            const step = decoder.layerStep(visit, midloop);
             var f = Frame{ .d = j.d };
             defer f.deinit();
             if (step.interpolate) {
@@ -491,9 +560,15 @@ const Job = struct {
         return m;
     }
     fn metrics(j: Job, split: Split, training: bool) !train.Metrics {
+        return j.score(split, training, null);
+    }
+    fn score(j: Job, split: Split, training: bool, capture: ?[]f32) !train.Metrics {
         var result = train.Metrics{ .rows = split.rows.len, .nll = 0, .correct = 0 };
-        for (split.rows) |r| {
-            const m = try j.row(split.file, r, if (training) split.rows.len else 0);
+        var start: usize = 0;
+        while (start < split.rows.len) {
+            const end = stateEnd(split.rows, start);
+            const m = try j.state(split.file, split.rows[start..end], if (training) split.rows.len else 0, if (capture) |logits| logits[start * glide.max_options .. end * glide.max_options] else null);
+            start = end;
             result.nll += m.nll;
             result.correct += m.correct;
         }
@@ -514,7 +589,7 @@ fn targets(a: A, c: Model, cfg: train.Config) ![]Adapter {
         for (modules, shapes, 0..) |name, shape, index| {
             if ((index >= 4) != (i == depth) or !contains(requested, name)) continue;
             if (cfg.rank > @min(shape[0], shape[1])) return error.InvalidGlideAdapterConfig;
-            const path = if (i == depth) try std.fmt.allocPrint(a, "model.visual.{s}.weight", .{name}) else try std.fmt.allocPrint(a, "model.visual.blocks.{d}.{s}.weight", .{ i, name });
+            const path = if (i == depth) try std.fmt.allocPrint(a, "{s}.{s}.weight", .{ visualPrefix(c), name }) else try std.fmt.allocPrint(a, "{s}.blocks.{d}.{s}.weight", .{ visualPrefix(c), i, name });
             try list.append(a, .{ .name = path, .input = shape[0], .output = shape[1], .rank = cfg.rank, .scale = cfg.alpha / @as(f32, @floatFromInt(cfg.rank)) });
         }
     }
@@ -568,7 +643,7 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
     defer j.a.free(gradients);
     for (j.adapters, 0..) |*item, i| {
         if (item.dense == null) {
-            for (batch.rows) |r| if (r.record.image_paths.len > 0) return error.DisconnectedVisionAdapter;
+            for (batch.rows) |r| if (r.example.images) return error.DisconnectedVisionAdapter;
             const zeros = try j.a.alloc(f32, item.input * item.output);
             defer j.a.free(zeros);
             @memset(zeros, 0);
@@ -590,18 +665,20 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
 
 pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
     const c = factory.getGptConfig(session) orelse return error.UnsupportedGlideBackbone;
-    if (!head.config.midloop or !c.hasQwen35VisionArchitectureContract() or c.num_hidden_layers != 64 or
+    const supported = if (head.config.joint) !head.config.midloop and (c.num_hidden_layers == 32 or c.num_hidden_layers == 64) else head.config.midloop and c.num_hidden_layers == 64;
+    if (!supported or !c.hasQwen35VisionArchitectureContract() or
         c.qwen35_linear_key_head_dim != 128 or c.qwen35_linear_value_head_dim != 128 or c.qwen35_linear_conv_kernel_dim != 4 or
         c.vision_num_hidden_layers == 0 or c.visionDeepstackVisualIndexes().len != 0) return error.UnsupportedGlideBackbone;
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
+    if (head.config.joint) std.log.warn("Decider vision LoRA is experimental. Independent gradient checks failed on Flash and 27B. See scripts/glide/DECIDER.md.", .{});
     var d = try kernels.Device.init(cb);
     defer d.deinit();
     try d.compute.enableResidentTrainingMath();
     const adapters = try targets(tmp, c, cfg);
-    const first = if (std.mem.startsWith(u8, adapters[0].name, "model.visual.merger.")) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
-    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first };
+    const first = if (std.mem.indexOf(u8, adapters[0].name, ".merger.") != null) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
+    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, true);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, false);
@@ -615,8 +692,11 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     for ([_]Split{ global, evaluation }) |split| {
         digest.update(std.mem.asBytes(&split.rows.len));
         for (split.rows) |r| {
-            digest.update(&r.digest);
-            digest.update(std.mem.asBytes(&r.record.target));
+            digest.update(&r.example.digest);
+            const label = r.label();
+            digest.update(std.mem.asBytes(&r.marker));
+            digest.update(std.mem.asBytes(&label.target));
+            digest.update(std.mem.sliceAsBytes(label.distribution));
         }
     }
     const identity = digest.finalResult();
@@ -646,8 +726,15 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     try update_window.finish(&d.compute.ctx, losses.items.len);
     if (collective) |group| try group.agree(&d.compute.ctx, try t.stateFingerprint(identity, null));
     const final_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
-    const final_eval = try j.metrics(evaluation, false);
+    // Vision adapters change the frozen decoder's inputs on every update.
+    // Save the actual final marker logits for comparison with the merged model.
+    const logits = if (head.config.joint and cfg.capture_trajectory) try tmp.alloc(f32, evaluation.rows.len * glide.max_options) else null;
+    if (logits) |values| @memset(values, 0);
+    const final_eval = try j.score(evaluation, false, logits);
     if (world.rank != 0) return;
+    if (logits) |values| try checkpoint.save(a, try std.fs.path.join(tmp, &.{ stage.path, "eval_logits.safetensors" }), &.{
+        .{ .name = "logits", .shape = &.{ evaluation.rows.len, glide.max_options }, .data = values },
+    });
     try snapshot(j, &t, stage.path, "adapter_model.safetensors", &.{});
     const names = try tmp.alloc([]const u8, adapters.len);
     for (adapters, names) |item, *name| name.* = item.name;
@@ -658,6 +745,8 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .training_metrics = "global",
         .method = "lora",
         .target = "vision",
+        .joint = head.config.joint,
+        .teacher_weight = if (head.config.joint) cfg.teacher_weight else 0,
         .backbone = "decoder",
         .vision_layers = cfg.vision_layers,
         .vision_modules = if (cfg.vision_modules.len == 0) @as([]const []const u8, &.{"mlp.linear_fc2"}) else cfg.vision_modules,
@@ -700,8 +789,41 @@ test "GLiDE CUDA vision selects every projection once and rejects invalid jobs" 
     try std.testing.expectEqual(110, all.len);
     try std.testing.expectEqualStrings("model.visual.merger.linear_fc2.weight", all[109].name);
     try std.testing.expectEqual(4608, all[109].input);
+    c.weight_prefix = "language_model";
+    const large = try targets(arena.allocator(), c, cfg);
+    try std.testing.expectEqualStrings("visual.blocks.26.mlp.linear_fc2.weight", large[107].name);
+    try std.testing.expectEqualStrings("visual.merger.linear_fc2.weight", large[109].name);
+    c.vision_num_hidden_layers = 24;
+    c.vision_hidden_size = 1024;
+    c.vision_intermediate_size = 4096;
+    c.hidden_size = 2560;
+    const flash = try targets(arena.allocator(), c, cfg);
+    try std.testing.expectEqual(98, flash.len);
+    try std.testing.expectEqualStrings("visual.blocks.23.attn.qkv.weight", flash[92].name);
+    try std.testing.expectEqual(3072, flash[92].output);
+    try std.testing.expectEqual(4096, flash[97].input);
+    try std.testing.expectEqual(2560, flash[97].output);
     try std.testing.expectError(error.InvalidGlideVisionModule, validateModules(&.{ "attn.qkv", "attn.qkv" }));
     try std.testing.expectError(error.InvalidGlideVisionModule, validateModules(&.{"linear_fc1"}));
+}
+
+test "GLiDE CUDA vision batches retain joint marker offsets at update boundaries" {
+    var a = Example{ .record = undefined, .labels = &.{
+        .{ .options = 2, .target = 0 },
+        .{ .options = 3, .target = 2 },
+        .{ .options = 2, .target = 1 },
+    } };
+    var b = Example{ .record = undefined };
+    const rows = [_]Row{
+        .{ .example = &a, .marker = 0 },
+        .{ .example = &a, .marker = 1 },
+        .{ .example = &a, .marker = 2 },
+        .{ .example = &b, .marker = 0 },
+    };
+    try std.testing.expectEqual(2, stateEnd(rows[0..2], 0));
+    try std.testing.expectEqual(1, stateEnd(rows[2..], 0));
+    try std.testing.expectEqual(1, rows[2..][0].label().target);
+    try std.testing.expectEqual(3, stateEnd(&rows, 0));
 }
 
 fn testData(f: *Frame, n: usize, phase: usize) !CT {
