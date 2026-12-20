@@ -598,6 +598,7 @@ pub const PreparedPrompt = struct {
 
 const Config = struct {
     is_qwen35: bool = false,
+    bare_visual: bool = false,
     block_gelu_tanh: bool = false,
     require_metal_resident_vision: bool = false,
     text_hidden: usize,
@@ -1003,6 +1004,12 @@ test "Qwen3-VL external Metal projector reuses packed weights and dense device b
 }
 
 const WeightCache = struct {
+    // Bare Qwen3_5Model checkpoints omit the generation wrapper's model prefix.
+    fn residentWeight(self: *WeightCache, name: []const u8) !CT {
+        const bare = self.source.resident.bare_visual and std.mem.startsWith(u8, name, "model.visual.");
+        return self.cb.getWeight(if (bare) name["model.".len..] else name);
+    }
+
     const Source = union(enum) {
         gguf: *tensor_store_mod.GgufStore,
         shared_gguf: *const SharedGgufWeights,
@@ -1062,7 +1069,7 @@ const WeightCache = struct {
             .resident => |cfg| blk: {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
-                break :blk try self.cb.getWeight(resident_name);
+                break :blk try self.residentWeight(resident_name);
             },
         };
         errdefer self.cb.free(tensor);
@@ -1079,7 +1086,7 @@ const WeightCache = struct {
             .resident => |cfg| {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
-                const tensor = try self.cb.getWeight(resident_name);
+                const tensor = try self.residentWeight(resident_name);
                 errdefer self.cb.free(tensor);
                 return self.insert(key, tensor);
             },
@@ -1139,7 +1146,7 @@ const WeightCache = struct {
                 const full = if (self.resident_patch_f32) |values|
                     values
                 else blk: {
-                    const source = try self.cb.getWeight("model.visual.patch_embed.proj.weight");
+                    const source = try self.residentWeight("model.visual.patch_embed.proj.weight");
                     defer self.cb.free(source);
                     const values = try self.cb.toFloat32(source, self.allocator);
                     self.resident_patch_f32 = values;
@@ -1191,7 +1198,7 @@ const WeightCache = struct {
         }
         const key = "patch:resident-full-bf16";
         if (self.tensors.get(key)) |tensor| return tensor;
-        const tensor = try self.cb.getWeight("model.visual.patch_embed.proj.weight");
+        const tensor = try self.residentWeight("model.visual.patch_embed.proj.weight");
         errdefer self.cb.free(tensor);
         return try self.insert(key, tensor);
     }
@@ -3609,6 +3616,7 @@ fn configFromResidentModel(config: gpt_config.Config) !Config {
     const patch_size: usize = @intCast(config.vision_patch_size);
     var cfg = Config{
         .is_qwen35 = config.family == .qwen3_5,
+        .bare_visual = std.mem.eql(u8, config.weight_prefix, "language_model"),
         .block_gelu_tanh = config.vision_use_gelu_tanh,
         .require_metal_resident_vision = config.qwen35_metal_resident_vision,
         .text_hidden = @intCast(config.hidden_size),

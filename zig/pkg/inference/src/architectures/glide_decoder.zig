@@ -53,12 +53,19 @@ const projector = @import("qwen3vl_projector.zig");
 const image_plan = @import("qwen3vl_plan.zig");
 
 pub const image_limits = projector.Limits{ .resize_policy = .glide, .max_merged_tokens = 1024 };
+pub fn imageLimits(config: Config) projector.Limits {
+    // Decider v1.2 allows 1,638,400 pixels at 32x32 pixels per merged token.
+    return if (std.mem.eql(u8, config.weight_prefix, "language_model"))
+        .{ .max_merged_tokens = 1600, .hard_max_merged_tokens = 1600 }
+    else
+        image_limits;
+}
 pub const image_names = [_][]const u8{ "image_patches.0", "image_patches.1", "image_patches.2", "image_patches.3", "image_patches.4", "image_patches.5", "image_patches.6", "image_patches.7" };
 
 pub fn imageGeometry(config: Config, dtype: @import("../backends/tensor.zig").DType, shape: []const i64) !projector.Geometry {
     if (dtype != .f32 or shape.len != 3 or shape[2] != 3 * @as(i64, config.vision_patch_size) * config.vision_patch_size)
         return error.InvalidInputShape;
-    return projector.patchTensorGeometryWithLimit(config, shape[0..2], image_limits.max_merged_tokens);
+    return projector.patchTensorGeometryWithLimit(config, shape[0..2], imageLimits(config).max_merged_tokens);
 }
 
 /// Final-norm hidden states in row-major marker order, [readout_index.len, hidden].
@@ -109,9 +116,8 @@ fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: 
 }
 
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool) ![]f32 {
+pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool) ![]f32 {
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedGlideImages;
-    const batch = readout_index.len;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
         return error.InvalidInputShape;
     var plan = try Plan.init(a, ids, mask, batch, ids.len / batch, readout_index);
@@ -140,7 +146,9 @@ pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config:
         for (0..3) |axis| {
             const coords = positions.axis(axis);
             @memcpy(plan.mrope_positions[axis * plan.tokens + start ..][0..len], coords);
-            plan.readout_mrope[axis * batch + row] = coords[@intCast(readout_index[row])];
+            const per_row = readout_index.len / batch;
+            for (row * per_row..(row + 1) * per_row) |marker|
+                plan.readout_mrope[axis * readout_index.len + marker] = coords[@intCast(readout_index[marker])];
         }
         for (positions.visual_spans, 0..) |span, i| span_starts[i * batch + row] = start + span.token_offset;
     }

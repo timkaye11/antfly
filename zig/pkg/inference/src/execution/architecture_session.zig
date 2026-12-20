@@ -8572,7 +8572,7 @@ fn runGlideReadout(
     const batch: usize = @intCast(ids_tensor.shape[0]);
     const seq_len: usize = @intCast(ids_tensor.shape[1]);
     const token_count = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
-    if (head.config.joint and (image_count != 0 or index_tensor.shape[1] <= 0 or index_tensor.shape[1] > seq_len))
+    if (head.config.joint and (index_tensor.shape[1] <= 0 or index_tensor.shape[1] > seq_len))
         return error.InvalidInputShape;
     const questions: usize = if (head.config.joint) @intCast(index_tensor.shape[1]) else 1;
     const rows = batch * questions;
@@ -8595,16 +8595,16 @@ fn runGlideReadout(
     try prepareGlideReadout(cb, shape);
     const result = try allocator.alloc(Tensor, 1);
     errdefer allocator.free(result);
-    const logits = if (head.config.joint) blk: {
+    const logits = if (head.config.joint and image_count == 0) blk: {
         if (self.arch_config != .gpt) return error.UnsupportedGlideBackbone;
         break :blk try glide_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index);
     } else blk: {
         const hidden_rows = try glideReadoutRows(self, cb, allocator, input_ids, attention_mask, shape, readout_index, images[0..image_count], false);
         defer allocator.free(hidden_rows);
         glide_mod.trace.mark("backbone forward");
-        const values = try allocator.alloc(f32, batch * glide_mod.max_options);
+        const values = try allocator.alloc(f32, rows * glide_mod.max_options);
         errdefer allocator.free(values);
-        try head.apply(hidden_rows, batch, values);
+        try head.apply(hidden_rows, rows, values);
         break :blk values;
     };
     errdefer allocator.free(logits);
@@ -8656,8 +8656,8 @@ fn prepareGlideReadout(cb: *ops.ComputeBackend, shape: [3]usize) !void {
 
 fn glideReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: std.mem.Allocator, input_ids: []const i64, attention_mask: []const i64, shape: [3]usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool) ![]f32 {
     if (images.len > 0) {
-        if (self.arch_config != .gpt or cb.kind() != .cuda or !self.glide_head.?.config.midloop) return error.UnsupportedGlideImages;
-        return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
+        if (self.arch_config != .gpt or cb.kind() != .cuda or !(self.glide_head.?.config.midloop or self.glide_head.?.config.joint)) return error.UnsupportedGlideImages;
+        return glide_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, shape[0], readout_index, images, last_ffn_input, self.glide_head.?.config.midloop);
     }
     const batch, const seq_len, _ = shape;
     return switch (self.arch_config) {

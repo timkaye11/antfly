@@ -46,23 +46,37 @@ def prepare(args):
     root = args.output.resolve()
     if args.epochs < 1:
         raise ValueError("Expected at least one epoch")
-    joint = args.teacher is not None
+    joint = args.teacher is not None or args.images
     rate = args.learning_rate
     if rate is None:
         rate = 0.0001 if joint else 0.001
     if not math.isfinite(rate) or rate <= 0:
         raise ValueError("Expected a positive finite learning rate")
-    root.mkdir(parents=True)
-    if joint:
+    prefix = "decider_images" if args.images else "decider"
+    if args.teacher is not None:
         train = args.teacher.resolve()
-        original = records(FIXTURES / "decider_train.jsonl")
+        original = records(FIXTURES / f"{prefix}_train.jsonl")
         for source, row in zip(original, records(train), strict=True):
-            for question in row["questions"]:
+            if "image_paths" in source:
+                source["image_paths"] = [
+                    str((FIXTURES / name).resolve(strict=True))
+                    for name in source["image_paths"]
+                ]
+            for expected, question in zip(
+                source["questions"], row["questions"], strict=True
+            ):
+                # Native export materializes the protocol's default.
+                expected.setdefault("kind", "choice")
+                question.setdefault("kind", "choice")
                 validate(question.pop("teacher_probs"), question["options"])
             if source != row:
                 raise ValueError("Teacher changed the example or option order")
-        evaluation = FIXTURES / "decider_eval.jsonl"
-    else:
+        evaluation = FIXTURES / f"{prefix}_eval.jsonl"
+    elif args.images:
+        train = FIXTURES / "decider_images_train.jsonl"
+        evaluation = FIXTURES / "decider_images_eval.jsonl"
+    root.mkdir(parents=True)
+    if not joint:
         train, evaluation = root / "train.jsonl", root / "eval.jsonl"
         for split, dest in (("train", train), ("eval", evaluation)):
             with dest.open("w") as out:
@@ -79,10 +93,12 @@ def prepare(args):
         rank=2 if joint else 4,
         alpha=4 if joint else 3,
         learning_rate=rate,
-        teacher_weight=0.4 if joint else 0,
+        teacher_weight=0.4 if args.teacher is not None else 0,
         epochs=args.epochs,
         batch_size=3 if joint else 6,
     )
+    if args.feature_batch_rows is not None:
+        job["feature_batch_rows"] = args.feature_batch_rows
     path = root / "job.json"
     with path.open("x") as out:
         json.dump(job, out, indent=2)
@@ -117,6 +133,12 @@ def check_reload(job, scored):
     for row, result in zip(records(job["eval_file"]), scored, strict=True):
         if result["text"] != row["text"]:
             raise ValueError("State mismatch")
+        root = Path(job["eval_file"]).parent
+        expected_images = [
+            (root / name).resolve(strict=True) for name in row.get("image_paths", [])
+        ]
+        if [Path(name) for name in result.get("image_paths", [])] != expected_images:
+            raise ValueError("Image mismatch")
         for q, answer in zip(row["questions"], result["questions"], strict=True):
             probs = answer["teacher_probs"]
             # The exporter materializes the protocol's default question kind.
@@ -196,12 +218,18 @@ def compare(args):
     runs = [Path(job.pop("output_dir")) for job in jobs]
     if runs[0].samefile(runs[1]):
         raise ValueError("Expected two separate training runs")
-    for job in jobs:
+    reports = [json.loads((run / "report.json").read_text()) for run in runs]
+    for job, report in zip(jobs, reports, strict=True):
+        # Older joint trainers always extracted one state at a time. New
+        # reports record the effective value even if the job used a default.
+        if report.get("joint"):
+            actual = report.setdefault("feature_batch_rows", 1)
+            if job.setdefault("feature_batch_rows", actual) != actual:
+                raise ValueError("Feature batch size differs from training report")
         for key in ("train_file", "eval_file"):
             job[key] = Path(job[key]).read_bytes()
     if jobs[0] != jobs[1]:
         raise ValueError("Different job configurations or examples")
-    reports = [json.loads((run / "report.json").read_text()) for run in runs]
     losses = [report.pop("step_nll") for report in reports]
     if reports[0] != reports[1] or reports[0]["updates"] != len(losses[0]):
         raise ValueError("Different training reports")
@@ -243,11 +271,19 @@ if __name__ == "__main__":
     setup.add_argument("output", type=Path)
     setup.add_argument("method", choices=("readout", "lora", "qlora"))
     setup.add_argument(
+        "--images",
+        action="store_true",
+        help="Use the mixed text and OCR image fixtures",
+    )
+    setup.add_argument(
         "--teacher",
         type=Path,
         help="Use the joint fixture with exported teacher labels",
     )
     setup.add_argument("--epochs", required=True, type=int)
+    setup.add_argument(
+        "--feature-batch-rows", type=int, choices=range(1, 33), metavar="1..32"
+    )
     setup.add_argument(
         "--learning-rate", type=float, help="Override the fixture's learning rate"
     )

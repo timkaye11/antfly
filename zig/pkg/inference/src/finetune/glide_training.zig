@@ -47,6 +47,9 @@ pub const Config = struct {
     alpha: f32 = 16,
     epochs: u32 = 3,
     batch_size: u32 = 8,
+    /// Frozen backbone requests per forward, independent of optimizer rows.
+    /// Use one to reproduce single-request Decider feature extraction.
+    feature_batch_rows: u32 = max_feature_rows,
     learning_rate: f64 = 0.0001,
     capture_trajectory: bool = false,
     /// Teacher fraction for Decider questions that also have a gold label.
@@ -54,6 +57,7 @@ pub const Config = struct {
 
     fn validate(self: Config) !void {
         if (!std.math.isFinite(self.teacher_weight) or self.teacher_weight < 0 or self.teacher_weight > 1) return error.InvalidTeacherWeight;
+        if (self.feature_batch_rows == 0 or self.feature_batch_rows > max_feature_rows) return error.InvalidGlideTrainingConfig;
         const rate: f32 = @floatCast(self.learning_rate);
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
@@ -96,11 +100,23 @@ pub const Digests = std.AutoHashMap([32]u8, void);
 
 // Bound the padded backbone work independently of the optimizer batch. Keep
 // dataset order so every gradient sees the same examples as the serial path.
-const feature_batch_rows = 32;
-const FeatureBatch = struct {
+const max_feature_rows = 32;
+pub const FeatureBatch = struct {
     rows: std.ArrayList([]const i32) = .empty,
     longest: usize = 0,
+    markers: usize = 1,
     last_ffn_input: bool,
+
+    pub fn deinit(self: *FeatureBatch, a: A) void {
+        self.clear(a);
+        self.rows.deinit(a);
+    }
+
+    pub fn needsFlush(self: FeatureBatch, max_rows: usize, len: usize, markers: usize) bool {
+        const n = self.rows.items.len;
+        return n > 0 and (self.markers != markers or n >= @min(max_rows, max_feature_rows) or
+            @max(len, self.longest) > 4096 / (n + 1));
+    }
 
     fn clear(self: *FeatureBatch, a: A) void {
         for (self.rows.items) |row| a.free(row);
@@ -108,11 +124,11 @@ const FeatureBatch = struct {
         self.longest = 0;
     }
 
-    fn flush(self: *FeatureBatch, a: A, session: Session, cb: *ops.ComputeBackend, head: *const glide.Head, pad: i64, result: *Dataset) !void {
+    pub fn flush(self: *FeatureBatch, a: A, session: Session, cb: *ops.ComputeBackend, head: *const glide.Head, pad: i64, result: *Dataset) !void {
         if (self.rows.items.len == 0) return;
         // Serving orders equal-work microbatches by ascending length. Match
         // its packed row offsets, then restore the optimizer's dataset order.
-        var order_storage: [feature_batch_rows]usize = undefined;
+        var order_storage: [max_feature_rows]usize = undefined;
         const order = order_storage[0..self.rows.items.len];
         for (order, 0..) |*row, i| row.* = i;
         std.mem.sort(usize, order, self.rows.items, struct {
@@ -120,14 +136,15 @@ const FeatureBatch = struct {
                 return rows[l].len < rows[r].len;
             }
         }.less);
-        var sorted: [feature_batch_rows][]const i32 = undefined;
+        var sorted: [max_feature_rows][]const i32 = undefined;
         for (order, 0..) |row, i| sorted[i] = self.rows.items[row];
         const hidden = try factory.glideTrainingFeatureRows(session, cb, a, sorted[0..order.len], pad, &.{}, self.last_ffn_input);
         defer a.free(hidden);
-        if (hidden.len != order.len * head.hidden_size) return error.InvalidGlideFeatureShape;
+        const stride = self.markers * head.hidden_size;
+        if (hidden.len != order.len * stride) return error.InvalidGlideFeatureShape;
         const dest = try result.hidden.addManyAsSlice(a, hidden.len);
         for (order, 0..) |row, i|
-            @memcpy(dest[row * head.hidden_size ..][0..head.hidden_size], hidden[i * head.hidden_size ..][0..head.hidden_size]);
+            @memcpy(dest[row * stride ..][0..stride], hidden[i * stride ..][0..stride]);
         try result.batch_ends.append(a, result.hidden.items.len / head.hidden_size);
         self.clear(a);
     }
@@ -181,15 +198,12 @@ pub fn prepareExample(arena: A, scratch: A, io: std.Io, file: []const u8, sessio
 fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !Dataset {
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_split_bytes));
     defer a.free(bytes);
-    if (head.config.joint) return @import("decider_training.zig").features(a, bytes, session, cb, tok, head, train_ids, training, world, last_ffn_input, teacher_weight);
+    if (head.config.joint) return @import("decider_training.zig").features(a, io, file, bytes, session, cb, tok, head, train_ids, training, world, max_batch_rows, last_ffn_input, teacher_weight);
     var result: Dataset = .{};
     errdefer result.deinit(a);
     const pad = @max(tok.specialTokens().pad_id, 0);
     var batch: FeatureBatch = .{ .last_ffn_input = last_ffn_input };
-    defer {
-        batch.clear(a);
-        batch.rows.deinit(a);
-    }
+    defer batch.deinit(a);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var index: usize = 0;
     var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
@@ -223,8 +237,7 @@ fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.Compu
             continue;
         }
         const tokens = example.tokens;
-        const next_width = @max(tokens.len, batch.longest);
-        if (batch.rows.items.len >= max_batch_rows or next_width > 4096 / (batch.rows.items.len + 1))
+        if (batch.needsFlush(max_batch_rows, tokens.len, 1))
             try batch.flush(a, session, cb, head, pad, &result);
         try batch.rows.append(a, tokens);
         example.tokens = &.{}; // The pending text batch owns these tokens.
@@ -380,7 +393,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
     var train_ids = Digests.init(a);
     defer train_ids.deinit();
-    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, cfg.feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
     defer train.deinit(a);
     if (collective) |active| {
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -388,7 +401,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
         hash.update(std.mem.sliceAsBytes(head.readout));
         try active.agree(&compute.ctx, hash.finalResult());
     }
-    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, feature_batch_rows, cfg.method != .readout, 0);
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, cfg.feature_batch_rows, cfg.method != .readout, 0);
     defer eval.deinit(a);
 
     if (cfg.method != .readout) return @import("glide_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.glideTailShape(session), head, train, eval);
@@ -475,7 +488,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
             .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
         });
     }
-    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = head.config.joint, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .feature_batch_rows = cfg.feature_batch_rows, .backbone = head.config.backbone, .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
     defer a.free(report);
     const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
     defer a.free(report_path);
@@ -494,6 +507,15 @@ test "GLiDE CUDA validates the teacher fraction before loading weights" {
         cfg.teacher_weight = good;
         try cfg.validate();
     }
+}
+
+test "GLiDE CUDA frozen feature batch size must fit the row ordering workspace" {
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .feature_batch_rows = 1 };
+    try cfg.validate();
+    cfg.feature_batch_rows = 0;
+    try std.testing.expectError(error.InvalidGlideTrainingConfig, cfg.validate());
+    cfg.feature_batch_rows = max_feature_rows + 1;
+    try std.testing.expectError(error.InvalidGlideTrainingConfig, cfg.validate());
 }
 
 test "GLiDE CUDA rejects incompatible vision training settings before loading weights" {

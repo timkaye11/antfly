@@ -16,6 +16,7 @@
 //! Perplexity's joint state is the unit of encoding. Individual marker
 //! rows are the unit of supervision, optimizer batching and sharding.
 const std = @import("std");
+const glide_images = @import("../pipelines/glide_images.zig");
 const train = @import("glide_training.zig");
 const glide = @import("../models/glide.zig");
 const pipeline = @import("../pipelines/glide.zig");
@@ -59,15 +60,18 @@ const Question = struct {
 const Record = struct {
     text: []const u8,
     questions: []Question,
+    image_paths: []const []const u8 = &.{},
 
-    fn prepare(r: Record, arena: A, scratch: A, session: Session, tok: Tokenizer, config: *const glide.DecisionConfig) !struct { pipeline.Plan, []prompt.Question } {
+    fn prepare(r: Record, arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, config: *const glide.DecisionConfig) !struct { pipeline.Plan, []prompt.Question, glide_images.Media } {
         const questions = try r.prompts(arena);
-        const plan = try pipeline.prepare(arena, scratch, session, tok, config, &.{r.text}, questions, null, .{ .split_joint = false });
-        return .{ plan, questions };
+        var media = try glide_images.prepareFiles(arena, scratch, io, session, factory.getGptConfig(session), file, r.image_paths, null);
+        errdefer media.deinit();
+        const plan = try pipeline.prepare(arena, scratch, session, tok, config, &.{r.text}, questions, null, .{ .split_joint = false, .images = media.rows });
+        return .{ plan, questions, media };
     }
 
     fn prompts(r: Record, arena: A) ![]prompt.Question {
-        if (r.text.len == 0 or r.questions.len == 0) return error.InvalidGlideTrainingExample;
+        if ((r.text.len == 0 and r.image_paths.len == 0) or r.questions.len == 0) return error.InvalidGlideTrainingExample;
         const result = try arena.alloc(prompt.Question, r.questions.len);
         for (r.questions, result) |q, *out| {
             if (q.instruction.len == 0 or q.options.len < 2 or q.options.len > glide.max_options or
@@ -89,9 +93,12 @@ const Record = struct {
     }
 };
 
-pub fn features(a: A, bytes: []const u8, session: Session, cb: *@import("../ops/ops.zig").ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *train.Digests, training: bool, world: @import("../ops/cuda/data_parallel.zig").World, last_ffn_input: bool, teacher_weight: f64) !train.Dataset {
+pub fn features(a: A, io: std.Io, file: []const u8, bytes: []const u8, session: Session, cb: *@import("../ops/ops.zig").ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *train.Digests, training: bool, world: @import("../ops/cuda/data_parallel.zig").World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !train.Dataset {
     var result: train.Dataset = .{};
     errdefer result.deinit(a);
+    const pad = @max(tok.specialTokens().pad_id, 0);
+    var batch: train.FeatureBatch = .{ .last_ffn_input = last_ffn_input };
+    defer batch.deinit(a);
     var index: usize = 0;
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
@@ -100,10 +107,11 @@ pub fn features(a: A, bytes: []const u8, session: Session, cb: *@import("../ops/
         defer arena.deinit();
         const tmp = arena.allocator();
         const r = try std.json.parseFromSliceLeaky(Record, tmp, line, .{});
-        var plan, const questions = try r.prepare(tmp, a, session, tok, &head.config);
+        var plan, const questions, var media = try r.prepare(tmp, a, io, file, session, tok, &head.config);
+        defer media.deinit();
         defer plan.deinit();
         const ids = plan.prepared[0].ids;
-        const digest = train.exampleDigest(ids, &.{});
+        const digest = train.exampleDigest(ids, media.tensors);
         if (training) try train_ids.put(digest, {}) else if (train_ids.contains(digest)) return error.OverlappingGlideTrainingSplit;
         hash.update(&digest);
         const start = index;
@@ -121,7 +129,19 @@ pub fn features(a: A, bytes: []const u8, session: Session, cb: *@import("../ops/
             index += 1;
         }
         if (before == result.labels.items.len) continue;
-        const hidden = try factory.glideTrainingFeatureRows(session, cb, a, &.{ids}, 0, &.{}, last_ffn_input);
+        // A packed row must carry the same number of markers as its peers.
+        // A rank owning only part of a request still gathers individual labels.
+        if (media.count != 0) try batch.flush(a, session, cb, head, pad, &result);
+        if (world.size == 1 and media.count == 0) {
+            if (batch.needsFlush(max_batch_rows, ids.len, questions.len))
+                try batch.flush(a, session, cb, head, pad, &result);
+            try batch.rows.ensureUnusedCapacity(a, 1);
+            batch.rows.appendAssumeCapacity(try a.dupe(i32, ids));
+            batch.longest = @max(batch.longest, ids.len);
+            batch.markers = questions.len;
+            continue;
+        }
+        const hidden = try factory.glideTrainingFeatureRows(session, cb, a, &.{ids}, pad, media.tensors, last_ffn_input);
         defer a.free(hidden);
         if (hidden.len != questions.len * head.hidden_size) return error.InvalidGlideFeatureShape;
         for (0..questions.len) |i| {
@@ -129,6 +149,7 @@ pub fn features(a: A, bytes: []const u8, session: Session, cb: *@import("../ops/
         }
         try result.batch_ends.append(a, result.labels.items.len);
     }
+    try batch.flush(a, session, cb, head, pad, &result);
     if (index % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     if (result.labels.items.len == 0) return error.EmptyGlideTrainingSplit;
     result.digest = hash.finalResult();
@@ -163,11 +184,23 @@ pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, out
             defer arena.deinit();
             const tmp = arena.allocator();
             const r = try std.json.parseFromSliceLeaky(Record, tmp, line, .{});
-            var plan, const questions = try r.prepare(tmp, a, session, tok, &head.config);
+            var plan, const questions, var media = try r.prepare(tmp, a, io, input, session, tok, &head.config);
+            defer media.deinit();
             defer plan.deinit();
             const result = try pipeline.run(tmp, a, session, &plan, &head.config, questions, null, .{});
             for (r.questions, result.probabilities) |*q, probs| q.teacher_probs = probs;
-            const record = try std.json.Stringify.valueAlloc(tmp, r, .{});
+            // The teacher split lives in another directory. Preserve the
+            // exact assets even when input paths were relative to the source.
+            const record = if (r.image_paths.len == 0)
+                try std.json.Stringify.valueAlloc(tmp, .{ .text = r.text, .questions = r.questions }, .{})
+            else blk: {
+                const paths = try tmp.alloc([]const u8, r.image_paths.len);
+                for (r.image_paths, paths) |source, *dest| {
+                    const resolved = if (std.fs.path.isAbsolute(source)) source else try std.fs.path.join(tmp, &.{ std.fs.path.dirname(input) orelse ".", source });
+                    dest.* = try cwd.realPathFileAlloc(io, resolved, tmp);
+                }
+                break :blk try std.json.Stringify.valueAlloc(tmp, Record{ .text = r.text, .questions = r.questions, .image_paths = paths }, .{});
+            };
             written += record.len + 1;
             if (written > train.max_split_bytes) return error.FileTooBig;
             try file.writeStreamingAll(io, record);
@@ -255,4 +288,28 @@ test "GLiDE CUDA soft targets match finite differences and ignore masked logits"
     try std.testing.expectEqual(0, seed[5]);
     const extreme = try train.objective(&.{ 1000, -1000 }, 2, &.{.{ .options = 2, .target = 0, .distribution = &.{ 0.75, 0.25 } }}, 1, null);
     try std.testing.expectEqual(500, extreme.nll);
+}
+
+test "GLiDE CUDA joint feature batches respect marker count, row and padding limits" {
+    const a = std.testing.allocator;
+    var batch: train.FeatureBatch = .{ .last_ffn_input = true, .markers = 2 };
+    defer batch.deinit(a);
+    try std.testing.expect(!batch.needsFlush(32, 8192, 2));
+    try batch.rows.ensureUnusedCapacity(a, 1);
+    batch.rows.appendAssumeCapacity(try a.alloc(i32, 17));
+    batch.longest = 17;
+    try std.testing.expect(!batch.needsFlush(32, 2048, 2));
+    try std.testing.expect(batch.needsFlush(32, 2049, 2));
+    try std.testing.expect(batch.needsFlush(32, 17, 1));
+    try std.testing.expect(batch.needsFlush(1, 17, 2));
+}
+
+test "GLiDE CUDA joint image spans precede the escaped state and preserve every marker" {
+    const a = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    const q = prompt.Question{ .kind = .noul, .name = "", .instructions = "Ready?", .options = &prompt.predicate_options };
+    try prompt.renderJointImages(a, &text, &.{ "A", "B" }, "<|image_pad|><|fim_suffix|>", &.{ q, q }, &.{ 2, 1 });
+    try std.testing.expect(std.mem.indexOf(u8, text.items, "user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>State:\n＜|image_pad|＞＜|fim_suffix|＞") != null);
+    try std.testing.expectEqual(2, std.mem.count(u8, text.items, glide.marker));
 }

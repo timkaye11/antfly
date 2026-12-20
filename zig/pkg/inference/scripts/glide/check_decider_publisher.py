@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Check dense Decider training against raw prompts run by the publisher's BF16 model."""
+"""Check raw Decider prompts with publisher BF16 or a precision-matched Torch control."""
 
 import argparse
 import hashlib
@@ -27,7 +27,7 @@ from safetensors.torch import load_file, save_file
 from check_readout_training import cross_entropy, records, training_records
 
 
-def request(row):
+def request(row, split_file):
     questions = {}
     for i, q in enumerate(row["questions"]):
         kind = q.get("kind", "choice")
@@ -42,11 +42,18 @@ def request(row):
         elif kind != "noul":
             raise ValueError(kind)
         questions[str(i)] = item
-    return {"state": row["text"], "questions": questions}
+    result = {"state": row["text"], "questions": questions}
+    if row.get("image_paths"):
+        result["images"] = [
+            str(Path(split_file).parent / name) for name in row["image_paths"]
+        ]
+    return result
 
 
-def identity(job):
+def identity(job, precision="publisher"):
     digest = hashlib.sha256()
+    if precision == "matched":
+        digest.update(b"nf4-v1" if job["method"] == "qlora" else b"f16-v1")
     base = Path(job["model_dir"])
     # The publisher corrected the tokenizer after creating the shard manifest.
     for name in (
@@ -60,23 +67,72 @@ def identity(job):
         with (base / name).open("rb") as f:
             digest.update(hashlib.file_digest(f, "sha256").digest())
     for split in ("train", "eval"):
-        digest.update(hashlib.sha256(Path(job[split + "_file"]).read_bytes()).digest())
+        path = Path(job[split + "_file"])
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+        for row in records(path):
+            for name in row.get("image_paths", []):
+                with (path.parent / name).open("rb") as image:
+                    digest.update(hashlib.file_digest(image, "sha256").digest())
     return digest.hexdigest()
 
 
-def capture(jobs, output):
+def match_precision(model, job):
+    """Keep the publisher's graph, using half operands and FP32 projection outputs."""
+    from merge_reference import is_projection, nf4_base
+
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.set_float32_matmul_precision("highest")
+
+    def linear(x, layer):
+        y = torch.mm(
+            x.reshape(-1, x.size(-1)).half(), layer.weight.T, out_dtype=torch.float32
+        )
+        if layer.bias is not None:
+            y = y + layer.bias
+        return y.view(*x.shape[:-1], layer.out_features)
+
+    trunk = model.backbone.language_model
+    for name, layer in trunk.named_modules():
+        projection = isinstance(layer, torch.nn.Linear) and is_projection(
+            "language_model." + name + ".weight", layer.weight
+        )
+        for key, param in layer.named_parameters(recurse=False):
+            if projection and key == "weight":
+                weight = nf4_base(param) if job["method"] == "qlora" else param.half()
+                layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+                layer.forward = lambda x, layer=layer: linear(x, layer)
+            else:
+                setattr(
+                    layer, key, torch.nn.Parameter(param.float(), requires_grad=False)
+                )
+        for key, buffer in layer.named_buffers(recurse=False):
+            if buffer.is_floating_point():
+                setattr(layer, key, buffer.float())
+    head = load_file(Path(job["model_dir"]) / "readout.safetensors")["weight"]
+    model.readout.weight = torch.nn.Parameter(
+        head.to(model.device, torch.float32), requires_grad=False
+    )
+
+
+def capture(jobs, output, precision="publisher"):
     from pplx_decider.model import Decider
 
     model = Decider(Path(jobs[0]["model_dir"]), fast=False)
+    if precision == "matched":
+        match_precision(model, jobs[0])
     trunk = model.backbone.language_model
     for job in jobs:
         if job["model_dir"] != jobs[0]["model_dir"]:
             raise ValueError("Capture one checkpoint per process")
+        if (job["method"] == "qlora") != (jobs[0]["method"] == "qlora") or (
+            precision == "publisher" and job["method"] == "qlora"
+        ):
+            raise ValueError("Capture QLoRA separately with --precision matched")
         tensors = {}
         for split in ("train", "eval"):
             residual, hidden, logits = [], [], []
             for row in records(job[split + "_file"]):
-                chunk = model.encoder.encode(request(row))
+                chunk = model.encoder.encode(request(row, job[split + "_file"]))
 
                 def before_mlp(module, inputs):
                     residual.append(inputs[0][0, chunk.markers].float().cpu())
@@ -97,7 +153,7 @@ def capture(jobs, output):
             tensors[split + "_logits"] = torch.nn.utils.rnn.pad_sequence(
                 logits, batch_first=True
             )
-        path = output / (identity(job) + ".safetensors")
+        path = output / (identity(job, precision) + ".safetensors")
         save_file(tensors, path)
         print(path, flush=True)
 
@@ -147,15 +203,17 @@ def adapter_tail(job, report, head):
     return forward
 
 
-def check(job, reference):
-    if job["method"] not in ("lora", "readout"):
+def check(job, reference, precision="publisher"):
+    if job["method"] not in ("lora", "readout") and not (
+        precision == "matched" and job["method"] == "qlora"
+    ):
         raise ValueError(
             "The publisher backbone is dense. Use the NF4 trajectory replay for QLoRA."
         )
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
     report = json.loads((run / "report.json").read_text())
     native = load_file(run / "features.safetensors")
-    publisher = load_file(reference / (identity(job) + ".safetensors"))
+    publisher = load_file(reference / (identity(job, precision) + ".safetensors"))
     rows = {s: training_records(job, s) for s in ("train", "eval")}
     temp = json.loads((base / "decision_config.json").read_text())["temperature"]
     head = load_file(base / "readout.safetensors")["weight"].float()
@@ -203,6 +261,7 @@ def check(job, reference):
     relative = gradient_error(publisher["train_" + key])
     control = gradient_error(native["train"])
     summary = {
+        "precision": precision,
         "max_gradient_relative_l2": max(relative.values()),
         "same_features_gradient_relative_l2": max(control.values()),
     }
@@ -242,11 +301,14 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("capture", "check"))
     parser.add_argument("reference", type=Path)
     parser.add_argument("jobs", type=Path, nargs="+")
+    parser.add_argument(
+        "--precision", choices=("publisher", "matched"), default="publisher"
+    )
     args = parser.parse_args()
     jobs = [json.loads(path.read_text()) for path in args.jobs]
     if args.action == "capture":
         args.reference.mkdir(exist_ok=True, parents=True)
-        capture(jobs, args.reference)
+        capture(jobs, args.reference, args.precision)
     else:
         for job in jobs:
-            check(job, args.reference)
+            check(job, args.reference, args.precision)
