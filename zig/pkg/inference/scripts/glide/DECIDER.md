@@ -3,8 +3,9 @@
 Use a local, unmodified BF16 safetensors checkpoint with Antfly's typed decision
 API and the CUDA backend. Keep the tokenizer, config, shard index, all model
 shards, `readout.safetensors`, `decision_config.json` and `joint_config.json`
-together. The adapter supports text decisions. Training and optional NF4
-inference start from these same dense files. Images, GGUF and prequantized
+together. The typed API supports text decisions. The local CUDA trainer
+and teacher exporter also accept still images. Training and optional NF4
+inference start from these same dense files. GGUF and prequantized
 checkpoints are unsupported.
 
 | Checkpoint | Hidden width | Layers | Key and value heads in linear attention |
@@ -63,8 +64,34 @@ questions. For example, a training line can combine gold and teacher labels.
   Evaluation prefers gold labels. Without gold, accuracy measures agreement
   with the teacher's top option.
 - Each state must fit a single joint prompt. Keep training and evaluation
-  prompts disjoint. Each split is limited to 64 MiB. The frozen backbone runs
-  once per state for feature extraction. Optimizer batches count decisions.
+  prompts disjoint. Each split is limited to 64 MiB. Optimizer batches
+  count decisions, including individual questions in the same state.
+- `feature_batch_rows` (default 32, allowed 1–32) limits the number of
+  text requests in a frozen backbone forward. Adjacent requests can share
+  a forward when they have equal marker counts and at most 4,096 padded
+  tokens together. Longer prompts run alone. Sorting for the forward
+  preserves the original question and example order in the optimizer.
+  Use 1 to reproduce the earlier single-request feature shapes. Changing
+  shapes can change FP16 rounding and the subsequent optimizer trajectory.
+
+### Image-conditioned decisions
+
+Provide `image_paths` in the order the model should see the images. Paths
+are local to the split file or absolute. The exporter writes absolute paths,
+so keep the resulting JSONL private and make the assets available to the
+student. The split digest covers the prepared patches and token IDs.
+
+```json
+{"text":"Read the settings.","image_paths":["screen.png"],"questions":[{"instruction":"What is the status?","options":[{"key":"pending","description":"Pending"},{"key":"ready","description":"Ready"}],"target":1}]}
+```
+
+An image request runs separately, with one vision span per image before
+the escaped state. All questions use the same patches. Decider v1.2 uses
+64–1,600 merged tokens per image. Readout, LoRA and QLoRA keep the
+vision tower frozen. The GLiDE vision adapter target and public image
+serving remain unavailable for Decider.
+
+### Teacher export
 
 To generate soft labels, run the teacher first. The input may omit all labels.
 The exporter preserves gold targets and replaces any existing teacher probabilities.
@@ -154,7 +181,140 @@ attention test skipped. Require a device when running the CUDA suite.
 ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false
 ```
 
-### Training results on one GB10
+### Batched training checks on one GB10
+
+The [per-job measurements](cuda-gb10-decider-parity.json) distinguish
+local gradient and optimizer arithmetic from an independent PyTorch
+trajectory. These fixtures check implementation behavior on one shared
+GB10. Use separate validation data to tune a production routing task.
+
+Across all 38 jobs, including controls and attention reruns, the local
+checks passed all 1,836 updates. Independent replay passed 29 jobs.
+The dedicated CUDA text suite passed 17/17 on each checkpoint. On the
+679-token serving fixture, both one and three chunks preserved every
+winner. The largest absolute probability difference was 0.006619 on
+Flash and 0.005856 on 27B.
+
+For text, each model ran the three methods on four joint updates and
+two 96-update routing runs per method. All 1,176 local steps passed.
+Maximum absolute errors were 2.63e-6 for gradients, 7.46e-9 for updated
+weights and 2.40e-7 for loss. All 12 routing jobs scored 12/12 on held-out
+examples. All six joint runs scored 3/3 and passed independent replay.
+The table shows the first independent mismatch on routing at unchanged
+tensor tolerances of `atol=2e-5, rtol=2e-4`.
+
+| Model | Method | LR 0.001 | LR 0.0005 |
+| --- | --- | --- | --- |
+| Flash | Readout | Pass | Pass |
+| Flash | LoRA | Step 62 | Pass |
+| Flash | QLoRA | Step 28 | Pass |
+| 27B | Readout | Step 1 | Step 1 |
+| 27B | LoRA | Step 37 | Pass |
+| 27B | QLoRA | Step 47 | Pass |
+
+The raw BF16 publisher check passed 3/12 dense text jobs. The worst
+last-batch gradient relative L2 error was 14.79%. The separate FP16
+and NF4 Torch control passed 16/18 text jobs, with a worst gradient
+error of 1.44%. Both failures were the same initial Flash QLoRA decision
+at different learning rates. Its top two Torch probabilities differed
+by 0.000029. Both controls retained every final winner. Neither the
+matched control nor the final winner count supersedes the BF16 gate.
+
+For a numerical comparison against the earlier trainer, use
+`--feature-batch-rows 1` with `qualify_decider.py prepare`. Across the
+three Flash 96-update jobs at 0.001 this reproduced all 296 tensor
+files byte for byte with zero step loss difference. The 27B QLoRA
+control reproduced all 99 tensor files and all 96 losses exactly.
+Both 27B builds first diverged from PyTorch at step 39.
+
+The 27B single-request readout first diverged at update 36 at 0.0005.
+At 0.0003 it passed independent replay, scored 11/12 and still exceeded
+the BF16 gradient limit (12.13%). A lower learning rate alone does not
+resolve the discrepancy.
+
+On the 36-state routing fixture, readout feature extraction took 1.92 s
+with single requests and 0.87 s with batching on Flash at 0.001. On 27B
+at 0.0005 the corresponding observations were 10.32 s and 3.19 s. These
+individual timings exclude checkpoint upload and optimizer updates.
+The device was shared and the runs used successive development builds.
+
+### Image training checks on one GB10
+
+The image fixture covers text-only, one-image, two-image and joint
+questions. Each job trained on seven decisions over two epochs with
+batch size three and learning rate 0.0001. The two held-out decisions
+belong to a single state. This tests data handling and export. It is
+too small to measure generalization.
+
+All six supervised jobs passed all 36 local updates and independent
+replay. Each exported model retained both held-out winners in a fresh
+process. The largest probability change on reload was 3.69e-7. The
+table gives the largest relative L2 error among the final batch's
+trainable gradients. The original 27B runs used generic vision attention.
+All initial and final winners matched both applicable references.
+
+| Model | Method | BF16 publisher | Matched precision |
+| --- | --- | ---: | ---: |
+| Flash | Readout | 1.98% | 1.61% |
+| Flash | LoRA | 2.54% | 2.33% |
+| Flash | QLoRA | N/A | 1.40% |
+| 27B | Readout | 4.05% | 4.29% |
+| 27B | LoRA | 5.47% | 5.40% |
+| 27B | QLoRA | N/A | 5.54% |
+
+The Flash mixed-label readout run used a native Flash teacher export
+with 40% teacher weight. All six updates passed both replays, and both
+held-out winners survived reload. The last gradient differed by 15.11%
+from BF16 and 11.90% from the matched reference. Repeating the calculation
+on native features gave zero error.
+
+The 27B image reference used pinned staging for the checkpoint copy.
+This preserved the publisher forward pass. On Flash the same upload
+procedure reproduced the ordinary BF16 and matched captures exactly.
+
+#### 27B vision attention on GB10
+
+Decider defaults to the ordered FP32 attention kernel for single images
+with 16 heads, head dimension 72 and up to 4,096 patch rows divisible by
+four. Other shapes keep the generic path. Set
+`ANTFLY_GLIDE_VISION_CUDNN=1` to request BF16 cuDNN attention when
+available. GLiDE retains its existing preference for cuDNN.
+With cuDNN installed and the override unset, the final trainer selected
+ordered FP32 and reproduced all six step losses and eight tensor files
+from the explicit ordered readout run exactly.
+
+The readout job spent 99.35 s extracting features with generic attention,
+4.13 s with ordered FP32 and 3.14 s with cuDNN. All three runs agreed on
+all nine initial and final winners. On the captured features the maximum
+probability difference from generic attention was 2.44e-5 for ordered FP32
+and 2.82e-5 for cuDNN. The largest final weight differences were 2.03e-4
+and 2.04e-4 respectively. The cuDNN readout exceeded the 5% gradient
+limit against both references, so it remains opt-in.
+
+All six attention reruns passed local and independent replay. The
+gradient checks below use the same examples and reference captures
+as the generic runs. Only the generic runs above included fresh
+checkpoint reloads.
+
+| 27B method | Ordered vs BF16 | Ordered vs matched | cuDNN vs BF16 | cuDNN vs matched |
+| --- | ---: | ---: | ---: | ---: |
+| Readout | 4.05% | 4.29% | 6.59% | 6.87% |
+| LoRA | 5.48% | 5.40% | 6.45% | 8.24% |
+| QLoRA | N/A | 5.54% | N/A | 0.99% |
+
+### Remaining single-GPU training work
+
+1. Trace the first divergent features and updates above. Keep the
+   independent trajectory, publisher and local arithmetic checks separate.
+2. Extend vision LoRA to the joint decoder. GLiDE's vision trainer
+   currently differentiates a single readout through its repeated decoder
+   schedule. Decider needs gradients from each question at its marker,
+   one visit per layer and the joint full-attention mask. Verify the
+   gradients and merged vision projections on both checkpoints.
+3. Qualify image decisions through the public API and check merged
+   models on a larger, independent routing and image validation set.
+
+### Earlier single-request training results
 
 The [per-run results](cuda-gb10-decider-training.json) separate training
 arithmetic, publisher agreement, reloads and timing. These small synthetic
@@ -256,8 +416,8 @@ measurements. All ten pairs exported byte-identical final tensors.
 Flash LoRA's median improved by 1.38×. Both 27B LoRA pairs improved,
 with substantial variation in baseline time. The readout results overlap
 on Flash and the single 27B pair was close. Treat single pairs as pilots.
-These are update windows on a shared system. Some runs overlapped CPU
-weight packing. The first 27B LoRA pair took about 72 seconds per job
+These are update windows on a shared system. Some runs overlapped NF4
+preparation on the same GPU. The first 27B LoRA pair took about 72 seconds per job
 including model load, feature extraction, evaluation and export. No
 paired 27B QLoRA timing was taken.
 
@@ -327,6 +487,22 @@ It requires relative L2 error at most 5% for every trainable tensor.
 Both probability checks require zero winner changes and maximum absolute
 error at most 0.05. The dense publisher has no NF4 equivalent.
 
+For a second control, use `--precision matched` on both commands. This
+keeps the publisher's tokenizer, processor and Transformers graph. The
+language model uses FP16 linear operands with FP32 accumulation and
+FP32 residuals and readout. For QLoRA the PyTorch reference independently
+quantizes every decoder projection in blocks of 64. Run QLoRA captures
+separately from dense captures. The cache key distinguishes the three
+precision modes and includes the image contents. The thresholds stay
+the same. Keep the unmodified BF16 check for dense jobs.
+
+To exercise text, image, multi-image and multi-question states in one
+split, pass `--images` to `qualify_decider.py prepare` with two epochs.
+The fixture reuses the repository's Qwen OCR images. To include teacher
+labels, first export `testdata/finetune/glide/decider_images_train.jsonl`
+with `--teacher`, then pass both `--images` and `--teacher PATH/teacher.jsonl`
+to the preparation script.
+
 For a strict before/after comparison, prepare identical jobs in separate
 directories, run the two trainer builds, then pass both job paths to
 `qualify_decider.py compare`. This checks every safetensors file byte for
@@ -356,6 +532,16 @@ training loss and increased evaluation loss. Use a larger held-out set
 to assess quality.
 
 ## Experimental NF4 inference
+
+On supported CUDA devices, conversion already runs on the GPU. On GB10 a
+Flash teacher trace spent 33.1 of 34.8 seconds in host/device copy calls.
+The loader now reuses an admitted 8 MiB pinned window for BF16 inputs and
+the packed output. The stream completes before the CPU consumes the result
+or reuses the window. The packed dense loader can use a 32 MiB window.
+Both retain the pageable path if pinned storage is unavailable. The first
+batched 27B QLoRA job spent 66.2 seconds in weight upload, versus 479.0
+seconds on the earlier 96-update run. Cache state and other workloads
+varied, so these observations cannot establish a speedup ratio.
 
 Set `ANTFLY_DECIDER_CUDA_NF4=1` before loading a Decider CUDA session to
 compress decoder projections into host memory. Each 64-weight block stores
