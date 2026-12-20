@@ -89,6 +89,12 @@ test "GLiDE CUDA offloaded NF4 expansion and adapter widening match the host dec
     const encoded = device.backend.offloaded_nf4.get("projection").?.compressed;
     try std.testing.expectEqualSlices(u8, reference.codes, encoded.codes);
     try std.testing.expectEqualSlices(f32, reference.scales, encoded.scales);
+    var staging = try @import("ops/cuda/offloaded_nf4.zig").initStaging(device.backend);
+    defer staging.deinit(device.backend);
+    try std.testing.expectEqual(bytes, try device.backend.insertOffloadedNf4Staged("staged", &weight, &staging));
+    const staged = device.backend.offloaded_nf4.get("staged").?.compressed;
+    try std.testing.expectEqualSlices(u8, reference.codes, staged.codes);
+    try std.testing.expectEqualSlices(f32, reference.scales, staged.scales);
     const uploaded = device.backend.stats.h2d_bytes;
     const compact = try cb.getWeight("projection");
     defer cb.free(compact);

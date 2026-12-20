@@ -7381,9 +7381,14 @@ pub const CudaCompute = struct {
     const NF4 = @import("../../finetune/qlora_nf4.zig");
     const OffloadedWeight = struct { compressed: NF4.NF4Tensor, shape: [2]i64 };
     pub fn insertOffloadedNf4(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !usize {
+        var staging: WeightStaging = .{};
+        return self.insertOffloadedNf4Staged(name, tensor, &staging);
+    }
+
+    pub fn insertOffloadedNf4Staged(self: *CudaCompute, name: []const u8, tensor: *const tensor_mod.Tensor, staging: *WeightStaging) !usize {
         if (tensor.shape.len != 2 or self.offloaded_nf4.contains(name) or self.resident_weights.contains(name)) return error.InvalidShape;
         var compressed = if (tensor.dtype == .bf16 and offloaded_nf4_ops.supportsDevice(&self.ctx.info))
-            try offloaded_nf4_ops.compress(self, tensor)
+            try offloaded_nf4_ops.compress(self, tensor, staging)
         else init: {
             var converted = try weight_source_mod.denseF32View(self.allocator, tensor);
             defer converted.deinit();
@@ -9093,6 +9098,11 @@ pub const CudaCompute = struct {
                 .owned_by_tensor = false,
             });
         }
+        var staging: WeightStaging = if (self.glide.stream_mapped_upload)
+            try WeightStaging.init(self, mapped_weight_upload_chunk_bytes)
+        else
+            .{};
+        defer staging.deinit(self);
         errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         const flag = try backing.borrowRange(flag_offset, @sizeOf(u32));
         const zero: u32 = 0;
@@ -9100,7 +9110,7 @@ pub const CudaCompute = struct {
         try copyFromHostTracked(self, flag, std.mem.asBytes(&zero));
         for (uploads, layout) |upload, part| {
             const raw = try backing.borrowRange(part.src, upload.tensor.data.len);
-            try self.copyGlideUpload(raw, upload.tensor, true);
+            try self.copyGlideUpload(raw, upload.tensor, true, staging.host.bytes());
         }
         for (uploads, layout) |upload, part| {
             const dst = entries.get(upload.key).?.buffer;
@@ -9133,11 +9143,11 @@ pub const CudaCompute = struct {
         return self.insertOwnedWeight(owned_key, tensor, insertGlideWeightFromTensorBorrowedKey);
     }
 
-    fn copyGlideUpload(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, tensor: *const tensor_mod.Tensor, prefetch: bool) !void {
+    fn copyGlideUpload(self: *CudaCompute, destination: buffer_mod.DeviceBuffer, tensor: *const tensor_mod.Tensor, prefetch: bool, staging_bytes: []u8) !void {
         var scan = c_file.MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
         defer scan.deinit();
         if (self.glide.stream_mapped_upload and scan.bytes.len != 0)
-            return copyMappedWeightChunks(self, destination, scan.bytes, true);
+            return copyMappedWeightChunks(self, destination, scan.bytes, true, staging_bytes);
         if (prefetch and scan.bytes.len >= 64 * 1024) scan.populateForRead();
         return copyFromHostTracked(self, destination, tensor.data);
     }
@@ -9152,7 +9162,7 @@ pub const CudaCompute = struct {
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         errdefer if (upload_pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-        try self.copyGlideUpload(device, tensor, false);
+        try self.copyGlideUpload(device, tensor, false, &.{});
         try synchronizeAndDrainDeferredDeviceFrees(self);
         upload_pending = false;
         try self.resident_weights.put(self.allocator, owned_key, .{
@@ -9432,7 +9442,7 @@ pub const CudaCompute = struct {
             }
             c_file.MmapRegion.adviseBytesSequential(bytes);
             const populate = platform.env.getenvBool("ANTFLY_DIFFUSIONGEMMA_CUDA_POPULATE_EXPERT_UPLOAD");
-            try copyMappedWeightChunks(self, compact, bytes, populate);
+            try copyMappedWeightChunks(self, compact, bytes, populate, &.{});
         } else {
             try copyFromHostTracked(self, compact, bytes);
             try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -12491,6 +12501,34 @@ fn getDenseStreamWeight(self: *CudaCompute, name: []const u8) !?*CudaTensor {
     return try streamDenseWeightFromRange(self, name, range);
 }
 
+/// Optional pinned transfer window. If admission or host allocation fails,
+/// the caller retains the original pageable copy and synchronization path.
+pub const WeightStaging = struct {
+    host: buffer_mod.HostBuffer = .{},
+    lease: ?run_memory.AdmissionLease = null,
+
+    pub fn init(cb: *CudaCompute, size: usize) !WeightStaging {
+        var staging: WeightStaging = .{};
+        if (cb.ctx.video_cache_budget.admission) |admission| {
+            staging.lease = admission.controller.tryAcquire(.gpu, admission.limits, .{ .host_scratch_bytes = size }, admission.check_live_memory) catch return .{};
+        }
+        staging.host = buffer_mod.HostBuffer.alloc(&cb.ctx, size) catch |err| {
+            if (staging.lease) |*held| held.release();
+            return switch (err) {
+                error.CudaSymbolMissing, error.CudaHostAllocationFailed => .{},
+                else => err,
+            };
+        };
+        return staging;
+    }
+
+    pub fn deinit(staging: *WeightStaging, cb: *CudaCompute) void {
+        staging.host.freeChecked(&cb.ctx) catch platform.inference_process_supervisor.restartWorker();
+        if (staging.lease) |*held| held.release();
+        staging.* = .{};
+    }
+};
+
 // Bound transient host residency while uploading a large mapped weight. In
 // particular, E4B's gather table is 2.3 GB: one pageable H2D transfer otherwise
 // faults that entire range alongside its full device allocation. Every slice
@@ -12501,19 +12539,21 @@ fn copyMappedWeightFromHostTracked(self: *CudaCompute, device: buffer_mod.Device
     const proven_mapping = if (mapping) |full| c_file.mappedSliceOffset(full, bytes) != null else false;
     if (self.capability_profile != .gemma4 or !self.gemma4.chunked_upload or !proven_mapping or bytes.len <= mapped_weight_upload_chunk_bytes)
         return copyFromHostTracked(self, device, bytes);
-    return copyMappedWeightChunks(self, device, bytes, false);
+    return copyMappedWeightChunks(self, device, bytes, false, &.{});
 }
 
-fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8, populate: bool) !void {
+fn copyMappedWeightChunks(self: *CudaCompute, device: buffer_mod.DeviceBuffer, bytes: []const u8, populate: bool, staging_bytes: []u8) !void {
+    const chunk_size = if (staging_bytes.len > 0) staging_bytes.len else mapped_weight_upload_chunk_bytes;
     var offset: usize = 0;
     while (offset < bytes.len) {
-        const count = @min(mapped_weight_upload_chunk_bytes, bytes.len - offset);
+        const count = @min(chunk_size, bytes.len - offset);
         const slice = bytes[offset..][0..count];
         // Populate only the admitted transfer window. Its CPU pages become
         // reclaimable as soon as the stream finishes this copy.
         if (populate) (c_file.MmapRegion.SequentialRead{ .bytes = slice }).populateForRead();
         const view = buffer_mod.DeviceBuffer{ .ptr = device.ptr + offset, .len = count, .borrowed = true };
-        try copyFromHostTracked(self, view, slice);
+        if (staging_bytes.len != 0) @memcpy(staging_bytes[0..count], slice);
+        try copyFromHostTracked(self, view, if (staging_bytes.len != 0) staging_bytes[0..count] else slice);
         try synchronizeAndDrainDeferredDeviceFrees(self);
         if (self.glide.stream_mapped_upload) {
             try c_file.MmapRegion.releaseMappedPages(slice);

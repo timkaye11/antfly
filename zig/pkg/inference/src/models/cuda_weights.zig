@@ -1022,6 +1022,11 @@ pub fn prepareWithOptions(
     });
     var nf4_count: usize = 0;
     var nf4_bytes: usize = 0;
+    var staging: cuda_compute_mod.WeightStaging = if (glide_nf4)
+        try @import("../ops/cuda/offloaded_nf4.zig").initStaging(cuda_compute)
+    else
+        .{};
+    defer staging.deinit(cuda_compute);
     if (!packed_glide) for (resident_uploads.items) |upload| {
         if (packed_q4_mirrors and cuda_compute.resident_weights.contains(upload.key)) continue;
         if (upload.mmap_bytes) |bytes| {
@@ -1033,7 +1038,7 @@ pub fn prepareWithOptions(
         }
         if (glide_nf4 and isGlideProjectionWeight(upload.key, upload.loaded.tensor.shape.len)) {
             if (upload.loaded.quantized or upload.loaded.quantized_storage != null) return error.UnsupportedGlideCheckpoint;
-            nf4_bytes += try cuda_compute.insertOffloadedNf4(upload.key, &upload.loaded.tensor);
+            nf4_bytes += try cuda_compute.insertOffloadedNf4Staged(upload.key, &upload.loaded.tensor, &staging);
             nf4_count += 1;
         } else if (model_manifest.glide_declared)
             try uploadGlideCudaWeight(cuda_compute, try allocator.dupe(u8, upload.key), upload.loaded, !glide_fp32)
