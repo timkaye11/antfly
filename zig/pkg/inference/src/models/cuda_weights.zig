@@ -914,9 +914,14 @@ pub fn prepareWithOptions(
     // Long 27B prompts alternate 4,096-row FFN tiles with the grouped
     // recurrent and attention activations. Publish the configured maximum
     // to the managed retention quota; shorter requests use its usual limit.
-    const gb10_glide_decoder = model_manifest.glide_midloop and !glide_fp32 and
-        cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
-    cuda_compute.glide.gb10_vision_attention = gb10_glide_decoder and model_manifest.glide_vision;
+    const gb10 = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
+    const gb10_glide_decoder = model_manifest.glide_midloop and !glide_fp32 and gb10;
+    // Decider's bare vision tower uses the same 16 x 72 attention as GLiDE
+    // 27B. The dispatcher and workspace planner still check each image shape.
+    cuda_compute.glide.gb10_vision_attention = gb10 and !glide_fp32 and
+        (model_manifest.decider_joint or (model_manifest.glide_midloop and model_manifest.glide_vision));
+    // BF16 SDPA exceeds the Decider readout gradient tolerance on GB10.
+    cuda_compute.glide.vision_cudnn_default = !model_manifest.decider_joint;
     if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !glide_nf4) {
         cuda_compute.glide.gb10_long_temp_cache = true;
         cuda_compute.runtime_policy.temp_cache_mb = 4096;
