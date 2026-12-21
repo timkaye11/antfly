@@ -282,6 +282,70 @@ attention test skipped. Require a device when running the CUDA suite.
 ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false
 ```
 
+### Readout and decoder adapter replay on GB10
+
+The [replay results](cuda-gb10-decider-replay.json) cover both archived
+training suites. Each run starts from the original parameters, captured
+features and labels. PyTorch autograd computes the gradients. The
+`--match-arithmetic` check follows the trainer's rounding order and
+advances its own weights and moments. Saved step tensors serve only as
+comparison targets. The CUDA trainer and its exports are unchanged.
+
+| Suite | Jobs | Updates | Largest gradient error | Largest weight error |
+|---|---:|---:|---:|---:|
+| Batched and controls | 38 | 1,836 | 0 | 0 |
+| Earlier single-request jobs | 22 | 1,272 | 0 | 0 |
+
+Across all 3,108 updates, the maximum absolute difference in mean loss
+was 6.66e-16. The checks used PyTorch 2.13.0+cu130 on Linux aarch64,
+CPU for readout and CUDA for LoRA and QLoRA. Other devices and PyTorch
+versions can use different reduction orders. Both independent checks
+retain the original tensor tolerances of `atol=2e-5, rtol=2e-4`.
+
+**Readout.** The earlier checker used FP32 log softmax for hard labels.
+The trainer uses FP64 for both hard and soft labels, then rounds the
+logit gradient to FP32. In the first batched 27B update at 0.001, the
+gradient at row 0, column 154 was -1.48e-8 in the old check and -3.90e-9
+in the trainer. AdamW turned that difference into a 0.000316 weight
+error. Correcting the loss made the first gradient exact. Using only
+the three active columns had no effect on that example. The standard
+PyTorch optimizer then first exceeded tolerance at steps 12 and 66 for
+the two rates below. The matched check also reproduces FP32 bias
+correction by repeated squaring and fused multiply-add rounding.
+
+**Adapters.** The native RMSNorm graph multiplies the input by itself.
+Autograd accumulates two rounded gradient contributions for `x * x`.
+Using `x.square()` gives the same forward values but a different
+backward order. Changing this operation made the first Flash LoRA
+gradient exact. The matched optimizer uses FP64 configuration and
+moment calculations with FP32 state, bias corrections and updates.
+Simply selecting PyTorch's fused AdamW still failed the Flash LoRA
+and QLoRA comparisons at steps 36 and 25, respectively.
+
+**Publisher features.** Matched replay isolates the trainable layers.
+For the raw-prompt checks below we also ran the same PyTorch tail at
+the same pre-update weights on two sets of features from the publisher
+graph. The first set uses BF16. The second uses FP16 projection operands
+with FP32 outputs and residuals. The table gives the largest relative
+L2 difference among the last batch's trainable gradients. Each column
+uses the first named reference in its denominator.
+
+| Job | BF16 vs native | BF16 vs matched Torch | Matched Torch vs native |
+|---|---:|---:|---:|
+| 27B joint readout | 11.37% | 11.39% | 0.046% |
+| 27B joint LoRA | 14.79% | 14.91% | 0.120% |
+| Flash routing LoRA, 0.001 | 10.25% | 8.83% | 1.33% |
+| 27B routing readout, 0.001 | 11.98% | 12.15% | 0.233% |
+
+On the image jobs, we also held the gradient of the loss with respect
+to the logits fixed. This isolates the derivative of the trainable
+layers from shifts in the model probabilities. Using the logit gradient
+recomputed on native features reduced the matched Torch discrepancy
+from 11.90% to 1.06% for Flash mixed-label readout. On 27B with ordered
+attention it fell from 5.40% to 1.52% for LoRA and from 5.54% to 2.14%
+for QLoRA. These diagnostic comparisons leave the full raw-prompt
+checks and their 5% gradient limit in place.
+
 ### Batched training checks on one GB10
 
 The [per-job measurements](cuda-gb10-decider-parity.json) distinguish
@@ -290,7 +354,8 @@ trajectory. These fixtures check implementation behavior on one shared
 GB10. Use separate validation data to tune a production routing task.
 
 Across all 38 jobs, including controls and attention reruns, the local
-checks passed all 1,836 updates. Independent replay passed 29 jobs.
+checks passed all 1,836 updates. Standard PyTorch AdamW replay passed
+29 jobs. The matched replay above passed all 38.
 The dedicated CUDA text suite passed 17/17 on each checkpoint. On the
 679-token serving fixture, both one and three chunks preserved every
 winner. The largest absolute probability difference was 0.006619 on
@@ -309,9 +374,12 @@ tensor tolerances of `atol=2e-5, rtol=2e-4`.
 | Flash | Readout | Pass | Pass |
 | Flash | LoRA | Step 62 | Pass |
 | Flash | QLoRA | Step 28 | Pass |
-| 27B | Readout | Step 1 | Step 1 |
+| 27B | Readout | Step 12 | Step 66 |
 | 27B | LoRA | Step 37 | Pass |
 | 27B | QLoRA | Step 47 | Pass |
+
+The readout row includes the corrected FP64 loss. The original JSON
+retains the earlier FP32 loss results for comparison.
 
 The raw BF16 publisher check passed 3/12 dense text jobs. The worst
 last-batch gradient relative L2 error was 14.79%. The separate FP16
@@ -778,15 +846,43 @@ launches ranged from 1.14 to 52.45 seconds across the profiles. These
 measurements support the reduction in allocations. They cannot establish
 a repeatable speedup on a dedicated GPU.
 
+#### Mixed-image timing repeats
+
+The [replay report](cuda-gb10-decider-replay.json) also records repeat
+timings on the same workload. The first series used both cache orders.
+27B took 78.11 and 79.83 s uncached, and 77.72 and 78.62 s with 2 GiB.
+Some trials shared the device, including two Flash timings that overlapped
+other replay work. We excluded that series from the isolated comparison.
+
+The repeat used a fresh process for each measurement. With
+`--nvml-device 0`, `measurement.json` now reports `nvml_shared_samples`,
+the number of trainer memory samples with another compute context on
+that device. This covers the whole process at 50 ms intervals and
+cannot rule out activity between samples. Times cover only the three
+synchronized updates including trajectory capture. Memory is the peak
+sampled for the trainer process.
+
+Flash ran uncached, cached, cached, uncached. None of the 2,120 samples
+detected another compute process. With a 1 GiB budget, the update times
+were 12.41 and 12.48 s, versus 14.03 and 14.23 s uncached. Mean time
+fell 11.9% and peak memory rose from 11.24 to 11.39 GiB. All six files,
+losses and metrics were unchanged.
+
+The isolated 27B repeat could not start. Available memory on the shared
+host fell to 42 GiB, below the 53.69 GiB peak observed in the first
+series. Keep the default cache budget at zero. The Flash result supports
+trying 1 GiB on similar repeated-image workloads with enough headroom.
+
 ### Remaining single-GPU training work
 
-1. Repeat the mixed-image timings on an idle GPU before recommending
+1. Repeat the 27B mixed-image timings on an idle GPU before recommending
    a nonzero default cache budget. Preserve the FP32 and BF16 controls.
 2. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
-3. Trace the remaining readout and decoder adapter discrepancies in the
-   earlier training results separately from vision LoRA.
+3. Trace the remaining image feature and logit differences on the final
+   two-photo request, especially the Flash mixed-label example. Retain
+   both the raw BF16 and matched precision gradient checks.
 
 ### Earlier single-request training results
 
@@ -798,7 +894,8 @@ quality for a particular routing task.
 Across the 22 jobs, PyTorch reproduced all 1,272 local updates at native
 weights. The maximum absolute errors were 3.82e-6 for gradients, 7.46e-9
 for updated weights and 3.18e-7 for step loss. Independent trajectories
-passed in 15 of the 22 jobs. The separate raw-prompt check passed in
+with standard AdamW passed in 15 of the 22 jobs. The matched arithmetic
+check above passed all 22. The separate raw-prompt check passed in
 3 of 15 dense jobs. All 15 agreed on every final winner. The gradient
 gate failed in 11 jobs, with a worst relative L2 error of 23.37% for
 27B LoRA at 48 updates. Using identical features brought the worst
@@ -906,6 +1003,9 @@ Use PyTorch and safetensors to replay the updates from the captured features.
 # Run the check that matches the completed job
 python3 scripts/glide/check_readout_training.py "$R/readout-job.json"
 python3 scripts/glide/check_adapter_training.py "$R/job.json" --device cuda
+# Replay with native rounding, still advancing independent optimizer state
+python3 scripts/glide/check_readout_training.py "$R/readout-job.json" --match-arithmetic
+python3 scripts/glide/check_adapter_training.py "$R/job.json" --device cuda --match-arithmetic
 # Check adapter gradients on CPU at each native step and isolate AdamW arithmetic
 python3 scripts/glide/check_adapter_training.py "$R/job.json" --local-replay
 ```
@@ -969,6 +1069,20 @@ quantizes every decoder projection in blocks of 64. Run QLoRA captures
 separately from dense captures. The cache key distinguishes the three
 precision modes and includes the image contents. The thresholds stay
 the same. Keep the unmodified BF16 check for dense jobs.
+
+To isolate backbone precision, pass the directory containing the matched
+capture to the BF16 check. The directories may coincide because the keys
+include precision. This prints the comparison even when the BF16 gate
+fails and retains the nonzero exit status on failure.
+
+```sh
+python3 "$S/check_decider_publisher.py" check "$R" "$job" --matched-reference "$R"
+```
+
+`matched_seed_relative_l2` compares the final batch's logit gradients.
+`matched_fixed_seed_gradient_relative_l2` measures the weight gradient
+error with the same logit gradient applied to the matched Torch tail.
+For QLoRA these diagnostics are available with `--precision matched`.
 
 To exercise text, image, multi-image and multi-question states in one
 split, pass `--images` to `qualify_decider.py prepare` with two epochs.
