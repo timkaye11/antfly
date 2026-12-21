@@ -142,6 +142,25 @@ to the batch loss with zero vision gradient. Optimizer moments still
 advance. Long states can require substantial memory for saved activations
 and quadratic attention matrices. Start with small images and batches.
 
+#### Evaluate the adapter with inference precision
+
+Set `"vision_eval": "inference"` on a Decider vision LoRA job to run
+the held-out states through the CUDA inference forward. This changes
+`initial_eval`, `final_eval` and, when captured, `eval_logits.safetensors`.
+The training split, optimizer and gradient arithmetic stay in FP32.
+The default `"training"` retains the FP32 validation reference. The
+report records the choice in `vision_eval`.
+
+Inference evaluation constructs the effective projections on the GPU,
+rounds them to BF16, and presents them to the vision tower in the
+checkpoint loader's storage type. Only the selected projections need
+additional weight storage. The original weights stay resident and
+unchanged. The tower borrows the replacements for the validation pass
+and checks that it used every selected projection. The held-out states
+use complete requests, including text-only and multi-image inputs.
+Check the exported adapter again after merging. The validation forward
+does not exercise checkpoint serialization or loading.
+
 #### Reuse FP32 activations
 
 For Decider vision LoRA, set `"vision_cache_mib": 1024` in the job to
@@ -150,8 +169,10 @@ default is zero. The budget excludes model weights, ordinary training
 buffers, attention workspaces and allocator overhead. Leave headroom for
 those when selecting a budget.
 The trainer requests exact-size temporary buffer reuse so that a small
-saved activation cannot retain a large projection workspace. Explicit
-CUDA temporary cache settings take precedence.
+saved activation cannot retain a large projection workspace. When a new
+size would exceed the idle pool's limits, the allocator evicts the least
+recently used idle buffers first. Explicit CUDA temporary cache settings
+take precedence.
 
 The trainer saves each training image's features immediately before
 the first adapted encoder block or merger. It verifies the prepared
@@ -672,8 +693,18 @@ example is outside the 2,048 test decisions.
 Repeating the Flash reload with `ANTFLY_GLIDE_CUDA_FP32=1` put that
 probability at 0.500849 and preserved all 16 winners. Maximum probability
 error fell to 0.00198. This shows sensitivity to the inference precision
-path. The FP32 control uses more memory and leaves the failure on the
-default path unresolved.
+path. The FP32 control uses more memory. It does not change the original
+cross-precision failure.
+
+With `vision_eval=inference`, the held-out pass and fresh default CUDA
+reload both gave the sixth decision a match probability of 0.49709849.
+All 16 winners agreed. The maximum absolute probability difference was
+1.11e-16. Both scored 14/16, so this corrects the validation estimate
+without improving the decision. All 22 training files matched the original
+run byte for byte. A second Flash job adapting all six projection types
+also passed the reload check with zero probability error.
+On 27B, the four decisions on two validation photos matched a fresh
+merge exactly. All five training files were unchanged.
 
 #### Mixed-image activation cache
 
@@ -696,17 +727,61 @@ These timings include trajectory capture during the three updates.
 Peaks are per-process NVML samples at 50 ms intervals across the
 whole job. In the repeat, another compute process was present in all
 35 samples taken every five seconds during the two update windows.
-The repeat also matched the initial uncached capture exactly. The 2 GiB
-cache added 36% and 19% to 27B update time on this workload. Keep
-`vision_cache_mib` at its default of zero for similar batches pending
-isolated profiling. The gains on small repeated tiles do not generalize
-to these requests.
+The repeat also matched the initial uncached capture exactly. The
+original 2 GiB cache added 36% and 19% to 27B update time.
+
+#### Temporary buffer reuse on mixed images
+
+The [follow-up measurements](cuda-gb10-decider-mixed.json) isolate
+allocation behavior from the training arithmetic. The previous pool
+kept idle buffers for old shapes even when full. Exact matching then
+forced repeated allocations for each new request geometry. The trainer
+now evicts the oldest idle entries under the same count and byte limits.
+We also tested a separate prototype that widened large 27B projections
+into a common 340 MiB buffer size.
+
+The Nsight Systems profiles below count host CUDA API calls over the
+whole process. All four use a 1 GiB temporary pool with 2,048 entries
+and exact-size matching. The first control disables activation retention.
+The other three use the same 2 GiB activation budget.
+
+To reproduce the original control without retention, run the mixed
+uncached job below with the trainer from `71daaaba45` and set
+`ANTFLY_INFERENCE_CUDA_TEMP_STABLE_REUSE=1` and
+`ANTFLY_INFERENCE_CUDA_TEMP_MAX_BUFFERS=2048`. Profile each fresh job
+with `nsys profile --trace=cuda --sample=none --cpuctxsw=none --export=sqlite`.
+Use the default allocator settings for unprofiled timings.
+
+| 27B schedule | Device allocations | Stream synchronizations | Peak CUDA ledger | Update window |
+|---|---:|---:|---:|---:|
+| Original, no retention | 21,409 | 4,890 | 51.95 GiB | 156.62 s |
+| Original, retained | 20,609 | 4,803 | 53.79 GiB | 125.85 s |
+| Evict oldest idle buffers | 8,284 | 3,339 | 53.45 GiB | 119.07 s |
+| Rejected common-size prototype | 4,011 | 2,877 | 53.14 GiB | 171.76 s |
+
+Each retained profile had 58,730 driver kernel launches. Eviction cut
+allocations by 59.8% and reduced peak CUDA ledger usage by 340 MiB
+relative to the original retained profile. The common-size prototype
+reduced allocations further but ran slower in both comparisons. It is
+excluded from the trainer.
+
+Without profiling, 27B took 97.65 s uncached, 84.04 s with eviction
+and retention, and 144.62 s with the common-size prototype. Peak
+sampled memory was 53.43, 53.68 and 53.39 GiB respectively. Flash took
+30.55 s uncached and 30.78 s with eviction and a 1 GiB cache. All mixed
+performance runs matched the original six files, losses and metrics exactly.
+
+Other processes shared the GPU in every update window. The separate
+27B inference evaluation job took 200.91 s for the same training
+updates under varying load. Host time in kernel
+launches ranged from 1.14 to 52.45 seconds across the profiles. These
+measurements support the reduction in allocations. They cannot establish
+a repeatable speedup on a dedicated GPU.
 
 ### Remaining single-GPU training work
 
-1. Profile the 27B mixed-image slowdown on an idle GPU. Compare exact-size
-   temporary reuse with and without activation retention at the same
-   memory ceiling. Preserve the FP32 and BF16 controls.
+1. Repeat the mixed-image timings on an idle GPU before recommending
+   a nonzero default cache budget. Preserve the FP32 and BF16 controls.
 2. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
@@ -992,6 +1067,38 @@ safetensors files, losses and metrics against the uncached control.
 python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN/plain" --trainer "$TRAIN" --mixed --cache-mib 0 --nvml-device 0
 python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN/cached" --trainer "$TRAIN" --mixed --cache-mib "$BUDGET" --nvml-device 0 --reference-run "$RUN/plain/run"
 ```
+
+For a deployment comparison, use a fresh directory and the completed
+FP32 training run as a control. The training check compares the factors,
+every update, final adapter and training metrics. The separate reload
+check compares validation logits with the actual merged model.
+
+```sh
+python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN/preview" --trainer "$TRAIN" --cache-mib "$BUDGET" --vision-eval inference --training-control "$RUN/run"
+python3 "$S/qualify_decider.py" reload "$RUN/preview/job.json" --trainer "$TRAIN" --merge "$MERGE"
+```
+
+#### Check labeled routing data
+
+Use a fresh joint JSONL split with a gold `target` for each question.
+Keep the original traffic frequencies. The checker rejects identical
+image bytes and normalized text-only states shared with the training,
+evaluation or supplied calibration splits. Check for near-duplicates,
+related requests and label quality separately.
+
+```sh
+"$TRAIN" --teacher "$MODEL" "$HELD_OUT" "$R/route-base"
+"$TRAIN" --teacher "$MERGED_MODEL" "$HELD_OUT" "$R/route-merged"
+python3 "$S/qualify_decider.py" routing "$JOB" "$HELD_OUT" \
+  "$R/route-base/teacher.jsonl" "$R/route-merged/teacher.jsonl" --exclude "$CALIBRATION"
+```
+
+The report counts corrected and regressed decisions, top-1 accuracy,
+NLL with a 1e-15 probability floor, the multiclass Brier score and
+ten-bin top-1 ECE. Here the Brier score sums squared errors across all
+options and ECE bins the winning probability. On binary choices this
+Brier score is twice the single-event score in the photo benchmark.
+Use repeated `--exclude` flags for additional development sets.
 
 #### HTTP checks
 
