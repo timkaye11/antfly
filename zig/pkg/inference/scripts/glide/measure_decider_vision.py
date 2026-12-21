@@ -17,6 +17,7 @@
 """Generate balanced image-only Decider fixtures and measure one CUDA job per process."""
 
 import argparse
+import filecmp
 import json
 import os
 import re
@@ -40,11 +41,15 @@ def tile(path, side, pair, label):
     image.save(path)
 
 
-def prepare(model, directory, side, learning):
+def prepare(model, directory, side, learning, *, cache_mib=0, timed=False):
     if not 256 <= side <= 1280 or side % 32:
         raise ValueError("Expected a multiple of 32 from 256 through 1280")
     if learning and side != 256:
         raise ValueError("The learning fixture uses 256-pixel tiles")
+    if timed and not learning:
+        raise ValueError("Use --timed with --learning to disable trajectory capture")
+    if not 0 <= cache_mib < 2**32:
+        raise ValueError("Invalid activation cache budget")
     directory = directory.resolve()
     directory.mkdir(parents=True)
     for split, first, count in [("train", 0, 8), ("eval", 4, 12)]:
@@ -75,15 +80,56 @@ def prepare(model, directory, side, learning):
         "rank": 8,
         "alpha": 16,
         "learning_rate": 0.001,
-        "capture_trajectory": learning,
+        "capture_trajectory": learning and not timed,
         "epochs": 3 if learning else 1,
     }
+    if cache_mib:
+        job["vision_cache_mib"] = cache_mib
     path = directory / "job.json"
     path.write_text(json.dumps(job, indent=2))
     return path
 
 
-def measure(trainer, job, device=None):
+def compare_fp32(run, reference, capture=True):
+    """Require identical optimizer states and outputs across FP32 schedules."""
+    current, control = [
+        json.loads((path / "report.json").read_text()) for path in (run, reference)
+    ]
+    if reference.samefile(run) or control.get("vision_cache_mib", 0):
+        raise ValueError("Expected a separate uncached reference run")
+    if control.get("projection_math") != "f32" or control.get("target") != "vision":
+        raise ValueError("Expected an FP32 vision reference")
+    for field in (
+        "projection_math",
+        "target",
+        "target_weights",
+        "rank",
+        "alpha",
+        "updates",
+        "step_nll",
+        "initial_train",
+        "final_train",
+        "initial_eval",
+        "final_eval",
+    ):
+        if current[field] != control[field]:
+            raise ValueError(f"FP32 mismatch in {field}")
+    if not current["updates"] or len(current["step_nll"]) != current["updates"]:
+        raise ValueError("Incomplete FP32 training report")
+    names = ["adapter_model.safetensors"]
+    if capture:
+        names.extend(["eval_logits.safetensors", "initial.safetensors"])
+        names.extend(f"step-{i}.safetensors" for i in range(1, current["updates"] + 1))
+    for directory in (run, reference):
+        if {path.name for path in directory.glob("*.safetensors")} != set(names):
+            raise ValueError("Unexpected or incomplete FP32 trajectory")
+    for name in names:
+        if not filecmp.cmp(run / name, reference / name, shallow=False):
+            raise ValueError(f"FP32 mismatch in {name}")
+    return len(names)
+
+
+def measure(trainer, job, device=None, *, reference=None):
     """Record the CUDA allocation ledger and optionally sample the trainer PID via NVML."""
     if device is not None:
         import pynvml as nvml
@@ -122,12 +168,34 @@ def measure(trainer, job, device=None):
     if len(matches) != 1:
         raise ValueError("Expected one training window")
     updates, elapsed, allocated = map(int, matches[0])
-    report = json.loads(
-        (Path(json.loads(job.read_text())["output_dir"]) / "report.json").read_text()
-    )
+    config = json.loads(job.read_text())
+    run = Path(config["output_dir"])
+    report = json.loads((run / "report.json").read_text())
     if updates != report["updates"] or min(allocated, elapsed, updates) <= 0:
         raise ValueError("Invalid training measurement")
     result = dict(updates=updates, elapsed_ns=elapsed, cuda_peak_bytes=allocated)
+    budget = config.get("vision_cache_mib", 0)
+    if (
+        report.get("vision_cache_mib", 0) != budget
+        or not 0 <= report.get("vision_cache_peak_bytes", 0) <= budget * 2**20
+    ):
+        raise ValueError("Invalid activation cache measurement")
+    if budget:
+        result.update(
+            {
+                key: report[key]
+                for key in (
+                    "vision_cache_mib",
+                    "vision_cache_peak_bytes",
+                    "vision_prefix_hits",
+                    "decoder_blocks_saved",
+                )
+            }
+        )
+    if reference is not None:
+        result["identical_files"] = compare_fp32(
+            run, reference, config["capture_trajectory"]
+        )
     if device is not None:
         if not peak:
             raise ValueError(
@@ -143,6 +211,19 @@ if __name__ == "__main__":
     parser.add_argument("model", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--trainer", type=Path, required=True)
+    parser.add_argument(
+        "--cache-mib", type=int, default=0, help="Extra FP32 activation payload per GPU"
+    )
+    parser.add_argument(
+        "--timed",
+        action="store_true",
+        help="Disable trajectory capture for learning timings",
+    )
+    parser.add_argument(
+        "--reference-run",
+        type=Path,
+        help="Compare with an uncached run with the same capture setting",
+    )
     parser.add_argument("--nvml-device", type=int, help="Physical GPU index to sample")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--side", type=int, default=256)
@@ -152,5 +233,21 @@ if __name__ == "__main__":
         help="Train on eight tiles and evaluate twelve unseen tiles",
     )
     args = parser.parse_args()
-    job = prepare(args.model, args.output.resolve(), args.side, args.learning)
-    print(json.dumps(measure(args.trainer.resolve(), job, args.nvml_device)))
+    job = prepare(
+        args.model,
+        args.output.resolve(),
+        args.side,
+        args.learning,
+        cache_mib=args.cache_mib,
+        timed=args.timed,
+    )
+    print(
+        json.dumps(
+            measure(
+                args.trainer.resolve(),
+                job,
+                args.nvml_device,
+                reference=args.reference_run,
+            )
+        )
+    )

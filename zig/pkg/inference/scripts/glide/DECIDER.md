@@ -142,6 +142,34 @@ to the batch loss with zero vision gradient. Optimizer moments still
 advance. Long states can require substantial memory for saved activations
 and quadratic attention matrices. Start with small images and batches.
 
+#### Reuse FP32 activations
+
+For Decider vision LoRA, set `"vision_cache_mib": 1024` in the job to
+allow up to 1 GiB of additional FP32 activation payload per GPU. The
+default is zero. The budget excludes model weights, ordinary training
+buffers, attention workspaces and allocator overhead. Leave headroom for
+those when selecting a budget.
+The trainer requests exact-size temporary buffer reuse so that a small
+saved activation cannot retain a large projection workspace. Explicit
+CUDA temporary cache settings take precedence.
+
+The trainer saves each training image's features immediately before
+the first adapted encoder block or merger. It verifies the prepared
+input digest on every visit. Any change to the input fails the job.
+Adapting all encoder blocks disables this reuse. Evaluation images
+never enter the cache.
+
+For each image-bearing training state, the trainer uses remaining space
+to retain a suffix of decoder blocks. It keeps the raw mixer projections,
+the residual after the mixer and the two projections before the gated
+activation. Backward releases them in reverse order. Earlier blocks
+recompute as usual. No decoder activations survive an optimizer update.
+
+The report gives the peak retained payload in `vision_cache_peak_bytes`,
+the number of reused image prefixes in `vision_prefix_hits` and the total
+number of retained decoder block visits in `decoder_blocks_saved`.
+The counters include initial and final scoring of the training split.
+
 ### Teacher export
 
 To generate soft labels, run the teacher first. The input may omit all labels.
@@ -457,6 +485,53 @@ implementation took 7.53 seconds for the 12 updates and the FP32 run took
 37.26 seconds. Both include trajectory capture. The machine was shared,
 so these times describe the measured runs only.
 
+#### Cached FP32 qualification
+
+The [activation cache measurements](cuda-gb10-decider-vision-cache.json)
+use the same learning fixture. The table covers twelve optimizer updates
+with trajectory capture disabled. Synchronization excludes model loading,
+initial evaluation and final scoring. The memory columns are per-process
+NVML peaks over the whole job. Each row is a pair of runs on a shared
+GB10. Other processes can affect timing.
+
+| Model | Cache budget | Uncached | Cached | Throughput gain | Uncached peak | Cached peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Flash | 1024 MiB | 22.78 s | 15.10 s | 1.51× | 10.47 GiB | 10.11 GiB |
+| 27B | 2048 MiB | 136.02 s | 102.95 s | 1.32× | 52.77 GiB | 52.60 GiB |
+
+A repeat using the final executable for both Flash runs took 23.14 s
+uncached and 15.09 s cached (1.53×). The adapter matched both earlier
+exports. Memory savings depend on the workload. On the multi-image 27B
+OCR fixture with capture enabled, the peak rose from 54.29 GiB in the
+earlier uncached run to 54.84 GiB with caching.
+
+Across the six FP32 fixtures described above, all 57 tensor files from
+the 39 updates matched the original runs byte for byte. Step losses
+and train and evaluation metrics were identical. The independent
+PyTorch comparisons above therefore apply to the cached gradients too.
+
+In the captured learning runs, Flash retained 613 MiB and 27B retained
+2037 MiB. Both recorded 32 image prefix hits. A separate 64 MiB Flash OCR
+run kept only two decoder block visits, exercised replay on the remaining
+blocks and reproduced all nine files. Adapting the first encoder block
+produced zero image prefix hits as expected.
+
+An earlier cache prototype let the allocator reuse oversized workspaces
+for long-lived activations. It matched the learning trajectories but
+reached 14.15 GiB on Flash and 79.06 GiB on 27B. Exact-size reuse avoids
+this problem. Peak memory still depends on temporary allocations and
+request shapes. Treat the configured budget as extra activation capacity.
+
+Nsight Systems attributed 87.4% of GPU kernel time in a short uncached
+Flash run to FP32 matrix multiplication and widening compact weights.
+Two discarded schedules split activations and incoming gradients into
+two or three rounded BF16 terms, multiplying each by the original BF16
+matrix and accumulating in FP32. Both passed the Flash OCR comparison
+against the uncached trainer. On the tile task the maximum relative L2
+differences in gradients reached 306% and 255% across the independently
+trained trajectories. This comparison includes optimizer drift. The
+shipped implementation keeps the existing FP32 products.
+
 #### Earlier mixed-precision controls
 
 The [earlier vision measurements](cuda-gb10-decider-vision.json) cover the last
@@ -530,8 +605,9 @@ received nonzero B-factor gradients at both updates.
 
 1. Check merged models on a larger independent set of real routing and
    image decisions, including hard negatives and calibration.
-2. Evaluate faster projection schedules against the FP32 training
-   trajectory and retain the separate BF16 publisher comparison.
+2. Measure the cache on long mixed-image batches. Check any further
+   projection optimizations against the frozen FP32 trajectories and
+   retain the separate BF16 publisher comparison.
 3. Trace the remaining readout and decoder adapter discrepancies in the
    earlier training results separately from vision LoRA.
 
@@ -757,6 +833,19 @@ for side in 256 512 1024 1280
 do
   python3 "$S/measure_decider_vision.py" "$FLASH" "$R/size-$side" --trainer "$TRAIN" --side "$side" --nvml-device 0
 done
+```
+
+To check exact replay, compare a cached run with the uncached learning
+run above. The checker requires identical per-step losses, metrics and
+bytes for the initial factors, every gradient and update file, held-out
+logits and exported adapter. For timing, use `--timed` on both runs.
+That disables trajectory capture and compares losses, metrics and the
+exported adapter. Use fresh output directories for each command.
+
+```sh
+python3 "$S/measure_decider_vision.py" "$FLASH" "$R/cached" --trainer "$TRAIN" --learning --cache-mib 1024 --nvml-device 0 --reference-run "$R/learn/run"
+python3 "$S/measure_decider_vision.py" "$FLASH" "$R/timed" --trainer "$TRAIN" --learning --timed --nvml-device 0
+python3 "$S/measure_decider_vision.py" "$FLASH" "$R/timed-cached" --trainer "$TRAIN" --learning --timed --cache-mib 1024 --nvml-device 0 --reference-run "$R/timed/run"
 ```
 
 The reload check uses a temporary checkpoint. For HTTP checks, set

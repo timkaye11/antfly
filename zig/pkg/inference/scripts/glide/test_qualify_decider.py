@@ -82,6 +82,23 @@ class QualificationTest(unittest.TestCase):
         from measure_decider_vision import prepare
 
         job = json.loads(prepare(self.root, self.root / "tiles", 256, True).read_text())
+        self.assertTrue(job["capture_trajectory"])
+        self.assertNotIn("vision_cache_mib", job)
+        timed = json.loads(
+            prepare(
+                self.root, self.root / "timed", 256, True, cache_mib=512, timed=True
+            ).read_text()
+        )
+        self.assertFalse(timed["capture_trajectory"])
+        self.assertEqual(timed["vision_cache_mib"], 512)
+        for field in ("rank", "alpha", "batch_size", "learning_rate", "epochs"):
+            self.assertEqual(job[field], timed[field])
+        for split in ("train_file", "eval_file"):
+            self.assertEqual(
+                Path(job[split]).read_bytes(), Path(timed[split]).read_bytes()
+            )
+        with self.assertRaises(ValueError):
+            prepare(self.root, self.root / "bad", 256, False, timed=True)
         paths = set()
         for split, count in (("train", 8), ("eval", 12)):
             path = Path(job[split + "_file"])
@@ -97,6 +114,43 @@ class QualificationTest(unittest.TestCase):
         self.assertEqual(len(paths), 20)
         with self.assertRaises(ValueError):
             prepare(self.root, self.root / "bad", 257, False)
+
+    def test_cache_comparison_requires_complete_identical_fp32_states(self):
+        from measure_decider_vision import compare_fp32
+
+        run = self.root / "run"
+        ref = self.root / "reference"
+        report = dict(
+            projection_math="f32",
+            target="vision",
+            target_weights=["w"],
+            rank=2,
+            alpha=4,
+            updates=1,
+            step_nll=[0.5],
+            initial_train={},
+            final_train={},
+            initial_eval={},
+            final_eval={},
+        )
+        for path in (ref, run):
+            path.mkdir()
+            (path / "report.json").write_text(json.dumps(report))
+            (path / "adapter_model.safetensors").write_bytes(b"adapter")
+        self.assertEqual(compare_fp32(run, ref, capture=False), 1)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            compare_fp32(run, ref)
+        for path in (ref, run):
+            for name in ("initial", "eval_logits", "step-1"):
+                (path / (name + ".safetensors")).write_bytes(b"abc")
+        self.assertEqual(compare_fp32(run, ref), 4)
+        (run / "step-1.safetensors").write_bytes(b"xyz")
+        with self.assertRaisesRegex(ValueError, "step-1"):
+            compare_fp32(run, ref)
+        report["step_nll"][0] += 1e-10
+        (run / "report.json").write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, "step_nll"):
+            compare_fp32(run, ref)
 
     def test_memory_profile_keeps_cuda_ledger_and_process_peak_separate(self):
         from unittest.mock import MagicMock
