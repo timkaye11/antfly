@@ -859,7 +859,7 @@ pub fn prepareWithOptions(
             const qualified_warp = cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
             const requested_sm89 = cuda_compute.ctx.info.compute_major == 8 and cuda_compute.ctx.info.compute_minor == 9 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_F16_WARP_DECODE");
             if (qualified_warp and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_TEMP_LRU", true)) {
-                cuda_compute.gemma4.temp_lru = true;
+                cuda_compute.temp_lru = true;
                 cuda_compute.configureBoundedTemporaryReuse();
             }
 

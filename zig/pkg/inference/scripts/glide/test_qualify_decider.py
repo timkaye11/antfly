@@ -37,13 +37,16 @@ class QualificationTest(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.root = Path(home.name)
 
-    def prepare(self, teacher=None, rate=None, images=False, vision=False):
+    def prepare(
+        self, teacher=None, rate=None, images=False, vision=False, vision_eval=None
+    ):
         args = Namespace(
             model=self.root,
             output=self.root / "job",
             teacher=teacher,
             images=images,
             vision=vision,
+            vision_eval=vision_eval,
             feature_batch_rows=None,
             method="lora",
             epochs=2,
@@ -53,6 +56,14 @@ class QualificationTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             qual.prepare(args)
         return json.loads((args.output / "job.json").read_text())
+
+    def test_inference_validation_requires_vision(self):
+        with self.assertRaisesRegex(ValueError, "requires --vision"):
+            self.prepare(vision_eval="inference")
+        job = self.prepare(images=True, vision=True, vision_eval="inference")
+        self.assertEqual(job["vision_eval"], "inference")
+        with self.assertRaisesRegex(ValueError, "mode differs"):
+            list(qual.expected_decisions(job, {"vision_eval": "training"}))
 
     def test_routing_splits_and_fresh_output(self):
         job = self.prepare()
@@ -116,7 +127,7 @@ class QualificationTest(unittest.TestCase):
             prepare(self.root, self.root / "bad", 257, False)
 
     def test_cache_comparison_requires_complete_identical_fp32_states(self):
-        from measure_decider_vision import compare_fp32
+        from measure_decider_vision import compare_eval_modes, compare_fp32
 
         run = self.root / "run"
         ref = self.root / "reference"
@@ -144,7 +155,19 @@ class QualificationTest(unittest.TestCase):
             for name in ("initial", "eval_logits", "step-1"):
                 (path / (name + ".safetensors")).write_bytes(b"abc")
         self.assertEqual(compare_fp32(run, ref), 4)
+        with self.assertRaisesRegex(ValueError, "Expected inference"):
+            compare_eval_modes(run, ref)
+        inference = dict(report, vision_eval="inference", final_eval={"correct": 1})
+        (run / "report.json").write_text(json.dumps(inference))
+        (run / "eval_logits.safetensors").write_bytes(b"def")
+        self.assertEqual(compare_eval_modes(run, ref), 3)
+        with self.assertRaisesRegex(ValueError, "evaluation modes"):
+            compare_fp32(run, ref)
         (run / "step-1.safetensors").write_bytes(b"xyz")
+        with self.assertRaisesRegex(ValueError, "step-1"):
+            compare_eval_modes(run, ref)
+        (run / "report.json").write_text(json.dumps(report))
+        (run / "eval_logits.safetensors").write_bytes(b"abc")
         with self.assertRaisesRegex(ValueError, "step-1"):
             compare_fp32(run, ref)
         report["step_nll"][0] += 1e-10
@@ -479,6 +502,60 @@ class QualificationTest(unittest.TestCase):
         (self.root / "after/step-1.safetensors").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "step-1"):
             qual.compare(args)
+
+    def test_routing_preserves_class_frequencies_and_tracks_regressions(self):
+        path = self.root / "decisions.jsonl"
+        questions = [
+            dict(instruction="Choose", target=i, options=["a", "b", "c"])
+            for i in (0, 0, 2)
+        ]
+        path.write_text(json.dumps(dict(text="held out", questions=questions)))
+
+        def scores(order):
+            return [
+                dict(
+                    text="held out",
+                    questions=[
+                        dict(
+                            q,
+                            kind="choice",
+                            teacher_probs=[
+                                0.8 if i == winner else 0.1 for i in range(3)
+                            ],
+                        )
+                        for q, winner in zip(questions, order, strict=True)
+                    ],
+                )
+            ]
+
+        exports = [scores([0, 0, 0]), scores([1, 0, 2])]
+        metrics = qual.routing_metrics(path, exports, [])
+        self.assertEqual(metrics["paired"], dict(corrected=1, regressed=1))
+        self.assertEqual(metrics["base"]["correct"], 2)
+        self.assertAlmostEqual(metrics["base"]["top1_ece"], 0.8 - 2 / 3)
+        self.assertAlmostEqual(
+            metrics["base"]["multiclass_brier"], (2 * 0.06 + 1.46) / 3
+        )
+        self.assertAlmostEqual(metrics["base"]["nll"], -math.log(0.8**2 * 0.1) / 3)
+        other = self.root / "train.jsonl"
+        other.write_text(json.dumps(dict(text=" HELD   out ")))
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            qual.routing_metrics(path, exports, [other])
+        del questions[0]["target"]
+        path.write_text(json.dumps(dict(text="held out", questions=questions)))
+        with self.assertRaisesRegex(ValueError, "hard target"):
+            qual.routing_metrics(path, [scores([0, 0, 0])] * 2, [])
+
+    def test_routing_rejects_renamed_image_even_with_new_text(self):
+        splits = []
+        for stem in ["train", "test"]:
+            image = self.root / (stem + ".jpg")
+            image.write_bytes(b"same bytes")
+            path = self.root / (stem + ".jsonl")
+            path.write_text(json.dumps(dict(text=stem, image_paths=[image.name])))
+            splits.append(path)
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            qual.routing_metrics(splits[1], [], splits[:1])
 
     def test_reload_rejects_swapped_errors_at_equal_nll(self):
         # Both versions have one correct answer and identical mean NLL.

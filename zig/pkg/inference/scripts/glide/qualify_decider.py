@@ -19,6 +19,7 @@
 import argparse
 import base64
 import filecmp
+import hashlib
 import json
 import math
 import os
@@ -47,6 +48,8 @@ def prepare(args):
     root = args.output.resolve()
     if args.vision and (not args.images or args.method != "lora"):
         raise ValueError("Vision adapters require lora and --images")
+    if args.vision_eval is not None and not args.vision:
+        raise ValueError("--vision-eval requires --vision")
     if args.epochs < 1:
         raise ValueError("Expected at least one epoch")
     joint = args.teacher is not None or args.images
@@ -102,6 +105,7 @@ def prepare(args):
     )
     if args.vision:
         job["target"] = "vision"
+        job["vision_eval"] = args.vision_eval or "training"
     if args.feature_batch_rows is not None:
         job["feature_batch_rows"] = args.feature_batch_rows
     path = root / "job.json"
@@ -110,8 +114,16 @@ def prepare(args):
     print(path)
 
 
+def check_vision_mode(job, report):
+    if job.get("target") == "vision" and job.get(
+        "vision_eval", "training"
+    ) != report.get("vision_eval", "training"):
+        raise ValueError("Vision evaluation mode differs from job")
+
+
 def expected_decisions(job, report):
     """Recompute individual decisions before merging, in the caller's option order."""
+    check_vision_mode(job, report)
     from safetensors.torch import load_file
     from check_decider_publisher import adapter_tail
 
@@ -244,6 +256,81 @@ def teacher_decisions(path, scored):
             yield q, probs
 
 
+def state_ids(path):
+    """Reject shared image bytes or repeated text-only states across splits."""
+    ids = set()
+    for row in records(path):
+        if row.get("image_paths"):
+            for name in row["image_paths"]:
+                with (path.parent / name).open("rb") as image:
+                    ids.add(("image", hashlib.file_digest(image, "sha256").digest()))
+        else:
+            text = " ".join(row.get("text", "").casefold().split())
+            if not text:
+                raise ValueError("Empty routing state")
+            ids.add(("text", text))
+    if not ids:
+        raise ValueError("Empty routing split")
+    return ids
+
+
+def routing_metrics(path, exports, excluded):
+    """Paired top-1 decisions at the observed route frequencies."""
+    held_out = state_ids(path)
+    for other in excluded:
+        if held_out & state_ids(other):
+            raise ValueError("Held-out routing state overlaps another split")
+    summaries = {}
+    outcomes = []
+    for key, scores in zip(("base", "merged"), exports, strict=True):
+        hits = []
+        nll = brier = 0.0
+        bins = [0.0] * 10
+        for question, probs in teacher_decisions(path, scores):
+            target = question.get("target")
+            if type(target) is not int or not 0 <= target < len(probs):
+                raise ValueError(
+                    "Routing evaluation requires a hard target per decision"
+                )
+            winner = probs.index(max(probs))
+            hits.append(winner == target)
+            confidence = probs[winner]
+            bins[min(9, int(confidence * 10))] += confidence - hits[-1]
+            nll -= math.log(max(1e-15, probs[target]))
+            brier += sum((p - (i == target)) ** 2 for i, p in enumerate(probs))
+        n = len(hits)
+        if not n:
+            raise ValueError("No labeled routing decisions")
+        outcomes.append(hits)
+        summaries[key] = dict(
+            decisions=n,
+            correct=sum(hits),
+            accuracy=sum(hits) / n,
+            nll=nll / n,
+            multiclass_brier=brier / n,
+            top1_ece=sum(map(abs, bins)) / n,
+        )
+    before, after = outcomes
+    summaries["paired"] = dict(
+        corrected=sum(not a and b for a, b in zip(before, after, strict=True)),
+        regressed=sum(a and not b for a, b in zip(before, after, strict=True)),
+    )
+    return summaries
+
+
+def routing(args):
+    if args.base.samefile(args.merged):
+        raise ValueError("Expected separate base and merged exports")
+    job = json.loads(args.job.read_text())
+    excluded = [Path(job[key]) for key in ("train_file", "eval_file")]
+    result = routing_metrics(
+        args.held_out,
+        [records(args.base), records(args.merged)],
+        excluded + args.exclude,
+    )
+    print(json.dumps(result, indent=2, allow_nan=False))
+
+
 def reload_metrics(job, scored):
     run = Path(job["output_dir"])
     report = json.loads((run / "report.json").read_text())
@@ -327,6 +414,10 @@ def compare(args):
         raise ValueError("Expected two separate training runs")
     reports = [json.loads((run / "report.json").read_text()) for run in runs]
     for job, report in zip(jobs, reports, strict=True):
+        if job.get("target") == "vision":
+            check_vision_mode(job, report)
+            job.setdefault("vision_eval", "training")
+            report.setdefault("vision_eval", "training")
         # Older joint trainers always extracted one state at a time. New
         # reports record the effective value even if the job used a default.
         if report.get("joint") and report.get("target") != "vision":
@@ -397,6 +488,7 @@ if __name__ == "__main__":
         help="Use the joint fixture with exported teacher labels",
     )
     setup.add_argument("--epochs", required=True, type=int)
+    setup.add_argument("--vision-eval", choices=("training", "inference"))
     setup.add_argument(
         "--feature-batch-rows", type=int, choices=range(1, 33), metavar="1..32"
     )
@@ -426,5 +518,20 @@ if __name__ == "__main__":
     diff.add_argument("before", type=Path)
     diff.add_argument("after", type=Path)
     diff.set_defaults(run=compare)
+    labeled = commands.add_parser(
+        "routing", help="Compare aligned exports on a fresh labeled joint split"
+    )
+    labeled.add_argument("job", type=Path)
+    labeled.add_argument("held_out", type=Path)
+    labeled.add_argument("base", type=Path)
+    labeled.add_argument("merged", type=Path)
+    labeled.add_argument(
+        "--exclude",
+        type=Path,
+        action="append",
+        default=[],
+        help="Additional calibration or development split",
+    )
+    labeled.set_defaults(run=routing)
     args = parser.parse_args()
     args.run(args)

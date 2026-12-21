@@ -116,7 +116,7 @@ fn textForward(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: 
 }
 
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool) ![]f32 {
+pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, midloop: bool, projections: ?*const projector.ProjectionWeights) ![]f32 {
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedGlideImages;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
         return error.InvalidInputShape;
@@ -163,7 +163,7 @@ pub fn imageFeatureRows(cb: *const ComputeBackend, a: std.mem.Allocator, config:
         try cb.checkExecutionControl();
         const patches = try cb.fromFloat32Shape(image.asFloat32(), &.{ @intCast(geometry.patchCount()), @intCast(image.shape[2]) });
         defer cb.free(patches);
-        const projected = try projector.encodeNamedPatchTensorResident(cb, a, config, patches, geometry);
+        const projected = try projector.encodeWithProjections(cb, a, config, patches, geometry, projections);
         defer cb.free(projected);
         for (span_starts[i * batch ..][0..batch]) |offset| {
             if (!try cb.copyRows2D(a, hidden, offset, projected, 0, geometry.tokenCount(), config.hidden_size)) return error.UnsupportedResidentQwenVision;

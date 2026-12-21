@@ -5173,6 +5173,7 @@ pub const CudaCompute = struct {
     dense_host_prefetch_epoch: u64 = 1,
     temp_buffer_mutex: std.atomic.Mutex = .unlocked,
     temp_buffers: @import("buffer_cache.zig").Cache(buffer_mod.DeviceBuffer) = .empty,
+    temp_lru: bool = false,
     periodic_layout: periodic_workspace.PhysicalLayout = .{},
     periodic_workspace_buffer: buffer_mod.DeviceBuffer = .{},
     periodic_ticket: u32 = 0,
@@ -16737,7 +16738,7 @@ pub fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBu
     // is the least recently used idle buffer. Retaining old geometries forever
     // can otherwise force every operation of a new workload to allocate/free.
     // Keep the same byte/count ceilings and the existing deferred-free owner.
-    if (self.capability_profile == .gemma4 and self.gemma4.temp_lru and self.runtime_policy.stable_temp_reuse and
+    if (self.temp_lru and self.runtime_policy.stable_temp_reuse and
         !self.resident_training_cache and self.execution_scope == null and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
         !self.temp_arena_planner.observing and !self.temp_arena_planner.active and
@@ -62228,11 +62229,19 @@ test "Gemma4 CUDA vision FP16 attention preserves scaled bidirectional rows and 
 }
 
 test "Gemma4 CUDA temporary LRU bounds bytes and entries while preserving live tensors" {
+    try checkTemporaryLru(true);
+}
+
+test "GLiDE CUDA temporary LRU bounds bytes and entries while preserving live tensors" {
+    try checkTemporaryLru(false);
+}
+
+fn checkTemporaryLru(gemma4: bool) !void {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    compute.capability_profile = .gemma4;
+    if (gemma4) compute.capability_profile = .gemma4;
     compute.runtime_policy.stable_temp_reuse = true;
     compute.runtime_policy.temp_cache_mb = 1;
     compute.runtime_policy.max_temp_buffers = 2;
@@ -62251,7 +62260,7 @@ test "Gemma4 CUDA temporary LRU bounds bytes and entries while preserving live t
     releaseDeviceBuffer(&compute, &rejected);
     try std.testing.expectEqual(@as(usize, 768 * 1024), compute.temp_buffers.bytes);
     try std.testing.expectEqual(first_ptr, compute.temp_buffers.buffers.items[0].ptr);
-    compute.gemma4.temp_lru = true;
+    compute.temp_lru = true;
     // A merely available planner does not own addresses. Once observations
     // start, preserve its ordinary allocation/reuse contract until reset.
     compute.temp_arena_planner.observing = true;

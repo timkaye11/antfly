@@ -1003,11 +1003,19 @@ test "Qwen3-VL external Metal projector reuses packed weights and dense device b
     }
 }
 
+/// Read-only, request-local substitutes for named resident projections.
+/// The caller retains ownership throughout the complete tower forward.
+pub const ProjectionWeights = std.StringHashMapUnmanaged(CT);
+
 const WeightCache = struct {
     // Bare Qwen3_5Model checkpoints omit the generation wrapper's model prefix.
-    fn residentWeight(self: *WeightCache, name: []const u8) !CT {
+    fn residentKey(self: *const WeightCache, name: []const u8) []const u8 {
         const bare = self.source.resident.bare_visual and std.mem.startsWith(u8, name, "model.visual.");
-        return self.cb.getWeight(if (bare) name["model.".len..] else name);
+        return if (bare) name["model.".len..] else name;
+    }
+
+    fn residentWeight(self: *WeightCache, name: []const u8) !CT {
+        return self.cb.getWeight(self.residentKey(name));
     }
 
     const Source = union(enum) {
@@ -1019,6 +1027,8 @@ const WeightCache = struct {
     allocator: std.mem.Allocator,
     cb: *const ComputeBackend,
     source: Source,
+    projections: ?*const ProjectionWeights = null,
+    substituted: std.StringHashMapUnmanaged(void) = .empty,
     tensors: std.StringHashMapUnmanaged(CT) = .empty,
     resident_patch_f32: ?[]f32 = null,
     position_f32: ?[]f32 = null,
@@ -1047,6 +1057,7 @@ const WeightCache = struct {
         var key_it = self.tensors.keyIterator();
         while (key_it.next()) |key| self.allocator.free(key.*);
         self.tensors.deinit(self.allocator);
+        self.substituted.deinit(self.allocator);
         if (self.resident_patch_f32) |values| self.allocator.free(values);
         if (self.position_f32) |values| self.allocator.free(values);
     }
@@ -1086,6 +1097,14 @@ const WeightCache = struct {
             .resident => |cfg| {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
+                if (self.projections) |weights| {
+                    if (weights.getEntry(self.residentKey(resident_name))) |entry| {
+                        // A rejected fast path may ask twice. Borrow the stable
+                        // key from the caller and count each substitution once.
+                        try self.substituted.put(self.allocator, entry.key_ptr.*, {});
+                        return entry.value_ptr.*;
+                    }
+                }
                 const tensor = try self.residentWeight(resident_name);
                 errdefer self.cb.free(tensor);
                 return self.insert(key, tensor);
@@ -2405,9 +2424,13 @@ pub fn patchTensorGeometryWithLimit(config: gpt_config.Config, grid: []const i64
 /// device-side positional interpolation. Still-frame temporal duplication is
 /// a layout operation, so the original Conv3D operand remains immutable.
 pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    return encodeWithProjections(cb, a, config, patches, geometry, null);
+}
+
+pub fn encodeWithProjections(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry, projections: ?*const ProjectionWeights) !CT {
     const cfg = try configFromResidentModel(config);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
-    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg }, .projections = projections };
     defer weights.deinit();
     const count = geometry.patchCount();
     var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry, null);
@@ -2421,7 +2444,10 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     }
     const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
-    return mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+    const result = try mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+    errdefer cb.free(result);
+    if (projections) |overrides| if (weights.substituted.count() != overrides.count()) return error.UnusedVisionProjection;
+    return result;
 }
 
 /// Share the frozen patch stem and interpolated offsets with vision training.

@@ -181,6 +181,7 @@ pub const validateJinaRetrievalAdapter = implementation.validateJinaRetrievalAda
 pub const glideDecoderResidentLoadAmounts = implementation.glideDecoderResidentLoadAmounts;
 pub const glideTrainingFfnInputs = implementation.glideTrainingFfnInputs;
 pub const glideTrainingFeatureRows = implementation.glideTrainingFeatureRows;
+pub const glideFeatureRowsWithProjections = implementation.glideFeatureRowsWithProjections;
 pub const glideTrainingFeatures = implementation.glideTrainingFeatures;
 pub const createGlideTrainingSession = implementation.createGlideTrainingSession;
 pub const createGlideNf4TrainingSession = implementation.createGlideNf4TrainingSession;

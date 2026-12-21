@@ -198,7 +198,7 @@ def verify(data):
             seen.add(path)
 
 
-def job(data, model, directory, cache_mib, *, mixed=False):
+def job(data, model, directory, cache_mib, *, mixed=False, vision_eval="training"):
     directory.mkdir(parents=True)
     prefix = "mixed-" if mixed else ""
     config = dict(
@@ -215,6 +215,7 @@ def job(data, model, directory, cache_mib, *, mixed=False):
         epochs=1,
         capture_trajectory=True,
         vision_cache_mib=cache_mib,
+        vision_eval=vision_eval,
     )
     (directory / "job.json").write_text(json.dumps(config, indent=2))
     return config
@@ -353,6 +354,7 @@ def samples(data, scored):
 def report(data, directory):
     config = json.loads((directory / "job.json").read_text())
     result = dict(
+        vision_eval=config.get("vision_eval", "training"),
         training=json.loads((directory / "measurement.json").read_text()),
         update_max_abs_error=json.loads((directory / "updates.json").read_text()),
     )
@@ -392,14 +394,27 @@ def mixed(data):
 
 def train(args):
     from check_vision_training import check_local_updates
-    from measure_decider_vision import measure
+    from measure_decider_vision import compare_eval_modes, measure
 
     directory = args.directory
-    config = job(args.data, args.model, directory, args.cache_mib, mixed=args.mixed)
+    config = job(
+        args.data,
+        args.model,
+        directory,
+        args.cache_mib,
+        mixed=args.mixed,
+        vision_eval=args.vision_eval,
+    )
     path = directory / "job.json"
     measure(args.trainer, path, args.nvml_device, reference=args.reference_run)
     run = Path(config["output_dir"])
     info = json.loads((run / "report.json").read_text())
+    if info.get("vision_eval", "training") != args.vision_eval:
+        raise ValueError("Trainer used a different vision evaluation mode")
+    if args.training_control:
+        print(
+            f"Identical training files: {compare_eval_modes(run, args.training_control)}"
+        )
     if info["projection_math"] != "f32" or info["updates"] != (3 if args.mixed else 20):
         raise ValueError("Unexpected photo training trajectory")
     updates = check_local_updates(config, info, run, config["alpha"] / config["rank"])
@@ -443,7 +458,18 @@ def main():
     training.add_argument("--cache-mib", type=int, required=True)
     training.add_argument("--nvml-device", type=int)
     training.add_argument("--mixed", action="store_true")
-    training.add_argument("--reference-run", type=Path)
+    training.add_argument(
+        "--vision-eval", choices=("training", "inference"), default="training"
+    )
+    controls = training.add_mutually_exclusive_group()
+    controls.add_argument(
+        "--reference-run", type=Path, help="Uncached run with the same evaluation mode"
+    )
+    controls.add_argument(
+        "--training-control",
+        type=Path,
+        help="Training-mode evaluation control for --vision-eval inference",
+    )
     scoring = modes.add_parser("score")
     scoring.add_argument("variant", choices=("base", "merged"))
     scoring.add_argument("--merge", type=Path)
@@ -462,6 +488,8 @@ def main():
     if args.action == "prepare":
         return
     if args.action == "train":
+        if args.training_control and args.vision_eval != "inference":
+            parser.error("--training-control requires --vision-eval inference")
         train(args)
     elif args.action == "score":
         if args.variant == "merged" and args.merge is None:

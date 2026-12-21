@@ -23,6 +23,7 @@ const decider = @import("decider_training.zig");
 const ops = @import("../ops/ops.zig");
 const parallel = @import("../ops/cuda/data_parallel.zig");
 const kernels = @import("../ops/cuda/bidirectional_delta_training.zig");
+const cuda = @import("../ops/cuda/cuda_compute.zig");
 const Frame = kernels.Frame;
 const CT = ops.CT;
 const A = std.mem.Allocator;
@@ -649,6 +650,59 @@ const Job = struct {
         }
         return m;
     }
+    /// Evaluate each complete state through the same packed forward as the
+    /// teacher exporter. Never replace a resident weight or its derived caches.
+    fn inferenceEval(j: Job, split: Split, capture: ?[]f32) !train.Metrics {
+        var owner = Frame{ .d = j.d };
+        defer owner.deinit();
+        var weights: projector.ProjectionWeights = .empty;
+        defer weights.deinit(j.a);
+        const cb = j.d.cb;
+        for (j.adapters) |adapter| {
+            var frame = Frame{ .d = j.d };
+            defer frame.deinit();
+            const base = try frame.own(try cb.getWeight(adapter.name));
+            const effective = try adapter.effective(&frame, base);
+            // The effective values are BF16-rounded, but their storage must
+            // also match the loader for precision-dependent kernel dispatch.
+            const weight = switch (cuda.tensorFromCt(base).dtype) {
+                .bf16 => try cuda.packSourceBf16(cb, effective),
+                .f32 => frame.take(effective),
+                else => return error.UnsupportedProjectionDType,
+            };
+            try weights.putNoClobber(j.a, adapter.name, try owner.own(weight));
+        }
+        const pad = @max(j.tok.specialTokens().pad_id, 0);
+        var result = train.Metrics{ .rows = split.rows.len, .nll = 0, .correct = 0 };
+        var start: usize = 0;
+        while (start < split.rows.len) {
+            const end = stateEnd(split.rows, start);
+            const example = split.rows[start].example;
+            var arena = std.heap.ArenaAllocator.init(j.a);
+            defer arena.deinit();
+            var ex = try example.prepare(j, arena.allocator(), split.file);
+            defer ex.deinit(j.a);
+            if (!std.mem.eql(u8, &example.digest, &ex.digest)) return error.GlideTrainingInputChanged;
+            const hidden = try factory.glideFeatureRowsWithProjections(j.session, cb, j.a, &.{ex.tokens}, pad, ex.media.tensors, false, &weights);
+            defer j.a.free(hidden);
+            const h = j.head.hidden_size;
+            if (hidden.len != example.labels.len * h) return error.InvalidGlideFeatureShape;
+            for (split.rows[start..end], start..) |row, i| {
+                const label = row.label();
+                var scores: [glide.max_options]f32 = undefined;
+                const logits = scores[0..label.options];
+                try j.head.applyOptions(hidden[row.marker * h ..][0..h], 1, label.options, logits);
+                if (capture) |values| @memcpy(values[i * glide.max_options ..][0..label.options], logits);
+                const metric = try train.objective(logits, label.options, &.{label}, j.head.config.temperature, null);
+                result.nll += metric.nll;
+                result.correct += metric.correct;
+            }
+            start = end;
+        }
+        result.nll /= @floatFromInt(result.rows);
+        return result;
+    }
+
     fn metrics(j: Job, split: Split, training: bool) !train.Metrics {
         return j.score(split, training, null);
     }
@@ -754,6 +808,7 @@ fn update(j: Job, t: *controller.Trainer, batch: Split, capture: ?[]const u8) !f
 }
 
 pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const glide.Head) !void {
+    if (cfg.vision_eval == .inference and !head.config.joint) return error.UnsupportedGlideBackbone;
     const c = factory.getGptConfig(session) orelse return error.UnsupportedGlideBackbone;
     const supported = if (head.config.joint) !head.config.midloop and (c.num_hidden_layers == 32 or c.num_hidden_layers == 64) else head.config.midloop and c.num_hidden_layers == 64;
     if (!supported or !c.hasQwen35VisionArchitectureContract() or
@@ -774,6 +829,9 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         // A small saved activation must not pin the much larger allocation
         // just released by a widened weight. Honor explicit allocator limits.
         d.compute.configureBoundedTemporaryReuse();
+        // Sequence lengths vary with the image grids. Retire idle entries
+        // from previous shapes before discarding buffers still in demand.
+        d.compute.temp_lru = true;
     }
     var cache = ActivationCache{ .owner = .{ .d = &d }, .limit = try std.math.mul(usize, cfg.vision_cache_mib, 1024 * 1024) };
     defer cache.owner.deinit();
@@ -811,7 +869,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer stage.deinit();
     if (cfg.capture_trajectory) try snapshot(j, &t, stage.path, "initial.safetensors", &.{});
     const initial_train = try train.globalMetrics(collective, &d.compute.ctx, try j.metrics(training, false));
-    const initial_eval = try j.metrics(evaluation, false);
+    const initial_eval = if (cfg.vision_eval == .inference) try j.inferenceEval(evaluation, null) else try j.metrics(evaluation, false);
     var losses: std.ArrayList(f64) = .empty;
     const update_window = try @import("cuda_training_window.zig").Window.begin(&d.compute.ctx);
     for (0..cfg.epochs) |_| {
@@ -829,7 +887,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     // Save the actual final marker logits for comparison with the merged model.
     const logits = if (head.config.joint and cfg.capture_trajectory) try tmp.alloc(f32, evaluation.rows.len * glide.max_options) else null;
     if (logits) |values| @memset(values, 0);
-    const final_eval = try j.score(evaluation, false, logits);
+    const final_eval = if (cfg.vision_eval == .inference) try j.inferenceEval(evaluation, logits) else try j.score(evaluation, false, logits);
     if (world.rank != 0) return;
     if (logits) |values| try checkpoint.save(a, try std.fs.path.join(tmp, &.{ stage.path, "eval_logits.safetensors" }), &.{
         .{ .name = "logits", .shape = &.{ evaluation.rows.len, glide.max_options }, .data = values },
@@ -861,6 +919,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .initial_eval = initial_eval,
         .final_train = final_train,
         .final_eval = final_eval,
+        .vision_eval = cfg.vision_eval,
         .attention_kernel = "cuda_f32",
         .projection_math = d.projection_math,
         .vision_cache_mib = cfg.vision_cache_mib,

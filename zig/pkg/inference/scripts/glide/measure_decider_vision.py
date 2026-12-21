@@ -92,14 +92,36 @@ def prepare(model, directory, side, learning, *, cache_mib=0, timed=False):
 
 def compare_fp32(run, reference, capture=True):
     """Require identical optimizer states and outputs across FP32 schedules."""
+    return _compare_runs(run, reference, capture, changing_eval=False)
+
+
+def compare_eval_modes(run, reference):
+    """Check the entire optimizer trajectory when only validation has changed."""
+    return _compare_runs(run, reference, True, changing_eval=True)
+
+
+def _compare_runs(run, reference, capture, *, changing_eval):
     current, control = [
         json.loads((path / "report.json").read_text()) for path in (run, reference)
     ]
-    if reference.samefile(run) or control.get("vision_cache_mib", 0):
+    modes = (
+        current.get("vision_eval", "training"),
+        control.get("vision_eval", "training"),
+    )
+    if changing_eval:
+        if modes != ("inference", "training") or current.get(
+            "vision_cache_mib", 0
+        ) != control.get("vision_cache_mib", 0):
+            raise ValueError(
+                "Expected inference and training evaluation with the same cache budget"
+            )
+    elif reference.samefile(run) or control.get("vision_cache_mib", 0):
         raise ValueError("Expected a separate uncached reference run")
+    elif modes[0] != modes[1]:
+        raise ValueError("Different vision evaluation modes")
     if control.get("projection_math") != "f32" or control.get("target") != "vision":
         raise ValueError("Expected an FP32 vision reference")
-    for field in (
+    fields = (
         "projection_math",
         "target",
         "target_weights",
@@ -109,9 +131,10 @@ def compare_fp32(run, reference, capture=True):
         "step_nll",
         "initial_train",
         "final_train",
-        "initial_eval",
-        "final_eval",
-    ):
+    )
+    if not changing_eval:
+        fields += ("initial_eval", "final_eval")
+    for field in fields:
         if current[field] != control[field]:
             raise ValueError(f"FP32 mismatch in {field}")
     if not current["updates"] or len(current["step_nll"]) != current["updates"]:
@@ -123,6 +146,9 @@ def compare_fp32(run, reference, capture=True):
     for directory in (run, reference):
         if {path.name for path in directory.glob("*.safetensors")} != set(names):
             raise ValueError("Unexpected or incomplete FP32 trajectory")
+    if changing_eval:
+        # This file is independently gated against a fresh merged CUDA reload.
+        names.remove("eval_logits.safetensors")
     for name in names:
         if not filecmp.cmp(run / name, reference / name, shallow=False):
             raise ValueError(f"FP32 mismatch in {name}")
