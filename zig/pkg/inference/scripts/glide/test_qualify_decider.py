@@ -77,6 +77,103 @@ class QualificationTest(unittest.TestCase):
             self.prepare(vision=True)
         self.assertEqual(self.prepare(images=True, vision=True)["target"], "vision")
 
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow unavailable")
+    def test_learning_fixture_is_balanced_image_only_and_disjoint(self):
+        from measure_decider_vision import prepare
+
+        job = json.loads(prepare(self.root, self.root / "tiles", 256, True).read_text())
+        paths = set()
+        for split, count in (("train", 8), ("eval", 12)):
+            path = Path(job[split + "_file"])
+            rows = qual.records(path)
+            self.assertEqual(len(rows), count)
+            for a, b in zip(rows[::2], rows[1::2], strict=True):
+                self.assertEqual(
+                    {a["questions"][0]["target"], b["questions"][0]["target"]}, {0, 1}
+                )
+            for row in rows:
+                self.assertNotIn("text", row)
+                paths.add((path.parent / row["image_paths"][0]).read_bytes())
+        self.assertEqual(len(paths), 20)
+        with self.assertRaises(ValueError):
+            prepare(self.root, self.root / "bad", 257, False)
+
+    def test_memory_profile_keeps_cuda_ledger_and_process_peak_separate(self):
+        from unittest.mock import MagicMock
+        from measure_decider_vision import measure
+
+        job = self.root / "job.json"
+        job.write_text(json.dumps({"output_dir": str(self.root)}))
+        (self.root / "report.json").write_text('{"updates":1}')
+        gpu = MagicMock()
+        gpu.nvmlDeviceGetComputeRunningProcesses.return_value = [
+            Namespace(pid=123, usedGpuMemory=10),
+            Namespace(pid=789, usedGpuMemory=999),
+        ]
+        child = MagicMock()
+        child.pid = 123
+        child.poll.side_effect = [None, 0]
+        child.wait.return_value = 0
+
+        def launch(cmd, **kwargs):
+            self.assertEqual(kwargs["env"]["ANTFLY_TRAIN_WINDOW"], "1")
+            print(
+                "training_window updates=1 elapsed_ns=100 peak_bytes=8",
+                file=kwargs["stdout"],
+            )
+            manager = MagicMock()
+            manager.__enter__.return_value = child
+            return manager
+
+        with (
+            patch.dict("sys.modules", {"pynvml": gpu}),
+            patch("measure_decider_vision.subprocess.Popen", launch),
+        ):
+            result = measure("train", job, 0)
+        self.assertEqual(result["cuda_peak_bytes"], 8)
+        self.assertEqual(result["nvml_peak_bytes"], 10)
+        self.assertEqual(result["nvml_samples"], 1)
+        gpu.nvmlShutdown.assert_called_once()
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
+        "reference dependencies unavailable",
+    )
+    def test_fp32_reference_replays_frozen_linears_without_rounding_cotangents(self):
+        import torch
+        from check_decider_vision import full_precision
+        from safetensors.torch import save_file
+
+        torch.manual_seed(11)
+        trunk = torch.nn.Sequential()
+        trunk.add_module(
+            "layers", torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2))
+        )
+        trunk.bfloat16().requires_grad_(False)
+        model = Namespace(
+            backbone=Namespace(visual=torch.nn.Identity(), language_model=trunk),
+            readout=torch.nn.Linear(2, 2),
+            device="cpu",
+        )
+        save_file({"weight": torch.eye(2)}, self.root / "readout.safetensors")
+        full_precision(model, {"model_dir": self.root})
+        x = torch.tensor([[2.0, 1.001, -1.0]], requires_grad=True)
+        expected = x
+        for layer in trunk.layers:
+            self.assertEqual(layer.weight.dtype, torch.bfloat16)
+            expected = torch.nn.functional.linear(
+                expected, layer.weight.float(), layer.bias
+            )
+        y = trunk(x)
+        torch.testing.assert_close(y, expected, rtol=0, atol=0)
+        seed = torch.tensor([[1e-10, -2e-10]])
+        torch.testing.assert_close(
+            torch.autograd.grad(y, x, seed)[0],
+            torch.autograd.grad(expected, x, seed)[0],
+            rtol=0,
+            atol=0,
+        )
+
     @unittest.skipUnless(
         importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
         "reference dependencies unavailable",
@@ -147,7 +244,7 @@ class QualificationTest(unittest.TestCase):
     )
     def test_vision_reference_keeps_joint_prompt_across_batch_boundary(self):
         import torch
-        from check_decider_vision import first_gradient
+        from check_decider_vision import batch_gradient
 
         job = self.prepare(images=True, vision=True)
         (self.root / "joint_config.json").write_text("{}")
@@ -182,7 +279,7 @@ class QualificationTest(unittest.TestCase):
             temperature=1,
         )
         with patch.dict("sys.modules", {"pplx_decider.model": Namespace(left_pad=pad)}):
-            loss, grads = first_gradient(model, job, ["visual.weight"])
+            loss, grads = batch_gradient(model, job, ["visual.weight"])
         # Two text labels and the first image label share the denominator.
         # Both image questions are encoded, but only marker 1 contributes.
         self.assertEqual(seen, [2, 2])
@@ -190,6 +287,13 @@ class QualificationTest(unittest.TestCase):
         torch.testing.assert_close(
             grads["visual.weight"], torch.tensor([[-1 / 3], [1 / 3]])
         )
+        with patch.dict("sys.modules", {"pplx_decider.model": Namespace(left_pad=pad)}):
+            _, tail = batch_gradient(model, job, ["visual.weight"], step=2)
+            _, repeated = batch_gradient(model, job, ["visual.weight"], step=3)
+            _, text = batch_gradient(model, dict(job, batch_size=2), ["visual.weight"])
+        torch.testing.assert_close(tail["visual.weight"], torch.tensor([[2.0], [-2.0]]))
+        torch.testing.assert_close(repeated["visual.weight"], grads["visual.weight"])
+        self.assertFalse(text["visual.weight"].count_nonzero())
 
     @unittest.skipUnless(
         importlib.util.find_spec("torch") and importlib.util.find_spec("safetensors"),
@@ -203,10 +307,15 @@ class QualificationTest(unittest.TestCase):
         target = "visual.blocks.23.mlp.linear_fc2.weight"
         grad = torch.ones(2, 3)
         save_file(
-            {target + ".lora_A": torch.ones(1, 3)}, self.root / "initial.safetensors"
+            {
+                target + ".lora_A": torch.ones(1, 3),
+                target + ".lora_B": torch.zeros(2, 1),
+            },
+            self.root / "initial.safetensors",
         )
         tensors = {
             "grad." + target: grad,
+            "grad." + target + ".lora_A": torch.zeros(1, 3),
             "grad." + target + ".lora_B": torch.full((2, 1), 6.0),
         }
         save_file(tensors, self.root / "step-1.safetensors")

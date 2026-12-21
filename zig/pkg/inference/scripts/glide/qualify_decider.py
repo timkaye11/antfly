@@ -375,7 +375,7 @@ if __name__ == "__main__":
     setup.add_argument(
         "--vision",
         action="store_true",
-        help="Experimental image LoRA on vision projections. Independent gradient checks failed on both models.",
+        help="Train image LoRA with FP32 projection math. BF16 gradients can differ substantially.",
     )
     setup.add_argument(
         "--images",
