@@ -155,13 +155,27 @@ def _compare_runs(run, reference, capture, *, changing_eval):
     return len(names)
 
 
+def gpu_sample(processes, pid):
+    """Return the trainer's bytes and whether another compute context was visible."""
+    own = None
+    shared = False
+    for entry in processes:
+        if entry.pid == pid:
+            own = entry.usedGpuMemory
+            if own is not None and not 0 <= own < 2**64 - 1:
+                raise ValueError("Invalid NVML memory sample for the trainer")
+        else:
+            shared = True
+    return own, shared
+
+
 def measure(trainer, job, device=None, *, reference=None):
-    """Record the CUDA allocation ledger and optionally sample the trainer PID via NVML."""
+    """Record CUDA allocations and optionally sample memory and GPU sharing via NVML."""
     if device is not None:
         import pynvml as nvml
 
         nvml.nvmlInit()
-    peak = samples = 0
+    peak = samples = shared_samples = 0
     try:
         if device is not None:
             handle = nvml.nvmlDeviceGetHandleByIndex(device)
@@ -177,10 +191,13 @@ def measure(trainer, job, device=None, *, reference=None):
         ):
             if device is not None:
                 while proc.poll() is None:
-                    for entry in nvml.nvmlDeviceGetComputeRunningProcesses(handle):
-                        if entry.pid == proc.pid and entry.usedGpuMemory is not None:
-                            peak = max(peak, entry.usedGpuMemory)
-                            samples += 1
+                    own, shared = gpu_sample(
+                        nvml.nvmlDeviceGetComputeRunningProcesses(handle), proc.pid
+                    )
+                    if own is not None:
+                        peak = max(peak, own)
+                        samples += 1
+                        shared_samples += int(shared)
                     time.sleep(0.05)
             if proc.wait():
                 raise RuntimeError(f"Training failed. See {log}")
@@ -227,7 +244,11 @@ def measure(trainer, job, device=None, *, reference=None):
             raise ValueError(
                 "No CUDA memory samples for this PID on the requested device"
             )
-        result.update(nvml_peak_bytes=peak, nvml_samples=samples)
+        result.update(
+            nvml_peak_bytes=peak,
+            nvml_samples=samples,
+            nvml_shared_samples=shared_samples,
+        )
     (job.parent / "measurement.json").write_text(json.dumps(result, indent=2))
     return result
 

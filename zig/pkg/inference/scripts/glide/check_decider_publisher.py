@@ -214,7 +214,24 @@ def adapter_tail(job, report, head):
     return forward
 
 
-def check(job, reference, precision="publisher"):
+def gradient_errors(reference, actual):
+    if not reference or reference.keys() != actual.keys():
+        raise ValueError("Gradient tensor sets differ")
+    relative = {}
+    for name, grad in reference.items():
+        other = actual[name]
+        if grad is None or other is None or grad.shape != other.shape:
+            raise ValueError(f"Missing or mismatched gradient for {name}")
+        delta, scale = (grad - other).norm(), grad.norm()
+        if not torch.isfinite(delta) or not torch.isfinite(scale):
+            raise ValueError(f"Non-finite gradient for {name}")
+        relative[name] = float(delta / scale.clamp_min(1e-12))
+    return relative
+
+
+def check(job, reference, precision="publisher", *, matched_reference=None):
+    if matched_reference is not None and precision != "publisher":
+        raise ValueError("Compare precision using a BF16 publisher reference")
     if job.get("target") == "vision":
         raise ValueError("Run check_decider_vision.py for vision LoRA gradients")
     if job["method"] not in ("lora", "readout") and not (
@@ -255,29 +272,57 @@ def check(job, reference, precision="publisher"):
     n = len(rows["train"])
     start = (n - 1) // job["batch_size"] * job["batch_size"]
 
-    def gradient_error(features):
+    def differentiate(features, seed=None):
+        if features.shape != native["train"].shape or len(features) != n:
+            raise ValueError("Training feature shapes differ")
         weights = {
             name: value.detach().requires_grad_() for name, value in params.items()
         }
         scores = forward(features[start:], weights)
-        cross_entropy(scores.double(), rows["train"][start:], temp).backward()
-        relative = {}
-        for name, p in weights.items():
-            delta = (p.grad - gradients[name]).norm()
-            relative[name] = float(delta / p.grad.norm().clamp_min(1e-12))
-            if not torch.isfinite(delta):
-                raise ValueError(f"Non-finite gradient for {name}")
-        return relative
+        if seed is None:
+            loss = cross_entropy(scores.double(), rows["train"][start:], temp)
+            (seed,) = torch.autograd.grad(loss, scores)
+        scores.backward(seed)
+        return {name: p.grad for name, p in weights.items()}, seed
 
     # Change only the backbone features. Both checks start from the same
     # pre-update parameters, label distribution and temperature.
-    relative = gradient_error(publisher["train_" + key])
-    control = gradient_error(native["train"])
+    ref_gradients, ref_seed = differentiate(publisher["train_" + key])
+    relative = gradient_errors(ref_gradients, gradients)
+    native_gradients, native_seed = differentiate(native["train"])
+    control = gradient_errors(native_gradients, gradients)
     summary = {
         "precision": precision,
         "max_gradient_relative_l2": max(relative.values()),
         "same_features_gradient_relative_l2": max(control.values()),
     }
+    matched_features = None
+    if matched_reference is not None:
+        # Keep both the head and autograd fixed. The only change is which
+        # precision the Torch backbone used to generate the input features.
+        matched = load_file(
+            matched_reference / (identity(job, "matched") + ".safetensors")
+        )
+        matched_features = matched["train_" + key]
+        matched_gradients, matched_seed = differentiate(matched_features)
+        summary["torch_precision_gradient_relative_l2"] = max(
+            gradient_errors(ref_gradients, matched_gradients).values()
+        )
+        summary["matched_gradient_relative_l2"] = max(
+            gradient_errors(matched_gradients, gradients).values()
+        )
+    elif precision == "matched":
+        matched_features, matched_seed = publisher["train_" + key], ref_seed
+    if matched_features is not None:
+        # Reuse the logit gradient computed on the native features to
+        # isolate changes in the derivative of the trainable layers.
+        fixed, _ = differentiate(matched_features, native_seed)
+        summary["matched_fixed_seed_gradient_relative_l2"] = max(
+            gradient_errors(fixed, gradients).values()
+        )
+        summary["matched_seed_relative_l2"] = gradient_errors(
+            {"logits": matched_seed}, {"logits": native_seed}
+        )["logits"]
     for stage in ("initial", "final"):
         errors, flips = [], 0
         for split in rows:
@@ -317,11 +362,25 @@ if __name__ == "__main__":
     parser.add_argument(
         "--precision", choices=("publisher", "matched"), default="publisher"
     )
+    parser.add_argument(
+        "--matched-reference",
+        type=Path,
+        help="also measure the BF16 vs matched Torch feature gradient gap during a publisher check",
+    )
     args = parser.parse_args()
+    if args.matched_reference is not None and (
+        args.action != "check" or args.precision != "publisher"
+    ):
+        parser.error("--matched-reference requires check with --precision publisher")
     jobs = [json.loads(path.read_text()) for path in args.jobs]
     if args.action == "capture":
         args.reference.mkdir(exist_ok=True, parents=True)
         capture(jobs, args.reference, args.precision)
     else:
         for job in jobs:
-            check(job, args.reference, args.precision)
+            check(
+                job,
+                args.reference,
+                args.precision,
+                matched_reference=args.matched_reference,
+            )
