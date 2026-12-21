@@ -99,9 +99,11 @@ paths above are never needed by the client.
 
 ### Experimental vision LoRA
 
-**The independent vision gradient check fails on both checkpoints.**
-On 27B the first gradient pointed against the publisher gradient.
-Use a separate validation set and keep the base model for comparison.
+**Use FP32 for the training reference.** On both checkpoints, rounding
+intermediate values to the publisher's inference precision substantially
+changes the gradients. On 27B it can reverse the direction of an update.
+Keep the base checkpoint and evaluate the merged model on a separate
+validation set before deployment.
 For image-conditioned fine-tuning with a frozen tower, leave `target`
 at its default.
 
@@ -123,6 +125,11 @@ to the job.
 encoder blocks. The two merger projections occur once per model. The
 full list above targets 98 matrices on Flash and 110 on 27B. Training
 stores FP32 adapter factors and rounds effective projections to BF16.
+The trainer keeps the publisher's BF16 pixel preprocessing. It widens each
+frozen projection on the device for FP32 products in both directions,
+then releases the temporary matrix. This avoids both repeated rounding
+of small gradients and a second expanded copy of the whole model.
+The report records `projection_math` separately from `projection_dtype`.
 Merge the adapter into the original dense checkpoint with `merge-glide`.
 This target supports LoRA only.
 
@@ -349,7 +356,110 @@ checkpoint reloads.
 
 ### Vision LoRA checks on one GB10
 
-The [vision measurements](cuda-gb10-decider-vision.json) cover the last
+The [FP32 training measurements](cuda-gb10-decider-vision-fp32.json)
+compare native gradients with independent autograd through the publisher's
+model. Both start from raw images. PyTorch uses the original checkpoint,
+rounds normalized pixels to BF16 and runs the vision tower, decoder and
+readout in FP32. It recomputes entire decoder layers during backward
+to bound memory. Checkpointing only the projections exhausted GPU memory
+on the 27B multi-image batch. On subsequent steps it reconstructs BF16 effective
+projections from the captured pre-step factors. This tests the derivative
+at each optimizer state. A separate CPU check replays AdamW. Loading
+reference weights through a pinned buffer did not change their values.
+The checks use PyTorch 2.13.0+cu130 and Transformers 5.22.1.
+
+On the first joint OCR batch, the same FP32 check gives the following
+relative L2 errors. The previous trainer narrowed the activations and
+incoming gradients to the projection storage type.
+
+| Model | Previous dense gradient | FP32 dense gradient | FP32 B gradient | FP32 dense cosine |
+| --- | ---: | ---: | ---: | ---: |
+| Flash | 64.27% | 0.175% | 0.179% | 0.999999 |
+| 27B | 52.99% | 0.085% | 0.096% | >0.999999 |
+
+**BF16 gradient parity still fails.** The unmodified BF16 publisher
+model gives 37.50% and 488.07% relative error for the new Flash and
+27B dense gradients, respectively. The 27B cosine is -0.357. Comparing
+the two PyTorch precisions directly gives cosine 0.933 on Flash and
+-0.357 on 27B.
+Even changing only the FP32 reference's input pixels from BF16 to FP32
+gives 14.96% and 35.84% native gradient error. All comparisons retain the
+same 5% per-tensor limit. Similar forward probabilities alone do not
+establish backward agreement.
+
+The OCR job trains the last encoder block's `mlp.linear_fc2` at rank 2,
+alpha 4, batch size 3 and learning rate 0.0001 over two epochs. The
+independent replay checked all six updates. The largest relative L2
+error across dense, A and B gradients was 1.84% on Flash and 0.84% on
+27B. All three gradients were exactly zero in both text-only batches
+on each checkpoint.
+
+Flash also passed an image-only predicate and choice with all six
+projection types (maximum relative error 0.072%). A separate job selected
+`attn.proj` on all 24 encoder blocks and `merger.linear_fc2`, mixed teacher
+and gold labels and split one state's questions between two updates.
+The maximum relative error across those updates was 0.843%.
+
+#### Held-out image decisions
+
+The synthetic learning job routes red and blue tiles to two lanes. Each
+pair has the same shape, instruction and choices. Swapping red and blue
+changes the target. Training used eight tiles for three epochs with rank
+8, alpha 16, batch size 2 and learning rate 0.001. The twelve evaluation
+tiles use unseen shapes and shades. Both models train the same projection
+as in the OCR job.
+
+| Model | Correct before | Correct after | Mean NLL before | Mean NLL after |
+| --- | ---: | ---: | ---: | ---: |
+| Flash | 6/12 | 9/12 | 0.695100 | 0.656113 |
+| 27B | 4/12 | 7/12 | 0.711294 | 0.681580 |
+
+Across the twelve updates per model, maximum relative L2 error was
+0.957% on Flash and 0.095% on 27B. In total, 21 Flash updates and
+18 27B updates passed the FP32 check on every selected tensor. The
+CPU replay of all six runs had maximum absolute differences of
+1.04e-6 for factor gradients and 5.22e-8 for updated factors.
+
+Both models retained both already-correct OCR answers. Mean OCR NLL
+changed from 0.0007679 to 0.0007652 on Flash and from 0.0004821 to
+0.0004830 on 27B. After merging each adapter into a fresh checkpoint,
+all 14 predicted labels per model matched the pre-merge winners. The
+maximum change in probability was 0.003484 on Flash and 0.004707 on
+27B. These small tests demonstrate that the adapters can
+learn from pixels. Real routing accuracy and calibration remain open.
+
+#### Memory and time
+
+Each profile starts a fresh trainer with a single square image, one
+rank-8 update, alpha 16 and trajectory capture disabled. All peaks include
+the loaded model. The CUDA allocation ledger tracks the high-water mark
+through the update. NVML samples the trainer PID every 50 ms through
+exit and can miss short peaks. The two measurements overlap on GB10's
+unified memory. Each size was measured once.
+
+| Image | Merged tokens | Flash ledger (GiB) | Flash NVML (GiB) | 27B ledger (GiB) | 27B NVML (GiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256×256 | 64 | 9.55 | 9.80 | 52.53 | 52.69 |
+| 512×512 | 256 | 9.66 | 9.90 | 52.31 | 52.28 |
+| 1024×1024 | 1024 | 11.77 | 12.01 | 53.61 | 53.69 |
+| 1280×1280 | 1600 | 14.85 | 15.09 | 55.28 | 55.52 |
+
+With trajectory capture, the multi-image OCR runs peaked at 11.69 GiB
+on Flash and 54.29 GiB on 27B in NVML. The tile learning runs reached
+10.47 GiB and 52.73 GiB respectively.
+
+The independent PyTorch checks ran separately. With whole-layer
+checkpointing, peak PyTorch allocations were 12.25 GiB on Flash and
+56.55 GiB on 27B. PyTorch reserved 12.60 GiB and 57.01 GiB respectively.
+
+FP32 increases training cost. On the Flash learning task the earlier
+implementation took 7.53 seconds for the 12 updates and the FP32 run took
+37.26 seconds. Both include trajectory capture. The machine was shared,
+so these times describe the measured runs only.
+
+#### Earlier mixed-precision controls
+
+The [earlier vision measurements](cuda-gb10-decider-vision.json) cover the last
 encoder block's `mlp.linear_fc2` with rank 2, alpha 4, batch size 3 and
 two epochs at 0.0001. The two held-out questions were already correct
 before training. Both checkpoints retained those winners after six
@@ -407,7 +517,8 @@ Scaling decoder gradients by 4,096 during the PyTorch replay increased
 the last row to 23.76% and 51.94%. The trainer does not use this scaling.
 Individual CUDA operator comparisons for rotary embeddings, delta
 attention, normalization, GELU and softmax had maximum absolute error
-below 1.5e-6. These controls leave the end-to-end error unresolved.
+below 1.5e-6. The later FP32 experiments above address the error
+accumulated across projections in the mixed-precision training path.
 
 Two additional Flash jobs exercised all six projection types on an
 image-only predicate and choice, and `attn.proj` on all 24 blocks plus
@@ -417,11 +528,12 @@ received nonzero B-factor gradients at both updates.
 
 ### Remaining single-GPU training work
 
-1. Resolve the vision gradient direction discrepancy and trace the
-   first divergent features and updates above. Keep the
-   independent trajectory, publisher and local arithmetic checks separate.
-2. Check merged models on a larger, independent routing and image
-   validation set and measure memory use at larger image sizes.
+1. Check merged models on a larger independent set of real routing and
+   image decisions, including hard negatives and calibration.
+2. Evaluate faster projection schedules against the FP32 training
+   trajectory and retain the separate BF16 publisher comparison.
+3. Trace the remaining readout and decoder adapter discrepancies in the
+   earlier training results separately from vision LoRA.
 
 ### Earlier single-request training results
 
@@ -614,9 +726,9 @@ to the preparation script.
 
 For vision LoRA, prepare a fresh job for each checkpoint. The local
 replay uses the captured dense gradients. The independent reference
-requires a first batch containing images and the trusted publisher
-package. Run its two precision checks separately. Both are expected
-to report a failed 5% limit on this fixture.
+requires the trusted publisher package. The default checks just the first
+update. Use `--trajectory` to check every batch including text-only
+updates, partial batches and later epochs.
 
 ```sh
 python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/vision" lora --images --vision --epochs 2
@@ -624,8 +736,27 @@ job="$R/vision/job.json"
 "$TRAIN" "$job"
 python3 "$S/check_vision_training.py" updates "$job"
 python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
-PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job"
-PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision matched
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision fp32 --trajectory
+```
+
+For the original BF16 control, rerun the last command with
+`--precision publisher` and omit `--trajectory`. The historical
+`--precision matched` option checks the older FP16 decoder control.
+Both controls exceed the 5% limit on this fixture.
+
+To run the balanced image-only learning fixture and the memory sweep,
+use fresh directories and install Pillow. The optional `--nvml-device`
+argument requires pynvml and a physical GPU index. The CUDA allocation
+ledger is reported even without NVML.
+
+```sh
+python3 "$S/measure_decider_vision.py" "$FLASH" "$R/learn" --trainer "$TRAIN" --learning --nvml-device 0
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$R/learn/job.json" --precision fp32 --trajectory
+python3 "$S/qualify_decider.py" reload "$R/learn/job.json" --trainer "$TRAIN" --merge "$MERGE"
+for side in 256 512 1024 1280
+do
+  python3 "$S/measure_decider_vision.py" "$FLASH" "$R/size-$side" --trainer "$TRAIN" --side "$side" --nvml-device 0
+done
 ```
 
 The reload check uses a temporary checkpoint. For HTTP checks, set
