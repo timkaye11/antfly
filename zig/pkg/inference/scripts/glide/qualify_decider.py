@@ -223,15 +223,12 @@ def serve(args):
     print(json.dumps(dict(decisions=count, tokens=tokens, max_dprob=maximum)))
 
 
-def check_reload(job, scored):
-    run = Path(job["output_dir"])
-    report = json.loads((run / "report.json").read_text())
-    predictions = list(expected_decisions(job, report))
-    losses, correct, flips, max_dprob = [], 0, 0, 0.0
-    for row, result in zip(records(job["eval_file"]), scored, strict=True):
+def teacher_decisions(path, scored):
+    """Validate alignment before consuming any exported probabilities."""
+    for row, result in zip(records(path), scored, strict=True):
         if result["text"] != row.get("text", ""):
             raise ValueError("State mismatch")
-        root = Path(job["eval_file"]).parent
+        root = Path(path).parent
         expected_images = [
             (root / name).resolve(strict=True) for name in row.get("image_paths", [])
         ]
@@ -244,37 +241,49 @@ def check_reload(job, scored):
             if question != {k: v for k, v in answer.items() if k != "teacher_probs"}:
                 raise ValueError("Question or option mismatch")
             validate(probs, q["options"])
-            want = predictions[len(losses)]
-            validate(want, q["options"])
-            max_dprob = max(
-                max_dprob, max(abs(p - w) for p, w in zip(probs, want, strict=True))
-            )
-            winner = max(range(len(probs)), key=probs.__getitem__)
-            flips += winner != max(range(len(want)), key=want.__getitem__)
-            losses.append(-math.log(probs[q["target"]]))
-            correct += winner == q["target"]
+            yield q, probs
+
+
+def reload_metrics(job, scored):
+    run = Path(job["output_dir"])
+    report = json.loads((run / "report.json").read_text())
+    predictions = list(expected_decisions(job, report))
+    losses, correct, flips, max_dprob = [], 0, 0, 0.0
+    for q, probs in teacher_decisions(job["eval_file"], scored):
+        want = predictions[len(losses)]
+        validate(want, q["options"])
+        max_dprob = max(
+            max_dprob, max(abs(p - w) for p, w in zip(probs, want, strict=True))
+        )
+        winner = max(range(len(probs)), key=probs.__getitem__)
+        flips += winner != max(range(len(want)), key=want.__getitem__)
+        losses.append(-math.log(probs[q["target"]]))
+        correct += winner == q["target"]
     nll = sum(losses) / len(losses)
     expected = report["final_eval"]
     diff = abs(nll - expected["nll"])
-    print(
-        json.dumps(
-            dict(
-                rows=len(losses),
-                correct=correct,
-                nll=nll,
-                nll_error=diff,
-                flips=flips,
-                max_dprob=max_dprob,
-            )
-        )
+    passed = (
+        len(losses) == expected["rows"]
+        and not flips
+        and max_dprob <= 0.01
+        and correct == expected["correct"]
+        and diff <= 0.01
     )
-    if (
-        len(losses) != expected["rows"]
-        or flips
-        or max_dprob > 0.01
-        or correct != expected["correct"]
-        or not diff <= 0.01
-    ):
+    return dict(
+        rows=len(losses),
+        correct=correct,
+        nll=nll,
+        nll_error=diff,
+        flips=flips,
+        max_dprob=max_dprob,
+        passed=passed,
+    )
+
+
+def check_reload(job, scored):
+    result = reload_metrics(job, scored)
+    print(json.dumps(result))
+    if not result["passed"]:
         raise ValueError("Reloaded evaluation differs from training")
 
 

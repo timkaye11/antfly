@@ -848,6 +848,44 @@ python3 "$S/measure_decider_vision.py" "$FLASH" "$R/timed" --trainer "$TRAIN" --
 python3 "$S/measure_decider_vision.py" "$FLASH" "$R/timed-cached" --trainer "$TRAIN" --learning --timed --cache-mib 1024 --nvml-device 0 --reference-run "$R/timed/run"
 ```
 
+#### Reproduce the photo qualification
+
+Use Python 3.11+ with PyArrow for preparation and the same environment
+as the local update check for training and reporting. By default the
+script reads the cached 1,000-image Flickr8k test parquet under
+`~/.cache/antfly/conformance-fixtures/flickr8k/`. The filename is its
+SHA-256 followed by `.parquet`. Use `prepare --fixture PATH` for an
+existing copy. Both the input digest and the generated prompts are pinned.
+Keep the working files private. They include the photos, captions, and
+absolute paths. Merging temporarily needs space for a second checkpoint.
+
+```sh
+PHOTOS="$S/qualify_decider_photos.py"
+DATA="$R/photo-data"
+python3 "$PHOTOS" prepare "$DATA"
+
+# For 27B, use its checkpoint, a fresh directory, and a 2048 MiB budget.
+MODEL="$FLASH"
+RUN="$R/photo-flash"
+BUDGET=1024
+python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN" --trainer "$TRAIN" --cache-mib "$BUDGET" --nvml-device 0
+python3 "$PHOTOS" score base "$DATA" "$RUN" --trainer "$TRAIN"
+python3 "$PHOTOS" score merged "$DATA" "$RUN" --trainer "$TRAIN" --merge "$MERGE"
+python3 "$PHOTOS" report "$DATA" "$RUN" > "$RUN/results.json"
+```
+
+The report writes the measurements before returning a nonzero exit
+status on a reload mismatch. Run the cache comparison separately.
+Both runs capture the full trajectory. The cached run checks all six
+safetensors files, losses and metrics against the uncached control.
+
+```sh
+python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN/plain" --trainer "$TRAIN" --mixed --cache-mib 0 --nvml-device 0
+python3 "$PHOTOS" train "$MODEL" "$DATA" "$RUN/cached" --trainer "$TRAIN" --mixed --cache-mib "$BUDGET" --nvml-device 0 --reference-run "$RUN/plain/run"
+```
+
+#### HTTP checks
+
 The reload check uses a temporary checkpoint. For HTTP checks, set
 `MODELS_DIR` to the local models directory and `MERGED_ID` to a fresh
 model name. Save the merged checkpoint and capture the base reference
