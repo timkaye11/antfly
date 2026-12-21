@@ -40,6 +40,8 @@ pub const Device = struct {
     adapter_backward: regions.Program(regions.DenseAdapter),
     block_forward: regions.Program(regions.Block),
     block_backward: regions.Program(regions.Block),
+    block_save: regions.Program(regions.Block),
+    block_reuse: regions.Program(regions.Block),
     heads_forward: regions.Program(regions.Heads),
     heads_backward: regions.Program(regions.Heads),
     delta_forward: regions.Program(regions.Delta),
@@ -59,6 +61,8 @@ pub const Device = struct {
             .adapter_backward = try regions.denseAdapter(compute.allocator, true),
             .block_forward = try regions.gatedBlock(compute.allocator, false),
             .block_backward = try regions.gatedBlock(compute.allocator, true),
+            .block_save = try regions.gatedBlockPlan(compute.allocator, false, true),
+            .block_reuse = try regions.gatedBlockPlan(compute.allocator, true, true),
             .heads_forward = try regions.heads(compute.allocator, false),
             .heads_backward = try regions.heads(compute.allocator, true),
             .delta_forward = try regions.delta(compute.allocator, false),
@@ -317,13 +321,30 @@ pub const Frame = struct {
         offset: f32,
     };
 
+    /// Owns the forward outputs borrowed by one reverse block.
+    pub const BlockState = struct {
+        owner: Frame,
+        res: CT = undefined,
+        gate: CT = undefined,
+        up: CT = undefined,
+    };
+
     /// Mixer outputs join this frame. Its private replay workspace is
     /// released by the mixer before the next scheduled operation.
-    pub fn gatedBlock(f: *Frame, w: BlockWeights, mixer: anytype, x: CT, dy: ?CT) !CT {
-        const program = if (dy == null) &f.d.block_forward else &f.d.block_backward;
+    pub fn gatedBlock(f: *Frame, w: BlockWeights, mixer: anytype, x: CT, dy: ?CT, saved: ?*BlockState) !CT {
+        const program = if (saved != null)
+            (if (dy == null) &f.d.block_save else &f.d.block_reuse)
+        else if (dy == null) &f.d.block_forward else &f.d.block_backward;
         var reg = std.EnumArray(regions.Block, CT).initUndefined();
         reg.set(.x, x);
-        if (dy) |g| reg.set(.dy, g);
+        if (dy) |g| {
+            reg.set(.dy, g);
+            if (saved) |s| {
+                reg.set(.res, s.res);
+                reg.set(.gate, s.gate);
+                reg.set(.up, s.up);
+            }
+        }
         reg.set(.input_norm, w.input_norm);
         reg.set(.post_norm, w.post_norm);
         reg.set(.gate_weight, w.gate);
@@ -356,6 +377,11 @@ pub const Frame = struct {
                 if (arg == .branches) f.release(other.?);
             }
         }
+        if (dy == null) if (saved) |s| {
+            s.res = try s.owner.own(f.take(reg.get(.res)));
+            s.gate = try s.owner.own(f.take(reg.get(.gate)));
+            s.up = try s.owner.own(f.take(reg.get(.up)));
+        };
         return reg.get(if (dy == null) .output else .dx);
     }
 

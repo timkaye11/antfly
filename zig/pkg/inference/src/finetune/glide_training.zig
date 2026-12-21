@@ -43,6 +43,8 @@ pub const Config = struct {
     target: enum { decision, vision } = .decision,
     vision_layers: enum { last, all } = .last,
     vision_modules: []const []const u8 = &.{},
+    /// Extra FP32 activation payload per GPU. Zero replays every block.
+    vision_cache_mib: u32 = 0,
     rank: u32 = 8,
     alpha: f32 = 16,
     epochs: u32 = 3,
@@ -63,7 +65,7 @@ pub const Config = struct {
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
         if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
         if (self.target == .vision) try @import("glide_vision.zig").validateModules(self.vision_modules);
-        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0)) return error.VisionSettingsRequireVisionTarget;
+        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0 or self.vision_cache_mib != 0)) return error.VisionSettingsRequireVisionTarget;
     }
 };
 
@@ -526,6 +528,9 @@ test "GLiDE CUDA rejects incompatible vision training settings before loading we
     cfg.vision_layers = .all;
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
     cfg.vision_layers = .last;
+    cfg.vision_cache_mib = 128;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_cache_mib = 0;
     cfg.vision_modules = &.{"attn.qkv"};
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
 }

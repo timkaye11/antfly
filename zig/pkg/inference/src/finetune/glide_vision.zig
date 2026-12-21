@@ -14,8 +14,8 @@
 // limitations under the License.
 
 //! Vision LoRA through the frozen hybrid decoder. A row is unpadded. Only
-//! block boundaries survive the forward pass. Backward replays each block
-//! with the same projection, rotary, gating and interpolation operations.
+//! block boundaries are required to survive the forward pass. An optional
+//! cache retains exact FP32 inputs to avoid replaying frozen projections.
 const std = @import("std");
 const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
@@ -69,6 +69,38 @@ const DecoderLayer = struct {
     layer: usize,
     n: usize,
     pos: CT,
+    saved: ?*Saved = null,
+
+    const Saved = struct {
+        block: Frame.BlockState,
+        inputs: [4]CT = undefined,
+    };
+
+    fn recurrentWidths(c: Model) [4]usize {
+        const kh: usize = c.qwen35_linear_num_key_heads;
+        const vh: usize = c.qwen35_linear_num_value_heads;
+        return .{ (2 * kh + vh) * 128, vh * 128, vh, vh };
+    }
+
+    fn savedBytes(c: Model, layer: usize, n: usize) !usize {
+        var width: usize = c.hidden_size;
+        width += 2 * @as(usize, c.intermediate_size);
+        if (c.layerUsesQwen35LinearAttention(layer)) {
+            for (recurrentWidths(c)) |w| width += w;
+        } else {
+            width += 2 * (@as(usize, c.num_attention_heads) + c.effectiveKVHeads()) * c.headDim();
+        }
+        return std.math.mul(usize, n, width * @sizeOf(f32));
+    }
+
+    // These raw projections are read-only in both mixers. The saved frame
+    // owns them through the corresponding input adjoint, including failures.
+    fn mixerInput(l: DecoderLayer, index: usize, x: CT, w: CT, width: usize, backward: bool) !CT {
+        if (backward) if (l.saved) |s| return s.inputs[index];
+        const value = try l.f.project(x, w, null, l.n, l.config.hidden_size, width);
+        if (l.saved) |s| s.inputs[index] = try s.block.owner.own(l.f.take(value));
+        return value;
+    }
 
     fn weight(l: DecoderLayer, comptime suffix: []const u8) !CT {
         var buf: [192]u8 = undefined;
@@ -84,13 +116,13 @@ const DecoderLayer = struct {
         const kh: usize = c.qwen35_linear_num_key_heads;
         const vh: usize = c.qwen35_linear_num_value_heads;
         const h = c.hidden_size;
-        const widths = [_]usize{ (2 * kh + vh) * 128, vh * 128, vh, vh };
+        const widths = recurrentWidths(c);
         const names = .{ "qkv", "z", "b", "a" };
         var weights: [4]CT = undefined;
         var v: [4]CT = undefined;
         inline for (names, 0..) |name, i| {
             weights[i] = try l.weight("linear_attn.in_proj_" ++ name ++ ".weight");
-            v[i] = try f.project(x, weights[i], null, l.n, h, widths[i]);
+            v[i] = try l.mixerInput(i, x, weights[i], widths[i], dy != null);
         }
         const out = try l.weight("linear_attn.out_proj.weight");
         const result = try f.delta(.{ .n = l.n, .kh = kh, .vh = vh, .mixed = v[0], .z = v[1], .b = v[2], .a = v[3], .conv = try l.weight("linear_attn.conv1d.weight"), .log_a = try l.weight("linear_attn.A_log"), .bias = try l.weight("linear_attn.dt_bias"), .w = try l.weight("linear_attn.norm.weight"), .eps = c.norm_eps }, if (dy) |g| try f.inputGrad(g, out, l.n, vh * 128, h) else null);
@@ -118,11 +150,11 @@ const DecoderLayer = struct {
         const ow = try l.weight("self_attn.o_proj.weight");
         const qnw = try l.weight("self_attn.q_norm.weight");
         const knw = try l.weight("self_attn.k_norm.weight");
-        const qg = try f.reshape(try f.project(x, qw, null, n, h, 2 * qd), n * heads, 2 * d);
+        const qg = try f.reshape(try l.mixerInput(0, x, qw, 2 * qd, dy != null), n * heads, 2 * d);
         const q = try sliced(f, qg, 0, d);
         const gate = try f.reshape(try sliced(f, qg, d, 2 * d), n, qd);
-        const k = try f.project(x, kw, null, n, h, kd);
-        const v = try f.project(x, vw, null, n, h, kd);
+        const k = try l.mixerInput(1, x, kw, kd, dy != null);
+        const v = try l.mixerInput(2, x, vw, kd, dy != null);
         const s = c.mrope_section;
         const p = Frame.Attention{ .n = n, .heads = heads, .kv = kv, .dim = d, .rotary = 2 * (s[0] + s[1] + s[2]), .theta = c.rope_theta, .height = @intCast(s[1]), .width = @intCast(s[2]), .pos = l.pos };
         const a = try f.attention(p, try l.rms(q, qnw, null, d), try l.rms(k, knw, null, d), v);
@@ -156,7 +188,7 @@ const DecoderLayer = struct {
             .intermediate = l.config.intermediate_size,
             .eps = l.config.norm_eps,
             .offset = l.config.norm_weight_offset,
-        }, l, x, dy);
+        }, l, x, dy, if (l.saved) |s| &s.block else null);
     }
 };
 
@@ -336,6 +368,7 @@ const Example = struct {
     digest: [32]u8 = undefined,
     labels: []const train.Label = &.{},
     images: bool = false,
+    frozen: []?CT = &.{},
 
     fn prepare(self: *const Example, j: Job, a: A, file: []const u8) !train.PreparedExample {
         return switch (self.record) {
@@ -367,6 +400,33 @@ fn visualPrefix(c: Model) []const u8 {
 }
 
 const Split = struct { file: []const u8, rows: []const Row };
+
+// Only the prefix before the first trainable layer is immutable across
+// optimizer steps. Spend the remaining budget on a suffix of decoder
+// blocks for one state, so the first backward blocks free space promptly.
+const ActivationCache = struct {
+    owner: Frame,
+    limit: usize,
+    frozen_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    prefix_hits: usize = 0,
+    saved_blocks: usize = 0,
+
+    fn suffix(cache: *ActivationCache, c: Model, rows: usize) !usize {
+        var used = cache.frozen_bytes;
+        var i: usize = c.num_hidden_layers;
+        while (i > 0) : (i -= 1) {
+            const bytes = try DecoderLayer.savedBytes(c, i - 1, rows);
+            if (bytes > cache.limit - used) break;
+            used += bytes;
+        }
+        cache.peak_bytes = @max(cache.peak_bytes, used);
+        const blocks = c.num_hidden_layers - i;
+        cache.saved_blocks += blocks;
+        return blocks;
+    }
+};
+
 const Job = struct {
     a: A,
     io: std.Io,
@@ -378,6 +438,7 @@ const Job = struct {
     adapters: []Adapter,
     first: usize,
     teacher_weight: f64,
+    cache: *ActivationCache,
 
     fn load(j: Job, tmp: A, file: []const u8, ids: *train.Digests, training: bool) !Split {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(j.io, file, tmp, .limited(64 * 1024 * 1024));
@@ -398,6 +459,10 @@ const Job = struct {
             any = any or ex.media.count > 0;
             example.digest = ex.digest;
             example.images = ex.media.count > 0;
+            if (training and j.cache.limit != 0 and j.first > 0 and example.images) {
+                example.frozen = try tmp.alloc(?CT, ex.media.count);
+                @memset(example.frozen, null);
+            }
             example.labels = switch (example.record) {
                 .single => |r| try tmp.dupe(train.Label, &.{.{ .options = r.options.len, .target = r.target }}),
                 .joint => |r| try r.labels(tmp, if (training) j.teacher_weight else 0),
@@ -449,17 +514,33 @@ const Job = struct {
         var hidden = try tape.own(try cb.embeddingLookup(embedding, ids, n, h));
         const depth = c.vision_num_hidden_layers;
         const images = try a.alloc(Image, grids.len);
-        for (images, ex.media.tensors, geometry, layout.visual_spans) |*image, img, geo, span| {
+        for (images, ex.media.tensors, geometry, layout.visual_spans, 0..) |*image, img, geo, span, index| {
             const count = geo.patchCount();
             image.* = .{ .n = count, .pos = try positions(&tape, try projector.visionPositions(a, geo, c.vision_spatial_merge_size)), .inputs = try a.alloc(CT, depth + 1) };
-            const patch = try upload(&tape, img.asFloat32(), count, @intCast(img.shape[2]));
-            var x = try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo, &tape));
-            for (0..depth + 1) |i| {
+            const slot = if (example.frozen.len > 0) &example.frozen[index] else null;
+            const cached = if (slot) |s| s.* else null;
+            var x = cached orelse blk: {
+                const patch = try upload(&tape, img.asFloat32(), count, @intCast(img.shape[2]));
+                break :blk try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo, &tape));
+            };
+            if (cached != null) j.cache.prefix_hits += 1;
+            const start = if (cached != null) j.first else 0;
+            for (start..depth + 1) |i| {
                 var f = Frame{ .d = j.d };
                 defer f.deinit();
+                var borrowed = false;
+                if (i == j.first) if (slot) |s| {
+                    const bytes = kernels.count(x) * @sizeOf(f32);
+                    if (s.* == null and bytes <= j.cache.limit - j.cache.frozen_bytes) {
+                        s.* = try j.cache.owner.own(tape.take(x));
+                        j.cache.frozen_bytes += bytes;
+                        j.cache.peak_bytes = @max(j.cache.peak_bytes, j.cache.frozen_bytes);
+                    }
+                    borrowed = s.* != null;
+                };
                 image.inputs[i] = x;
                 const out = try j.vision(&f, image.*, i, x, null);
-                if (!backward or i < j.first) cb.free(tape.take(x));
+                if (!borrowed and (!backward or i < j.first)) tape.release(x);
                 x = try tape.own(f.take(out));
             }
             if (!try cb.copyRows2D(j.a, hidden, span.token_offset, x, 0, span.token_count, h)) return error.UnsupportedResidentQwenVision;
@@ -468,6 +549,11 @@ const Job = struct {
         const midloop = j.head.config.midloop;
         const visits: usize = c.num_hidden_layers + @as(usize, if (midloop) 24 else 0);
         const checkpoints = try a.alloc(CT, visits);
+        const retained = if (backward and j.cache.limit != 0) try j.cache.suffix(c, n) else 0;
+        const first_saved = visits - retained;
+        var states = try a.alloc(DecoderLayer.Saved, retained);
+        for (states) |*s| s.* = .{ .block = .{ .owner = .{ .d = j.d } } };
+        defer for (states) |*s| s.block.owner.deinit();
         var skip: ?CT = null;
         for (checkpoints, 0..) |*saved, i| {
             const step = decoder.layerStep(i, midloop);
@@ -475,7 +561,7 @@ const Job = struct {
             defer f.deinit();
             saved.* = hidden;
             if (step.save_input) skip = hidden;
-            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos };
+            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos, .saved = if (i >= first_saved) &states[i - first_saved] else null };
             var out = try layer.apply(hidden, null);
             if (step.interpolate) {
                 out = try f.scale(try f.add(out, skip.?), 0.5);
@@ -534,8 +620,12 @@ const Job = struct {
                 cb.free(tape.take(dy));
                 dy = skip.?;
             }
-            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos };
+            const layer = DecoderLayer{ .f = &f, .config = c, .layer = step.layer, .n = n, .pos = pos, .saved = if (visit >= first_saved) &states[visit - first_saved] else null };
             var dx = try layer.apply(checkpoints[visit], dy);
+            if (layer.saved) |s| {
+                s.block.owner.deinit();
+                states = states[0 .. states.len - 1];
+            }
             if (step.save_input) {
                 dx = try f.add(dx, skip.?);
                 cb.free(tape.take(skip.?));
@@ -679,7 +769,15 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     try d.compute.enableResidentTrainingMath();
     const adapters = try targets(tmp, c, cfg);
     const first = if (std.mem.indexOf(u8, adapters[0].name, ".merger.") != null) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
-    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight };
+    if (cfg.vision_cache_mib != 0) {
+        if (!head.config.joint) return error.UnsupportedGlideBackbone;
+        // A small saved activation must not pin the much larger allocation
+        // just released by a widened weight. Honor explicit allocator limits.
+        d.compute.configureBoundedTemporaryReuse();
+    }
+    var cache = ActivationCache{ .owner = .{ .d = &d }, .limit = try std.math.mul(usize, cfg.vision_cache_mib, 1024 * 1024) };
+    defer cache.owner.deinit();
+    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, true);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, false);
@@ -765,11 +863,48 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_eval = final_eval,
         .attention_kernel = "cuda_f32",
         .projection_math = d.projection_math,
+        .vision_cache_mib = cfg.vision_cache_mib,
+        .vision_cache_peak_bytes = cache.peak_bytes,
+        .vision_prefix_hits = cache.prefix_hits,
+        .decoder_blocks_saved = cache.saved_blocks,
         .trajectory_dense_gradient = "F32 cotangent of BF16 effective weights, summed over the mean batch loss",
     }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
     std.debug.print("GLiDE CUDA vision LoRA, {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
+}
+
+test "GLiDE CUDA vision cache budgets the decoder suffix after frozen image features" {
+    const c = Model{
+        .family = .qwen3_5,
+        .hidden_size = 2560,
+        .intermediate_size = 9216,
+        .num_hidden_layers = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 4,
+        .attention_head_dim = 256,
+        .qwen35_has_linear_attention = true,
+        .qwen35_full_attention_interval = 4,
+        .qwen35_linear_num_key_heads = 16,
+        .qwen35_linear_num_value_heads = 32,
+    };
+    const rows = 127;
+    const block = 2560 + 2 * 9216;
+    const full = (block + 2 * (16 + 4) * 256) * rows * 4;
+    const recurrent = (block + 64 * 128 + 32 * 128 + 2 * 32) * rows * 4;
+    try std.testing.expectEqual(full, try DecoderLayer.savedBytes(c, 3, rows));
+    try std.testing.expectEqual(recurrent, try DecoderLayer.savedBytes(c, 2, rows));
+    var cache = ActivationCache{ .owner = undefined, .limit = full, .frozen_bytes = 1 };
+    try std.testing.expectEqual(0, try cache.suffix(c, rows));
+    cache.limit += 1;
+    try std.testing.expectEqual(1, try cache.suffix(c, rows));
+    cache.limit += recurrent;
+    try std.testing.expectEqual(2, try cache.suffix(c, rows));
+    try std.testing.expectEqual(cache.limit, cache.peak_bytes);
+    cache.limit += 2 * recurrent;
+    try std.testing.expectEqual(4, try cache.suffix(c, rows));
+    try std.testing.expectEqual(0, try cache.suffix(c, 8 * rows));
+    try std.testing.expectEqual(7, cache.saved_blocks);
 }
 
 test "GLiDE CUDA vision selects every projection once and rejects invalid jobs" {
@@ -844,6 +979,58 @@ fn inner(f: *Frame, x: CT, y: CT) !f64 {
     var sum: f64 = 0;
     for (xs, ys) |u, v| sum += @as(f64, u) * v;
     return sum;
+}
+
+test "GLiDE CUDA retained FP32 block survives forward cleanup and matches the replayed input gradient" {
+    const Mixer = struct {
+        frame: *Frame,
+        forwards: usize = 0,
+
+        pub fn applyMixer(self: *@This(), x: CT, dy: ?CT) !CT {
+            if (dy == null) self.forwards += 1;
+            return self.frame.scale(dy orelse x, 0.5);
+        }
+    };
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .f32;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const w = Frame.BlockWeights{
+        .input_norm = try testData(&f, 16, 1),
+        .post_norm = try testData(&f, 16, 2),
+        .gate = try testData(&f, 16 * 32, 3),
+        .up = try testData(&f, 16 * 32, 4),
+        .down = try testData(&f, 16 * 32, 5),
+        .rows = 3,
+        .hidden = 16,
+        .intermediate = 32,
+        .eps = 1e-6,
+        .offset = 1,
+    };
+    const x = try f.reshape(try testData(&f, 3 * 16, 6), 3, 16);
+    const dy = try f.reshape(try testData(&f, 3 * 16, 7), 3, 16);
+    var mixer = Mixer{ .frame = &f };
+    const expected = try cb.toFloat32(try f.gatedBlock(w, &mixer, x, dy, null), a);
+    defer a.free(expected);
+    try std.testing.expectEqual(1, mixer.forwards);
+    var state = Frame.BlockState{ .owner = .{ .d = &d } };
+    defer state.owner.deinit();
+    {
+        var forward = Frame{ .d = &d };
+        defer forward.deinit();
+        mixer.frame = &forward;
+        _ = try forward.gatedBlock(w, &mixer, x, null, &state);
+    }
+    mixer.frame = &f;
+    const actual = try cb.toFloat32(try f.gatedBlock(w, &mixer, x, dy, &state), a);
+    defer a.free(actual);
+    try std.testing.expectEqual(2, mixer.forwards);
+    try std.testing.expectEqualSlices(f32, expected, actual);
 }
 
 test "GLiDE CUDA hybrid adjoints match directional differences for repeated heads and four causal taps" {
