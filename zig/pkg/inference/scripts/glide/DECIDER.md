@@ -601,13 +601,115 @@ image-only predicate and choice, and `attn.proj` on all 24 blocks plus
 two questions over separate optimizer updates. Every selected projection
 received nonzero B-factor gradients at both updates.
 
+### Photo verification and routing on GB10
+
+**Neither adapter improved binary accuracy on this task.** The
+[per-model results](cuda-gb10-decider-photos.json) compare the base
+checkpoint and its merged vision adapter through the same CUDA teacher
+exporter. Both ran one epoch on 40 photos with four decisions per photo,
+rank 8, alpha 16, learning rate 0.0002 and eight decisions per update.
+Only the last encoder block's MLP output projection was adapted. CPU
+replay of the LoRA chain rule and AdamW passed all 40 updates using
+the trainer's dense gradients. Peak sampled GPU process memory was
+11.42 GiB for Flash and 53.35 GiB for 27B.
+
+The fixture uses a local split of the 1,000-photo Flickr8k test shard.
+It is a proxy for photo decisions and does not measure production routing
+quality. Sorting by JPEG SHA-256 assigns disjoint candidate pools before
+mining. After excluding duplicate captions and selecting pairs, the
+calibration and test sets have 120 and 512 photos respectively. No image
+or selected caption crosses splits. This is a custom evaluation, with
+no guarantee that the base models never saw these images.
+
+Each group of four photos contains two pairs selected by Jaccard
+similarity of caption terms. A hard swap within a pair shares at least
+two terms with the destination photo's captions and introduces at least
+one new term. An easy swap across pairs shares none. Each selected
+caption appears once on its source photo and once on another photo.
+Some swaps may still describe the other photo correctly. The routing
+column credits a caption only if its source photo gets a higher match
+probability than the hard distractor. All four variants routed 512/512
+easy pairs correctly.
+
+| Checkpoint | Correct / 2,048 | Matches accepted / 1,024 | Hard swaps accepted / 512 | Easy swaps accepted / 512 | Hard routes / 512 |
+|---|---:|---:|---:|---:|---:|
+| Flash base | 1,895 | 987 | 116 | 0 | 487 |
+| Flash merged | 1,895 | 988 | 117 | 0 | 488 |
+| 27B base | 1,914 | 995 | 104 | 1 | 488 |
+| 27B merged | 1,914 | 995 | 104 | 1 | 487 |
+
+Flash corrected one error and introduced one. The 95% paired bootstrap
+interval for the accuracy change was −0.15 to +0.15 percentage points
+using 5,000 resamples of whole four-photo groups. The 27B adapter
+changed no binary winners. Its bootstrap distribution is consequently
+zero on this sample. Neither result establishes equivalence.
+
+#### Calibration and reloads
+
+Each variant fits one temperature on 480 calibration decisions by
+minimizing binary negative log likelihood (NLL). The table shows test
+values before and after scaling. Expected calibration error (ECE) uses
+ten equal-width bins of match probability. The Brier score is the mean
+squared error of the same probability. The fitted temperature multiplies
+the checkpoint's existing temperature for this offline comparison only.
+
+| Checkpoint | Multiplier | NLL | Brier | ECE |
+|---|---:|---:|---:|---:|
+| Flash base | 0.780 | 0.20116 → 0.20343 | 0.05772 → 0.05769 | 0.01590 → 0.01891 |
+| Flash merged | 0.780 | 0.20105 → 0.20331 | 0.05767 → 0.05763 | 0.01582 → 0.01797 |
+| 27B base | 1.020 | 0.19206 → 0.19110 | 0.05138 → 0.05134 | 0.02946 → 0.02869 |
+| 27B merged | 1.018 | 0.19197 → 0.19108 | 0.05137 → 0.05134 | 0.02959 → 0.02972 |
+
+The trainer's evaluation file contains just the first four calibration
+photos. The separate reload check compares the 16 final FP32 training
+predictions with the merged CUDA export at the original temperature.
+The 27B check passed with maximum probability difference 0.00499.
+**Flash failed the zero-winner-change check.** The sixth decision was a
+true match. Its probability fell from 0.502003 in training to 0.497098
+after reloading, compared with 0.496005 on base Flash. This calibration
+example is outside the 2,048 test decisions.
+
+Repeating the Flash reload with `ANTFLY_GLIDE_CUDA_FP32=1` put that
+probability at 0.500849 and preserved all 16 winners. Maximum probability
+error fell to 0.00198. This shows sensitivity to the inference precision
+path. The FP32 control uses more memory and leaves the failure on the
+default path unresolved.
+
+#### Mixed-image activation cache
+
+The three training requests contained one, four and two photos in
+that order. Each asked four questions about the last photo. Batches
+of five split both multi-image requests across updates and left a
+two-decision final batch. Evaluation used two more photos. The cached
+and uncached runs on each checkpoint produced identical losses, metrics
+and bytes in all six safetensors files. The cached runs each reused
+20 vision prefixes. Flash retained 58 decoder block visits and 27B
+retained 69.
+
+| Model | Budget | Uncached updates | Cached updates | Uncached peak | Cached peak |
+|---|---:|---:|---:|---:|---:|
+| Flash | 1 GiB | 13.93 s | 13.06 s | 11.24 GiB | 11.54 GiB |
+| 27B | 2 GiB | 77.86 s | 105.85 s | 53.43 GiB | 53.97 GiB |
+| 27B, cached first | 2 GiB | 80.86 s | 96.07 s | 53.37 GiB | 54.03 GiB |
+
+These timings include trajectory capture during the three updates.
+Peaks are per-process NVML samples at 50 ms intervals across the
+whole job. In the repeat, another compute process was present in all
+35 samples taken every five seconds during the two update windows.
+The repeat also matched the initial uncached capture exactly. The 2 GiB
+cache added 36% and 19% to 27B update time on this workload. Keep
+`vision_cache_mib` at its default of zero for similar batches pending
+isolated profiling. The gains on small repeated tiles do not generalize
+to these requests.
+
 ### Remaining single-GPU training work
 
-1. Check merged models on a larger independent set of real routing and
-   image decisions, including hard negatives and calibration.
-2. Measure the cache on long mixed-image batches. Check any further
-   projection optimizations against the frozen FP32 trajectories and
-   retain the separate BF16 publisher comparison.
+1. Profile the 27B mixed-image slowdown on an idle GPU. Compare exact-size
+   temporary reuse with and without activation retention at the same
+   memory ceiling. Preserve the FP32 and BF16 controls.
+2. Test on adjudicated routing examples with representative class
+   frequencies and a separate calibration set. Verify near-threshold
+   decisions on the actual deployed inference path after every merge.
 3. Trace the remaining readout and decoder adapter discrepancies in the
    earlier training results separately from vision LoRA.
 
@@ -875,7 +977,14 @@ python3 "$PHOTOS" report "$DATA" "$RUN" > "$RUN/results.json"
 ```
 
 The report writes the measurements before returning a nonzero exit
-status on a reload mismatch. Run the cache comparison separately.
+status on a reload mismatch. For the separate precision control, keep
+`RUN` set to the Flash directory and run the following once.
+
+```sh
+ANTFLY_GLIDE_CUDA_FP32=1 python3 "$S/qualify_decider.py" reload "$RUN/job.json" --trainer "$TRAIN" --merge "$MERGE"
+```
+
+Run the cache comparison separately.
 Both runs capture the full trajectory. The cached run checks all six
 safetensors files, losses and metrics against the uncached control.
 
