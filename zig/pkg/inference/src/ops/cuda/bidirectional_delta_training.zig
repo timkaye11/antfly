@@ -31,6 +31,9 @@ const Program = embedded.EmbeddedModule(struct {
 pub const Device = struct {
     cb: *ops.ComputeBackend,
     compute: *cuda.CudaCompute,
+    // Long reverse paths can lose small cotangents when both operands
+    // are narrowed before every projection. Keep storage independent of math.
+    projection_math: enum { storage, f32 } = .storage,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
     adapter_forward: regions.Program(regions.DenseAdapter),
@@ -212,9 +215,36 @@ pub const Frame = struct {
         if (tensor(w).buffer.len < n * (if (dtype == 0) @as(usize, 4) else 2)) return error.InvalidShape;
         try f.launch(.add_low_rank_bf16, blocks(n), 256, .{ ptr(w), ptr(adjustment), s, dtype, try size(n) });
     }
+    fn wideWeight(f: *Frame, w: CT, rows: usize, cols: usize) !CT {
+        const weight = tensor(w);
+        const len = try std.math.mul(usize, rows, cols);
+        if (weight.quant_type != null or weight.elem_count != len) return error.InvalidShape;
+        if (weight.dtype == .f32) return w;
+        if (weight.dtype != .bf16 and weight.dtype != .f16) return error.UnsupportedTensorType;
+        if (weight.buffer.len < try std.math.mul(usize, len, 2)) return error.InvalidShape;
+        const wide = try f.alloc(rows, cols);
+        const c = f.d.compute;
+        try c.scalar_clamp_kernel.widen16Bit(&c.ctx, weight.buffer.ptr, ptr(wide), len, weight.dtype == .bf16);
+        return wide;
+    }
+
     pub fn project(f: *Frame, x: CT, w: CT, bias: ?CT, m: usize, k: usize, n: usize) !CT {
         try check(x, m * k);
         if (count(w) != k * n) return error.InvalidShape;
+        if (f.d.projection_math == .f32) {
+            const wide = try f.wideWeight(w, n, k);
+            defer if (wide != w) f.release(wide);
+            const y = try f.dot(x, wide, m, k, n, false, true);
+            if (bias) |b| {
+                try check(b, n);
+                const biased = (try f.d.cb.addBiasRowsConsume(y, b, m, n)) orelse return error.UnsupportedOperation;
+                if (biased != y) {
+                    _ = f.take(y);
+                    return f.own(biased);
+                }
+            }
+            return y;
+        }
         if (bias) |b| {
             try check(b, n);
             return f.own(try f.d.cb.linear(x, w, b, m, k, n));
@@ -224,6 +254,11 @@ pub const Frame = struct {
     pub fn inputGrad(f: *Frame, dy: CT, w: CT, m: usize, k: usize, n: usize) !CT {
         const weight = tensor(w);
         if (weight.dtype == .f32) return f.dot(dy, w, m, n, k, false, false);
+        if (f.d.projection_math == .f32) {
+            const wide = try f.wideWeight(w, n, k);
+            defer f.release(wide);
+            return f.dot(dy, wide, m, n, k, false, false);
+        }
         try check(dy, m * n);
         if (count(w) != k * n or weight.buffer.len < k * n * 2) return error.InvalidShape;
         const out = try f.alloc(m, k);
@@ -422,19 +457,7 @@ pub const Frame = struct {
         try check(p.z, n * vh * 128);
         try check(p.a, n * vh);
         try check(p.b, n * vh);
-        const filter = tensor(p.conv);
-        if (filter.quant_type != null or filter.elem_count != width * 4) return error.InvalidShape;
-        const conv = switch (filter.dtype) {
-            .f32 => p.conv,
-            .f16, .bf16 => blk: {
-                if (filter.buffer.len < width * 8) return error.InvalidShape;
-                const result = try f.alloc(width, 4);
-                const c = f.d.compute;
-                try c.scalar_clamp_kernel.widen16Bit(&c.ctx, filter.buffer.ptr, ptr(result), width * 4, filter.dtype == .bf16);
-                break :blk result;
-            },
-            else => return error.UnsupportedTensorType,
-        };
+        const conv = try f.wideWeight(p.conv, width, 4);
         try check(conv, width * 4);
         try check(p.log_a, vh);
         try check(p.bias, vh);

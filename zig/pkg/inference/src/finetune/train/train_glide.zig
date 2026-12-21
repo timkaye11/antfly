@@ -51,7 +51,7 @@ fn help() void {
         \\with target and/or teacher_probs. GLiDE-27B also accepts images alongside text.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
-        \\Decider vision LoRA is experimental. Independent gradient checks failed on both models.
+        \\Experimental Decider vision LoRA uses FP32 projection math. BF16 gradients can differ substantially.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
         \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
         \\merger.linear_fc1 and merger.linear_fc2.

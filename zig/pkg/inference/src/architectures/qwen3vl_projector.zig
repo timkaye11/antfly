@@ -2410,7 +2410,7 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
     const count = geometry.patchCount();
-    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
+    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry, null);
     defer cb.free(hidden);
     const positions = try visionPositions(a, geometry, cfg.spatial_merge);
     defer a.free(positions);
@@ -2425,14 +2425,14 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
 }
 
 /// Share the frozen patch stem and interpolated offsets with vision training.
-pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry, frame: anytype) !CT {
     const cfg = try configFromResidentModel(config);
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
-    return embedPatches(cb, a, &weights, cfg, patches, geometry);
+    return embedPatches(cb, a, &weights, cfg, patches, geometry, frame);
 }
 
-fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry) !CT {
+fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry, frame: anytype) !CT {
     const count = geometry.patchCount();
     const area = cfg.patch_size * cfg.patch_size;
     const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
@@ -2443,7 +2443,10 @@ fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *Weigh
     const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
     defer cb.free(matrix);
     const bias = try weights.weight("v.patch_embd.bias");
-    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
+    const embedded = if (comptime @TypeOf(frame) == @TypeOf(null))
+        try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden)
+    else
+        frame.take(try frame.project(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden));
     defer cb.free(embedded);
     const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
     defer cb.free(offsets);

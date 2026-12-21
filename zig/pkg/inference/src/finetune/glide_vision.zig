@@ -453,7 +453,7 @@ const Job = struct {
             const count = geo.patchCount();
             image.* = .{ .n = count, .pos = try positions(&tape, try projector.visionPositions(a, geo, c.vision_spatial_merge_size)), .inputs = try a.alloc(CT, depth + 1) };
             const patch = try upload(&tape, img.asFloat32(), count, @intCast(img.shape[2]));
-            var x = try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo));
+            var x = try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo, &tape));
             for (0..depth + 1) |i| {
                 var f = Frame{ .d = j.d };
                 defer f.deinit();
@@ -672,9 +672,10 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
-    if (head.config.joint) std.log.warn("Decider vision LoRA is experimental. Independent gradient checks failed on Flash and 27B. See scripts/glide/DECIDER.md.", .{});
+    if (head.config.joint) std.log.warn("Experimental Decider vision LoRA uses FP32 projection math. Gradients can differ substantially from BF16 inference. See scripts/glide/DECIDER.md.", .{});
     var d = try kernels.Device.init(cb);
     defer d.deinit();
+    if (head.config.joint) d.projection_math = .f32;
     try d.compute.enableResidentTrainingMath();
     const adapters = try targets(tmp, c, cfg);
     const first = if (std.mem.indexOf(u8, adapters[0].name, ".merger.") != null) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
@@ -763,6 +764,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_train = final_train,
         .final_eval = final_eval,
         .attention_kernel = "cuda_f32",
+        .projection_math = d.projection_math,
         .trajectory_dense_gradient = "F32 cotangent of BF16 effective weights, summed over the mean batch loss",
     }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
@@ -889,6 +891,33 @@ test "GLiDE CUDA hybrid adjoints match directional differences for repeated head
             pair[j] = try inner(&f, try f.attend(att, h), seed);
         }
         try std.testing.expectApproxEqAbs((pair[0] - pair[1]) / (2 * eps), try inner(&f, g, t), 0.001);
+    }
+}
+
+test "GLiDE CUDA vision FP32 projections retain small activations and cotangents with narrow weights" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .f32;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const x = try upload(&f, &.{ 1.0001220703125, -1, 2 }, 1, 3);
+    const bias = try upload(&f, &.{ -2, 2 }, 1, 2);
+    const tiny: f32 = 0x1p-28;
+    const dy = try upload(&f, &.{ tiny, -2 * tiny }, 1, 2);
+    for ([_]bool{ false, true }) |bf16| {
+        const one: u16 = if (bf16) 0x3f80 else 0x3c00;
+        const data = [_]u16{ one, one, one, one, 0, one | 0x8000 };
+        const w = try f.own((try cb.fromConstantBytes(std.mem.asBytes(&data), if (bf16) .bf16 else .f16, &.{ 2, 3 })).?);
+        const y = try cb.toFloat32(try f.project(x, w, bias, 1, 3, 2), a);
+        defer a.free(y);
+        try std.testing.expectEqualSlices(f32, &.{ 0x1p-13, 1 + 0x1p-13 }, y);
+        const dx = try cb.toFloat32(try f.inputGrad(dy, w, 1, 3, 2), a);
+        defer a.free(dx);
+        try std.testing.expectEqualSlices(f32, &.{ -tiny, tiny, 3 * tiny }, dx);
     }
 }
 
