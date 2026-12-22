@@ -298,4 +298,5 @@ pub const regions = r.regions(&.{
     r.cudaSourceFamily("reduce.rotary.pair_i32.bf16_source", @embedFile("native/cuda/rotary_pair_source.cu")),
     r.cudaSourceFamily("pool.spatial.gemm.f32_bf16", @embedFile("native/cuda/spatial_pool_gemm.cu")),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "attention.hsd_bf16", @import("native/attention_programs.zig").cuda_hsd_bf16),
+    r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "attention.hsd_bf16_vjp", @import("native/attention_programs.zig").cuda_hsd_bf16_vjp),
 });

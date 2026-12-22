@@ -409,6 +409,7 @@ pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode
 /// an independent sequence in the shared online BF16 attention program.
 pub const Bf16HeadMajorAttention = struct {
     pub const entry = "antfly_sdpa_hsd_bf16_d256_m16n128";
+    pub const score_vjp = "antfly_sdpa_hsd_bf16_d256_score_vjp";
     pub const dim = 256;
     pub const query_tile = 16;
     pub const key_tile = 128;
@@ -417,6 +418,7 @@ pub const Bf16HeadMajorAttention = struct {
 
 pub const bidirectional_delta_training_entries = .{
     .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
+    .sdpa_hsd_bf16_score_vjp = Bf16HeadMajorAttention.score_vjp,
     .row_norm_f32_vjp = "row_norm_f32_vjp",
     .activation_product_f32_vjp = "activation_product_f32_vjp",
     .add_low_rank_bf16 = "add_low_rank_bf16",

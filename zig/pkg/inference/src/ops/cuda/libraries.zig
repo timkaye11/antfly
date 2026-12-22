@@ -469,6 +469,16 @@ pub const Cublas = struct {
     }
 
     pub fn stridedBatchedBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, transpose_rhs: bool) !void {
+        return self.batchedBf16(stream, output, lhs, rhs, batches, rows, width, columns, .{ .transpose_rhs = transpose_rhs });
+    }
+
+    /// Dense row-major batches with F32 accumulation. Attention replay keeps
+    /// scores and probability cotangents in F32, publishing Q/K/V grads in BF16.
+    pub fn batchedBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, lhs: *const anyopaque, rhs: *const anyopaque, batches: usize, rows: usize, width: usize, columns: usize, options: struct {
+        transpose_lhs: bool = false,
+        transpose_rhs: bool = false,
+        output_f32: bool = false,
+    }) !void {
         const gemm = self.library.fns.gemmStridedBatchedEx orelse return error.UnsupportedCublasBf16;
         const batch = std.math.cast(c_int, batches) orelse return error.InvalidCublasShape;
         const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
@@ -478,7 +488,7 @@ pub const Cublas = struct {
         try self.bindStream(stream);
         const alpha: f32 = 1;
         const beta: f32 = 0;
-        try check(gemm(self.handle, if (transpose_rhs) CUBLAS_OP_T else CUBLAS_OP_N, CUBLAS_OP_N, n, m, k, &alpha, rhs, CUDA_R_16BF, if (transpose_rhs) k else n, @as(i64, n) * k, lhs, CUDA_R_16BF, k, @as(i64, m) * k, &beta, output, CUDA_R_16BF, n, @as(i64, m) * n, batch, CUBLAS_COMPUTE_32F, 99));
+        try check(gemm(self.handle, if (options.transpose_rhs) CUBLAS_OP_T else CUBLAS_OP_N, if (options.transpose_lhs) CUBLAS_OP_T else CUBLAS_OP_N, n, m, k, &alpha, rhs, CUDA_R_16BF, if (options.transpose_rhs) k else n, @as(i64, n) * k, lhs, CUDA_R_16BF, if (options.transpose_lhs) m else k, @as(i64, m) * k, &beta, output, if (options.output_f32) CUDA_R_32F else CUDA_R_16BF, n, @as(i64, m) * n, batch, CUBLAS_COMPUTE_32F, 99));
         self.calls +|= 1;
     }
 

@@ -355,6 +355,11 @@ __device__ __forceinline__ void antfly_attention_block_bf16(
                     : (sum > 0.0f ? 1.0f / sum : 0.0f);
             if (Split && row < valid_rows)
                 partial_lse[(((size_t)split * batch + b) * q_heads + qh) * seq + qt + row] = sum > 0.0f ? __fadd_rn(running_max[row], __logf(sum)) : -INFINITY;
+            // Efficient scores are in log2 space. Training replays normalized
+            // probabilities from the natural-log partition of each live row.
+            if (!Split && Schedule == AntflyAttentionSchedule::EfficientBF16 && partial_lse && row < valid_rows)
+                partial_lse[((size_t)b * q_heads + qh) * seq + qt + row] = sum > 0.0f
+                    ? __fmaf_rn(running_max[row], 0.6931471805599453f, __logf(sum)) : -INFINITY;
         }
     );
 #undef ANTFLY_BF16_ATTENTION_ROW_PHASE

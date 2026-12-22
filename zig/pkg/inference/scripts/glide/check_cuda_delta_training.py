@@ -216,6 +216,33 @@ def compare(name, actual, expected):
     print(name, (actual - expected).abs().max().item())
 
 
+def online_vjp(launch, q, k, v, output, lse, seed):
+    """Replay the graph contractions around the generated score VJP."""
+    _, heads, n, dim = q.shape
+    scores = torch.bmm(q[0], k[0].mT, out_dtype=torch.float32)
+    dp = torch.bmm(seed[0], v[0].mT, out_dtype=torch.float32)
+    storage = torch.full((2, scores.numel() + 32), 71, device=q.device, dtype=q.dtype)
+    prob, ds = storage[:, 16:-16].view(2, heads, n, n)
+    launch(
+        "antfly_sdpa_hsd_bf16_d256_score_vjp",
+        heads * n,
+        dim,
+        prob,
+        ds,
+        scores,
+        dp,
+        output,
+        seed,
+        lse,
+        n,
+    )
+    if not (storage[:, :16].eq(71).all() and storage[:, -16:].eq(71).all()):
+        raise AssertionError("Attention score VJP guard changed")
+    if n == 1:  # Avoid a Triton JIT dependency for a scalar product.
+        return ds * k, ds * q, prob * seed
+    return ds @ k, ds.mT @ q, prob.mT @ seed
+
+
 def qualify_online_attention(launch):
     # Retain the explicit mask. Omitting it selects a different probability
     # schedule even when every key is valid.
@@ -227,7 +254,11 @@ def qualify_online_attention(launch):
                 3, 1, heads, n, 256, dtype=torch.bfloat16, device="cuda"
             )
             mask = torch.ones((1, 1, 1, n), device=q.device, dtype=torch.bool)
+            for operand in (q, k, v):
+                operand.requires_grad_()
             expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            normalizers = torch.full((heads * n + 32,), 71.0, device=q.device)
+            lse = normalizers[16:-16]
             storage = torch.full(
                 (q.numel() + 32,), 71.0, device=q.device, dtype=q.dtype
             )
@@ -241,6 +272,7 @@ def qualify_online_attention(launch):
                 k,
                 v,
                 n,
+                lse,
                 grid_y=(n + 15) // 16,
                 grid_z=heads,
                 shared=20864,
@@ -248,7 +280,28 @@ def qualify_online_attention(launch):
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
             if not (storage[:16].eq(71).all() and storage[-16:].eq(71).all()):
                 raise AssertionError("Attention output guard changed")
-            print("BF16 efficient attention", heads, n, "exact")
+            if not (normalizers[:16].eq(71).all() and normalizers[-16:].eq(71).all()):
+                raise AssertionError("Attention normalizer guard changed")
+            seed = torch.randn_like(actual)
+            reference = torch.autograd.grad(expected, (q, k, v), seed)
+            with torch.no_grad():
+                grads = online_vjp(launch, q, k, v, actual, lse, seed)
+            errors = []
+            for grad, ref in zip(grads, reference, strict=True):
+                # A single key gives a nearly zero score gradient.
+                error = (
+                    grad.float() - ref.float()
+                ).norm() / ref.float().norm().clamp_min(1)
+                if not error <= 0.0005:
+                    raise AssertionError(f"Attention VJP error {error} at {heads}x{n}")
+                errors.append(float(error))
+            print(
+                "BF16 efficient attention",
+                heads,
+                n,
+                "exact, Q/K/V gradient errors",
+                errors,
+            )
 
 
 def qualify_mixer_order():

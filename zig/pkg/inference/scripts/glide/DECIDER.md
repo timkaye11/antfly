@@ -918,6 +918,52 @@ drift was below 6.10e-5. With the switch unset, the Flash BF16 jobs
 reproduced every baseline tensor and step loss. Flash FP32 did the
 same with the switch set.
 
+##### Decoder full-attention backward
+
+Set `ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD=1` to test the shared
+[BF16 replay schedule](CUDA.md) with `vision_precision=bf16` and
+256-channel decoder heads. This also enables online forward. Check
+`online_bf16_attention` and `online_bf16_backward` in the report.
+Setting only the forward switch retains the dense FP32 adjoint.
+
+In the [GB10 backward checks](cuda-gb10-decider-attention-backward.json),
+we streamed the publisher layers on the same two-page and OCR requests.
+Each comparison used identical expanded Q, K, V and a random BF16 output
+cotangent. We compared the generated score kernel and batched products
+against masked PyTorch efficient SDPA autograd before the grouped K/V sum
+and inverse rotary transform. All 144 layer, request and gradient
+combinations improved. The table gives mean relative L2 errors across
+full-attention layers, in Q, K, V order.
+
+| Request | Dense FP32 backward | BF16 replay |
+| --- | --- | --- |
+| Flash, two pages | 0.831%, 0.526%, 0.263% | 0.0114%, 0.0100%, 0.0071% |
+| Flash, OCR | 0.786%, 0.491%, 0.261% | 0.0068%, 0.0117%, 0.0088% |
+| 27B, two pages | 0.687%, 0.467%, 0.260% | 0.0075%, 0.0078%, 0.0064% |
+| 27B, OCR | 0.668%, 0.444%, 0.260% | 0.0072%, 0.0075%, 0.0094% |
+
+**Keep BF16 replay experimental.** The 5% gate applies to the dense
+vision and LoRA gradients at every update. Both configurations share
+the online forward and use their own native pre-update weights.
+
+| Fixture | Failed steps | Forward only, worst | BF16 replay, worst | Replay peak GiB |
+| --- | --- | ---: | ---: | ---: |
+| Flash OCR | 1, 3, 4, 6 | 87.83% | 58.40% | 11.14 |
+| Flash split request, 40% teacher | 1, 2 | 18.52% | 22.03% | 8.98 |
+| 27B OCR | 1, 3, 4, 6 | 413.38% | 425.59% | 53.40 |
+
+The initial loss matched the forward-only run on all three fixtures.
+On 27B, the first dense vision gradient already differed from the
+publisher by 108.13% before any updates. The worst error came at step
+four, when the LoRA A gradient had cosine −0.771 with the reference.
+Both OCR jobs kept zero vision gradients on text-only steps 2 and 5.
+Independent CPU replay of the captured dense gradients reproduced the
+factor gradients and AdamW weights within 1.12e-8 across all 14 updates.
+Flash default BF16, forward-only BF16 and FP32 controls reproduced all
+37 saved tensor files and every step loss. Merging and reloading the
+three replay adapters preserved all six held-out decisions, with
+maximum absolute probability drift below 3.66e-5.
+
 #### Publisher BF16 vision training
 
 For applications that need the publisher's BF16 backward pass,

@@ -329,10 +329,27 @@ extern "C" __global__ void delta128_gate_adjoint_f32(const float *a,const float 
 #include "../kernels/online_attention_bf16.cuh"
 extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d256_m16n128(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
-    const __nv_bfloat16* v, unsigned rows) {
+    const __nv_bfloat16* v, unsigned rows, float* lse) {
     using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::EfficientBF16, 256, false>;
     static_assert(Tile::query_tile == 16 && Tile::key_tile == 128);
     antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, 256>(
-        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 0.0625f);
+        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, lse, 1, 0, 0.0625f);
 }
 // tile-codegen:end attention.hsd_bf16 family
+
+// tile-codegen:begin attention.hsd_bf16_vjp family (do not edit; run: zig build tile-kernel-codegen -- --write)
+extern "C" __global__ void antfly_sdpa_hsd_bf16_d256_score_vjp(
+    __nv_bfloat16* prob, __nv_bfloat16* ds, const float* scores, const float* dp,
+    const __nv_bfloat16* out, const __nv_bfloat16* dout, const float* lse, unsigned rows) {
+    constexpr float scale = 0.0625f;
+    const unsigned row = blockIdx.x, lane = threadIdx.x;
+    const size_t channel = (size_t)row * 256 + lane;
+    const float center = total(__bfloat162float(out[channel]) * __bfloat162float(dout[channel]));
+    for (unsigned col = lane; col < rows; col += blockDim.x) {
+        const size_t i = (size_t)row * rows + col;
+        const __nv_bfloat16 p = __float2bfloat16_rn(expf(scores[i] * scale - lse[row]));
+        prob[i] = p;
+        ds[i] = __float2bfloat16_rn((dp[i] - center) * __bfloat162float(p) * scale);
+    }
+}
+// tile-codegen:end attention.hsd_bf16_vjp family

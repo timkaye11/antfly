@@ -131,11 +131,11 @@ pub const cuda_hsd_bf16 = struct {
         \\#include "../kernels/online_attention_bf16.cuh"
         \\extern "C" __global__ __launch_bounds__({{threads}}, 4) void {{entry}}(
         \\    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
-        \\    const __nv_bfloat16* v, unsigned rows) {
+        \\    const __nv_bfloat16* v, unsigned rows, float* lse) {
         \\    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::EfficientBF16, {{dim}}, false>;
         \\    static_assert(Tile::query_tile == {{m}} && Tile::key_tile == {{n}});
         \\    antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, {{dim}}>(
-        \\        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, {{scale}});
+        \\        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, lse, 1, 0, {{scale}});
         \\}
         \\
     , .{
@@ -145,5 +145,37 @@ pub const cuda_hsd_bf16 = struct {
         .m = fmt("{d}", .{plan.query_tile}),
         .n = fmt("{d}", .{plan.key_tile}),
         .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
+    });
+};
+
+/// One CTA per expanded head and query row. The correction uses the published
+/// context, not a second P·dP reduction with different rounding boundaries.
+pub const cuda_hsd_bf16_vjp = struct {
+    const plan = @import("../../cuda_standalone.zig").Bf16HeadMajorAttention;
+    const fmt = @import("std").fmt.comptimePrint;
+    const f = tile.fexpr;
+    const gradient = f.operand("dp").minus(f.operand("center")).times(f.operand("p")).times(f.operand("scale"));
+    pub const source_0 = program.render(
+        \\extern "C" __global__ void {{entry}}(
+        \\    __nv_bfloat16* prob, __nv_bfloat16* ds, const float* scores, const float* dp,
+        \\    const __nv_bfloat16* out, const __nv_bfloat16* dout, const float* lse, unsigned rows) {
+        \\    constexpr float scale = {{scale}};
+        \\    const unsigned row = blockIdx.x, lane = threadIdx.x;
+        \\    const size_t channel = (size_t)row * {{dim}} + lane;
+        \\    const float center = total(__bfloat162float(out[channel]) * __bfloat162float(dout[channel]));
+        \\    for (unsigned col = lane; col < rows; col += blockDim.x) {
+        \\        const size_t i = (size_t)row * rows + col;
+        \\        const __nv_bfloat16 p = __float2bfloat16_rn({{probability}});
+        \\        prob[i] = p;
+        \\        ds[i] = __float2bfloat16_rn({{gradient}});
+        \\    }
+        \\}
+        \\
+    , .{
+        .entry = plan.score_vjp,
+        .dim = fmt("{d}", .{plan.dim}),
+        .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
+        .probability = tile.native_attention.Online.probability.renderNative(.{ .exp = "expf" }, .{ .score = "scores[i] * scale", .new_max = "lse[row]" }, null),
+        .gradient = gradient.renderNative(.{}, .{ .dp = "dp[i]", .center = "center", .p = "__bfloat162float(p)", .scale = "scale" }, null),
     });
 };

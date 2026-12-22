@@ -1119,11 +1119,27 @@ host launch. The efficient schedule uses 16 query rows and 128 keys,
 K8 products, post-dot scaling by 1/16 and unnormalized BF16 weights for
 the value product. The denominator stays FP32 across tiles.
 
+The optional backward schedule saves packed BF16 Q, K, V and output
+plus one FP32 log-sum-exp per query row. The training entry accepts a
+trailing nullable normalizer pointer. Serving passes no normalizer.
+The Zig training graph's `replay_scores` schedule uses batched cuBLAS
+with BF16 inputs and FP32 accumulation. The generated score kernel
+reconstructs BF16 probabilities from the scaled scores and saved
+normalizer. It reduces the dot of the published context and its
+cotangent in FP32, then rounds the scaled score gradient to BF16.
+Q, K and V gradients round per expanded head before the grouped inverse
+layout. This keeps the tape linear in sequence length. Backward scratch
+includes three quadratic FP32-sized planes, each limited to 64 MiB or
+one head, whichever is larger.
+
 Run `zig build tile-kernel-codegen -- --write` before regenerating
 `bidirectional_delta_training` with `scripts/regen_cuda_standalone.py`.
 The Python check forces PyTorch efficient SDPA with an explicit all-valid
 mask. It checks exact outputs and guard elements at lengths 1, 17, 128,
-129 and 574. Omitting the mask can select a different attention schedule.
+129 and 574. It also compares Q, K and V cotangents with autograd,
+requiring an L2 error no greater than 0.0005 times the larger of the
+reference norm and one. Omitting the mask can select a different
+attention schedule.
 
 The gated delta checks compare the shipped PTX to FP32 autograd. On GB10 the
 maximum absolute difference across the gated delta output and gradients for

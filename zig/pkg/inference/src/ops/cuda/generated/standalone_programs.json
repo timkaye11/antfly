@@ -893,6 +893,7 @@
     "producer": "bidirectional_delta_training.cu",
     "exports": [
       "antfly_sdpa_hsd_bf16_d256_m16n128",
+      "antfly_sdpa_hsd_bf16_d256_score_vjp",
       "row_norm_f32_vjp",
       "activation_product_f32_vjp",
       "add_low_rank_bf16",

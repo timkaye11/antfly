@@ -38,6 +38,7 @@ pub const Device = struct {
     projection_math: enum { storage, f32, bf16 } = .storage,
     decoder_autograd_order: bool = false,
     online_bf16_attention: bool = false,
+    online_bf16_backward: bool = false,
     vision_sdpa: bool = false,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
@@ -52,8 +53,9 @@ pub const Device = struct {
     delta_forward: regions.Program(regions.Delta),
     delta_backward: regions.Program(regions.Delta),
 
-    pub fn enableOnlineAttention(d: *Device, dim: usize) void {
+    pub fn enableOnlineAttention(d: *Device, dim: usize, backward: bool) void {
         d.online_bf16_attention = d.projection_math == .bf16 and dim == OnlineAttention.dim;
+        d.online_bf16_backward = d.online_bf16_attention and backward;
     }
 
     pub fn init(cb: *ops.ComputeBackend) !Device {
@@ -447,15 +449,17 @@ pub const Frame = struct {
         return out;
     }
     pub const Heads = struct { q: CT, k: CT, v: CT, prob: CT };
-    pub const Context = struct { output: CT, tape: ?Heads };
+    const OnlineTape = struct { qkvo: CT, lse: CT };
+    const Tape = union(enum) { dense: Heads, online: OnlineTape };
+    pub const Context = struct { output: CT, tape: ?Tape };
 
     /// Full, unmasked attention. Rotary layout already expands grouped K/V to
-    /// contiguous [head, row, channel]. Only the explicit VJP needs the F32
-    /// probability matrix. Use the same online context for replay and forward.
+    /// contiguous [head, row, channel]. Only the dense adjoint saves a
+    /// quadratic probability matrix. Replay uses the same online forward.
     pub fn selfAttention(f: *Frame, p: Attention, q: CT, k: CT, v: CT, save: bool) !Context {
         const online = f.d.online_bf16_attention and f.d.projection_math == .bf16 and
             p.height >= 0 and p.dim == OnlineAttention.dim;
-        if (online and !save) {
+        if (online and (!save or f.d.online_bf16_backward)) {
             try validateAttention(p);
             const hq = try f.layout(p, q, p.heads, p.rotary, false);
             defer f.release(hq);
@@ -463,16 +467,16 @@ pub const Frame = struct {
             defer f.release(hk);
             const hv = try f.layout(p, v, p.kv, 0, false);
             defer f.release(hv);
-            return .{ .output = try f.onlineContext(p, hq, hk, hv), .tape = null };
+            return f.onlineContext(p, hq, hk, hv, save);
         }
         const h = try f.attention(p, q, k, v);
         return .{
-            .output = if (online) try f.onlineContext(p, h.q, h.k, h.v) else try f.attend(p, h),
-            .tape = if (save) h else null,
+            .output = if (online) (try f.onlineContext(p, h.q, h.k, h.v, false)).output else try f.attend(p, h),
+            .tape = if (save) .{ .dense = h } else null,
         };
     }
 
-    fn onlineContext(f: *Frame, p: Attention, q: CT, k: CT, v: CT) !CT {
+    fn onlineContext(f: *Frame, p: Attention, q: CT, k: CT, v: CT, save: bool) !Context {
         const c = f.d.compute;
         const rows = try size(p.n);
         const heads = try size(p.heads);
@@ -483,14 +487,15 @@ pub const Frame = struct {
         // Pack Q/K/V and output in one frame-owned allocation. The F32
         // carriers already contain BF16 values, including the rotary pairs.
         const storage = try f.alloc(elements, 2);
-        defer f.release(storage);
+        defer if (!save) f.release(storage);
+        const lse = if (save) try f.alloc(p.heads, p.n) else null;
         const buf = tensor(storage).buffer;
         for ([_]CT{ q, k, v }, 0..) |src, i| {
             try check(src, elements);
             try c.kernels.launchF32ToBf16(&c.ctx, try buf.borrowRange(i * bytes, bytes), tensor(src).buffer, elements);
         }
         const dst = try buf.borrowRange(3 * bytes, bytes);
-        var values = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows };
+        var values = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows, ptr(lse) };
         var args = @import("launch_abi.zig").fields(&values);
         const shared = try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim);
         try c.ctx.launchKernel(f.d.program.function(.sdpa_hsd_bf16), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
@@ -498,7 +503,90 @@ pub const Frame = struct {
         const context = try f.alloc(p.n, p.heads * p.dim);
         defer f.release(context);
         try c.scalar_clamp_kernel.widen16Bit(&c.ctx, dst.ptr, ptr(context), elements, true);
-        return f.layout(p, context, p.heads, 0, true);
+        return .{
+            .output = try f.layout(p, context, p.heads, 0, true),
+            .tape = if (lse) |normalizer| .{ .online = .{ .qkvo = storage, .lse = normalizer } } else null,
+        };
+    }
+
+    pub fn selfAttentionGrad(f: *Frame, p: Attention, tape: Tape, dy: CT) ![3]CT {
+        return switch (tape) {
+            .dense => |h| f.attentionGrad(p, h, dy),
+            .online => |h| f.onlineGrad(p, h, dy),
+        };
+    }
+
+    fn onlineGrad(f: *Frame, p: Attention, tape: OnlineTape, dy: CT) ![3]CT {
+        const c = f.d.compute;
+        const blas = try cuda.trainingBlas(c);
+        const shape = graph.Attention{ .rows = try size(p.n), .width = OnlineAttention.dim };
+        const elements = p.heads * p.n * OnlineAttention.dim;
+        const bytes = elements * @sizeOf(u16);
+        try check(tape.qkvo, 2 * elements);
+        try check(tape.lse, p.heads * p.n);
+        const grads = try f.alloc(elements, 2);
+        defer f.release(grads);
+        {
+            const dc = try f.layout(p, dy, p.heads, 0, false);
+            defer f.release(dc);
+            try c.kernels.launchF32ToBf16(&c.ctx, try tensor(grads).buffer.borrowRange(0, bytes), tensor(dc).buffer, elements);
+        }
+
+        // At most 64 MiB per F32 plane unless a single head exceeds that.
+        // Two BF16 planes share the third allocation, including odd row counts.
+        const square = try std.math.mul(usize, p.n, p.n);
+        const batch = @min(p.heads, @max(1, (16 * 1024 * 1024) / square));
+        const scores = try f.alloc(batch, square);
+        defer f.release(scores);
+        const dp = try f.alloc(batch, square);
+        defer f.release(dp);
+        const weights = try f.alloc(batch, square);
+        defer f.release(weights);
+        var first: usize = 0;
+        while (first < p.heads) : (first += batch) {
+            const heads = @min(batch, p.heads - first);
+            const offset = first * p.n * OnlineAttention.dim * @sizeOf(u16);
+            const q = ptr(tape.qkvo) + offset;
+            const dc = ptr(grads) + offset;
+            const reg = graph.Attention.Registers(u64).init(.{
+                .q = q,
+                .k = q + bytes,
+                .v = q + 2 * bytes,
+                .dc = dc,
+                .dq = dc + bytes,
+                .dk = dc + 2 * bytes,
+                .dv = dc + 3 * bytes,
+                .score = ptr(scores),
+                .dp = ptr(dp),
+                .p = ptr(weights),
+                .ds = ptr(weights) + batch * square * @sizeOf(u16),
+            });
+            inline for (comptime graph.Attention.backward(.replay_scores)) |dst| {
+                if (dst == .ds) {
+                    const lse = ptr(tape.lse) + first * p.n * @sizeOf(f32);
+                    try f.launch(.sdpa_hsd_bf16_score_vjp, heads * p.n, OnlineAttention.dim, .{
+                        reg.get(.p), reg.get(.ds), reg.get(.score), reg.get(.dp), q + 3 * bytes, dc, lse, shape.rows,
+                    });
+                } else {
+                    const op = shape.product(dst);
+                    try blas.batchedBf16(c.ctx.stream, @ptrFromInt(reg.get(dst)), @ptrFromInt(reg.get(op.left)), @ptrFromInt(reg.get(op.right)), heads, op.m, op.k, op.n, .{
+                        .transpose_lhs = op.transpose_left,
+                        .transpose_rhs = op.transpose_right,
+                        .output_f32 = dst == .score or dst == .dp,
+                    });
+                }
+            }
+        }
+
+        // The grouped inverse layout sums published per-query-head gradients.
+        const wide = try f.alloc(p.n, p.heads * p.dim);
+        defer f.release(wide);
+        var result: [3]CT = undefined;
+        for (&result, 0..) |*out, i| {
+            try c.scalar_clamp_kernel.widen16Bit(&c.ctx, ptr(grads) + (i + 1) * bytes, ptr(wide), elements, true);
+            out.* = try f.layout(p, wide, if (i == 0) p.heads else p.kv, if (i == 2) 0 else p.rotary, true);
+        }
+        return result;
     }
 
     fn validateAttention(p: Attention) !void {

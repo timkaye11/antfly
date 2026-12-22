@@ -177,7 +177,7 @@ const DecoderLayer = struct {
         const mix = attention.output;
         const dg, const dm = try f.activate(.sigmoid, gate, mix, if (dy) |g| try f.inputGrad(g, ow, n, qd, h) else null);
         if (dy == null) return f.project(dg, ow, null, n, qd, h);
-        const dq, const dk, const dv = try f.attentionGrad(p, attention.tape.?, dm.?);
+        const dq, const dk, const dv = try f.selfAttentionGrad(p, attention.tape.?, dm.?);
         const joined = try concat(f, try l.rms(q, qnw, dq, d), try f.reshape(dg, n * heads, d), n * heads, d, d);
         return mixerInputGrad(f, n, h, 3, .{
             try f.reshape(joined, n, 2 * qd),
@@ -887,7 +887,9 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer d.deinit();
     if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
     d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
-    if (platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION")) d.enableOnlineAttention(c.headDim());
+    const online_backward = platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD");
+    if (online_backward or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION"))
+        d.enableOnlineAttention(c.headDim(), online_backward);
     d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
         c.vision_hidden_size / c.vision_num_attention_heads == 64;
     try d.compute.enableResidentTrainingMath();
@@ -994,6 +996,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .vision_byte_welford = d.compute.glide.vision_byte_welford,
         .decoder_autograd_order = d.decoder_autograd_order,
         .online_bf16_attention = d.online_bf16_attention,
+        .online_bf16_backward = d.online_bf16_backward,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1124,12 +1127,12 @@ test "GLiDE CUDA online BF16 attention matches masked SDPA on grouped heads and 
     const heads = 4;
     const kv = 2;
     d.projection_math = .f32;
-    d.enableOnlineAttention(dim);
-    try std.testing.expect(!d.online_bf16_attention);
+    d.enableOnlineAttention(dim, true);
+    try std.testing.expect(!d.online_bf16_attention and !d.online_bf16_backward);
     d.projection_math = .bf16;
-    d.enableOnlineAttention(64);
-    try std.testing.expect(!d.online_bf16_attention);
-    d.enableOnlineAttention(dim);
+    d.enableOnlineAttention(64, true);
+    try std.testing.expect(!d.online_bf16_attention and !d.online_bf16_backward);
+    d.enableOnlineAttention(dim, true);
     try std.testing.expect(d.online_bf16_attention);
 
     var f = Frame{ .d = &d };
@@ -1173,6 +1176,80 @@ test "GLiDE CUDA online BF16 attention matches masked SDPA on grouped heads and 
                 for (out[start + 1 .. start + dim]) |x| try std.testing.expectEqual(@as(f32, 0), x);
             }
         }
+        if (!save) continue;
+
+        // Torch efficient SDPA backward with repeat_interleave(2) on K/V.
+        // Different cotangents per head expose rounding before the group sum.
+        @memset(data, 0);
+        for (0..n) |row| {
+            for (0..heads) |h| {
+                const g: f32 = @floatFromInt(h + 1);
+                data[(row * heads + h) * dim] = if (row == n - 1) -2 * g else g;
+            }
+        }
+        const grads = try f.selfAttentionGrad(p, result.tape.?, try upload(&f, data, n, heads * dim));
+        const dq = [_][heads]f32{
+            .{ -0.0281982421875, -0.171875, 1.796875, 3.53125 },
+            .{ 0.0030364990234375, -0.00159454345703125, -0.011962890625, -0.010986328125 },
+        };
+        const dk = [_][kv]f32{ .{ 1.0078125, 2.359375 }, .{ 0.01214599609375, -1.046875 }, .{ -2.5625, 131 } };
+        const dv = [_][kv]f32{ .{ 3.09375, 5.4375 }, .{ 2.765625, 4.3125 }, .{ 23.125, 326 } };
+        for (grads, 0..) |grad, i| {
+            const values = try cb.toFloat32(grad, a);
+            defer a.free(values);
+            const columns: usize = if (i == 0) heads else kv;
+            for (0..n) |row| {
+                const index: usize = if (row == 0) 0 else if (row == n - 1) 2 else 1;
+                for (0..columns) |h| {
+                    const start = (row * columns + h) * dim;
+                    const expected = if (i == 0) dq[@intFromBool(row == n - 1)][h] else if (i == 1) dk[index][h] else dv[index][h];
+                    try std.testing.expectEqual(expected, values[start]);
+                    for (values[start + 1 .. start + dim]) |x| try std.testing.expectEqual(@as(f32, 0), x);
+                }
+            }
+        }
+    }
+}
+
+test "GLiDE CUDA BF16 attention replay spans a partial head batch inside a KV group" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+
+    // Only three score matrices fit in a 64 MiB plane. The last two
+    // query heads share K/V but replay in different batches. Constant
+    // keys give uniform probabilities with a distinct LSE for each head.
+    const n = 2049;
+    const dim = 256;
+    const heads = 4;
+    const kv = 2;
+    d.projection_math = .bf16;
+    d.enableOnlineAttention(dim, true);
+    const data = try a.alloc(f32, n * heads * dim);
+    defer a.free(data);
+    @memset(data, 0);
+    for (0..n * heads) |i| data[i * dim] = @floatFromInt(i % heads + 1);
+    const q = try upload(&f, data, n, heads * dim);
+    const narrow = data[0 .. n * kv * dim];
+    for (0..n * kv) |i| narrow[i * dim] = 1;
+    const k = try upload(&f, narrow, n, kv * dim);
+    @memset(narrow, 0);
+    const v = try upload(&f, narrow, n, kv * dim);
+    const p = Frame.Attention{ .n = n, .heads = heads, .kv = kv, .dim = dim, .rotary = 0, .theta = 10000, .height = 0, .width = 0, .pos = try positions(&f, &@as([n * 3]u32, @splat(0))) };
+    const result = try f.selfAttention(p, q, k, v, true);
+    const grads = try f.selfAttentionGrad(p, result.tape.?, q);
+    const dv = try cb.toFloat32(grads[2], a);
+    defer a.free(dv);
+    // Each of 2049 rows contributes BF16(1/2049) = 1/2048
+    // times the seed. Publication rounds back to the per-head seed.
+    for (0..n) |row| {
+        try std.testing.expectEqual(@as(f32, 3), dv[(row * kv) * dim]);
+        try std.testing.expectEqual(@as(f32, 7), dv[(row * kv + 1) * dim]);
     }
 }
 
