@@ -709,6 +709,34 @@ default for existing jobs. **The experimental path fails the 5%
 publisher gradient limit.** Check the full trajectory before using
 any adapter trained in this mode.
 
+The [GB10 checks](cuda-gb10-decider-native-vision-bf16.json) used
+rank 2, alpha 4 and the last visual block's `mlp.linear_fc2`. The
+relative errors below compare each update with the publisher evaluated
+at the native pre-update weights. Peak allocation includes setup through
+the final update as tracked by the CUDA allocator.
+
+| Fixture | Failed steps | Worst dense error | Worst factor error | Peak GiB |
+| --- | --- | ---: | ---: | ---: |
+| Flash OCR | 1, 3, 4, 6 | 56.16% | 58.95% | 11.17 |
+| Flash split request, 40% teacher | 1, 2 | 16.30% | 16.85% | 8.98 |
+| 27B OCR | 1, 3, 4, 6 | 158.38% | 229.22% | 53.26 |
+
+Both OCR jobs produced exactly zero vision gradients on text-only
+steps 2 and 5. Against the archived first-step publisher gradients,
+the dense errors fell from 37.50% to 15.11% on Flash and from 488.07%
+to 97.54% on 27B. CPU replay of the captured dense gradients reproduced
+the factor gradients and AdamW weights within 7.46e-9 on all 14 steps.
+All six held-out winners survived merge and fresh reload. Maximum
+absolute probability drift was below 3.40e-5. The 27B publisher check
+used the same pinned transfer staging as the offline trainer below.
+
+Direct checks covered all six changed kernels. Default-mode outputs
+matched the previous PTX bit for bit. On the synthetic BF16 cases,
+the largest absolute difference from PyTorch was 5.97e-8 or less.
+The default Flash FP32 job reproduced all nine reference tensor files
+byte for byte and peaked at 11.45 GiB. Flash ran alongside another
+training job, so the recorded times do not establish a speedup.
+
 #### Publisher BF16 vision training
 
 For applications that need the publisher's BF16 backward pass,
@@ -1232,6 +1260,7 @@ were identical. Each row reports the fresh model's 512 test decisions.
 | 27B base | 277 | | | 1.517 | 0.608 | 0.080 |
 | 27B readout | 358 | 102 | 21 | 1.005 | 0.422 | 0.038 |
 | 27B decoder LoRA | 348 | 85 | 14 | 1.127 | 0.464 | 0.056 |
+| 27B vision LoRA | 326 | 63 | 14 | 1.249 | 0.503 | 0.058 |
 
 Readout gained 15.8 percentage points and decoder LoRA gained 13.9
 points. Correct forms dropped from 21/32 to 13 and 16, respectively.
@@ -1250,6 +1279,23 @@ Independent CPU replay failed on the first step. At element [4200, 0]
 of the down projection's B factor, native and CPU gradients of 1.65e-8
 and 2.47e-9 led to an 8.50e-5 weight difference after AdamW. The
 absolute tolerance remains 2e-5.
+
+**Vision LoRA gained 9.6 percentage points** (paired p = 1.41e-8).
+Specifications improved from 8/32 to 21/32 and emails from 6/32 to
+15/32. Forms stayed at 21/32. Letters fell from 25/32 to 21/32.
+Readout tuning still led overall with 32 more correct test decisions.
+
+The native FP32 backward pass trained rank-4 adapters on the last
+visual block's `mlp.linear_fc2` with a 1 GiB cache. Development accuracy
+rose from 77/128 to 97/128. With `vision_eval=inference`, the fresh
+export preserved all 128 winners, including 11 low-margin decisions,
+with a maximum probability change below 5e-16. CPU replay verified
+all 128 updates and the exported factors. Maximum absolute errors were
+2.06e-6 for gradients and 1.27e-7 for weights. The update window took
+16,417 seconds on GB10 with other work on the device during part of
+the run. The CUDA allocator tracked a physical peak of 51.31 GiB
+through the last update. This study measures the default native path.
+It does not qualify BF16 backward.
 
 #### Data and reproduction
 
@@ -1291,6 +1337,8 @@ for method in readout lora; do
   python3 "$FIELD" run "$R/documents" "$LARGE" "$method" "$R/documents-27b-$method" \
     --trainer "$TRAIN" --merge "$MERGE"
 done
+python3 "$FIELD" run "$R/documents" "$LARGE" vision "$R/documents-27b-vision" \
+  --epochs 4 --vision-eval inference --trainer "$TRAIN" --merge "$MERGE"
 ```
 
 The runner writes the job, trajectory, teacher exports and `scores.json`.

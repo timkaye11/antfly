@@ -543,6 +543,146 @@
     },
     "updates": 128
   },
+  "documents-27b-vision-4-epochs": {
+    "base": {
+      "accuracy": 0.541015625,
+      "correct": 277,
+      "decisions": 512,
+      "multiclass_brier": 0.6078442750896514,
+      "nll": 1.5172171695598062,
+      "top1_ece": 0.08013066616964697
+    },
+    "cpu_replay": {
+      "local": {
+        "gradient": 2.0563602447509766e-06,
+        "weight": 1.2665987014770508e-07
+      }
+    },
+    "development_after": {
+      "correct": 97,
+      "nll": 0.9414118071758161,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 77,
+      "nll": 1.2195197890592542,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.63671875,
+      "correct": 326,
+      "decisions": 512,
+      "multiclass_brier": 0.5034948516754343,
+      "nll": 1.2488860495775413,
+      "top1_ece": 0.05848339648807655
+    },
+    "paired": {
+      "corrected": 63,
+      "mcnemar_p": 1.414072408794608e-08,
+      "regressed": 14
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 24,
+        "merged": 25,
+        "rows": 32
+      },
+      "budget": {
+        "base": 11,
+        "merged": 13,
+        "rows": 32
+      },
+      "email": {
+        "base": 6,
+        "merged": 15,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 9,
+        "merged": 17,
+        "rows": 32
+      },
+      "form": {
+        "base": 21,
+        "merged": 21,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 22,
+        "merged": 27,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "letter": {
+        "base": 25,
+        "merged": 21,
+        "rows": 32
+      },
+      "memo": {
+        "base": 23,
+        "merged": 28,
+        "rows": 32
+      },
+      "news article": {
+        "base": 27,
+        "merged": 28,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 8,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 10,
+        "merged": 12,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 26,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 14,
+        "merged": 15,
+        "rows": 32
+      },
+      "specification": {
+        "base": 8,
+        "merged": 21,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 97,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 11
+      },
+      "max_dprob": 4.440892098500626e-16,
+      "nll": 0.9414118071758161,
+      "nll_error": 0.0,
+      "passed": true,
+      "rows": 128
+    },
+    "training_window": {
+      "elapsed_seconds": 16417.046551738,
+      "peak_bytes": 55095229448,
+      "updates": 128
+    },
+    "updates": 128
+  },
   "documents-flash-bf16-lora": {
     "base": {
       "accuracy": 0.58203125,
