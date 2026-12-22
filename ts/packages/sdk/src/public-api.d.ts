@@ -9948,6 +9948,20 @@ export interface components {
             /** @description Human-readable last extraction or materialization error summary, when available. */
             last_error_message?: string | null;
             reprocess?: components["schemas"]["DocumentArtifactReprocessStatus"];
+            /** @description Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact. */
+            resolution?: {
+                config_generation?: number;
+                skipped_mentions?: number;
+                entities?: {
+                    local_id?: string;
+                    decision?: string;
+                    confidence?: number;
+                    doc_ref?: {
+                        table?: string;
+                        key?: string;
+                    };
+                }[];
+            };
             /** @description Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it. */
             manifest_json?: string;
             /** @description Optional opaque JSON state for incremental processing. Present only for raw detail responses. */
@@ -19035,15 +19049,17 @@ export interface components {
         TextChunkOptions: {
             /** @description Target number of tokens per chunk. */
             target_tokens?: number;
-            /** @description Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers. */
+            /** @description Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less. */
             overlap_tokens?: number;
             /**
              * @description Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
              * @default 0
              */
             min_chars?: number;
-            /** @description Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers. */
+            /** @description Preferred split point. Short sections may share a chunk by default. */
             separator?: string;
+            /** @description Prevent packing and overlap across the separator in fixed text chunk requests. */
+            hard_separator?: boolean;
         };
         /** @description Options specific to audio chunking. */
         AudioChunkOptions: {
@@ -20579,6 +20595,7 @@ export interface components {
             /** @description For a single choice, require this gap between the highest and second-highest cosine similarities. For multi_choice, require every score to be at least this distance from its own selection threshold; otherwise abstain. */
             min_margin?: number;
         };
+        /** @description GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted. */
         ChoiceDecisionQuestion: {
             /** @enum {string} */
             type: "choice";
@@ -26413,6 +26430,8 @@ export interface components {
             object: "chunk";
             /** @description Position of this chunk object in the response data array. */
             index: number;
+            /** @description Zero-based separator section containing the start of a text chunk, including empty sections. */
+            section_index?: number;
         };
         InferenceRerankRequest: {
             /**
@@ -26565,6 +26584,8 @@ export interface components {
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
+            /** @description Return document source fingerprints and page counts without processing pages. */
+            metadata_only?: boolean;
             /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B
