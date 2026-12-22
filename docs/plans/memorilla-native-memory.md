@@ -46,9 +46,9 @@ The small measured median differences do not establish a general speedup;
 vLLM also uses a different precision profile. Document ingestion and database
 retrieval are outside the measured supplied-feature generation path.
 
-Experimental reader training and one-off diagnostic probes are outside this
-serving PR. Their failed adaptation results remain historical evidence; no
-candidate reader or native BF16 profile is promoted.
+The [training and evaluation tools](../../zig/pkg/inference/scripts/memorilla/README.md)
+support research on alternative readers. The released serving profile still
+requires the pinned reader and native F32 execution.
 
 ## Remaining integration work
 

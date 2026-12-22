@@ -550,10 +550,9 @@ the matched comparison. A separate `--dtype bfloat16 --system upstream` control
 recomputes features under the released BF16 policy; it does not qualify native
 BF16 arithmetic. Keep the CPU reference environment unchanged.
 
-Experimental reader adaptation is outside this serving PR. Its archived
-[assessment summary](../../../../../docs/design/inference/memorilla-qualification.md#answer-quality)
-remains a failed quality result; no candidate is promoted. The released reader
-and exact operational-fact tests remain the supported comparison.
+The experimental readers missed the
+[development target](../../../../../docs/design/inference/memorilla-qualification.md#answer-quality).
+Use the released reader and exact operational-fact tests for serving comparisons.
 
 The [published-data diagnostic summary](../../../../../docs/design/inference/memorilla-qualification.md#answer-quality)
 records 20/32 normalized exact matches on a bounded released TriviaQA sample

@@ -76,8 +76,8 @@ Official vLLM 0.9.1 and its matched BF16 Transformers control both score 20/32
 on the bounded TriviaQA sample. All 56 prompt sequences and 52/56 output
 sequences match across the combined operational/TriviaQA diagnostic. This is
 not a full released-benchmark reproduction or native BF16 qualification.
-Experimental reader adaptation failed its development target and is excluded
-from this serving PR; no candidate reader is promoted.
+Experimental reader adaptation missed its development target. The released
+serving profile continues to use the original reader.
 
 ## Performance
 
