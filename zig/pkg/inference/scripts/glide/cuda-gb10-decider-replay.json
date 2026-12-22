@@ -4,7 +4,7 @@
     "Matched independent trajectories use captured features, initial parameters and labels. CPU readout and CUDA adapters use PyTorch autograd with explicit optimizer rounding. Snapshot gradients and weights are comparison targets only.",
     "The source files identify the native runs and earlier controls. Standard torch.optim.AdamW readout checks were repeated with FP64 loss and active classifier columns. Standard adapter failures are taken from the original reports. All gates retain the original tolerances.",
     "Precision checks compare final training batch gradients at identical pre-update weights, using the worst relative L2 across trainable tensors. The Torch-only comparison holds the tail fixed while substituting precision-matched features for BF16 publisher features. The fixed-seed comparison uses the logit gradient from native features on matched Torch features. QLoRA has no dense publisher reference.",
-    "Cache trials use the trainer from 14973dac7c and the mixed images and capture settings of cuda-gb10-decider-mixed.json. All six files, losses and metrics matched the uncached reference. Each time covers three synchronized updates. NVML process peak and samples cover the whole job at 50 ms intervals.",
+    "Cache trials use the trainer from 14973dac7c for the original series and 36d115f4ef for the 27B repeat and the mixed images and capture settings of cuda-gb10-decider-mixed.json. All six files, losses and metrics matched the uncached reference. Each time covers three synchronized updates. NVML process peak and samples cover the whole job at 50 ms intervals.",
     "The first series includes shared trials, including Flash timings overlapping replay probes. Compute process counts were sampled every five seconds during the estimated update interval ending at the last snapshot. Separate-process repeats also report 50 ms NVML counts with other compute contexts present while the trainer was visible. Sampling cannot guarantee exclusivity."
   ],
   "batched_and_controls": {
@@ -619,6 +619,96 @@
       "nvml_peak_bytes": 12072960000,
       "nvml_samples": 443,
       "nvml_shared_samples": 0
+    }
+  ],
+  "repeat_27b": [
+    {
+      "model": "27b",
+      "cache_mib": 0,
+      "excluded_shared": true,
+      "updates": 3,
+      "elapsed_ns": 77292711643,
+      "cuda_peak_bytes": 57102612316,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57369608192,
+      "nvml_samples": 4188,
+      "nvml_shared_samples": 377,
+      "cpu_replay": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    {
+      "model": "27b",
+      "cache_mib": 0,
+      "excluded_shared": false,
+      "updates": 3,
+      "elapsed_ns": 77206647243,
+      "cuda_peak_bytes": 57102612316,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57369608192,
+      "nvml_samples": 4445,
+      "nvml_shared_samples": 0,
+      "cpu_replay": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    {
+      "model": "27b",
+      "cache_mib": 2048,
+      "excluded_shared": false,
+      "updates": 3,
+      "elapsed_ns": 75575385047,
+      "cuda_peak_bytes": 57396237044,
+      "vision_cache_mib": 2048,
+      "vision_cache_peak_bytes": 2056488192,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 69,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57663995904,
+      "nvml_samples": 4843,
+      "nvml_shared_samples": 0,
+      "cpu_replay": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    {
+      "model": "27b",
+      "cache_mib": 2048,
+      "excluded_shared": false,
+      "updates": 3,
+      "elapsed_ns": 76063977316,
+      "cuda_peak_bytes": 57396237044,
+      "vision_cache_mib": 2048,
+      "vision_cache_peak_bytes": 2056488192,
+      "vision_prefix_hits": 20,
+      "decoder_blocks_saved": 69,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57644138496,
+      "nvml_samples": 4351,
+      "nvml_shared_samples": 0,
+      "cpu_replay": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
+    },
+    {
+      "model": "27b",
+      "cache_mib": 0,
+      "excluded_shared": false,
+      "updates": 3,
+      "elapsed_ns": 77045071621,
+      "cuda_peak_bytes": 57102612316,
+      "identical_files": 6,
+      "nvml_peak_bytes": 57369608192,
+      "nvml_samples": 2427,
+      "nvml_shared_samples": 0,
+      "cpu_replay": {
+        "gradient": 9.499490261077881e-08,
+        "weight": 7.450580596923828e-09
+      }
     }
   ]
 }
