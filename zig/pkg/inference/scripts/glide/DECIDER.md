@@ -498,7 +498,7 @@ examples before enabling it for a deployment.
 | 27B | Decoder LoRA | 1.53% | 1.26% |
 | 27B | QLoRA | N/A | 2.09% |
 
-All 12 comparisons passed. Across nine decisions per comparison, the
+All 12 **last-update** comparisons passed. Across nine decisions per comparison, the
 largest probability difference was 6.33e-5 or less with zero winner
 changes. Local and independent CPU replay with `--match-arithmetic`
 passed all 42 updates. The 27B adapter results use the training captures
@@ -530,7 +530,7 @@ thread and 36,032 bytes of shared memory per block on the GB10 fatbin.
 It ran slower on large inputs during concurrent training. These timings
 support keeping the change specific to the opt-in precision mode.
 
-With cuDNN disabled, all seven comparisons passed on the rebuilt
+With cuDNN disabled, all seven last-update comparisons passed on the rebuilt
 fatbin. The [GB10 measurements](cuda-gb10-decider-attention-fallback.json)
 include the failed controls, register counts, timings and two-page inputs.
 
@@ -547,21 +547,50 @@ probability difference below 1.17e-5. Repeating the mixed-label run
 with the option disabled and with cuDNN reproduced the earlier features
 and trained readout byte for byte in each configuration.
 
+#### Checking every optimizer update
+
+The [per-step measurements](cuda-gb10-decider-trajectories.json) replay
+the same captures at the native parameters immediately before **each**
+update. The table shows the largest relative L2 error across all six
+updates and all trainable tensors. Values above 5% fail qualification.
+
+| Model and attention | Method | BF16 publisher | Matched precision |
+| --- | --- | ---: | ---: |
+| Flash, cuDNN | Readout | 4.06% | 1.04% |
+| Flash, cuDNN | Readout with teacher | 6.47% | 1.26% |
+| Flash, cuDNN | Decoder LoRA | 5.18% | 1.16% |
+| Flash, cuDNN | QLoRA | N/A | 1.00% |
+| Flash, CUDA fallback | Readout | 6.64% | 2.35% |
+| Flash, CUDA fallback | Readout with teacher | 11.05% | 3.92% |
+| Flash, CUDA fallback | Decoder LoRA | 6.26% | 1.46% |
+| Flash, CUDA fallback | QLoRA | N/A | 2.15% |
+| 27B, ordered FP32 | Readout | 4.77% | 7.14% |
+| 27B, ordered FP32 | Decoder LoRA | 4.83% | 7.10% |
+| 27B, ordered FP32 | QLoRA | N/A | 2.49% |
+
+On 27B, fixing the logit gradient reduced the matched readout and
+decoder LoRA errors to 0.98% and 1.21% or less. On Flash with teacher
+labels, the two Torch precisions themselves differed by 7.09%. Check
+both precisions before drawing conclusions from a single batch or the
+final winners.
+
 #### Separate two-page check
 
 We paired six RVL-CDIP development pages after choosing the cuDNN
 settings. Each request asks which of the two pages belongs to each
 document category. Batch size three splits the second request between
 updates. The second update uses just its last question. Flash readout
-and decoder LoRA passed all four comparisons with cuDNN. Maximum
+and decoder LoRA passed all four last-update comparisons with cuDNN. Maximum
 gradient errors were 3.81% and 4.28% against BF16 and 2.39% and 2.72%
 against matched precision, respectively. All six winners per comparison
 were stable before and after the updates. Both fresh exports retained
 the two evaluation winners. This small check tests numerical agreement.
 The larger document study below measures classification quality.
 
-**Use cuDNN for the two-page workload if publisher gradient agreement
-is required.** Without cuDNN, readout and LoRA reached 5.27% and 6.15%
+**Neither path passed both updates.** The first update covered three
+questions. Against the publisher it reached 20.76% and 20.66% with
+cuDNN and 18.72% and 19.70% without it. On the final one-question
+update without cuDNN, readout and LoRA reached 5.27% and 6.15%
 against BF16, above the 5% limit. The original fallback reached 10.69%
 and 12.05%. With the new schedule the matched checks passed at 3.77%
 and 4.54%. Using the same logit gradient in both computations lowered
@@ -569,6 +598,19 @@ these errors to 1.16% and 1.35%. Neither run changed a winner.
 An alternative four-lane partial sum produced 28 BF16 element differences
 against SDPA at 320 rows, compared with 27 for the shipped reduction.
 We kept the current summation order.
+
+We then tested 12 additional pairs using development pages 6 through
+29 in file order, counting from zero. For each group of six consecutive
+pages, pair adjacent pages, train on the first two pairs and evaluate
+on the third. The [results](cuda-gb10-decider-trajectories.json) cover
+four independent groups, both attention paths and both methods.
+All 16 fresh exports retained both evaluation winners. No winner changed
+against either reference. Maximum absolute probability differences
+against BF16 reached 0.1753 with cuDNN and 0.2048 without it. The worst
+gradient errors were 69.20% and 40.85%, respectively. Recomputing
+gradients with the same native features kept every error below 0.005%.
+These checks isolate sensitivity to the frozen backbone and leave
+two-page publisher parity open on both paths.
 
 To repeat, copy the `flash_cudnn_two_page.inputs` arrays from the
 measurements to two JSONL files in the prepared documents directory.
@@ -1242,11 +1284,11 @@ Keep the downloaded data, input examples and individual predictions local.
 1. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
-2. Close the remaining no-cuDNN gradient gap on the two-page task.
-   Recheck the publisher and matched references on additional unseen
-   pairs before expanding the opt-in path.
-3. Implement BF16 vision backward in the native trainer and verify it
-   against the publisher trajectories on both models.
+2. Trace the first divergent activations on the two-page task for
+   both cuDNN and the CUDA fallback. Keep both paths opt-in and
+   check every update against both references.
+3. Reduce the native BF16 vision gradient errors on image-bearing
+   steps before enabling that precision by default.
 
 ### Earlier single-request training results
 
@@ -1413,14 +1455,18 @@ features private.
 
 ```sh
 PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_publisher.py" capture "$R" "$job"
-python3 "$S/check_decider_publisher.py" check "$R" "$job"
+python3 "$S/check_decider_publisher.py" check "$R" "$job" --trajectory
 ```
 
 The publisher runs the raw prompts in BF16. The initial check uses its
 actual logits. The final check applies the exported head to its hidden
 states or recomputes the final MLP with FP32 adapters at its residual.
-The gradient check compares the last batch at identical pre-update
-weights, first with publisher features and then with native features.
+With `--trajectory` the gradient check uses each batch at identical
+pre-update weights, first with publisher features and then with native
+features. It follows the supervised question order across split requests,
+short batches and epoch boundaries. The summary reports the maximum
+over updates and lists each step's zero-based, half-open row range.
+Omit the flag to reproduce the historical last-batch check.
 It requires relative L2 error at most 5% for every trainable tensor.
 Both probability checks require zero winner changes and maximum absolute
 error at most 0.05. The dense publisher has no NF4 equivalent.
@@ -1440,10 +1486,10 @@ include precision. This prints the comparison even when the BF16 gate
 fails and retains the nonzero exit status on failure.
 
 ```sh
-python3 "$S/check_decider_publisher.py" check "$R" "$job" --matched-reference "$R"
+python3 "$S/check_decider_publisher.py" check "$R" "$job" --matched-reference "$R" --trajectory
 ```
 
-`matched_seed_relative_l2` compares the final batch's logit gradients.
+`matched_seed_relative_l2` compares the logit gradients of each checked batch.
 `matched_fixed_seed_gradient_relative_l2` measures the weight gradient
 error with the same logit gradient applied to the matched Torch tail.
 For QLoRA these diagnostics are available with `--precision matched`.

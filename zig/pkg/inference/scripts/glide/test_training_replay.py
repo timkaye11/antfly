@@ -117,6 +117,65 @@ class TrainingReplayTest(unittest.TestCase):
                 json.loads(output.getvalue())["matched_seed_relative_l2"], 0.0
             )
 
+    def test_publisher_trajectory_checks_partial_batches_across_epochs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            labels = root / "rows.jsonl"
+            labels.write_text(
+                (json.dumps({"options": ["a", "b"], "target": 0}) + "\n") * 3
+            )
+            job = dict(
+                method="readout",
+                model_dir=tmp,
+                output_dir=tmp,
+                epochs=2,
+                batch_size=2,
+                train_file=str(labels),
+                eval_file=str(labels),
+            )
+            (root / "decision_config.json").write_text('{"temperature": 1.0}')
+            (root / "report.json").write_text('{"updates": 4}')
+            head = torch.zeros(2, 1)
+            x = torch.tensor([[1.0], [3.0], [8.0]])
+            save_file({"weight": head}, root / "readout.safetensors")
+            save_file({"train": x, "eval": x.clone()}, root / "features.safetensors")
+            save_file(
+                {
+                    "train_hidden": x,
+                    "eval_hidden": x.clone(),
+                    "train_logits": torch.zeros(3, 2),
+                    "eval_logits": torch.zeros(3, 2),
+                },
+                root / "publisher.safetensors",
+            )
+            for step, magnitude in enumerate((1, 4, 1, 4), 1):
+                gradient = torch.tensor([[-1.0], [1.0]]) * magnitude
+                save_file(
+                    {"weight": head, "gradient": gradient},
+                    root / f"step-{step}.safetensors",
+                )
+            with patch.object(publisher, "identity", return_value="publisher"):
+                with redirect_stdout(io.StringIO()) as output:
+                    publisher.check(job, root, trajectory=True)
+                self.assertEqual(
+                    [
+                        (item["start"], item["end"])
+                        for item in json.loads(output.getvalue())["steps"]
+                    ],
+                    [(0, 2), (2, 3), (0, 2), (2, 3)],
+                )
+                # The last batch still matches, but the middle one must fail.
+                save_file(
+                    {"weight": head, "gradient": head.clone()},
+                    root / "step-2.safetensors",
+                )
+                with redirect_stdout(io.StringIO()):
+                    publisher.check(job, root)
+                    with self.assertRaisesRegex(ValueError, "Gradient control"):
+                        publisher.check(job, root, trajectory=True)
+                    with self.assertRaisesRegex(ValueError, "Incomplete"):
+                        publisher.check(dict(job, epochs=3), root, trajectory=True)
+
     def test_gradient_errors_reject_broadcasts_and_nonfinite_norms(self):
         reference = {"weight": torch.ones(3)}
         for other in (

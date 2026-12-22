@@ -229,7 +229,55 @@ def gradient_errors(reference, actual):
     return relative
 
 
-def check(job, reference, precision="publisher", *, matched_reference=None):
+def _gradient_summary(forward, params, gradients, batch, rows, temp, precision):
+    def differentiate(features, seed=None):
+        weights = {
+            name: value.detach().requires_grad_() for name, value in params.items()
+        }
+        scores = forward(features, weights)
+        if seed is None:
+            loss = cross_entropy(scores.double(), rows, temp)
+            (seed,) = torch.autograd.grad(loss, scores)
+        scores.backward(seed)
+        return {name: p.grad for name, p in weights.items()}, seed
+
+    # Change only the backbone features. Both checks start from the same
+    # pre-update parameters, label distribution and temperature.
+    ref_gradients, ref_seed = differentiate(batch["reference"])
+    relative = gradient_errors(ref_gradients, gradients)
+    native_gradients, native_seed = differentiate(batch["native"])
+    control = gradient_errors(native_gradients, gradients)
+    summary = {
+        "max_gradient_relative_l2": max(relative.values()),
+        "same_features_gradient_relative_l2": max(control.values()),
+    }
+    matched_features = batch.get("matched")
+    if matched_features is not None:
+        matched_gradients, matched_seed = differentiate(matched_features)
+        summary["torch_precision_gradient_relative_l2"] = max(
+            gradient_errors(ref_gradients, matched_gradients).values()
+        )
+        summary["matched_gradient_relative_l2"] = max(
+            gradient_errors(matched_gradients, gradients).values()
+        )
+    elif precision == "matched":
+        matched_features, matched_seed = batch["reference"], ref_seed
+    if matched_features is not None:
+        # Reuse the logit gradient computed on the native features to
+        # isolate changes in the derivative of the trainable layers.
+        fixed, _ = differentiate(matched_features, native_seed)
+        summary["matched_fixed_seed_gradient_relative_l2"] = max(
+            gradient_errors(fixed, gradients).values()
+        )
+        summary["matched_seed_relative_l2"] = gradient_errors(
+            {"logits": matched_seed}, {"logits": native_seed}
+        )["logits"]
+    return summary, control, relative
+
+
+def check(
+    job, reference, precision="publisher", *, matched_reference=None, trajectory=False
+):
     if matched_reference is not None and precision != "publisher":
         raise ValueError("Compare precision using a BF16 publisher reference")
     if job.get("target") == "vision":
@@ -247,82 +295,72 @@ def check(job, reference, precision="publisher", *, matched_reference=None):
     rows = {s: training_records(job, s) for s in ("train", "eval")}
     temp = json.loads((base / "decision_config.json").read_text())["temperature"]
     head = load_file(base / "readout.safetensors")["weight"].float()
-    step = report["updates"]
-    snapshot = load_file(run / f"step-{step}.safetensors")
-    previous = load_file(run / f"step-{step - 1}.safetensors") if step > 1 else None
     if job["method"] == "readout":
         key = "hidden"
 
         def forward(x, p):
             return x @ p["weight"].T
 
-        params = {"weight": previous["weight"] if previous else head}
-        gradients = {"weight": snapshot["gradient"]}
         final = load_file(run / "readout.safetensors")
         initial = {"weight": head}
     else:
         key = "residual"
         forward = adapter_tail(job, report, head)
         initial = load_file(run / "initial.safetensors")
-        params = {name: (previous or initial)[name] for name in initial}
-        gradients = {name: snapshot["grad." + name] for name in initial}
         final = load_file(run / "adapter_model.safetensors")
 
-    # The final optimizer batch may contain only part of a joint request.
-    n = len(rows["train"])
-    start = (n - 1) // job["batch_size"] * job["batch_size"]
-
-    def differentiate(features, seed=None):
-        if features.shape != native["train"].shape or len(features) != n:
-            raise ValueError("Training feature shapes differ")
-        weights = {
-            name: value.detach().requires_grad_() for name, value in params.items()
-        }
-        scores = forward(features[start:], weights)
-        if seed is None:
-            loss = cross_entropy(scores.double(), rows["train"][start:], temp)
-            (seed,) = torch.autograd.grad(loss, scores)
-        scores.backward(seed)
-        return {name: p.grad for name, p in weights.items()}, seed
-
-    # Change only the backbone features. Both checks start from the same
-    # pre-update parameters, label distribution and temperature.
-    ref_gradients, ref_seed = differentiate(publisher["train_" + key])
-    relative = gradient_errors(ref_gradients, gradients)
-    native_gradients, native_seed = differentiate(native["train"])
-    control = gradient_errors(native_gradients, gradients)
-    summary = {
-        "precision": precision,
-        "max_gradient_relative_l2": max(relative.values()),
-        "same_features_gradient_relative_l2": max(control.values()),
-    }
-    matched_features = None
+    features = {"native": native["train"], "reference": publisher["train_" + key]}
     if matched_reference is not None:
-        # Keep both the head and autograd fixed. The only change is which
-        # precision the Torch backbone used to generate the input features.
         matched = load_file(
             matched_reference / (identity(job, "matched") + ".safetensors")
         )
-        matched_features = matched["train_" + key]
-        matched_gradients, matched_seed = differentiate(matched_features)
-        summary["torch_precision_gradient_relative_l2"] = max(
-            gradient_errors(ref_gradients, matched_gradients).values()
+        features["matched"] = matched["train_" + key]
+
+    # Batches split the ordered list of supervised questions, including
+    # partial requests and the shorter final batch of every epoch.
+    n = len(rows["train"])
+    size = job["batch_size"]
+    updates = report["updates"]
+    if size < 1 or n == 0 or updates < 1:
+        raise ValueError("Expected nonempty training batches")
+    if any(x.shape != native["train"].shape or len(x) != n for x in features.values()):
+        raise ValueError("Training feature shapes differ")
+    batches = (n + size - 1) // size
+    if trajectory and updates != batches * job.get("epochs", 3):
+        raise ValueError("Incomplete training trajectory")
+    summary = {"precision": precision}
+    if trajectory:
+        summary["steps"] = []
+    control, relative = {}, {}
+    for step in range(1 if trajectory else updates, updates + 1):
+        snapshot = load_file(run / f"step-{step}.safetensors")
+        previous = (
+            load_file(run / f"step-{step - 1}.safetensors") if step > 1 else initial
         )
-        summary["matched_gradient_relative_l2"] = max(
-            gradient_errors(matched_gradients, gradients).values()
+        params = {name: previous[name] for name in initial}
+        gradients = {
+            name: snapshot["gradient" if key == "hidden" else "grad." + name]
+            for name in initial
+        }
+        start = ((step - 1) % batches if trajectory else batches - 1) * size
+        end = min(start + size, n)
+        metrics, local, reference_errors = _gradient_summary(
+            forward,
+            params,
+            gradients,
+            {key: x[start:end] for key, x in features.items()},
+            rows["train"][start:end],
+            temp,
+            precision,
         )
-    elif precision == "matched":
-        matched_features, matched_seed = publisher["train_" + key], ref_seed
-    if matched_features is not None:
-        # Reuse the logit gradient computed on the native features to
-        # isolate changes in the derivative of the trainable layers.
-        fixed, _ = differentiate(matched_features, native_seed)
-        summary["matched_fixed_seed_gradient_relative_l2"] = max(
-            gradient_errors(fixed, gradients).values()
-        )
-        summary["matched_seed_relative_l2"] = gradient_errors(
-            {"logits": matched_seed}, {"logits": native_seed}
-        )["logits"]
+        if trajectory:
+            summary["steps"].append(dict(step=step, start=start, end=end, **metrics))
+        for metric, value in metrics.items():
+            summary[metric] = max(summary.get(metric, 0.0), value)
+        for worst, errors in ((control, local), (relative, reference_errors)):
+            for name, error in errors.items():
+                worst[name] = max(worst.get(name, 0.0), error)
+
     for stage in ("initial", "final"):
         errors, flips = [], 0
         for split in rows:
@@ -367,7 +405,14 @@ if __name__ == "__main__":
         type=Path,
         help="also measure the BF16 vs matched Torch feature gradient gap during a publisher check",
     )
+    parser.add_argument(
+        "--trajectory",
+        action="store_true",
+        help="Check all updates at their captured pre-step weights (default last update)",
+    )
     args = parser.parse_args()
+    if args.trajectory and args.action != "check":
+        parser.error("--trajectory requires check")
     if args.matched_reference is not None and (
         args.action != "check" or args.precision != "publisher"
     ):
@@ -383,4 +428,5 @@ if __name__ == "__main__":
                 args.reference,
                 args.precision,
                 matched_reference=args.matched_reference,
+                trajectory=args.trajectory,
             )
