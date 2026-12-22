@@ -936,6 +936,40 @@ test "GLiDE CUDA GB10 gate and up workspace applies only to the qualified FFN ti
     try std.testing.expectEqual(0, gateUpWorkspaceBytes(false, 753, 5120, 17408));
 }
 
+test "GLiDE CUDA BF16 noncausal attention rescales a partial final key tile before publication" {
+    if (comptime !@import("build_options").enable_cuda or !@import("../../../artifact.zig").is_fatbin) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| return @import("../../../testing/device.zig").unavailable(err);
+    defer compute.deinit();
+    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const n = 132;
+    const width = 2 * 64;
+    const q: [n * width]f32 = @splat(1);
+    var k: [n * width]f32 = undefined;
+    var v: [n * width]f32 = undefined;
+    for (&k, &v, 0..) |*key, *value, i| {
+        key.* = if (i / width < 128) 0.125 else 0;
+        value.* = if (i / width < 128) 0 else if (i % width < 64) 1 else -1;
+    }
+    const qc = try cb.fromFloat32Shape(&q, &.{ n, width });
+    defer cb.free(qc);
+    const kc = try cb.fromFloat32Shape(&k, &.{ n, width });
+    defer cb.free(kc);
+    const vc = try cb.fromFloat32Shape(&v, &.{ n, width });
+    defer cb.free(vc);
+    const out = (try allocUninitF32ShapeOp(&compute, &.{ n, width })).?;
+    defer cb.free(out);
+    try std.testing.expect(try compute.kernels.launchBshdBf16M16N128Reverse(&compute.ctx, tensorFromCt(out).buffer, tensorFromCt(qc).buffer, tensorFromCt(kc).buffer, tensorFromCt(vc).buffer, 1, n, 2, 64));
+    const actual = try cb.toFloat32(out, a);
+    defer a.free(actual);
+    // The trailing four keys have score 0. Visiting them first leaves
+    // their numerator in FP32 when the maximum rises to 1. Forward order
+    // would instead narrow exp(-1) to BF16 before the value product.
+    const expected: f32 = 4 / (128 * @exp(@as(f32, 1)) + 4);
+    for (actual, 0..) |x, i| try std.testing.expectApproxEqAbs(if (i % width < 64) expected else -expected, x, 1e-7);
+}
+
 /// GB10 qualification for the shared GLiDE and Decider spatial tower.
 pub fn tryVisionAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
     const hd64 = head_dim == 64;
@@ -947,6 +981,16 @@ pub fn tryVisionAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batc
             if (try cuda_compute.tryReducedVisionCudnnInput(self, tensorFromCt(q_ct), tensorFromCt(k_ct), tensorFromCt(v_ct), null, null, batch, seq_len, num_heads, head_dim, true)) |result| {
                 if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=cudnn_bf16 rows={d} heads=16 dim={d}", .{ seq_len, head_dim });
                 return result;
+            }
+        }
+        if (hd64 and self.kernels.sdpa_bshd_bf16_m16n128_reverse != null) {
+            const q = tensorFromCt(q_ct);
+            var output = try OwnedF32Output.alloc(self, q.shape, q.elem_count);
+            defer output.deinit();
+            if (try self.kernels.launchBshdBf16M16N128Reverse(&self.ctx, output.buffer, q.buffer, tensorFromCt(k_ct).buffer, tensorFromCt(v_ct).buffer, batch, seq_len, num_heads, head_dim)) {
+                self.stats.launch_attention += 1;
+                if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=bf16_m16n128_reverse rows={d} heads=16 dim=64", .{seq_len});
+                return output.intoTensor();
             }
         }
         if (!hd64 and cuda_compute.cudaF32TiledAttentionEnabled(true)) {

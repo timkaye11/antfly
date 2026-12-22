@@ -107,3 +107,17 @@ pub const cuda_tensor_online = struct {
         "const float beta = score > kNegInf * 0.5f ? " ++ online.probability.renderNative(.{ .exp = "expf" }, .{ .score = "score", .new_max = "next_max" }, null) ++ " : 0.0f;\n";
     pub const source_1 = "running_sum[m] = " ++ online.mass.renderNative(.{}, .{ .old_sum = "running_sum[m]", .correction = "alpha", .tile_sum = "tile_sum" }, null) ++ ";\n";
 };
+
+/// In the reverse schedule the row correction scales a difference, while
+/// the probability subtracts a pre-scaled maximum. The two orders round
+/// differently before the BF16 value product.
+pub const cuda_vision_online = struct {
+    const online = tile.native_attention.Online;
+    pub const source_0 =
+        "#ifdef ANTFLY_VISION_BF16_REVERSE_128\n" ++
+        "constexpr float log2e = 1.4426950408889634f;\n" ++
+        "const float alpha = old_max > kNegInf * 0.5f ? exp2f((" ++ online.max_delta.renderNative(.{}, .{ .old_max = "old_max", .new_max = "next_max" }, null) ++ ") * log2e) : 0.0f;\n" ++
+        "const float beta = score > kNegInf * 0.5f ? " ++ online.probability.renderNative(.{ .exp = "exp2f" }, .{ .score = "score * log2e", .new_max = "next_max * log2e" }, null) ++ " : 0.0f;\n" ++
+        "#else\n" ++ cuda_tensor_online.source_0 ++ "#endif\n";
+    pub const source_1 = cuda_tensor_online.source_1;
+};
