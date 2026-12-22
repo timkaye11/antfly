@@ -35,6 +35,7 @@ pub const Device = struct {
     // Long reverse paths can lose small cotangents when both operands
     // are narrowed before every projection. Keep storage independent of math.
     projection_math: enum { storage, f32, bf16 } = .storage,
+    decoder_autograd_order: bool = false,
     vision_sdpa: bool = false,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),

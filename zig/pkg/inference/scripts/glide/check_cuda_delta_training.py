@@ -14,9 +14,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Offline autograd oracle for the FP32 gated delta training kernels."""
+"""Autograd checks for the FP32 training kernels and BF16 decoder adjoints."""
 
 import ctypes as C
+import re
 from pathlib import Path
 
 import torch
@@ -80,6 +81,7 @@ def qualify(launch, n, kh, group, stripe):
         None,
         kh,
         vh,
+        0,
     )
     launch(
         "delta_gates_f32",
@@ -92,11 +94,14 @@ def qualify(launch, n, kh, group, stripe):
         gates,
         vh,
         n * vh,
+        0,
     )
     launch(
         "delta128_innovation_f32", vh * 128, 32, qkv, gates, core, residual, n, kh, vh
     )
-    launch("row_norm_f32_vjp", n * vh, 256, core, w, None, None, norm, 128, 1e-6, 0.0)
+    launch(
+        "row_norm_f32_vjp", n * vh, 256, core, w, None, None, norm, 128, 1e-6, 0.0, 0, 0
+    )
     launch(
         "activation_product_f32_vjp",
         (count + 255) // 256,
@@ -107,6 +112,8 @@ def qualify(launch, n, kh, group, stripe):
         out,
         None,
         count,
+        0,
+        0,
         0,
     )
     launch(
@@ -120,8 +127,10 @@ def qualify(launch, n, kh, group, stripe):
         dn,
         count,
         0,
+        0,
+        0,
     )
-    launch("row_norm_f32_vjp", n * vh, 256, core, w, None, dn, dc, 128, 1e-6, 0.0)
+    launch("row_norm_f32_vjp", n * vh, 256, core, w, None, dn, dc, 128, 1e-6, 0.0, 0, 0)
     for start in range(0, kh, stripe):
         heads = min(stripe, kh - start)
         launch(
@@ -169,6 +178,7 @@ def qualify(launch, n, kh, group, stripe):
         db,
         kh,
         vh,
+        0,
     )
     launch(
         "causal_depthwise4_l2_f32_vjp",
@@ -180,6 +190,7 @@ def qualify(launch, n, kh, group, stripe):
         grad,
         kh,
         vh,
+        0,
     )
     launch(
         "causal_depthwise4_f32_adjoint",
@@ -203,6 +214,25 @@ def qualify(launch, n, kh, group, stripe):
 def compare(name, actual, expected):
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
     print(name, (actual - expected).abs().max().item())
+
+
+def qualify_mixer_order():
+    # Mirror the independent projections in the publisher's forward order.
+    # The Zig mixerInputGrad test checks native accumulation. Keep the Torch
+    # side here so a change in autograd scheduling is visible on upgrades.
+    for widths in ((128, 16, 16), (160, 96, 3, 3)):
+        x = torch.randn(17, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        weights = [torch.randn(d, 64, device=x.device, dtype=x.dtype) for d in widths]
+        outputs = [F.linear(x, w) for w in weights]
+        seeds = [torch.randn_like(y) for y in outputs]
+        (expected,) = torch.autograd.grad(outputs, x, seeds)
+        parts = [g @ w for g, w in zip(seeds, weights, strict=True)]
+        torch.testing.assert_close(sum(reversed(parts)), expected, atol=0, rtol=0)
+        if torch.equal(sum(parts), expected):
+            raise AssertionError(
+                "Fixture failed to distinguish BF16 accumulation orders"
+            )
+        print("BF16 mixer branches", len(parts), "reverse order matches autograd")
 
 
 def qualify_rotary(launch, vision, dim, group):
@@ -244,6 +274,7 @@ def qualify_rotary(launch, vision, dim, group):
             -1 if vision else 11,
             10,
             inverse,
+            0,
         )
     compare("rotary", y, ref)
     compare("rotary adjoint", dx, x.grad)
@@ -256,8 +287,8 @@ def qualify_pointwise(launch):
     ref = F.layer_norm(x, (1152,), w, b, 1e-6)
     dx = torch.empty_like(x)
     y = torch.empty_like(x)
-    launch("row_norm_f32_vjp", 13, 256, x, w, b, None, y, 1152, 1e-6, 0.0)
-    launch("row_norm_f32_vjp", 13, 256, x, w, b, seed, dx, 1152, 1e-6, 0.0)
+    launch("row_norm_f32_vjp", 13, 256, x, w, b, None, y, 1152, 1e-6, 0.0, 0, 0)
+    launch("row_norm_f32_vjp", 13, 256, x, w, b, seed, dx, 1152, 1e-6, 0.0, 0, 0)
     compare("layer norm", y, ref)
     compare("layer norm adjoint", dx, torch.autograd.grad(ref, x, seed)[0])
     for op, kind in [(2, "tanh"), (3, "none")]:
@@ -274,6 +305,8 @@ def qualify_pointwise(launch):
                 None,
                 x.numel(),
                 op,
+                0,
+                0,
             )
         compare("GELU", y, ref)
         compare("GELU adjoint", dx, torch.autograd.grad(ref, x, seed)[0])
@@ -296,7 +329,14 @@ def main():
         Path(__file__).resolve().parents[2]
         / "src/ops/cuda/bidirectional_delta_training.ptx"
     )
-    check(driver.cuModuleLoadData(C.byref(module), path.read_bytes()))
+    ptx = path.read_text()
+    # cuLaunchKernel gets a pointer array without a length. Reject a stale
+    # host signature before the driver can read past the argument list.
+    signatures = {
+        name: re.findall(r"\.param\s+\.(\w+)", params)
+        for name, params in re.findall(r"\.entry\s+(\w+)\s*\(([^)]*)\)", ptx)
+    }
+    check(driver.cuModuleLoadData(C.byref(module), ptx.encode()))
 
     def launch(name, grid, threads, *values):
         function = C.c_void_p()
@@ -311,6 +351,10 @@ def main():
             else C.c_int(v)
             for v in values
         ]
+        types = {C.c_void_p: "u64", C.c_float: "f32", C.c_int: "u32"}
+        actual = [types[type(arg)] for arg in args]
+        if actual != signatures[name]:
+            raise ValueError(f"{name} expects {signatures[name]}, got {actual}")
         params = (C.c_void_p * len(args))(*(C.addressof(v) for v in args))
         stream = C.c_void_p(torch.cuda.current_stream().cuda_stream)
         check(
@@ -327,6 +371,7 @@ def main():
         for group in (6, 4):
             qualify_rotary(launch, False, 256, group)
         qualify_pointwise(launch)
+        qualify_mixer_order()
     finally:
         check(driver.cuModuleUnload(module))
 

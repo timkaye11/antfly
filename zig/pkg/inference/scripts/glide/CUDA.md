@@ -1102,7 +1102,14 @@ ANTFLY_REQUIRE_CUDA_TESTS=1 zig build test-glide-cuda -Dcuda=true -Dmetal=false 
 python3 scripts/glide/check_cuda_delta_training.py
 ```
 
-The independent check compares the shipped PTX to FP32 autograd. On GB10 the
+The independent check validates the argument count and scalar types
+against the PTX declarations before launching each kernel. It also checks
+the BF16 accumulation order of the three full-attention projections and
+four recurrent projections against PyTorch autograd. The CUDA suite tests
+the native input gradients on cancelling branches at BF16 and FP32
+rounding boundaries.
+
+The kernel checks compare the shipped PTX to FP32 autograd. On GB10 the
 maximum absolute difference across the gated delta output and gradients for
 the mixed projection, gate and two scalar projections was 3.58e-7 at 131
 tokens, 16 key heads and 48 value heads. The check also covers one token,

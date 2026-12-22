@@ -709,7 +709,7 @@ default for existing jobs. **The experimental path fails the 5%
 publisher gradient limit.** Check the full trajectory before using
 any adapter trained in this mode.
 
-The [GB10 checks](cuda-gb10-decider-native-vision-bf16.json) used
+The [GB10 baseline](cuda-gb10-decider-native-vision-bf16.json) used
 rank 2, alpha 4 and the last visual block's `mlp.linear_fc2`. The
 relative errors below compare each update with the publisher evaluated
 at the native pre-update weights. Peak allocation includes setup through
@@ -788,6 +788,77 @@ weights within 1.12e-8 over all 14 updates. Fresh reloads preserved all
 six held-out winners. With the switch unset and set, the final binary
 reproduced the respective captures for these three jobs and the default
 Flash FP32 job. All 64 tensor files and every step loss matched exactly.
+
+##### Decoder backward pass
+
+For a native `vision_precision=bf16` diagnostic, set
+`ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER=1` to add the input gradients
+of parallel projections in the order used by PyTorch autograd. Full
+attention visits V, K, then Q. The gated delta block visits A, B, Z, then
+QKV. Each addition rounds to BF16. The report records
+`decoder_autograd_order`. The switch has no effect on FP32 training.
+Leave it unset for existing jobs.
+
+For a reproducible comparison, hold the vision attention backend fixed.
+These GB10 Flash jobs logged `glide_cuda_vision_attention backend=cudnn_bf16`.
+When cuDNN was unavailable the dispatcher selected `bf16_m16n128_reverse`,
+which changed the initial loss before the first backward pass.
+
+In a [two-page decoder replay](cuda-gb10-decider-decoder-backward.json),
+we reconstructed each branch contribution using the publisher's projection
+gradients and weights. The new sum matched autograd exactly in all 32 Flash
+and 64 27B blocks. The previous sums differed in 9.0 million Flash values
+and 36.6 million 27B values.
+
+We also compared each native block's input gradient with Torch using
+that block's own saved input and incoming gradient. The relative L2 error
+fell in 61 of 64 Flash comparisons and 122 of 128 27B comparisons across
+the two requests. This comparison includes the rest of the decoder block.
+
+To isolate accumulated backward error, we started with the native gradient
+at the last decoder block and ran Torch backward through every block,
+using the saved native input at each block. The table compares the resulting
+gradient at the decoder input with each native implementation. The saved
+activations and starting gradients were byte-identical across builds.
+
+| Request | Default relative L2 | Autograd order relative L2 |
+| --- | ---: | ---: |
+| Flash, two pages | 1.89% | 1.67% |
+| Flash, OCR | 1.77% | 1.81% |
+| 27B, two pages | 1.62% | 1.29% |
+| 27B, OCR | 2.76% | 2.29% |
+
+Feeding only the initial native embeddings to the publisher and letting
+the decoder recompute its own forward pass gave much larger differences.
+For 27B the revised errors were 43.14% on two pages and 71.52% on OCR.
+These controlled replays help locate divergence. Only the independent
+publisher trajectory counts toward the 5% qualification limit.
+
+Full attention is the next place to check forward precision. With identical
+block inputs, substituting explicit FP32 attention for PyTorch SDPA reduced
+mean local output error on the two-page request from 0.218% to 0.094% on
+Flash and from 0.133% to 0.073% on 27B. This changes the reference and
+does not establish which operation accounts for the end-to-end error.
+
+**Autograd order fails the 5% gate.** On the same three training jobs,
+the worst relative L2 error across dense and LoRA factor gradients rose
+in every case. Each step uses its own native pre-update weights, so later
+steps also reflect differences in earlier updates.
+
+| Fixture | Failed steps | Default worst | Autograd order worst | Autograd order peak GiB |
+| --- | --- | ---: | ---: | ---: |
+| Flash OCR | 1, 3, 4, 6 | 58.95% | 66.46% | 11.23 |
+| Flash split request, 40% teacher | 1, 2 | 16.85% | 20.45% | 8.98 |
+| 27B OCR | 1, 3, 4, 6 | 229.22% | 361.06% | 53.04 |
+
+Vision gradients were exactly zero on text-only steps 2 and 5 of both
+OCR jobs. CPU replay reproduced the factor gradients and AdamW weights
+within 7.46e-9 across all 14 steps. Merge and reload preserved all six
+held-out winners, with maximum absolute probability drift below 3.42e-5.
+The final trainer reproduced all 55 tensor files and every step loss
+from these three jobs with the switch unset and set, plus Flash FP32
+with the switch set. Peak allocations were identical between the two
+orders in the final build.
 
 #### Publisher BF16 vision training
 

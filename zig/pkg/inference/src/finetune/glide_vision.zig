@@ -17,6 +17,7 @@
 //! block boundaries are required to survive the forward pass. An optional
 //! cache retains exact FP32 inputs to avoid replaying frozen projections.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const roundBf16 = @import("antfly_tile").fexpr.roundBf16Value;
 const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
@@ -104,6 +105,24 @@ const DecoderLayer = struct {
         return value;
     }
 
+    // The publisher visits the independent projections in reverse creation
+    // order during backward. Each addition to the shared input gradient
+    // rounds to BF16. Keep this diagnostic opt-in until the independent
+    // vision gradient trajectories also agree with the publisher.
+    fn mixerInputGrad(f: *Frame, rows: usize, hidden: usize, comptime count: usize, grads: [count]CT, weights: [count]CT, widths: [count]usize) !CT {
+        var dx: ?CT = null;
+        for (0..count) |step| {
+            const i = if (f.d.decoder_autograd_order) count - 1 - step else step;
+            const part = try f.inputGrad(grads[i], weights[i], rows, hidden, widths[i]);
+            if (dx) |prev| {
+                dx = try f.add(prev, part);
+                f.release(prev);
+                f.release(part);
+            } else dx = part;
+        }
+        return dx.?;
+    }
+
     fn weight(l: DecoderLayer, comptime suffix: []const u8) !CT {
         var buf: [192]u8 = undefined;
         const key = try std.fmt.bufPrint(&buf, "model.layers.{d}." ++ suffix, .{l.layer});
@@ -129,12 +148,7 @@ const DecoderLayer = struct {
         const out = try l.weight("linear_attn.out_proj.weight");
         const result = try f.delta(.{ .n = l.n, .kh = kh, .vh = vh, .mixed = v[0], .z = v[1], .b = v[2], .a = v[3], .conv = try l.weight("linear_attn.conv1d.weight"), .log_a = try l.weight("linear_attn.A_log"), .bias = try l.weight("linear_attn.dt_bias"), .w = try l.weight("linear_attn.norm.weight"), .eps = c.norm_eps }, if (dy) |g| try f.inputGrad(g, out, l.n, vh * 128, h) else null);
         if (dy == null) return f.project(result.output, out, null, l.n, vh * 128, h);
-        var dx: ?CT = null;
-        for (result.grad, weights, widths) |g, w, width| {
-            const part = try f.inputGrad(g, w, l.n, h, width);
-            dx = if (dx) |prev| try f.add(prev, part) else part;
-        }
-        return dx.?;
+        return mixerInputGrad(f, l.n, h, 4, result.grad, weights, widths);
     }
     fn full(l: DecoderLayer, x: CT, dy: ?CT) !CT {
         const f = l.f;
@@ -165,9 +179,11 @@ const DecoderLayer = struct {
         if (dy == null) return f.project(dg, ow, null, n, qd, h);
         const dq, const dk, const dv = try f.attentionGrad(p, a, dm.?);
         const joined = try concat(f, try l.rms(q, qnw, dq, d), try f.reshape(dg, n * heads, d), n * heads, d, d);
-        const dx = try f.inputGrad(try f.reshape(joined, n, 2 * qd), qw, n, h, 2 * qd);
-        const dxk = try f.inputGrad(try f.reshape(try l.rms(k, knw, dk, d), n, kd), kw, n, h, kd);
-        return f.add(try f.add(dx, dxk), try f.inputGrad(dv, vw, n, h, kd));
+        return mixerInputGrad(f, n, h, 3, .{
+            try f.reshape(joined, n, 2 * qd),
+            try f.reshape(try l.rms(k, knw, dk, d), n, kd),
+            dv,
+        }, .{ qw, kw, vw }, .{ 2 * qd, kd, kd });
     }
     pub fn applyMixer(l: DecoderLayer, x: CT, dy: ?CT) !CT {
         // Reclaim the attention workspace before the MLP or the adjoint.
@@ -870,6 +886,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     var d = try kernels.Device.init(cb);
     defer d.deinit();
     if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
+    d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
     d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
         c.vision_hidden_size / c.vision_num_attention_heads == 64;
     try d.compute.enableResidentTrainingMath();
@@ -974,6 +991,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .attention_kernel = if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
         .vision_byte_welford = d.compute.glide.vision_byte_welford,
+        .decoder_autograd_order = d.decoder_autograd_order,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1090,6 +1108,39 @@ fn inner(f: *Frame, x: CT, y: CT) !f64 {
     var sum: f64 = 0;
     for (xs, ys) |u, v| sum += @as(f64, u) * v;
     return sum;
+}
+
+test "GLiDE CUDA decoder accumulates BF16 mixer branches in autograd order" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+
+    // Each row puts a unit contribution on a different side of a cancelling
+    // pair. At the mantissa boundary adding 1 rounds back to the even value.
+    // Autograd visits V,K,Q and A,B,Z,QKV. FP32 keeps the original order.
+    for ([_]bool{ false, true, true }, [_]bool{ false, false, true }) |bf16, reverse| {
+        d.projection_math = if (bf16) .bf16 else .f32;
+        d.decoder_autograd_order = reverse;
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        const large: f32 = if (bf16) 256 else 16777216;
+        const first = try upload(&f, &.{ large, large }, 2, 1);
+        const second = try upload(&f, &.{ 1, -large }, 2, 1);
+        const third = try upload(&f, &.{ -large, -1 }, 2, 1);
+        const weight = try upload(&f, &.{1}, 1, 1);
+        const zero = try upload(&f, &.{ 0, 0 }, 2, 1);
+        const expected: [2]f32 = if (reverse) .{ 1, 0 } else .{ 0, -1 };
+        const full = try DecoderLayer.mixerInputGrad(&f, 2, 1, 3, .{ first, second, third }, @splat(weight), @splat(1));
+        const recurrent = try DecoderLayer.mixerInputGrad(&f, 2, 1, 4, .{ first, second, zero, third }, @splat(weight), @splat(1));
+        for ([_]CT{ full, recurrent }) |result| {
+            const actual = try cb.toFloat32(result, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, &expected, actual);
+        }
+    }
 }
 
 test "GLiDE CUDA retained FP32 block survives forward cleanup and matches the replayed input gradient" {
