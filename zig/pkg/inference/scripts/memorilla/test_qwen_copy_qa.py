@@ -485,12 +485,10 @@ def test_question_prefix_keeps_the_second_copy(tokenizer):
 
 
 def test_question_prefix_with_the_real_encoder_tokenizer():
-    from pathlib import Path
+    from asset_paths import default_assets
 
-    path = Path(
-        "/home/tim/antfly/.worktrees/plan-memorilla-native-memory/.benchmark-assets/memorilla/models/qwen3-embedding-4b"
-    )
-    if not path.exists():
+    path = default_assets()["scorer"]
+    if not (path / "tokenizer.json").is_file():
         pytest.skip("Qwen3-Embedding-4B tokenizer not present")
     from transformers import AutoTokenizer
 

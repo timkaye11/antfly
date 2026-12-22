@@ -176,7 +176,7 @@ from encoder_lora import (
     save_json,
     token_ids_embeddings,
 )
-from gemma_memory import DEFAULT_ASSETS as WORKSTATION_MODEL_ASSETS
+from asset_paths import ASSET_LAYOUT, ASSET_ROOT_ENV, default_assets
 from gemma_memory import (
     DEFAULT_MEMORY_SLOTS,
     DEFAULT_TAP_LAYER,
@@ -361,39 +361,8 @@ STORE_RECIPES = {
         **{c: ("validation",) for c in (*EVAL_CONFIGS, "enwiki")},
     },
 }
-# Default asset paths: the workstation layout, or with MEMORILLA_ASSET_ROOT
-# set every path below that root (no code edits on a cluster or VM).
-ASSET_ROOT_ENV = "MEMORILLA_ASSET_ROOT"
-WORKSTATION_ASSETS = {
-    **WORKSTATION_MODEL_ASSETS,
-    "data_root": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
-    / ".benchmark-assets/memorilla/data/memorilla-data",
-    "vector_store": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
-    / ".benchmark-assets/memorilla/vectors/embeddinggemma2-768",
-    # Choice scoring (PMv2, PV4, FactKG), as the paper: Qwen3-Embedding-4B.
-    "scorer": Path("/home/tim/antfly/.worktrees/plan-memorilla-native-memory")
-    / ".benchmark-assets/memorilla/models/qwen3-embedding-4b",
-}
-ASSET_LAYOUT = {
-    "encoder": "models/embeddinggemma2",
-    "decoder": "models/gemma-4-e4b-it",
-    "upstream_source": "upstream",
-    "data_root": "data/memorilla-data",
-    "vector_store": "vectors/embeddinggemma2-768",
-    "scorer": "models/qwen3-embedding-4b",
-}
-
-
-def default_assets(environ=None):
-    """Default asset paths: below ``$MEMORILLA_ASSET_ROOT`` (layout
-    ``ASSET_LAYOUT``) when it is set, else the workstation paths."""
-    environ = os.environ if environ is None else environ
-    root = environ.get(ASSET_ROOT_ENV)
-    if root:
-        return {key: Path(root) / relative for key, relative in ASSET_LAYOUT.items()}
-    return dict(WORKSTATION_ASSETS)
-
-
+# Historical name kept for callers that compare the unconfigured defaults.
+WORKSTATION_ASSETS = default_assets({})
 DEFAULT_ASSETS = default_assets()
 DEFAULT_DATA_ROOT = DEFAULT_ASSETS["data_root"]
 COLUMNS = ("question", "answer", "documents")

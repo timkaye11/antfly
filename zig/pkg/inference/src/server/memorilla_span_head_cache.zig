@@ -229,17 +229,17 @@ const TestManager = struct {
 fn tinyHeadBytes(a: A, fill: f32, pad: usize) ![]u8 {
     const Spec = struct { name: []const u8, shape: []const usize };
     const specs = [_]Spec{
-        .{ .name = "project.0.weight", .shape = &.{ 4, 6 } },                .{ .name = "project.0.bias", .shape = &.{4} },
-        .{ .name = "project.1.weight", .shape = &.{4} },                     .{ .name = "project.1.bias", .shape = &.{4} },
-        .{ .name = "segment.weight", .shape = &.{ 2, 4 } },                  .{ .name = "position.weight", .shape = &.{ 4, 4 } },
-        .{ .name = "null", .shape = &.{ 1, 1, 4 } },                         .{ .name = "encoder.layers.0.self_attn.in_proj_weight", .shape = &.{ 12, 4 } },
+        .{ .name = "project.0.weight", .shape = &.{ 4, 6 } },                    .{ .name = "project.0.bias", .shape = &.{4} },
+        .{ .name = "project.1.weight", .shape = &.{4} },                         .{ .name = "project.1.bias", .shape = &.{4} },
+        .{ .name = "segment.weight", .shape = &.{ 2, 4 } },                      .{ .name = "position.weight", .shape = &.{ 4, 4 } },
+        .{ .name = "null", .shape = &.{ 1, 1, 4 } },                             .{ .name = "encoder.layers.0.self_attn.in_proj_weight", .shape = &.{ 12, 4 } },
         .{ .name = "encoder.layers.0.self_attn.in_proj_bias", .shape = &.{12} }, .{ .name = "encoder.layers.0.self_attn.out_proj.weight", .shape = &.{ 4, 4 } },
         .{ .name = "encoder.layers.0.self_attn.out_proj.bias", .shape = &.{4} }, .{ .name = "encoder.layers.0.linear1.weight", .shape = &.{ 16, 4 } },
-        .{ .name = "encoder.layers.0.linear1.bias", .shape = &.{16} },       .{ .name = "encoder.layers.0.linear2.weight", .shape = &.{ 4, 16 } },
-        .{ .name = "encoder.layers.0.linear2.bias", .shape = &.{4} },        .{ .name = "encoder.layers.0.norm1.weight", .shape = &.{4} },
-        .{ .name = "encoder.layers.0.norm1.bias", .shape = &.{4} },          .{ .name = "encoder.layers.0.norm2.weight", .shape = &.{4} },
-        .{ .name = "encoder.layers.0.norm2.bias", .shape = &.{4} },          .{ .name = "norm.weight", .shape = &.{4} },
-        .{ .name = "norm.bias", .shape = &.{4} },                            .{ .name = "out.weight", .shape = &.{ 2, 4 } },
+        .{ .name = "encoder.layers.0.linear1.bias", .shape = &.{16} },           .{ .name = "encoder.layers.0.linear2.weight", .shape = &.{ 4, 16 } },
+        .{ .name = "encoder.layers.0.linear2.bias", .shape = &.{4} },            .{ .name = "encoder.layers.0.norm1.weight", .shape = &.{4} },
+        .{ .name = "encoder.layers.0.norm1.bias", .shape = &.{4} },              .{ .name = "encoder.layers.0.norm2.weight", .shape = &.{4} },
+        .{ .name = "encoder.layers.0.norm2.bias", .shape = &.{4} },              .{ .name = "norm.weight", .shape = &.{4} },
+        .{ .name = "norm.bias", .shape = &.{4} },                                .{ .name = "out.weight", .shape = &.{ 2, 4 } },
         .{ .name = "out.bias", .shape = &.{2} },
     };
     var header: std.ArrayListUnmanaged(u8) = .empty;

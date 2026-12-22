@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import inspect
 import json
 import re
 import string
@@ -1840,9 +1841,8 @@ def paper_prep(args) -> dict:
 def greedy_generation_config(max_new_tokens: int):
     """An explicit greedy config. Qwen3's ``generation_config.json`` samples
     (temperature 0.6, top-k 20, top-p 0.95) and transformers >= 4.50 copies
-    model defaults over every field a passed config leaves at the global
-    default, ``do_sample=False`` included; ``generate`` must therefore get
-    ``use_model_defaults=False`` with this config."""
+    model defaults over fields left at the global default, including
+    ``do_sample=False``. Override sampling explicitly at generation time."""
     from transformers import GenerationConfig
 
     config = GenerationConfig(
@@ -1865,6 +1865,11 @@ def generate_greedy_batch(decoder, prompts: list[torch.Tensor], max_new_tokens: 
     autocast) -> ([(ids, reason)], seconds)."""
     embeds, mask = left_pad(prompts)
     config = greedy_generation_config(max_new_tokens)
+    # Transformers 4.x accepts this switch. Newer generate signatures pass
+    # unrecognized kwargs to the model, which rejects it.
+    overrides = {"do_sample": False, "num_beams": 1}
+    if "use_model_defaults" in inspect.signature(decoder.generate).parameters:
+        overrides["use_model_defaults"] = False
     synchronize = torch.cuda.synchronize if embeds.is_cuda else (lambda: None)
     synchronize()
     started = time.perf_counter()
@@ -1873,7 +1878,7 @@ def generate_greedy_batch(decoder, prompts: list[torch.Tensor], max_new_tokens: 
             inputs_embeds=embeds,
             attention_mask=mask,
             generation_config=config,
-            use_model_defaults=False,
+            **overrides,
         )
     synchronize()
     seconds = time.perf_counter() - started

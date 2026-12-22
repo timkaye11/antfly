@@ -21,8 +21,13 @@ and trailing token 151643. Ordinary retrieval recipes are different artifacts.
 
 ## Reference environment
 
-Run commands from the repository worktree root. Keep the environment, downloaded
-models, and generated evidence inside that worktree:
+Run commands from the repository worktree root. The Gemma training scripts
+and offline tests look for assets under `.benchmark-assets/memorilla` in
+this worktree. Set `MEMORILLA_ASSET_ROOT` to use an existing asset tree
+with the [same directory layout](asset_paths.py). The Python tests can run
+without downloads and skip cases that require missing fixtures.
+
+Keep the environment, downloaded models, and generated evidence inside the worktree.
 
 ```sh
 UV_CACHE_DIR=.zig-cache/memorilla-uv uv venv --python python3 .venv

@@ -20,6 +20,7 @@ import re
 import torch
 from torch import nn
 
+from asset_paths import asset_root
 from encoder_lora import (
     LoRALinear,
     adapter_state,
@@ -2252,7 +2253,6 @@ def test_phrasing_set_v3_grammar_varies_sentence_form(tmp_path):
 
 
 def test_document_space_prefix_restores_the_record_segmentation_of_initial_names():
-    from pathlib import Path
 
     from encoder_lora import document_token_ids, prefixed_documents
 
@@ -2282,10 +2282,7 @@ def test_document_space_prefix_restores_the_record_segmentation_of_initial_names
             return ids
 
     tokenizers = [Tokenizer()]
-    model = Path(
-        "/home/tim/antfly/.worktrees/plan-memorilla-native-memory/"
-        ".benchmark-assets/memorilla/models/qwen3-8b"
-    )
+    model = asset_root() / "models/qwen3-8b"
     if (model / "tokenizer.json").exists():
         from transformers import AutoTokenizer
 
@@ -2313,7 +2310,6 @@ def test_document_space_prefix_restores_the_record_segmentation_of_initial_names
 
 
 def test_self_context_keeps_the_documents_own_ids_as_its_last_rows():
-    from pathlib import Path
 
     from encoder_lora import (
         document_token_ids,
@@ -2342,10 +2338,7 @@ def test_self_context_keeps_the_documents_own_ids_as_its_last_rows():
 
     documents = ["Mujapo Manabo is entrusted with code 7Q.", " Site B keeps code 7Q."]
     tokenizers = [Tokenizer()]
-    model = Path(
-        "/home/tim/antfly/.worktrees/plan-memorilla-native-memory/"
-        ".benchmark-assets/memorilla/models/qwen3-8b"
-    )
+    model = asset_root() / "models/qwen3-8b"
     if (model / "tokenizer.json").exists():
         from transformers import AutoTokenizer
 
@@ -2534,7 +2527,6 @@ class OffsetTokenizer:
 
 
 def test_oracle_entity_tags_type_sites_people_codes_and_the_missing_marker():
-    from pathlib import Path
 
     from encoder_lora import (
         ENTITY_TYPE_CODE,
@@ -2556,10 +2548,7 @@ def test_oracle_entity_tags_type_sites_people_codes_and_the_missing_marker():
     second = "At Kalobe Depot, the brass key holder is Mujapo Manabo. Its access code is not recorded."
     distractor = "The brass key at Tiraso Depot belongs to Bolema Nuvake. The code at Tiraso Depot is Rv3-004321."
     tokenizers = [OffsetTokenizer()]
-    model = Path(
-        "/home/tim/antfly/.worktrees/plan-memorilla-native-memory/"
-        ".benchmark-assets/memorilla/models/qwen3-8b"
-    )
+    model = asset_root() / "models/qwen3-8b"
     if (model / "tokenizer.json").exists():
         from transformers import AutoTokenizer
 
@@ -3112,13 +3101,9 @@ def _pinned_reader(embedding_dim=16, output_dim=24, slots=4, heads=2):
     pinned source asset is absent."""
     import importlib.util
     import sys
-    from pathlib import Path
     from types import ModuleType
 
-    source = Path(
-        "/home/tim/antfly/.worktrees/plan-memorilla-native-memory/"
-        ".benchmark-assets/memorilla/upstream/memorilla/memory.py"
-    )
+    source = asset_root() / "upstream/memorilla/memory.py"
     if not source.exists():
         return None
     utility = ModuleType("memorilla.utils")

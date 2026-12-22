@@ -59,6 +59,7 @@ from pathlib import Path
 from types import ModuleType
 
 import torch
+from asset_paths import default_assets
 from encoder_lora import (
     COPY_HEAD_TEMPERATURE,
     LEXICAL_RECIPES,
@@ -114,14 +115,7 @@ PROMPT_RECIPE = "gemma4-chat-template-single-user-turn-plain-text-memory-v1"
 DECODE_RECIPE = "contiguous-runs-snap-all-complete-words-v1"
 MAX_ENCODER_TOKENS = 256
 MAX_NEW_TOKENS = 24
-WORKTREES = Path("/home/tim/antfly/.worktrees")
-DEFAULT_ASSETS = {
-    "encoder": WORKTREES / "fix-cuda-audio/.models/embeddinggemma2",
-    "decoder": WORKTREES
-    / "plan-memorilla-native-memory/.benchmark-assets/memorilla/models/gemma-4-e4b-it",
-    "upstream_source": WORKTREES
-    / "plan-memorilla-native-memory/.benchmark-assets/memorilla/upstream",
-}
+DEFAULT_ASSETS = default_assets()
 # The six readability records of docs/plans/memorilla-gemma-pair.md, section 2.
 PROBE_RECORDS = (
     (
