@@ -596,9 +596,50 @@ pub const PreparedPrompt = struct {
     }
 };
 
+const VisionPrecision = enum {
+    standard,
+    bf16_split_patch,
+    bf16_fused_patch,
+
+    fn forDecider(heads: usize, width: usize) VisionPrecision {
+        if (heads != 16) return .standard;
+        // The 1152-wide tower passed the joint readout, LoRA and QLoRA
+        // gradient checks only with the bias inside the patch projection.
+        // Keep unknown tower geometries on the original path.
+        return switch (width) {
+            1024 => .bf16_split_patch,
+            1152 => .bf16_fused_patch,
+            else => .standard,
+        };
+    }
+
+    // The publisher materializes BF16 results before additions, rotary
+    // attention and GELU. Casting just the next GEMM input skips these
+    // roundings. Consume only new results, never a borrowed weight or view.
+    fn publish(self: VisionPrecision, cb: *const ComputeBackend, value: CT) !CT {
+        if (self == .standard) return value;
+        errdefer cb.free(value);
+        if (try cb.tryRoundOwnedBf16F32(value)) return value;
+        const rounded = try cb.tryRoundBf16F32(value) orelse return error.UnsupportedResidentQwenVision;
+        cb.free(value);
+        return rounded;
+    }
+
+    fn patch(self: VisionPrecision, cb: *const ComputeBackend, temporal: CT, matrix: CT, bias: CT, rows: usize, depth: usize, width: usize) !CT {
+        if (self != .bf16_split_patch) return self.publish(cb, try cb.linear(temporal, matrix, bias, rows, depth, width));
+        // The publisher's Conv3d returns BF16 before the channel bias is
+        // added. A fused linear rounds only after the bias.
+        const conv = try self.publish(cb, try cb.linearNoBias(temporal, matrix, rows, depth, width));
+        defer cb.free(conv);
+        return self.publish(cb, try cb.add(conv, bias));
+    }
+};
+
 const Config = struct {
     is_qwen35: bool = false,
     bare_visual: bool = false,
+    precision: VisionPrecision = .standard,
+
     block_gelu_tanh: bool = false,
     require_metal_resident_vision: bool = false,
     text_hidden: usize,
@@ -2427,13 +2468,20 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     return encodeWithProjections(cb, a, config, patches, geometry, null);
 }
 
+pub fn deciderBf16Enabled(cb: *const ComputeBackend, config: gpt_config.Config) bool {
+    return cb.kind() == .cuda and std.mem.eql(u8, config.weight_prefix, "language_model") and
+        VisionPrecision.forDecider(config.vision_num_attention_heads, config.vision_hidden_size) != .standard and
+        !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_FP32") and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BF16");
+}
+
 pub fn encodeWithProjections(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry, projections: ?*const ProjectionWeights) !CT {
-    const cfg = try configFromResidentModel(config);
+    var cfg = try configFromResidentModel(config);
+    if (deciderBf16Enabled(cb, config)) cfg.precision = VisionPrecision.forDecider(cfg.head_count, cfg.vision_hidden);
     if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg }, .projections = projections };
     defer weights.deinit();
     const count = geometry.patchCount();
-    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry, null);
+    var hidden = try cfg.precision.publish(cb, try embedPatches(cb, a, &weights, cfg, patches, geometry, null));
     defer cb.free(hidden);
     const positions = try visionPositions(a, geometry, cfg.spatial_merge);
     defer a.free(positions);
@@ -2444,7 +2492,7 @@ pub fn encodeWithProjections(cb: *const ComputeBackend, a: std.mem.Allocator, co
     }
     const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
-    const result = try mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+    const result = try cfg.precision.publish(cb, try mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2"));
     errdefer cb.free(result);
     if (projections) |overrides| if (weights.substituted.count() != overrides.count()) return error.UnusedVisionProjection;
     return result;
@@ -2470,11 +2518,11 @@ fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *Weigh
     defer cb.free(matrix);
     const bias = try weights.weight("v.patch_embd.bias");
     const embedded = if (comptime @TypeOf(frame) == @TypeOf(null))
-        try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden)
+        try cfg.precision.patch(cb, temporal, matrix, bias, count, 6 * area, cfg.vision_hidden)
     else
         frame.take(try frame.project(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden));
     defer cb.free(embedded);
-    const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
+    const offsets = try cfg.precision.publish(cb, try interpolatedPositionTensor(cb, a, weights, cfg, geometry));
     defer cb.free(offsets);
     return cb.add(embedded, offsets);
 }
@@ -2898,7 +2946,9 @@ fn encoderBlock(
     layer: usize,
     image_batch: usize,
 ) !CT {
-    if (try tryLightOnBf16VisionBlock(cb, weights, cfg, input_ct, positions, token_count, layer, image_batch)) |compact| return compact;
+    if (cfg.precision == .standard) {
+        if (try tryLightOnBf16VisionBlock(cb, weights, cfg, input_ct, positions, token_count, layer, image_batch)) |compact| return compact;
+    }
     // A rejected vendor plan must remain on the bounded portable path even
     // when an earlier compact block returned BF16. Widen once for both norm
     // and residual consumers rather than letting them see mixed dtypes.
@@ -2928,7 +2978,7 @@ fn encoderBlock(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    var projected_qkv = try tryLightOnVisionNormQkv(cb, weights, cfg, input, token_count, layer);
+    var projected_qkv = if (cfg.precision != .standard) null else try tryLightOnVisionNormQkv(cb, weights, cfg, input, token_count, layer);
     defer if (projected_qkv) |projected| cb.free(projected);
     const normed1: ?CT = if (projected_qkv == null) (layerNormNamed(cb, allocator, weights, input, ln1_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
         zig017_return_error = zig017_err;
@@ -2951,10 +3001,10 @@ fn encoderBlock(
     }
     const attention_ns = profileLap(profile, &stage_started_at);
     failed_stage = "attention_residual";
-    const residual1 = if (attention_has_residual) attn else (cb.add(input, attn) catch |zig017_err| {
+    const residual1 = if (attention_has_residual) attn else try cfg.precision.publish(cb, (cb.add(input, attn) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
-    });
+    }));
     errdefer cb.free(residual1);
     const attention_residual_ns = profileLap(profile, &stage_started_at);
 
@@ -2962,9 +3012,11 @@ fn encoderBlock(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    if (try tryLightOnVisionMlp(cb, weights, cfg, residual1, token_count, layer)) |fused| {
-        cb.free(residual1);
-        return fused;
+    if (cfg.precision == .standard) {
+        if (try tryLightOnVisionMlp(cb, weights, cfg, residual1, token_count, layer)) |fused| {
+            cb.free(residual1);
+            return fused;
+        }
     }
     failed_stage = "ln2";
     const normed2 = (layerNormNamed(cb, allocator, weights, residual1, ln2_prefix, cfg.vision_hidden, cfg.layer_norm_eps) catch |zig017_err| {
@@ -2978,10 +3030,10 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc1";
-    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
+    var fc1: ?CT = try cfg.precision.publish(cb, (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
-    });
+    }));
     defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
     failed_stage = "gelu";
@@ -2998,17 +3050,17 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
+    const fc2 = try cfg.precision.publish(cb, (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
-    });
+    }));
     defer cb.free(fc2);
     const fc2_ns = profileLap(profile, &stage_started_at);
     failed_stage = "ffn_residual";
-    const output = (cb.add(residual1, fc2) catch |zig017_err| {
+    const output = try cfg.precision.publish(cb, (cb.add(residual1, fc2) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
-    });
+    }));
     cb.free(residual1);
     const ffn_residual_ns = profileLap(profile, &stage_started_at);
     if (profile) {
@@ -3070,17 +3122,17 @@ fn visionAttention(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
+    const qkv = projected_qkv orelse try cfg.precision.publish(cb, (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
-    });
+    }));
     defer if (projected_qkv == null) cb.free(qkv);
     const qkv_ns = profileLap(profile, &stage_started_at);
     var split_rope_ns: u64 = 0;
     failed_stage = "attention";
     const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
     const attended = attended: {
-        if (comptime build_options.enable_cuda) {
+        if (build_options.enable_cuda and cfg.precision == .standard) {
             if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta, if (fused_weights) |w| .{ .weight = w.weight, .bias = w.bias, .residual = residual } else null, residual_fused)) |fused| {
                 if (residual_fused.*) return fused;
                 break :attended fused;
@@ -3114,12 +3166,17 @@ fn visionAttention(
         defer cb.free(planes.first);
         defer cb.free(planes.second);
         defer cb.free(planes.third);
+        // The split planes can share storage. Keep their ownership intact.
+        const q = if (cfg.precision != .standard) try cb.tryRoundBf16F32(planes.first) orelse return error.UnsupportedResidentQwenVision else planes.first;
+        defer if (cfg.precision != .standard) cb.free(q);
+        const k = if (cfg.precision != .standard) try cb.tryRoundBf16F32(planes.second) orelse return error.UnsupportedResidentQwenVision else planes.second;
+        defer if (cfg.precision != .standard) cb.free(k);
         split_rope_ns = profileLap(profile, &stage_started_at);
         if (cfg.is_qwen35 and cb.kind() == .native) {
             const native = @import("../ops/native_compute.zig");
             if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
         }
-        break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
+        break :attended try cb.scaledDotProductAttentionQwen3VlVision(q, k, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
     };
     defer cb.free(attended);
     const sdpa_ns = profileLap(profile, &stage_started_at);
@@ -3128,14 +3185,14 @@ fn visionAttention(
     const projection = fused_weights orelse try VisionOutputWeights.load(weights, cfg, layer);
     const output = output: {
         if (comptime build_options.enable_cuda) {
-            if (cfg.is_qwen35) {
+            if (cfg.is_qwen35 and cfg.precision == .standard) {
                 if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, projection.weight, projection.bias, residual, token_count, cfg.vision_hidden)) |fused| {
                     residual_fused.* = true;
                     break :output fused;
                 }
             }
         }
-        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+        break :output try cfg.precision.publish(cb, try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden));
     };
     if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
         layer,
@@ -3216,7 +3273,7 @@ fn mergeProjectedRows(
         cfg.mergedHidden(),
     );
     defer cb.free(merged);
-    const fc1 = try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
+    const fc1 = try cfg.precision.publish(cb, try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden()));
     defer cb.free(fc1);
     const activated = try cb.geluExact(fc1) orelse try cb.gelu(fc1);
     defer cb.free(activated);
@@ -4801,4 +4858,35 @@ test "projected singleton publication transfers its actual feature owner only af
     };
     try Runner.run(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "GLiDE CUDA Decider patch rounds the convolution before adding channel bias" {
+    if (!build_options.enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    const cb = device.backend.computeBackend();
+    // 1 + 2^-8 is exactly halfway between BF16 values at 1. The
+    // convolution rounds to 1 before the bias cancels the leading term.
+    const half_ulp = 1.0 / 256.0;
+    const temporal = try cb.fromFloat32Shape(&.{ 1, half_ulp, 1, -half_ulp }, &.{ 2, 2 });
+    defer cb.free(temporal);
+    const matrix = try cb.fromFloat32Shape(&.{ 1, 1, 1, -1 }, &.{ 2, 2 });
+    defer cb.free(matrix);
+    const bias = try cb.fromFloat32Shape(&.{ -1, -1 }, &.{2});
+    defer cb.free(bias);
+    try std.testing.expectEqual(VisionPrecision.standard, VisionPrecision.forDecider(12, 1024));
+    try std.testing.expectEqual(VisionPrecision.standard, VisionPrecision.forDecider(16, 1280));
+    const flash = VisionPrecision.forDecider(16, 1024);
+    const large = VisionPrecision.forDecider(16, 1152);
+    try std.testing.expectEqual(VisionPrecision.bf16_split_patch, flash);
+    try std.testing.expectEqual(VisionPrecision.bf16_fused_patch, large);
+    for ([_]VisionPrecision{ flash, large, .standard }) |precision| {
+        const out = try precision.patch(&cb, temporal, matrix, bias, 2, 2, 2);
+        defer cb.free(out);
+        const actual = try cb.toFloat32(out, a);
+        defer a.free(actual);
+        const up: f32 = if (precision == .bf16_split_patch) 0 else half_ulp;
+        try std.testing.expectEqualSlices(f32, &.{ up, -half_ulp, -half_ulp, up }, actual);
+    }
 }

@@ -30402,10 +30402,10 @@ const LightOnVisionRotaryInput = struct {
     execution_control: ?@import("../../execution_control.zig").InferenceExecutionControl = null,
 };
 
-pub fn tryReducedVisionCudnnInput(self: *CudaCompute, q_tensor: *const CudaTensor, k_tensor: *const CudaTensor, v_tensor: *const CudaTensor, packed_qkv: ?*const CudaTensor, rotary_qkv: ?LightOnVisionRotaryInput, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, single_image_hd72: bool) !?CT {
+pub fn tryReducedVisionCudnnInput(self: *CudaCompute, q_tensor: *const CudaTensor, k_tensor: *const CudaTensor, v_tensor: *const CudaTensor, packed_qkv: ?*const CudaTensor, rotary_qkv: ?LightOnVisionRotaryInput, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, single_image_vision: bool) !?CT {
     const reduced_seq2seq = self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.encoder_attention == .f16;
     if (self.embedding_gemma2.cudnn_unavailable or
-        (!single_image_hd72 and !reduced_seq2seq and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true))) return null;
+        (!single_image_vision and !reduced_seq2seq and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true))) return null;
     if (self.embedding_gemma2.cudnn == null) {
         self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch |err| {
             if (self.capability_profile == .transformer_seq2seq) switch (err) {
@@ -30418,9 +30418,9 @@ pub fn tryReducedVisionCudnnInput(self: *CudaCompute, q_tensor: *const CudaTenso
     }
     const cudnn = &self.embedding_gemma2.cudnn.?;
     const use_f16 = self.capability_profile == .florence2 or reduced_seq2seq;
-    const key = cudnn_sdpa_mod.Key{ .batch = batch, .q_heads = num_heads, .kv_heads = num_heads, .sequence = seq_len, .dim = head_dim, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), .ocr_vision = !single_image_hd72 and self.capability_profile == .lightonocr3, .single_image_hd72 = single_image_hd72, .florence_vision = self.capability_profile == .florence2, .dense_seq2seq = reduced_seq2seq, .dtype = if (use_f16) .f16 else .bf16 };
+    const key = cudnn_sdpa_mod.Key{ .batch = batch, .q_heads = num_heads, .kv_heads = num_heads, .sequence = seq_len, .dim = head_dim, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(head_dim))), .ocr_vision = !single_image_vision and self.capability_profile == .lightonocr3, .single_image_vision = single_image_vision, .florence_vision = self.capability_profile == .florence2, .dense_seq2seq = reduced_seq2seq, .dtype = if (use_f16) .f16 else .bf16 };
     const workspace_bytes = (try cudnn.workspaceBytesFor(key)) orelse return null;
-    if ((self.capability_profile == .lightonocr3 or single_image_hd72) and workspace_bytes > try @import("vision_memory_contract.zig").vendorWorkspaceLimit(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim))) return null;
+    if ((self.capability_profile == .lightonocr3 or single_image_vision) and workspace_bytes > try @import("vision_memory_contract.zig").vendorWorkspaceLimit(try checkedMul(batch, seq_len), try checkedMul(num_heads, head_dim))) return null;
     const count = try checkedMul(batch, try checkedMul(seq_len, try checkedMul(num_heads, head_dim)));
     const activation_bytes = try checkedMul(count, @sizeOf(u16));
     var cursor: usize = 0;
@@ -30432,13 +30432,13 @@ pub fn tryReducedVisionCudnnInput(self: *CudaCompute, q_tensor: *const CudaTenso
     const arena_bytes = try alignedWorkspaceSize(cursor);
     if (self.run_budget) |budget| {
         const limit = budget.limits.scratch_limit_bytes;
-        const growth = if (single_image_hd72) arena_bytes else arena_bytes -| self.embedding_gemma2.cudnn_attention_scratch.buffer.len;
+        const growth = if (single_image_vision) arena_bytes else arena_bytes -| self.embedding_gemma2.cudnn_attention_scratch.buffer.len;
         if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return null;
     }
     // This route releases temporary BF16 planes and vendor workspace after submission.
     var temporary: ?buffer_mod.DeviceBuffer = null;
     defer if (temporary) |*scratch| releaseDeviceBuffer(self, scratch);
-    const arena = if (single_image_hd72) blk: {
+    const arena = if (single_image_vision) blk: {
         temporary = allocOperationScratch(self, arena_bytes) catch |err| switch (err) {
             error.CudaMemoryLimitExceeded => return null,
             else => return err,

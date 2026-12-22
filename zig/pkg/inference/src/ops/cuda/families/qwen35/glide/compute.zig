@@ -55,6 +55,7 @@ pub const State = struct {
     gb10_gate_up_workspace: bool = false,
     gb10_long_temp_cache: bool = false,
     gb10_vision_attention: bool = false,
+    bf16_vision_hd64: bool = false,
     vision_cudnn_default: bool = true,
     stream_mapped_upload: bool = false,
     attention: @import("attention.zig").Module = .{},
@@ -937,16 +938,18 @@ test "GLiDE CUDA GB10 gate and up workspace applies only to the qualified FFN ti
 
 /// GB10 qualification for the shared GLiDE and Decider spatial tower.
 pub fn tryVisionAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize) !?CT {
-    if (self.glide.gb10_vision_attention and @import("../../../cudnn_sdpa.zig").singleImageHd72Shape(batch, seq_len, num_heads, head_dim) and
+    const hd64 = head_dim == 64;
+    if (hd64 and !self.glide.bf16_vision_hd64) return null;
+    if (self.glide.gb10_vision_attention and @import("../../../cudnn_sdpa.zig").singleImageVisionShape(batch, seq_len, num_heads, head_dim) and
         !self.ctx.debug_graph_capture_active and !self.debug_cuda_graph_capture_active)
     {
-        if (platform.env.getenvBoolDefault("ANTFLY_GLIDE_VISION_CUDNN", self.glide.vision_cudnn_default)) {
+        if (platform.env.getenvBoolDefault("ANTFLY_GLIDE_VISION_CUDNN", hd64 or self.glide.vision_cudnn_default)) {
             if (try cuda_compute.tryReducedVisionCudnnInput(self, tensorFromCt(q_ct), tensorFromCt(k_ct), tensorFromCt(v_ct), null, null, batch, seq_len, num_heads, head_dim, true)) |result| {
-                if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=cudnn_bf16 rows={d} heads=16 dim=72", .{seq_len});
+                if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=cudnn_bf16 rows={d} heads=16 dim={d}", .{ seq_len, head_dim });
                 return result;
             }
         }
-        if (cuda_compute.cudaF32TiledAttentionEnabled(true)) {
+        if (!hd64 and cuda_compute.cudaF32TiledAttentionEnabled(true)) {
             if (try cuda_compute.tryUnmaskedTiledF32Attention(self, q_ct, k_ct, v_ct, batch, seq_len, num_heads, head_dim, false, true)) |result| {
                 if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=ordered_f32 rows={d} heads=16 dim=72", .{seq_len});
                 return result;

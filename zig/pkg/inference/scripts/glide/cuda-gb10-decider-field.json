@@ -241,6 +241,288 @@
     },
     "updates": 72
   },
+  "documents-flash-bf16-lora": {
+    "base": {
+      "accuracy": 0.58203125,
+      "correct": 298,
+      "decisions": 512,
+      "multiclass_brier": 0.5513360813660337,
+      "nll": 1.3375648342322817,
+      "top1_ece": 0.061015751305953415
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 6.198883056640625e-06,
+        "loss": 4.51601947193403e-06,
+        "weight": 3.820881829597056e-06
+      },
+      "local": {
+        "gradient": 5.8710575103759766e-06,
+        "loss": 4.287252204582259e-06,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 94,
+      "nll": 0.867642582183206,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 83,
+      "nll": 1.1884945162458236,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.705078125,
+      "correct": 361,
+      "decisions": 512,
+      "multiclass_brier": 0.4188205848999658,
+      "nll": 1.01105277227784,
+      "top1_ece": 0.043664326345755254
+    },
+    "paired": {
+      "corrected": 83,
+      "mcnemar_p": 2.6553373243016765e-10,
+      "regressed": 20
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 19,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 22,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 26,
+        "merged": 19,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 30,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 23,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 21,
+        "rows": 32
+      },
+      "memo": {
+        "base": 21,
+        "merged": 17,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 30,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 18,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 21,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 28,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 26,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 12,
+        "merged": 16,
+        "rows": 32
+      },
+      "specification": {
+        "base": 15,
+        "merged": 22,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 94,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 14
+      },
+      "max_dprob": 0.001377857208455957,
+      "nll": 0.8675580900842671,
+      "nll_error": 8.449209893890419e-05,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
+  "documents-flash-bf16-readout": {
+    "base": {
+      "accuracy": 0.58203125,
+      "correct": 298,
+      "decisions": 512,
+      "multiclass_brier": 0.5513360813660337,
+      "nll": 1.3375648342322817,
+      "top1_ece": 0.061015751305953415
+    },
+    "cpu_replay": {
+      "independent": {
+        "gradient": 0.0,
+        "loss": 6.661338147750939e-16,
+        "weight": 0.0
+      },
+      "local": {
+        "gradient": 0.0,
+        "loss": 6.661338147750939e-16,
+        "weight": 0.0
+      }
+    },
+    "development_after": {
+      "correct": 96,
+      "nll": 0.7663952984436896,
+      "rows": 128
+    },
+    "development_before": {
+      "correct": 83,
+      "nll": 1.1882772863261626,
+      "rows": 128
+    },
+    "merged": {
+      "accuracy": 0.701171875,
+      "correct": 359,
+      "decisions": 512,
+      "multiclass_brier": 0.39966599913581485,
+      "nll": 0.9311181429095869,
+      "top1_ece": 0.05213091755924024
+    },
+    "paired": {
+      "corrected": 86,
+      "mcnemar_p": 5.03214154913279e-09,
+      "regressed": 25
+    },
+    "per_class_correct": {
+      "advertisement": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "budget": {
+        "base": 15,
+        "merged": 19,
+        "rows": 32
+      },
+      "email": {
+        "base": 5,
+        "merged": 23,
+        "rows": 32
+      },
+      "file folder": {
+        "base": 19,
+        "merged": 22,
+        "rows": 32
+      },
+      "form": {
+        "base": 26,
+        "merged": 10,
+        "rows": 32
+      },
+      "handwritten": {
+        "base": 16,
+        "merged": 29,
+        "rows": 32
+      },
+      "invoice": {
+        "base": 20,
+        "merged": 28,
+        "rows": 32
+      },
+      "letter": {
+        "base": 23,
+        "merged": 24,
+        "rows": 32
+      },
+      "memo": {
+        "base": 21,
+        "merged": 15,
+        "rows": 32
+      },
+      "news article": {
+        "base": 26,
+        "merged": 27,
+        "rows": 32
+      },
+      "presentation": {
+        "base": 5,
+        "merged": 21,
+        "rows": 32
+      },
+      "questionnaire": {
+        "base": 11,
+        "merged": 22,
+        "rows": 32
+      },
+      "resume": {
+        "base": 27,
+        "merged": 27,
+        "rows": 32
+      },
+      "scientific publication": {
+        "base": 30,
+        "merged": 29,
+        "rows": 32
+      },
+      "scientific report": {
+        "base": 12,
+        "merged": 12,
+        "rows": 32
+      },
+      "specification": {
+        "base": 15,
+        "merged": 24,
+        "rows": 32
+      }
+    },
+    "reload": {
+      "correct": 96,
+      "flips": 0,
+      "margin_le_005": {
+        "flips": 0,
+        "rows": 6
+      },
+      "max_dprob": 7.321998228837501e-06,
+      "nll": 0.7663952984436895,
+      "nll_error": 1.1102230246251565e-16,
+      "passed": true,
+      "rows": 128
+    },
+    "updates": 128
+  },
   "documents-flash-lora": {
     "base": {
       "accuracy": 0.58984375,

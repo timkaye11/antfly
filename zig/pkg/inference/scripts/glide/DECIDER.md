@@ -437,6 +437,85 @@ held-out winners survived reload. The last gradient differed by 15.11%
 from BF16 and 11.90% from the matched reference. Repeating the calculation
 on native features gave zero error.
 
+#### Opt-in BF16 vision activations
+
+Set `ANTFLY_DECIDER_CUDA_VISION_BF16=1` in both the trainer and the
+serving process to use BF16 intermediate values in the frozen Decider
+vision tower. Use the same setting for teacher export and fresh reload
+checks. The checkpoint does not store this runtime option. Without it
+the original CUDA path remains active. Strict FP32 mode takes precedence.
+This option does not change the FP32 vision LoRA backward pass.
+
+For image requests the decoder also rounds the residual entering the
+last RMSNorm and its normalized output to BF16. The reduction stays
+FP32. Readout training and merged inference use these normalized features.
+Decoder LoRA and QLoRA training capture the input to the last feed-forward
+block before that normalization, so their training trajectories only
+include the change to the vision tower. Text-only requests keep their
+original arithmetic.
+
+The normal mixed path rounds inputs to BF16 weight projections. The
+publisher also rounds intermediate results before residual additions,
+rotary attention and GELU. The optional path uses the shared rounding
+operations and skips fusions that would omit those conversions. It
+rounds owned results in place where possible. The split rotary planes
+can alias each other, so the projector rounds those into separate buffers.
+
+In a Flash trace on the two-document request, all interpolated position
+offsets agreed exactly after rounding. On the portrait page, 32.15% of
+the patch convolution outputs differed from the publisher when the bias
+was inside the linear projection. In an isolated PyTorch calculation,
+rounding before the bias reduced the fraction to 0.002%. Flash uses that
+order. On 27B, matching the isolated convolution more closely increased
+the final BF16 readout and LoRA gradient errors to 7.34% and 8.96%.
+The 1152-wide tower keeps the fused patch projection. This choice
+reflects the end-to-end gradient checks on these fixtures.
+
+On GB10, Flash requests cuDNN BF16 attention for single images with
+16 heads of dimension 64 and up to 4,096 patch rows divisible by four.
+Check for `glide_cuda_vision_attention backend=cudnn_bf16` in the log.
+An unavailable plan or `ANTFLY_GLIDE_VISION_CUDNN=0` selects the portable
+path. The 27B runs keep ordered FP32 attention for dimension 72.
+
+The [GB10 results](cuda-gb10-decider-vision-precision.json) include the
+unsuccessful controls. They use the original inputs, teacher probabilities,
+optimizer settings and references. The gradient limit remains 5% per
+tensor. Initial and final decisions must preserve every winner and stay
+within 0.05 absolute probability. QLoRA uses the matched NF4 reference.
+These fixtures guided the implementation, so use separate held-out
+examples before enabling it for a deployment.
+
+| Model | Method | BF16 publisher | Matched precision |
+| --- | --- | ---: | ---: |
+| Flash | Readout | 1.29% | 1.02% |
+| Flash | Readout with teacher | 3.22% | 1.26% |
+| Flash | Decoder LoRA | 1.40% | 1.11% |
+| Flash | QLoRA | N/A | 1.00% |
+| 27B | Readout | 1.12% | 1.13% |
+| 27B | Decoder LoRA | 1.53% | 1.26% |
+| 27B | QLoRA | N/A | 2.09% |
+
+All 12 comparisons passed. Across nine decisions per comparison, the
+largest probability difference was 6.33e-5 or less with zero winner
+changes. Local and independent CPU replay with `--match-arithmetic`
+passed all 42 updates. The 27B adapter results use the training captures
+from before the last RMSNorm change, which affects only the subsequent
+merged inference path for those jobs. A second run reproduced all 20
+files for those adapters byte for byte. Fresh processes with the final
+trainer reloaded all seven exports. Both held-out decisions survived
+each reload, with a maximum probability difference below 1.11e-5.
+
+**The Flash result depends on the attention backend.** Without cuDNN,
+the mixed-label run kept every winner but reached 7.63% error against
+the BF16 reference and 4.49% against the matched reference. With cuDNN
+and the original RMSNorm input and output precision, the same errors
+were 6.56% and 3.11%. These checks cover frozen vision features and
+decoder training. Vision adapter gradients have separate checks below.
+With the new option unset, the mixed-label run reproduced the original
+feature and readout files byte for byte.
+
+#### Earlier publisher captures
+
 The 27B image reference used pinned staging for the checkpoint copy.
 This preserved the publisher forward pass. On Flash the same upload
 procedure reproduced the ordinary BF16 and matched captures exactly.
@@ -462,8 +541,8 @@ limit against both references, so it remains opt-in.
 
 All six attention reruns passed local and independent replay. The
 gradient checks below use the same examples and reference captures
-as the generic runs. Only the generic runs above included fresh
-checkpoint reloads.
+as the generic runs. These six earlier attention reruns used the
+original activation precision and omitted fresh checkpoint reloads.
 
 | 27B method | Ordered vs BF16 | Ordered vs matched | cuDNN vs BF16 | cuDNN vs matched |
 | --- | ---: | ---: | ---: | ---: |
@@ -926,6 +1005,33 @@ PyTorch calculation. Fresh CUDA processes gave identical predictions on
 evaluation capture, so the training-to-serving reload check is unavailable.
 The shorter schedule limits comparisons with the four-epoch runs.
 
+#### Document results with BF16 vision activations
+
+We repeated the four-epoch document experiment with
+`ANTFLY_DECIDER_CUDA_VISION_BF16=1` and cuDNN. Both the base model and
+the fine-tuned exports used the new setting. The data splits, label
+order, checkpoint and optimizer settings stayed fixed.
+
+| Model | Correct | Fixed | Regressed | NLL | Multiclass Brier | Top-1 ECE |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base | 298/512 | | | 1.338 | 0.551 | 0.061 |
+| Readout | 359/512 | 86 | 25 | 0.931 | 0.400 | 0.052 |
+| Decoder LoRA | 361/512 | 83 | 20 | 1.011 | 0.419 | 0.044 |
+
+Readout and decoder LoRA gained 11.9 and 12.3 percentage points over
+their common base. They classified five and three fewer pages correctly,
+respectively, than the original tuned models. On forms, the base scored
+26/32, readout 10/32 and decoder LoRA 19/32. Closer agreement with the
+publisher on the small gradient fixture does not predict higher test
+accuracy.
+
+Both CPU replays passed all 256 updates. The largest independent
+gradient and weight errors were 6.20e-6 and 3.83e-6 or less. The two
+reloaded models retained all 256 development winners, including 20
+with a top-two margin at or below 0.05. The maximum absolute probability
+change was 0.00138 or less. For this repeat, use the commands below with
+`ANTFLY_DECIDER_CUDA_VISION_BF16=1` exported before the document runs.
+
 #### Data and reproduction
 
 * [BANKING77](https://huggingface.co/datasets/PolyAI/banking77/blob/main/README.md)
@@ -978,9 +1084,10 @@ Keep the downloaded data, input examples and individual predictions local.
 2. Test on adjudicated routing examples with representative class
    frequencies and a separate calibration set. Verify near-threshold
    decisions on the actual deployed inference path after every merge.
-3. Trace the remaining image feature and logit differences on the final
-   two-photo request, especially the Flash mixed-label example. Retain
-   both the raw BF16 and matched precision gradient checks.
+3. Extend the BF16 activation checks to independent multi-image prompts
+   with small logit gradients. Retain both the raw BF16 and matched
+   precision checks. Repeat the document study on 27B and complete the
+   four-epoch Flash vision run with pre-export evaluation.
 
 ### Earlier single-request training results
 

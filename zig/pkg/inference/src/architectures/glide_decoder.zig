@@ -549,10 +549,19 @@ const Forward = struct {
         const gathered = if (hidden_rows == rows and rows != n) hidden else try self.gatherReadout(hidden, hidden_size);
         defer if (gathered != hidden) cb.free(gathered);
         if (self.last_ffn_input) return cb.toFloat32(gathered, self.allocator);
+        // Publisher RMSNorm widens the residual for its reductions, then
+        // returns to the input dtype before the readout. Gathered rows
+        // can alias hidden, so never round that input in place.
+        const bf16 = self.initial_hidden != null and projector.deciderBf16Enabled(cb, self.config);
         const final = blk: {
             const w = try gpt_arch.getModelWeight(cb, self.config, "model.norm.weight");
             defer cb.free(w);
-            break :blk try self.normPlusOne(gathered, w, hidden_size);
+            if (!bf16) break :blk try self.normPlusOne(gathered, w, hidden_size);
+            const residual = try cb.tryRoundBf16F32(gathered) orelse return error.UnsupportedGlideBackend;
+            defer cb.free(residual);
+            const normalized = try self.normPlusOne(residual, w, hidden_size);
+            defer cb.free(normalized);
+            break :blk try cb.tryRoundBf16F32(normalized) orelse return error.UnsupportedGlideBackend;
         };
         defer cb.free(final);
         if (self.project) {

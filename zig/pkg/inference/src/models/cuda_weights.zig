@@ -920,7 +920,8 @@ pub fn prepareWithOptions(
     // 27B. The dispatcher and workspace planner still check each image shape.
     cuda_compute.glide.gb10_vision_attention = gb10 and !glide_fp32 and
         (model_manifest.decider_joint or (model_manifest.glide_midloop and model_manifest.glide_vision));
-    // BF16 SDPA exceeds the Decider readout gradient tolerance on GB10.
+    cuda_compute.glide.bf16_vision_hd64 = model_manifest.decider_joint and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BF16");
+    // HD72 BF16 SDPA exceeds the Decider readout gradient tolerance on GB10.
     cuda_compute.glide.vision_cudnn_default = !model_manifest.decider_joint;
     if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !glide_nf4) {
         cuda_compute.glide.gb10_long_temp_cache = true;
