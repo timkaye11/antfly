@@ -926,6 +926,9 @@ pub fn prepareWithOptions(
     cuda_compute.glide.bf16_vision_hd64 = model_manifest.decider_joint and platform.env.getenvBoolDefault("ANTFLY_DECIDER_CUDA_VISION_BF16", bf16_training);
     // HD72 BF16 SDPA exceeds the Decider readout gradient tolerance on GB10.
     cuda_compute.glide.vision_cudnn_default = !model_manifest.decider_joint;
+    // The layer comparisons improve in isolation but can amplify gradient
+    // errors across a full decoder. Keep the control scoped to BF16 LoRA.
+    cuda_compute.glide.vision_byte_welford = bf16_training and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD");
     if (gb10_glide_decoder and cuda_compute.runtime_policy.temp_cache_mb == null and !glide_nf4) {
         cuda_compute.glide.gb10_long_temp_cache = true;
         cuda_compute.runtime_policy.temp_cache_mb = 4096;
@@ -1132,8 +1135,10 @@ pub fn prepareWithOptions(
     // independently seal the target owner after parsing its tokenizer snapshot.
     var resolved_arch_config = host_weights_owner.architecture;
     // Qwen3_5Model saves the bare language_model, without the generation wrapper.
-    if (model_manifest.decider_joint and resolved_arch_config == .gpt)
+    if (model_manifest.decider_joint and resolved_arch_config == .gpt) {
         resolved_arch_config.gpt.weight_prefix = "language_model";
+        resolved_arch_config.gpt.vision_byte_normalization = cuda_compute.glide.vision_byte_welford;
+    }
     const recurrent_execution: ?qwen35_execution.Decision = if (resolved_arch_config == .gpt and
         resolved_arch_config.gpt.isQwen35() and resolved_arch_config.gpt.qwen35_has_linear_attention)
     blk: {

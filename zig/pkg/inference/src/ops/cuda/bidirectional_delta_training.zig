@@ -307,6 +307,22 @@ pub const Frame = struct {
         if (dy) |g| try check(g, n);
         if (n % width != 0) return error.InvalidShape;
         const out = try f.alloc(n / width, width);
+        // The BF16 vision tower uses affine LayerNorm with float statistics.
+        // Match the publisher's vectorized Welford reduction before rounding.
+        if (f.d.compute.glide.vision_byte_welford and f.narrow() != 0 and b != null and offset == 0 and !gated and width % 4 == 0) {
+            const c = f.d.compute;
+            const stats = if (dy != null) try f.alloc(2, n / width) else null;
+            defer if (stats) |s| f.release(s);
+            try c.kernels.launchTrainingWelfordLayerNormF32(&c.ctx, .{
+                tensor(out).buffer,
+                tensor(x).buffer,
+                tensor(w).buffer,
+                tensor(b.?).buffer,
+                if (dy) |g| tensor(g).buffer else .{},
+                if (stats) |s| tensor(s).buffer else .{},
+            }, try size(n / width), try size(width), eps, if (dy != null) .input_gradient else .forward);
+            return f.publish(out);
+        }
         try f.launch(.row_norm_f32_vjp, n / width, 256, .{ ptr(x), ptr(w), ptr(b), ptr(dy), ptr(out), try size(width), eps, offset, f.narrow(), if (gated) f.narrow() else @as(u32, 0) });
         return out;
     }

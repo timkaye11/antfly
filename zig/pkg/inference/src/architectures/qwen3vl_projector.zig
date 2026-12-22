@@ -638,6 +638,7 @@ const VisionPrecision = enum {
 const Config = struct {
     is_qwen35: bool = false,
     bare_visual: bool = false,
+    byte_normalization: bool = false,
     precision: VisionPrecision = .standard,
 
     block_gelu_tanh: bool = false,
@@ -2315,6 +2316,20 @@ pub fn prepareProjectedImageResident(
     return prepareImageCpu(allocator, cfg, bytes, limits, control, true);
 }
 
+fn patchNormalization(byte_domain: bool, mean: [3]f32, std_dev: [3]f32) [3][256]f32 {
+    if (!byte_domain) return image.normalizationTable(mean, std_dev, 1.0 / 255.0);
+    // Decider's torchvision processor folds the rescale factor into the
+    // normalization parameters. Rescaling the sample first puts byte 127
+    // on a BF16 midpoint and changes the patch convolution input.
+    var byte_mean = mean;
+    var byte_std = std_dev;
+    for (&byte_mean, &byte_std) |*m, *s| {
+        m.* *= 255;
+        s.* *= 255;
+    }
+    return image.normalizationTable(byte_mean, byte_std, 1);
+}
+
 fn prepareImageCpu(
     allocator: std.mem.Allocator,
     cfg: Config,
@@ -2370,7 +2385,7 @@ fn prepareImageCpu(
     errdefer allocator.free(patch_rows);
     var writer = PatchRowWriter{
         .output = patch_rows,
-        .normalization = image.normalizationTable(cfg.image_mean, cfg.image_std, 1.0 / 255.0),
+        .normalization = patchNormalization(cfg.byte_normalization, cfg.image_mean, cfg.image_std),
         .geometry = geometry,
         .patch = cfg.patch_size,
         .merge = cfg.spatial_merge,
@@ -3707,6 +3722,7 @@ fn configFromResidentModel(config: gpt_config.Config) !Config {
     var cfg = Config{
         .is_qwen35 = config.family == .qwen3_5,
         .bare_visual = std.mem.eql(u8, config.weight_prefix, "language_model"),
+        .byte_normalization = config.vision_byte_normalization,
         .block_gelu_tanh = config.vision_use_gelu_tanh,
         .require_metal_resident_vision = config.qwen35_metal_resident_vision,
         .text_hidden = @intCast(config.hidden_size),
@@ -4862,6 +4878,22 @@ test "projected singleton publication transfers its actual feature owner only af
     };
     try Runner.run(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "GLiDE CUDA Decider pixels match byte-domain normalization before BF16" {
+    const half = [3]f32{ 0.5, 0.5, 0.5 };
+    const decider = patchNormalization(true, half, half);
+    const standard = patchNormalization(false, half, half);
+    const round = @import("antfly_tile").fexpr.roundBf16Value;
+    for (0..256) |byte| {
+        const x: f32 = @floatFromInt(byte);
+        for (0..3) |c| {
+            try std.testing.expectEqual((x - 127.5) / 127.5, decider[c][byte]);
+            try std.testing.expectEqual((x * (1.0 / 255.0) - 0.5) / 0.5, standard[c][byte]);
+        }
+    }
+    try std.testing.expectEqual(@as(f32, -0.003936767578125), round(decider[0][127]));
+    try std.testing.expectEqual(@as(f32, -0.00390625), round(standard[0][127]));
 }
 
 test "GLiDE CUDA Decider patch rounds the convolution before adding channel bias" {

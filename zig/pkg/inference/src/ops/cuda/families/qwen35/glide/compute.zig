@@ -57,11 +57,18 @@ pub const State = struct {
     gb10_vision_attention: bool = false,
     bf16_vision_hd64: bool = false,
     vision_cudnn_default: bool = true,
+    vision_byte_welford: bool = false,
     stream_mapped_upload: bool = false,
     attention: @import("attention.zig").Module = .{},
     delta: @import("delta.zig").Module = .{},
     activation: @import("activation.zig").Module = .{},
     request_shape: ?[3]usize = null,
+
+    fn preferVisionCudnn(self: *const State, head_dim: usize) bool {
+        // For the BF16 layer comparison, use reverse 128-key tiles to
+        // match the publisher's probability rounding on head dimension 64.
+        return self.vision_cudnn_default or (head_dim == 64 and !self.vision_byte_welford);
+    }
 };
 
 const InputNorm = ops.GatedFfnNoBiasRequest.InputNorm;
@@ -936,6 +943,17 @@ test "GLiDE CUDA GB10 gate and up workspace applies only to the qualified FFN ti
     try std.testing.expectEqual(0, gateUpWorkspaceBytes(false, 753, 5120, 17408));
 }
 
+test "GLiDE CUDA vision cuDNN preferences isolate the BF16 layer comparison" {
+    const glide = State{};
+    const decider = State{ .vision_cudnn_default = false };
+    const control = State{ .vision_cudnn_default = false, .vision_byte_welford = true };
+    for ([_]usize{ 64, 72 }) |dim| {
+        try std.testing.expect(glide.preferVisionCudnn(dim));
+        try std.testing.expectEqual(dim == 64, decider.preferVisionCudnn(dim));
+        try std.testing.expect(!control.preferVisionCudnn(dim));
+    }
+}
+
 test "GLiDE CUDA BF16 noncausal attention rescales a partial final key tile before publication" {
     if (comptime !@import("build_options").enable_cuda or !@import("../../../artifact.zig").is_fatbin) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -977,7 +995,7 @@ pub fn tryVisionAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, batc
     if (self.glide.gb10_vision_attention and @import("../../../cudnn_sdpa.zig").singleImageVisionShape(batch, seq_len, num_heads, head_dim) and
         !self.ctx.debug_graph_capture_active and !self.debug_cuda_graph_capture_active)
     {
-        if (platform.env.getenvBoolDefault("ANTFLY_GLIDE_VISION_CUDNN", hd64 or self.glide.vision_cudnn_default)) {
+        if (platform.env.getenvBoolDefault("ANTFLY_GLIDE_VISION_CUDNN", self.glide.preferVisionCudnn(head_dim))) {
             if (try cuda_compute.tryReducedVisionCudnnInput(self, tensorFromCt(q_ct), tensorFromCt(k_ct), tensorFromCt(v_ct), null, null, batch, seq_len, num_heads, head_dim, true)) |result| {
                 if (self.stats.launch_qwen3vl_vision_attention == 1) std.log.info("glide_cuda_vision_attention backend=cudnn_bf16 rows={d} heads=16 dim={d}", .{ seq_len, head_dim });
                 return result;

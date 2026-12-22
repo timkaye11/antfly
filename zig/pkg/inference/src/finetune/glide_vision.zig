@@ -973,6 +973,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .vision_eval = cfg.vision_eval,
         .attention_kernel = if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
+        .vision_byte_welford = d.compute.glide.vision_byte_welford,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1238,6 +1239,53 @@ test "GLiDE CUDA BF16 vision forward agrees with attention replay for the adjoin
     const replay = try cb.toFloat32(try f.attend(p, try f.attention(p, q, k, v)), a);
     defer a.free(replay);
     try std.testing.expectEqualSlices(f32, replay, forward);
+}
+
+test "GLiDE CUDA vision BF16 affine LayerNorm matches publisher rounding in both directions" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+
+    d.compute.glide.vision_byte_welford = true;
+    // PyTorch CUDA BF16 layer_norm and autograd at the two tower widths.
+    // These rows straddle rounding boundaries for the centered sum reduction.
+    const Case = struct { width: usize, row: usize, col: usize, backward: bool, expected: f32 };
+    for ([_]Case{
+        .{ .width = 1024, .row = 9, .col = 118, .backward = false, .expected = -0.00009202957153320312 },
+        .{ .width = 1024, .row = 85, .col = 259, .backward = true, .expected = 0.007232666015625 },
+        .{ .width = 1152, .row = 12, .col = 1076, .backward = false, .expected = -0.00003719329833984375 },
+        .{ .width = 1152, .row = 309, .col = 200, .backward = true, .expected = 1.65625 },
+    }) |case| {
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        const width = case.width;
+        var x: [1152]f32 = undefined;
+        var w: [1152]f32 = undefined;
+        var b: [1152]f32 = undefined;
+        var dy: [1152]f32 = undefined;
+        for (0..width) |i| {
+            x[i] = (@as(f32, @floatFromInt((i * 17 + case.row * 13) % 251)) - 125) / 64;
+            w[i] = @as(f32, @floatFromInt((i * 3) % 43 + 8)) / 32;
+            b[i] = (@as(f32, @floatFromInt((i * 7) % 23)) - 11) / 128;
+            dy[i] = (@as(f32, @floatFromInt((i * 11 + case.row * 19) % 119)) - 59) / 32;
+        }
+        const result = try f.norm(
+            try upload(&f, x[0..width], 1, width),
+            try upload(&f, w[0..width], 1, width),
+            try upload(&f, b[0..width], 1, width),
+            if (case.backward) try upload(&f, dy[0..width], 1, width) else null,
+            width,
+            1e-6,
+            0,
+        );
+        const values = try cb.toFloat32(result, a);
+        defer a.free(values);
+        try std.testing.expectEqual(case.expected, values[case.col]);
+    }
 }
 
 test "GLiDE CUDA vision BF16 rounds once per request across images" {

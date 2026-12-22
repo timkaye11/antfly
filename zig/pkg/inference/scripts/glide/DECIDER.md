@@ -737,6 +737,58 @@ The default Flash FP32 job reproduced all nine reference tensor files
 byte for byte and peaked at 11.45 GiB. Flash ran alongside another
 training job, so the recorded times do not establish a speedup.
 
+##### Isolating the native BF16 differences
+
+For numerical diagnosis only, set `ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD=1`
+on a native `vision_precision=bf16` training run. This normalizes RGB bytes
+before casting to BF16 and uses the shared 128-thread Welford reduction
+for affine vision LayerNorm in both directions. On GB10, Flash also
+defaults to reverse 128-key tiles in this control. Set
+`ANTFLY_GLIDE_VISION_CUDNN=1` to request cuDNN instead. The training
+report records `vision_byte_welford`. Leave the switch unset for existing
+jobs. Serving, frozen feature extraction and FP32 training ignore it.
+
+The [layer comparisons and updated trajectories](cuda-gb10-decider-vision-layers.json)
+use the same optimizer settings and 5% limit. We captured one OCR
+request and two-page RVL-CDIP development requests at the initial
+weights, then compared activations and gradients with the publisher.
+
+* Normalizing bytes as `(x - 127.5) / 127.5` fixed the BF16 midpoint
+  at byte 127. All sampled pixels matched. Applying this change to
+  frozen features raised Flash readout error from 4.06% to 6.43% and
+  27B readout error from 4.77% to 6.07% in a rejected build.
+* In 4,096 random rows per width, Welford reduced the combined count of
+  BF16 LayerNorm output and input-gradient differences from 242 to zero
+  at width 1,024 and from 296 to six at width 1,152.
+* On four Flash pages with identical first-block Q, K and V, the
+  publisher used FlashAttention. Of 1,310,720 BF16 outputs, 83 differed
+  with native reverse key tiles and 146,529 with cuDNN.
+
+These local improvements did not consistently carry through the
+decoder. On pages 6 and 7, dense vision gradient error fell from 199%
+to 82% on 27B and rose from 96% to 100% on Flash. In a separate
+control, feeding the original native decoder input to the publisher
+reduced the Flash decoder input-gradient error from 70% to 9%. On
+27B it rose from 29% to 42%. This control isolates the decoder's
+sensitivity to its inputs and is excluded from qualification.
+
+The diagnostic mode **fails the 5% gate**. Its worst factor error improved
+slightly for Flash OCR but regressed for the split request and 27B OCR.
+The table uses the same fixtures as above and reports the maximum over
+all steps. PyTorch BF16 gradients can vary slightly across replays.
+
+| Diagnostic run | Worst dense error | Worst factor error | Peak GiB |
+| --- | ---: | ---: | ---: |
+| Flash OCR | 54.19% | 56.85% | 11.17 |
+| Flash split request, 40% teacher | 47.56% | 47.57% | 8.98 |
+| 27B OCR | 236.04% | 709.31% | 53.26 |
+
+CPU replay reproduced the diagnostic factor gradients and optimizer
+weights within 1.12e-8 over all 14 updates. Fresh reloads preserved all
+six held-out winners. With the switch unset and set, the final binary
+reproduced the respective captures for these three jobs and the default
+Flash FP32 job. All 64 tensor files and every step loss matched exactly.
+
 #### Publisher BF16 vision training
 
 For applications that need the publisher's BF16 backward pass,
