@@ -18,7 +18,7 @@
 const std = @import("std");
 const internal = @import("inference_internal");
 const api = internal.server.gemmarilla_service;
-const Serving = union(enum) { single, jsonl, scale, http: u16 };
+const Serving = union(enum) { single, jsonl, http: u16 };
 const copy = internal.pipelines.gemmarilla_span;
 const module = internal.pipelines.gemmarilla;
 const native = internal.native_compute.native;
@@ -37,9 +37,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, weights, "--serve")) {
             if (serve != .single) return error.InvalidArgument;
             serve = .jsonl;
-        } else if (std.mem.eql(u8, weights, "--scale")) {
-            if (serve != .single) return error.InvalidArgument;
-            serve = .scale;
         } else if (std.mem.eql(u8, weights, "--http")) {
             if (serve != .single) return error.InvalidArgument;
             const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
@@ -140,7 +137,7 @@ pub fn main(init: std.process.Init) !void {
             defer parsed.deinit();
             var dec = try Backend.init(decoder, cuda);
             defer dec.deinit();
-            const ids = try decode(&dec, parsed.value, memory, limit, null);
+            const ids = try decode(&dec, parsed.value, memory, limit);
             defer a.free(ids);
             const json = try std.json.Stringify.valueAlloc(a, ids, .{});
             defer a.free(json);
@@ -191,29 +188,7 @@ const Backend = struct {
     }
 };
 
-const Timing = struct {
-    io: std.Io,
-    start: std.Io.Timestamp,
-    first_us: i64 = 0,
-    block: usize,
-    mode: TrialMode,
-    inspected: usize = 0,
-    passes: [3]Pass = undefined,
-    pass_count: usize = 0,
-
-    const Pass = struct { document: usize, margin: f64 };
-
-    fn note(self: *Timing, ev: copy.Evidence, count: usize) void {
-        self.passes[self.pass_count] = .{ .document = ev.document, .margin = ev.margin };
-        self.pass_count += 1;
-        self.inspected += count;
-    }
-
-    fn elapsed(self: Timing) i64 {
-        return @intCast(@divTrunc(self.start.durationTo(std.Io.Timestamp.now(self.io, .awake)).nanoseconds, 1000));
-    }
-};
-fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize, timing: ?*Timing) ![]i64 {
+fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize) ![]i64 {
     const gen = internal.pipelines.generation;
     const kv = internal.runtime.kv;
     const gpt = internal.architectures.gpt;
@@ -232,26 +207,15 @@ fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize, t
     state.kv_storage = &storage;
     state.configureForGptConfig(cfg);
     defer state.deinit();
-    // Long text prompts use bounded prefill blocks and one continuous KV
-    // sequence. All soft prompts are still injected in one pass.
-    const block = if (timing != null and memory == null) timing.?.block else ids.len;
-    var offset: usize = 0;
-    while (ids.len - offset > block) : (offset += block) {
-        try state.appendPrefillChunk(block);
-        const partial = state.gptDecodeContext(offset + block, block);
-        if (partial.attention_mode != .paged_prefill) return error.ExpectedPagedPrefill;
-        try gpt.forwardHiddenOnly(&cb, a, cfg, ids[offset..][0..block], 1, offset + block, &partial);
-    }
-    const tail = ids[offset..];
-    if (offset == 0) try state.notePrefill(ids.len) else try state.appendPrefillChunk(tail.len);
-    const ctx = state.gptDecodeContext(ids.len, tail.len);
+    try state.notePrefill(ids.len);
+    const ctx = state.gptDecodeContext(ids.len, ids.len);
     var logits = if (memory) |rows| try module.prefill(&cb, a, cfg, ids, rows, &ctx) else blk: {
         // Ordinary RAG passes all retrieved text as Gemma token IDs. Project
         // only the last prefill row, exactly as in the soft-memory path.
         const weights = try gpt.getEmbeddingWeight(&cb, cfg);
         defer cb.free(weights);
-        const hidden = try gpt.lookupScaledTokenEmbeddings(&cb, a, cfg, weights, tail, tail.len, cfg.hidden_size);
-        const ple = gpt.computePleVectors(&cb, a, cfg, tail, hidden, tail.len) catch |err| {
+        const hidden = try gpt.lookupScaledTokenEmbeddings(&cb, a, cfg, weights, ids, ids.len, cfg.hidden_size);
+        const ple = gpt.computePleVectors(&cb, a, cfg, ids, hidden, ids.len) catch |err| {
             cb.free(hidden);
             return err;
         };
@@ -264,9 +228,6 @@ fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize, t
     while (true) {
         for (logits) |value| if (!std.math.isFinite(value)) return error.InvalidLogits;
         const id: i64 = @intCast(std.mem.findMax(f32, logits));
-        if (tokens.items.len == 0) {
-            if (timing) |t| t.first_us = t.elapsed();
-        }
         try tokens.append(a, id);
         if (id == 1 or id == 50 or id == 106 or tokens.items.len == limit) break;
         try state.appendGeneratedToken();
@@ -325,7 +286,6 @@ fn dispatch(runner: Runner, serve: Serving, args: *std.process.Args.Iterator) !v
         return runner.answer(.{ .question = question, .documents = docs.items });
     }
     if (args.next() != null) return error.InvalidArgument;
-    if (serve == .scale) return scale(runner);
     if (serve == .http) {
         var service = api.Service{ .context = &runner, .infer = Runner.httpAnswer };
         return service.listen(a, io, serve.http);
@@ -382,7 +342,6 @@ const Runner = struct {
     sp: ?*Processor = null,
     enc: ?*Backend = null,
     loaded: ?*const copy.Loaded,
-    window_ranker: ?*const copy.WindowRanker = null,
     qa: ?QA,
     policy: copy.Policy,
 
@@ -413,10 +372,6 @@ const Runner = struct {
     }
 
     fn infer(self: Runner, tmp: std.mem.Allocator, request: Request) !Result {
-        return self.answerFromMemory(tmp, request, null, null);
-    }
-
-    fn answerFromMemory(self: Runner, tmp: std.mem.Allocator, request: Request, cached: ?[]const f32, timing: ?*Timing) !Result {
         const io = self.io;
         const policy = self.policy;
         const question = std.mem.trim(u8, request.question, " \r\n\t");
@@ -425,25 +380,11 @@ const Runner = struct {
         if (request.documents.len > 4096) return error.InvalidMemorillaInput;
         for (request.documents) |doc| if (doc.len == 0) return error.InvalidMemorillaInput;
         const texts = try std.mem.concat(tmp, []const u8, &.{ &.{question}, request.documents });
-        const fresh = if (self.enc != null and cached == null) try encode(self.sp.?, self.enc.?, texts) else null;
-        defer if (fresh) |v| a.free(v);
-        const vectors: ?[]const f32 = cached orelse fresh;
+        const vectors = if (self.enc) |enc| try encode(self.sp.?, enc, texts) else null;
+        defer if (vectors) |v| a.free(v);
         const evidence = if (self.loaded) |h| blk: {
             const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
-            if (timing) |t| {
-                if (t.mode == .window) {
-                    const ranker = self.window_ranker orelse return error.MissingWindowModel;
-                    const ev = try copy.selectWithRanker(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?, ranker);
-                    t.note(ev, 2);
-                    break :blk ev;
-                }
-                if (t.mode == .top5 or t.mode == .adaptive) {
-                    break :blk try self.searchRanked(tmp, texts, vectors.?, t);
-                }
-            }
-            const ev = try copy.select(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?);
-            if (timing) |t| t.note(ev, @min(2, request.documents.len));
-            break :blk ev;
+            break :blk try copy.select(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?);
         } else null;
         const qa = self.qa orelse {
             const ev = evidence.?;
@@ -483,13 +424,12 @@ const Runner = struct {
             const right = try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ "\n\n", user }));
             break :blk try std.mem.concat(tmp, i32, &.{ left, record.window_ids, right });
         } else try tok.encode(tmp, try std.mem.concat(tmp, u8, &.{ system, user }));
-        const max_prompt: usize = if (timing != null and qa.soft == null) 16384 else prompt.max_length;
-        if (encoded.len > max_prompt) return error.PromptTooLong;
+        if (encoded.len > prompt.max_length) return error.PromptTooLong;
         const ids = try tmp.alloc(i64, encoded.len);
         for (ids, encoded) |*dst, id| dst.* = id;
         const memory = if (qa.soft) |soft| try soft.reader.read(soft.cb, a, vectors.?[768..], vectors.?[0..768]) else null;
         defer if (memory) |m| a.free(m);
-        const generated = try decode(qa.dec, ids, memory, prompt.max_new_tokens, timing);
+        const generated = try decode(qa.dec, ids, memory, prompt.max_new_tokens);
         defer a.free(generated);
         var answer_ids: [512]i32 = undefined;
         var n: usize = 0;
@@ -503,141 +443,4 @@ const Runner = struct {
         const reject = policy == .required and !copy.supported(evidence.?.window_text, trimmed);
         return .{ .reader = reader, .prompt_ids = ids, .generated_ids = try tmp.dupe(i64, generated), .answer = if (reject) "UNKNOWN" else trimmed, .evidence = evidence };
     }
-
-    // Benchmark only. The trained head has two document embeddings. Keep
-    // that layout and compare span-minus-null margins across disjoint groups.
-    // Only the copy stage sees a subset. The reader uses the full ranking.
-    fn searchRanked(self: Runner, tmp: std.mem.Allocator, texts: []const []const u8, vectors: []const f32, t: *Timing) !copy.Evidence {
-        if (texts.len < 6) return error.BadDocumentCount;
-        const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
-        var best: ?copy.Evidence = null;
-        while (t.inspected < 5) {
-            const start = t.inspected;
-            const n: usize = @min(2, 5 - start);
-            var group: [3][]const u8 = undefined;
-            group[0] = texts[0];
-            @memcpy(group[1..][0..n], texts[start + 1 ..][0..n]);
-            var rows: [3 * 768]f32 = undefined;
-            @memcpy(rows[0..768], vectors[0..768]);
-            @memcpy(rows[768..][0 .. n * 768], vectors[(start + 1) * 768 ..][0 .. n * 768]);
-            var ev = try copy.select(tmp, self.io, self.loaded.?, self.sp.?, &self.enc.?.cb, cfg, group[0 .. n + 1], rows[0 .. (n + 1) * 768]);
-            ev.document += start;
-            t.note(ev, n);
-            // Adaptive search stops at the first span that beats no answer.
-            // Keep the usual learned gate as an additional lower bound.
-            if (t.mode == .adaptive) {
-                ev.threshold = @max(0, ev.threshold);
-                ev.open = ev.open and ev.margin > 0;
-                if (ev.open) return ev;
-            }
-            if (best == null or ev.margin > best.?.margin) best = ev;
-        }
-        return best.?;
-    }
 };
-
-// Local experiment only. Rank once per question, then reuse exactly the same
-// nested prefixes. Never reuse decoder KV, reader outputs or span features.
-const TrialMode = enum { rag, pooled, copy, top5, adaptive, window };
-const Trial = struct {
-    mode: TrialMode,
-    count: usize,
-    block: usize = 1024,
-};
-const ScaleInput = union(enum) { prepare: Request, run: Trial, load_window: struct { path: []const u8, sha256: []const u8, span_weight: f64 = 0 } };
-const Ranked = struct {
-    request: Request,
-    vectors: []const f32,
-    indices: []const usize,
-
-    fn init(tmp: std.mem.Allocator, runner: Runner, input: Request) !Ranked {
-        const docs = input.documents;
-        if (docs.len == 0 or docs.len > 1024) return error.BadDocumentCount;
-        const q = std.mem.trim(u8, input.question, " \r\t\n");
-        const texts = try std.mem.concat(tmp, []const u8, &.{ &.{q}, docs });
-        const raw = try encode(runner.sp.?, runner.enc.?, texts);
-        defer a.free(raw);
-        const indices = try tmp.alloc(usize, docs.len);
-        const scores = try tmp.alloc(f64, docs.len);
-        for (indices, scores, 0..) |*idx, *score, i| {
-            idx.* = i;
-            score.* = 0;
-            for (raw[0..768], raw[(i + 1) * 768 ..][0..768]) |x, y| score.* += @as(f64, x) * y;
-            if (!std.math.isFinite(score.*)) return error.InvalidMemorillaInput;
-        }
-        std.mem.sort(usize, indices, scores, struct {
-            fn before(sim: []const f64, i: usize, j: usize) bool {
-                return sim[i] > sim[j] or (sim[i] == sim[j] and i < j);
-            }
-        }.before);
-        const sorted = try tmp.alloc([]const u8, docs.len);
-        const rows = try tmp.alloc(f32, raw.len);
-        @memcpy(rows[0..768], raw[0..768]);
-        for (indices, sorted, 1..) |idx, *doc, i| {
-            doc.* = try tmp.dupe(u8, docs[idx]);
-            @memcpy(rows[i * 768 ..][0..768], raw[(idx + 1) * 768 ..][0..768]);
-        }
-        return .{ .request = .{ .question = try tmp.dupe(u8, q), .documents = sorted }, .vectors = rows, .indices = indices };
-    }
-
-    fn measure(self: Ranked, tmp: std.mem.Allocator, runner: Runner, trial: Trial) ![]const u8 {
-        if (trial.count == 0 or trial.count > self.indices.len or trial.block < 128 or trial.block > 16384) return error.InvalidArgument;
-        var selected = runner;
-        if (trial.mode == .pooled or trial.mode == .rag) selected.loaded = null;
-        if (trial.mode == .rag) {
-            selected.qa.?.soft = null;
-            selected.enc = null;
-        }
-        const req = Request{ .question = self.request.question, .documents = self.request.documents[0..trial.count] };
-        const rows = if (trial.mode == .rag) null else self.vectors[0 .. (trial.count + 1) * 768];
-        var timer = Timing{ .io = runner.io, .start = std.Io.Timestamp.now(runner.io, .awake), .block = trial.block, .mode = trial.mode };
-        const result = try selected.answerFromMemory(tmp, req, rows, &timer);
-        const elapsed = timer.elapsed();
-        // Return IDs for independent validation, outside the timed interval.
-        return std.json.Stringify.valueAlloc(tmp, .{
-            .first_us = timer.first_us,
-            .total_us = elapsed,
-            .inspected = timer.inspected,
-            .passes = timer.passes[0..timer.pass_count],
-            .answer = result.answer,
-            .prompt_ids = result.prompt_ids,
-            .generated_ids = result.generated_ids,
-            .evidence = result.evidence,
-        }, .{ .emit_null_optional_fields = false });
-    }
-};
-
-fn scale(base: Runner) !void {
-    var runner = base;
-    var models = std.heap.ArenaAllocator.init(a);
-    defer models.deinit();
-    var window: copy.WindowRanker = undefined;
-    if (runner.qa == null or runner.qa.?.soft == null or runner.loaded == null or runner.policy != .learned) return error.ExpectedCopyRunner;
-    var cache = std.heap.ArenaAllocator.init(a);
-    defer cache.deinit();
-    var ranked: ?Ranked = null;
-    const buf = try a.alloc(u8, 4 * 1024 * 1024);
-    defer a.free(buf);
-    var stdin = std.Io.File.stdin().readerStreaming(runner.io, buf);
-    while (try stdin.interface.takeDelimiter('\n')) |line| {
-        var scratch = std.heap.ArenaAllocator.init(a);
-        defer scratch.deinit();
-        const tmp = scratch.allocator();
-        const request = try std.json.parseFromSliceLeaky(ScaleInput, tmp, line, .{});
-        const output = switch (request) {
-            .load_window => |spec| blk: {
-                if (runner.window_ranker != null) return error.DuplicateWindowModel;
-                window = try copy.WindowRanker.load(models.allocator(), spec.path, spec.sha256, spec.span_weight);
-                runner.window_ranker = &window;
-                break :blk "{\"loaded\":true}";
-            },
-            .prepare => |input| blk: {
-                _ = cache.reset(.free_all);
-                ranked = try Ranked.init(cache.allocator(), runner, input);
-                break :blk try std.json.Stringify.valueAlloc(tmp, .{ .indices = ranked.?.indices }, .{});
-            },
-            .run => |trial| try (ranked orelse return error.MissingVectors).measure(tmp, runner, trial),
-        };
-        try writeLine(runner.io, output);
-    }
-}

@@ -367,26 +367,13 @@ pub const MemoryRows = struct {
     backend: *const CB,
     tensor: CT,
 };
-pub const PhysicalResources = struct {
-    baseline: usize,
-    held_transient_bytes: usize,
-    limit: usize,
-    live: usize,
-    /// Lifetime DeviceBuffer high-water; never reset or presented as a
-    /// request-local measurement after a larger earlier request.
-    lifetime_peak: usize,
-};
 pub const Trace = struct {
     context: *anyopaque,
-    input_embeddings: ?*const fn (*anyopaque, *const CB, CT) anyerror!void = null,
     /// step=0 is prefill; later values follow each teacher-forced/decode token.
     logits: ?*const fn (*anyopaque, usize, []const f32) anyerror!void = null,
-    physical_resources: ?*const fn (*anyopaque, PhysicalResources) anyerror!void = null,
-    sampled: ?*const fn (*anyopaque, usize, i64, i64, bool) anyerror!void = null,
 };
 pub const Request = struct {
     max_new_tokens: usize = 64,
-    ignore_eos: bool = false,
     /// Internal numerical diagnostic; public requests must leave this null.
     teacher_forced_ids: ?[]const i64 = null,
     trace: ?Trace = null,
@@ -607,7 +594,7 @@ fn generateInternal(a: A, decoder: Decoder, prompt: Prompt, request: Request, re
         },
         .plain => |text| {
             if (text.mode != request.mode) return error.InvalidMemorillaReservation;
-            if (request.mode == .bounded_thinking and (request.teacher_forced_ids != null or request.ignore_eos or request.max_new_tokens > thinking_max_new_tokens or
+            if (request.mode == .bounded_thinking and (request.teacher_forced_ids != null or request.max_new_tokens > thinking_max_new_tokens or
                 request.reasoning_body_token_cap == 0 or request.reasoning_body_token_cap > thinking_max_new_tokens))
                 return error.InvalidMemorillaForcedTokens;
             for (input_ids) |id| if (id < 0 or id >= decoder.config.vocab_size or id >= decoder.tokenizer.vocabSize())
@@ -662,12 +649,6 @@ fn generateInternal(a: A, decoder: Decoder, prompt: Prompt, request: Request, re
     if (comptime build_options.enable_cuda) {
         if (cb.kind() == .cuda) try @import("../architectures/session_factory.zig").requireMemorillaCudaExecution(&cb);
     }
-    if (comptime build_options.enable_cuda) {
-        if (physical_scope) |held| if (request.trace) |trace| if (trace.physical_resources) |record| {
-            const snapshot = held.compute.ctx.device_allocations.snapshot();
-            try record(trace.context, .{ .baseline = held.baseline, .held_transient_bytes = try add(reservation.plan.decoder.kv_bytes, reservation.plan.decoder.scratch_bytes), .limit = snapshot.limit, .live = snapshot.live, .lifetime_peak = snapshot.peak });
-        };
-    }
     releaseTransientResources(&cb);
     released = true;
     try control.check();
@@ -720,7 +701,6 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
     };
     var input_owned = true;
     defer if (input_owned) cb.free(input);
-    if (request.trace) |trace| if (trace.input_embeddings) |record| try record(trace.context, cb, input);
     try control.check();
     try state.notePrefill(input_ids.len);
     const prefill_context = state.gptDecodeContext(input_ids.len, input_ids.len);
@@ -738,9 +718,9 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
         if (request.thinking_metadata) |out| out.* = thinking.metadata;
     }
     // One speculative verification of `request.draft_text` after the first
-    // token (greedy only: no trace, teacher forcing, thinking or ignore_eos).
+    // token (greedy only: no trace, teacher forcing, or thinking).
     const speculate = cb.kind() == .cuda and (request.draft_text != null or request.draft_context != null) and request.mode == .plain and request.teacher_forced_ids == null and
-        request.trace == null and !request.ignore_eos and speculativeDraftsEnabled();
+        request.trace == null and speculativeDraftsEnabled();
     while (generated.items.len < request.max_new_tokens) {
         const step = generated.items.len;
         try control.update(.executing, step, request.max_new_tokens);
@@ -749,8 +729,7 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
         generated.appendAssumeCapacity(@intCast(token));
         const eos = decoder.config.isEosToken(@intCast(token));
         if (request.mode == .bounded_thinking) thinking.observe(token, eos);
-        if (request.trace) |trace| if (trace.sampled) |record| try record(trace.context, step, predicted, token, predicted != token);
-        if (request.teacher_forced_ids == null and !request.ignore_eos and eos) {
+        if (request.teacher_forced_ids == null and eos) {
             reason = "stop";
             break;
         }

@@ -13,8 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Leased research reader (encoder-LoRA candidate, docs/plans/memorilla-copy17-native.md
-//! section 5.3): the exported reader weights on the device plus the host F32
+//! A leased reader owns the device weights and the host F32
 //! copy head. Mirrors `memorilla_runtime.zig`; nothing here is promoted to a
 //! qualified release and no release pin is relaxed.
 const std = @import("std");

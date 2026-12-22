@@ -27,7 +27,6 @@
 //! identical rows without it.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const generic = @import("inference_audio");
 const platform = @import("antfly_platform");
@@ -293,7 +292,7 @@ pub const LogMelPlan = struct {
         const out = try allocator.alloc(f32, count * n_mels);
         errdefer allocator.free(out);
         const n = workers(count);
-        if (!builtin.single_threaded and n > 1) {
+        if (n > 1) {
             if (control) |active| try active.check();
             if (try self.rangeParallel(allocator, pcm, pcm_start, total, first, count, out, n)) {
                 if (control) |active| try active.check();
@@ -402,13 +401,13 @@ test "log-mel rows split across threads equal the serial rows" {
         plan.fillSegment(plan.segment, samples, 0, samples.len, i);
         try plan.frame(plan.segment, serial[i * 32 ..][0..32]);
     }
-    if (!builtin.single_threaded) for ([_]usize{ 2, 3, 7 }) |n| {
+    for ([_]usize{ 2, 3, 7 }) |n| {
         const split = try a.alloc(f32, count * 32);
         defer a.free(split);
         try std.testing.expect(try plan.rangeParallel(a, samples, 0, samples.len, 0, count, split, n));
         try std.testing.expectEqualSlices(f32, serial, split);
-    };
-    // The default path splits a range this long on threaded targets.
+    }
+    // The default path splits a range this long.
     try std.testing.expect(LogMelPlan.workers(count) >= 1 and LogMelPlan.workers(100) == 1);
     const rows = try plan.rangeAlloc(a, samples, 0, samples.len, 0, count);
     defer a.free(rows);

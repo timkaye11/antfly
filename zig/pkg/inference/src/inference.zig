@@ -220,6 +220,15 @@ test {
     _ = execution.text_inputs;
     _ = execution.submission;
     _ = server;
+    _ = @import("architectures/soft_prompt.zig");
+    _ = @import("models/memorilla_qualification.zig");
+    _ = @import("models/memorilla_runtime.zig");
+    _ = @import("models/memorilla_research_runtime.zig");
+    _ = @import("models/memorilla_span_head_runtime.zig");
+    _ = @import("pipelines/memorilla_encoder.zig");
+    _ = @import("server/memorilla_service.zig");
+    _ = @import("server/memorilla_reader_cache.zig");
+    _ = @import("server/memorilla_span_head_cache.zig");
     _ = @import("server/source_decoder_service.zig");
     _ = @import("server/memorilla_verified_service.zig");
     _ = @import("server/memorilla_artifact_fence.zig");

@@ -36,12 +36,9 @@ need separate numerical qualification. The recorded F16-KV gate failed; it
 must not inherit the F32 profile's status. Numerical agreement does not establish
 answer quality on a production corpus; evaluate that workload before rollout.
 
-The [qualification summary](memorilla-qualification.md) records the numerical,
-HTTP/lifecycle, answer-quality and performance checks. Exact unseen names and
-codes remain an unmet latent-only quality gate. The source-verified assessment
-supports its bounded workload; it does not satisfy that latent-only gate.
-Warm native latency is near parity with the Python controls, with no general
-speedup or bitwise native/vLLM generation claim.
+For exact names, codes, or numbers, supply aligned source text and use
+`source_verified`. The latent reader alone can miss facts even when its
+numerical outputs agree with the reference implementation.
 
 ## Install and configure
 
@@ -260,21 +257,16 @@ operator-budget rejection is not retryable. Deadline and cancellation behavior
 uses the existing inference error contract. Deployment must retain supervised
 worker execution for native CUDA calls.
 
-## Research profile (encoder-LoRA candidate)
+## Copy-head inference with a merged encoder
 
-A profile with `reader_kind: encoder_lora_research` serves the experimental
-encoder-LoRA copy candidate described in
-[the copy17 port plan](../../plans/memorilla-copy17-native.md). It is a second,
-explicitly configured profile kind. The released path above keeps every pin
-unchanged; the research path fails closed on its own artifact pins and nothing
-about it is qualified. Do not enable it on a shared deployment.
+The optional `encoder_lora_research` profile runs a trained copy head over
+token features. It requires a compatible prebuilt bundle and a merged
+encoder. Keep this experimental profile separate from released deployments.
 
-The composition differs from a released profile in what the two paths point at:
-`encoder` is the merged research encoder directory exported by
-`encoder_lora_export.py merge-encoder` (its `model_manifest.json` carries the
+Set `encoder` to the merged directory (its `model_manifest.json` carries the
 `qwen3_encoder_lora_research_f32_v1` profile and `memorilla_lock.json` pins
 every shard and sidecar), and `memory_module_path` is the research reader
-bundle from `export-reader` (`manifest.json` with `release: false`, the reader
+bundle (`manifest.json` with `release: false`, the reader
 weights, the copy head, `candidate.json` and `protocol.json`). The decoder is
 the same managed qualified Qwen3-8B variant. At load, the encoder lock's
 `candidate_sha256`, the bundle's `source.candidate_sha256` and the hash of the
@@ -397,37 +389,16 @@ returns `citations: []` and `citations_unavailable: true` and leaves the answer
 unchanged; the request does not fail. `citations` is also empty when nothing
 was copied. Released profiles never return either field.
 
-Caveats:
+The copy-head profile uses F32 execution and accepts caller-supplied texts.
+Clients must check access to the texts before sending them. Requests for
+`source_verified` return HTTP 409 with `INCOMPATIBLE_MEMORILLA_PROFILE`.
 
-- Experimental and unqualified. The candidate reached 64/64 on its dev
-  fixtures and 78/80 on fresh fixtures in the offline Zig tool, with two
-  divergences on records already known to sit at the decoder's acceptance
-  boundary. That is a research result, not a production QA gate.
-- Strict F32 only. Mean offline per-case timings on GB10 were roughly 620 ms
-  for the encoder (three rows of about 140 tokens through the generic CUDA
-  Qwen3 path), 19 ms reader, 9 ms copy head (host), 26 ms snap, and 1.3 to 1.8 s
-  for the decoder (about 100 prompt tokens, up to 24 new tokens, F32 KV). The
-  Python BF16 harness decoded the same answers in about 0.65 s; a BF16 serving
-  profile would need its own qualification.
-- Texts are caller-supplied inputs. Encoding them server-side removes the
-  text/vector pairing problem but establishes nothing about their truth,
-  authorization or coverage.
-- `source_verified` is not available; a request that asks for it returns 409
-  `INCOMPATIBLE_MEMORILLA_PROFILE` rather than silently falling back to the
-  latent answer.
+## Hybrid inference with soft memory and copied text
 
-## Hybrid research profile (soft memory plus exact record)
-
-A profile with `reader_kind: hybrid_research` answers general questions over
-caller texts by composing two readers, as section 8 of
-[the copy17 port plan](../../plans/memorilla-copy17-native.md) describes: the
-released reader's 16 soft rows (general recall, pooled vectors) and the copy17
-candidate's 16-row exact record (names and codes copied token for token). It
-is the production composition the Python evaluator
-`qwen_hybrid_eval.py --record-gate --answer-canonicalize` measured (merged
-prompt, soft rows first, full record rows, record gate at cosine 0.85, answer
-canonicalization). Like the research profile it is experimental, unqualified
-and fails closed on its own pins.
+The optional `hybrid_research` profile combines the released reader's 16
+memory rows with a gated record of exact tokens copied from passages.
+The record can contain a copy-head result or a span window, depending on
+the supplied bundle. This experimental profile requires separate weights.
 
 The hybrid keeps one resident encoder. `encoder` is the stock managed
 `qwen3_encoder_f32_v1` Qwen3-Embedding-4B, the same one a released profile
@@ -437,9 +408,8 @@ projections of every layer at run time, `y = W x + (alpha / rank) * B (A x)`,
 added to the projection output before Qwen3's q/k head norms and RoPE. The
 adapters are request inputs uploaded with the run and freed after it; the
 resident weights and their 398-weight, byte-exact residency checks are never
-touched. `memory_module_path` is the hybrid bundle that
-`encoder_lora_export.py export-reader --include-encoder-lora` writes: the
-research bundle plus a pinned `encoder-lora.safetensors` (rank-8 F32 `A`/`B`
+touched. Set `memory_module_path` to a hybrid bundle containing the
+reader and a pinned `encoder-lora.safetensors` (rank-8 F32 `A`/`B`
 pairs for `q_proj` and `v_proj` of all 36 layers). The new field
 `released_memory_module_path` names the released reader bundle that produces
 the soft rows (stage3; it is required for this kind and rejected for every
@@ -562,8 +532,7 @@ rejected when it is empty, contains a control character (including a
 newline), contains the `<|memory|>` marker or contains the frame literal
 `Memory` as a standalone word; the literal `UNKNOWN` is accepted. There is no
 length, word-count or character-set limit. A rejection publishes `UNKNOWN`
-with `finish_reason: abstained` and keeps the decoder's `token_ids`. The
-Python evaluator has no guard; this is serving policy.
+with `finish_reason: abstained` and keeps the decoder's `token_ids`.
 
 Citations and what is citable: only the record half can be traced to source
 bytes. Citations are built exactly as on the research profile, from the
@@ -587,52 +556,6 @@ for the exact number of per-token rows (computed by a tokenizer preflight
 before admission). The encoder passes admit their own run workspace,
 including the 11.8 MB of adapters and their per-position temporaries. The two
 reader caches are borrowed one after the other, never together.
-
-Differences from the Python evaluator, by design:
-
-- F32 everywhere; the evaluator runs the encoder, readers and decoder in BF16
-  and applies the adapters in BF16. Answers are compared case by case with
-  `antfly-memorilla-lora-hybrid-verify`.
-- Texts above the 256-token pooled limit are chunked; the evaluator pools any
-  length. The verification sets never reach the limit.
-- The record batch is capped at 16384 positions; the evaluator has no cap
-  (depot uses at most 219, squad 1525).
-- Canonicalization and SQuAD-style matching fold ASCII case only, and the
-  record text is decoded token by token with invalid UTF-8 pieces replaced by
-  U+FFFD, as the evaluator's per-token `decode` does for whole pieces.
-- The frame-echo guard (above) does not exist in the evaluator.
-
-## Evidence and remaining rollout gates
-
-The [HTTP smoke tool](../../../zig/pkg/inference/scripts/memorilla/http_smoke.py)
-exercises a running loopback server, including native embedding production,
-strict request errors, A/B/A and concurrent request isolation, and deadline
-recovery. It writes a local JSON receipt and stored-feature request for reuse:
-
-```sh
-.venv/bin/python zig/pkg/inference/scripts/memorilla/http_smoke.py \
-  --base-url http://127.0.0.1:18090 --profile memorilla-stage3 \
-  --encoder encoder --decoder decoder \
-  --output .benchmark-results/memorilla/production-http.json
-```
-
-Use the installed relative encoder and decoder names for the running server.
-The server must have room to load the full managed pair. Add
-`--input-token-limit 64` when testing a server configured with that operator
-input-token ceiling; the normal question and framing fit, while a longer
-question must be rejected before GPU model loading.
-
-The [qualification summary](memorilla-qualification.md) records the passing
-component, managed execution, supervised HTTP and source-verified QA checks.
-The supported composition uses F32 arithmetic/F32 KV on GB10 (SM121); F16 KV
-remains unqualified. The 64-document/128-token resource check establishes
-lifecycle behavior for that fixture, not corpus accuracy or sustained throughput.
-
-Before enabling a deployment, evaluate representative answer quality and measure
-capacity for its workload. The released reader's exact latent-only operational
-QA remains unqualified. Serving stays disabled by default; database collection
-integration and Gemma training remain [separate work](../../plans/memorilla-native-memory.md).
-
 
 ## Reuse indexed embeddings with a span-window profile
 
@@ -675,10 +598,7 @@ memory for both working sets. The two pinned BF16 checkpoints total
 about 23 GiB before the reader, request scratch and KV. The standalone
 released and copy17 research profiles still require CUDA.
 
-The playground launcher accepts `BACKEND=metal RESEARCH=1` for BF16 and
-`BACKEND=metal RESEARCH=0` for F32, with the same bundle and tokenizer inputs
-as the CUDA launcher. Metal serving remains experimental.
-
+Metal serving remains experimental.
 
 For the optional Q4_K_M decoder, pull the managed bundle
 `hf:Qwen/Qwen3-8B-GGUF:memorilla-q4-k-m-gguf-bundle-v1`. It combines
@@ -688,10 +608,3 @@ Select the managed bundle as the decoder and set
 `ANTFLY_MEMORILLA_METAL_Q4_DECODER=1`. The decoder keeps F32 KV and
 publishes a distinct execution identity. Encoder precision remains
 independently selected by `ANTFLY_MEMORILLA_RESEARCH_BF16_MATRICES`.
-
-In the playground, set `BACKEND=metal DECODER_PRECISION=q4_k_m` and
-`DECODER_DIR` to that managed directory. The launcher defaults to BF16 for
-the encoder in this mode. The BF16 encoder and Q4_K_M decoder combination uses
-19 GiB for process and combined admission and 17 GiB for Metal admission. These
-limits cover span encoding while the decoder, trained head and released reader
-are resident. Omit `DECODER_PRECISION` to keep the dense decoder.

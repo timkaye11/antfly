@@ -13,13 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pinned run-time encoder LoRA of a hybrid research bundle
-//! (docs/plans/memorilla-copy17-native.md section 8.7).
+//! Pinned runtime encoder LoRA for hybrid generation.
 //!
 //! The hybrid profile keeps ONE resident encoder, the stock managed
 //! `qwen3_encoder_f32_v1` Qwen3-Embedding-4B. The copy17 candidate's encoder
-//! adapters (`encoder-lora.safetensors`, exported by `encoder_lora_export.py
-//! export-reader --include-encoder-lora`) are applied per request to the q/v
+//! adapters in `encoder-lora.safetensors` apply per request to the q/v
 //! projections of the per-token record pass (`gpt.EncoderLora`), never merged
 //! into resident weights. This module reads and verifies the adapter file
 //! against the bundle's own pins and packs it into the run-input layout:

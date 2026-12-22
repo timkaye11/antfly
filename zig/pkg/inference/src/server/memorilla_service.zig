@@ -37,7 +37,6 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
 const A = std.mem.Allocator;
 pub const Profile = platform.inference_settings.MemorillaProfile;
 pub const Paths = struct { encoder: selection.ResolvedModel, decoder: selection.ResolvedModel };
-pub const Stage = enum { prepared, encoder_loaded, question_encoded, decoder_loaded, reader_loaded, decoded };
 
 /// Warm preflight borrows the already admitted tokenizer without loading a
 /// backend on cold or invalid requests. The pin outlives every use of the
@@ -132,28 +131,18 @@ pub fn acquireResidentModel(manager: *manager_mod.ModelManager, directory: []con
         try manager.acquireFromDirWithControl(directory, control);
 }
 
-/// Request limits come from operator policy. Diagnostic callbacks/forced
-/// tokens are internal and are never decoded from the HTTP request body.
 pub const Options = struct {
     request_limits: platform.resource_policy.InferenceRequestLimits = .{},
-    context: ?*anyopaque = null,
-    question_features: ?*const fn (?*anyopaque, *const encoder.Features) anyerror!void = null,
-    prepared_text: ?*const fn (?*anyopaque, *const decode.PreparedText) anyerror!void = null,
-    reader_physical_resources: ?*const fn (?*anyopaque, decode.PhysicalResources) anyerror!void = null,
-    stage: ?*const fn (?*anyopaque, Stage, *manager_mod.ModelManager) anyerror!void = null,
-    trace: ?decode.Trace = null,
-    teacher_forced_ids: ?[]const i64 = null,
-    ignore_eos: bool = false,
     /// Hybrid span-window bundles only: overrides the bundle protocol's gate
     /// policy (`always` keeps the evidence window in every prompt, `learned`
     /// only when the span outscores no-answer by the exported threshold).
     span_gate_policy: ?@import("../pipelines/memorilla_span.zig").GatePolicy = null,
     /// Hybrid span-window bundles with gate routes only: the request's task
     /// profile (a row of `span_gate_routes.profiles`), whose offset gates the
-    /// window under any policy. Internal for now (plan 8.17); not decoded
+    /// window under any policy. Internal for now; not decoded
     /// from the HTTP request body.
     span_gate_profile: ?[]const u8 = null,
-    /// Hybrid span-window bundles with `span_read_cascade` only (plan 8.32):
+    /// Hybrid span-window bundles with `span_read_cascade` only:
     /// `narrow` (top two candidates, 32-row window), `wide` (candidates to
     /// the cascade's token budget, its window) or `auto` (the cascade; the
     /// default). A bundle without a cascade refuses any mode. Decoded from
@@ -178,22 +167,9 @@ pub const Options = struct {
     /// (as the native service reads them) instead of pooling the span
     /// documents at request time.
     stored_documents: ?[]const []const f32 = null,
-    /// Hybrid span-window bundles only (research parity with
-    /// `qwen_hybrid_eval.py paper-run --arms hybrid-bench`): the benchmark
-    /// prompt instead of the service's own. Internal; not decoded from HTTP.
-    span_bench_prompt: ?BenchPrompt = null,
 };
 
-/// `hybrid-bench`: `system` under either gate state (never merged with the
-/// bundle's exact-answer prompt) and the user turn
-/// `(question.strip() + user_suffix).strip()` (`memory_user_turn`).
-pub const BenchPrompt = struct {
-    system: []const u8,
-    user_suffix: []const u8 = "",
-};
-
-/// Validates stored unit-norm vectors (`validateInputs` rules) and returns
-/// them flattened as the reader's BF16-valued F32 inputs.
+/// Round stored document vectors through the reader's FP16/BF16 input channel.
 pub fn storedRows(a: A, rows: []const []const f32, max_rows: usize) ![]f32 {
     if (rows.len == 0) return error.EmptyMemorillaCollection;
     if (rows.len > max_rows) return error.MemorillaCollectionBudgetExceeded;
@@ -275,10 +251,6 @@ pub fn requestBudgetLimits(operator: memory.Limits, held: memory.AdmissionAmount
     return .{ .host_limit_bytes = @max(host, 1), .backend_limit_bytes = @max(backend, 1), .combined_limit_bytes = @max(combined, 1), .kv_limit_bytes = @max(held.kvTotalBytes(), 1), .scratch_limit_bytes = @max(held.scratchTotalBytes(), 1) };
 }
 
-fn notify(options: Options, stage: Stage, manager: *manager_mod.ModelManager) !void {
-    if (options.stage) |callback| try callback(options.context, stage, manager);
-}
-
 pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control) !OwnedResult {
     return generateWithOptions(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, .{});
 }
@@ -325,7 +297,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     var text = try decode.prepareText(backing, assets.tokenizer(), assets.chatTemplate() orelse return error.MemorillaChatTemplateRequired, config, canonical, .{}, bounded, decoder_control);
     defer text.deinit();
     try validateInputTokenLimit(options.request_limits, text.input_ids.len);
-    if (options.prepared_text) |callback| try callback(options.context, &text);
     const plan = try decode.ResourcePlan.create(config, .cuda, text.input_ids.len, text.rendered.len, 16, max_new_tokens, bounded);
     // Reader execution has separate request admission. Cover activation/cache
     // retirement plus its uploaded inputs and returned sixteen memory rows.
@@ -344,13 +315,11 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     const reader_host_estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = reader_request.host_scratch_bytes, .scratch_tier = .host };
     try reader_budget.reserveEstimate(reader_host_estimate);
     defer reader_budget.releaseEstimate(reader_host_estimate);
-    try notify(options, .prepared, manager);
 
     var encoder_handle = try acquireResidentModel(manager, paths.encoder.path, encoder_control);
     defer encoder_handle.release();
     const encoder_model = encoder_handle.get();
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
-    try notify(options, .encoder_loaded, manager);
     // A stored question vector (from retrieval) replaces the question pass.
     const stored_question: ?[]f32 = if (options.stored_question) |vector| try storedRows(backing, &.{vector}, 1) else null;
     defer if (stored_question) |values| backing.free(values);
@@ -359,11 +328,9 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     if (encoded) |*features| {
         if (!std.mem.eql(u8, features.question_text, canonical)) return error.NonCanonicalMemorillaQuestion;
         try encoder.requireProducer(features.producer, paths.encoder.publication.?, encoder.v1_profile);
-        if (options.question_features) |callback| try callback(options.context, features);
     }
     const question_vector: []const f32 = if (stored_question) |values| values else encoded.?.question;
     const question_tokens = if (encoded) |features| features.question_tokens else preflight_question_tokens;
-    try notify(options, .question_encoded, manager);
     try control.check();
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
@@ -372,7 +339,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     defer decoder_handle.release();
     const decoder_model = decoder_handle.get();
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
-    try notify(options, .decoder_loaded, manager);
     // Nested guards use independent watchdog tokens. Arm before constructing
     // the reader and retain protection through its final physical destruction.
     var native_guard = try control.enterUninterruptible(.uninterruptible);
@@ -385,7 +351,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     defer if (!reader_request_clean) reader_handle.invalidate();
     const reader = reader_handle.owner();
     try reader.bundle.config.validate(true);
-    try notify(options, .reader_loaded, manager);
     const module_sha256 = reader.bundle.weights_sha256;
     const flat = try backing.alloc(f32, documents.len * qualified.width);
     defer backing.free(flat);
@@ -428,23 +393,16 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         defer decoder_backend.deinit();
         var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_model.nativeGenerationMutex());
         decoder.execution_lane = &decoder_model.native_reader_execution_lane;
-        break :blk try decode.generate(a, decoder, &text, .{ .backend = &reader_backend, .tensor = memories }, .{ .max_new_tokens = max_new_tokens, .teacher_forced_ids = options.teacher_forced_ids, .trace = options.trace, .ignore_eos = options.ignore_eos }, &reservation, bounded, decoder_control);
+        break :blk try decode.generate(a, decoder, &text, .{ .backend = &reader_backend, .tensor = memories }, .{ .max_new_tokens = max_new_tokens }, &reservation, bounded, decoder_control);
     };
     var result = output;
     errdefer result.deinit();
-    if (comptime @import("build_options").enable_cuda) {
-        if (options.reader_physical_resources) |record| {
-            const snapshot = reader.compute.?.ctx.device_allocations.snapshot();
-            try record(options.context, .{ .baseline = reader_physical.baseline, .held_transient_bytes = reader_request.backendTotalBytes(), .limit = snapshot.limit, .live = snapshot.live, .lifetime_peak = snapshot.peak });
-        }
-    }
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
     try reader_handle.verify(control);
     try control.check();
-    try notify(options, .decoded, manager);
     try control.check();
     if (question_tokens != preflight_question_tokens) return error.InvalidMemorillaTokens;
     transfer_response = true;

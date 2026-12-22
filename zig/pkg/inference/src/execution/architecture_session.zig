@@ -744,19 +744,6 @@ pub fn createMetalSessionWithManagedMemorillaProfile(
     return createGpuHostedSessionWithTaskOverride(allocator, model_path, null, .metal, config, load_context, null, manifest, control orelse .{});
 }
 
-/// Diagnostic numerical reference. Widen source weights before GPU upload so
-/// BF16/F16 activation staging cannot change the F32 oracle's arithmetic.
-/// This does not promote the reference's residency cost to normal serving.
-pub fn createQwen3CudaReferenceSession(allocator: std.mem.Allocator, model_path: []const u8) !Session {
-    return createCudaSessionWithRequiredProfile(allocator, model_path, null, .{}, .dynamic, null, .causal_transformer, .fp32, null);
-}
-
-/// Offline encoder qualification only. The normal embedding serving profile
-/// retains its BF16-weight/mixed-arithmetic policy and smaller residency cost.
-pub fn createQwen3EmbeddingCudaReferenceSession(allocator: std.mem.Allocator, model_path: []const u8) !Session {
-    return createCudaSessionWithRequiredProfile(allocator, model_path, null, .{}, .dynamic, null, .qwen3_embedding, .fp32, null);
-}
-
 /// Managed production path: manifest role, complete source integrity, normal
 /// load-context/JIT policy and caller cancellation all remain authoritative.
 pub fn createCudaSessionWithManagedMemorillaProfile(allocator: std.mem.Allocator, model_path: []const u8, config: kernel_jit.Config, load_context: kernel_jit.LoadContext, control: ?InferenceExecutionControl, borrowed_manifest: ?*const manifest_mod.ModelManifest) !Session {

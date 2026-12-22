@@ -15,7 +15,6 @@
 
 pub const pjrt_options = @import("execution/pjrt_options.zig");
 pub const pull_diagnostics = @import("registry/pull_diagnostics.zig");
-pub const model_selection = @import("registry/model_selection.zig");
 
 const build_options = @import("build_options");
 pub const gliner_boundary_export = @import("gliner_boundary_export.zig");
@@ -57,24 +56,12 @@ pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const server = struct {
     pub const gemmarilla_service = @import("server/gemmarilla_service.zig");
     pub const model_manager = @import("server/model_manager.zig");
-    pub const memorilla_service = @import("server/memorilla_service.zig");
-    pub const memorilla_research_service = @import("server/memorilla_research_service.zig");
-    pub const memorilla_hybrid_service = @import("server/memorilla_hybrid_service.zig");
-    pub const source_decoder_service = @import("server/source_decoder_service.zig");
-    pub const memorilla_verified_service = @import("server/memorilla_verified_service.zig");
 };
 pub const pipelines = struct {
+    pub const gemmarilla_span = @import("pipelines/gemmarilla_span.zig");
+    pub const gemmarilla = @import("pipelines/gemmarilla.zig");
     pub const transcription = @import("pipelines/transcription.zig");
     pub const generation = @import("pipelines/generation.zig");
-    pub const memorilla = @import("pipelines/memorilla.zig");
-    pub const gemmarilla = @import("pipelines/gemmarilla.zig");
-    pub const gemmarilla_span = @import("pipelines/gemmarilla_span.zig");
-    pub const memorilla_encoder = @import("pipelines/memorilla_encoder.zig");
-    pub const memorilla_generation = @import("pipelines/memorilla_generation.zig");
-    pub const memorilla_copy = @import("pipelines/memorilla_copy.zig");
-    pub const memorilla_token_features = @import("pipelines/memorilla_token_features.zig");
-    pub const memorilla_span = @import("pipelines/memorilla_span.zig");
-    pub const memorilla_grounding = @import("pipelines/memorilla_grounding.zig");
     pub const image = @import("pipelines/image.zig");
     pub const media_chunking = @import("pipelines/media_chunking.zig");
     pub const shot_boundaries = @import("pipelines/shot_boundaries.zig");
@@ -160,7 +147,6 @@ pub const RunPermit = @import("backends/session.zig").RunPermit;
 pub const antfly_image = @import("antfly_image");
 pub const architectures = struct {
     pub const gpt = @import("architectures/gpt.zig");
-    pub const soft_prompt = @import("architectures/soft_prompt.zig");
     pub const gemma4_projector = @import("architectures/gemma4_projector.zig");
     pub const gliner_boundary_engine = @import("architectures/gliner/boundary_engine.zig");
     pub const gliner_boundary_request_device = @import("architectures/gliner/boundary_request_device.zig");
@@ -187,12 +173,6 @@ pub const architectures = struct {
     pub const gliner_head_graph = @import("architectures/gliner_head_graph.zig");
 };
 pub const models = struct {
-    pub const gpt = @import("models/gpt.zig");
-    pub const memorilla = @import("models/memorilla.zig");
-    pub const memorilla_qualification = @import("models/memorilla_qualification.zig");
-    pub const memorilla_runtime = @import("models/memorilla_runtime.zig");
-    pub const memorilla_research_runtime = @import("models/memorilla_research_runtime.zig");
-    pub const memorilla_encoder_lora = @import("models/memorilla_encoder_lora.zig");
     pub const embedding_gemma2 = @import("models/embedding_gemma2.zig");
     pub const glide = @import("models/glide.zig");
     pub const gliner_decide_qualification = @import("models/gliner_decide_qualification.zig");
@@ -224,15 +204,6 @@ pub const gguf = struct {
 
 // This root also owns the focused test-video-model gate; external module tests
 // are not collected merely by importing a namespace from a separate test root.
-test "Memorilla production encoder declarations" {
-    _ = models.memorilla_qualification;
-    _ = models.memorilla_runtime;
-    _ = models.memorilla_research_runtime;
-    _ = @import("server/memorilla_reader_cache.zig");
-    _ = @import("server/memorilla_span_head_cache.zig");
-    _ = @import("models/memorilla_span_head_runtime.zig");
-    _ = pipelines.memorilla_encoder;
-}
 test "embeddinggemma2 video module declarations" {
     _ = pipelines.embedding_gemma2;
     _ = pipelines.embedding_gemma2_video;

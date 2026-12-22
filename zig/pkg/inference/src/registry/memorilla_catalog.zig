@@ -44,10 +44,8 @@ const decoder_artifacts = [_]base.Artifact{
 };
 pub const encoder_manifest = "{\"type\":\"embedder\",\"pooling\":\"last\",\"normalize\":true,\"embedding_style\":\"qwen3_embedding\",\"embedding_trailing_eos_id\":151643,\"memorilla_profile\":\"qwen3_encoder_f32_v1\",\"embedding_profile\":{\"task_contract\":\"profiled\",\"query\":{\"prefix\":\"\"},\"document\":{\"prefix\":\"\"}}}\n";
 pub const encoder_manifest_sha256 = "494f7e6793aef818a4f24c2fd37867f1ce50c50e69f79e8ca92036d221926735";
-/// Canonical manifest of a merged research encoder directory (the released
-/// encoder manifest with only the profile tag replaced). It is never a
-/// pullable catalog bundle; `encoder_lora_export.py merge-encoder` writes it
-/// next to a `memorilla_lock.json` that pins the merged shards.
+/// Merged encoders use a local manifest alongside a `memorilla_lock.json`
+/// that pins the merged shards. Only the profile tag differs from the released encoder.
 pub const research_encoder_manifest = "{\"type\":\"embedder\",\"pooling\":\"last\",\"normalize\":true,\"embedding_style\":\"qwen3_embedding\",\"embedding_trailing_eos_id\":151643,\"memorilla_profile\":\"qwen3_encoder_lora_research_f32_v1\",\"embedding_profile\":{\"task_contract\":\"profiled\",\"query\":{\"prefix\":\"\"},\"document\":{\"prefix\":\"\"}}}\n";
 pub const research_encoder_manifest_sha256 = "44ada04c47c6e91784346ba7bcf7ae80b0aa55467870fab2077d4885af5625ae";
 pub const encoder_repo = "Qwen/Qwen3-Embedding-4B";

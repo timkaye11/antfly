@@ -13,13 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Host-side copy head and decoding rules of the Memorilla copy17 candidate
-//! (docs/plans/memorilla-copy17-native.md, sections 1.5 and 1.6). Everything
-//! here is plain F32 code over caller-provided slices and mirrors the Python
-//! research implementation in `scripts/memorilla/encoder_lora.py`
-//! (`CopyHead.forward_detailed`, `copy_with_contiguous_runs` with the default
-//! arguments, `snap_memory_to_tokens`, `token_continues_word` and
-//! `complete_copied_words` with `overflow="truncate"`).
+//! CPU copy head, contiguous token selection and word completion for Memorilla.
 //!
 //! Layouts are row-major: memories `[slots, width]`, source embeddings
 //! `[sources, width]`, logits `[slots, sources]`.
@@ -1109,7 +1103,7 @@ test "memorilla copy normalize softmax and log-softmax match hand-computed value
 
 test "memorilla copy head forward matches the torch reference" {
     const a = testing.allocator;
-    // Values from scripts/memorilla/encoder_lora.py CopyHead.forward_detailed
+    // Reference values from CopyHead.forward_detailed
     // on these inputs (torch 2.9.1, CPU, FP32).
     const query = [_]f32{ 1, 0.5, 0, 0, 0, 1, 0, 0.25, 0, 0, 1, 0, 0.5, 0, 0, 1 };
     const gate_w = [_]f32{ 0.5, -0.25, 1, 0 };

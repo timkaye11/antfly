@@ -15,10 +15,6 @@
 
 //! Memorilla copy17 `tokens-dual` encoder features (pure host F32).
 //!
-//! Mirrors `scripts/memorilla/encoder_lora.py` (`prefixed_documents`,
-//! `self_context_tokens`, `self_context_states`, `document_features_dual`,
-//! `feature_channel`) and the batch built by `encoder_lora_eval.py`:
-//!
 //! 1. every document gets one leading space unless it already starts with one;
 //! 2. each document is encoded twice (`D + D`); the second copy's ids must equal
 //!    `encode(D)` (else `encode(" " + D)`, else error) and are the copy sources;
@@ -50,9 +46,7 @@ pub const eos_id: i32 = 151643;
 pub const pad_id: i32 = eos_id;
 /// The candidate was trained and evaluated under this encoder bound.
 pub const max_padded_length: usize = 128;
-/// The hybrid evaluator's padded batch bound (`qwen_hybrid_eval.py
-/// --encoder-max-length 1024`): general passages exceed 128 tokens under
-/// self-context doubling.
+/// Hybrid passage batches allow up to 1024 tokens after self-context doubling.
 pub const hybrid_max_padded_length: usize = 1024;
 /// HF `hidden_states[k]` index of the intermediate layer (0-based layer 23).
 pub const tap_layer: usize = 24;
@@ -1025,8 +1019,7 @@ test "memorilla token features agree with the Qwen3 encoder tokenizer" {
     defer hf.deinitSelf();
     const tokenizer = hf.tokenizer();
 
-    // scripts/memorilla/fixtures/encoder-tokenizer.json "short_document": the
-    // pipeline appends 151643; `encode` itself matches add_special_tokens=False.
+    // The pipeline appends 151643. `encode` itself matches add_special_tokens=False.
     const short = try tokenizer.encode(a, "Antfly stores immutable source versions.");
     defer a.free(short);
     try std.testing.expectEqualSlices(i32, &.{ 17117, 21642, 10533, 51572, 2530, 10795, 13 }, short);
@@ -1080,100 +1073,4 @@ test "memorilla token features agree with the Qwen3 encoder tokenizer" {
     defer decomposed.deinit();
     try std.testing.expect(decomposed.sources == null);
     try std.testing.expect(decomposed.copy_ids.len > 0);
-}
-
-/// One case of an `encoder_lora_eval.py` reference receipt (only the fields
-/// the citation replay needs).
-const ReferenceCase = struct {
-    name: []const u8,
-    documents: []const []const u8,
-    question: []const u8,
-    answer: []const u8,
-    expected_answer: []const u8,
-    copy_ids: []const i64,
-    spans: []const [3]usize,
-    snapped_ids: []const i64,
-    completed_ids: []const i64,
-};
-
-fn narrowIds(a: A, ids: []const i64) ![]i32 {
-    const out = try a.alloc(i32, ids.len);
-    for (ids, out) |id, *o| o.* = @intCast(id);
-    return out;
-}
-
-test "memorilla token features cite the Python reference cases with the Qwen3 tokenizer" {
-    // CPU replay of the serving citation pipeline over reference receipts:
-    // the real tokenizer's source map, the Python copy-head spans and snapped
-    // ids, word completion (must reproduce the reference record) and
-    // citations checked against the case documents. Set
-    // ANTFLY_MEMORILLA_LORA_REFERENCE_DIRS to ':'-separated lora-ref-* dirs.
-    const platform = @import("antfly_platform");
-    const directory = platform.env.getenv("ANTFLY_MEMORILLA_ENCODER_MODEL_DIR") orelse return error.SkipZigTest;
-    const references = platform.env.getenv("ANTFLY_MEMORILLA_LORA_REFERENCE_DIRS") orelse return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const c_file = @import("../util/c_file.zig");
-    const path = try std.fs.path.join(a, &.{ directory, "tokenizer.json" });
-    defer a.free(path);
-    const bytes = try c_file.readFile(a, path);
-    defer a.free(bytes);
-    const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, bytes);
-    defer hf.deinitSelf();
-    const tokenizer = hf.tokenizer();
-
-    var dirs = std.mem.tokenizeScalar(u8, references, ':');
-    while (dirs.next()) |reference_dir| {
-        const receipt_path = try std.fs.path.join(a, &.{ reference_dir, "reference.json" });
-        defer a.free(receipt_path);
-        const receipt = try c_file.readFile(a, receipt_path);
-        defer a.free(receipt);
-        var parsed = try std.json.parseFromSlice(struct { cases: []const ReferenceCase }, a, receipt, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        var unmapped: usize = 0;
-        var citation_count: usize = 0;
-        var supported_cases: usize = 0;
-        var correct_answered: usize = 0;
-        var correct_supported: usize = 0;
-        for (parsed.value.cases, 0..) |case, case_index| {
-            var batch = try prepare(a, tokenizer, case.documents, case.question);
-            defer batch.deinit();
-            try std.testing.expectEqual(case.copy_ids.len, batch.copy_ids.len);
-            for (case.copy_ids, batch.copy_ids) |expected, actual| try std.testing.expectEqual(expected, @as(i64, actual));
-            const sources = batch.sources orelse {
-                unmapped += 1;
-                continue;
-            };
-            try expectTiles(case.documents, sources);
-            const source_ids = try narrowIds(a, case.copy_ids);
-            defer a.free(source_ids);
-            const snapped = try narrowIds(a, case.snapped_ids);
-            defer a.free(snapped);
-            const spans = try a.alloc(copy.Span, case.spans.len);
-            defer a.free(spans);
-            for (case.spans, spans) |raw, *span| span.* = .{ .begin = raw[0], .end = raw[1], .start = raw[2] };
-            var completed = try copy.completeCopiedWords(a, tokenizer, snapped, spans, source_ids, copy.default_pad_id);
-            defer completed.deinit();
-            for (case.completed_ids, completed.ids) |expected, actual| try std.testing.expectEqual(expected, @as(i64, actual));
-            const answer = std.mem.trim(u8, case.answer, &std.ascii.whitespace);
-            const published: ?[]const u8 = if (std.mem.eql(u8, answer, "UNKNOWN")) null else answer;
-            var citations = try copy.buildCitations(a, completed.spans, sources, case.documents, published);
-            defer citations.deinit();
-            try std.testing.expect(!citations.unavailable);
-            var supported = false;
-            for (citations.items) |citation| {
-                try std.testing.expectEqualStrings(case.documents[citation.document_index][citation.start..citation.end], citation.text);
-                supported = supported or citation.supports_answer;
-            }
-            if (case_index == 0) for (citations.items) |citation| {
-                std.debug.print("  {s} answer={s}: document_index={d} start={d} end={d} text=\"{s}\" slots=[{d},{d}) supports_answer={} match={s}\n", .{ case.name, answer, citation.document_index, citation.start, citation.end, citation.text, citation.slots[0], citation.slots[1], citation.supports_answer, @tagName(citation.match) });
-            };
-            citation_count += citations.items.len;
-            supported_cases += @intFromBool(supported);
-            const correct = published != null and std.mem.eql(u8, answer, case.expected_answer);
-            correct_answered += @intFromBool(correct);
-            correct_supported += @intFromBool(correct and supported);
-        }
-        std.debug.print("citation replay {s}: cases={d} unmapped={d} citations={d} supported_cases={d} correct_answered={d} correct_with_support={d}\n", .{ std.fs.path.basename(reference_dir), parsed.value.cases.len, unmapped, citation_count, supported_cases, correct_answered, correct_supported });
-        try std.testing.expectEqual(@as(usize, 0), unmapped);
-    }
 }

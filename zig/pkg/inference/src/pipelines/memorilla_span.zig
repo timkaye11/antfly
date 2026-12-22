@@ -13,8 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Memorilla span copy half (docs/plans/memorilla-copy17-native.md 8.11/8.12;
-//! `scripts/memorilla/qwen_span_copy.py`), pure host F32:
+//! Host F32 span selection and evidence extraction.
 //!
 //! 1. `questionPrefix` / `prefixDoubledTexts`: every self-context doubled
 //!    document is encoded after `"Question: {q}\nPassage:"`
@@ -53,7 +52,7 @@ const manifest_max_bytes: usize = 1024 * 1024;
 const weights_max_bytes: usize = 512 * 1024 * 1024;
 
 /// `always`: the window in every prompt. `learned`: open when the margin
-/// clears `span_gate_offset` (plan 8.14). `routed`: the question routes to the
+/// clears `span_gate_offset`. `routed`: the question routes to the
 /// nearest profile centroid and opens when the margin clears that profile's
 /// offset; with `fallback`, a question below its profile's familiarity floor
 /// takes the `learned` offset instead (plans 8.16/8.17).
@@ -63,7 +62,7 @@ pub const max_route_profiles: usize = 64;
 pub const max_route_profile_bytes: usize = 64;
 const routes_max_bytes: usize = 16 * 1024 * 1024;
 
-/// Documents the narrow read takes (plan 8.27 R2): the first two of the
+/// Documents the narrow read takes: the first two of the
 /// ranked candidate list.
 pub const default_read_documents: usize = 2;
 /// `span_read_cascade` bounds: the wide evidence window stays within the
@@ -72,7 +71,7 @@ pub const default_read_documents: usize = 2;
 pub const max_read_window_tokens: usize = 256;
 pub const max_read_budget_tokens: usize = 16384;
 
-/// `span_read_cascade` (plan 8.32, study F policy `replace@t`): with it,
+/// `span_read_cascade`: with it,
 /// a request's documents are its ranked candidate list. Every request reads
 /// the narrow set first (the top `default_read_documents`, a
 /// `span_window_tokens` window); when that record's margin is below
@@ -157,8 +156,8 @@ fn number(value: std.json.Value) !f64 {
 }
 
 /// The span fields of `protocol.json`, or null for a copy17 (record kind
-/// absent) protocol. `span_gate_policy` defaults to `always` (plan 8.11:
-/// the window carries the binding context the decoder needs to abstain).
+/// absent) protocol. `span_gate_policy` defaults to `always` because
+/// the window carries the binding context the decoder needs to abstain.
 pub fn parseProtocol(a: A, bytes: []const u8) !?Protocol {
     var parsed = std.json.parseFromSlice(std.json.Value, a, bytes, .{}) catch return error.InvalidMemorillaSpanProtocol;
     defer parsed.deinit();
@@ -195,9 +194,9 @@ pub fn parseProtocol(a: A, bytes: []const u8) !?Protocol {
         }
     }
     if (policy == .routed and route_count == 0) return error.InvalidMemorillaSpanProtocol;
-    // The per-route read budget (plan 8.27 D1) picked reads with a
+    // The per-route read budget picked reads with a
     // nearest-centroid classifier over benchmark profiles; the read cascade
-    // replaced it (plan 8.32). Refused rather than ignored, so such a bundle
+    // replaced it. Refused rather than ignored, so such a bundle
     // never silently reads its whole candidate list.
     if (object.get("span_read_routes") != null) return error.UnsupportedMemorillaProfile;
     const read_cascade: ?ReadCascade = if (object.get("span_read_cascade")) |value| try parseReadCascade(value) else null;
@@ -368,7 +367,7 @@ pub fn gateProtocol(protocol: Protocol, pass: ?ReadPass) Protocol {
     return out;
 }
 
-/// The routed gate's table (`qwen_span_copy.py gate-routes`): one row per
+/// The routed gate has one row per
 /// profile, in `span_gate_routes.profiles` order.
 pub const Routes = struct {
     allocator: A,

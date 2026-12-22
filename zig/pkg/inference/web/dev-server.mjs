@@ -55,12 +55,9 @@ createServer((req, res) => {
   const url = new URL(req.url || '/', 'http://localhost');
   const pathname = decodeURIComponent(url.pathname);
   const requested = pathname === '/' ? '/index.html' : pathname;
-  const readerWasm = '/memory/antfly-inference-wasm32.wasm';
-  const filePath = requested === readerWasm
-    ? resolve(root, '../../../zig-out/bin/antfly-inference-wasm32.wasm')
-    : normalize(join(root, requested));
+  const filePath = normalize(join(root, requested));
 
-  if (requested !== readerWasm && filePath !== root && !filePath.startsWith(root + '/')) {
+  if (!filePath.startsWith(root)) {
     send(res, 403, 'Forbidden\n', { 'Content-Type': 'text/plain; charset=utf-8' });
     return;
   }
@@ -100,6 +97,6 @@ createServer((req, res) => {
     'Cache-Control': 'no-store',
   });
   createReadStream(filePath).pipe(res);
-}).listen(port, process.env.HOST, () => {
+}).listen(port, () => {
   console.log(`Antfly inference web dev server running at http://localhost:${port}/index.html`);
 });

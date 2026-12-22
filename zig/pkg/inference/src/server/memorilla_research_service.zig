@@ -45,7 +45,6 @@ const A = std.mem.Allocator;
 pub const Profile = common.Profile;
 pub const Paths = common.Paths;
 pub const Options = common.Options;
-pub const Stage = common.Stage;
 pub const encoder_profile: qualified.Profile = .qwen3_encoder_lora_research_f32_v1;
 pub const decoder_profile: qualified.Profile = .qwen3_decoder_f32_kv_f32_v1;
 
@@ -56,7 +55,7 @@ pub const slots: usize = 16;
 /// rows (a document and its EOS fit a 128-token padded row at most twice).
 pub const max_rows_per_document: usize = 128;
 /// Reader scratch per uploaded row: the rows themselves, their norm, two
-/// cross-attention key/value projections and headroom (plan 5.5).
+/// cross-attention key/value projections and headroom.
 pub const reader_scratch_per_row: usize = qualified.width * @sizeOf(f32) * 6;
 /// Decoder-side transients for the copy/snap stages: source rows, the
 /// 16 x vocab score matrix and the completed memory rows.
@@ -184,10 +183,6 @@ pub fn validateInputs(profile: Profile, question: []const u8, documents: []const
 fn requireLimits(limits: memory.Limits) !void {
     if (limits.host_limit_bytes == 0 or limits.backend_limit_bytes == 0 or limits.combined_limit_bytes == 0 or
         limits.kv_limit_bytes == 0 or limits.scratch_limit_bytes == 0) return error.MemorillaFiniteBudgetRequired;
-}
-
-fn notify(options: Options, stage: Stage, manager: *manager_mod.ModelManager) !void {
-    if (options.stage) |callback| try callback(options.context, stage, manager);
 }
 
 fn add(x: usize, y: usize) !usize {
@@ -386,7 +381,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     var text = try decode.prepareText(backing, assets.tokenizer(), assets.chatTemplate() orelse return error.MemorillaChatTemplateRequired, config, canonical, .{ .system_prompt = system_prompt }, bounded, decoder_control);
     defer text.deinit();
     try common.validateInputTokenLimit(options.request_limits, text.input_ids.len);
-    if (options.prepared_text) |callback| try callback(options.context, &text);
     const plan = try decode.ResourcePlan.create(config, .cuda, text.input_ids.len, text.rendered.len, slots, max_new_tokens, bounded);
 
     // Reader admission is bounded by the row budget implied by the document
@@ -415,13 +409,11 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     const reader_host_estimate = memory.Estimate{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = reader_request.host_scratch_bytes, .scratch_tier = .host };
     try reader_budget.reserveEstimate(reader_host_estimate);
     defer reader_budget.releaseEstimate(reader_host_estimate);
-    try notify(options, .prepared, manager);
 
     var encoder_handle = try common.acquireResidentModel(manager, paths.encoder.path, encoder_control);
     defer encoder_handle.release();
     const encoder_model = encoder_handle.get();
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
-    try notify(options, .encoder_loaded, manager);
     var features = try encoder.encodeTokenFeatures(backing, &encoder_handle, documents, canonical, limits, encoder_control);
     defer features.deinit();
     try encoder.requireProducer(features.producer, paths.encoder.publication.?, encoder_profile);
@@ -429,7 +421,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // directory this request resolved, not just to the contract identity.
     try encoder.requireProducerSourceLock(features.producer, try encoder.researchSourceLockSha256(backing, paths.encoder.path));
     if (features.features.rows == 0 or features.features.rows > max_rows) return error.MemorillaCollectionBudgetExceeded;
-    try notify(options, .question_encoded, manager);
     try control.check();
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
@@ -438,7 +429,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     defer decoder_handle.release();
     const decoder_model = decoder_handle.get();
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
-    try notify(options, .decoder_loaded, manager);
     var native_guard = try control.enterUninterruptible(.uninterruptible);
     defer native_guard.deinit();
     var reader_handle = try decoder_model.memorilla_research_reader_cache.acquire(decoder_model.allocator, io, manager, profile.memory_module_path, limits, control);
@@ -455,7 +445,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         defer lock.deinit();
         if (!std.mem.eql(u8, &lock.candidate_sha256, &reader.candidate_sha256)) return error.MemorillaCandidateMismatch;
     }
-    try notify(options, .reader_loaded, manager);
     const module_sha256 = reader.bundle.weights_sha256;
     const candidate_sha256 = reader.candidate_sha256;
 
@@ -526,12 +515,12 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         defer reader_backend.free(rows_ct);
         var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_model.nativeGenerationMutex());
         decoder.execution_lane = &decoder_model.native_reader_execution_lane;
-        break :blk try decode.generate(a, decoder, &text, .{ .backend = &reader_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens, .teacher_forced_ids = options.teacher_forced_ids, .trace = options.trace, .ignore_eos = options.ignore_eos }, &reservation, bounded, decoder_control);
+        break :blk try decode.generate(a, decoder, &text, .{ .backend = &reader_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens }, &reservation, bounded, decoder_control);
     };
     var result = output;
     errdefer result.deinit();
     // Serving policy for the research profile: an answer that is not a short
-    // fact (plan 7.1) is published as an abstention, never as prose.
+    // fact is published as an abstention, never as prose.
     const answer_guard = guardAnswer(result.text);
     if (answer_guard == .rejected) try abstainGeneration(&result);
     // Citations: every copied span with its document and byte range in the
@@ -539,19 +528,12 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // not reproducing the text) leaves them unavailable, not the request.
     var citations = try copy.buildCitations(a, completed_spans, features.features.sources, documents, citedAnswer(result.text, answer_guard));
     errdefer citations.deinit();
-    if (comptime @import("build_options").enable_cuda) {
-        if (options.reader_physical_resources) |record| {
-            const snapshot = reader.compute.ctx.device_allocations.snapshot();
-            try record(options.context, .{ .baseline = reader_physical.baseline, .held_transient_bytes = reader_request.backendTotalBytes(), .limit = snapshot.limit, .live = snapshot.live, .lifetime_peak = snapshot.peak });
-        }
-    }
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
     try reader_handle.verify(control);
     try control.check();
-    try notify(options, .decoded, manager);
     try control.check();
     if (features.question_tokens != preflight_question_tokens) return error.InvalidMemorillaTokens;
     transfer_response = true;

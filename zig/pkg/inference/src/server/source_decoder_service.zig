@@ -36,11 +36,6 @@ const A = std.mem.Allocator;
 const RequestLimits = platform.resource_policy.InferenceRequestLimits;
 
 pub const Options = struct {
-    context: ?*anyopaque = null,
-    prepared_text: ?*const fn (?*anyopaque, *const decode.PreparedPlainText) anyerror!void = null,
-    trace: ?decode.Trace = null,
-    teacher_forced_ids: ?[]const i64 = null,
-    ignore_eos: bool = false,
     mode: decode.PlainMode = .plain,
     final_token_cap: usize = 48,
     reasoning_body_token_cap: usize = 64,
@@ -154,7 +149,7 @@ pub fn generateWithOptions(a: A, io: std.Io, manager: *manager_mod.ModelManager,
 fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: selection.ResolvedModel, system: []const u8, user: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: RequestLimits, control: Control, options: Options) !OwnedResult {
     try control.check();
     try validateInputsWithMode(system, user, max_new_tokens, request_limits, options.mode);
-    if (options.mode == .bounded_thinking and (options.final_token_cap == 0 or options.final_token_cap > 48 or options.teacher_forced_ids != null or options.ignore_eos or
+    if (options.mode == .bounded_thinking and (options.final_token_cap == 0 or options.final_token_cap > 48 or
         options.reasoning_body_token_cap == 0 or options.reasoning_body_token_cap > decode.thinking_max_new_tokens))
         return error.InvalidMemorillaForcedTokens;
     if (limits.host_limit_bytes == 0 or limits.backend_limit_bytes == 0 or limits.combined_limit_bytes == 0 or
@@ -172,7 +167,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: 
     defer prepared.deinit();
     const config = prepared.config;
     const text = &prepared.text;
-    if (options.prepared_text) |callback| try callback(options.context, text);
     const caps = modeLimits(options.mode);
     const plan = try decode.ResourcePlan.createPlainWithMode(config, .cuda, text.input_ids.len, text.rendered.len, max_new_tokens, caps, options.mode);
     const request_amounts = try plan.admissionAmounts();
@@ -196,9 +190,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: 
     var thinking: decode.ThinkingMetadata = .{};
     var result = try decode.generatePlain(a, decoder, text, .{
         .max_new_tokens = max_new_tokens,
-        .teacher_forced_ids = options.teacher_forced_ids,
-        .trace = options.trace,
-        .ignore_eos = options.ignore_eos,
         .mode = options.mode,
         .thinking_metadata = if (options.mode == .bounded_thinking) &thinking else null,
         .reasoning_body_token_cap = options.reasoning_body_token_cap,

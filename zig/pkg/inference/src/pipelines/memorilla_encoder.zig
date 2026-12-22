@@ -435,7 +435,7 @@ pub fn spanSubBatchRunRequest(rows: usize, seq_len: usize, bound: usize, adapter
 /// it returns, the research FFN adds three BF16 `[rows, 9728]` intermediates
 /// (5.7 row widths), and best-fit reuse of larger cached blocks wastes up to
 /// a block. Measured on the two D1 span batches that exhausted the old bound
-/// (plan 8.28): 15 x 443 had 21.8 row widths per position live when a 1.9-wide
+/// with 15 x 443 and 25 x 536 tokens. The first batch had 21.8 row widths per position live when a 1.9-wide
 /// FFN intermediate failed, 25 x 536 had 20.1 when a 1.0-wide state failed.
 pub const token_feature_peak_row_widths: usize = 32;
 
@@ -522,7 +522,7 @@ pub fn spanFeatureExtraBytes(documents: usize, question_bytes: usize) !usize {
     return std.math.mul(usize, documents, try std.math.mul(usize, prefix, 3));
 }
 
-/// Span pass batching (plan 8.28). A read set of at least
+/// Span pass batching. A read set of at least
 /// `span_subbatch_default_min_documents` documents runs in length-sorted
 /// sub-batches (`spanSubBatches`) instead of one batch padded to its longest
 /// document, when the grouping finds more than one group; every document
@@ -622,7 +622,7 @@ pub fn spanSubBatches(a: A, sorted_lengths: []const usize, run_positions: usize)
 
 /// Rows of a read set's leading documents that an earlier span pass of the
 /// same request already computed (a cascade's narrow read inside its wide
-/// read, plan 8.32): that pass's copy ids and feature rows, of which the
+/// read): that pass's copy ids and feature rows, of which the
 /// first `documents` documents' rows are reused. Each document is its own
 /// encoder row, so its rows do not depend on the other documents read.
 pub const SpanPrefix = struct { documents: usize, copy_ids: []const u32, features: []const f32 };
@@ -1063,7 +1063,7 @@ test "Memorilla token-feature lease sizing covers outputs features inputs and te
     try std.testing.expectEqual(@as(usize, 3 * 1024 * 2560 * 4 * 8 + 11_796_480 + 600 * (8 + 3 * 4096) * 4), short.workspace_bytes);
     // Rows padded past a quarter of the bound take the per-position peak: the
     // 15 x 443 D1 span batch that exhausted 8 row widths at the bound
-    // (narrativeqa-validation-00318-119, plan 8.28).
+    // (narrativeqa-validation-00318-119).
     const long = try tokenFeatureRunRequestBounded(15, 443, token_features.hybrid_max_padded_length, adapter);
     try std.testing.expectEqual(@as(usize, 15 * 443 * 2560 * 4 * token_feature_peak_row_widths + 11_796_480 + 6645 * (8 + 3 * 4096) * 4), long.workspace_bytes);
     try std.testing.expect(long.workspace_bytes > 15 * 1024 * 2560 * 4 * 8 + 11_796_480 + 6645 * (8 + 3 * 4096) * 4);

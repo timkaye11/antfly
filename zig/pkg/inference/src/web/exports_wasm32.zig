@@ -23,7 +23,6 @@ comptime {
     }
     _ = exports_core;
     _ = exports_generation;
-    _ = @import("memory_reader.zig");
     _ = @import("exports_extraction.zig");
     _ = @import("exports_parakeet.zig");
     _ = @import("exports_diarization.zig");
