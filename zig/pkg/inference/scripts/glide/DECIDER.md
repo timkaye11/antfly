@@ -690,6 +690,27 @@ gives 14.96% and 35.84% native gradient error. All comparisons retain the
 same 5% per-tensor limit. Similar forward probabilities alone do not
 establish backward agreement.
 
+#### Experimental native BF16 vision training
+
+Set `vision_precision=bf16` on a native Decider vision LoRA job to
+keep BF16 decoder weights, activations and their adjoints at the
+publisher's conversion boundaries. CUDA uses FP32 work buffers for
+reductions and accumulates image contributions within a request before
+rounding its weight gradient. The low-rank chain rule and optimizer
+remain FP32. On GB10, Flash uses the BF16 vision attention dispatcher
+by default in this training mode. The explicit attention backward pass
+uses FP32 softmax probabilities. Frozen blocks skip the probability
+tape. The 27B path uses FP32 attention reductions.
+
+This opt-in mode requires a dense BF16 checkpoint and
+`vision_eval=training`. A separate merge and reload check measures
+deployment drift with the serving decoder. Keep the native FP32
+default for existing jobs. **The experimental path fails the 5%
+publisher gradient limit.** Check the full trajectory before using
+any adapter trained in this mode.
+
+#### Publisher BF16 vision training
+
 For applications that need the publisher's BF16 backward pass,
 [`train_decider_vision_bf16.py`](train_decider_vision_bf16.py) trains
 through the released Transformers model on a single CUDA device.
@@ -1520,6 +1541,19 @@ For the original BF16 control on the native FP32 job, rerun the last command wit
 `--precision publisher` and omit `--trajectory`. The historical
 `--precision matched` option checks the older FP16 decoder control.
 Both controls exceed the 5% limit on this fixture.
+
+To evaluate the experimental **native** BF16 path, use a fresh job.
+The publisher comparison reports every step before exiting nonzero
+if any tensor exceeds the limit. Structural errors abort immediately.
+
+```sh
+python3 "$S/qualify_decider.py" prepare "$FLASH" "$R/native-bf16" lora --images --vision --epochs 2 --vision-precision bf16
+job="$R/native-bf16/job.json"
+ANTFLY_TRAIN_WINDOW=1 "$TRAIN" "$job"
+python3 "$S/check_vision_training.py" updates "$job"
+python3 "$S/qualify_decider.py" reload "$job" --trainer "$TRAIN" --merge "$MERGE"
+PYTHONPATH="$FLASH/source/src" python3 "$S/check_decider_vision.py" "$job" --precision publisher --trajectory
+```
 
 To train with the publisher's BF16 graph, use the trusted source package
 from the same checkpoint. This example uses the initial factors from

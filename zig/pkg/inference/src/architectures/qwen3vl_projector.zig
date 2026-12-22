@@ -2499,10 +2499,14 @@ pub fn encodeWithProjections(cb: *const ComputeBackend, a: std.mem.Allocator, co
 }
 
 /// Share the frozen patch stem and interpolated offsets with vision training.
-pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry, frame: anytype) !CT {
-    const cfg = try configFromResidentModel(config);
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry, frame: anytype, bf16: bool) !CT {
+    var cfg = try configFromResidentModel(config);
+    // Conv3d publishes BF16 before the channel bias. Training follows this
+    // order on both towers, independent of the inference policy.
+    if (bf16) cfg.precision = .bf16_split_patch;
     var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
     defer weights.deinit();
+    if (bf16) return cfg.precision.publish(cb, try embedPatches(cb, a, &weights, cfg, patches, geometry, null));
     return embedPatches(cb, a, &weights, cfg, patches, geometry, frame);
 }
 

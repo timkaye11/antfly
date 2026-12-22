@@ -17,6 +17,7 @@
 //! block boundaries are required to survive the forward pass. An optional
 //! cache retains exact FP32 inputs to avoid replaying frozen projections.
 const std = @import("std");
+const roundBf16 = @import("antfly_tile").fexpr.roundBf16Value;
 const graph = @import("ml").graph.training;
 const train = @import("glide_training.zig");
 const decider = @import("decider_training.zig");
@@ -202,6 +203,7 @@ const Adapter = struct {
     left: CT = undefined,
     right: CT = undefined,
     dense: ?CT = null,
+    request_dw: ?CT = null,
 
     fn factors(a: Adapter) Frame.Factors {
         return .{ .left = a.left, .right = a.right, .inputs = a.input, .outputs = a.output, .rank = a.rank, .scale = a.scale };
@@ -212,13 +214,28 @@ const Adapter = struct {
     fn accumulate(a: *Adapter, f: *Frame, x: CT, dy: CT, n: usize) !void {
         const product = (graph.Linear{ .rows = n, .outputs = a.output, .inputs = a.input }).weightGradient();
         const dw = try f.dot(dy, x, product.m, product.k, product.n, product.transpose_left, false);
+        // The publisher projects all images of a state together. Reduce
+        // their partial weight adjoints in F32 before a single BF16 cast.
+        const dst = if (f.d.projection_math == .bf16) &a.request_dw else &a.dense;
+        if (dst.*) |old| {
+            const sum = try f.own(try f.d.cb.add(old, dw));
+            f.d.cb.free(old);
+            dst.* = f.take(sum);
+        } else dst.* = f.take(dw);
+    }
+    fn finishRequest(a: *Adapter, f: *Frame) !void {
+        const dw = a.request_dw orelse return error.DisconnectedVisionAdapter;
+        a.request_dw = null;
+        const rounded = try f.publish(try f.own(dw));
         if (a.dense) |old| {
-            const sum = try f.add(old, dw);
+            const sum = try f.add(old, rounded);
             f.d.cb.free(old);
             a.dense = f.take(sum);
-        } else a.dense = f.take(dw);
+        } else a.dense = f.take(rounded);
     }
     fn clear(a: *Adapter, cb: *ops.ComputeBackend) void {
+        if (a.request_dw) |v| cb.free(v);
+        a.request_dw = null;
         if (a.dense) |v| cb.free(v);
         a.dense = null;
     }
@@ -310,6 +327,7 @@ const VisionLayer = struct {
             .op = if (!merge and l.c.vision_use_gelu_tanh) .gelu_tanh else .gelu,
         };
         var saved: ?Frame.Heads = null;
+        const forward_only_sdpa = f.d.vision_sdpa and dy == null;
         const program = &f.d.vision_plans[@intFromBool(merge)][@intFromBool(dy != null)];
         for (program.steps()) |step| {
             const a = reg.get(step.args[0]);
@@ -339,7 +357,16 @@ const VisionLayer = struct {
                 .residual => try f.add(a, reg.get(b)),
                 .packed_attention => blk: {
                     if (merge) return error.InvalidTrainingGraph;
-                    saved = try f.attention(p, try sliced(f, a, 0, h), try sliced(f, a, h, 2 * h), try sliced(f, a, 2 * h, 3 * h));
+                    const q = try sliced(f, a, 0, h);
+                    const key = try sliced(f, a, h, 2 * h);
+                    const v = try sliced(f, a, 2 * h, 3 * h);
+                    if (forward_only_sdpa) {
+                        defer f.release(q);
+                        defer f.release(key);
+                        defer f.release(v);
+                        break :blk try f.visionForward(p, q, key, v);
+                    }
+                    saved = try f.attention(p, q, key, v);
                     break :blk try f.attend(p, saved.?);
                 },
                 .packed_attention_vjp => blk: {
@@ -353,7 +380,7 @@ const VisionLayer = struct {
             for (step.args, step.retire) |arg, last| {
                 if (!last) continue;
                 f.release(reg.get(arg));
-                if (arg == .context) {
+                if (arg == .context and !forward_only_sdpa) {
                     const tape = saved orelse return error.InvalidTrainingGraph;
                     for ([_]CT{ tape.q, tape.k, tape.v, tape.prob }) |item| f.release(item);
                     saved = null;
@@ -493,6 +520,7 @@ const Job = struct {
         const cb = j.d.cb;
         var tape = Frame{ .d = j.d };
         defer tape.deinit();
+        const bf16 = j.d.projection_math == .bf16;
         const backward = denominator > 0 and ex.media.count != 0;
         const n = ex.tokens.len;
         const c = j.c;
@@ -522,7 +550,7 @@ const Job = struct {
             const cached = if (slot) |s| s.* else null;
             var x = cached orelse blk: {
                 const patch = try upload(&tape, img.asFloat32(), count, @intCast(img.shape[2]));
-                break :blk try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo, &tape));
+                break :blk try tape.own(try projector.embedTrainingPatches(cb, j.a, c, patch, geo, &tape, bf16));
             };
             if (cached != null) j.cache.prefix_hits += 1;
             const start = if (cached != null) j.first else 0;
@@ -595,6 +623,9 @@ const Job = struct {
             var scores: [glide.max_options]f32 = undefined;
             var seed: [glide.max_options]f32 = undefined;
             try j.head.applyOptions(values, 1, label.options, scores[0..label.options]);
+            if (bf16) for (scores[0..label.options]) |*v| {
+                v.* = roundBf16(v.*);
+            };
             if (capture) |logits| @memcpy(logits[index * glide.max_options ..][0..label.options], scores[0..label.options]);
             const loss = try train.objective(scores[0..label.options], label.options, &.{label}, j.head.config.temperature, if (backward) seed[0..label.options] else null);
             m.nll += loss.nll;
@@ -603,8 +634,12 @@ const Job = struct {
             const d = try j.a.alloc(f32, h);
             defer j.a.free(d);
             @memset(d, 0);
+            const denom: f32 = @floatFromInt(denominator);
             for (seed[0..label.options], 0..) |s, i| for (d, j.head.readout[i * h ..][0..h]) |*v, weight| {
-                v.* += s * weight / @as(f32, @floatFromInt(denominator));
+                v.* += if (bf16) roundBf16(s / denom) * weight else s * weight / denom;
+            };
+            if (bf16) for (d) |*v| {
+                v.* = roundBf16(v.*);
             };
             const grad = try f.norm(last, w, null, try upload(&f, d, 1, h), h, c.norm_eps, c.norm_weight_offset);
             if (!try cb.copyRows2D(j.a, dy, readout, grad, 0, 1, h)) return error.UnsupportedResidentQwenVision;
@@ -648,6 +683,11 @@ const Job = struct {
                 g = try tape.own(f.take(dx));
             }
         }
+        if (bf16) for (j.adapters) |*adapter| {
+            var scope = Frame{ .d = j.d };
+            defer scope.deinit();
+            try adapter.finishRequest(&scope);
+        };
         return m;
     }
     /// Evaluate each complete state through the same packed forward as the
@@ -817,10 +857,21 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
-    if (head.config.joint) std.log.warn("Experimental Decider vision LoRA uses FP32 projection math. Gradients can differ substantially from BF16 inference. See scripts/glide/DECIDER.md.", .{});
+    const bf16 = cfg.vision_precision == .bf16;
+    if (bf16 and !head.config.joint) return error.UnsupportedGlideBackbone;
+    var training_head = head.*;
+    if (bf16) {
+        // Merged readouts can be F32. Apply the same conversion in both
+        // directions without changing the session's inference head.
+        training_head.readout = try tmp.dupe(f32, head.readout);
+        for (training_head.readout) |*v| v.* = roundBf16(v.*);
+        std.log.warn("Experimental Decider BF16 vision training uses native attention and recurrent reductions. Check gradient agreement before deployment.", .{});
+    } else if (head.config.joint) std.log.warn("Experimental Decider vision LoRA uses FP32 projection math. Gradients can differ substantially from BF16 inference. See scripts/glide/DECIDER.md.", .{});
     var d = try kernels.Device.init(cb);
     defer d.deinit();
-    if (head.config.joint) d.projection_math = .f32;
+    if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
+    d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
+        c.vision_hidden_size / c.vision_num_attention_heads == 64;
     try d.compute.enableResidentTrainingMath();
     const adapters = try targets(tmp, c, cfg);
     const first = if (std.mem.indexOf(u8, adapters[0].name, ".merger.") != null) c.vision_num_hidden_layers else if (cfg.vision_layers == .all) 0 else c.vision_num_hidden_layers - 1;
@@ -835,7 +886,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     }
     var cache = ActivationCache{ .owner = .{ .d = &d }, .limit = try std.math.mul(usize, cfg.vision_cache_mib, 1024 * 1024) };
     defer cache.owner.deinit();
-    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
+    const j = Job{ .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, true);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, false);
@@ -911,7 +962,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .rank = cfg.rank,
         .alpha = cfg.alpha,
         .projection_dtype = "bf16",
-        .readout_dtype = "f32",
+        .readout_dtype = if (bf16) "bf16" else "f32",
         .quantization = "none",
         .updates = losses.items.len,
         .step_nll = losses.items,
@@ -920,13 +971,13 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_train = final_train,
         .final_eval = final_eval,
         .vision_eval = cfg.vision_eval,
-        .attention_kernel = "cuda_f32",
+        .attention_kernel = if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
         .decoder_blocks_saved = cache.saved_blocks,
-        .trajectory_dense_gradient = "F32 cotangent of BF16 effective weights, summed over the mean batch loss",
+        .trajectory_dense_gradient = if (bf16) "BF16 cotangent of BF16 effective weights, accumulated per request and widened to F32 for factor gradients" else "F32 cotangent of BF16 effective weights, summed over the mean batch loss",
     }, .{ .whitespace = .indent_2 });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(tmp, &.{ stage.path, "report.json" }), .data = report });
     try stage.publish(cfg.output_dir);
@@ -1164,6 +1215,64 @@ test "GLiDE CUDA vision FP32 projections retain small activations and cotangents
         const dx = try cb.toFloat32(try f.inputGrad(dy, w, 1, 3, 2), a);
         defer a.free(dx);
         try std.testing.expectEqualSlices(f32, &.{ -tiny, tiny, 3 * tiny }, dx);
+    }
+}
+
+test "GLiDE CUDA BF16 vision forward agrees with attention replay for the adjoint" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    d.projection_math = .bf16;
+    d.vision_sdpa = true;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const p = Frame.Attention{ .n = 4, .heads = 16, .kv = 16, .dim = 64, .rotary = 64, .theta = 10000, .height = -1, .width = 0, .pos = try positions(&f, &.{ 0, 0, 1, 1, 0, 1, 0, 1 }) };
+    var inputs: [3]CT = undefined;
+    for (&inputs, 0..) |*v, i| v.* = try f.reshape(try f.publish(try testData(&f, 4 * 1024, 7 + i)), 4, 1024);
+    const q, const k, const v = inputs;
+    const forward = try cb.toFloat32(try f.visionForward(p, q, k, v), a);
+    defer a.free(forward);
+    const replay = try cb.toFloat32(try f.attend(p, try f.attention(p, q, k, v)), a);
+    defer a.free(replay);
+    try std.testing.expectEqualSlices(f32, replay, forward);
+}
+
+test "GLiDE CUDA vision BF16 rounds once per request across images" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    try d.compute.enableResidentTrainingMath();
+    d.projection_math = .bf16;
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    var adapter = Adapter{ .name = "test", .input = 1, .output = 1, .rank = 1, .scale = 1 };
+    defer adapter.clear(&cb);
+    const one = try upload(&f, &.{1}, 1, 1);
+    // The CUDA BF16 backward rounds 1-sigmoid and the first product.
+    // A widened derivative would produce 0.01324462890625 instead.
+    const grad, _ = try f.activate(.sigmoid, try upload(&f, &.{-4}, 1, 1), one, try upload(&f, &.{0.75}, 1, 1));
+    const result = try cb.toFloat32(grad, a);
+    defer a.free(result);
+    try std.testing.expectEqualSlices(f32, &.{0.01318359375}, result);
+    // Half a BF16 ulp at one. Across requests ties round to even. Within
+    // one request cancellation must precede rounding the weight adjoint.
+    const tiny: f32 = 0x1p-8;
+    for ([_]bool{ true, false }) |split| {
+        for ([_]f32{ 1, tiny, -1 }) |v| {
+            try adapter.accumulate(&f, one, try upload(&f, &.{v}, 1, 1), 1);
+            if (split) try adapter.finishRequest(&f);
+        }
+        if (!split) try adapter.finishRequest(&f);
+        const got = try cb.toFloat32(adapter.dense.?, a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(f32, &.{if (split) 0 else tiny}, got);
+        adapter.clear(&cb);
     }
 }
 

@@ -184,6 +184,7 @@ pub const glideTrainingFeatureRows = implementation.glideTrainingFeatureRows;
 pub const glideFeatureRowsWithProjections = implementation.glideFeatureRowsWithProjections;
 pub const glideTrainingFeatures = implementation.glideTrainingFeatures;
 pub const createGlideTrainingSession = implementation.createGlideTrainingSession;
+pub const createDeciderBf16TrainingSession = implementation.createDeciderBf16TrainingSession;
 pub const createGlideNf4TrainingSession = implementation.createGlideNf4TrainingSession;
 pub const glideTailShape = implementation.glideTailShape;
 pub const GlideTailShape = implementation.GlideTailShape;

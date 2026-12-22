@@ -743,6 +743,10 @@ pub fn createGlideTrainingSession(a: std.mem.Allocator, model_path: []const u8, 
     return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = nf4 });
 }
 
+pub fn createDeciderBf16TrainingSession(a: std.mem.Allocator, model_path: []const u8) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .glide_nf4 = false, .decider_bf16_training = true });
+}
+
 pub const GlideTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
 
 pub fn glideTailShape(session: Session) !GlideTailShape {

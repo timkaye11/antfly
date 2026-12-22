@@ -182,6 +182,7 @@ class PublisherVisionTraining(unittest.TestCase):
     def test_reject_native_only_modes(self):
         for extra in [
             dict(vision_eval="inference"),
+            dict(vision_precision="bf16"),
             dict(vision_cache_mib=1),
             dict(batch_size=0),
         ]:

@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! Layer-scoped storage for checkpointed training. Frozen projections keep
-//! their inference layout. Only activations, cotangents and factors are F32.
+//! their checkpoint layout. BF16 activations and cotangents use widened
+//! workspace storage. Optimizer factors and reductions always use F32.
 const std = @import("std");
 const graph = @import("ml").graph.training;
 const regions = graph.regions;
@@ -33,7 +34,8 @@ pub const Device = struct {
     compute: *cuda.CudaCompute,
     // Long reverse paths can lose small cotangents when both operands
     // are narrowed before every projection. Keep storage independent of math.
-    projection_math: enum { storage, f32 } = .storage,
+    projection_math: enum { storage, f32, bf16 } = .storage,
+    vision_sdpa: bool = false,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
     adapter_forward: regions.Program(regions.DenseAdapter),
@@ -132,7 +134,18 @@ pub const Frame = struct {
         return f.own((try f.d.cb.reshape2d(x, r, c)) orelse return error.InvalidShape);
     }
     pub fn add(f: *Frame, x: CT, y: CT) !CT {
-        return f.own(try f.d.cb.add(x, y));
+        return f.publish(try f.own(try f.d.cb.add(x, y)));
+    }
+    fn narrow(f: *Frame) u32 {
+        return @intFromBool(f.d.projection_math == .bf16);
+    }
+    /// Only pass a newly computed frame-owned value. Never mutate a view
+    /// of a saved block input, a weight, or an optimizer tensor.
+    pub fn publish(f: *Frame, value: CT) !CT {
+        if (f.d.projection_math != .bf16 or try f.d.cb.tryRoundOwnedBf16F32(value)) return value;
+        const rounded = try f.own((try f.d.cb.tryRoundBf16F32(value)) orelse return error.UnsupportedOperation);
+        f.release(value);
+        return rounded;
     }
     pub fn scale(f: *Frame, x: CT, s: f32) !CT {
         return f.own((try f.d.cb.multiplyScalar(x, s)) orelse return error.UnsupportedOperation);
@@ -251,13 +264,13 @@ pub const Frame = struct {
         }
         if (bias) |b| {
             try check(b, n);
-            return f.own(try f.d.cb.linear(x, w, b, m, k, n));
+            return f.publish(try f.own(try f.d.cb.linear(x, w, b, m, k, n)));
         }
-        return f.own(try f.d.cb.linearNoBias(x, w, m, k, n));
+        return f.publish(try f.own(try f.d.cb.linearNoBias(x, w, m, k, n)));
     }
     pub fn inputGrad(f: *Frame, dy: CT, w: CT, m: usize, k: usize, n: usize) !CT {
         const weight = tensor(w);
-        if (weight.dtype == .f32) return f.dot(dy, w, m, n, k, false, false);
+        if (weight.dtype == .f32) return f.publish(try f.dot(dy, w, m, n, k, false, false));
         if (f.d.projection_math == .f32) {
             const wide = try f.wideWeight(w, n, k);
             defer f.release(wide);
@@ -281,9 +294,12 @@ pub const Frame = struct {
             },
             else => return error.UnsupportedTensorType,
         }
-        return out;
+        return f.publish(out);
     }
     pub fn norm(f: *Frame, x: CT, w: CT, b: ?CT, dy: ?CT, width: usize, eps: f32, offset: f32) !CT {
+        return f.normImpl(x, w, b, dy, width, eps, offset, false);
+    }
+    fn normImpl(f: *Frame, x: CT, w: CT, b: ?CT, dy: ?CT, width: usize, eps: f32, offset: f32, gated: bool) !CT {
         const n = count(x);
         try check(x, n);
         try check(w, width);
@@ -291,11 +307,14 @@ pub const Frame = struct {
         if (dy) |g| try check(g, n);
         if (n % width != 0) return error.InvalidShape;
         const out = try f.alloc(n / width, width);
-        try f.launch(.row_norm_f32_vjp, n / width, 256, .{ ptr(x), ptr(w), ptr(b), ptr(dy), ptr(out), try size(width), eps, offset });
+        try f.launch(.row_norm_f32_vjp, n / width, 256, .{ ptr(x), ptr(w), ptr(b), ptr(dy), ptr(out), try size(width), eps, offset, f.narrow(), if (gated) f.narrow() else @as(u32, 0) });
         return out;
     }
     pub const Activation = enum(u32) { silu, sigmoid, gelu_tanh, gelu };
     pub fn activate(f: *Frame, op: Activation, x: CT, y: ?CT, dy: ?CT) !struct { CT, ?CT } {
+        return f.activateImpl(op, x, y, dy, false);
+    }
+    fn activateImpl(f: *Frame, op: Activation, x: CT, y: ?CT, dy: ?CT, float_gate: bool) !struct { CT, ?CT } {
         const n = count(x);
         try check(x, n);
         if ((@backingInt(op) < 2) != (y != null)) return error.InvalidShape;
@@ -304,7 +323,7 @@ pub const Frame = struct {
         const rows: usize = @intCast(tensor(x).shape[0]);
         const out = try f.alloc(rows, n / rows);
         const other = if (dy != null and y != null) try f.alloc(rows, n / rows) else null;
-        try f.launch(.activation_product_f32_vjp, blocks(n), 256, .{ ptr(x), ptr(y), ptr(dy), ptr(out), ptr(other), try size(n), @backingInt(op) });
+        try f.launch(.activation_product_f32_vjp, blocks(n), 256, .{ ptr(x), ptr(y), ptr(dy), ptr(out), ptr(other), try size(n), @backingInt(op), f.narrow(), @as(u32, @intFromBool(float_gate)) });
         return .{ out, other };
     }
 
@@ -401,7 +420,7 @@ pub const Frame = struct {
         const big = p.n * p.heads * p.dim;
         try check(x, if (inverse) big else len);
         const out = try f.alloc(p.n, if (inverse) h * p.dim else p.heads * p.dim);
-        try f.launch(.rotary_grouped_heads_f32, blocks(len), 256, .{ ptr(x), ptr(out), ptr(p.pos), try size(p.n), try size(h), try size(p.heads / h), try size(p.dim), try size(rot), p.theta, p.height, p.width, @as(u32, @intFromBool(inverse)) });
+        try f.launch(.rotary_grouped_heads_f32, blocks(len), 256, .{ ptr(x), ptr(out), ptr(p.pos), try size(p.n), try size(h), try size(p.heads / h), try size(p.dim), try size(rot), p.theta, p.height, p.width, @as(u32, @intFromBool(inverse)), f.narrow() });
         return out;
     }
     pub const Heads = struct { q: CT, k: CT, v: CT, prob: CT };
@@ -457,7 +476,32 @@ pub const Frame = struct {
         const factor = 1 / @sqrt(@as(f32, @floatFromInt(p.dim)));
         try f.launch(.softmax_rows_scaled_f32_vjp, p.heads * p.n, 256, .{ ptr(x), ptr(prob), try size(p.n), factor });
     }
+    /// Frozen vision blocks need only the SDPA output. Avoid constructing
+    /// a quadratic probability tape unless the block is being reversed.
+    pub fn visionForward(f: *Frame, p: Attention, raw_q: CT, raw_k: CT, v: CT) !CT {
+        if (!f.d.vision_sdpa or p.height >= 0 or p.heads != p.kv or p.rotary != p.dim or p.dim % 4 != 0) return error.InvalidShape;
+        try check(p.pos, p.n * 2);
+        const q = try f.layout(p, raw_q, p.heads, p.rotary, false);
+        defer f.release(q);
+        const k = try f.layout(p, raw_k, p.heads, p.rotary, false);
+        defer f.release(k);
+        return f.visionContext(p, q, k, v);
+    }
+    fn visionContext(f: *Frame, p: Attention, head_q: CT, head_k: CT, v: CT) !CT {
+        const q = try f.layout(p, head_q, p.heads, 0, true);
+        defer f.release(q);
+        const k = try f.layout(p, head_k, p.heads, 0, true);
+        defer f.release(k);
+        return f.publish(try f.own(try f.d.cb.scaledDotProductAttentionQwen3VlVision(q, k, v, 1, p.n, p.heads, p.dim)));
+    }
     pub fn attend(f: *Frame, p: Attention, h: Heads) !CT {
+        // The vision dispatcher accepts token-major operands. Keep the
+        // head-major F32 softmax on the tape for the explicit adjoint.
+        if (f.d.vision_sdpa and p.height < 0 and p.kv == p.heads) {
+            const v = try f.layout(p, h.v, p.heads, 0, true);
+            defer f.release(v);
+            return f.visionContext(p, h.q, h.k, v);
+        }
         return f.layout(p, try f.batched(h.prob, h.v, p.heads, p.n, p.n, p.dim, false, false), p.heads, 0, true);
     }
     pub fn attentionGrad(f: *Frame, p: Attention, h: Heads, dy: CT) ![3]CT {
@@ -503,15 +547,18 @@ pub const Frame = struct {
         var db: CT = undefined;
         var dx: CT = undefined;
         for (plan.steps()) |step| switch (step.op) {
-            .depthwise_l2 => try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(null), keys, values }),
-            .delta_gates => try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh) }),
+            .depthwise_l2 => try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(null), keys, values, f.narrow() }),
+            .delta_gates => try f.launch(.delta_gates_f32, blocks(n * vh), 256, .{ ptr(p.a), ptr(p.b), ptr(p.log_a), ptr(p.bias), ptr(gates), values, try size(n * vh), f.narrow() }),
             .delta_scan => try f.launch(.delta128_innovation_f32, vh * 128, 32, .{ ptr(qkv), ptr(gates), ptr(core), ptr(residual), rows, keys, values }),
             .gated_rms, .gated_rms_vjp => {
-                const normed = try f.norm(core, p.w, null, null, 128, p.eps, 0);
-                const result = try f.activate(.silu, p.z, normed, dy);
+                // Delta accumulation and normalization reductions stay in
+                // F32. The recurrent gate has its own F32 SiLU boundary.
+                const published = try f.publish(core);
+                const normed = try f.normImpl(published, p.w, null, null, 128, p.eps, 0, true);
+                const result = try f.activateImpl(.silu, p.z, normed, dy, true);
                 if (step.op == .gated_rms) return .{ .output = result[0] };
                 dz = result[0];
-                dc = try f.norm(core, p.w, null, result[1].?, 128, p.eps, 0);
+                dc = try f.normImpl(published, p.w, null, result[1].?, 128, p.eps, 0, true);
             },
             .delta_scan_vjp => {
                 // One striped operation. Each key adjoint consumes its value
@@ -531,13 +578,13 @@ pub const Frame = struct {
                     try f.launch(.delta128_key_adjoint_f32, heads * 128, 128, .{ ptr(qkv), ptr(gates), ptr(dc), ptr(residual), ptr(ds), ptr(grad), ptr(dg), rows, keys, values, try size(start * group) });
                 }
             },
-            .delta_gates_vjp => try f.launch(.delta128_gate_adjoint_f32, n * vh, 128, .{ ptr(p.a), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(residual), ptr(dg), ptr(grad), ptr(da), ptr(db), keys, values }),
+            .delta_gates_vjp => try f.launch(.delta128_gate_adjoint_f32, n * vh, 128, .{ ptr(p.a), ptr(p.log_a), ptr(p.bias), ptr(gates), ptr(residual), ptr(dg), ptr(grad), ptr(da), ptr(db), keys, values, f.narrow() }),
             .depthwise_l2_vjp => {
-                try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values });
+                try f.launch(.causal_depthwise4_l2_f32_vjp, n * (2 * kh + vh), 128, .{ ptr(p.mixed), ptr(conv), ptr(qkv), ptr(grad), keys, values, f.narrow() });
                 try f.launch(.causal_depthwise4_f32_adjoint, blocks(n * width), 256, .{ ptr(grad), ptr(conv), ptr(dx), try size(width), try size(n * width) });
             },
             else => return error.InvalidTrainingGraph,
         };
-        return .{ .grad = .{ dx, dz, db, da } };
+        return .{ .grad = .{ try f.publish(dx), dz, db, da } };
     }
 };

@@ -300,6 +300,7 @@ def run(job, initial=None):
         job.get("target") != "vision"
         or job.get("method") != "lora"
         or job.get("vision_eval", "training") != "training"
+        or job.get("vision_precision", "default") != "default"
         or job.get("vision_cache_mib", 0)
         or not 0 <= job.get("teacher_weight", 0.5) <= 1
     ):

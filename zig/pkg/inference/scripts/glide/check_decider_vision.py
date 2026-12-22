@@ -27,6 +27,11 @@ from safetensors.torch import load_file
 
 from check_decider_publisher import match_precision, request
 from check_readout_training import cross_entropy, records, training_records
+from qualify_decider import check_vision_mode
+
+
+class GradientMismatch(ValueError):
+    """Valid finite tensors exceeded the per-tensor gradient limit."""
 
 
 def full_precision(model, job):
@@ -168,7 +173,7 @@ def compare(run, report, loss, gradients, *, index=1):
         flush=True,
     )
     if not relative or not all(error <= 0.05 for error in relative.values()):
-        raise ValueError("Vision gradient relative L2 exceeds 0.05")
+        raise GradientMismatch("Vision gradient relative L2 exceeds 0.05")
 
 
 def check(job, precision, trajectory=False):
@@ -176,6 +181,7 @@ def check(job, precision, trajectory=False):
 
     run = Path(job["output_dir"])
     report = json.loads((run / "report.json").read_text())
+    check_vision_mode(job, report)
     if (
         report.get("target") != "vision"
         or not report.get("joint")
@@ -207,6 +213,7 @@ def check(job, precision, trajectory=False):
     )
     scale = report["alpha"] / report["rank"]
     active = False
+    failures = []
     for index in range(1, 1 + (report["updates"] if trajectory else 1)):
         # At each step re-evaluate the publisher graph at exactly the
         # parameters under test, independently of optimizer drift.
@@ -223,7 +230,17 @@ def check(job, precision, trajectory=False):
             model, job, targets, step=index, bf16_pixels=precision == "fp32"
         )
         active = active or any(grad.count_nonzero() for grad in grads.values())
-        compare(run, report, loss, grads, index=index)
+        # Steps use independent snapshots. A numerical failure on one
+        # step need not hide later failures on different request shapes.
+        # Malformed captures and disconnected gradients still abort.
+        try:
+            compare(run, report, loss, grads, index=index)
+        except GradientMismatch:
+            failures.append(index)
+    if failures:
+        raise GradientMismatch(
+            f"Vision gradient relative L2 exceeds 0.05 at steps {failures}"
+        )
     if not active:
         raise ValueError(
             "No image gradients checked. Use --trajectory if the first batch is text-only."
@@ -242,7 +259,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--trajectory",
         action="store_true",
-        help="Check each update at its captured pre-step factors",
+        help="Check every update at its captured pre-step factors and report all steps over the limit",
     )
     args = parser.parse_args()
     check(json.loads(args.job.read_text()), args.precision, args.trajectory)

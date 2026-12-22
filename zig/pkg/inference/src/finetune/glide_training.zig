@@ -47,6 +47,8 @@ pub const Config = struct {
     vision_cache_mib: u32 = 0,
     /// Use the deployment forward for held-out Decider vision metrics only.
     vision_eval: enum { training, inference } = .training,
+    /// Opt in to BF16 projections and cotangents for joint vision LoRA.
+    vision_precision: enum { default, bf16 } = .default,
     rank: u32 = 8,
     alpha: f32 = 16,
     epochs: u32 = 3,
@@ -66,6 +68,12 @@ pub const Config = struct {
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidGlideTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidGlideAdapterConfig;
         if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.vision_precision == .bf16) {
+            if (self.target != .vision) return error.VisionSettingsRequireVisionTarget;
+            // The serving session uses FP16 decoder projections. Evaluating
+            // on this session would silently use the training weights instead.
+            if (self.vision_eval == .inference) return error.IncompatibleGlidePrecision;
+        }
         if (self.target == .vision) try @import("glide_vision.zig").validateModules(self.vision_modules);
         if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0 or self.vision_cache_mib != 0 or self.vision_eval != .training)) return error.VisionSettingsRequireVisionTarget;
     }
@@ -377,7 +385,10 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
     var local = cfg;
     local.batch_size = @intCast(cfg.batch_size / world.size);
-    var session = try factory.createGlideTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
+    var session = if (cfg.vision_precision == .bf16)
+        try factory.createDeciderBf16TrainingSession(a, cfg.model_dir)
+    else
+        try factory.createGlideTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
     defer session.close();
     const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
     var cb = try factory.getComputeBackend(session, a);
@@ -538,8 +549,13 @@ test "GLiDE CUDA rejects incompatible vision training settings before loading we
     cfg.target = .vision;
     cfg.method = .lora;
     try cfg.validate();
+    cfg.vision_precision = .bf16;
+    try std.testing.expectError(error.IncompatibleGlidePrecision, cfg.validate());
     cfg.vision_eval = .training;
+    try cfg.validate();
     cfg.target = .decision;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_precision = .default;
     cfg.vision_modules = &.{"attn.qkv"};
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
 }

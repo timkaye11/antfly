@@ -51,6 +51,11 @@ def prepare(args):
         raise ValueError("Vision adapters require lora and --images")
     if args.vision_eval is not None and not args.vision:
         raise ValueError("--vision-eval requires --vision")
+    if args.vision_precision is not None:
+        if not args.vision:
+            raise ValueError("--vision-precision requires --vision")
+        if args.vision_eval == "inference":
+            raise ValueError("BF16 training requires training evaluation")
     if args.epochs < 1:
         raise ValueError("Expected at least one epoch")
     joint = args.teacher is not None or args.images
@@ -107,6 +112,8 @@ def prepare(args):
     if args.vision:
         job["target"] = "vision"
         job["vision_eval"] = args.vision_eval or "training"
+        if args.vision_precision is not None:
+            job["vision_precision"] = args.vision_precision
     if args.feature_batch_rows is not None:
         job["feature_batch_rows"] = args.feature_batch_rows
     path = root / "job.json"
@@ -120,6 +127,16 @@ def check_vision_mode(job, report):
         "vision_eval", "training"
     ) != report.get("vision_eval", "training"):
         raise ValueError("Vision evaluation mode differs from job")
+    if job.get("target") == "vision":
+        bf16 = job.get("vision_precision", "default") == "bf16"
+        if bf16 != (report.get("projection_math") == "bf16") or (
+            bf16
+            and (
+                report.get("readout_dtype") != "bf16"
+                or report.get("trainer") == "publisher_torch_bf16"
+            )
+        ):
+            raise ValueError("Native vision precision differs from job")
 
 
 def expected_decisions(job, report):
@@ -505,6 +522,11 @@ if __name__ == "__main__":
     )
     setup.add_argument("--epochs", required=True, type=int)
     setup.add_argument("--vision-eval", choices=("training", "inference"))
+    setup.add_argument(
+        "--vision-precision",
+        choices=("bf16",),
+        help="Experimental native BF16 vision LoRA",
+    )
     setup.add_argument(
         "--feature-batch-rows", type=int, choices=range(1, 33), metavar="1..32"
     )

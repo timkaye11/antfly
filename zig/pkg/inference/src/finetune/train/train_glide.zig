@@ -54,6 +54,7 @@ fn help() void {
         \\Experimental Decider vision LoRA uses FP32 projection math. BF16 gradients can differ substantially.
         \\vision_cache_mib bounds extra Decider FP32 activations per GPU (default 0).
         \\vision_eval=inference uses the CUDA inference path for Decider validation (default training).
+        \\vision_precision=bf16 opts into experimental Decider vision LoRA with training evaluation.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
         \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
         \\merger.linear_fc1 and merger.linear_fc2.

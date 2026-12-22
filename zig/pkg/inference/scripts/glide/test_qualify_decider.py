@@ -38,7 +38,13 @@ class QualificationTest(unittest.TestCase):
         self.root = Path(home.name)
 
     def prepare(
-        self, teacher=None, rate=None, images=False, vision=False, vision_eval=None
+        self,
+        teacher=None,
+        rate=None,
+        images=False,
+        vision=False,
+        vision_eval=None,
+        vision_precision=None,
     ):
         args = Namespace(
             model=self.root,
@@ -47,6 +53,7 @@ class QualificationTest(unittest.TestCase):
             images=images,
             vision=vision,
             vision_eval=vision_eval,
+            vision_precision=vision_precision,
             feature_batch_rows=None,
             method="lora",
             epochs=2,
@@ -56,6 +63,30 @@ class QualificationTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             qual.prepare(args)
         return json.loads((args.output / "job.json").read_text())
+
+    def test_native_vision_precision(self):
+        with self.assertRaisesRegex(ValueError, "requires --vision"):
+            self.prepare(vision_precision="bf16")
+        with self.assertRaisesRegex(ValueError, "training evaluation"):
+            self.prepare(
+                images=True,
+                vision=True,
+                vision_precision="bf16",
+                vision_eval="inference",
+            )
+        job = self.prepare(images=True, vision=True, vision_precision="bf16")
+        self.assertEqual(job["vision_precision"], "bf16")
+        report = {"projection_math": "bf16", "readout_dtype": "bf16"}
+        qual.check_vision_mode(job, report)
+        for bad in (
+            dict(projection_math="f32"),
+            dict(readout_dtype="f32"),
+            dict(trainer="publisher_torch_bf16"),
+        ):
+            with self.assertRaisesRegex(ValueError, "precision differs"):
+                qual.check_vision_mode(job, report | bad)
+        with self.assertRaisesRegex(ValueError, "precision differs"):
+            qual.check_vision_mode(dict(job, vision_precision="default"), report)
 
     def test_inference_validation_requires_vision(self):
         with self.assertRaisesRegex(ValueError, "requires --vision"):
@@ -379,7 +410,7 @@ class QualificationTest(unittest.TestCase):
     def test_vision_gradient_check_rejects_reversed_direction(self):
         import torch
         from safetensors.torch import save_file
-        from check_decider_vision import compare
+        from check_decider_vision import GradientMismatch, compare
 
         target = "visual.blocks.23.mlp.linear_fc2.weight"
         grad = torch.ones(2, 3)
@@ -399,8 +430,11 @@ class QualificationTest(unittest.TestCase):
         report = {"step_nll": [0.5], "rank": 1, "alpha": 2}
         with contextlib.redirect_stdout(io.StringIO()):
             compare(self.root, report, 0.5, {target: grad})
-            with self.assertRaisesRegex(ValueError, "relative L2"):
+            with self.assertRaisesRegex(GradientMismatch, "relative L2"):
                 compare(self.root, report, 0.5, {target: -grad})
+            with self.assertRaisesRegex(ValueError, "exactly zero") as exc:
+                compare(self.root, report, 0.5, {target: torch.zeros_like(grad)})
+            self.assertNotIsInstance(exc.exception, GradientMismatch)
             tensors["grad." + target + ".lora_B"].neg_()
             save_file(tensors, self.root / "step-1.safetensors")
             with self.assertRaisesRegex(ValueError, "relative L2"):
