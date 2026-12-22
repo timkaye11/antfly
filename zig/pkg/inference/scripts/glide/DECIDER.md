@@ -873,6 +873,104 @@ host fell to 42 GiB, below the 53.69 GiB peak observed in the first
 series. Keep the default cache budget at zero. The Flash result supports
 trying 1 GiB on similar repeated-image workloads with enough headroom.
 
+### Held-out support and document routing on Flash
+
+The [per-class measurements](cuda-gb10-decider-field.json) compare the
+base model and the reloaded export on the same labeled examples. We used
+the CUDA teacher command in fresh processes for inference only. No teacher
+probabilities were used as training labels.
+
+| Task | Model | Correct | Fixed | Regressed | NLL | Multiclass Brier | Top-1 ECE |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Card requests | Base | 430/480 | | | 0.341 | 0.156 | 0.036 |
+| Card requests | Readout | 440/480 | 15 | 5 | 0.255 | 0.121 | 0.025 |
+| Card requests | Decoder LoRA | 430/480 | 8 | 8 | 0.322 | 0.151 | 0.021 |
+| Scanned pages | Base | 302/512 | | | 1.337 | 0.551 | 0.063 |
+| Scanned pages | Readout | 364/512 | 83 | 21 | 0.927 | 0.398 | 0.031 |
+| Scanned pages | Decoder LoRA | 364/512 | 77 | 15 | 1.005 | 0.416 | 0.036 |
+| Scanned pages | Vision LoRA, two epochs | 347/512 | 65 | 20 | 1.135 | 0.465 | 0.050 |
+
+Readout and decoder LoRA each gained 12.1 percentage points on documents.
+Inspect the errors before choosing an export. Base Flash identified 27/32
+forms, compared with 14 for readout and 21 for each LoRA method. Readout
+correctly classified 18 more emails. On card requests, nine of the ten
+net additional readout hits came from the order-physical-card intent.
+The two-sided exact McNemar p-values are below 1e-8 for the four-epoch
+document runs and 0.041 for card readout. These are exploratory comparisons
+without adjustment for multiple tests. The banking gain is tentative.
+
+All four readout and decoder exports preserved every development winner,
+including 24 predictions where the first two probabilities were within
+0.05 before export. The maximum absolute probability change was 0.00234
+or less. We kept the original checkpoint temperature. ECE uses ten
+equal-width bins of the top probability. Brier sums squared probability
+errors across classes and averages over examples.
+
+The original Flash executable from `14973dac7c` trained these models.
+Local and independent CPU replay with `--match-arithmetic` passed all
+400 readout and decoder LoRA updates. Readout gradients and weights
+matched exactly. The largest independent LoRA gradient and weight errors
+were 8.51e-6 and 1.08e-5. Replay uses captured native features.
+Repeating preparation, training and scoring for banking readout reproduced
+the saved weights and held-out predictions byte for byte.
+
+**Vision LoRA gained 8.8 percentage points** (paired p = 1.03e-6).
+The training process received SIGTERM after step 77. Before scoring,
+we selected the last complete epoch, step 64, and exported its A and B
+factors for the final vision block's `mlp.linear_fc2`. The run used a
+1024 MiB activation cache. CPU replay of the chain rule and AdamW for
+all 64 steps gave maximum gradient and weight differences of 2.63e-6
+and 7.46e-8 or less. The merged BF16 matrix exactly matched an independent
+PyTorch calculation. Fresh CUDA processes gave identical predictions on
+128 development pages, 93 correct. The interrupted run has no final FP32
+evaluation capture, so the training-to-serving reload check is unavailable.
+The shorter schedule limits comparisons with the four-epoch runs.
+
+#### Data and reproduction
+
+* [BANKING77](https://huggingface.co/datasets/PolyAI/banking77/blob/main/README.md)
+  by Casanueva et al., PolyAI (CC BY 4.0). The script selects 12 related
+  card intents, formats the label names as options and samples 24
+  training, eight development and 40 published test messages per intent.
+* [RVL-CDIP sample](https://huggingface.co/datasets/hf-tuner/rvl-cdip-document-classification)
+  from hf-tuner. Each of the 16 classes contributes 32 training, eight
+  development and 32 published test pages. The input is a grayscale scan
+  scaled to fit 256 × 320 pixels with white padding and no OCR text.
+
+These are balanced subsets of public data. Class frequencies, scan
+quality and error costs can differ from live workloads. Pretraining
+exposure is unknown. The script reserves the published test split first,
+deduplicates normalized text or rendered PNG bytes across splits and
+samples with seed 2211. It does not detect near duplicates. Four epochs
+at learning rate 0.0002 and batch size 16 give 72 banking or 128 document
+updates. Adapters use rank 4 and alpha 4.
+
+Run from `zig/pkg/inference` with an empty output directory for each
+command. Preparation used Python 3.12, PyArrow 21 and Pillow 13. Scoring
+uses the PyTorch and safetensors environment for the other reload checks.
+The optional download verifies the pinned Parquet hashes before publishing
+each cache entry. Omit it to use an existing fixture cache.
+
+```sh
+FIELD=scripts/glide/qualify_decider_field.py
+for task in banking documents; do
+  python3 "$FIELD" prepare "$task" "$R/$task" --download
+  for method in readout lora; do
+    python3 "$FIELD" run "$R/$task" "$FLASH" "$method" "$R/$task-$method" \
+      --trainer "$TRAIN" --merge "$MERGE"
+  done
+done
+python3 "$FIELD" run "$R/documents" "$FLASH" vision "$R/documents-vision" \
+  --epochs 2 --vision-eval inference --trainer "$TRAIN" --merge "$MERGE"
+```
+
+The runner writes the job, trajectory, teacher exports and `scores.json`.
+It exits with an error on reload drift even when test accuracy improved.
+For a new vision run the command above also checks pre-export scores
+using deployment precision. Omit `--vision-eval inference` to compare
+the FP32 training path to the reloaded model.
+Keep the downloaded data, input examples and individual predictions local.
+
 ### Remaining single-GPU training work
 
 1. Repeat the 27B mixed-image timings on an idle GPU before recommending

@@ -26,6 +26,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parents[2] / "testdata/finetune/glide"
@@ -336,6 +337,7 @@ def reload_metrics(job, scored):
     report = json.loads((run / "report.json").read_text())
     predictions = list(expected_decisions(job, report))
     losses, correct, flips, max_dprob = [], 0, 0, 0.0
+    close_rows = close_flips = 0
     for q, probs in teacher_decisions(job["eval_file"], scored):
         want = predictions[len(losses)]
         validate(want, q["options"])
@@ -343,7 +345,13 @@ def reload_metrics(job, scored):
             max_dprob, max(abs(p - w) for p, w in zip(probs, want, strict=True))
         )
         winner = max(range(len(probs)), key=probs.__getitem__)
-        flips += winner != max(range(len(want)), key=want.__getitem__)
+        changed = winner != max(range(len(want)), key=want.__getitem__)
+        flips += changed
+        if len(want) >= 2:
+            first, second = sorted(want, reverse=True)[:2]
+            if first - second <= 0.05:
+                close_rows += 1
+                close_flips += changed
         losses.append(-math.log(probs[q["target"]]))
         correct += winner == q["target"]
     nll = sum(losses) / len(losses)
@@ -362,6 +370,7 @@ def reload_metrics(job, scored):
         nll=nll,
         nll_error=diff,
         flips=flips,
+        margin_le_005=dict(rows=close_rows, flips=close_flips),
         max_dprob=max_dprob,
         passed=passed,
     )
@@ -374,13 +383,11 @@ def check_reload(job, scored):
         raise ValueError("Reloaded evaluation differs from training")
 
 
-def reload(args):
-    job = json.loads(args.job.read_text())
-    if not job["capture_trajectory"]:
-        raise ValueError("Reload validation requires a captured trajectory")
+@contextmanager
+def deployed_model(job, merge, directory):
+    """Keep the materialized checkpoint alive across fresh evaluator processes."""
     base, run = Path(job["model_dir"]), Path(job["output_dir"])
-    output = args.job.parent / "reload"
-    with tempfile.TemporaryDirectory(dir=args.job.parent) as temp:
+    with tempfile.TemporaryDirectory(dir=directory) as temp:
         model = Path(temp) / "model"
         if job["method"] == "readout":
             model.mkdir()
@@ -395,7 +402,16 @@ def reload(args):
                         shutil.copyfile(path, model / path.name)
             shutil.copyfile(run / "readout.safetensors", model / "readout.safetensors")
         else:
-            subprocess.run([args.merge, base, run, model], check=True)
+            subprocess.run([merge, base, run, model], check=True)
+        yield model
+
+
+def reload(args):
+    job = json.loads(args.job.read_text())
+    if not job["capture_trajectory"]:
+        raise ValueError("Reload validation requires a captured trajectory")
+    output = args.job.parent / "reload"
+    with deployed_model(job, args.merge, args.job.parent) as model:
         env = os.environ.copy()
         env.pop("ANTFLY_DECIDER_CUDA_NF4", None)
         subprocess.run(
