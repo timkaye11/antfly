@@ -324,3 +324,15 @@ extern "C" __global__ void delta128_gate_adjoint_f32(const float *a,const float 
     float x=total(dg[i*128+c])*g.x*(-expf(log_a[h]))*(v>20 ? 1.f : sigmoid(v));
     if(!c) { da[i]=narrow ? bf16(x) : x; db[i]=narrow ? bf16(b) : b; }
 }
+
+// tile-codegen:begin attention.hsd_bf16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+#include "../kernels/online_attention_bf16.cuh"
+extern "C" __global__ __launch_bounds__(128, 4) void antfly_sdpa_hsd_bf16_d256_m16n128(
+    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+    const __nv_bfloat16* v, unsigned rows) {
+    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::EfficientBF16, 256, false>;
+    static_assert(Tile::query_tile == 16 && Tile::key_tile == 128);
+    antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, 256>(
+        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, 0.0625f);
+}
+// tile-codegen:end attention.hsd_bf16 family

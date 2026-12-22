@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Autograd checks for the FP32 training kernels and BF16 decoder adjoints."""
+"""CUDA training checks against autograd and BF16 efficient attention."""
 
 import ctypes as C
 import re
@@ -216,6 +216,41 @@ def compare(name, actual, expected):
     print(name, (actual - expected).abs().max().item())
 
 
+def qualify_online_attention(launch):
+    # Retain the explicit mask. Omitting it selects a different probability
+    # schedule even when every key is valid.
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
+        for heads, n in ((1, 1), (4, 17), (16, 128), (24, 129), (4, 574)):
+            q, k, v = torch.randn(
+                3, 1, heads, n, 256, dtype=torch.bfloat16, device="cuda"
+            )
+            mask = torch.ones((1, 1, 1, n), device=q.device, dtype=torch.bool)
+            expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+            storage = torch.full(
+                (q.numel() + 32,), 71.0, device=q.device, dtype=q.dtype
+            )
+            actual = storage[16:-16].view_as(q)
+            launch(
+                "antfly_sdpa_hsd_bf16_d256_m16n128",
+                1,
+                128,
+                actual,
+                q,
+                k,
+                v,
+                n,
+                grid_y=(n + 15) // 16,
+                grid_z=heads,
+                shared=20864,
+            )
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            if not (storage[:16].eq(71).all() and storage[-16:].eq(71).all()):
+                raise AssertionError("Attention output guard changed")
+            print("BF16 efficient attention", heads, n, "exact")
+
+
 def qualify_mixer_order():
     # Mirror the independent projections in the publisher's forward order.
     # The Zig mixerInputGrad test checks native accumulation. Keep the Torch
@@ -338,7 +373,7 @@ def main():
     }
     check(driver.cuModuleLoadData(C.byref(module), ptx.encode()))
 
-    def launch(name, grid, threads, *values):
+    def launch(name, grid, threads, *values, grid_y=1, grid_z=1, shared=0):
         function = C.c_void_p()
         check(driver.cuModuleGetFunction(C.byref(function), module, name.encode()))
         args = [
@@ -359,7 +394,17 @@ def main():
         stream = C.c_void_p(torch.cuda.current_stream().cuda_stream)
         check(
             driver.cuLaunchKernel(
-                function, grid, 1, 1, threads, 1, 1, 0, stream, params, None
+                function,
+                grid,
+                grid_y,
+                grid_z,
+                threads,
+                1,
+                1,
+                shared,
+                stream,
+                params,
+                None,
             )
         )
 
@@ -372,6 +417,7 @@ def main():
             qualify_rotary(launch, False, 256, group)
         qualify_pointwise(launch)
         qualify_mixer_order()
+        qualify_online_attention(launch)
     finally:
         check(driver.cuModuleUnload(module))
 

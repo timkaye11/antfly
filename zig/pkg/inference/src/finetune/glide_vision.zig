@@ -173,11 +173,11 @@ const DecoderLayer = struct {
         const v = try l.mixerInput(2, x, vw, kd, dy != null);
         const s = c.mrope_section;
         const p = Frame.Attention{ .n = n, .heads = heads, .kv = kv, .dim = d, .rotary = 2 * (s[0] + s[1] + s[2]), .theta = c.rope_theta, .height = @intCast(s[1]), .width = @intCast(s[2]), .pos = l.pos };
-        const a = try f.attention(p, try l.rms(q, qnw, null, d), try l.rms(k, knw, null, d), v);
-        const mix = try f.attend(p, a);
+        const attention = try f.selfAttention(p, try l.rms(q, qnw, null, d), try l.rms(k, knw, null, d), v, dy != null);
+        const mix = attention.output;
         const dg, const dm = try f.activate(.sigmoid, gate, mix, if (dy) |g| try f.inputGrad(g, ow, n, qd, h) else null);
         if (dy == null) return f.project(dg, ow, null, n, qd, h);
-        const dq, const dk, const dv = try f.attentionGrad(p, a, dm.?);
+        const dq, const dk, const dv = try f.attentionGrad(p, attention.tape.?, dm.?);
         const joined = try concat(f, try l.rms(q, qnw, dq, d), try f.reshape(dg, n * heads, d), n * heads, d, d);
         return mixerInputGrad(f, n, h, 3, .{
             try f.reshape(joined, n, 2 * qd),
@@ -887,6 +887,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer d.deinit();
     if (head.config.joint) d.projection_math = if (bf16) .bf16 else .f32;
     d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
+    if (platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION")) d.enableOnlineAttention(c.headDim());
     d.vision_sdpa = bf16 and d.compute.glide.gb10_vision_attention and d.compute.glide.bf16_vision_hd64 and
         c.vision_hidden_size / c.vision_num_attention_heads == 64;
     try d.compute.enableResidentTrainingMath();
@@ -992,6 +993,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .projection_math = d.projection_math,
         .vision_byte_welford = d.compute.glide.vision_byte_welford,
         .decoder_autograd_order = d.decoder_autograd_order,
+        .online_bf16_attention = d.online_bf16_attention,
         .vision_cache_mib = cfg.vision_cache_mib,
         .vision_cache_peak_bytes = cache.peak_bytes,
         .vision_prefix_hits = cache.prefix_hits,
@@ -1108,6 +1110,70 @@ fn inner(f: *Frame, x: CT, y: CT) !f64 {
     var sum: f64 = 0;
     for (xs, ys) |u, v| sum += @as(f64, u) * v;
     return sum;
+}
+
+test "GLiDE CUDA online BF16 attention matches masked SDPA on grouped heads and a partial key tile" {
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    const dim = 256;
+    const n = 129;
+    const heads = 4;
+    const kv = 2;
+    d.projection_math = .f32;
+    d.enableOnlineAttention(dim);
+    try std.testing.expect(!d.online_bf16_attention);
+    d.projection_math = .bf16;
+    d.enableOnlineAttention(64);
+    try std.testing.expect(!d.online_bf16_attention);
+    d.enableOnlineAttention(dim);
+    try std.testing.expect(d.online_bf16_attention);
+
+    var f = Frame{ .d = &d };
+    defer f.deinit();
+    const data = try a.alloc(f32, n * heads * dim);
+    defer a.free(data);
+    @memset(data, 0);
+    for (0..n) |row| {
+        for (0..heads) |h| {
+            const x: f32 = @floatFromInt(h + 1);
+            data[(row * heads + h) * dim] = if (row == n - 1) -x else x;
+        }
+    }
+    const q = try upload(&f, data, n, heads * dim);
+    const narrow = data[0 .. n * kv * dim];
+    @memset(narrow, 0);
+    for (0..kv) |h| {
+        narrow[h * dim] = 1;
+        narrow[((n - 1) * kv + h) * dim] = 19;
+    }
+    const k = try upload(&f, narrow, n, kv * dim);
+    for (0..kv) |h| {
+        narrow[h * dim] = 3;
+        narrow[((n - 1) * kv + h) * dim] = if (h == 0) -1 else 3;
+    }
+    const v = try upload(&f, narrow, n, kv * dim);
+    const p = Frame.Attention{ .n = n, .heads = heads, .kv = kv, .dim = dim, .rotary = 0, .theta = 10000, .height = 0, .width = 0, .pos = try positions(&f, &@as([n * 3]u32, @splat(0))) };
+    // PyTorch efficient SDPA, all keys visible. A normalized F32 P×V
+    // rounds the first head of the final row to 0.0196533203125 instead.
+    const first = [_]f32{ -0.00064849853515625, -0.052978515625, 0.66796875, 1.4375 };
+    const last = [_]f32{ 0.01953125, 0.02001953125, 0.0201416015625, 0.0184326171875 };
+    for ([_]bool{ false, true }) |save| {
+        const result = try f.selfAttention(p, q, k, v, save);
+        try std.testing.expectEqual(save, result.tape != null);
+        const out = try cb.toFloat32(result.output, a);
+        defer a.free(out);
+        for (0..n) |row| {
+            for (0..heads) |h| {
+                const start = (row * heads + h) * dim;
+                try std.testing.expectEqual(if (row == n - 1) last[h] else first[h], out[start]);
+                for (out[start + 1 .. start + dim]) |x| try std.testing.expectEqual(@as(f32, 0), x);
+            }
+        }
+    }
 }
 
 test "GLiDE CUDA decoder accumulates BF16 mixer branches in autograd order" {

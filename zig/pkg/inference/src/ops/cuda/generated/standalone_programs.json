@@ -889,9 +889,10 @@
   {
     "family": "bidirectional_delta_training",
     "file": "bidirectional_delta_training.ptx",
-    "entry": "row_norm_f32_vjp",
+    "entry": "antfly_sdpa_hsd_bf16_d256_m16n128",
     "producer": "bidirectional_delta_training.cu",
     "exports": [
+      "antfly_sdpa_hsd_bf16_d256_m16n128",
       "row_norm_f32_vjp",
       "activation_product_f32_vjp",
       "add_low_rank_bf16",

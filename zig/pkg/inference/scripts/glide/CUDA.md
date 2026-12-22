@@ -1109,7 +1109,23 @@ four recurrent projections against PyTorch autograd. The CUDA suite tests
 the native input gradients on cancelling branches at BF16 and FP32
 rounding boundaries.
 
-The kernel checks compare the shipped PTX to FP32 autograd. On GB10 the
+For noncausal full attention, the shared online BF16 tile lives in
+`src/ops/cuda/kernels/online_attention_bf16.cuh`. The training specialization
+in `src/tile/families/native/attention_programs.zig` takes contiguous
+`[head, row, channel]` data after rotary layout and KV expansion. Each
+head becomes a single-head sequence in the existing BSHD kernel. The
+Zig standalone catalog supplies the same dimensions to codegen and the
+host launch. The efficient schedule uses 16 query rows and 128 keys,
+K8 products, post-dot scaling by 1/16 and unnormalized BF16 weights for
+the value product. The denominator stays FP32 across tiles.
+
+Run `zig build tile-kernel-codegen -- --write` before regenerating
+`bidirectional_delta_training` with `scripts/regen_cuda_standalone.py`.
+The Python check forces PyTorch efficient SDPA with an explicit all-valid
+mask. It checks exact outputs and guard elements at lengths 1, 17, 128,
+129 and 574. Omitting the mask can select a different attention schedule.
+
+The gated delta checks compare the shipped PTX to FP32 autograd. On GB10 the
 maximum absolute difference across the gated delta output and gradients for
 the mixed projection, gate and two scalar projections was 3.58e-7 at 131
 tokens, 16 key heads and 48 value heads. The check also covers one token,

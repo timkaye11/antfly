@@ -405,7 +405,18 @@ pub const block_scaled_weight_decode_entries = .{
 };
 pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
 
+/// Contiguous [head, row, channel] operands. Each expanded head is
+/// an independent sequence in the shared online BF16 attention program.
+pub const Bf16HeadMajorAttention = struct {
+    pub const entry = "antfly_sdpa_hsd_bf16_d256_m16n128";
+    pub const dim = 256;
+    pub const query_tile = 16;
+    pub const key_tile = 128;
+    pub const threads = 128;
+};
+
 pub const bidirectional_delta_training_entries = .{
+    .sdpa_hsd_bf16 = Bf16HeadMajorAttention.entry,
     .row_norm_f32_vjp = "row_norm_f32_vjp",
     .activation_product_f32_vjp = "activation_product_f32_vjp",
     .add_low_rank_bf16 = "add_low_rank_bf16",

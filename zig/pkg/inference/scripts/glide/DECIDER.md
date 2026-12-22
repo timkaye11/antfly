@@ -834,7 +834,7 @@ For 27B the revised errors were 43.14% on two pages and 71.52% on OCR.
 These controlled replays help locate divergence. Only the independent
 publisher trajectory counts toward the 5% qualification limit.
 
-Full attention is the next place to check forward precision. With identical
+The initial forward control pointed to full attention. With identical
 block inputs, substituting explicit FP32 attention for PyTorch SDPA reduced
 mean local output error on the two-page request from 0.218% to 0.094% on
 Flash and from 0.133% to 0.073% on 27B. This changes the reference and
@@ -859,6 +859,64 @@ The final trainer reproduced all 55 tensor files and every step loss
 from these three jobs with the switch unset and set, plus Flash FP32
 with the switch set. Peak allocations were identical between the two
 orders in the final build.
+
+##### Decoder full attention
+
+Set `ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION=1` for a diagnostic
+`vision_precision=bf16` run with 256-channel decoder heads. Check
+`online_bf16_attention` in the training report. Leave the switch unset
+for existing jobs. Keep the vision backend fixed and the separate
+gradient-order and byte-normalization switches unset for this comparison.
+
+The [shared Zig-generated attention path](CUDA.md) scales each completed
+dot product and rounds the unnormalized softmax weights to BF16 before
+multiplying by V. It skips the quadratic probability matrix during
+forward-only execution. Backward replay recomputes the same online
+context for the gate and uses the original FP32 probabilities for the
+explicit attention gradients.
+
+In the [GB10 forward checks](cuda-gb10-decider-online-attention.json),
+we supplied identical Q, K and V to the generated tile and PyTorch
+efficient SDPA with an explicit all-valid mask. We tested every full
+attention layer on two RVL-CDIP pages and one OCR request. All 66,060,288
+BF16 output values matched. An FP32 attention control rounded at the
+output differed in 11,342,043 values. This comparison isolates attention
+from the projections and rotary transform.
+
+We then ran each complete native full-attention block twice from the
+same saved native input. Only the attention implementation changed.
+Against the corresponding Torch block at that input, relative L2 error
+fell in all 48 comparisons, including the output projection, residuals
+and MLP. These local means exclude accumulated differences between blocks.
+
+| Request | Blocks | Default mean | Online mean |
+| --- | ---: | ---: | ---: |
+| Flash, two pages | 8 | 0.2179% | 0.0970% |
+| Flash, OCR | 8 | 0.2345% | 0.1055% |
+| 27B, two pages | 16 | 0.1331% | 0.0760% |
+| 27B, OCR | 16 | 0.1286% | 0.0743% |
+
+**The online path fails the 5% gradient gate.** The table reports the
+maximum relative L2 error across the dense vision gradient and both
+LoRA factors, evaluated at each trajectory's native pre-update weights.
+On 27B step six, the cosine similarity of the LoRA A gradient to the
+publisher was −0.9874. Keep this mode out of production training.
+
+| Fixture | Failed steps | Default worst | Online worst | Online peak GiB |
+| --- | --- | ---: | ---: | ---: |
+| Flash OCR | 1, 3, 4, 6 | 58.95% | 87.83% | 11.08 |
+| Flash split request, 40% teacher | 1, 2 | 16.85% | 18.52% | 8.99 |
+| 27B OCR | 1, 3, 4, 6 | 229.22% | 413.38% | 53.66 |
+
+The independent 27B reference used pinned transfers and recomputed
+decoder blocks during backward to limit memory. Both OCR runs kept
+exactly zero vision gradients on the text-only steps. CPU replay of the
+captured dense gradients reproduced the factors' gradients and AdamW
+weights within 7.46e-9 across all 14 updates. Merge and fresh reload
+preserved all six held-out decisions. Maximum absolute probability
+drift was below 6.10e-5. With the switch unset, the Flash BF16 jobs
+reproduced every baseline tensor and step loss. Flash FP32 did the
+same with the switch set.
 
 #### Publisher BF16 vision training
 

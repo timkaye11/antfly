@@ -23,6 +23,7 @@ const ops = @import("../ops.zig");
 const cuda = @import("cuda_compute.zig");
 const embedded = @import("embedded_module.zig");
 const catalog = @import("../../tile/cuda_standalone.zig");
+const OnlineAttention = catalog.Bf16HeadMajorAttention;
 const CT = ops.CT;
 const tensor = cuda.tensorFromCt;
 const Program = embedded.EmbeddedModule(struct {
@@ -36,6 +37,7 @@ pub const Device = struct {
     // are narrowed before every projection. Keep storage independent of math.
     projection_math: enum { storage, f32, bf16 } = .storage,
     decoder_autograd_order: bool = false,
+    online_bf16_attention: bool = false,
     vision_sdpa: bool = false,
     program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
@@ -49,6 +51,10 @@ pub const Device = struct {
     heads_backward: regions.Program(regions.Heads),
     delta_forward: regions.Program(regions.Delta),
     delta_backward: regions.Program(regions.Delta),
+
+    pub fn enableOnlineAttention(d: *Device, dim: usize) void {
+        d.online_bf16_attention = d.projection_math == .bf16 and dim == OnlineAttention.dim;
+    }
 
     pub fn init(cb: *ops.ComputeBackend) !Device {
         if (!cb.isDirect(.cuda)) return error.ExpectedCudaBackend;
@@ -441,10 +447,66 @@ pub const Frame = struct {
         return out;
     }
     pub const Heads = struct { q: CT, k: CT, v: CT, prob: CT };
+    pub const Context = struct { output: CT, tape: ?Heads };
+
+    /// Full, unmasked attention. Rotary layout already expands grouped K/V to
+    /// contiguous [head, row, channel]. Only the explicit VJP needs the F32
+    /// probability matrix. Use the same online context for replay and forward.
+    pub fn selfAttention(f: *Frame, p: Attention, q: CT, k: CT, v: CT, save: bool) !Context {
+        const online = f.d.online_bf16_attention and f.d.projection_math == .bf16 and
+            p.height >= 0 and p.dim == OnlineAttention.dim;
+        if (online and !save) {
+            try validateAttention(p);
+            const hq = try f.layout(p, q, p.heads, p.rotary, false);
+            defer f.release(hq);
+            const hk = try f.layout(p, k, p.kv, p.rotary, false);
+            defer f.release(hk);
+            const hv = try f.layout(p, v, p.kv, 0, false);
+            defer f.release(hv);
+            return .{ .output = try f.onlineContext(p, hq, hk, hv), .tape = null };
+        }
+        const h = try f.attention(p, q, k, v);
+        return .{
+            .output = if (online) try f.onlineContext(p, h.q, h.k, h.v) else try f.attend(p, h),
+            .tape = if (save) h else null,
+        };
+    }
+
+    fn onlineContext(f: *Frame, p: Attention, q: CT, k: CT, v: CT) !CT {
+        const c = f.d.compute;
+        const rows = try size(p.n);
+        const heads = try size(p.heads);
+        const tiles = (rows + OnlineAttention.query_tile - 1) / OnlineAttention.query_tile;
+        if (heads > 65535 or tiles > 65535) return error.InvalidShape;
+        const elements = std.math.mul(usize, p.n * p.heads, OnlineAttention.dim) catch return error.InvalidShape;
+        const bytes = elements * @sizeOf(u16);
+        // Pack Q/K/V and output in one frame-owned allocation. The F32
+        // carriers already contain BF16 values, including the rotary pairs.
+        const storage = try f.alloc(elements, 2);
+        defer f.release(storage);
+        const buf = tensor(storage).buffer;
+        for ([_]CT{ q, k, v }, 0..) |src, i| {
+            try check(src, elements);
+            try c.kernels.launchF32ToBf16(&c.ctx, try buf.borrowRange(i * bytes, bytes), tensor(src).buffer, elements);
+        }
+        const dst = try buf.borrowRange(3 * bytes, bytes);
+        var values = .{ dst.ptr, buf.ptr, buf.ptr + bytes, buf.ptr + 2 * bytes, rows };
+        var args = @import("launch_abi.zig").fields(&values);
+        const shared = try @import("encoder_multimodal.zig").attentionSharedMemoryBytes(.efficient_bf16, OnlineAttention.dim);
+        try c.ctx.launchKernel(f.d.program.function(.sdpa_hsd_bf16), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
+        c.ctx.noteKernelLaunch();
+        const context = try f.alloc(p.n, p.heads * p.dim);
+        defer f.release(context);
+        try c.scalar_clamp_kernel.widen16Bit(&c.ctx, dst.ptr, ptr(context), elements, true);
+        return f.layout(p, context, p.heads, 0, true);
+    }
+
+    fn validateAttention(p: Attention) !void {
+        if (p.heads == 0 or p.kv == 0 or p.heads % p.kv != 0 or p.rotary > p.dim or p.rotary % 4 != 0) return error.InvalidShape;
+        try check(p.pos, p.n * (if (p.height < 0) @as(usize, 2) else 3));
+    }
     pub fn attention(f: *Frame, p: Attention, q: CT, k: CT, v: CT) !Heads {
-        const n = p.n;
-        if (p.kv == 0 or p.heads % p.kv != 0 or p.rotary > p.dim or p.rotary % 4 != 0) return error.InvalidShape;
-        try check(p.pos, n * (if (p.height < 0) @as(usize, 2) else 3));
+        try validateAttention(p);
         var reg = HeadRegisters.initUndefined();
         reg.set(.raw_q, q);
         reg.set(.raw_k, k);

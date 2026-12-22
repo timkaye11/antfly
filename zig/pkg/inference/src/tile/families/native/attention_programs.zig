@@ -121,3 +121,29 @@ pub const cuda_vision_online = struct {
         "#else\n" ++ cuda_tensor_online.source_0 ++ "#endif\n";
     pub const source_1 = cuda_tensor_online.source_1;
 };
+
+/// Supply the same physical dimensions to the launch and the generated
+/// specialization. Scaling applies to the completed dot before online softmax.
+pub const cuda_hsd_bf16 = struct {
+    const plan = @import("../../cuda_standalone.zig").Bf16HeadMajorAttention;
+    const fmt = @import("std").fmt.comptimePrint;
+    pub const source_0 = program.render(
+        \\#include "../kernels/online_attention_bf16.cuh"
+        \\extern "C" __global__ __launch_bounds__({{threads}}, 4) void {{entry}}(
+        \\    __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
+        \\    const __nv_bfloat16* v, unsigned rows) {
+        \\    using Tile = AntflyAttentionTileTraits<AntflyAttentionSchedule::EfficientBF16, {{dim}}, false>;
+        \\    static_assert(Tile::query_tile == {{m}} && Tile::key_tile == {{n}});
+        \\    antfly_attention_block_bf16<AntflyAttentionSchedule::EfficientBF16, {{dim}}>(
+        \\        out, q, k, v, nullptr, gridDim.z, rows, rows, 1, 1, 0, nullptr, nullptr, 1, 0, {{scale}});
+        \\}
+        \\
+    , .{
+        .entry = plan.entry,
+        .threads = fmt("{d}", .{plan.threads}),
+        .dim = fmt("{d}", .{plan.dim}),
+        .m = fmt("{d}", .{plan.query_tile}),
+        .n = fmt("{d}", .{plan.key_tile}),
+        .scale = fmt("{d}f", .{1.0 / @sqrt(@as(f32, plan.dim))}),
+    });
+};
