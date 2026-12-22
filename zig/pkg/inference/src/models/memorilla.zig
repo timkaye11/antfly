@@ -425,8 +425,7 @@ test "memorilla execution contract admits per-token pooling only for research bu
     }
 }
 
-/// Minimal synthetic bundle (`scripts/memorilla/test_exporter.py` CONFIG:
-/// embedding_dim 8, output_dim 12, num_heads 2, 16 memories, two layers).
+/// Small in-memory bundle for exercising the native loader.
 const TinyBundle = struct {
     const dim: usize = 8;
     const out_dim: usize = 12;

@@ -389,11 +389,6 @@ from .doc_id_query import DocIdQuery
 from .document_artifact_child_range import DocumentArtifactChildRange
 from .document_artifact_manifest import DocumentArtifactManifest
 from .document_artifact_manifest_list import DocumentArtifactManifestList
-from .document_artifact_manifest_resolution import DocumentArtifactManifestResolution
-from .document_artifact_manifest_resolution_entities_item import DocumentArtifactManifestResolutionEntitiesItem
-from .document_artifact_manifest_resolution_entities_item_doc_ref import (
-    DocumentArtifactManifestResolutionEntitiesItemDocRef,
-)
 from .document_artifact_publication_failed_error import DocumentArtifactPublicationFailedError
 from .document_artifact_publication_failed_error_code import DocumentArtifactPublicationFailedErrorCode
 from .document_artifact_publication_failed_error_error import DocumentArtifactPublicationFailedErrorError
@@ -1250,20 +1245,6 @@ from .inference_kv_cache_policy_mode import InferenceKvCachePolicyMode
 from .inference_kv_cache_policy_version import InferenceKvCachePolicyVersion
 from .inference_media_content_part import InferenceMediaContentPart
 from .inference_media_content_part_type import InferenceMediaContentPartType
-from .inference_memorilla_generate_request import InferenceMemorillaGenerateRequest
-from .inference_memorilla_generate_request_context_mode import InferenceMemorillaGenerateRequestContextMode
-from .inference_memorilla_generate_request_read_mode import InferenceMemorillaGenerateRequestReadMode
-from .inference_memorilla_generate_response import InferenceMemorillaGenerateResponse
-from .inference_memorilla_generate_response_answer_guard import InferenceMemorillaGenerateResponseAnswerGuard
-from .inference_memorilla_generate_response_answer_path import InferenceMemorillaGenerateResponseAnswerPath
-from .inference_memorilla_generate_response_context_source import InferenceMemorillaGenerateResponseContextSource
-from .inference_memorilla_generate_response_finish_reason import InferenceMemorillaGenerateResponseFinishReason
-from .inference_memorilla_generate_response_memory_tokens import InferenceMemorillaGenerateResponseMemoryTokens
-from .inference_memorilla_generate_response_record_gate import InferenceMemorillaGenerateResponseRecordGate
-from .inference_memorilla_generate_response_source_alignment import InferenceMemorillaGenerateResponseSourceAlignment
-from .inference_memorilla_generate_response_verification_status import (
-    InferenceMemorillaGenerateResponseVerificationStatus,
-)
 from .inference_memory_config import InferenceMemoryConfig
 from .inference_model_backend import InferenceModelBackend
 from .inference_model_info import InferenceModelInfo
@@ -1474,31 +1455,6 @@ from .media_content_part_type import MediaContentPartType
 from .media_output_config import MediaOutputConfig
 from .media_output_coverage_counts import MediaOutputCoverageCounts
 from .media_output_coverage_values import MediaOutputCoverageValues
-from .memorilla_citation import MemorillaCitation
-from .memorilla_citation_match import MemorillaCitationMatch
-from .memorilla_diagnostic_region import MemorillaDiagnosticRegion
-from .memorilla_diagnostic_timings import MemorillaDiagnosticTimings
-from .memorilla_diagnostic_window import MemorillaDiagnosticWindow
-from .memorilla_diagnostics import MemorillaDiagnostics
-from .memorilla_diagnostics_gate_policy import MemorillaDiagnosticsGatePolicy
-from .memorilla_diagnostics_read_mode import MemorillaDiagnosticsReadMode
-from .memorilla_diagnostics_read_pass import MemorillaDiagnosticsReadPass
-from .memorilla_generate_request import MemorillaGenerateRequest
-from .memorilla_generate_request_context_mode import MemorillaGenerateRequestContextMode
-from .memorilla_generate_request_read_mode import MemorillaGenerateRequestReadMode
-from .memorilla_generate_response import MemorillaGenerateResponse
-from .memorilla_generate_response_answer_guard import MemorillaGenerateResponseAnswerGuard
-from .memorilla_generate_response_answer_path import MemorillaGenerateResponseAnswerPath
-from .memorilla_generate_response_context_source import MemorillaGenerateResponseContextSource
-from .memorilla_generate_response_finish_reason import MemorillaGenerateResponseFinishReason
-from .memorilla_generate_response_memory_tokens import MemorillaGenerateResponseMemoryTokens
-from .memorilla_generate_response_record_gate import MemorillaGenerateResponseRecordGate
-from .memorilla_generate_response_source_alignment import MemorillaGenerateResponseSourceAlignment
-from .memorilla_generate_response_verification_status import MemorillaGenerateResponseVerificationStatus
-from .memorilla_generate_usage import MemorillaGenerateUsage
-from .memorilla_profile_config import MemorillaProfileConfig
-from .memorilla_profile_config_reader_kind import MemorillaProfileConfigReaderKind
-from .memorilla_runtime_config import MemorillaRuntimeConfig
 from .memory_access import MemoryAccess
 from .memory_assertion import MemoryAssertion
 from .memory_assertion_embedding_model_type_0 import MemoryAssertionEmbeddingModelType0
@@ -3359,9 +3315,6 @@ __all__ = (
     "DocumentArtifactChildRange",
     "DocumentArtifactManifest",
     "DocumentArtifactManifestList",
-    "DocumentArtifactManifestResolution",
-    "DocumentArtifactManifestResolutionEntitiesItem",
-    "DocumentArtifactManifestResolutionEntitiesItemDocRef",
     "DocumentArtifactPublicationFailedError",
     "DocumentArtifactPublicationFailedErrorCode",
     "DocumentArtifactPublicationFailedErrorError",
@@ -4210,18 +4163,6 @@ __all__ = (
     "InferenceKvCachePolicyVersion",
     "InferenceMediaContentPart",
     "InferenceMediaContentPartType",
-    "InferenceMemorillaGenerateRequest",
-    "InferenceMemorillaGenerateRequestContextMode",
-    "InferenceMemorillaGenerateRequestReadMode",
-    "InferenceMemorillaGenerateResponse",
-    "InferenceMemorillaGenerateResponseAnswerGuard",
-    "InferenceMemorillaGenerateResponseAnswerPath",
-    "InferenceMemorillaGenerateResponseContextSource",
-    "InferenceMemorillaGenerateResponseFinishReason",
-    "InferenceMemorillaGenerateResponseMemoryTokens",
-    "InferenceMemorillaGenerateResponseRecordGate",
-    "InferenceMemorillaGenerateResponseSourceAlignment",
-    "InferenceMemorillaGenerateResponseVerificationStatus",
     "InferenceMemoryConfig",
     "InferenceModelBackend",
     "InferenceModelInfo",
@@ -4432,31 +4373,6 @@ __all__ = (
     "MediaOutputConfig",
     "MediaOutputCoverageCounts",
     "MediaOutputCoverageValues",
-    "MemorillaCitation",
-    "MemorillaCitationMatch",
-    "MemorillaDiagnosticRegion",
-    "MemorillaDiagnostics",
-    "MemorillaDiagnosticsGatePolicy",
-    "MemorillaDiagnosticsReadMode",
-    "MemorillaDiagnosticsReadPass",
-    "MemorillaDiagnosticTimings",
-    "MemorillaDiagnosticWindow",
-    "MemorillaGenerateRequest",
-    "MemorillaGenerateRequestContextMode",
-    "MemorillaGenerateRequestReadMode",
-    "MemorillaGenerateResponse",
-    "MemorillaGenerateResponseAnswerGuard",
-    "MemorillaGenerateResponseAnswerPath",
-    "MemorillaGenerateResponseContextSource",
-    "MemorillaGenerateResponseFinishReason",
-    "MemorillaGenerateResponseMemoryTokens",
-    "MemorillaGenerateResponseRecordGate",
-    "MemorillaGenerateResponseSourceAlignment",
-    "MemorillaGenerateResponseVerificationStatus",
-    "MemorillaGenerateUsage",
-    "MemorillaProfileConfig",
-    "MemorillaProfileConfigReaderKind",
-    "MemorillaRuntimeConfig",
     "MemoryAccess",
     "MemoryAssertion",
     "MemoryAssertionEmbeddingModelType0",

@@ -40,10 +40,10 @@ the generator. The span head uses the F32 schedule with all keys visible.
 Causal research prefill can also use BF16 tensor cores. Both schedules write
 zeros for queries that precede the first key, including fully masked tiles.
 
-From `zig/pkg/inference`, run `scripts/build_memorilla_tiled_prefill.sh` to
-regenerate the CUDA source and embedded PTX. Verify both outputs with
-`zig build tile-kernel-codegen` and
-`python3 scripts/regen_cuda_standalone.py --family memorilla`.
+From `zig/pkg/inference`, regenerate the CUDA source and embedded PTX with
+`zig build tile-kernel-codegen -- --write` followed by
+`python3 scripts/regen_cuda_standalone.py --family memorilla --write`.
+Omit the write flags to verify both outputs.
 
 ## Shared operation contracts
 

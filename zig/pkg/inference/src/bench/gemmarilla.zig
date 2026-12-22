@@ -17,8 +17,7 @@
 //! With a Gemma decoder and a framed prompt, emit greedy token IDs instead.
 const std = @import("std");
 const internal = @import("inference_internal");
-const api = internal.server.gemmarilla_service;
-const Serving = union(enum) { single, jsonl, http: u16 };
+const Serving = enum { single, jsonl };
 const copy = internal.pipelines.gemmarilla_span;
 const module = internal.pipelines.gemmarilla;
 const native = internal.native_compute.native;
@@ -37,22 +36,11 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, weights, "--serve")) {
             if (serve != .single) return error.InvalidArgument;
             serve = .jsonl;
-        } else if (std.mem.eql(u8, weights, "--http")) {
-            if (serve != .single) return error.InvalidArgument;
-            const port = try std.fmt.parseInt(u16, args.next() orelse return error.MissingPort, 10);
-            if (port == 0) return error.InvalidArgument;
-            serve = .{ .http = port };
         } else break;
         weights = args.next() orelse return error.MissingWeights;
     }
     const input = args.next() orelse return error.MissingVectors;
     const option = args.next();
-    if (std.mem.eql(u8, weights, "--rag")) {
-        const prompts = option orelse return error.MissingPromptFile;
-        const task = args.next() orelse return error.MissingTask;
-        if (!std.mem.eql(u8, task, "triviaqa")) return error.UnsupportedRagTask;
-        return runDecoder(init.io, input, prompts, task, null, null, .learned, cuda, serve, &args);
-    }
     if (std.mem.eql(u8, weights, "--extract-verified")) {
         const head = option orelse return error.MissingSpanHead;
         return run(init.io, input, head, .verified, null, cuda, serve, &args);
@@ -148,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 const Soft = struct { path: []const u8, reader: module.Reader, cb: *const internal.ops.ComputeBackend };
-fn runDecoder(io: std.Io, decoder: []const u8, prompts: []const u8, task: []const u8, soft: ?Soft, head: ?[]const u8, policy: copy.Policy, cuda: bool, serve: Serving, args: *std.process.Args.Iterator) !void {
+fn runDecoder(io: std.Io, decoder: []const u8, prompts: []const u8, task: []const u8, soft: Soft, head: ?[]const u8, policy: copy.Policy, cuda: bool, serve: Serving, args: *std.process.Args.Iterator) !void {
     const json = try file.readFileMax(a, prompts, 64 * 1024);
     defer a.free(json);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
@@ -164,8 +152,7 @@ fn runDecoder(io: std.Io, decoder: []const u8, prompts: []const u8, task: []cons
     var dec = try Backend.init(decoder, cuda);
     defer dec.deinit();
     const qa = QA{ .soft = soft, .dec = &dec, .tok = tok, .prompt = prompt };
-    if (soft) |memory| return run(io, memory.path, head, policy, qa, cuda, serve, args);
-    return dispatch(.{ .io = io, .qa = qa, .policy = policy, .loaded = null }, serve, args);
+    return run(io, soft.path, head, policy, qa, cuda, serve, args);
 }
 
 const factory = internal.architectures.session_factory;
@@ -188,7 +175,7 @@ const Backend = struct {
     }
 };
 
-fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize) ![]i64 {
+fn decode(dec: *Backend, ids: []const i64, memory: []const f32, limit: usize) ![]i64 {
     const gen = internal.pipelines.generation;
     const kv = internal.runtime.kv;
     const gpt = internal.architectures.gpt;
@@ -209,19 +196,7 @@ fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize) !
     defer state.deinit();
     try state.notePrefill(ids.len);
     const ctx = state.gptDecodeContext(ids.len, ids.len);
-    var logits = if (memory) |rows| try module.prefill(&cb, a, cfg, ids, rows, &ctx) else blk: {
-        // Ordinary RAG passes all retrieved text as Gemma token IDs. Project
-        // only the last prefill row, exactly as in the soft-memory path.
-        const weights = try gpt.getEmbeddingWeight(&cb, cfg);
-        defer cb.free(weights);
-        const hidden = try gpt.lookupScaledTokenEmbeddings(&cb, a, cfg, weights, ids, ids.len, cfg.hidden_size);
-        const ple = gpt.computePleVectors(&cb, a, cfg, ids, hidden, ids.len) catch |err| {
-            cb.free(hidden);
-            return err;
-        };
-        defer if (ple) |v| cb.free(v);
-        break :blk try gpt.forwardLastLogitsLastRowFromEmbeddingsWithLayer0Overrides(&cb, a, cfg, hidden, .{}, 1, ids.len, &ctx, ple);
-    };
+    var logits = try module.prefill(&cb, a, cfg, ids, memory, &ctx);
     defer a.free(logits);
     var tokens = std.ArrayList(i64).empty;
     errdefer tokens.deinit(a);
@@ -242,12 +217,12 @@ fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize) !
 
 const Prompt = struct { system: []const u8, suffix: []const u8, max_new_tokens: usize, max_length: usize };
 const QA = struct {
-    soft: ?Soft,
+    soft: Soft,
     tok: internal.tokenizer.Tokenizer,
     prompt: Prompt,
     dec: *Backend,
 };
-const Request = api.Request;
+const Request = struct { question: []const u8, documents: []const []const u8 };
 const Result = struct {
     answer: []const u8,
     reader: ?[]const u8 = null,
@@ -286,10 +261,6 @@ fn dispatch(runner: Runner, serve: Serving, args: *std.process.Args.Iterator) !v
         return runner.answer(.{ .question = question, .documents = docs.items });
     }
     if (args.next() != null) return error.InvalidArgument;
-    if (serve == .http) {
-        var service = api.Service{ .context = &runner, .infer = Runner.httpAnswer };
-        return service.listen(a, io, serve.http);
-    }
     const buf = try a.alloc(u8, 4 * 1024 * 1024);
     defer a.free(buf);
     var stdin = std.Io.File.stdin().readerStreaming(io, buf);
@@ -339,8 +310,8 @@ fn encode(sp: *Processor, enc: *Backend, texts: []const []const u8) ![]f32 {
 
 const Runner = struct {
     io: std.Io,
-    sp: ?*Processor = null,
-    enc: ?*Backend = null,
+    sp: *Processor,
+    enc: *Backend,
     loaded: ?*const copy.Loaded,
     qa: ?QA,
     policy: copy.Policy,
@@ -359,18 +330,6 @@ const Runner = struct {
         try writeLine(self.io, try std.json.Stringify.valueAlloc(tmp, result, .{ .emit_null_optional_fields = false }));
     }
 
-    fn httpAnswer(raw: *const anyopaque, tmp: std.mem.Allocator, request: Request) !api.Reply {
-        const self: *const Runner = @ptrCast(@alignCast(raw));
-        // HTTP workers need the device's primary context on their own thread.
-        const cb = if (self.enc) |enc| enc.cb else self.qa.?.dec.cb;
-        if (cb.kind() == .cuda) {
-            if (comptime !@hasDecl(internal.native_compute.cuda, "CudaCompute")) return error.CudaNotEnabled;
-            const gpu: *internal.native_compute.cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            try gpu.ctx.makeCurrent();
-        }
-        return .{ .answer = (try self.infer(tmp, request)).answer };
-    }
-
     fn infer(self: Runner, tmp: std.mem.Allocator, request: Request) !Result {
         const io = self.io;
         const policy = self.policy;
@@ -380,17 +339,17 @@ const Runner = struct {
         if (request.documents.len > 4096) return error.InvalidMemorillaInput;
         for (request.documents) |doc| if (doc.len == 0) return error.InvalidMemorillaInput;
         const texts = try std.mem.concat(tmp, []const u8, &.{ &.{question}, request.documents });
-        const vectors = if (self.enc) |enc| try encode(self.sp.?, enc, texts) else null;
-        defer if (vectors) |v| a.free(v);
+        const vectors = try encode(self.sp, self.enc, texts);
+        defer a.free(vectors);
         const evidence = if (self.loaded) |h| blk: {
-            const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
-            break :blk try copy.select(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?);
+            const cfg = factory.getEmbeddingGemma2Config(self.enc.session).?;
+            break :blk try copy.select(tmp, io, h, self.sp, &self.enc.cb, cfg, texts, vectors);
         } else null;
         const qa = self.qa orelse {
             const ev = evidence.?;
             return .{ .answer = if (ev.open) ev.span_text else "UNKNOWN", .evidence = ev };
         };
-        const reader = if (qa.soft) |soft| @tagName(soft.reader) else "rag";
+        const reader = @tagName(qa.soft.reader);
         const tok = qa.tok;
         const prompt = qa.prompt;
         if (policy == .required and !evidence.?.open) {
@@ -403,16 +362,7 @@ const Runner = struct {
         const user = try std.mem.concat(tmp, u8, &.{ question, prompt.suffix, "<turn|>\n<|turn>model\n" });
         // Keep the sampled IDs verbatim, including their per-layer identities.
         // A closed gate follows precisely the original soft prompt path.
-        const encoded = if (qa.soft == null) blk: {
-            for (request.documents) |doc| {
-                if (std.mem.indexOf(u8, doc, "<|") != null or std.mem.indexOf(u8, doc, "|>") != null) return error.InvalidMemorillaInput;
-            }
-            const context = try std.mem.join(tmp, "\n\n", request.documents);
-            const framed = try std.mem.concat(tmp, u8, &.{
-                "<bos><|turn>system\nYou are a helpful assistant.<turn|>\n<|turn>user\n", context, "\n\n", user,
-            });
-            break :blk try tok.encode(tmp, framed);
-        } else if (evidence != null and evidence.?.open) blk: {
+        const encoded = if (evidence != null and evidence.?.open) blk: {
             const record = evidence.?;
             // An excerpt is a continuation inside the user turn. Whole-string
             // decoding strips the first metaspace, which would reject an exact
@@ -427,8 +377,8 @@ const Runner = struct {
         if (encoded.len > prompt.max_length) return error.PromptTooLong;
         const ids = try tmp.alloc(i64, encoded.len);
         for (ids, encoded) |*dst, id| dst.* = id;
-        const memory = if (qa.soft) |soft| try soft.reader.read(soft.cb, a, vectors.?[768..], vectors.?[0..768]) else null;
-        defer if (memory) |m| a.free(m);
+        const memory = try qa.soft.reader.read(qa.soft.cb, a, vectors[768..], vectors[0..768]);
+        defer a.free(memory);
         const generated = try decode(qa.dec, ids, memory, prompt.max_new_tokens);
         defer a.free(generated);
         var answer_ids: [512]i32 = undefined;

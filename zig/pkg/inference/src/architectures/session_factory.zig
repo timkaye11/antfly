@@ -201,7 +201,6 @@ pub const createCudaSessionWithManagedMemorillaProfile = implementation.createCu
 pub const requireMemorillaProfile = implementation.requireMemorillaProfile;
 pub const requireMemorillaDecoderF32 = implementation.requireMemorillaDecoderF32;
 pub const requireMemorillaCudaExecution = implementation.requireMemorillaCudaExecution;
-pub const logMemorillaOpProfile = implementation.logMemorillaOpProfile;
 pub const requireMemorillaBackend = implementation.requireMemorillaBackend;
 pub const releaseMemorillaRequestResources = implementation.releaseMemorillaRequestResources;
 pub const getMemorillaDecoderBackend = implementation.getMemorillaDecoderBackend;

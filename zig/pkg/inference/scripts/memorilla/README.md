@@ -1,39 +1,68 @@
-# Prepare a Memorilla reader for native inference
+# Native Memorilla inference
 
-The [Memorilla service](../../../../../docs/design/inference/memorilla-serving.md)
-loads released Qwen reader bundles from a local directory. The converter runs
-once per checkpoint on CPU. The server loads SafeTensors and JSON directly.
-For the Gemma model pair, use the [Gemmarilla runner](GEMMARILLA.md).
+For the Gemma model pair see [Gemmarilla](GEMMARILLA.md). The Qwen runner
+uses Antfly's internal Zig services. It reads one JSON request per line on
+stdin and writes one answer or error per line on stdout.
 
-The source contract is Memorilla commit
-`d8f18891a50bf33c18f04fe5167c22f51e58c9cd`, release revision
-`f6b15af56aa687861c8d2d03b1cd8f7979881361`. All five released modules have
-194,123,776 BF16 parameters. Conversion preserves every tensor bit, bias, and
-normalization parameter, and splits packed attention projections into explicit
-`q_proj`, `k_proj`, and `v_proj` tensors. Native serving needs SafeTensors and
-JSON only.
-
-Use Python with PyTorch 2.7.0, NumPy 2.2.6 and SafeTensors 0.5.3.
-Run these commands from the repository root. Acquisition downloads a pinned
-checkpoint. Export and verification work offline. Choose a fresh output
-directory for each conversion.
+Build from the repository root. For the Metal span path on macOS swap the
+flags to `-Dcuda=false -Dmetal=true`.
 
 ```sh
-python3 zig/pkg/inference/scripts/memorilla/exporter.py acquire \
-  --output-root .benchmark-assets/memorilla/checkpoints --checkpoint stage3
-python3 zig/pkg/inference/scripts/memorilla/exporter.py export \
-  --checkpoint-dir .benchmark-assets/memorilla/checkpoints/stage3 \
-  --output-dir .benchmark-assets/memorilla/bundles/stage3
-python3 zig/pkg/inference/scripts/memorilla/exporter.py verify \
-  --bundle .benchmark-assets/memorilla/bundles/stage3
+(cd zig && ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" zig build inference-memorilla -Doptimize=ReleaseSmall -Dcuda=true -Dmetal=false)
+RUN=zig/zig-out/bin/antfly-memorilla
 ```
 
-Use `--checkpoint all` to acquire all five releases. Export each to its own
-directory. The manifest records source and output hashes, architecture, tensor
-inventory, base-model revisions, embedding/prompt policies, and implementation
-provenance.
+## Model directories
 
-Set the serving profile's `memory_module_path` to the resulting bundle directory.
-The [native model lock](../../src/models/memorilla_v1_base_models.json) pins the
-matching encoder and decoder. Copy heads and span adapters require separately
-prepared bundles.
+Use the managed directories from the following Antfly model variants. The
+[model lock](../../src/models/memorilla_v1_base_models.json) pins the source
+files. The runtime checks publication receipts, tensor shapes and encoder
+compatibility. The CUDA path targets SM 12.1.
+
+- `ENCODER` uses `hf:Qwen/Qwen3-Embedding-4B:memorilla-f32-safetensors-bundle-v1`.
+- `DECODER` uses `hf:Qwen/Qwen3-8B:memorilla-f32-safetensors-bundle-v1`.
+- `RELEASED` contains a prepared reader bundle with `manifest.json`,
+  `config.json` and `memory.safetensors`. The loader expects separate Q, K
+  and V projections. Raw training checkpoints require external conversion.
+- `HEAD` is a compatible copy or span bundle. For span selection it includes
+  the pinned protocol, candidate, encoder LoRA and span-head weights.
+
+## Answer questions from text
+
+The number after the backend flag sets the memory budget in GiB. Adjust it
+for your hardware and weights. Hybrid mode combines the released reader
+with evidence from the supplied documents. CUDA supports both head types.
+Metal supports the hybrid span-window bundle.
+
+```sh
+"$RUN" --cuda 80 --hybrid "$ENCODER" "$DECODER" "$HEAD" "$RELEASED" <<'JSONL'
+{"question":"Where did the group meet?","documents":["The group met in Berlin.","The board met in Lisbon."],"max_new_tokens":32}
+JSONL
+```
+
+The result includes `answer`, `token_ids`, `citations` and `record_gate`.
+For a span bundle with a read cascade, `read_mode` can select `narrow`,
+`wide` or `auto`. Set it to `none` on a span bundle to use the pooled rows
+alone. Keep lines under 4 MiB. The default generation limit is 64 tokens
+and the maximum is 128.
+
+For a standalone copy head use the matching managed merged encoder with
+the `qwen3_encoder_lora_research_f32_v1` profile and a copy bundle. Send the
+same question and documents.
+
+```sh
+"$RUN" --cuda 80 --copy "$MERGED_ENCODER" "$DECODER" "$COPY_BUNDLE"
+```
+
+## Read stored vectors
+
+```sh
+"$RUN" --cuda 80 --released "$ENCODER" "$DECODER" "$RELEASED" < requests.jsonl
+```
+
+Each request supplies a `question`, `document_embeddings` and the
+`encoder_execution_identity` of the encoder that produced the vectors.
+Supply 1 to 64 normalized rows of 2,560 FP16-representable numbers.
+The released reader encodes the question and inserts 16 memory rows into
+the decoder prompt. It returns `answer` and `token_ids`. The hybrid span
+path can reuse stored vectors alongside the corresponding source documents.

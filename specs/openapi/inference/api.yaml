@@ -596,112 +596,6 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/TransientCapacity'
-  /memorilla/generate:
-    post:
-      operationId: generateMemorilla
-      summary: Generate a memory answer with optional source verification
-      description: |
-        Requires inference.memorilla.enabled and an administrator-configured
-        profile. Runs the native question encoder, released memory module, and
-        decoder with the qualified F32 CUDA arithmetic and fresh F32 KV.
-        Responses are buffered. Streaming, sampling, caller-selected assets,
-        prefix caches, and speculative decoding are not accepted by this route.
-        Caller-supplied embeddings are a compatibility-bound model input, not
-        proof of database authorization, freshness, provenance, or coverage.
-        Explicit context_mode=source_verified also requires aligned document_texts.
-        An independent source answer is generated without showing the memory
-        candidate and must pass the model entailment check. The memory candidate
-        can be published only if it agrees exactly after boundary whitespace
-        trimming; otherwise the supported source answer is used. Incomplete,
-        truncated or unsupported source answers cause abstention.
-        Responses identify the final answer path and account
-        for all internal generation and verification calls. A model support
-        judgment is not a formal proof, and text/vector pairing is caller-supplied.
-
-        Profiles configured with reader_kind=encoder_lora_research serve the
-        experimental encoder-LoRA copy candidate. They take document_texts in
-        latent mode, encode them server-side with the merged research encoder,
-        reject document_embeddings (400) and source_verified (409), require the
-        fixed research encoder identity, and report context_source
-        supplied_documents with candidate_sha256. An answer-format guard
-        replaces decoder text that is not a short fact (a few words of
-        letters, digits, hyphen, period and apostrophe, or the literal
-        UNKNOWN) with UNKNOWN and finish_reason abstained, reported in
-        answer_guard. Every span copied into the memory record is returned in
-        citations with its document_index and UTF-8 byte range [start, end)
-        in that document_texts entry. This path is not qualified.
-
-        Profiles configured with reader_kind=hybrid_research also take
-        read_mode (auto, narrow or wide on a bundle with a span read cascade;
-        none on any span bundle answers from the soft rows alone, i.e. stock
-        Memorilla over the same pooled vectors) and include_diagnostics, which
-        adds a diagnostics object (cascade margins and decision, gate, span and
-        window as document byte ranges, the raw answer and stage timings).
-        Hybrid span bundles optionally reuse document_embeddings for the soft
-        reader. Span reads also require aligned document_texts for per-token
-        encoding and citations. With read_mode none, supplied embeddings can
-        be used on their own. Other profile kinds reject the hybrid read and
-        diagnostic options with 400.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/MemorillaGenerateRequest' }
-      responses:
-        '200':
-          description: Buffered answer and actual model usage
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/MemorillaGenerateResponse' }
-        '400':
-          description: Invalid features or unsupported request options
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '404':
-          description: Feature disabled or configured profile not found
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '409':
-          description: Encoder execution identity or model publication changed
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '413':
-          description: Request exceeds the declared collection, token, or resource limits
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '408':
-          description: Request cancelled before publication
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '500':
-          description: Native execution or configured artifact failure
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '503':
-          description: Shared capacity, changing model publication, or required worker unavailable; inspect retryable before retrying
-          headers:
-            Retry-After:
-              description: Minimum retry delay in seconds when the failure is transient
-              schema: { type: string }
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '504':
-          description: Inference deadline expired before publication
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
-        '507':
-          description: Request exceeds its finite working-memory budget
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Error' }
   /generate:
     post:
       summary: Generate text using LLM (OpenAI-compatible)
@@ -1985,10 +1879,6 @@ components:
           schema:
             $ref: '#/components/schemas/TransientCapacityError'
   schemas:
-    MemorillaGenerateRequest:
-      $ref: './config.yaml#/components/schemas/MemorillaGenerateRequest'
-    MemorillaGenerateResponse:
-      $ref: './config.yaml#/components/schemas/MemorillaGenerateResponse'
     NativeKvCheckpointMetadata:
       type: object
       additionalProperties: false
@@ -2141,7 +2031,6 @@ components:
           enum:
             - inference_capacity
             - inference_admission
-            - model_publication
         retryable:
           type: boolean
           x-go-type-skip-optional-pointer: false
@@ -2196,7 +2085,6 @@ components:
           enum:
             - inference_capacity
             - inference_admission
-            - model_publication
         retryable:
           type: boolean
           enum: [true]

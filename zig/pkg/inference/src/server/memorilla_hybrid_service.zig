@@ -52,7 +52,6 @@ const copy = @import("../pipelines/memorilla_copy.zig");
 const span_window = @import("../pipelines/memorilla_span.zig");
 const gpt = @import("../architectures/gpt.zig");
 const c_file = @import("../util/c_file.zig");
-const grounding = @import("../pipelines/memorilla_grounding.zig");
 const decode = @import("../pipelines/memorilla_generation.zig");
 const generation = @import("../pipelines/generation.zig");
 const factory = @import("../architectures/session_factory.zig");
@@ -99,8 +98,6 @@ pub const Citations = copy.Citations;
 pub const unknown_answer = research_service.unknown_answer;
 
 pub const OwnedResult = struct {
-    /// Owns `record_text` and `raw_text`.
-    allocator: A,
     generation: generation.GenerationResult,
     answer_guard: AnswerGuard,
     record_gate: RecordGate,
@@ -124,23 +121,6 @@ pub const OwnedResult = struct {
     /// Copied spans of the record with their document byte ranges; empty
     /// when the gate is closed.
     citations: copy.Citations,
-    /// Diagnostics: the decoded record (`hybrid_record_text`), the trimmed
-    /// decoder answer before canonicalization (`answer_raw`) and the smallest
-    /// snap cosine over the record slots.
-    record_text: []u8,
-    raw_text: []u8,
-    min_snap_cosine: f32,
-    /// Span-window bundles: the decoded span, its evidence window and the
-    /// gate margin (null for copy17 records and for `span_soft_only`).
-    span: ?SpanDiagnostics = null,
-    /// Span-window bundles: the predicted span and the evidence window as
-    /// regions of the caller's documents (`copy.buildCitations` of each, with
-    /// no answer), whether or not the gate opened; null for copy17 records
-    /// and for `span_soft_only`. `unavailable` as for `citations`.
-    span_regions: ?copy.Citations = null,
-    window_regions: ?copy.Citations = null,
-    /// Span-window bundles: stage timings (null for copy17 records).
-    timings: ?SpanTimings = null,
     /// `span_soft_only`: no span pass ran; the decoder read the soft rows
     /// alone under the released prompt.
     soft_only: bool = false,
@@ -148,110 +128,10 @@ pub const OwnedResult = struct {
     response_lease: memory.AdmissionLease,
 
     pub fn deinit(self: *OwnedResult) void {
-        self.allocator.free(self.record_text);
-        self.allocator.free(self.raw_text);
-        if (self.span) |diagnostics| {
-            if (diagnostics.gate_profile) |name| self.allocator.free(name);
-        }
-        if (self.span_regions) |*regions| regions.deinit();
-        if (self.window_regions) |*regions| regions.deinit();
         self.generation.deinit();
         self.citations.deinit();
         self.response_lease.release();
         self.* = undefined;
-    }
-};
-
-/// Span-window record diagnostics (`qwen_span_copy.span_record_memory`).
-pub const SpanDiagnostics = struct {
-    /// Inclusive span in the concatenated copy ids.
-    start: usize,
-    end: usize,
-    /// Window `[lo, hi)` in the copy ids (the record rows before padding).
-    window_lo: usize,
-    window_hi: usize,
-    score: f64,
-    null_score: f64,
-    /// `score - null_score - threshold`; the gate opens at `margin >=
-    /// gate_offset`.
-    margin: f64,
-    gate_policy: span_window.GatePolicy,
-    /// The offset the margin was compared with (-inf for `always`).
-    gate_offset: f64 = 0,
-    /// Routed or declared profile name (owned by the result), null for
-    /// `always` and `learned` without a declared profile.
-    gate_profile: ?[]u8 = null,
-    /// Cosine of the question to the routed centroid (routed only).
-    gate_similarity: f32 = 0,
-    /// The routed question fell below its profile's floor and took the
-    /// `learned` offset.
-    gate_fallback: bool = false,
-    /// Span-head load and forward time (every pass the request ran).
-    head_ms: f64,
-    /// Read mode of a cascade bundle, null without a cascade.
-    read_mode: ?span_window.ReadMode = null,
-    /// The pass whose record the request used (null without a cascade).
-    read_pass: ?span_window.ReadPass = null,
-    /// The cascade's widening threshold (null without a cascade).
-    cascade_threshold: ?f64 = null,
-    /// Margins of the narrow and wide passes that ran (null: not run).
-    narrow_margin: ?f64 = null,
-    wide_margin: ?f64 = null,
-    /// Why a cascade read set was skipped (its preflight error name; the
-    /// request kept or took the other read), null when both were usable.
-    narrow_unavailable: ?[]const u8 = null,
-    wide_unavailable: ?[]const u8 = null,
-    /// Leading candidate documents read (the span pass, citations and copy
-    /// sources cover exactly these).
-    read_documents: usize = 0,
-    /// Copy ids of the read set (`read_tokens` of the evaluator's records).
-    read_tokens: usize = 0,
-    /// Encoder tokens the read budget summed (0 without a budget).
-    read_budget_tokens: usize = 0,
-    /// Evidence window rows (`span_window_tokens` or the cascade's).
-    window_rows: usize = 0,
-};
-
-/// Stage timings of a span-bundle request in milliseconds: the
-/// `memorilla_span_timing` stages (each measured from the previous mark, so
-/// a stage also carries the model-handle and verification work done since).
-/// `total_ms` covers the whole service call (`generate`), including
-/// preflight, admission and the stages not listed.
-pub const SpanTimings = struct {
-    /// Pooled (stock encoder) document and question vectors.
-    pooled_ms: f64 = 0,
-    /// The first span pass's per-token encoder features (with LoRA).
-    span_features_ms: f64 = 0,
-    /// The first pass's span head (after the decoder handle is acquired).
-    span_head_ms: f64 = 0,
-    /// The cascade's wide pass, when it ran.
-    wide_features_ms: f64 = 0,
-    wide_head_ms: f64 = 0,
-    /// Read plan, evidence window, path checks and the window's embedding rows.
-    window_ms: f64 = 0,
-    /// The released reader's 16 soft rows.
-    soft_rows_ms: f64 = 0,
-    /// Prefill and greedy decoding.
-    generate_ms: f64 = 0,
-    total_ms: f64 = 0,
-
-    fn add(self: *SpanTimings, stage: []const u8, ms: f64) void {
-        const named = .{
-            .{ "pooled", "pooled_ms" },
-            .{ "span_features", "span_features_ms" },
-            .{ "span_head", "span_head_ms" },
-            .{ "wide_features", "wide_features_ms" },
-            .{ "wide_head", "wide_head_ms" },
-            .{ "soft_rows", "soft_rows_ms" },
-            .{ "generate", "generate_ms" },
-        };
-        inline for (named) |entry| {
-            if (std.mem.eql(u8, stage, entry[0])) {
-                @field(self, entry[1]) += ms;
-                return;
-            }
-        }
-        self.window_ms += ms;
     }
 };
 
@@ -552,7 +432,7 @@ pub fn chunkDocument(a: A, tokenizer: tok.Tokenizer, text: []const u8, max_token
 
 // --- validation and preflight -------------------------------------------------
 
-/// Pre-admission validation shared with the HTTP handler. Only policy and
+/// Validate before model admission. Only policy and
 /// shape; no model, reader or GPU state is consulted. The identity is the
 /// stock encoder's: both passes run on it.
 pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
@@ -560,16 +440,16 @@ pub fn validateInputs(profile: Profile, question: []const u8, documents: []const
 }
 
 pub fn validateInputsWithCount(profile: Profile, question: []const u8, documents: []const []const u8, document_count: usize, identity: []const u8, max_new_tokens: usize) !void {
-    try (platform.inference_settings.Memorilla{ .enabled = true, .profiles = &.{profile} }).validate();
+    try profile.validate();
     if (profile.reader_kind != .hybrid_research or profile.released_memory_module_path == null) return error.UnsupportedMemorillaProfile;
-    if (question.len > grounding.max_document_bytes) return error.MemorillaTextLimitExceeded;
+    if (question.len > common.max_document_bytes) return error.MemorillaTextLimitExceeded;
     _ = try qualified.canonicalQuestion(question);
     if (!std.mem.eql(u8, identity, &qualified.executionIdentity(encoder_profile)) and
         !std.mem.eql(u8, identity, &qualified.executionIdentityForBackend(encoder_profile, .metal))) return error.IncompatibleMemorillaProducer;
     if (max_new_tokens == 0 or max_new_tokens > profile.max_new_tokens) return error.MemorillaGenerationLimitExceeded;
     if (document_count == 0) return error.EmptyMemorillaCollection;
     if (document_count > profile.max_documents) return error.MemorillaCollectionBudgetExceeded;
-    if (documents.len != 0) try grounding.validateSources(documents, documents.len);
+    if (documents.len != 0) try common.validateSources(documents);
 }
 
 fn requireLimits(limits: memory.Limits) !void {
@@ -655,11 +535,9 @@ fn preflightEncoder(a: A, io: std.Io, manager: *manager_mod.ModelManager, select
 pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control, options_in: Options) !OwnedResult {
     var options = options_in;
     options.request_limits = request_limits;
-    const started = std.Io.Timestamp.now(io, .awake);
     var result = try generateImpl(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, options);
     errdefer result.deinit();
     try control.check();
-    if (result.timings) |*timings| timings.total_ms = elapsedSince(io, started);
     return result;
 }
 
@@ -875,7 +753,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     var gate: RecordGate = .closed;
     var record_text: []u8 = &.{};
     defer backing.free(record_text);
-    var min_snap_cosine: f32 = 0;
     const output = blk: {
         defer {
             reader.releaseRequestResources() catch @panic("Memorilla research reader request cleanup failed; worker restart required");
@@ -920,8 +797,6 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         defer snapped.deinit();
         completed_spans = snapped.spans;
         snapped.spans = &.{};
-        min_snap_cosine = std.math.inf(f32);
-        for (snapped.cosines) |cosine| min_snap_cosine = @min(min_snap_cosine, cosine);
         gate = if (try recordGateOpen(snapped.copy_spans, snapped.cosines, record_gate_cosine)) .open else .closed;
         record_text = try recordText(backing, assets.tokenizer(), snapped.completed_ids);
         try control.check();
@@ -949,7 +824,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // Publish: the stripped decoder answer, re-spelled from the record when
     // the decoder read it, then the frame-echo guard and the citations.
     const raw_text = try a.dupe(u8, pythonStrip(result.text));
-    errdefer a.free(raw_text);
+    defer a.free(raw_text);
     const published = if (gate == .open)
         try canonicalizeAnswer(result.allocator, raw_text, record_text)
     else
@@ -964,19 +839,15 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     else
         copy.Citations.none(a, false);
     errdefer citations.deinit();
-    const owned_record_text = try a.dupe(u8, record_text);
-    errdefer a.free(owned_record_text);
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
     try reader_handle.verify(control);
     try control.check();
-    try control.check();
     if (record_features.question_tokens == 0) return error.InvalidMemorillaTokens;
     transfer_response = true;
     return .{
-        .allocator = a,
         .generation = result,
         .answer_guard = answer_guard,
         .record_gate = gate,
@@ -992,43 +863,11 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         .soft_rows = pooled.document_count,
         .question_tokens = preflight.question_tokens,
         .citations = citations,
-        .record_text = owned_record_text,
-        .raw_text = raw_text,
-        .min_snap_cosine = min_snap_cosine,
         .response_lease = response_lease,
     };
 }
 
 // --- span-window record half ------------------------------------
-
-/// Debug-level stage timing of the span path (`memorilla_span_timing`).
-const SpanTimer = struct {
-    io: std.Io,
-    last: std.Io.Timestamp,
-    /// The marks so far, by stage (`SpanTimings.add`).
-    timings: SpanTimings = .{},
-
-    fn start(io: std.Io) SpanTimer {
-        return .{ .io = io, .last = std.Io.Timestamp.now(io, .awake) };
-    }
-
-    fn mark(self: *SpanTimer, name: []const u8) void {
-        const now = std.Io.Timestamp.now(self.io, .awake);
-        const nanoseconds = self.last.durationTo(now).nanoseconds;
-        self.last = now;
-        const ms = @as(f64, @floatFromInt(@max(nanoseconds, 0))) / 1_000_000.0;
-        self.timings.add(name, ms);
-        std.log.info("memorilla_span_timing stage={s} ms={d:.1}", .{ name, ms });
-    }
-};
-
-/// `ANTFLY_MEMORILLA_SPAN_HEAD_HOST=1`: run the span head on the host (F32,
-/// `memorilla_span.forward`) instead of the device-resident head.
-pub const span_head_host_env = "ANTFLY_MEMORILLA_SPAN_HEAD_HOST";
-
-fn spanHeadOnHost() bool {
-    return platform.env.getenvBool(span_head_host_env);
-}
 
 /// The span fields of the bundle's pinned `protocol.json` (sha256 and size
 /// checked against `manifest.json`), or null for a copy17 bundle.
@@ -1224,18 +1063,8 @@ fn spanPassFeatures(a: A, io: std.Io, manager: *manager_mod.ModelManager, encode
     return features;
 }
 
-/// The span head over one pass's features: its best span. The head runs on
-/// the device (weights resident per decoder); `ANTFLY_MEMORILLA_SPAN_HEAD_HOST=1`
-/// selects the host F32 head (A/B parity runs).
+/// Run one pass on the decoder’s device-resident span head.
 fn spanPassHead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: Profile, protocol: span_window.Protocol, features: *const encoder.SpanTokenFeatures, bounds: []const span_window.Bound, limits: memory.Limits, control: Control, head_sha256: *[64]u8) !span_window.Span {
-    if (spanHeadOnHost()) {
-        var head_handle = try decoder_model.memorilla_span_head_cache.acquire(decoder_model.allocator, a, io, manager, profile.memory_module_path, protocol, limits, control);
-        defer head_handle.deinit();
-        head_sha256.* = head_handle.head().sha256;
-        var logits = try span_window.forward(a, io, head_handle.head(), features.features, features.counts);
-        defer logits.deinit();
-        return span_window.bestSpan(logits.start, logits.end, bounds, protocol.max_span_tokens);
-    }
     var head_handle = try decoder_model.memorilla_span_head_device_cache.acquireForBackend(decoder_model.allocator, io, manager, profile.memory_module_path, limits, control, decoder_model.session.backend());
     defer head_handle.deinit();
     const owner = head_handle.owner();
@@ -1263,20 +1092,6 @@ const SpanRead = struct {
     }
 };
 
-fn elapsedSince(io: std.Io, started: std.Io.Timestamp) f64 {
-    const nanoseconds = started.durationTo(std.Io.Timestamp.now(io, .awake)).nanoseconds;
-    return if (nanoseconds <= 0) 0 else @as(f64, @floatFromInt(nanoseconds)) / 1_000_000.0;
-}
-
-/// `ANTFLY_MEMORILLA_SPAN_CASCADE_REUSE=0`: a cascade's wide pass encodes
-/// every document it reads instead of reusing the narrow pass's rows of the
-/// leading documents (research A/B; outputs as `wide` mode, bit for bit).
-pub const span_cascade_reuse_env = "ANTFLY_MEMORILLA_SPAN_CASCADE_REUSE";
-
-fn cascadeReuse() bool {
-    return platform.env.getenvBoolDefault(span_cascade_reuse_env, true);
-}
-
 /// Runs `option`'s span features into `slot` (owned there from the moment
 /// they exist, so every later error path releases their lease).
 fn startSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_handle: *const manager_mod.ModelHandle, profile: Profile, paths: Paths, documents: []const []const u8, canonical: []const u8, option: ReadOption, prefix: ?encoder.SpanPrefix, limits: memory.Limits, control: Control, encoder_control: Control, pins: *?AdapterPins, slot: *?SpanRead) !void {
@@ -1289,13 +1104,9 @@ fn startSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, encoder_h
 }
 
 /// The span head over `read`'s features: its best span and gate margin.
-/// Returns the head's milliseconds.
-fn finishSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: Profile, protocol: span_window.Protocol, limits: memory.Limits, control: Control, head_sha256: *[64]u8, read: *SpanRead) !f64 {
-    const started = std.Io.Timestamp.now(io, .awake);
+fn finishSpanRead(a: A, io: std.Io, manager: *manager_mod.ModelManager, decoder_model: anytype, profile: Profile, protocol: span_window.Protocol, limits: memory.Limits, control: Control, head_sha256: *[64]u8, read: *SpanRead) !void {
     read.best = try spanPassHead(a, io, manager, decoder_model, profile, protocol, &read.features, read.bounds, limits, control, head_sha256);
-    const ms = elapsedSince(io, started);
     read.margin = read.best.score - read.best.null_score - protocol.gate_threshold;
-    return ms;
 }
 
 fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, canonical: []const u8, documents: []const []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options, protocol: span_window.Protocol, released_directory: []const u8, serving_backend: BackendType) !OwnedResult {
@@ -1380,7 +1191,6 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     const encoder_model = encoder_handle.get();
     if (encoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
-    var timer = SpanTimer.start(io);
     // Soft half inputs: the collection's stored chunk vectors (and the
     // question's stored vector) when the caller supplies them, as the native
     // service reads them; otherwise pooled encodings of the span documents.
@@ -1395,8 +1205,6 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     else
         null;
     defer if (encoded) |*features| features.deinit();
-    timer.mark("pooled");
-    factory.logMemorillaOpProfile(encoder_model.session, "pooled");
     if (encoded) |*features| {
         if (!std.mem.eql(u8, features.question_text, canonical)) return error.NonCanonicalMemorillaQuestion;
         try encoder.requireProducer(features.producer, paths.encoder.publication.?, encoder_profile);
@@ -1422,11 +1230,8 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     defer for (&reads) |*slot| if (slot.*) |*read| read.deinit(backing);
     var pins: ?AdapterPins = null;
     var head_sha256: [64]u8 = undefined;
-    var head_ms: f64 = 0;
     const first_option = preflight.option(first_pass).?;
     try startSpanRead(backing, io, manager, &encoder_handle, profile, paths, documents, canonical, first_option, null, limits, control, encoder_control, &pins, &reads[@backingInt(first_pass)]);
-    timer.mark("span_features");
-    factory.logMemorillaOpProfile(encoder_model.session, "span_features");
     try control.check();
 
     // The decoder pin also pins its span-head cache.
@@ -1436,24 +1241,20 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     if (decoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
 
-    head_ms += try finishSpanRead(backing, io, manager, decoder_model, profile, protocol, limits, control, &head_sha256, &reads[@backingInt(first_pass)].?);
-    timer.mark("span_head");
+    try finishSpanRead(backing, io, manager, decoder_model, profile, protocol, limits, control, &head_sha256, &reads[@backingInt(first_pass)].?);
     const narrow_index = @backingInt(span_window.ReadPass.narrow);
     const wide_index = @backingInt(span_window.ReadPass.wide);
     if (mode) |m| if (first_pass == .narrow and span_window.widens(protocol.read_cascade.?, m, reads[narrow_index].?.margin, preflight.wide != null)) {
         // The wide read begins with the narrow read's documents: their rows
         // are reused, and only the rest is encoded.
         const narrow = &reads[narrow_index].?;
-        const prefix: ?encoder.SpanPrefix = if (options.span_cascade_reuse orelse cascadeReuse()) .{
+        const prefix = encoder.SpanPrefix{
             .documents = @min(narrow.plan.documents, preflight.wide.?.plan.documents),
             .copy_ids = narrow.features.copy_ids,
             .features = narrow.features.features,
-        } else null;
+        };
         try startSpanRead(backing, io, manager, &encoder_handle, profile, paths, documents, canonical, preflight.wide.?, prefix, limits, control, encoder_control, &pins, &reads[wide_index]);
-        timer.mark("wide_features");
-        factory.logMemorillaOpProfile(encoder_model.session, "wide_features");
-        head_ms += try finishSpanRead(backing, io, manager, decoder_model, profile, protocol, limits, control, &head_sha256, &reads[wide_index].?);
-        timer.mark("wide_head");
+        try finishSpanRead(backing, io, manager, decoder_model, profile, protocol, limits, control, &head_sha256, &reads[wide_index].?);
     };
     // The record used: the wide one whenever it ran.
     const chosen_pass: span_window.ReadPass = if (reads[wide_index] != null) .wide else .narrow;
@@ -1477,7 +1278,6 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         open_text.deinit();
         open_text = narrowed;
     }
-    timer.mark("read_plan");
     // The gate (unchanged by the read policy): the routes table is read only
     // when the routed policy or a declared profile needs it; the question
     // routes on its pooled (stock encoder) vector.
@@ -1488,8 +1288,6 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     const gate_protocol = span_window.gateProtocol(protocol, if (cascade) chosen_pass else null);
     const decision = try span_window.decideGate(policy, gate_protocol, if (routes) |*table| table else null, gate_question, margin, declared);
     const gate: RecordGate = if (decision.open) .open else .closed;
-    const gate_profile: ?[]u8 = if (decision.profile) |i| try a.dupe(u8, routes.?.names[i]) else null;
-    errdefer if (gate_profile) |name| a.free(name);
     const continues = try span_window.continuationFlags(backing, assets.tokenizer(), features.copy_ids);
     defer backing.free(continues);
     const window = try span_window.evidenceWindow(continues, best.start, best.end, bounds, window_rows, protocol.left_fraction);
@@ -1510,11 +1308,9 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     } else null;
     defer if (span_draft) |text| backing.free(text);
     if (span_draft) |text| std.log.debug("memorilla_span_draft text=\"{s}\"", .{text});
-    timer.mark("window");
     try control.check();
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
-    timer.mark("verify_paths");
 
     var native_guard = try control.enterUninterruptible(.uninterruptible);
     defer native_guard.deinit();
@@ -1566,7 +1362,6 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         };
         defer backing.free(soft_rows);
         if (soft_rows.len != slots * config.hidden_size) return error.InvalidMemorillaMemoryRows;
-        timer.mark("soft_rows");
         try control.check();
         // Take the model lock before leasing its shared Metal provider, as
         // other generation routes do. The Metal compute is exclusive until
@@ -1620,19 +1415,16 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         const text = if (gate == .open) &open_text else &closed_text;
         const rows_ct = try soft_backend.fromFloat32Shape(composed, &.{ @intCast(memory_rows), @intCast(config.hidden_size) });
         defer soft_backend.free(rows_ct);
-        timer.mark("window_rows");
         var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_mutex);
         decoder.execution_lane = decoder_lane;
-        defer timer.mark("generate");
         break :blk try decode.generate(a, decoder, text, .{ .backend = &soft_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens, .draft_text = span_draft, .draft_context = if (gate == .open) record_text else null }, &reservation, bounded, decoder_control);
     };
     var result = output;
     errdefer result.deinit();
     try soft_handle.verify(control);
-    factory.logMemorillaOpProfile(decoder_model.session, "generate");
 
     const raw_text = try a.dupe(u8, pythonStrip(result.text));
-    errdefer a.free(raw_text);
+    defer a.free(raw_text);
     const published = if (gate == .open)
         try canonicalizeAnswer(result.allocator, raw_text, record_text)
     else
@@ -1647,23 +1439,13 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     else
         copy.Citations.none(a, false);
     errdefer citations.deinit();
-    // Diagnostics: the span and the window as regions of the caller's
-    // documents, whether or not the decoder read the window.
-    var span_regions = try copy.buildCitations(a, &.{spanRegion(best)}, features.sources, read_documents, null);
-    errdefer span_regions.deinit();
-    var window_regions = try copy.buildCitations(a, &.{span_window.windowSpan(window)}, features.sources, read_documents, null);
-    errdefer window_regions.deinit();
-    const owned_record_text = try a.dupe(u8, record_text);
-    errdefer a.free(owned_record_text);
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
     try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
     try control.check();
-    try control.check();
     transfer_response = true;
     return .{
-        .allocator = a,
         .generation = result,
         .answer_guard = answer_guard,
         .record_gate = gate,
@@ -1680,52 +1462,7 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
         .soft_rows = pooled.document_count,
         .question_tokens = preflight.question_tokens,
         .citations = citations,
-        .record_text = owned_record_text,
-        .raw_text = raw_text,
-        .min_snap_cosine = 1,
-        .span = .{
-            .start = best.start,
-            .end = best.end,
-            .window_lo = window.lo,
-            .window_hi = window.hi,
-            .score = best.score,
-            .null_score = best.null_score,
-            .margin = margin,
-            .gate_policy = policy,
-            .gate_offset = decision.offset,
-            .gate_profile = gate_profile,
-            .gate_similarity = decision.similarity,
-            .gate_fallback = decision.fallback,
-            .head_ms = head_ms,
-            .read_mode = mode,
-            .read_pass = if (cascade) chosen_pass else null,
-            .cascade_threshold = if (cascade) protocol.read_cascade.?.threshold else null,
-            .narrow_margin = if (cascade) if (reads[narrow_index]) |read| read.margin else null else null,
-            .wide_margin = if (reads[wide_index]) |read| read.margin else null,
-            .narrow_unavailable = if (preflight.narrow_error) |err| @errorName(err) else null,
-            .wide_unavailable = if (preflight.wide_error) |err| @errorName(err) else null,
-            .read_documents = read_plan.documents,
-            .read_tokens = features.copy_ids.len,
-            .read_budget_tokens = read_plan.budget_tokens,
-            .window_rows = window_rows,
-        },
-        .span_regions = span_regions,
-        .window_regions = window_regions,
-        .timings = timer.timings,
         .response_lease = response_lease,
-    };
-}
-
-/// The predicted inclusive span as one citable region (`copy.buildCitations`
-/// input), in copy-id positions like the window.
-pub fn spanRegion(best: span_window.Span) copy.CompletedSpan {
-    const last = @max(best.end + 1, best.start);
-    return .{
-        .span = .{ .begin = 0, .end = last - best.start, .start = best.start },
-        .first = best.start,
-        .last = last,
-        .slot_begin = 0,
-        .slot_end = last - best.start,
     };
 }
 
@@ -1767,7 +1504,7 @@ fn bundlePins(a: A, directory: []const u8) !BundlePins {
     };
 }
 
-/// `span_soft_only` (HTTP `read_mode: none`) on a span bundle: no span pass.
+/// `span_soft_only` (`read_mode: none`) on a span bundle: no span pass.
 /// The decoder reads the 16 soft rows alone under the released helpful
 /// prompt, which is `generateSpanImpl`'s
 /// closed-gate path step for step: the same preflight of the pooled texts,
@@ -1829,7 +1566,6 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     const encoder_model = encoder_handle.get();
     if (encoder_model.session.backend() != serving_backend) return error.UnsupportedMemorillaBackend;
     try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
-    var timer = SpanTimer.start(io);
     const stored_documents = if (options.stored_documents) |rows| try common.storedRows(backing, rows, qualified.max_documents) else null;
     defer if (stored_documents) |values| backing.free(values);
     var encoded = if (stored_documents == null)
@@ -1837,7 +1573,6 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     else
         try encoder.encodeQuestion(backing, &encoder_handle, canonical, limits, encoder_control);
     defer encoded.deinit();
-    timer.mark("pooled");
     if (!std.mem.eql(u8, encoded.question_text, canonical)) return error.NonCanonicalMemorillaQuestion;
     try encoder.requireProducer(encoded.producer, paths.encoder.publication.?, encoder_profile);
     if (encoded.question_tokens != preflight.question_tokens or encoded.document_count != preflight.soft_texts.len) return error.InvalidMemorillaTokens;
@@ -1904,7 +1639,6 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         };
         defer backing.free(soft_rows);
         if (soft_rows.len != slots * config.hidden_size) return error.InvalidMemorillaMemoryRows;
-        timer.mark("soft_rows");
         try control.check();
         // Take the model lock before leasing its shared Metal provider, as
         // other generation routes do. The Metal compute is exclusive until
@@ -1923,18 +1657,16 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         defer soft_backend.free(rows_ct);
         var decoder = try decode.Decoder.fromQualifiedSession(decoder_model.session, &decoder_backend, assets.tokenizer(), decoder_mutex);
         decoder.execution_lane = decoder_lane;
-        defer timer.mark("generate");
         break :blk try decode.generate(a, decoder, &closed_text, .{ .backend = &soft_backend, .tensor = rows_ct }, .{ .max_new_tokens = max_new_tokens }, &reservation, bounded, decoder_control);
     };
     var result = output;
     errdefer result.deinit();
     try soft_handle.verify(control);
-    factory.logMemorillaOpProfile(decoder_model.session, "generate");
 
     // Published as a closed gate publishes: the stripped answer, no
     // canonicalization, the frame-echo guard, no citations.
     const raw_text = try a.dupe(u8, pythonStrip(result.text));
-    errdefer a.free(raw_text);
+    defer a.free(raw_text);
     const published = try result.allocator.dupe(u8, raw_text);
     result.allocator.free(result.text);
     result.text = published;
@@ -1947,10 +1679,8 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
     try paths.encoder.verify(a, io);
     try paths.decoder.verify(a, io);
     try control.check();
-    try control.check();
     transfer_response = true;
     return .{
-        .allocator = a,
         .generation = result,
         .answer_guard = answer_guard,
         .record_gate = .closed,
@@ -1966,10 +1696,6 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         .soft_rows = pooled.document_count,
         .question_tokens = preflight.question_tokens,
         .citations = citations,
-        .record_text = &.{},
-        .raw_text = raw_text,
-        .min_snap_cosine = 1,
-        .timings = timer.timings,
         .soft_only = true,
         .context_source = if (stored_documents != null) .supplied_embeddings else .supplied_documents,
         .response_lease = response_lease,
@@ -2190,61 +1916,6 @@ test "Memorilla hybrid span bundles are detected from the pinned protocol" {
     ;
     try Write.bundle(a, io, temp.dir, routed_json, routed_json);
     try std.testing.expectError(error.UnsupportedMemorillaProfile, readSpanProtocol(a, dir));
-}
-
-test "Memorilla hybrid span timings group the timer stages" {
-    var timings = SpanTimings{};
-    for ([_]struct { []const u8, f64 }{
-        .{ "pooled", 30 },   .{ "span_features", 60 }, .{ "span_head", 5 },  .{ "wide_features", 100 },
-        .{ "wide_head", 6 }, .{ "read_plan", 0.5 },    .{ "window", 0.25 },  .{ "verify_paths", 0.25 },
-        .{ "soft_rows", 4 }, .{ "window_rows", 1 },    .{ "generate", 200 }, .{ "generate", 10 },
-    }) |entry| timings.add(entry[0], entry[1]);
-    try std.testing.expectEqual(@as(f64, 30), timings.pooled_ms);
-    try std.testing.expectEqual(@as(f64, 60), timings.span_features_ms);
-    try std.testing.expectEqual(@as(f64, 5), timings.span_head_ms);
-    try std.testing.expectEqual(@as(f64, 100), timings.wide_features_ms);
-    try std.testing.expectEqual(@as(f64, 6), timings.wide_head_ms);
-    // Read plan, window, path checks and the window rows.
-    try std.testing.expectEqual(@as(f64, 2), timings.window_ms);
-    try std.testing.expectEqual(@as(f64, 4), timings.soft_rows_ms);
-    try std.testing.expectEqual(@as(f64, 210), timings.generate_ms);
-    try std.testing.expectEqual(@as(f64, 0), timings.total_ms);
-}
-
-test "Memorilla hybrid span and window regions map copy positions to document bytes" {
-    const a = std.testing.allocator;
-    const documents = [_][]const u8{ "Site Alpha.", "Gate code Kq9-0012 opens the yard." };
-    // Copy positions: 0..2 cover document 0, 3..9 document 1 (one range per piece).
-    const sources = [_]copy.SourceRange{
-        .{ .document = 0, .start = 0, .end = 4 },   .{ .document = 0, .start = 4, .end = 10 },  .{ .document = 0, .start = 10, .end = 11 },
-        .{ .document = 1, .start = 0, .end = 4 },   .{ .document = 1, .start = 4, .end = 9 },   .{ .document = 1, .start = 9, .end = 14 },
-        .{ .document = 1, .start = 14, .end = 18 }, .{ .document = 1, .start = 18, .end = 24 }, .{ .document = 1, .start = 24, .end = 28 },
-        .{ .document = 1, .start = 28, .end = 34 },
-    };
-    // The inclusive span 5..6 is " Kq9-" + "0012" (bytes 9..18, trimmed to 10..18).
-    const region = spanRegion(.{ .start = 5, .end = 6, .score = 1, .null_score = 0 });
-    try std.testing.expectEqual(@as(usize, 5), region.first);
-    try std.testing.expectEqual(@as(usize, 7), region.last);
-    var span = try copy.buildCitations(a, &.{region}, &sources, &documents, null);
-    defer span.deinit();
-    try std.testing.expect(!span.unavailable);
-    try std.testing.expectEqual(@as(usize, 1), span.items.len);
-    try std.testing.expectEqual(@as(usize, 1), span.items[0].document_index);
-    try std.testing.expectEqualStrings("Kq9-0012", span.items[0].text);
-    try std.testing.expectEqual(@as(usize, 10), span.items[0].start);
-    try std.testing.expectEqual(@as(usize, 18), span.items[0].end);
-    try std.testing.expect(!span.items[0].supports_answer);
-    var window = try copy.buildCitations(a, &.{span_window.windowSpan(.{ .lo = 3, .hi = 10 })}, &sources, &documents, null);
-    defer window.deinit();
-    try std.testing.expectEqual(@as(usize, 1), window.items.len);
-    try std.testing.expectEqualStrings(documents[1], window.items[0].text);
-    // A one-token span; an unmappable source map is reported, not an error.
-    const single = spanRegion(.{ .start = 2, .end = 2, .score = 1, .null_score = 0 });
-    try std.testing.expectEqual(@as(usize, 3), single.last);
-    var missing = try copy.buildCitations(a, &.{single}, null, &documents, null);
-    defer missing.deinit();
-    try std.testing.expect(missing.unavailable);
-    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
 }
 
 test "Memorilla hybrid soft-only requests report the bundle's pinned digests" {

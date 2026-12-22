@@ -14,6 +14,8 @@
 // limitations under the License.
 
 pub const pjrt_options = @import("execution/pjrt_options.zig");
+pub const model_selection = @import("registry/model_selection.zig");
+pub const memorilla_models = @import("models/memorilla_qualification.zig");
 pub const pull_diagnostics = @import("registry/pull_diagnostics.zig");
 
 const build_options = @import("build_options");
@@ -54,7 +56,9 @@ pub const native_backend_choice = @import("native_backend_choice.zig");
 pub const metal_generated_quant_stats = @import("metal_generated_quant_stats.zig");
 pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const server = struct {
-    pub const gemmarilla_service = @import("server/gemmarilla_service.zig");
+    pub const memorilla = @import("server/memorilla_service.zig");
+    pub const memorilla_copy = @import("server/memorilla_research_service.zig");
+    pub const memorilla_hybrid = @import("server/memorilla_hybrid_service.zig");
     pub const model_manager = @import("server/model_manager.zig");
 };
 pub const pipelines = struct {

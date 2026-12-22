@@ -228,12 +228,7 @@ test {
     _ = @import("pipelines/memorilla_encoder.zig");
     _ = @import("server/memorilla_service.zig");
     _ = @import("server/memorilla_reader_cache.zig");
-    _ = @import("server/memorilla_span_head_cache.zig");
-    _ = @import("server/source_decoder_service.zig");
-    _ = @import("server/memorilla_verified_service.zig");
     _ = @import("server/memorilla_artifact_fence.zig");
-    _ = @import("server/memorilla_request.zig");
-    _ = @import("pipelines/memorilla_grounding.zig");
     _ = @import("pipelines/memorilla_generation.zig");
     _ = @import("pipelines/memorilla_copy.zig");
     _ = @import("pipelines/memorilla_token_features.zig");

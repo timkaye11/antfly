@@ -21,6 +21,8 @@
 const std = @import("std");
 const reader = @import("../models/memorilla_runtime.zig");
 const research = @import("../models/memorilla_research_runtime.zig");
+const encoder_lora = @import("../models/memorilla_encoder_lora.zig");
+const reader_bundle = @import("../models/memorilla.zig");
 const span_head = @import("../models/memorilla_span_head_runtime.zig");
 const memory = @import("../runtime/root.zig").tier.memory;
 const BackendType = @import("../backends/backends.zig").BackendType;
@@ -382,3 +384,86 @@ test "Memorilla research reader cache fences every pinned research file with its
     try std.testing.expectEqual(@as(usize, 2), ResearchTestOwner.closed);
     try std.testing.expectEqual(@as(usize, 0), manager.controller.snapshot().backend_weight_bytes);
 }
+
+/// The bundle's run-time encoder LoRA (`encoder-lora.safetensors`, pinned with
+/// `candidate.json` and `protocol.json`), cached per encoder with the same
+/// fence: full verification on a miss, stat identity on a hit.
+pub const adapter_identity_files = [_][]const u8{ "manifest.json", encoder_lora.file_name, reader_bundle.research_candidate_file, reader_bundle.research_protocol_file };
+
+pub const AdapterCache = struct {
+    const Entry = struct { adapter: encoder_lora.Adapter, identity: Identity, geometry: encoder_lora.Geometry, lease: memory.AdmissionLease };
+
+    mutex: std.atomic.Mutex = .unlocked,
+    entry: ?Entry = null,
+
+    /// Holds the cache mutex: the adapter is read-only while borrowed.
+    pub const Handle = struct {
+        cache: *AdapterCache,
+
+        pub fn adapter(self: *const Handle) *const encoder_lora.Adapter {
+            return &self.cache.entry.?.adapter;
+        }
+
+        pub fn deinit(self: *Handle) void {
+            self.cache.mutex.unlock();
+            self.* = undefined;
+        }
+    };
+
+    fn retire(self: *AdapterCache) void {
+        if (self.entry) |*entry| {
+            entry.adapter.deinit();
+            entry.lease.release();
+            self.entry = null;
+        }
+    }
+
+    pub fn deinit(self: *AdapterCache) void {
+        self.retire();
+        self.* = undefined;
+    }
+
+    fn observe(self: *AdapterCache, a: A, io: std.Io, directory: []const u8, geometry: encoder_lora.Geometry, control: Control, observed: *Identity) !bool {
+        observed.* = identity(a, io, directory, &adapter_identity_files, control) catch |err| {
+            self.retire();
+            return err;
+        };
+        if (self.entry) |*entry| {
+            if (std.meta.eql(entry.identity, observed.*) and std.meta.eql(entry.geometry, geometry)) return true;
+            self.retire();
+        }
+        return false;
+    }
+
+    /// Borrow the bundle's adapter, loading and verifying it on a miss into
+    /// `allocator` (the encoder's long-lived allocator). The load and the
+    /// admission happen outside the mutex.
+    pub fn acquire(self: *AdapterCache, allocator: A, a: A, io: std.Io, manager: anytype, directory: []const u8, geometry: encoder_lora.Geometry, limits: memory.Limits, control: Control) !Handle {
+        var first: Identity = undefined;
+        try control.lock(&self.mutex);
+        const hit = self.observe(a, io, directory, geometry, control, &first) catch |err| {
+            self.mutex.unlock();
+            return err;
+        };
+        if (hit) return .{ .cache = self };
+        self.mutex.unlock();
+        var loaded = try encoder_lora.loadBundle(allocator, directory, geometry);
+        var owns_loaded = true;
+        defer if (owns_loaded) loaded.deinit();
+        const after = try identity(a, io, directory, &adapter_identity_files, control);
+        if (!std.meta.eql(first, after)) return error.ModelArtifactsChanging;
+        var lease = try manager.acquireRunResourceAmounts(.cpu, limits, .{ .host_weight_bytes = loaded.bytes() });
+        var owns_lease = true;
+        defer if (owns_lease) lease.release();
+        try control.lock(&self.mutex);
+        errdefer self.mutex.unlock();
+        var now: Identity = undefined;
+        // A racing miss may have installed the same adapter: reuse it.
+        if (try self.observe(a, io, directory, geometry, control, &now)) return .{ .cache = self };
+        if (!std.meta.eql(now, after)) return error.ModelArtifactsChanging;
+        self.entry = .{ .adapter = loaded, .identity = now, .geometry = geometry, .lease = lease };
+        owns_loaded = false;
+        owns_lease = false;
+        return .{ .cache = self };
+    }
+};

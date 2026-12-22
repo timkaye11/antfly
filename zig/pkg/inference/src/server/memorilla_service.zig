@@ -14,7 +14,7 @@
 // limitations under the License.
 
 //! Supplied-feature composition under explicit model, reader and request
-//! leases. Authentication and node-wide queueing precede this boundary.
+//! leases. The native runner owns the model manager for its lifetime.
 const std = @import("std");
 const platform = @import("antfly_platform");
 const manager_mod = @import("model_manager.zig");
@@ -35,12 +35,53 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
     fn deinit(_: *@This()) void {}
 };
 const A = std.mem.Allocator;
-pub const Profile = platform.inference_settings.MemorillaProfile;
+pub const Profile = struct {
+    pub const ReaderKind = enum { released, encoder_lora_research, hybrid_research };
+
+    name: []const u8,
+    encoder: []const u8,
+    decoder: []const u8,
+    memory_module_path: []const u8,
+    max_documents: usize = 64,
+    max_new_tokens: usize = 128,
+    reader_kind: ReaderKind = .released,
+    released_memory_module_path: ?[]const u8 = null,
+
+    pub fn validate(self: Profile) !void {
+        if (self.name.len > 128 or self.max_documents == 0 or self.max_documents > qualified.max_documents or
+            self.max_new_tokens == 0 or self.max_new_tokens > 128) return error.InvalidMemorillaConfig;
+        if ((self.reader_kind == .hybrid_research) != (self.released_memory_module_path != null))
+            return error.InvalidMemorillaConfig;
+        for ([_]?[]const u8{ self.name, self.encoder, self.decoder, self.memory_module_path, self.released_memory_module_path }) |item| {
+            const value = item orelse continue;
+            if (value.len == 0 or value.len > 4096 or !std.unicode.utf8ValidateSlice(value) or std.mem.indexOfScalar(u8, value, 0) != null)
+                return error.InvalidMemorillaConfig;
+        }
+    }
+};
+
+pub const max_document_bytes = 8192;
+
+pub fn validateSources(texts: []const []const u8) !void {
+    if (texts.len == 0 or texts.len > qualified.max_documents) return error.InvalidMemorillaSourceCount;
+    var total: usize = 0;
+    for (texts) |text| {
+        if (text.len > max_document_bytes) return error.MemorillaSourceTextLimitExceeded;
+        total += text.len;
+        if (total > 32 * 1024) return error.MemorillaSourceTextLimitExceeded;
+        const view = std.unicode.Utf8View.init(text) catch return error.InvalidMemorillaSourceText;
+        if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidMemorillaSourceText;
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (!qualified.pythonWhitespace(cp)) break;
+        } else return error.InvalidMemorillaSourceText;
+    }
+}
 pub const Paths = struct { encoder: selection.ResolvedModel, decoder: selection.ResolvedModel };
 
 /// Warm preflight borrows the already admitted tokenizer without loading a
 /// backend on cold or invalid requests. The pin outlives every use of the
-/// tokenizer and chat template, including source-only decoder preparation.
+/// tokenizer and chat template.
 pub const GenerationAssets = union(enum) {
     loaded: manager_mod.ModelHandle,
     owned: struct { manifest: manifest_mod.ModelManifest, assets: manager_mod.ModelManager.TokenizerAssets },
@@ -139,29 +180,22 @@ pub const Options = struct {
     span_gate_policy: ?@import("../pipelines/memorilla_span.zig").GatePolicy = null,
     /// Hybrid span-window bundles with gate routes only: the request's task
     /// profile (a row of `span_gate_routes.profiles`), whose offset gates the
-    /// window under any policy. Internal for now; not decoded
-    /// from the HTTP request body.
+    /// window under any policy.
     span_gate_profile: ?[]const u8 = null,
     /// Hybrid span-window bundles with `span_read_cascade` only:
     /// `narrow` (top two candidates, 32-row window), `wide` (candidates to
     /// the cascade's token budget, its window) or `auto` (the cascade; the
-    /// default). A bundle without a cascade refuses any mode. Decoded from
-    /// the HTTP `read_mode` (`auto`, `narrow`, `wide`).
+    /// default). A bundle without a cascade refuses any mode.
     span_read_mode: ?@import("../pipelines/memorilla_span.zig").ReadMode = null,
-    /// Hybrid span-window bundles only (HTTP `read_mode: none`): skip the
+    /// Hybrid span-window bundles only (`read_mode: none`): skip the
     /// span pass and answer from the 16 soft rows alone under the released
     /// helpful prompt, exactly the closed-gate path (stock Memorilla over the
     /// same pooled vectors). Exclusive with `span_read_mode`.
     span_soft_only: bool = false,
-    /// Cascade `auto` requests: whether the wide pass reuses the narrow
-    /// pass's feature rows of the shared leading documents (null: the
-    /// `ANTFLY_MEMORILLA_SPAN_CASCADE_REUSE` default, on). Internal research
-    /// A/B switch; not decoded from HTTP.
-    span_cascade_reuse: ?bool = null,
     /// The question's stored (retrieval-time) pooled vector: unit norm,
     /// `qualified.width` wide, FP16-representable. When present the request
     /// reuses it instead of encoding the question (the caller already embedded
-    /// the question to retrieve). Internal; not decoded from HTTP.
+    /// the question to retrieve).
     stored_question: ?[]const f32 = null,
     /// Hybrid only: the collection's stored chunk vectors for the soft half
     /// (as the native service reads them) instead of pooling the span
@@ -215,7 +249,7 @@ pub const OwnedResult = struct {
 };
 
 pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize) !void {
-    try (platform.inference_settings.Memorilla{ .enabled = true, .profiles = &.{profile} }).validate();
+    try profile.validate();
     if (question.len > 8192) return error.MemorillaTextLimitExceeded;
     _ = try qualified.canonicalQuestion(question);
     if (!std.mem.eql(u8, identity, &qualified.executionIdentity(.qwen3_encoder_f32_v1))) return error.IncompatibleMemorillaProducer;

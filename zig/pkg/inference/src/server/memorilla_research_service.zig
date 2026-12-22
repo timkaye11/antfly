@@ -27,7 +27,6 @@ const encoder = @import("../pipelines/memorilla_encoder.zig");
 const memory_pipeline = @import("../pipelines/memorilla.zig");
 const token_features = @import("../pipelines/memorilla_token_features.zig");
 const copy = @import("../pipelines/memorilla_copy.zig");
-const grounding = @import("../pipelines/memorilla_grounding.zig");
 const decode = @import("../pipelines/memorilla_generation.zig");
 const generation = @import("../pipelines/generation.zig");
 const factory = @import("../architectures/session_factory.zig");
@@ -166,18 +165,18 @@ pub const OwnedResult = struct {
     }
 };
 
-/// Pre-admission validation shared with the HTTP handler. Only policy and
+/// Validate before model admission. Only policy and
 /// shape; no model, reader or GPU state is consulted.
 pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const u8, identity: []const u8, max_new_tokens: usize) !void {
-    try (platform.inference_settings.Memorilla{ .enabled = true, .profiles = &.{profile} }).validate();
+    try profile.validate();
     if (profile.reader_kind != .encoder_lora_research) return error.UnsupportedMemorillaProfile;
-    if (question.len > grounding.max_document_bytes) return error.MemorillaTextLimitExceeded;
+    if (question.len > common.max_document_bytes) return error.MemorillaTextLimitExceeded;
     _ = try qualified.canonicalQuestion(question);
     if (!std.mem.eql(u8, identity, &qualified.executionIdentity(encoder_profile))) return error.IncompatibleMemorillaProducer;
     if (max_new_tokens == 0 or max_new_tokens > profile.max_new_tokens) return error.MemorillaGenerationLimitExceeded;
     if (documents.len == 0) return error.EmptyMemorillaCollection;
     if (documents.len > profile.max_documents) return error.MemorillaCollectionBudgetExceeded;
-    try grounding.validateSources(documents, documents.len);
+    try common.validateSources(documents);
 }
 
 fn requireLimits(limits: memory.Limits) !void {

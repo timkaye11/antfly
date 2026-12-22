@@ -5620,66 +5620,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/ai/v1/memorilla/generate": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Generate a memory answer with optional source verification
-         * @description Requires inference.memorilla.enabled and an administrator-configured
-         *     profile. Runs the native question encoder, released memory module, and
-         *     decoder with the qualified F32 CUDA arithmetic and fresh F32 KV.
-         *     Responses are buffered. Streaming, sampling, caller-selected assets,
-         *     prefix caches, and speculative decoding are not accepted by this route.
-         *     Caller-supplied embeddings are a compatibility-bound model input, not
-         *     proof of database authorization, freshness, provenance, or coverage.
-         *     Explicit context_mode=source_verified also requires aligned document_texts.
-         *     An independent source answer is generated without showing the memory
-         *     candidate and must pass the model entailment check. The memory candidate
-         *     can be published only if it agrees exactly after boundary whitespace
-         *     trimming; otherwise the supported source answer is used. Incomplete,
-         *     truncated or unsupported source answers cause abstention.
-         *     Responses identify the final answer path and account
-         *     for all internal generation and verification calls. A model support
-         *     judgment is not a formal proof, and text/vector pairing is caller-supplied.
-         *
-         *     Profiles configured with reader_kind=encoder_lora_research serve the
-         *     experimental encoder-LoRA copy candidate. They take document_texts in
-         *     latent mode, encode them server-side with the merged research encoder,
-         *     reject document_embeddings (400) and source_verified (409), require the
-         *     fixed research encoder identity, and report context_source
-         *     supplied_documents with candidate_sha256. An answer-format guard
-         *     replaces decoder text that is not a short fact (a few words of
-         *     letters, digits, hyphen, period and apostrophe, or the literal
-         *     UNKNOWN) with UNKNOWN and finish_reason abstained, reported in
-         *     answer_guard. Every span copied into the memory record is returned in
-         *     citations with its document_index and UTF-8 byte range [start, end)
-         *     in that document_texts entry. This path is not qualified.
-         *
-         *     Profiles configured with reader_kind=hybrid_research also take
-         *     read_mode (auto, narrow or wide on a bundle with a span read cascade;
-         *     none on any span bundle answers from the soft rows alone, i.e. stock
-         *     Memorilla over the same pooled vectors) and include_diagnostics, which
-         *     adds a diagnostics object (cascade margins and decision, gate, span and
-         *     window as document byte ranges, the raw answer and stage timings).
-         *     Hybrid span bundles optionally reuse document_embeddings for the soft
-         *     reader. Span reads also require aligned document_texts for per-token
-         *     encoding and citations. With read_mode none, supplied embeddings can
-         *     be used on their own. Other profile kinds reject the hybrid read and
-         *     diagnostic options with 400.
-         */
-        post: operations["generateMemorilla"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/ai/v1/generate": {
         parameters: {
             query?: never;
@@ -9948,20 +9888,6 @@ export interface components {
             /** @description Human-readable last extraction or materialization error summary, when available. */
             last_error_message?: string | null;
             reprocess?: components["schemas"]["DocumentArtifactReprocessStatus"];
-            /** @description Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact. */
-            resolution?: {
-                config_generation?: number;
-                skipped_mentions?: number;
-                entities?: {
-                    local_id?: string;
-                    decision?: string;
-                    confidence?: number;
-                    doc_ref?: {
-                        table?: string;
-                        key?: string;
-                    };
-                }[];
-            };
             /** @description Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it. */
             manifest_json?: string;
             /** @description Optional opaque JSON state for incremental processing. Present only for raw detail responses. */
@@ -19049,17 +18975,15 @@ export interface components {
         TextChunkOptions: {
             /** @description Target number of tokens per chunk. */
             target_tokens?: number;
-            /** @description Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less. */
+            /** @description Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers. */
             overlap_tokens?: number;
             /**
              * @description Minimum non-whitespace Unicode scalar values in a fixed text chunk. Shorter chunks are omitted before storage and embedding; original source offsets are preserved. Zero disables filtering (default). Does not filter model-aware media windows or image/audio chunks.
              * @default 0
              */
             min_chars?: number;
-            /** @description Preferred split point. Short sections may share a chunk by default. */
+            /** @description Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers. */
             separator?: string;
-            /** @description Prevent packing and overlap across the separator in fixed text chunk requests. */
-            hard_separator?: boolean;
         };
         /** @description Options specific to audio chunking. */
         AudioChunkOptions: {
@@ -20595,7 +20519,6 @@ export interface components {
             /** @description For a single choice, require this gap between the highest and second-highest cosine similarities. For multi_choice, require every score to be at least this distance from its own selection threshold; otherwise abstain. */
             min_margin?: number;
         };
-        /** @description GLiNER reserves parentheses and the schema markers [P], [L], [C], [E], [R], [DESCRIPTION], [EXAMPLE], [OUTPUT], [SEP_TEXT] and [SEP_STRUCT] in names, instructions, choice values and descriptions. Input text is unrestricted. */
         ChoiceDecisionQuestion: {
             /** @enum {string} */
             type: "choice";
@@ -26074,8 +25997,6 @@ export interface components {
             reason?: string;
             wait?: components["schemas"]["ResolverWait"];
         };
-        InferenceMemorillaGenerateRequest: components["schemas"]["MemorillaGenerateRequest"];
-        InferenceMemorillaGenerateResponse: components["schemas"]["MemorillaGenerateResponse"];
         /** @description One loading or loaded incarnation of a model in this inference server. Backend session and composite-cache implementation details are private. */
         InferenceModelInstance: {
             /** @description Opaque incarnation identifier; changes after eviction and reload. */
@@ -26129,7 +26050,7 @@ export interface components {
              * @description Machine-readable capacity source when the failure is retryable
              * @enum {string}
              */
-            reason?: "inference_capacity" | "inference_admission" | "model_publication";
+            reason?: "inference_capacity" | "inference_admission";
             /** @description Whether retrying the request may succeed */
             retryable?: boolean;
             /** @description Minimum retry delay in milliseconds */
@@ -26161,7 +26082,7 @@ export interface components {
              * @description Machine-readable capacity source
              * @enum {string}
              */
-            reason: "inference_capacity" | "inference_admission" | "model_publication";
+            reason: "inference_capacity" | "inference_admission";
             /**
              * @description Always true for a transient-capacity response
              * @enum {boolean}
@@ -26430,8 +26351,6 @@ export interface components {
             object: "chunk";
             /** @description Position of this chunk object in the response data array. */
             index: number;
-            /** @description Zero-based separator section containing the start of a text chunk, including empty sections. */
-            section_index?: number;
         };
         InferenceRerankRequest: {
             /**
@@ -26584,8 +26503,6 @@ export interface components {
         };
         /** @description Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only. */
         InferenceReadRequest: {
-            /** @description Return document source fingerprints and page counts without processing pages. */
-            metadata_only?: boolean;
             /**
              * @description Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
              * @example lightonai/LightOnOCR-3-0.8B
@@ -33819,291 +33736,6 @@ export interface components {
                 [key: string]: unknown;
             };
         };
-        /**
-         * @description Generate a buffered answer over caller-supplied stored document embeddings.
-         *     Features must be full-width normalized outputs of the configured encoder
-         *     execution profile. The server applies the pinned FP16-storage/BF16-readout
-         *     conversion. The identity pins compatibility; it does not authenticate the
-         *     origin, authorization, or collection coverage of caller-supplied vectors.
-         *     The first release supports greedy decoding with fresh F32 KV only.
-         *     context_mode=source_verified generates an independent source answer and
-         *     checks its support. A memory candidate requires exact agreement with that
-         *     supported answer; otherwise the source answer or abstention is returned.
-         *     This explicit mode does not establish
-         *     source truth, authorization, or text/vector association cryptographically.
-         *     Profiles configured with reader_kind=encoder_lora_research or
-         *     hybrid_research instead take document_texts in latent mode and encode
-         *     them server-side and reject source_verified. Hybrid span profiles can
-         *     reuse caller-supplied document_embeddings for the soft reader. The
-         *     server still encodes the question and the text tokens used by the span head.
-         */
-        MemorillaGenerateRequest: {
-            /** @description Name from inference.memorilla.profiles. Requests cannot override the bound model assets or memory module. */
-            model: string;
-            /** @description A nonempty question admitted to the configured encoder's 256-token limit after canonical whitespace normalization. */
-            question: string;
-            /**
-             * @description Required for released profiles. Optional for hybrid_research span
-             *     bundles to reuse stored soft-memory vectors. Send one vector for
-             *     each passage, with matching text and vector order. For read_mode
-             *     none, the texts may be omitted if vectors are supplied. Vectors
-             *     must be finite, normalized, and produced by the configured encoder
-             *     identity. Encoder-LoRA-only and copy17 hybrid profiles reject
-             *     this field.
-             */
-            document_embeddings?: number[][];
-            /** @description Exact model_identity returned by the configured encoder. For released profiles this is the qualified encoder identity; for encoder_lora_research profiles it is the fixed research encoder identity; for hybrid_research profiles it is the qualified (stock) encoder identity, because both passes run on the stock encoder. Ordinary mixed-precision encoder identities are incompatible. */
-            encoder_execution_identity: string;
-            /**
-             * @description Maximum tokens for each answer candidate, including an optional source repair. Source-verified mode generates a memory candidate and an independent source answer, with at most one source repair and two verifier calls of eight tokens each; usage reports all phases. Every phase also respects profile and operator ceilings.
-             * @default 64
-             */
-            max_new_tokens?: number;
-            /**
-             * @description Latent uses stored features alone. Source-verified mode requires document_texts and explicitly checks or replaces the memory candidate using their contents.
-             * @default latent
-             * @enum {string}
-             */
-            context_mode?: "latent" | "source_verified";
-            /**
-             * @description Released profiles: required only for source_verified and rejected in
-             *     latent mode. One nonblank UTF-8 source text per embedding row, in the
-             *     same order; at most 8192 bytes each and 32768 source bytes total. The
-             *     complete rendered prompt must fit the 1024-token internal bound and
-             *     operator limits, without truncation. Pairing is asserted by the
-             *     caller, not recomputed or authenticated.
-             *     encoder_lora_research profiles: required in latent mode (1 to 64
-             *     texts, same per-text and total byte limits); the server encodes
-             *     each text with the merged research encoder.
-             *     hybrid_research profiles: required for span reads. With a cascade,
-             *     send ranked passages, best first. The span encoder processes the
-             *     selected source text with run-time encoder LoRA. The soft reader
-             *     uses aligned document_embeddings when supplied or pools each text
-             *     with the stock encoder. Without vectors, long texts are split into
-             *     sentence-greedy chunks of at most 128 tokens once they exceed the
-             *     256-token pooled limit, with at most 64 vectors. With read_mode none
-             *     and supplied vectors, document_texts may be omitted.
-             */
-            document_texts?: string[];
-            /**
-             * @description hybrid_research profiles only (400 for other kinds). Absent keeps
-             *     the bundle's default read (auto on a bundle with a span read
-             *     cascade; every text on a span bundle without one). auto, narrow
-             *     and wide need a bundle with a span read cascade (400 otherwise):
-             *     narrow reads the top two texts with a 32-token window; wide reads
-             *     texts in order while their encoder tokens stay within the
-             *     cascade's budget, with its wider window; auto reads narrow and
-             *     reads wide when the narrow margin is below the cascade threshold,
-             *     reusing the narrow pass's work. none needs a span bundle and skips
-             *     the span pass: the decoder reads the 16 soft rows alone under the
-             *     released helpful prompt, the closed-gate path, i.e. stock
-             *     Memorilla over the same pooled vectors (record_gate closed,
-             *     memory_tokens 16, no citations).
-             * @enum {string}
-             */
-            read_mode?: "auto" | "narrow" | "wide" | "none";
-            /**
-             * @description hybrid_research profiles only (true is 400 for other kinds). Adds the diagnostics object to the response; the answer and every other field are unchanged.
-             * @default false
-             */
-            include_diagnostics?: boolean;
-        };
-        /** @description A region of one caller document that the copy head copied into the memory record (encoder_lora_research profiles). */
-        MemorillaCitation: {
-            /** @description Index into the request's document_texts. */
-            document_index: number;
-            /** @description Inclusive UTF-8 byte offset into document_texts[document_index]. Offsets count bytes of the UTF-8 encoding, not characters or UTF-16 code units, and always fall on character boundaries. */
-            start: number;
-            /** @description Exclusive UTF-8 byte offset into document_texts[document_index]; end > start. */
-            end: number;
-            /** @description Exactly the bytes document_texts[document_index][start:end]. The region covers the copied tokens widened to whole characters, with surrounding whitespace trimmed. */
-            text: string;
-            /** @description True when the published answer occurs in text (match is exact or case_insensitive). Always false when the published answer is UNKNOWN, including a guard abstention. */
-            supports_answer: boolean;
-            /**
-             * @description How the published answer occurs in text; case_insensitive ignores ASCII case only.
-             * @enum {string}
-             */
-            match: "exact" | "case_insensitive" | "none";
-        };
-        MemorillaGenerateUsage: {
-            encoder_query_tokens: number;
-            prompt_tokens: number;
-            completion_tokens: number;
-            /** @description Source-verified mode only. Decoder prompt tokens across memory, independent source answering, bounded repair and verification phases, regardless of the final answer path. */
-            total_prompt_tokens?: number;
-            /** @description Source-verified mode only. Actual decoder output tokens across every phase, including discarded candidates and verifier labels. */
-            total_completion_tokens?: number;
-            /** @description At most one initial source check and one check of a bounded repair. Every generated phase is included in total token usage. */
-            verification_calls?: number;
-            /** @description Source-verified mode only. True when the final selection uses the source-answer or abstention path, false for memory_verified. Independent source-answer work occurs even for memory_verified and is included in total token usage. */
-            source_fallback_used?: boolean;
-        };
-        /** @description A region of one caller document, mapped from encoder copy positions the way citations are. */
-        MemorillaDiagnosticRegion: {
-            /** @description Index into the request's document_texts. */
-            document_index: number;
-            /** @description Inclusive UTF-8 byte offset into document_texts[document_index], on a character boundary. */
-            start: number;
-            /** @description Exclusive UTF-8 byte offset; end > start. */
-            end: number;
-            /** @description Exactly the bytes document_texts[document_index][start:end], surrounding whitespace trimmed. */
-            text: string;
-        };
-        MemorillaDiagnosticWindow: {
-            /** @description The evidence window as the decoder reads it when the gate opens (its tokens padded with spaces to window_rows), decoded. */
-            text: string;
-            /** @description Where the window sits in document_texts, one region per document it touches (a window never crosses documents today). Empty when citations_unavailable. */
-            regions: components["schemas"]["MemorillaDiagnosticRegion"][];
-        };
-        /**
-         * @description Server-side stage times in milliseconds. Each stage is measured from
-         *     the end of the previous one, so it also carries the model-handle and
-         *     integrity checks done since. total spans the whole service call
-         *     (preflight, admission and every stage); queueing before it is not
-         *     included.
-         */
-        MemorillaDiagnosticTimings: {
-            /** @description Stock-encoder pooled vectors of the texts and the question. */
-            pooled: number;
-            /** @description The first span pass's per-token encoder features (encoder LoRA at run time). Absent for read_mode none. */
-            span_features?: number;
-            /** @description The first pass's span head, including the decoder handle acquisition before it. Absent for read_mode none. */
-            span_head?: number;
-            /** @description The cascade's wide pass features (reusing the narrow pass's leading rows). Present only when a wide pass ran after the first pass. */
-            wide_features?: number;
-            /** @description The wide pass's span head. Present only with wide_features. */
-            wide_head?: number;
-            /** @description Read plan, evidence window, path checks and the window's embedding rows. Absent for read_mode none. */
-            window?: number;
-            /** @description The released reader's 16 soft rows. */
-            soft_rows: number;
-            /** @description Decoder prefill and greedy decoding. */
-            generate: number;
-            total: number;
-        };
-        /**
-         * @description hybrid_research profiles with include_diagnostics only: how the span
-         *     hybrid read the request. Fields that do not apply are absent (never
-         *     null). Margins are score - null_score - the bundle's span gate
-         *     threshold; the cascade widens when the narrow margin is below
-         *     cascade_threshold, and the gate opens when margin >= gate_offset.
-         *     Research diagnostics, not a stable contract.
-         */
-        MemorillaDiagnostics: {
-            /**
-             * @description The read the request ran. all is a span bundle without a cascade (every text is read). Absent for a copy-head (non-span) bundle.
-             * @enum {string}
-             */
-            read_mode?: "auto" | "narrow" | "wide" | "none" | "all";
-            /**
-             * @description Cascade only. The pass whose record the request used.
-             * @enum {string}
-             */
-            read_pass?: "narrow" | "wide";
-            /** @description Cascade only. True when auto used the wide pass. */
-            widened?: boolean;
-            /** @description Cascade only. The narrow margin below which auto reads wide. */
-            cascade_threshold?: number;
-            /** @description Cascade only. Margin of the narrow pass; absent when it did not run. */
-            narrow_margin?: number;
-            /** @description Cascade only. Margin of the wide pass; absent when it did not run. */
-            wide_margin?: number;
-            /** @description Cascade only. Why the narrow read set was skipped at preflight (an error name); absent when usable. */
-            narrow_unavailable?: string;
-            /** @description Cascade only. Why the wide read set was skipped at preflight; absent when usable. */
-            wide_unavailable?: string;
-            /** @description Leading texts the used pass read. */
-            read_documents?: number;
-            /** @description Copy tokens of the used pass's read set. */
-            read_tokens?: number;
-            /** @description Encoder tokens the wide read budget summed; absent when no budget applied. */
-            read_budget_tokens?: number;
-            /** @description Evidence window rows of the used pass (32 narrow, the cascade's width wide). */
-            window_rows?: number;
-            /** @description Best span score (start plus end logit). */
-            score?: number;
-            /** @description No-answer score. */
-            null_score?: number;
-            /** @description Margin of the record used; the gate compares it with gate_offset. */
-            margin?: number;
-            /** @enum {string} */
-            gate_policy?: "always" | "learned" | "routed";
-            /** @description The offset the margin was compared with; absent for the always policy (the gate is always open). */
-            gate_offset?: number;
-            /** @description Routed or declared gate profile name, when one applied. */
-            gate_profile?: string;
-            /** @description Equals record_gate open. When true the decoder read the soft rows then the window rows. */
-            gate_open: boolean;
-            span?: components["schemas"]["MemorillaDiagnosticRegion"];
-            window?: components["schemas"]["MemorillaDiagnosticWindow"];
-            /** @description The stripped decoder answer before canonicalization and the answer guard. */
-            raw_answer: string;
-            timings_ms?: components["schemas"]["MemorillaDiagnosticTimings"];
-        };
-        MemorillaGenerateResponse: {
-            model: string;
-            text: string;
-            token_ids: number[];
-            /**
-             * @description Abstained is a policy-produced UNKNOWN answer. In source-verified mode it has empty token_ids and zero final completion tokens, and that mode never publishes a truncated factual answer. On encoder_lora_research and hybrid_research profiles it is produced by the answer guard (see answer_guard) and token_ids keep the decoder's output.
-             * @enum {string}
-             */
-            finish_reason: "eos" | "length" | "abstained";
-            input_documents: number;
-            /**
-             * @description Memory slots used by the published answer. Sixteen for latent or approved memory answers; zero for a source-text fallback or policy abstention. Source-verified mode still evaluates an initial memory candidate. hybrid_research reports 32 when the record gate opened (16 soft rows then 16 record rows) and 16 when it closed (soft rows only); span-window bundles report 16 plus the evidence window rows when it opened (48 for a 32-row window, 80 for the cascade's 64-row wide window) and 16 when it closed or read_mode is none.
-             * @enum {integer}
-             */
-            memory_tokens: 0 | 16 | 32 | 48 | 80;
-            /**
-             * @description Inputs used to answer. Hybrid span reads with indexed vectors report supplied_embeddings_and_documents. Soft-only reads using indexed vectors report supplied_embeddings.
-             * @enum {string}
-             */
-            context_source: "supplied_embeddings" | "supplied_embeddings_and_documents" | "supplied_documents";
-            /** @description encoder_lora_research and hybrid_research profiles only. SHA256 of the research candidate.json pinned by the reader bundle and, for encoder_lora_research, by the merged encoder lock (hybrid_research instead checks that the candidate names the bundle's encoder-lora.safetensors digest); it identifies the experimental candidate, not a qualification status. */
-            candidate_sha256?: string;
-            /**
-             * @description encoder_lora_research and hybrid_research profiles only. Outcome of the answer guard applied to the decoder text. The research task answers are short exact facts (a name of a few words, a short code, or the literal UNKNOWN); text that is empty, longer than 64 bytes, more than six words, contains control characters, the memory frame literal Memory as a standalone word or the <|memory|> marker, or bytes outside letters, digits, space, hyphen, period and apostrophe is rejected. hybrid_research answers general questions in sentences, so it applies only the frame-echo rules (empty text, control characters including newlines, the standalone word Memory, the <|memory|> marker). A rejected answer is published as text UNKNOWN with finish_reason abstained; token_ids keep what the decoder produced.
-             * @enum {string}
-             */
-            answer_guard?: "accepted" | "rejected";
-            /** @description encoder_lora_research and hybrid_research profiles only. Where every span the copy head copied into the 16-slot memory record came from, one entry per contiguous cited region of a document, sorted by document_index then start. A copied run that crosses from one document into the next is split per document, and regions of one document that touch or overlap are merged. Empty when nothing was copied or when citations_unavailable is true, and on hybrid_research when record_gate is closed (the decoder then read only soft rows, which are not traceable to source bytes). A citation shows what the memory record copied, not proof that the answer is correct; supports_answer only reports whether the published answer text (on hybrid_research, after canonicalization) occurs in the cited region. */
-            citations?: components["schemas"]["MemorillaCitation"][];
-            /** @description encoder_lora_research and hybrid_research profiles only. True when the encoder tokenizer's pieces did not reproduce the supplied texts byte for byte (for example Unicode normalization changed them), so copied tokens could not be mapped back to byte ranges; citations is then empty and the answer is unaffected. */
-            citations_unavailable?: boolean;
-            /**
-             * @description hybrid_research profiles only. Open when at least one span the copy head copied into the record snapped every slot at cosine 0.85 or more; the decoder then read 32 rows under the merged prompt. Closed (no copied span, or every span carries a low-cosine slot) means the decoder read the 16 soft rows alone under the released helpful prompt.
-             * @enum {string}
-             */
-            record_gate?: "open" | "closed";
-            /** @description hybrid_research profiles only. True when the published text was re-spelled from the record (record casing for a word-aligned case-insensitive match, or the full record word sequence for a dropped-prefix tail of at least three characters). Never true when the gate is closed or the answer is UNKNOWN. */
-            canonicalized?: boolean;
-            /** @description hybrid_research profiles only. SHA256 of the released reader weights that produced the soft rows (memory_module_sha256 is the research reader's). */
-            soft_module_sha256?: string;
-            /**
-             * @description Present in source-verified mode and identifies the actual published answer path.
-             * @enum {string}
-             */
-            answer_path?: "memory_verified" | "source_fallback_verified" | "abstained";
-            /**
-             * @description Model-supported means a completed verifier emitted the exact positive support label. It is a model judgment, not a formal entailment proof or a guarantee that caller-provided source facts are true.
-             * @enum {string}
-             */
-            verification_status?: "model_supported" | "abstained";
-            /**
-             * @description Source text and embedding row association was supplied by the caller; native embeddings are not recomputed to certify it.
-             * @enum {string}
-             */
-            source_alignment?: "caller_supplied";
-            /** @description Source-verified mode only. SHA256 of each original UTF-8 source text, preserving row order; identifies supplied bytes, not source authority or selected supporting citations. */
-            document_text_sha256s?: string[];
-            encoder_execution_identity: string;
-            decoder_execution_identity: string;
-            memory_module_sha256: string;
-            usage: components["schemas"]["MemorillaGenerateUsage"];
-            diagnostics?: components["schemas"]["MemorillaDiagnostics"];
-        };
         /** @description Content part supported by chunking requests. */
         InferenceChunkContentPart: components["schemas"]["TextContentPart"] | components["schemas"]["MediaContentPart"] | components["schemas"]["ChunkSourceReference"];
         /** @description Options for Voice Activity Detection (VAD) based audio segmentation. */
@@ -34554,77 +34186,6 @@ export interface components {
             };
         };
         /**
-         * @description An administrator-configured, immutable Memorilla model composition. Only
-         *     the qualified Qwen3 F32 CUDA profiles are supported for the released
-         *     reader kind. The encoder_lora_research kind serves the experimental
-         *     encoder-LoRA copy candidate from its own locked artifacts; it is not
-         *     qualified and must not be promoted or presented as such. The
-         *     hybrid_research kind composes the released reader's soft memory with
-         *     the research candidate's exact record (also unqualified research).
-         */
-        MemorillaProfileConfig: {
-            name: string;
-            /**
-             * @description Managed encoder reference. For reader_kind=released this uses the
-             *     qwen3_encoder_f32_v1 execution profile. For
-             *     reader_kind=encoder_lora_research it is the merged research encoder
-             *     directory exported by encoder_lora_export.py (manifest profile
-             *     qwen3_encoder_lora_research_f32_v1 with its memorilla_lock.json).
-             *     For reader_kind=hybrid_research it is the stock managed
-             *     qwen3_encoder_f32_v1 encoder, used for both passes: pooled document
-             *     and question vectors without adapters, and per-token record
-             *     features with the hybrid bundle's encoder LoRA applied at run time.
-             */
-            encoder: string;
-            /** @description Managed decoder reference using the qwen3_decoder_f32_kv_f32_v1 execution profile. */
-            decoder: string;
-            /**
-             * @description Local reader bundle directory. For reader_kind=released this is an
-             *     exported released-checkpoint bundle; for
-             *     reader_kind=encoder_lora_research it is the research reader bundle
-             *     (reader, copy head, candidate.json and protocol.json); for
-             *     reader_kind=hybrid_research it is the hybrid research bundle, the
-             *     research bundle plus a pinned encoder-lora.safetensors whose digest
-             *     equals candidate.json encoder_lora_sha256. This path is
-             *     configured by the administrator and cannot be supplied by an
-             *     inference request.
-             */
-            memory_module_path: string;
-            /**
-             * @description Which reader the composition serves. released consumes
-             *     caller-supplied document embeddings and supports source_verified
-             *     mode. encoder_lora_research encodes caller-supplied document_texts
-             *     with the merged research encoder, rejects document_embeddings, does
-             *     not support source_verified, and reports candidate_sha256.
-             *     hybrid_research takes the same document_texts requests and answers
-             *     general questions: 16 soft rows from the released reader
-             *     (released_memory_module_path) over pooled vectors, plus, when the
-             *     record gate opens, the research candidate's 16 exact record rows,
-             *     with the answer re-spelled from the record and its copied spans
-             *     cited.
-             * @default released
-             * @enum {string}
-             */
-            reader_kind?: "released" | "encoder_lora_research" | "hybrid_research";
-            /**
-             * @description Required for reader_kind=hybrid_research and rejected for every
-             *     other kind. Local released reader bundle directory (for example
-             *     the stage3 export) whose 16 soft rows open the hybrid memory.
-             *     Configured by the administrator only.
-             */
-            released_memory_module_path?: string;
-            /** @default 64 */
-            max_documents?: number;
-            /** @default 128 */
-            max_new_tokens?: number;
-        };
-        MemorillaRuntimeConfig: {
-            /** @default false */
-            enabled?: boolean;
-            /** @default [] */
-            profiles?: components["schemas"]["MemorillaProfileConfig"][];
-        };
-        /**
          * @description Low-level content download policy. File downloads always require an
          *     explicit nonempty `allowed_paths` list. In the generic scraper, omitted
          *     `allowed_hosts` for HTTP(S) and `allowed_paths` for S3 do not restrict
@@ -34850,8 +34411,6 @@ export interface components {
             memory_budget_mb?: number;
         };
         RuntimeConfig: {
-            /** @description Disabled-by-default native memory generation over supplied stored features. Profiles bind all model assets administratively; existing resource policy remains authoritative. */
-            memorilla?: components["schemas"]["MemorillaRuntimeConfig"];
             /**
              * @description Encoded HTTP inference body ceiling in MiB, independent of decoded-media resource policy.
              * @default 10
@@ -48179,122 +47738,6 @@ export interface operations {
             };
             /** @description Inference service unavailable. The unified Antfly server also returns this status when authentication is enabled but its backend is not ready. */
             503: components["responses"]["TransientCapacity"];
-        };
-    };
-    generateMemorilla: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["InferenceMemorillaGenerateRequest"];
-            };
-        };
-        responses: {
-            /** @description Buffered answer and actual model usage */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceMemorillaGenerateResponse"];
-                };
-            };
-            /** @description Invalid features or unsupported request options */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Authentication is enabled and valid credentials were not supplied */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Feature disabled or configured profile not found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Request cancelled before publication */
-            408: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Encoder execution identity or model publication changed */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Request exceeds the declared collection, token, or resource limits */
-            413: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Native execution or configured artifact failure */
-            500: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Shared capacity, changing model publication, or required worker unavailable; inspect retryable before retrying. The unified Antfly server also returns this status when authentication is enabled but its backend is not ready. */
-            503: {
-                headers: {
-                    /** @description Minimum retry delay in seconds when the failure is transient */
-                    "Retry-After"?: string;
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Inference deadline expired before publication */
-            504: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
-            /** @description Request exceeds its finite working-memory budget */
-            507: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["InferenceError"];
-                };
-            };
         };
     };
     generateContent: {

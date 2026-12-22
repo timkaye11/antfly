@@ -767,7 +767,6 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
         .http_max_request_tasks = http_max_request_tasks,
         .generation_budget_overrides = resource_policy.inference.memory.limits(inference.server.BudgetOverrides),
         .cooperative_execution = inference.server.CooperativeExecutionConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.cooperative_execution else .{}),
-        .memorilla = if (loaded_config) |cfg| cfg.inference.memorilla else .{},
         .generation_batching = inference.server.GenerationBatchingConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.generation_batching else .{}),
         .max_work_units = resource_policy.inference.admission.workCapacity(),
         .request_limits = resource_policy.inference.request_limits,

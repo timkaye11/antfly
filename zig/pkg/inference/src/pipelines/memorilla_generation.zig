@@ -69,131 +69,6 @@ pub const PreparedText = struct {
     }
 };
 
-/// Ordinary, template-framed text has no virtual slots or reader tensors.
-/// Keep its type distinct so a plain reservation cannot authorize injection.
-pub const PreparedPlainText = struct {
-    allocator: A,
-    rendered: []u8,
-    input_ids: []i64,
-    mode: PlainMode = .plain,
-
-    pub fn deinit(self: *PreparedPlainText) void {
-        self.allocator.free(self.rendered);
-        self.allocator.free(self.input_ids);
-        self.* = undefined;
-    }
-};
-
-/// Internal diagnostic protocol; it is never a public sampler override.
-pub const PlainMode = enum { plain, bounded_thinking };
-pub const think_open_id: i32 = 151667;
-pub const think_close_id: i32 = 151668;
-/// Internal diagnostics only. Public plain generation retains its 128-token cap.
-pub const thinking_max_new_tokens: usize = 2048;
-pub const ThinkingMetadata = struct {
-    raw_tokens: usize = 0,
-    reasoning_body_tokens: usize = 0,
-    opening_count: usize = 0,
-    closing_count: usize = 0,
-    forced_format_tokens: usize = 0,
-    first_close_position: ?usize = null,
-    still_open: bool = false,
-};
-
-/// Counts exactly the intervened trajectory, including the private format
-/// closure. The only token this policy can select instead of argmax is </think>.
-pub const ThinkingState = struct {
-    metadata: ThinkingMetadata = .{},
-    body_token_cap: usize = 64,
-
-    pub fn select(self: *ThinkingState, predicted: i64, control: Control) !i64 {
-        try control.check();
-        if (self.metadata.still_open and self.metadata.reasoning_body_tokens >= self.body_token_cap) {
-            if (predicted != think_close_id) self.metadata.forced_format_tokens += 1;
-            return think_close_id;
-        }
-        return predicted;
-    }
-
-    pub fn observe(self: *ThinkingState, chosen: i64, eos: bool) void {
-        const position = self.metadata.raw_tokens;
-        self.metadata.raw_tokens += 1;
-        if (chosen == think_open_id) {
-            self.metadata.opening_count += 1;
-            self.metadata.still_open = true;
-        } else if (chosen == think_close_id) {
-            self.metadata.closing_count += 1;
-            if (self.metadata.first_close_position == null) self.metadata.first_close_position = position;
-            self.metadata.still_open = false;
-        } else if (self.metadata.still_open and !eos) {
-            self.metadata.reasoning_body_tokens += 1;
-        }
-    }
-};
-
-/// Plain-prompt token cap under the research fast-prefill mode only.
-pub const research_plain_prompt_tokens: usize = 4096;
-
-fn plainLimits(limits: Limits) Limits {
-    var bounded = limits;
-    bounded.max_prompt_bytes = @min(bounded.max_prompt_bytes, 128 * 1024);
-    bounded.max_prompt_tokens = @min(bounded.max_prompt_tokens, if (qualification.researchFastPrefill()) research_plain_prompt_tokens else 1024);
-    bounded.max_new_tokens = @min(bounded.max_new_tokens, 128);
-    return bounded;
-}
-
-fn plainModeLimits(limits: Limits, mode: PlainMode) Limits {
-    var caps = plainLimits(limits);
-    if (mode == .bounded_thinking) caps.max_new_tokens = @min(limits.max_new_tokens, thinking_max_new_tokens);
-    return caps;
-}
-
-pub fn preparePlainText(a: A, tokenizer: tok.Tokenizer, template: *const generation.ChatTemplate, config: gpt_model.Config, system: []const u8, user: []const u8, limits: Limits, control: Control) !PreparedPlainText {
-    return preparePlainTextWithMode(a, tokenizer, template, config, system, user, limits, control, .plain);
-}
-
-pub fn preparePlainTextWithMode(a: A, tokenizer: tok.Tokenizer, template: *const generation.ChatTemplate, config: gpt_model.Config, system: []const u8, user: []const u8, limits: Limits, control: Control, mode: PlainMode) !PreparedPlainText {
-    try control.check();
-    try validateConfig(config);
-    const caps = plainLimits(limits);
-    if (user.len == 0 or try add(system.len, user.len) > caps.max_prompt_bytes) return error.MemorillaPromptBudgetExceeded;
-    _ = std.unicode.Utf8View.init(system) catch return error.InvalidMemorillaPromptRecipe;
-    _ = std.unicode.Utf8View.init(user) catch return error.InvalidMemorillaPromptRecipe;
-    if (std.mem.indexOfScalar(u8, system, 0) != null or std.mem.indexOfScalar(u8, user, 0) != null)
-        return error.InvalidMemorillaPromptRecipe;
-    const rendered = try template.applyWithOptions(a, &.{
-        .{ .role = "system", .content = system },
-        .{ .role = "user", .content = user },
-    }, .{ .add_generation_prompt = true, .enable_thinking = mode == .bounded_thinking });
-    errdefer a.free(rendered);
-    if (mode == .bounded_thinking) {
-        // The pinned HF true-thinking template leaves the opener to the model.
-        if (!std.mem.endsWith(u8, rendered, "<|im_start|>assistant\n")) return error.InvalidMemorillaPromptRecipe;
-        inline for (.{ .{ "<think>", think_open_id }, .{ "</think>", think_close_id } }) |entry| {
-            var tag: std.ArrayListUnmanaged(i32) = .empty;
-            defer tag.deinit(a);
-            try tokenizer.encodeInto(a, entry[0], &tag);
-            if (tag.items.len != 1 or tag.items[0] != entry[1] or tag.items[0] >= config.vocab_size) return error.InvalidMemorillaTokenizer;
-        }
-    }
-    if (rendered.len > caps.max_prompt_bytes) return error.MemorillaPromptBudgetExceeded;
-    var ids: std.ArrayListUnmanaged(i32) = .empty;
-    defer ids.deinit(a);
-    try control.check();
-    try tokenizer.encodeInto(a, rendered, &ids);
-    if (ids.items.len == 0 or ids.items.len > caps.max_prompt_tokens or ids.items.len > config.max_position_embeddings)
-        return error.MemorillaPromptBudgetExceeded;
-    const wide = try a.alloc(i64, ids.items.len);
-    errdefer a.free(wide);
-    for (ids.items, wide) |id, *out| {
-        // No virtual-added-token encoding or vocabulary mutation in plain mode.
-        if (id < 0 or id >= config.vocab_size or id >= tokenizer.vocabSize()) return error.InvalidMemorillaTokenizer;
-        out.* = id;
-    }
-    try control.check();
-    return .{ .allocator = a, .rendered = rendered, .input_ids = wide, .mode = mode };
-}
-
 /// Split the virtual added token before ordinary BPE, just as HF's added-token
 /// matcher does. Neither the tokenizer nor the decoder vocabulary is mutated.
 pub fn prepareText(a: A, tokenizer: tok.Tokenizer, template: *const generation.ChatTemplate, config: gpt_model.Config, canonical_question: []const u8, recipe: Recipe, limits: Limits, control: Control) !PreparedText {
@@ -260,7 +135,6 @@ fn validateConfig(config: gpt_model.Config) !void {
 }
 
 pub const ResourcePlan = struct {
-    mode: enum { memory, plain } = .memory,
     prompt_tokens: usize,
     memory_rows: usize,
     max_new_tokens: usize,
@@ -280,18 +154,6 @@ pub const ResourcePlan = struct {
     /// The managed owner adds those leases to this exact-prompt request plan.
     pub fn create(config: gpt_model.Config, backend: runtime.kv.pool.BackendKind, prompt_tokens: usize, prompt_bytes: usize, memory_rows: usize, max_new_tokens: usize, limits: Limits) !ResourcePlan {
         if (memory_rows == 0) return error.MemorillaPromptBudgetExceeded;
-        return createInternal(config, backend, prompt_tokens, prompt_bytes, memory_rows, max_new_tokens, limits, .memory);
-    }
-
-    pub fn createPlain(config: gpt_model.Config, backend: runtime.kv.pool.BackendKind, prompt_tokens: usize, prompt_bytes: usize, max_new_tokens: usize, limits: Limits) !ResourcePlan {
-        return createPlainWithMode(config, backend, prompt_tokens, prompt_bytes, max_new_tokens, limits, .plain);
-    }
-
-    pub fn createPlainWithMode(config: gpt_model.Config, backend: runtime.kv.pool.BackendKind, prompt_tokens: usize, prompt_bytes: usize, max_new_tokens: usize, limits: Limits, mode: PlainMode) !ResourcePlan {
-        return createInternal(config, backend, prompt_tokens, prompt_bytes, 0, max_new_tokens, plainModeLimits(limits, mode), .plain);
-    }
-
-    fn createInternal(config: gpt_model.Config, backend: runtime.kv.pool.BackendKind, prompt_tokens: usize, prompt_bytes: usize, memory_rows: usize, max_new_tokens: usize, limits: Limits, mode: @FieldType(ResourcePlan, "mode")) !ResourcePlan {
         try validateConfig(config);
         if (prompt_tokens == 0 or prompt_tokens > limits.max_prompt_tokens or prompt_bytes > limits.max_prompt_bytes or
             memory_rows > limits.max_memory_rows or max_new_tokens == 0 or max_new_tokens > limits.max_new_tokens or
@@ -301,10 +163,7 @@ pub const ResourcePlan = struct {
         // the shared compute cache. Reserve capacity plus old/new overlap.
         estimate.kv_bytes = try mul(estimate.kv_bytes, 4);
         const row_bytes = try mul(config.hidden_size, @sizeOf(f32));
-        const composition = if (mode == .memory)
-            try mul(try add(try mul(prompt_tokens, 3), try mul(memory_rows, 3)), row_bytes)
-        else
-            try mul(prompt_tokens, row_bytes);
+        const composition = try mul(try add(try mul(prompt_tokens, 3), try mul(memory_rows, 3)), row_bytes);
         // Cover deferred per-layer FFN temporaries independently of the
         // ordinary decoder's reusable activation estimate.
         const ffn = try mul(try mul(try mul(prompt_tokens, config.intermediate_size), config.num_hidden_layers), @sizeOf(f32));
@@ -318,7 +177,6 @@ pub const ResourcePlan = struct {
             (backend != .native and decoder_bytes > limits.max_backend_bytes) or total_host_bytes > limits.max_host_bytes)
             return error.MemorillaResourceBudgetExceeded;
         return .{
-            .mode = mode,
             .prompt_tokens = prompt_tokens,
             .memory_rows = memory_rows,
             .max_new_tokens = max_new_tokens,
@@ -377,12 +235,8 @@ pub const Request = struct {
     /// Internal numerical diagnostic; public requests must leave this null.
     teacher_forced_ids: ?[]const i64 = null,
     trace: ?Trace = null,
-    mode: PlainMode = .plain,
-    thinking_metadata: ?*ThinkingMetadata = null,
-    reasoning_body_token_cap: usize = 64,
     /// Text the answer is expected to copy (the hybrid's predicted evidence
-    /// span), then wider text it may copy from (the evidence window, or a
-    /// plain prompt's documents). In the BF16 research mode every greedy step
+    /// span), then the wider evidence window. In BF16 mode every greedy step
     /// verifies the continuation of the answer so far drawn from them in one
     /// multi-row step and keeps only the prefix greedy decoding itself
     /// selects (`speculativeDraft`).
@@ -541,65 +395,23 @@ fn argmax(values: []const f32) !i64 {
 /// reservation must have been acquired before model construction. Every call
 /// owns a new sequence/storage runtime; there is no reusable prompt/KV cache.
 pub fn generate(a: A, decoder: Decoder, text: *const PreparedText, rows: MemoryRows, request: Request, reservation: *Reservation, limits: Limits, control: Control) !generation.GenerationResult {
-    return generateInternal(a, decoder, .{ .memory = .{ .text = text, .rows = rows } }, request, reservation, limits, control);
-}
-
-pub fn generatePlain(a: A, decoder: Decoder, text: *const PreparedPlainText, request: Request, reservation: *Reservation, limits: Limits, control: Control) !generation.GenerationResult {
-    return generateInternal(a, decoder, .{ .plain = text }, request, reservation, plainModeLimits(limits, request.mode), control);
-}
-
-const Prompt = union(enum) {
-    memory: struct { text: *const PreparedText, rows: MemoryRows },
-    plain: *const PreparedPlainText,
-
-    fn ids(self: Prompt) []const i64 {
-        return switch (self) {
-            .memory => |input| input.text.input_ids,
-            .plain => |text| text.input_ids,
-        };
-    }
-
-    fn memoryRows(self: Prompt) usize {
-        return switch (self) {
-            .memory => |input| input.text.recipe.memory_rows,
-            .plain => 0,
-        };
-    }
-};
-
-fn generateInternal(a: A, decoder: Decoder, prompt: Prompt, request: Request, reservation: *Reservation, limits: Limits, control: Control) !generation.GenerationResult {
     try control.check();
     try decoder.validate();
-    const input_ids = prompt.ids();
+    const input_ids = text.input_ids;
     if (reservation.in_use.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return error.MemorillaReservationBusy;
     defer reservation.in_use.store(false, .release);
-    if (!reservation.active or reservation.plan.prompt_tokens != input_ids.len or reservation.plan.memory_rows != prompt.memoryRows() or
-        reservation.plan.mode != (if (prompt == .memory) @as(@FieldType(ResourcePlan, "mode"), .memory) else .plain) or
+    if (!reservation.active or reservation.plan.prompt_tokens != input_ids.len or reservation.plan.memory_rows != text.recipe.memory_rows or
         reservation.plan.hidden_size != decoder.config.hidden_size or reservation.plan.max_new_tokens != request.max_new_tokens or
         reservation.plan.layers != decoder.config.num_hidden_layers or reservation.plan.heads != decoder.config.num_attention_heads or
         reservation.plan.kv_heads != decoder.config.effectiveKVHeads() or reservation.plan.head_dim != decoder.config.headDim() or
         reservation.plan.intermediate != decoder.config.intermediate_size or reservation.plan.vocab != decoder.config.vocab_size or
         reservation.plan.backend != try kvBackend(decoder.backend.kind()) or
         request.max_new_tokens == 0 or request.max_new_tokens > limits.max_new_tokens) return error.InvalidMemorillaReservation;
-    switch (prompt) {
-        .memory => |input| {
-            if (request.mode != .plain or request.thinking_metadata != null) return error.InvalidMemorillaReservation;
-            const text = input.text;
-            if (text.memory_start > input_ids.len or text.recipe.memory_rows > input_ids.len - text.memory_start) return error.InvalidMemorillaPromptRecipe;
-            for (input_ids, 0..) |id, position| {
-                if (id < 0 or id >= decoder.config.vocab_size or
-                    (id == text.recipe.memory_token_id) != (position >= text.memory_start and position < text.memory_start + text.recipe.memory_rows))
-                    return error.InvalidMemorillaPromptRecipe;
-            }
-        },
-        .plain => |text| {
-            if (text.mode != request.mode) return error.InvalidMemorillaReservation;
-            if (request.mode == .bounded_thinking and (request.teacher_forced_ids != null or request.max_new_tokens > thinking_max_new_tokens or
-                request.reasoning_body_token_cap == 0 or request.reasoning_body_token_cap > thinking_max_new_tokens))
-                return error.InvalidMemorillaForcedTokens;
-            for (input_ids) |id| if (id < 0 or id >= decoder.config.vocab_size or id >= decoder.tokenizer.vocabSize())
-                return error.InvalidMemorillaPromptRecipe;
-        },
+    if (text.memory_start > input_ids.len or text.recipe.memory_rows > input_ids.len - text.memory_start) return error.InvalidMemorillaPromptRecipe;
+    for (input_ids, 0..) |id, position| {
+        if (id < 0 or id >= decoder.config.vocab_size or
+            (id == text.recipe.memory_token_id) != (position >= text.memory_start and position < text.memory_start + text.recipe.memory_rows))
+            return error.InvalidMemorillaPromptRecipe;
     }
     if (request.teacher_forced_ids) |ids| {
         if (ids.len != request.max_new_tokens) return error.InvalidMemorillaForcedTokens;
@@ -644,7 +456,7 @@ fn generateInternal(a: A, decoder: Decoder, prompt: Prompt, request: Request, re
     // Use a reclaiming owner so the two-logit-buffer host reservation remains
     // valid across long continuations, and result.deinit returns real memory.
     const backing = platform.allocator.reclaimingScratch(a);
-    var result = try run(backing, decoder, &cb, prompt, request, limits, control);
+    var result = try run(backing, decoder, &cb, text, rows, request, limits, control);
     errdefer result.deinit();
     if (comptime build_options.enable_cuda) {
         if (cb.kind() == .cuda) try @import("../architectures/session_factory.zig").requireMemorillaCudaExecution(&cb);
@@ -674,9 +486,9 @@ pub fn kvBackend(backend: anytype) !runtime.kv.pool.BackendKind {
     };
 }
 
-fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, limits: Limits, control: Control) !generation.GenerationResult {
+fn run(a: A, decoder: Decoder, cb: *const CB, text: *const PreparedText, memory_rows: MemoryRows, request: Request, limits: Limits, control: Control) !generation.GenerationResult {
     try control.check();
-    const input_ids = prompt.ids();
+    const input_ids = text.input_ids;
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     const backend = try kvBackend(cb.kind());
@@ -691,14 +503,7 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
     state.configureForGptConfig(decoder.config);
     state.kv_storage = &storage;
     defer state.deinit();
-    const input = switch (prompt) {
-        .memory => |injected| try compose(cb, a, decoder.config, injected.text, injected.rows),
-        .plain => blk: {
-            const weight = try gpt.getEmbeddingWeight(cb, decoder.config);
-            defer cb.free(weight);
-            break :blk try cb.embeddingLookup(weight, input_ids, input_ids.len, decoder.config.hidden_size);
-        },
-    };
+    const input = try compose(cb, a, decoder.config, text, memory_rows);
     var input_owned = true;
     defer if (input_owned) cb.free(input);
     try control.check();
@@ -713,22 +518,14 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
     defer generated.deinit(a);
     try generated.ensureTotalCapacity(a, request.max_new_tokens);
     var reason: []const u8 = "length";
-    var thinking: ThinkingState = .{ .body_token_cap = request.reasoning_body_token_cap };
-    defer {
-        if (request.thinking_metadata) |out| out.* = thinking.metadata;
-    }
-    // One speculative verification of `request.draft_text` after the first
-    // token (greedy only: no trace, teacher forcing, or thinking).
-    const speculate = cb.kind() == .cuda and (request.draft_text != null or request.draft_context != null) and request.mode == .plain and request.teacher_forced_ids == null and
+    const speculate = cb.kind() == .cuda and (request.draft_text != null or request.draft_context != null) and request.teacher_forced_ids == null and
         request.trace == null and speculativeDraftsEnabled();
     while (generated.items.len < request.max_new_tokens) {
         const step = generated.items.len;
         try control.update(.executing, step, request.max_new_tokens);
-        const predicted = if (request.teacher_forced_ids) |ids| ids[step] else try argmax(logits);
-        const token = if (request.mode == .bounded_thinking) try thinking.select(predicted, control) else predicted;
+        const token = if (request.teacher_forced_ids) |ids| ids[step] else try argmax(logits);
         generated.appendAssumeCapacity(@intCast(token));
         const eos = decoder.config.isEosToken(@intCast(token));
-        if (request.mode == .bounded_thinking) thinking.observe(token, eos);
         if (request.teacher_forced_ids == null and eos) {
             reason = "stop";
             break;
@@ -1056,112 +853,6 @@ test "memorilla generation cancellation rejects before tokenizer model or KV wor
     const control = Control{ .check_fn = Cancel.check };
     try std.testing.expectError(error.Cancelled, prepareText(std.testing.allocator, undefined, undefined, undefined, "Question?", .{}, .{}, control));
     try std.testing.expectError(error.Cancelled, generate(std.testing.allocator, undefined, undefined, undefined, .{}, undefined, .{}, control));
-    try std.testing.expectError(error.Cancelled, preparePlainText(std.testing.allocator, undefined, undefined, undefined, undefined, undefined, .{}, control));
-    try std.testing.expectError(error.Cancelled, generatePlain(std.testing.allocator, undefined, undefined, .{}, undefined, .{}, control));
-}
-
-test "memorilla plain generation frames ordinary text without virtual memory slots" {
-    const a = std.testing.allocator;
-    var template = try generation.ChatTemplate.init(a, "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' }}{% endfor %}{{ '<|im_start|>assistant\\n' }}", "", "", "", "");
-    defer template.deinit();
-    var text = try preparePlainText(a, TestTokenizer.handle(), &template, testConfig(), "Sources", "Café?", .{}, .{});
-    defer text.deinit();
-    try std.testing.expectEqualStrings("<|im_start|>system\nSources<|im_end|>\n<|im_start|>user\nCafé?<|im_end|>\n<|im_start|>assistant\n", text.rendered);
-    try std.testing.expectEqual(text.rendered.len, text.input_ids.len);
-    for (text.input_ids, text.rendered) |id, byte| try std.testing.expectEqual(@as(i64, byte), id);
-    try std.testing.expectError(error.MemorillaPromptBudgetExceeded, preparePlainText(a, TestTokenizer.handle(), &template, testConfig(), "s", "u", .{ .max_prompt_tokens = 1 }, .{}));
-    try std.testing.expectError(error.InvalidMemorillaPromptRecipe, preparePlainText(a, TestTokenizer.handle(), &template, testConfig(), "s", "\xff", .{}, .{}));
-}
-
-test "memorilla plain reservations cannot authorize memory injection or change route" {
-    const a = std.testing.allocator;
-    const config = testConfig();
-    try std.testing.expectError(error.MemorillaPromptBudgetExceeded, ResourcePlan.create(config, .native, 2, 2, 0, 1, .{}));
-    const plan = try ResourcePlan.createPlain(config, .native, 2, 2, 1, .{});
-    try std.testing.expectEqual(@as(usize, 0), plan.memory_rows);
-    try std.testing.expectEqual(.plain, plan.mode);
-    var budget = memory.RunBudget.init(.{ .host_limit_bytes = 32 * 1024 * 1024, .combined_limit_bytes = 32 * 1024 * 1024 });
-    var reservation = try plan.reserve(&budget);
-    defer reservation.deinit();
-    const native = @import("../ops/native_compute.zig");
-    var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
-    defer store.deinitOwned();
-    var compute = native.NativeCompute.init(a, &store, null);
-    defer compute.deinit();
-    const backend = compute.computeBackend();
-    var mutex: std.atomic.Mutex = .unlocked;
-    const decoder = Decoder{ .backend = &backend, .config = config, .tokenizer = TestTokenizer.handle(), .execution_mutex = &mutex, .policy = .native_f32_reference };
-    var ids = [_]i64{ 1, 2 };
-    var rendered = [_]u8{ 1, 2 };
-    const text = PreparedPlainText{ .allocator = a, .input_ids = &ids, .rendered = &rendered };
-    reservation.plan.mode = .memory;
-    try std.testing.expectError(error.InvalidMemorillaReservation, generatePlain(a, decoder, &text, .{ .max_new_tokens = 1 }, &reservation, .{}, .{}));
-    try std.testing.expect(!reservation.in_use.load(.acquire));
-    reservation.plan.mode = .plain;
-    const memory_text = PreparedText{ .allocator = a, .input_ids = &ids, .rendered = &rendered, .memory_start = 0, .recipe = .{ .memory_rows = 2 } };
-    try std.testing.expectError(error.InvalidMemorillaReservation, generate(a, decoder, &memory_text, undefined, .{ .max_new_tokens = 1 }, &reservation, .{}, .{}));
-}
-
-test "memorilla bounded thinking closes only after64 actual body tokens" {
-    var state: ThinkingState = .{};
-    try std.testing.expectEqual(@as(i64, 42), try state.select(42, .{}));
-    state.observe(think_open_id, false);
-    for (0..64) |_| {
-        try std.testing.expectEqual(@as(i64, 42), try state.select(42, .{}));
-        state.observe(42, false);
-    }
-    try std.testing.expectEqual(@as(i64, think_close_id), try state.select(43, .{}));
-    state.observe(think_close_id, false);
-    try std.testing.expectEqual(@as(i64, 44), try state.select(44, .{}));
-    state.observe(44, false);
-    state.observe(151645, true);
-    try std.testing.expectEqual(@as(usize, 64), state.metadata.reasoning_body_tokens);
-    try std.testing.expectEqual(@as(usize, 1), state.metadata.forced_format_tokens);
-    try std.testing.expectEqual(@as(?usize, 65), state.metadata.first_close_position);
-    try std.testing.expectEqual(@as(usize, 68), state.metadata.raw_tokens);
-    try std.testing.expect(!state.metadata.still_open);
-}
-
-test "memorilla bounded thinking respects natural close EOS and cancellation" {
-    var state: ThinkingState = .{};
-    state.observe(think_open_id, false);
-    state.observe(42, false);
-    try std.testing.expectEqual(@as(i64, think_close_id), try state.select(think_close_id, .{}));
-    state.observe(think_close_id, false);
-    try std.testing.expectEqual(@as(usize, 0), state.metadata.forced_format_tokens);
-    var premature: ThinkingState = .{};
-    premature.observe(think_open_id, false);
-    premature.observe(151645, true);
-    try std.testing.expect(premature.metadata.still_open);
-    try std.testing.expectEqual(@as(usize, 0), premature.metadata.reasoning_body_tokens);
-    var expired: ThinkingState = .{ .metadata = .{ .still_open = true, .reasoning_body_tokens = 64 } };
-    try std.testing.expectError(error.Timeout, expired.select(42, .{ .deadline_ns = 0 }));
-    try std.testing.expectEqual(@as(usize, 0), expired.metadata.forced_format_tokens);
-    try std.testing.expectEqual(@as(usize, 0), expired.metadata.raw_tokens);
-}
-
-test "memorilla bounded thinking natural close at budget is not a forced token" {
-    var state: ThinkingState = .{ .metadata = .{ .still_open = true, .reasoning_body_tokens = 64 } };
-    try std.testing.expectEqual(@as(i64, think_close_id), try state.select(think_close_id, .{}));
-    try std.testing.expectEqual(@as(usize, 0), state.metadata.forced_format_tokens);
-}
-
-test "memorilla diagnostic thinking budget reserves longer KV without widening plain generation" {
-    const config = gpt_model.Config{ .family = .qwen3, .hidden_size = 32, .intermediate_size = 64, .num_hidden_layers = 2, .num_attention_heads = 4, .num_key_value_heads = 2, .attention_head_dim = 8, .vocab_size = 80, .max_position_embeddings = 4096, .norm_type = .rms_norm, .position_encoding = .rope, .activation = .silu };
-    const limits = Limits{ .max_new_tokens = thinking_max_new_tokens };
-    try std.testing.expectError(error.MemorillaPromptBudgetExceeded, ResourcePlan.createPlain(config, .cuda, 12, 64, 129, limits));
-    const short = try ResourcePlan.createPlain(config, .cuda, 12, 64, 128, limits);
-    const long = try ResourcePlan.createPlainWithMode(config, .cuda, 12, 64, 2048, limits, .bounded_thinking);
-    try std.testing.expect(long.decoder.kv_bytes > short.decoder.kv_bytes);
-    try std.testing.expectError(error.MemorillaPromptBudgetExceeded, ResourcePlan.createPlainWithMode(config, .cuda, 12, 64, 2049, .{ .max_new_tokens = 4096 }, .bounded_thinking));
-    try std.testing.expectError(error.MemorillaPromptBudgetExceeded, ResourcePlan.createPlainWithMode(config, .cuda, 12, 64, 256, .{ .max_new_tokens = 128 }, .bounded_thinking));
-    var state: ThinkingState = .{ .body_token_cap = 512 };
-    state.observe(think_open_id, false);
-    for (0..512) |_| {
-        try std.testing.expectEqual(@as(i64, 42), try state.select(42, .{}));
-        state.observe(42, false);
-    }
-    try std.testing.expectEqual(@as(i64, think_close_id), try state.select(42, .{}));
 }
 
 /// Byte-level stand-in tokenizer: every byte is one token whose id is the byte.

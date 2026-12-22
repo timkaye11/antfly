@@ -873,12 +873,10 @@ pub const Runtime = struct {
     /// Research (encoder-LoRA) reader for the same decoder; the two caches
     /// are independent so a research profile never evicts the released reader.
     memorilla_research_reader_cache: @import("../server/memorilla_reader_cache.zig").ResearchCache = .{},
-    /// Verified span head of the hybrid span-window bundle (host weights).
-    memorilla_span_head_cache: @import("../server/memorilla_span_head_cache.zig").Cache = .{},
     /// Device-resident span head (the hybrid service's default head path).
     memorilla_span_head_device_cache: @import("../server/memorilla_reader_cache.zig").SpanHeadCache = .{},
     /// Run-time encoder LoRA of the hybrid span-window bundle (encoder models).
-    memorilla_adapter_cache: @import("../server/memorilla_span_head_cache.zig").AdapterCache = .{},
+    memorilla_adapter_cache: @import("../server/memorilla_reader_cache.zig").AdapterCache = .{},
     embedding_prototype_cache_mutex: std.atomic.Mutex = .unlocked,
     /// Last complete optional-session JIT snapshot. Metrics use it when a
     /// cold sidecar load owns embedding_session_lock, keeping scrapes bounded
@@ -1880,7 +1878,6 @@ pub const Runtime = struct {
         if (self.memorilla_pooled_cache_lease) |*lease| lease.release();
         self.memorilla_reader_cache.deinit();
         self.memorilla_research_reader_cache.deinit();
-        self.memorilla_span_head_cache.deinit();
         self.memorilla_span_head_device_cache.deinit();
         self.memorilla_adapter_cache.deinit();
         self.native_generation_graph_cache.deinit();

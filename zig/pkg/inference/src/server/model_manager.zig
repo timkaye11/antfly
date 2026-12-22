@@ -12163,10 +12163,11 @@ test "memory encoder recipe identity includes managed manifest prefix and EOS by
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const weights = "identical fake BF16 weights";
-    const memory = @import("../registry/qwen3_embedding_catalog.zig").memorilla_bundle_model_manifest;
+    const memory = @import("../registry/memorilla_catalog.zig").encoder_manifest;
     const other_eos = try std.mem.replaceOwned(u8, a, memory, "151643", "151645");
     defer a.free(other_eos);
-    const retrieval = @import("../registry/qwen3_embedding_catalog.zig").safetensors_4b_model_manifest;
+    const retrieval = try std.mem.replaceOwned(u8, a, memory, "\"prefix\":\"\"", "\"prefix\":\"Query: \"");
+    defer a.free(retrieval);
     var identities: [3][32]u8 = undefined;
     for ([_][]const u8{ memory, other_eos, retrieval }, 0..) |body, index| {
         const leaf = try std.fmt.allocPrint(a, "recipe-{d}", .{index});

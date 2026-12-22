@@ -1,8 +1,7 @@
 # Gemmarilla in Antfly's native inference runtime
 
 The native `antfly-gemmarilla` runner accepts the four released Gemmarilla
-readers. It can answer a question from text, process a stream of requests,
-or serve a local HTTP endpoint. Run the following from the repository root.
+readers. It accepts text, JSONL requests or precomputed vectors. Run the following from the repository root.
 
 ```sh
 (cd zig && ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" zig build inference-gemmarilla -Doptimize=ReleaseSmall -Dcuda=true -Dmetal=false)
@@ -52,24 +51,6 @@ For pooled generation use `--ask` and omit the head. For literal extraction with
 ```
 
 The CUDA path uses the EmbeddingGemma 2 BF16 encoder, the FP32 pooled reader, the FP32 span transformer when enabled, and the Gemma 4 decoder with F16 KV. The span head reads back token states for normalization and rounding. Tokenization, retrieval ranking, span selection, verification and greedy token choice run on the host. Token-state readbacks bypass pooled graph replay.
-
-### Local HTTP endpoint
-
-Replace `--serve` with `--http PORT` to keep one model and policy resident on loopback. For example, run the strict extractor in one terminal.
-
-```sh
-"$RUN" --cuda --http 8795 --extract-verified "$ENCODER" "$VERIFIED_HEAD"
-```
-
-Send a request from a second terminal.
-
-```sh
-curl -sS http://127.0.0.1:8795/ai/v1/gemmarilla/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"question":"Which city hosted the annual research retreat?","documents":["The trustees held their annual budget meeting in Rome, Italy.","The annual research retreat took place in Berlin. The group spent a week in Berlin."]}'
-```
-
-HTTP returns only `{"answer":"Berlin"}` or the corresponding answer, including `UNKNOWN` on verifier abstention. Use JSONL for detailed evidence and token IDs. The handler accepts one request at a time and returns HTTP 503 if busy. The HTTP limits are 128 KiB per body, 4 KiB per question, and 1–8 passages of at most 16 KiB each. Model token limits still apply. The listener is unauthenticated and local. Stop it with Ctrl-C. Embedded inference hosts can supply a borrowed `gemmarilla_service.Service` via `NodeConfig.gemmarilla`. The host owns the runner and must keep it alive through all requests. The node registers the route under the AI prefix only when configured and applies the usual request and work admission checks.
 
 ## Precomputed vectors
 

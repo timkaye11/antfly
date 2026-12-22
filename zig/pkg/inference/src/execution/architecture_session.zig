@@ -4972,37 +4972,6 @@ pub fn requireMemorillaCudaExecution(backend: *const ops.ComputeBackend) !void {
     try memorilla_qualification.requireCudaExecutionStats(compute.snapshotStats());
 }
 
-/// Diagnostics only (`ANTFLY_INFERENCE_CUDA_PROFILE_PREFILL_OPS=1`): drain
-/// this session's CUDA op profile, log it under `label`, then clear it.
-/// Call only while no request holds the session's execution scope.
-pub fn logMemorillaOpProfile(session: Session, label: []const u8) void {
-    if (comptime !build_options.enable_cuda) return;
-    if (session.vtable != &arch_vtable) return;
-    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
-    if (self.backend_type != .cuda) return;
-    const compute = self.backend_data.cuda.compute;
-    if (!compute.runtime_policy.prefill_profile) return;
-    cuda_compute_mod.drainCudaProfile(compute);
-    const s = &compute.stats;
-    std.log.info("memorilla_op_profile label={s} events={d} bf16_linear_us={d} bf16_qkv_us={d} bf16_pair_us={d} f16_linear_us={d} attention_us={d} staging_us={d} norm_us={d} rope_us={d} elementwise_us={d} embedding_us={d} kv_write_us={d}", .{
-        label,                            s.prefill_profile_events,       s.prefill_profile_bf16_linear_us, s.prefill_profile_bf16_qkv_us, s.prefill_profile_bf16_pair_us,
-        s.prefill_profile_f16_linear_us,  s.prefill_profile_attention_us, s.prefill_profile_staging_us,     s.prefill_profile_norm_us,     s.prefill_profile_rope_us,
-        s.prefill_profile_elementwise_us, s.prefill_profile_embedding_us, s.prefill_profile_kv_write_us,
-    });
-    s.prefill_profile_events = 0;
-    s.prefill_profile_bf16_qkv_us = 0;
-    s.prefill_profile_bf16_pair_us = 0;
-    s.prefill_profile_bf16_linear_us = 0;
-    s.prefill_profile_f16_linear_us = 0;
-    s.prefill_profile_attention_us = 0;
-    s.prefill_profile_staging_us = 0;
-    s.prefill_profile_norm_us = 0;
-    s.prefill_profile_rope_us = 0;
-    s.prefill_profile_elementwise_us = 0;
-    s.prefill_profile_embedding_us = 0;
-    s.prefill_profile_kv_write_us = 0;
-}
-
 pub fn requireMemorillaBackend(session: Session, expected: memorilla_qualification.Profile, backend: *const ops.ComputeBackend) !void {
     try requireMemorillaProfile(session, expected);
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
