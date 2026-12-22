@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 474" role="img" aria-labelledby="title desc">
+  <title id="title">Gemmarilla’s main run on eight H100s</title>
+  <desc id="desc">Estimated GPU cost totaled $456.08 over 12 hours and 25 minutes. Wikipedia reconstruction cost $117.87, question answering and summarization $92.95, benchmark training including two failed launches $151.93, personalization $40.65 and checkpoint selection and evaluation $52.68. Data preparation and pilots are excluded.</desc>
+  <style>
+    svg { font-family: "Inter Variable", Inter, "Helvetica Neue", Arial, sans-serif }
+    .headline { font-family: Aeonik, "Helvetica Neue", Arial, sans-serif; letter-spacing: -0.025em }
+    .data { font-family: "Roboto Mono Variable", "Roboto Mono", Menlo, "Courier New", monospace }
+    .paper { fill:#fafafa }
+    .ink { fill:#1b1b1a }
+    .muted { fill:#54534f }
+    .phase1 { fill:#27272a }
+    .phase2 { fill:#cbcac6 }
+    .amber { fill:#e3a112 }
+    .phase4 { fill:#54534f }
+    .phase5 { fill:#f3d488 }
+    .rule { stroke:#cbcac6 }
+    .inverse { fill:#fafafa }
+    .on-amber { fill:#221a06 }
+    @media (prefers-color-scheme: dark) {
+      .paper { fill:#121212 }
+      .ink { fill:#ededec }
+      .muted { fill:#b2b1ad }
+      .phase1 { fill:#ededec }
+      .phase2 { fill:#555350 }
+      .amber { fill:#ecb52e }
+      .phase4 { fill:#b2b1ad }
+      .phase5 { fill:#f3d488 }
+      .rule { stroke:#444443 }
+      .inverse { fill:#121212 }
+      .on-amber { fill:#1c1407 }
+    }
+  </style>
+  <rect class="paper rule" width="600" height="474"/>
+  <g class="ink" aria-hidden="true" transform="translate(547 20) scale(.72)">
+    <path d="M39.2842 28.0677C39.2842 34.2626 34.2623 39.2845 28.0674 39.2845H6.10853C5.37819 39.2845 5.01243 38.4015 5.52886 37.885L11.0896 32.3243H28.0674C30.4183 32.3243 32.324 30.4186 32.324 28.0677V11.0898L37.8847 5.5291C38.4012 5.01267 39.2842 5.37843 39.2842 6.10877V28.0677Z"/>
+    <path d="M27.2721 24.5018C27.2698 25.2127 26.4103 25.5671 25.9076 25.0645L21.1775 20.3344C20.8653 20.0223 20.8653 19.5162 21.1775 19.2041L25.9377 14.4438C26.4421 13.9395 27.3044 14.2983 27.3022 15.0116L27.2721 24.5018Z"/>
+    <path d="M28.3149 6.96011H11.2167C8.86587 6.96012 6.96011 8.86587 6.9601 11.2167V28.3149L1.39945 33.8755C0.883015 34.392 0 34.0262 0 33.2958V11.2167C4.48304e-06 5.02189 5.02189 9.39218e-06 11.2167 0H33.2958C34.0262 0 34.3919 0.883017 33.8755 1.39945L28.3149 6.96011Z"/>
+    <path d="M11.8783 15.1175C11.8806 14.4067 12.7401 14.0522 13.2428 14.5549L17.8625 19.1746C18.1747 19.4867 18.1747 19.9928 17.8625 20.3049L13.2134 24.9541C12.709 25.4584 11.8467 25.0996 11.8489 24.3863L11.8783 15.1175Z"/>
+  </g>
+  <g class="ink" font-size="20">
+    <text class="headline" x="24" y="46" font-size="32" font-weight="bold">Gemmarilla on eight H100s</text>
+    <text class="muted" x="24" y="80">Estimated GPU cost by phase</text>
+
+    <!-- Widths use the unrounded share of $456.08. -->
+    <g>
+      <rect class="phase1" x="24" y="108" width="142.66" height="56"/>
+      <rect class="phase2" x="166.66" y="108" width="112.50" height="56"/>
+      <rect class="amber" x="279.16" y="108" width="183.88" height="56"/>
+      <rect class="phase4" x="463.04" y="108" width="49.20" height="56"/>
+      <rect class="phase5" x="512.24" y="108" width="63.76" height="56"/>
+      <g class="data" text-anchor="middle" font-weight="bold" font-size="21">
+        <text class="inverse" x="95.33" y="143">26%</text>
+        <text x="222.91" y="143">20%</text>
+        <text class="on-amber" x="371.1" y="143">33%</text>
+        <text class="inverse" x="487.64" y="143">9%</text>
+        <text class="on-amber" x="544.12" y="143">12%</text>
+      </g>
+    </g>
+
+    <g class="muted" font-size="19">
+      <text x="24" y="209">Phase</text>
+      <text x="441" y="209" text-anchor="end">Wall time</text>
+      <text x="576" y="209" text-anchor="end">GPU cost</text>
+    </g>
+    <path class="rule" d="M24 222H576 M24 408H576"/>
+    <g>
+      <rect class="phase1" x="24" y="236" width="16" height="16"/>
+      <rect class="phase2" x="24" y="272" width="16" height="16"/>
+      <rect class="amber" x="24" y="308" width="16" height="16"/>
+      <rect class="phase4" x="24" y="344" width="16" height="16"/>
+      <rect class="phase5" x="24" y="380" width="16" height="16"/>
+      <text x="52" y="251">Wikipedia reconstruction</text>
+      <text x="52" y="287">QA and summarization</text>
+      <text x="52" y="323" font-weight="bold">Benchmark training</text>
+      <text x="52" y="359">Personalization</text>
+      <text x="52" y="395">Selection and evaluation</text>
+    </g>
+    <g class="data" text-anchor="end">
+      <text x="441" y="251">3h 13m</text>
+      <text x="441" y="287">2h 32m</text>
+      <text x="441" y="323" font-weight="bold">4h 08m</text>
+      <text x="441" y="359">1h 06m</text>
+      <text x="441" y="395">1h 26m</text>
+      <text x="576" y="251">$117.87</text>
+      <text x="576" y="287">$92.95</text>
+      <text x="576" y="323" font-weight="bold">$151.93</text>
+      <text x="576" y="359">$40.65</text>
+      <text x="576" y="395">$52.68</text>
+    </g>
+    <g font-weight="bold" font-size="23">
+      <text x="24" y="448">Main run</text>
+      <text class="data" x="441" y="448" text-anchor="end">12h 25m</text>
+      <text class="data" x="576" y="448" text-anchor="end">$456.08</text>
+    </g>
+  </g>
+</svg>

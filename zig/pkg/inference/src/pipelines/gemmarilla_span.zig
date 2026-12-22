@@ -317,6 +317,10 @@ pub const Loaded = struct {
 };
 
 pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32) !Evidence {
+    return selectWithRanker(a, io, loaded, sp, cb, cfg, texts, vectors, null);
+}
+
+pub fn selectWithRanker(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *const CB, cfg: encoder.Config, texts: []const []const u8, vectors: []const f32, ranker: ?*const WindowRanker) !Evidence {
     if (texts.len < 2 or vectors.len != texts.len * 768) return error.InvalidMemorillaInput;
     const policy = loaded.policy;
     const spec = loaded.spec;
@@ -348,9 +352,14 @@ pub fn select(a: A, io: std.Io, loaded: *const Loaded, sp: *Processor, cb: *cons
         try tokenFeatures(a, cb, cfg, ids, prefix.len + 1, features[total * spec.width ..][0 .. doc.len * spec.width], spec.width);
         total += doc.len;
     }
+    if (ranker) |w| {
+        if (n != 2 or counts[0] != 256 or counts[1] != 256 or spec.width != 1024 or policy != .learned) return error.InvalidWindowInput;
+        if (w.span_weight == 0) return w.choose(a, cb, sp, features[0 .. total * spec.width], doc_ids[0..total], ranking, texts, null);
+    }
     var logits = if (loaded.device) |*dev| try dev.forward(a, &loaded.head, features[0 .. total * spec.width], counts) else try span.forward(a, io, &loaded.head, features[0 .. total * spec.width], counts);
     defer logits.deinit();
     for (logits.start, logits.end) |s, e| if (!std.math.isFinite(s) or !std.math.isFinite(e)) return error.InvalidMemorillaStates;
+    if (ranker) |w| return w.choose(a, cb, sp, features[0 .. total * spec.width], doc_ids[0..total], ranking, texts, &logits);
     const bounds = try span.docBounds(a, counts);
     const ranked = if (loaded.verifier) |v| try verify(a, sp, v, texts, vectors, ranking, doc_ids[0..total], bounds, logits.start, logits.end) else null;
     const best = if (ranked) |r| r.best else try span.bestSpan(logits.start, logits.end, bounds, spec.max_span_tokens);
@@ -412,3 +421,116 @@ fn numericJoin(byte: u8) bool {
 fn wordByte(byte: u8) bool {
     return byte >= 128 or std.ascii.isAlphanumeric(byte) or byte == '_';
 }
+
+// Experimental generation-only reranker. Each passage has 29 overlapping
+// 32-token windows. Scores combine the strongest individual tokens with
+// context from the whole window. Both inputs already include the question.
+pub const WindowRanker = struct {
+    const st = @import("../models/safetensors.zig");
+    project: []const f32,
+    bias: []const f32,
+    out: []const f32,
+    offset: []const f32,
+    first_bias: f32,
+    span_weight: f64,
+
+    fn readWeights(arena: A, reader: *const st.MMapReader, name: []const u8, shape: []const i64) ![]const f32 {
+        var t = try reader.readTensor(name);
+        defer t.deinit();
+        if (t.dtype != .f32 or !std.mem.eql(i64, t.shape, shape)) return error.InvalidWindowModel;
+        var n: usize = 1;
+        for (shape) |d| n *= @intCast(d);
+        if (t.data.len != n * 4) return error.InvalidWindowModel;
+        const w = try arena.alloc(f32, n);
+        @memcpy(std.mem.sliceAsBytes(w), t.data);
+        for (w) |v| if (!std.math.isFinite(v)) return error.InvalidWindowModel;
+        return w;
+    }
+
+    pub fn load(arena: A, path: []const u8, digest: []const u8, span_weight: f64) !WindowRanker {
+        if (!std.math.isFinite(span_weight) or span_weight < 0 or span_weight > 1) return error.InvalidSpanWeight;
+        const bytes = try file.readFileMax(arena, path, 1024 * 1024);
+        if (!std.mem.eql(u8, &model.digest(bytes), digest)) return error.BadWindowDigest;
+        var reader = try st.MMapReader.fromBorrowedBytesLimited(arena, bytes, 16384);
+        defer reader.deinit();
+        try st.validateReader(arena, &reader);
+        return .{
+            .project = try readWeights(arena, &reader, "project.weight", &.{ 128, 1024 }),
+            .bias = try readWeights(arena, &reader, "project.bias", &.{128}),
+            .out = try readWeights(arena, &reader, "out.weight", &.{ 2, 128 }),
+            .offset = try readWeights(arena, &reader, "out.bias", &.{2}),
+            .span_weight = span_weight,
+            .first_bias = (try readWeights(arena, &reader, "first_bias", &.{1}))[0],
+        };
+    }
+
+    fn linear(cb: *const CB, x: @import("../ops/ops.zig").CT, weights: []const f32, bias: []const f32) !@import("../ops/ops.zig").CT {
+        const cols = weights.len / bias.len;
+        const w = try cb.fromFloat32Shape(weights, &.{ @intCast(bias.len), @intCast(cols) });
+        defer cb.free(w);
+        const b = try cb.fromFloat32Shape(bias, &.{@intCast(bias.len)});
+        defer cb.free(b);
+        return cb.linear(x, w, b, 512, cols, bias.len);
+    }
+
+    // Aggregate all complete spans up to 30 tokens, excluding the null row.
+    fn spanScore(logits: *const span.Logits, start: usize) f64 {
+        const lower = start + 1;
+        const upper = lower + 32;
+        var peak: f64 = -std.math.inf(f64);
+        for (lower..upper) |i| {
+            for (i..@min(i + 30, upper)) |j| peak = @max(peak, logits.start[i] + logits.end[j]);
+        }
+        var mass: f64 = 0;
+        for (lower..upper) |i| {
+            for (i..@min(i + 30, upper)) |j| mass += @exp(logits.start[i] + logits.end[j] - peak);
+        }
+        return peak + @log(mass);
+    }
+
+    fn choose(self: *const WindowRanker, a: A, cb: *const CB, sp: *Processor, features: []const f32, ids: []const i32, ranking: [2]usize, texts: []const []const u8, logits: ?*const span.Logits) !Evidence {
+        const input = try cb.fromFloat32Shape(features, &.{ 512, 1024 });
+        defer cb.free(input);
+        const hidden = try linear(cb, input, self.project, self.bias);
+        defer cb.free(hidden);
+        const act = (try cb.geluExact(hidden)) orelse return error.UnsupportedMemorillaBackend;
+        defer cb.free(act);
+        const raw = try linear(cb, act, self.out, self.offset);
+        defer cb.free(raw);
+        const y = try cb.toFloat32(raw, a);
+        defer a.free(y);
+        if (y.len != 1024) return error.InvalidWindowModel;
+        for (y) |v| if (!std.math.isFinite(v)) return error.InvalidWindowModel;
+        var best: f64 = -std.math.inf(f64);
+        var runner_up = best;
+        var pos: usize = 0;
+        for (0..58) |i| {
+            const start = (i / 29) * 256 + (i % 29) * 8;
+            var peak: f64 = -std.math.inf(f64);
+            var context: f64 = 0;
+            for (start..start + 32) |j| {
+                peak = @max(peak, y[2 * j]);
+                context += y[2 * j + 1];
+            }
+            var mass: f64 = 0;
+            for (start..start + 32) |j| mass += @exp(y[2 * j] - peak);
+            var score = peak + @log(mass) + context / 32 + (if (i < 29) self.first_bias else 0);
+            if (logits) |l| score += self.span_weight * (spanScore(l, start) - score);
+            if (!std.math.isFinite(score)) return error.InvalidWindowModel;
+            if (score > best) {
+                runner_up = best;
+                best = score;
+                pos = start;
+            } else runner_up = @max(runner_up, score);
+        }
+        const doc = ranking[pos / 256];
+        const start = pos % 256;
+        const chosen = ids[pos..][0..32];
+        const text = try sp.decode(a, chosen);
+        const before = try sp.decode(a, ids[pos - start .. pos]);
+        const source = texts[doc + 1];
+        if (!std.mem.startsWith(u8, source, before) or !std.mem.startsWith(u8, source[before.len..], text)) return error.NonLiteralSpan;
+        // Here margin is the gap to the runner-up, never a null score.
+        return .{ .policy = .always, .open = true, .threshold = 0, .margin = best - runner_up, .document = doc, .token_start = start, .token_end = start + 32, .span_text = text, .window_start = start, .window_ids = chosen, .window_text = text };
+    }
+};

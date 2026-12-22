@@ -578,3 +578,166 @@ Top five added 16 questions with a matching answer in reach, but only three of t
 Adaptive stopped after two chunks 194 times and after four chunks six times. It never needed the fifth chunk and never declined the excerpt. Its single extra exact match over top two gives little evidence for switching policies. All pairwise accuracy intervals include zero. The standard reader was fastest, and top two remains the simpler option when an excerpt is useful. The next experiment should test whether a better selection rule can preserve useful excerpts and avoid displacing correct pooled answers.
 
 Other GPU processes were visible during part of the run. As a sensitivity check, 102 question groups showed only the benchmark process in at least two five-second GPU samples and no other compute process in the samples from five seconds before each group through five seconds after it. Their median total times were 274, 377, 486 and 376 ms in table order. This check is approximate and cannot exclude short-lived contention. No answer hit the generation limit. This is a long-collection TriviaQA diagnostic and does not establish a deployment latency guarantee or an accuracy ranking on other tasks.
+
+### Question-conditioned evidence reranking
+
+The experimental `window` mode in the local Zig `--scale` runner keeps the same first two passages for evidence and all 25 for the pooled reader. Each evidence passage must be 256 tokens. The mode chooses exactly one 32-token excerpt from 58 candidates, sliding by eight tokens within each passage. The default copy head, verified extraction and browser behavior are unchanged.
+
+The frozen encoder reads the question with each passage. A new 131,459-parameter network maps each 1,024-dimensional dual-layer token state through a 128-unit GELU layer to two outputs. Each window gets the log-sum-exp of token salience plus mean context score and a learned bias for the first passage. An optional blend adds the existing span head on the same states. Its score aggregates the log mass of all complete spans of length 1–30 inside the window. The native runner uses CUDA for encoder and head projections and reduces the window scores on the host. The reported margin is the gap between the best two windows. It is unsuitable as an abstention threshold.
+
+Training used 8,192 TriviaQA training questions and a separate 768-question development draw from the same split. We excluded the previous 201 questions (including warm-up) and their full source collection hashes. Training pairs came from a cheap lexical ranking of fixed-length blocks. Evaluation used the original dense retrieval order. This retrieval mismatch can affect transfer.
+
+Each window containing the normalized reference counts as a positive. The loss sums probability across all positives, with an extra no-answer class for examples without a match. We found at least one positive on 5,786 training and 553 development pairs. String matches can refer to the wrong entity or result from splitting a word at a window boundary. They miss aliases. Generation always injects the winning window, even on unsupported pairs.
+
+Epoch 2 of 10 won on development coverage with 350 hits. The blend used 70% window score and 30% span score, chosen from a grid in increments of 0.1. It found 375 matches on the same development set. A five-fold check of weight selection alone gave 363 hits, with 43 gains and 30 losses against window-only. The network checkpoint was already chosen using all development rows. The old span head had trained on 57 of these questions. Removing those 57 still selected 30% span weight. Neither head trained on the 200 evaluation questions.
+
+#### Reproduce on the Spark
+
+Use Bash, the Gemma Python environment and the CUDA binary above. Set `BASELINE` to the prior copy-depth output with `sample.jsonl` and `runs.jsonl`, `DATA` to the dataset root with the training parquet files and `RANK` to a fresh private directory. The feature cache takes about 8.8 GiB. The samples, cached features and raw generations should stay private.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir -p "$RANK"
+S=zig/pkg/inference/scripts/memorilla
+python "$S/gemma_window_rank.py" prepare --encoder "$ENCODER" --data "$DATA" \
+  --exclude "$BASELINE/sample.jsonl" --output "$RANK/train.jsonl"
+python "$S/gemma_window_rank.py" cache --encoder "$ENCODER" \
+  --sample "$RANK/train.jsonl" --output "$RANK/cache"
+python "$S/gemma_window_rank.py" fit --sample "$RANK/train.jsonl" \
+  --cache "$RANK/cache" --output "$RANK/fitted"
+python "$S/gemma_window_blend.py" --sample "$RANK/train.jsonl" \
+  --encoder "$ENCODER" --cache "$RANK/cache" --head "$STUDY/dual" \
+  --model "$RANK/fitted" --output "$RANK/fitted/blend.json"
+
+export ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=mma
+for mode in standalone combined; do
+  dir="$RANK/$mode"
+  mkdir "$dir"
+  args=(--encoder "$ENCODER" --baseline "$BASELINE" --model "$RANK/fitted" --head "$STUDY/dual")
+  if [[ $mode == combined ]]; then
+    args+=(--blend "$RANK/fitted/blend.json")
+  fi
+  python "$S/gemma_window_eval.py" reference "${args[@]}" --output "$dir/ref.jsonl"
+  python "$S/gemma_window_eval.py" run "${args[@]}" --exe "$RUN" \
+    --decoder "$DECODER" --bundle "$GEMMARILLA" --output "$dir/runs.jsonl"
+  python "$S/gemma_window_eval.py" score "${args[@]}" --runs "$dir/runs.jsonl" \
+    --reference "$dir/ref.jsonl" --output "$dir/summary.json"
+done
+```
+
+#### Question sensitivity
+
+For a control, the PyTorch reference rotated questions by one row, leaving both passage texts, their order and the original scoring references unchanged. Only the question supplied to the evidence scorer changed. The standalone network found the answer string in 71 excerpts with the original questions and 58 with rotated questions. The blend found it in 86 and 57 respectively. The paired changes were +6.5 points [0.5, 12.5] and +14.5 points [8.5, 20.5]. This tests whether the scorer uses the question. It does not test factual entailment or the decoder.
+
+The two runs below reuse the same 200 validation questions from the depth experiment. Each run compares a new scorer against fresh standard and top-two generations, shuffling method order within each question. Timings start after retrieval and include evidence selection, prefill and decoding. Other processes used the GPU during parts of both runs. Compare timings within a run. The blend was explored after seeing preliminary standalone results. Only development rows determined its weight. These are exploratory measurements on one training seed.
+
+| Run | Mode | Answer in excerpt | EM | F1 | Median first token | Median total | p95 total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Standalone | Standard | — | 53.0% | 60.86 | 77 ms | 258 ms | 467 ms |
+| Standalone | Top two | 76/200 | 54.0% | 62.50 | 176 ms | 349 ms | 529 ms |
+| Standalone | Window only | 71/200 | 51.0% | 60.54 | 131 ms | 309 ms | 499 ms |
+| Blend | Standard | — | 53.0% | 60.86 | 88 ms | 269 ms | 595 ms |
+| Blend | Top two | 76/200 | 54.0% | 62.50 | 183 ms | 365 ms | 870 ms |
+| Blend | Window + span | 84/200 | 52.5% | 61.41 | 187 ms | 373 ms | 875 ms |
+
+The standalone scorer saved 40 ms in median total time relative to the existing copy head. It lost three points of exact match [−8.5, +2.5] and 2.5 points of excerpt coverage [−9.0, +4.0]. The blend improved observed coverage by four points [−1.5, +9.5] and changed exact match by −1.5 points [−6.5, +3.5]. Both comparisons use the same paired bootstrap as the depth study. Neither establishes a quality improvement.
+
+| Reference in excerpt | Questions | Exact wins for blend | Exact losses for blend |
+| --- | ---: | ---: | ---: |
+| Blend alone | 20 | 5 | 0 |
+| Existing head alone | 12 | 0 | 5 |
+| Both | 64 | 3 | 6 |
+| Neither | 104 | 5 | 5 |
+
+For example, the blend recovered Sheffield United's nickname on validation row 16822. But the five gains on newly covered questions cancel the five losses where coverage disappeared. The remaining net loss comes from questions where both excerpts have the answer string. The surrounding context and the decoder's use of it matter.
+
+The native runner reproduced both baseline token sequences on all 200 questions in each run. Zig and PyTorch selected identical windows on 195/200 standalone and 197/200 blended questions. They selected the same passage on 199/200 in each run. We report native generation results separately from the PyTorch question control. No generation exhausted its budget.
+
+Keep the current top-two copy policy. A follow-up could train a selector to predict which of the existing excerpt, the new excerpt or pooled-only generation gives the best answer. Collect those labels from training questions using the frozen decoder, include cases where the answer string appears in misleading context, then evaluate on fresh questions.
+
+## Top-two span head on the eight Memorilla test sets
+
+`gemma_paper_eval.py` compares the frozen pooled reader and the same reader with
+the dual-layer top-two span head. It takes published Qwen3-8B Memorilla scores
+from [Table 11](https://arxiv.org/html/2610.21375v3#A5.T11). Run it from the
+repository root in the Gemma Python environment. Use the data, local scorer and
+pinned upstream checkout from the Gemmarilla training setup. Set `ASSETS` to
+the parent of `data/memorilla-data/data`, `models/qwen3-embedding-4b` and
+`upstream`. Set `VECTORS` to the verified EmbeddingGemma 2 store with all
+eight test splits. Install the NLTK resources for METEOR before running offline.
+
+```bash
+S=zig/pkg/inference/scripts/memorilla
+export PYTHONPATH="$S:$GEMMARILLA" HF_HUB_OFFLINE=1
+OUT=.benchmark-results/gemmarilla/paper-eval
+python "$S/gemma_paper_eval.py" run --assets "$ASSETS" --bundle "$GEMMARILLA" \
+  --encoder "$ENCODER" --decoder "$DECODER" --head "$STUDY/dual" \
+  --vectors "$VECTORS" --output "$OUT"
+python "$S/gemma_paper_eval.py" score --assets "$ASSETS" --output "$OUT"
+python "$S/gemma_paper_eval.py" report --output "$OUT"
+```
+
+Both generation and scoring accept `--targets triviaqa,pubmedqa,factkg` for a
+subset. A rerun with matching inputs resumes from saved batches. Use a fresh
+output directory if the protocol or models change. The report checks completed
+splits and omits the macro average until all eight are present. Qwen3-Embedding-4B
+scores choices on PV4, PMv2 and FactKG. No Qwen decoder is needed. The optional
+`audit --archive` action can also import existing soft predictions from the
+earlier local Qwen study for a separate paired comparison in each task's JSON.
+Raw evidence and predictions can include dataset text. Keep them local.
+
+The Spark evaluation uses PyTorch BF16 generation, greedy decoding and the
+release's task-specific readers. For each row, both arms share the same
+16 memory slots over the full collection. Only the span arm can add a source
+excerpt. It uses the calibrated margin gate and the two highest embedding
+scores, without the experimental reranker. If a selected passage exceeds
+512 tokens, contains a control token or is empty, the question exceeds 256
+framed tokens, or the excerpt fails literal alignment, the system uses the
+pooled answer. Every row counts toward the score. NarrativeQA reports both
+the 64-token paper setting and its first 32 tokens for comparison with the
+original Gemmarilla evaluation.
+
+The paired confidence intervals compare the two Gemmarilla arms. For repeated
+collections, one bootstrap draw samples collections with replacement and keeps
+each sampled collection's questions together. The published comparison is
+descriptive. The models, training recipes and document-token budgets differ.
+The evaluation measures answer quality. Use the Zig runner above for latency.
+
+### Spark results for the frozen dual-layer head
+
+On 19 December 2026, the head improved exact match on TriviaQA and ROUGE-L
+on NarrativeQA. Both scores exceeded the published Memorilla point estimates.
+Standard Gemmarilla scored higher on both personalization tasks, FactKG and
+both LaMP tasks. PubMedQA was inconclusive. Keep the pooled reader as the
+default. Evaluate any proposed routing rule on fresh data, since these results
+come from the test splits.
+
+| Task | Metric | Rows | Published | Pooled | Top two | Δ vs paper | Δ vs pooled [95% CI] |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PV4 | Accuracy | 4,237 | 66.65 | 68.47 | 66.91 | +0.26 | -1.56 [-2.57, -0.54] |
+| PMv2 | Accuracy | 5,000 | 44.60 | 40.92 | 38.24 | -6.36 | -2.68 [-3.91, -1.45] |
+| FactKG | Accuracy | 9,041 | 84.33 | 78.65 | 78.13 | -6.20 | -0.52 [-0.95, -0.09] |
+| TriviaQA | EM | 500 | 57.00 | 54.00 | 63.20 | +6.20 | +9.20 [+5.40, +13.00] |
+| NarrativeQA | ROUGE-L | 10,557 | 19.31 | 18.45 | 20.12 | +0.81 | +1.67 [+1.26, +2.08] |
+| PubMedQA | Accuracy | 100 | 59.00 | 59.00 | 58.00 | -1.00 | -1.00 [-12.00, +10.00] |
+| LaMP-4 | ROUGE-L | 1,925 | 18.15 | 16.71 | 15.79 | -2.36 | -0.92 [-1.49, -0.34] |
+| LaMP-7 | ROUGE-L | 1,500 | 48.37 | 46.90 | 43.65 | -4.72 | -3.24 [-3.94, -2.55] |
+
+The unweighted means across metrics were 49.68 published, 47.89 pooled and
+48.01 with the head. These means give the 100 PubMedQA examples the same
+task weight as the 10,557 NarrativeQA examples. The mean conceals large
+differences by task.
+
+The gate opened on 18,871 of 32,860 questions. It declined on 13,381.
+Passage length forced pooled fallback on 604 more and question length on four.
+We used the same frozen threshold of −5.67578125 throughout. The head's
+SHA-256 was `39ea196c798da26ed349aec6840432b7225f1146fec0cc4290f8d5b697728ef6`.
+
+PV4, TriviaQA, PubMedQA and LaMP-7 used locally computed test vectors.
+The other four tasks used the restored H100 vectors. Both Gemmarilla arms
+used identical vectors within each task. The local and H100 rankings picked
+the same pair of chunks on 6,279 of the 6,337 locally embedded questions.
+The pooled column is a fresh Spark run. Small differences from the original
+H100 evaluation are expected. At 32 generated tokens, NarrativeQA scored
+18.45 pooled and 20.13 with the head.

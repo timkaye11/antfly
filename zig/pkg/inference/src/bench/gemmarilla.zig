@@ -382,6 +382,7 @@ const Runner = struct {
     sp: ?*Processor = null,
     enc: ?*Backend = null,
     loaded: ?*const copy.Loaded,
+    window_ranker: ?*const copy.WindowRanker = null,
     qa: ?QA,
     policy: copy.Policy,
 
@@ -430,6 +431,12 @@ const Runner = struct {
         const evidence = if (self.loaded) |h| blk: {
             const cfg = factory.getEmbeddingGemma2Config(self.enc.?.session).?;
             if (timing) |t| {
+                if (t.mode == .window) {
+                    const ranker = self.window_ranker orelse return error.MissingWindowModel;
+                    const ev = try copy.selectWithRanker(tmp, io, h, self.sp.?, &self.enc.?.cb, cfg, texts, vectors.?, ranker);
+                    t.note(ev, 2);
+                    break :blk ev;
+                }
                 if (t.mode == .top5 or t.mode == .adaptive) {
                     break :blk try self.searchRanked(tmp, texts, vectors.?, t);
                 }
@@ -531,13 +538,13 @@ const Runner = struct {
 
 // Local experiment only. Rank once per question, then reuse exactly the same
 // nested prefixes. Never reuse decoder KV, reader outputs or span features.
-const TrialMode = enum { rag, pooled, copy, top5, adaptive };
+const TrialMode = enum { rag, pooled, copy, top5, adaptive, window };
 const Trial = struct {
     mode: TrialMode,
     count: usize,
     block: usize = 1024,
 };
-const ScaleInput = union(enum) { prepare: Request, run: Trial };
+const ScaleInput = union(enum) { prepare: Request, run: Trial, load_window: struct { path: []const u8, sha256: []const u8, span_weight: f64 = 0 } };
 const Ranked = struct {
     request: Request,
     vectors: []const f32,
@@ -600,7 +607,11 @@ const Ranked = struct {
     }
 };
 
-fn scale(runner: Runner) !void {
+fn scale(base: Runner) !void {
+    var runner = base;
+    var models = std.heap.ArenaAllocator.init(a);
+    defer models.deinit();
+    var window: copy.WindowRanker = undefined;
     if (runner.qa == null or runner.qa.?.soft == null or runner.loaded == null or runner.policy != .learned) return error.ExpectedCopyRunner;
     var cache = std.heap.ArenaAllocator.init(a);
     defer cache.deinit();
@@ -614,6 +625,12 @@ fn scale(runner: Runner) !void {
         const tmp = scratch.allocator();
         const request = try std.json.parseFromSliceLeaky(ScaleInput, tmp, line, .{});
         const output = switch (request) {
+            .load_window => |spec| blk: {
+                if (runner.window_ranker != null) return error.DuplicateWindowModel;
+                window = try copy.WindowRanker.load(models.allocator(), spec.path, spec.sha256, spec.span_weight);
+                runner.window_ranker = &window;
+                break :blk "{\"loaded\":true}";
+            },
             .prepare => |input| blk: {
                 _ = cache.reset(.free_all);
                 ranked = try Ranked.init(cache.allocator(), runner, input);
