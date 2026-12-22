@@ -330,7 +330,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
     // Reader execution has separate request admission. Cover activation/cache
     // retirement plus its uploaded inputs and returned sixteen memory rows.
     const reader_request = memory.AdmissionAmounts{ .host_scratch_bytes = 16 * 1024 * 1024, .backend_scratch_bytes = 128 * 1024 * 1024 + documents.len * qualified.width * 16 * @sizeOf(f32) };
-    const decoder_request = try memory.AdmissionAmounts.fromEstimate(plan.decoder).merge(.fromEstimate(plan.host));
+    const decoder_request = try plan.admissionAmounts();
     const request_amounts = try decoder_request.merge(reader_request);
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
     defer request_lease.release();

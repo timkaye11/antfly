@@ -118,11 +118,23 @@ if [ -r /proc/sys/kernel/yama/ptrace_scope ]; then
   echo "::endgroup::"
 fi
 
+# The SQL extension owners execute real Wasmtime modules, including the
+# 1000-call resource contract. Missing native dependencies must fail explicitly.
+if [ -z "${ANTFLY_WASMTIME_LIB:-}" ] || [ ! -r "$ANTFLY_WASMTIME_LIB" ]; then
+  echo "::error::mandatory SQL extension tests require the pinned Wasmtime C API; run scripts/ci/install-wasmtime-c-api.sh in CI setup" >&2
+  exit 1
+fi
+
 unit_log="${RUNNER_TEMP:-/tmp}/antfly-zig-unit.log"
 : > "$unit_log"
 export ANTFLY_TEST_LOG_DIR="${RUNNER_TEMP:-/tmp}/antfly-zig-test-logs"
 mkdir -p "$ANTFLY_TEST_LOG_DIR"
 
+# Keep Debug safety and test coverage while omitting CI-only DWARF. Native
+# measurements show the public API consumer uses roughly half the compiler
+# memory without symbols. Local make/zig defaults still retain full symbols;
+# reproduce a failing test with -Doptimize=debug -Dstrip=false for a source trace.
+#
 # Reject incomplete or overlapping shard inventories before launching unrelated
 # compilation. Otherwise one cheap audit failure still burns the whole unit
 # watchdog budget while the independent build branches continue.
@@ -130,12 +142,12 @@ mkdir -p "$ANTFLY_TEST_LOG_DIR"
   cd zig
   taskset -c "${1:?CPU affinity is required}" \
     python3 tools/run_bounded_zig_build.py --zig "${ZIG:-zig}" -- build \
-    unit-storage-test-audit --maxrss "${2:?Scheduler memory budget is required}" --summary all
+    unit-storage-test-audit -Doptimize=debug -Dstrip=true --maxrss "${2:?Scheduler memory budget is required}" --summary all
 ) 2>&1 | tee -a "$unit_log"
 
 (
   set +e
-  taskset -c "${1:?CPU affinity is required}" make zig-unit-test ZIG_BUILD_FLAGS="--maxrss ${2:?Scheduler memory budget is required} --summary all" 2>&1 | tee -a "$unit_log"
+  taskset -c "${1:?CPU affinity is required}" make zig-unit-test ZIG_BUILD_FLAGS="-Doptimize=debug -Dstrip=true --maxrss ${2:?Scheduler memory budget is required} --summary all" 2>&1 | tee -a "$unit_log"
   exit "${PIPESTATUS[0]}"
 ) &
 unit_pid="$!"
@@ -144,10 +156,10 @@ unit_pid="$!"
   # 15 minutes on the x86_64 ARC runner. Keep the idle watchdog below
   # the independent hard limit without killing an active cold build.
   idle_limit_secs="${ANTFLY_UNIT_WATCHDOG_IDLE_SECS:-1800}"
-  # PR #716's DB-core execution started 52 minutes into the combined
-  # build/test step and was still progressing at the old 60m limit.
-  # Allow 90m total, retaining the 30m idle and 120m outer job limits.
-  hard_limit_secs="${ANTFLY_UNIT_WATCHDOG_HARD_SECS:-5400}"
+  # The memory-bounded cold build serializes the largest test objects.
+  # At 90 minutes the x86 runner was still compiling a 10 GiB object.
+  # Reserve 30 minutes of the outer job for setup and artifact handling.
+  hard_limit_secs="${ANTFLY_UNIT_WATCHDOG_HARD_SECS:-9000}"
   start_epoch="$(date +%s)"
   last_progress_epoch="$start_epoch"
   last_mtime=0

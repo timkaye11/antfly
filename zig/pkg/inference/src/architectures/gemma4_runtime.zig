@@ -38,8 +38,14 @@ pub fn shouldSkipSharedDecoderPrewarm(config: gpt_mod.Config) bool {
 }
 
 pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
+    return !config.isMultimodal() and hasQualifiedA4bDecoder(config);
+}
+
+/// A projected image or video changes the prefill rows. The language decoder
+/// still owns the same routed experts after projection.
+pub fn hasQualifiedA4bDecoder(config: gpt_mod.Config) bool {
     if (config.family != .gemma or !config.usesMoe()) return false;
-    if (config.gemma4_mtp_assistant or config.isMultimodal() or config.num_shared_experts != 1) return false;
+    if (config.gemma4_mtp_assistant or config.num_shared_experts != 1) return false;
     const moe_layer_count = std.math.cast(u16, config.num_hidden_layers) orelse return false;
     const expert_count = std.math.cast(u16, config.num_local_experts) orelse return false;
     const top_k = std.math.cast(u8, config.num_experts_per_tok) orelse return false;
@@ -54,7 +60,7 @@ pub fn isQualifiedA4bArchitecture(config: gpt_mod.Config) bool {
 }
 
 pub fn supportsRuntimeConfig(config: gpt_mod.Config) bool {
-    return config.family == .gemma and (!config.usesMoe() or isQualifiedA4bArchitecture(config));
+    return config.family == .gemma and (!config.usesMoe() or hasQualifiedA4bDecoder(config));
 }
 
 /// The existing prepared whole-frame decoder owns dense FFNs. Qualified A4B
@@ -69,16 +75,17 @@ pub fn supportsPreparedDenseRuntimeConfig(config: gpt_mod.Config) bool {
 /// Apple Silicon systems to retain all packed experts and backend descriptors.
 pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
     if (!isQualifiedA4bArchitecture(config)) return false;
-    if (getenvBool("TERMITE_METAL_DISABLE_A4B_PREPARED_DECODE")) return false;
+    if (@import("../util/resident_experts.zig").scheduleOff("prepared_decode")) return false;
     // Keep the backend-owned A4B frame independent from the qualified
     // high-memory bundle until its token-level parity gate passes.  This also
     // gives us a stable, same-binary rollback/control lane while iterating on
     // the frame implementation.
-    return getenvBool("TERMITE_METAL_ENABLE_A4B_PREPARED_DECODE");
+    const flags = @import("../util/resident_experts.zig");
+    return flags.resident_decode_request or config.resident_experts or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
 }
 
 pub fn wholeFramePrefillExplicitlyDisabled() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
 }
 
 pub fn supportsWholeFramePrefill(config: gpt_mod.Config, configured_layer_count: usize) bool {
@@ -103,6 +110,12 @@ test "Gemma4 runtime admits only the qualified A4B architecture" {
     try std.testing.expect(supportsRuntimeConfig(config));
     try std.testing.expect(!supportsPreparedDenseRuntimeConfig(config));
 
+    config.image_token_index = 258880;
+    config.mm_tokens_per_image = 280;
+    try std.testing.expect(hasQualifiedA4bDecoder(config));
+    try std.testing.expect(supportsRuntimeConfig(config));
+    try std.testing.expect(!isQualifiedA4bArchitecture(config));
+
     config.num_local_experts = 64;
     try std.testing.expect(!isQualifiedA4bArchitecture(config));
     try std.testing.expect(!supportsRuntimeConfig(config));
@@ -111,7 +124,7 @@ test "Gemma4 runtime admits only the qualified A4B architecture" {
 }
 
 pub fn preparedLayers(configured_layers: usize) usize {
-    const value = c_std.getenv("TERMITE_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse return configured_layers;
+    const value = c_std.getenv("ANTFLY_METAL_WHOLE_TOKEN_GATED_LAYERS") orelse return configured_layers;
     const parsed = std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch return configured_layers;
     return @min(configured_layers, parsed);
 }
@@ -251,6 +264,7 @@ pub fn layerSpec(
         .intermediate_size = @intCast(shared_intermediate_size),
         .kv_layer_index = if (shares_kv) config.kvDonorLayerIndex(layer).? else layer,
         .shares_kv = shares_kv,
+        .tied_kv_projection = config.layerOmitsVProj(layer),
         .sliding_window = if (config.layerUsesSlidingAttention(layer)) config.sliding_window else 0,
         .rope_dim = @intCast(config.layerRopeFrequencyDim(layer)),
         .rope_active_dim = @intCast(config.layerRopeActiveDim(layer)),
@@ -321,6 +335,7 @@ pub fn layerSpecConfigFingerprint(config: gpt_mod.Config, configured_layer_count
     std.hash.autoHash(&hasher, config.sliding_window);
     std.hash.autoHash(&hasher, config.num_kv_shared_layers);
     std.hash.autoHash(&hasher, config.global_head_dim);
+    std.hash.autoHash(&hasher, config.attention_k_eq_v);
     std.hash.autoHash(&hasher, config.num_global_key_value_heads);
     std.hash.autoHash(&hasher, config.shared_layer_intermediate_size);
     std.hash.autoHash(&hasher, config.ple_hidden_size);
@@ -359,8 +374,7 @@ pub fn fillLayerSpecsCached(
     }
     cache.valid = false;
     if (cache.layers.len < layer_count) {
-        if (cache.layers.len > 0) allocator.free(cache.layers);
-        cache.layers = try allocator.alloc(contracts.DecoderRuntimeLayerSpec, layer_count);
+        cache.layers = try allocator.realloc(cache.layers, layer_count);
     }
     const layers = try fillLayerSpecs(
         cb,
@@ -378,6 +392,25 @@ pub fn fillLayerSpecsCached(
     return layers;
 }
 
+test "gemma4 layer spec fingerprint cache remains reusable after failed growth" {
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    const allocator = failing.allocator();
+    var cache: gpt_arch.Gemma4LayerSpecCache = .{};
+    defer cache.deinit(allocator);
+    const cb: ops.ComputeBackend = undefined; // No output-scale lookup in this test.
+    var config: gpt_mod.Config = .{ .family = .gemma, .hidden_size = 256, .num_attention_heads = 4, .num_key_value_heads = 2, .num_hidden_layers = 1 };
+    _ = try fillLayerSpecsCached(&cb, allocator, config, 1, &.{}, false, &cache);
+    const original = cache.layers.ptr;
+    config.num_hidden_layers = 2;
+    try std.testing.expectError(error.OutOfMemory, fillLayerSpecsCached(&cb, allocator, config, 2, &.{}, false, &cache));
+    try std.testing.expect(!cache.valid);
+    try std.testing.expectEqual(original, cache.layers.ptr);
+    config.num_hidden_layers = 1;
+    const reused = try fillLayerSpecsCached(&cb, allocator, config, 1, &.{}, false, &cache);
+    try std.testing.expectEqual(@as(usize, 1), reused.len);
+    try std.testing.expect(cache.valid);
+}
+
 test "gemma4 layer spec fingerprint changes with spec shaping fields" {
     var config = gpt_mod.Config{
         .family = .gemma,
@@ -390,6 +423,9 @@ test "gemma4 layer spec fingerprint changes with spec shaping fields" {
         .ple_hidden_size = 256,
     };
     const base = layerSpecConfigFingerprint(config, 35, true);
+    config.attention_k_eq_v = true;
+    try std.testing.expect(base != layerSpecConfigFingerprint(config, 35, true));
+    config.attention_k_eq_v = false;
     config.rope_partial_factor = 0.5;
     try std.testing.expect(base != layerSpecConfigFingerprint(config, 35, true));
     config.rope_partial_factor = 1.0;

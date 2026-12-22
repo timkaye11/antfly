@@ -398,7 +398,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         .backend_scratch_bytes = try add(128 * 1024 * 1024, try mul(max_rows, reader_scratch_per_row)),
     };
     const copy_request = memory.AdmissionAmounts{ .backend_scratch_bytes = decoder_copy_scratch_bytes };
-    const decoder_request = try (try memory.AdmissionAmounts.fromEstimate(plan.decoder).merge(.fromEstimate(plan.host))).merge(copy_request);
+    const decoder_request = try (try plan.admissionAmounts()).merge(copy_request);
     const request_amounts = try decoder_request.merge(reader_request);
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
     defer request_lease.release();

@@ -17,11 +17,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import pytest
 import requests
-from conftest import ready_index_status
+from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
 from helpers import (
     assert_created_index,
     json_doc,
@@ -29,6 +33,14 @@ from helpers import (
     upsert,
     wait_until,
 )
+
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+    three_by_three_backup_cluster as replicated_cluster_fixture,
+)
+
+three_by_three_backup_cluster = replicated_cluster_fixture
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -118,38 +130,563 @@ def _create_stateful_table(api, table_name: str, **kwargs) -> dict:
     return created
 
 
-def test_stateful_graph_diagnostic_identifies_later_incoming_operation(stateful_api):
+@pytest.mark.fresh_antfly_process
+def test_raft_free_catalog_rejects_dag_admission(monkeypatch, request):
+    monkeypatch.delenv("ANTFLY_E2E_STATEFUL_RAFT", raising=False)
+    if os.environ.get("ANTFLY_STATEFUL_URL"):
+        pytest.skip("requires a test-owned Raft-free standalone process")
+    api = request.getfixturevalue("stateful_api")
+    name = f"dag_unsupported_{time.time_ns()}"
+    path = f"/tables/{name}"
+    index = {"type": "graph", "edge_types": [{"name": "parent", "topology": "dag"}]}
+    response = api._request("POST", path, {"indexes": {"taxonomy": index}})
+    assert response.status_code == 400, response.text
+    assert api._request("GET", path).status_code == 404
+    _create_stateful_table(api, name, num_shards=1)
+    response = api._request("POST", f"{path}/indexes/taxonomy", index)
+    assert response.status_code == 400, response.text
+    assert api._request("GET", f"{path}/indexes/taxonomy").status_code == 404
+
+
+@pytest.fixture
+def dag_raft_api(monkeypatch, request):
+    monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
+    return request.getfixturevalue("stateful_api")
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(
+    dag_raft_api,
+):
+    api = dag_raft_api
+    table = f"dag_taxonomy_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    # Two initial ranges split at the literal key "80".
+    root, remote, local = "00-root", "f0-remote", "20-local"
+    _batch_write_stateful(api, table, inserts={root: {"parents": [remote, local]}})
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [
+                {"name": "broader", "field": "parents", "topology": "dag"},
+                {"name": "requires", "field": "needs", "topology": "dag"},
+            ],
+        },
+    )
+
+    def queryable():
+        try:
+            return ready_index_status(
+                api.get_index(table, "taxonomy"), until="queryable"
+            )
+        except requests.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code == 503:
+                return None
+            raise
+
+    ready = wait_until(
+        queryable,
+        timeout_s=120,
+        interval_s=0.5,
+        retry_not_found=True,
+    )
+    assert ready, api.get_index(table, "taxonomy")
+    path = f"/tables/{table}/batch"
+    for key, parent in ((remote, root), (local, root), ("self", "self")):
+        response = api._request("POST", path, {"inserts": {key: {"parents": parent}}})
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "graph_cycle", response.text
+
+    # The domains admit opposite directions in their union. Both participate
+    # in the same cross-shard commit and independently reject a reversal.
+    accepted = api.batch_write(
+        table, inserts={root: {"needs": remote}, remote: {"parents": root}}
+    )
+    inverse = api._request(
+        "POST", path, {"inserts": {remote: {"parents": root, "needs": root}}}
+    )
+    assert inverse.status_code == 409 and inverse.json()["code"] == "graph_cycle", (
+        inverse.text
+    )
+    assert accepted["inserted"] == 2
+    opposite = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
+    assert opposite.status_code == 409, opposite.text
+    assert opposite.json()["code"] == "graph_cycle"
+
+    # The existing field edge and an explicitly owned contribution share the
+    # same immutable constraint domain.
+    explicit = {"_edges": {"taxonomy": {"broader": [{"target": remote}]}}}
+    rejected = api._request("POST", path, {"inserts": {root: explicit}})
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "graph_cycle"
+
+    # An edge-only command changes the artifact and leaves the document's
+    # independently owned field contribution in the same constraint domain.
+    third = "22-third"
+    extra = {"_edges": {"taxonomy": {"broader": [{"target": third}]}}}
+    assert api.batch_write(table, inserts={remote: extra})["status"] == "committed"
+    assert api.lookup_key(table, remote)["parents"] == root
+    for start in (third, root):
+        response = api._request("POST", path, {"inserts": {start: {"parents": remote}}})
+        assert (
+            response.status_code == 409 and response.json()["code"] == "graph_cycle"
+        ), response.text
+
+    barrier = Barrier(2)
+
+    def contend(source, target):
+        barrier.wait(timeout=10)
+        return requests.post(
+            f"{api.url}{path}",
+            headers=api.s.headers,
+            json={"inserts": {source: {"parents": target}}},
+            timeout=30,
+        )
+
+    x, y = "01-left", "f1-right"
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        pair = [workers.submit(contend, x, y), workers.submit(contend, y, x)]
+        responses = [task.result() for task in pair]
+    assert sum(response.ok for response in responses) <= 1, [r.text for r in responses]
+    # A busy owner can defer either prepare. Serial retries must settle on
+    # exactly one accepted orientation and a semantic rejection of its inverse.
+    first = api._request("POST", path, {"inserts": {x: {"parents": y}}})
+    second = api._request("POST", path, {"inserts": {y: {"parents": x}}})
+    accepted, rejected = (first, second) if first.ok else (second, first)
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["status"] == "committed"
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "graph_cycle"
+
+    if api.supports_restart:
+        api.restart_server()
+        assert wait_until(
+            queryable, timeout_s=120, interval_s=0.5, retry_not_found=True
+        )
+        rejected = api._request("POST", path, {"inserts": {root: explicit}})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "graph_cycle"
+
+    api.delete_index(table, "taxonomy")
+
+    def retired():
+        response = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
+        if response.ok:
+            return response.json()
+        # Metadata deletion and retirement of both source catalogs can occur
+        # on different maintenance passes. The old domain enforces until then.
+        assert response.status_code in (409, 503), response.text
+        return None
+
+    assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
+
+
+@pytest.fixture
+def generated_dag(dag_raft_api):
+    api = dag_raft_api
+    table = f"dag_publication_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    root, leaf, fact = "00-root", "f0-leaf", "f1-fact"
+    _batch_write_stateful(
+        api, table, inserts={root: {"parents": leaf, "relations": []}}
+    )
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+            "source": {
+                "artifact": "relations",
+                "path": "$",
+                "nodes": {
+                    "source": "{{ _item.source }}",
+                    "target": "{{ _item.target }}",
+                },
+                "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+            },
+            "artifact": {
+                "name": "relations",
+                "kind": "asset",
+                "source": {"type": "field", "value": "relations"},
+                "content_type": "application/json",
+            },
+        },
+    )
+
+    def ready():
+        response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        return ready_index_status(response.json(), until="queryable")
+
+    assert wait_until(ready, timeout_s=120, interval_s=0.5), api.get_index(
+        table, "taxonomy"
+    )
+
+    # The fact's source row can commit. Only its generated publication cycles.
+    def relation(source, target):
+        return {"relations": [{"source": source, "target": target}]}
+
+    def inspection(key):
+        path = f"/tables/{table}/documents/{key}/artifacts/taxonomy?detail=raw"
+        response = api._request("GET", path)
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        manifest = response.json()
+        if manifest.get("route_type") == "graph_publication_inspection":
+            return json.loads(manifest["manifest_json"])
+        return None
+
+    return api, table, root, leaf, fact, relation, inspection
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_generated_candidate_against_existing_field_edge(generated_dag):
+    api, table, root, leaf, fact, relation, inspection = generated_dag
+
+    def output(state):
+        def poll():
+            report = inspection(fact)
+            return report if report and report["output_status"] == state else None
+
+        return wait_until(poll, timeout_s=120, interval_s=0.5)
+
+    cyclic = relation(leaf, root)
+    assert api.batch_write(table, inserts={fact: cyclic})["inserted"] == 1
+    missing = output("missing")
+    assert missing and missing["latest_rejection"]["code"] == "graph_cycle"
+    assert api.lookup_key(table, fact)["relations"] == cyclic["relations"]
+
+    other = "30-other"
+    assert (
+        api.batch_write(table, inserts={fact: relation(leaf, other)})["inserted"] == 1
+    )
+    assert output("repaired")
+    assert api.batch_write(table, inserts={fact: cyclic})["inserted"] == 1
+    stale = output("stale")
+    assert (
+        stale
+        and stale["latest_rejection"]["candidate"]
+        != missing["latest_rejection"]["candidate"]
+    )
+    # The old valid edge still participates until the replacement is accepted.
+    path = f"/tables/{table}/batch"
+    response = api._request("POST", path, {"inserts": {other: {"parents": leaf}}})
+    assert response.status_code == 409 and response.json()["code"] == "graph_cycle", (
+        response.text
+    )
+    # Reversing the same producer's accepted edge is legal in one replacement.
+    assert (
+        api.batch_write(table, inserts={fact: relation(other, leaf)})["inserted"] == 1
+    )
+    assert output("repaired")
+
+    # Make both candidates eligible at the same committed source revision.
+    # The owners process their uploads independently on different shards.
+    left, right = "10-left-fact", "f2-right-fact"
+    x, y = "31-x", "f3-y"
+    assert (
+        api.batch_write(table, inserts={left: relation(x, y), right: relation(y, x)})[
+            "inserted"
+        ]
+        == 2
+    )
+
+    def losing_candidate():
+        reports = [inspection(left), inspection(right)]
+        rejected = [
+            i
+            for i, report in enumerate(reports)
+            if report and report["output_status"] == "missing"
+        ]
+        assert len(rejected) <= 1, reports
+        return (left, right)[rejected[0]] if rejected else None
+
+    losing = wait_until(losing_candidate, timeout_s=120, interval_s=0.5)
+    assert losing
+    source, target = (x, y) if losing == left else (y, x)
+    response = api._request("POST", path, {"inserts": {source: {"parents": target}}})
+    assert response.status_code == 409 and response.json()["code"] == "graph_cycle", (
+        response.text
+    )
+    # The losing producer must release its replay position for the next
+    # document on that same source shard.
+    _race_generated_and_explicit_opponents(generated_dag, generated=f"{losing}-next")
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_generated_and_explicit_opponents(generated_dag):
+    _race_generated_and_explicit_opponents(generated_dag)
+
+
+def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fact"):
+    api, table, _, _, _, relation, inspection = generated_dag
+    path = f"/tables/{table}/batch"
+    src, dst = "32-fwd", "f5-back"
+    barrier = Barrier(2)
+
+    def submit(document, value):
+        barrier.wait(timeout=10)
+        return requests.post(
+            f"{api.url}{path}",
+            headers=api.s.headers,
+            json={"inserts": {document: value}},
+            timeout=30,
+        )
+
+    inverse = {"_edges": {"taxonomy": {"broader": [{"target": src}]}}}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        generated_write = workers.submit(submit, generated, relation(src, dst))
+        explicit_write = workers.submit(submit, dst, inverse)
+        fact_result, explicit_result = generated_write.result(), explicit_write.result()
+
+    # A transient source reservation can defer the row itself. Retry only
+    # confirmed validation deferrals, preserving the original competing values.
+    def settled(response, key, value):
+        def retry():
+            nonlocal response
+            if (
+                response.status_code == 503
+                and response.json().get("code") == "graph_constraint_not_ready"
+            ):
+                response = api._request("POST", path, {"inserts": {key: value}})
+                return None
+            return (response,)
+
+        result = wait_until(retry, timeout_s=60, interval_s=0.5)
+        assert result, response.text
+        return result[0]
+
+    fact_result = settled(fact_result, generated, relation(src, dst))
+    explicit_result = settled(explicit_result, dst, inverse)
+    assert fact_result.status_code == 201, fact_result.text
+    if explicit_result.status_code == 201:
+
+        def generated_lost():
+            report = inspection(generated)
+            return report if report and report["output_status"] == "missing" else None
+
+        assert wait_until(generated_lost, timeout_s=120, interval_s=0.5)
+    else:
+        assert explicit_result.status_code == 409, explicit_result.text
+        assert explicit_result.json()["code"] == "graph_cycle"
+
+
+@pytest.mark.slow
+def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "dag_leader_loss"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        index = {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        }
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 3, "indexes": {"taxonomy": index}}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        )
+        path = f"/tables/{table}"
+
+        def ready():
+            cluster.assert_processes_alive()
+            try:
+                response = session.get(
+                    f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy", timeout=5
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                return None
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+        first, middle, last = "0:first", "8:middle", "z:last"
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {first: {"parents": middle}, middle: {"parents": last}},
+        )
+        # Exercise the same remove/add before and after leadership changes.
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {middle: {}, last: {"parents": first}}
+        )
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {last: {}, middle: {"parents": last}}
+        )
+        metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert metadata_leader
+
+        def snapshot():
+            return cluster.metadata_snapshot(metadata_leader - 1)
+
+        ranges = sorted(
+            (
+                r
+                for r in snapshot()["ranges"]
+                if int(r["table_id"]) == cluster.table_ids[table]
+            ),
+            key=lambda r: r["start_key"],
+        )
+        for key, shard in zip((first, middle, last), ranges, strict=True):
+            assert key >= shard["start_key"] and (
+                shard["end_key"] is None or key < shard["end_key"]
+            )
+        group = int(ranges[0]["group_id"])
+        old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        process = cluster.data_procs[old - 4]
+        process.kill()
+        process.wait(timeout=10)
+
+        def successor():
+            return next(
+                (
+                    int(s["leader_store_id"])
+                    for s in snapshot()["merged_group_statuses"]
+                    if int(s["group_id"]) == group
+                    and s["leader_known"]
+                    and int(s["leader_store_id"]) not in (0, old)
+                ),
+                None,
+            )
+
+        new = wait_until(successor, timeout_s=60)
+        assert new, cluster.debug_logs()
+        url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
+
+        def write(documents):
+            def attempt():
+                response = session.post(url, json={"inserts": documents}, timeout=15)
+                if response.status_code == 503:
+                    response.raise_for_status()
+                return response
+
+            result = wait_until(
+                attempt, timeout_s=60, ready_when=lambda r: r is not None
+            )
+            assert result is not None, cluster.debug_logs()
+            return result
+
+        result = write({last: {"parents": first}})
+        assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
+            result.text
+        )
+        result = write({middle: {}, last: {"parents": first}})
+        assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
+    api = dag_raft_api
+    table = f"dag_cycle_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    _batch_write_stateful(
+        api,
+        table,
+        inserts={
+            "00-node": {"parents": "f0-node"},
+            "f0-node": {"parents": "00-node"},
+        },
+    )
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        },
+    )
+
+    def failure():
+        response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        status = response.json()["status"]
+        if status["readiness_state"] == "failed":
+            return status
+        return None
+
+    status = wait_until(failure, timeout_s=120, interval_s=0.5)
+    assert status is not None
+    assert not status["milestones"]["queryable"]["reached"]
+    assert "graph_cycle" in status["error"]
+    assert "00-node" not in status["error"]
+    assert "f0-node" not in status["error"]
+    listed = api._request("GET", f"/tables/{table}/indexes")
+    listed.raise_for_status()
+    taxonomy = next(
+        index for index in listed.json() if index["config"]["name"] == "taxonomy"
+    )
+    assert taxonomy["status"]["milestones"] == status["milestones"]
+    assert taxonomy["status"]["error"] == status["error"]
+
+
+def test_stateful_incoming_traversals_preserve_path_enumeration(stateful_api):
     api = stateful_api
     table = f"graph_capability_{time.time_ns()}"
     _create_stateful_table(
-        api, table, num_shards=2, indexes={"knowledge": {"type": "graph"}}
+        api,
+        table,
+        num_shards=2,
+        indexes={
+            "knowledge": {
+                "type": "graph",
+                "edge_types": [{"name": "link", "field": "links"}],
+            }
+        },
     )
-    start = {"identities": [{"table": table, "key": "seed"}]}
+    _batch_write_stateful(
+        api,
+        table,
+        inserts={
+            "root": {"links": ["a", "b"]},
+            "a": {"links": ["target"]},
+            "b": {"links": ["target"]},
+            "target": {},
+        },
+        sync_level="full_index",
+    )
+    start = {"identities": [{"table": table, "key": "target"}]}
     response = api._request(
         "POST",
         f"/tables/{table}/query",
         {
             "graph_queries": {
-                "supported_incoming": {
-                    "index": "knowledge",
-                    "traverse": {"start": start, "direction": "in", "max_depth": 1},
-                },
-                "seed_paths": {
+                name: {
                     "index": "knowledge",
                     "traverse": {
                         "start": start,
                         "direction": "in",
-                        "max_depth": 1,
-                        "deduplicate_nodes": False,
+                        "max_depth": 2,
+                        "include_paths": True,
+                        "deduplicate_nodes": deduplicate,
                     },
-                },
+                }
+                for name, deduplicate in (("incoming", True), ("incoming_paths", False))
             }
         },
     )
-    assert response.status_code == 422, response.text
-    error = response.json()
-    assert error["operation"] == "seed_paths", error
-    assert error["reason"] == "deduplicate_nodes_must_be_true", error
+    assert response.status_code == 200, response.text
+    results = response.json()["responses"][0]["graph_results"]
+    assert [node["key"] for node in results["incoming"]["nodes"]].count("root") == 1
+    roots = [
+        node for node in results["incoming_paths"]["nodes"] if node["key"] == "root"
+    ]
+    assert len(roots) == 2, results
+    assert len({json.dumps(node["path"], sort_keys=True) for node in roots}) == 2, roots
 
 
 def _batch_write_stateful(api, table_name: str, **kwargs) -> dict:
@@ -990,6 +1527,27 @@ def test_serverless_graph_pattern_two_hop_and_documents(serverless_api):
     assert count_result is not None
     assert count_result["aggregates"]["rows"] == {"value": "1", "exact": True}
 
+    # Exercise both the root and intermediate admission filters on the same path.
+    for alias in ("a", "b"):
+        nodes = {
+            **two_hop_match["nodes"],
+            alias: {"filter": {"term": "denied", "path": "/title"}},
+        }
+        query = {
+            "graph_queries": {
+                "restricted": {
+                    "index": "graph_idx",
+                    "match": {**two_hop_match, "nodes": nodes},
+                    "return": {"bindings": ["a", "b", "c"], "limit": 10},
+                }
+            }
+        }
+        restricted = _query_graph_result(
+            serverless_api, table_name, query, "restricted"
+        )
+        assert restricted is not None
+        assert restricted.get("rows", []) == []
+
 
 def test_serverless_graph_pattern_optional_inequality_and_antijoin(serverless_api):
     """Cover storage-specific serverless integration for the hardest MATCH shapes."""
@@ -1223,38 +1781,34 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert seeded["inserted"] == 3
 
-    # Transaction intents cannot yet carry projected graph deltas. The
-    # distributed unit must preserve this exact storage-domain error across the
-    # stable runtime ABI so the public handler rejects the request as 400.
-    response = backup_api._request(
-        "POST",
-        "/batch",
-        {
-            "tables": {
-                table_name: {
-                    "transforms": [
-                        {
-                            "key": "doc-a",
-                            "operations": [
-                                {
-                                    "op": "$set",
-                                    "path": "title",
-                                    "value": "must-not-commit",
-                                },
-                                {
-                                    "op": "$push",
-                                    "path": "$._edges.graph_idx.knows",
-                                    "value": {"target": "doc-c", "weight": 2.0},
-                                },
-                            ],
-                        }
-                    ],
-                    "sync_level": "full_index",
-                }
-            },
-            "sync_level": "full_index",
+    # A malformed edge must reject the entire batch, including the valid
+    # title update that precedes it. A valid push on this route can commit.
+    batch = {
+        "tables": {
+            table_name: {
+                "transforms": [
+                    {
+                        "key": "doc-a",
+                        "operations": [
+                            {
+                                "op": "$set",
+                                "path": "title",
+                                "value": "must-not-commit",
+                            },
+                            {
+                                "op": "$push",
+                                "path": "$._edges.graph_idx.knows",
+                                "value": {"weight": 2.0},
+                            },
+                        ],
+                    }
+                ],
+                "sync_level": "full_index",
+            }
         },
-    )
+        "sync_level": "full_index",
+    }
+    response = backup_api._request("POST", "/batch", batch)
     assert response.status_code == 400, response.text
     assert backup_api.lookup_key(table_name, "doc-a")["title"] == "alpha"
 
@@ -1280,6 +1834,22 @@ def test_multi_batch_graph_push_preserves_boundary_error_and_existing_edges(back
     )
     assert neighbor_result is not None
     assert [node["key"] for node in neighbor_result["nodes"]] == ["doc-b"]
+
+    operations = batch["tables"][table_name]["transforms"][0]["operations"]
+    operations[0]["value"] = "updated"
+    operations[1]["value"]["target"] = "doc-c"
+    committed = backup_api._request("POST", "/batch", batch)
+    assert committed.status_code == 201, committed.text
+    assert backup_api.lookup_key(table_name, "doc-a")["title"] == "updated"
+    updated = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        neighbors_payload,
+        "neighbors",
+        lambda result: len(result.get("nodes", [])) == 2,
+    )
+    assert updated is not None
+    assert {node["key"] for node in updated["nodes"]} == {"doc-b", "doc-c"}
 
 
 def test_stateful_graph_field_edges_extract_and_update(backup_api):
@@ -2148,9 +2718,9 @@ def test_stateful_graph_lsqb_q1_q9_exact_conformance(backup_api):
             "return": {"aggregates": {"count": {"count": "*"}}},
         }
 
-    neq = lambda left, right: {
-        "not_equal": {"left": {"alias": left}, "right": {"alias": right}}
-    }
+    def neq(left, right):
+        return {"not_equal": {"left": {"alias": left}, "right": {"alias": right}}}
+
     queries = {
         "q1": count_query(
             {
@@ -2543,3 +3113,396 @@ def test_stateful_graph_pattern_max_results_limit(backup_api):
         "rows": {"value": "5", "exact": True},
         "neighbors": {"value": "5", "exact": True},
     }
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers(backup_api):
+    """`retrievers`, `fusion` and `graph` lower onto the executor (query-api.md)."""
+    table_name = f"graph_stages_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=1)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+    batch = _batch_write_stateful(
+        backup_api,
+        table_name,
+        inserts={
+            "doc-a": {
+                "title": "alpha",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-b"}]}},
+            },
+            "doc-b": {
+                "title": "beta",
+                "_edges": {"graph_idx": {"cites": [{"target": "doc-c"}]}},
+            },
+            "doc-c": {"title": "gamma"},
+        },
+        sync_level="full_index",
+    )
+    assert batch["inserted"] == 3
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    # A traversal retriever fuses the documents reached from the text hit.
+    fused_payload = {
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}},
+            "near": {
+                "traverse": {
+                    "index": "graph_idx",
+                    "start": {"result_ref": "$retrievers.text", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 2,
+                }
+            },
+        },
+        "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+        "execution": {"timeout_ms": 30000},
+        "limit": 10,
+    }
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"doc-b", "doc-c"} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    if fused is None:
+        # Surface the response or error the wait loop discarded.
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            f"traversal retriever never fused reached documents: {detail}"
+        )
+    ids = hit_ids(fused)
+    assert ids[0] == "doc-a", ids
+    # One hop scores 1/2 and two hops 1/3, so doc-b outranks doc-c.
+    assert ids.index("doc-b") < ids.index("doc-c"), ids
+
+    # Several text retrievers fuse as separate lists.
+    multi_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "fusion": {"weights": {"first": 2, "second": 1}},
+        "limit": 10,
+    }
+    multi = backup_api.query_table(table_name, multi_payload)
+    assert hit_ids(multi)[:2] == ["doc-a", "doc-b"], hit_ids(multi)
+
+    # A retriever's own filter narrows only its list.
+    filtered_payload = {
+        "retrievers": {
+            "first": {
+                "text": {"query": {"match": {"field": "title", "text": "alpha"}}},
+                "filter": {"term": {"field": "title", "value": "no such title"}},
+            },
+            "second": {
+                "text": {"query": {"match": {"field": "title", "text": "beta"}}}
+            },
+        },
+        "limit": 10,
+    }
+    filtered = backup_api.query_table(table_name, filtered_payload)
+    assert hit_ids(filtered) == ["doc-b"], hit_ids(filtered)
+
+    # `graph` and `$hits` are the stage spellings of `graph_queries` and
+    # `$query_results`; `query` beside retrievers only filters.
+    graph_payload = {
+        "query": {
+            "bool": {"must_not": [{"term": {"field": "title", "value": "gamma"}}]}
+        },
+        "retrievers": {
+            "text": {"text": {"query": {"match": {"field": "title", "text": "alpha"}}}}
+        },
+        "graph": {
+            "next": {
+                "index": "graph_idx",
+                "traverse": {
+                    "start": {"result_ref": "$hits", "limit": 1},
+                    "edge_types": ["cites"],
+                    "max_depth": 1,
+                },
+            }
+        },
+        "limit": 10,
+    }
+    graph_result = _wait_for_graph_result(
+        backup_api,
+        table_name,
+        graph_payload,
+        "next",
+        lambda result: [node["key"] for node in result.get("nodes", [])] == ["doc-b"],
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert graph_result is not None
+
+    # Mixing a stage with the field it replaces is a 400.
+    with pytest.raises(requests.HTTPError) as mixed:
+        backup_api.query_table(
+            table_name,
+            {"fusion": {"method": "rrf"}, "merge_config": {"strategy": "rrf"}},
+        )
+    assert mixed.value.response.status_code == 400, mixed.value.response.text
+
+
+def test_stateful_stage_shaped_query_fuses_traversal_retrievers_across_shards(
+    backup_api,
+):
+    """The coordinator path (docs/design/query-api.md "Implementation"):
+
+    a `traverse` retriever seeded from the global start list, reaching nodes
+    on any shard, and fused globally with the other lists. With a single
+    shard this is the same executor path as
+    `test_stateful_stage_shaped_query_fuses_traversal_retrievers`; here the
+    table has several shards, so the seed and most of the reached documents
+    are virtually certain to land on different shards.
+    """
+    table_name = f"graph_stages_xshard_{time.time_ns()}"
+    created = _create_stateful_table(backup_api, table_name, num_shards=3)
+    assert created["name"] == table_name
+    assert_created_index(
+        _create_index(
+            backup_api,
+            table_name,
+            "graph_idx",
+            {"name": "graph_idx", "type": "graph", "edge_types": [{"name": "cites"}]},
+        ),
+        "graph_idx",
+        "graph",
+    )
+
+    leaf_ids = [f"leaf-{i}" for i in range(18)]
+    inserts = {
+        "seed": {
+            "title": "alpha",
+            "_edges": {
+                "graph_idx": {
+                    "cites": [{"target": leaf} for leaf in leaf_ids]
+                    + [{"target": "blocked-leaf"}]
+                }
+            },
+        },
+        "blocked-leaf": {"title": "gamma", "blocked": True},
+    }
+    for leaf in leaf_ids:
+        inserts[leaf] = {"title": "gamma", "blocked": False}
+    batch = _batch_write_stateful(
+        backup_api, table_name, inserts=inserts, sync_level="full_index"
+    )
+    assert batch["inserted"] == len(inserts)
+
+    def hit_ids(result):
+        return [hit["_id"] for hit in result["responses"][0]["hits"]["hits"]]
+
+    def traversal_payload(extra_query=None):
+        payload = {
+            "retrievers": {
+                "text": {
+                    "text": {"query": {"match": {"field": "title", "text": "alpha"}}}
+                },
+                "near": {
+                    "traverse": {
+                        "index": "graph_idx",
+                        "start": {"result_ref": "$retrievers.text", "limit": 1},
+                        "edge_types": ["cites"],
+                        "max_depth": 1,
+                    }
+                },
+            },
+            "fusion": {"method": "rrf", "weights": {"text": 1, "near": 1}},
+            "execution": {"timeout_ms": 30000},
+            "limit": 50,
+        }
+        if extra_query is not None:
+            payload["query"] = extra_query
+        return payload
+
+    # Every leaf -- almost all on a different shard than the seed -- is
+    # reached and fused into one globally ranked result, alongside the
+    # blocked leaf which no filter excludes yet.
+    fused_payload = traversal_payload()
+    fused = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, fused_payload))
+            is not None
+            and {"seed", "blocked-leaf", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    if fused is None:
+        try:
+            detail = backup_api.query_table(table_name, fused_payload)
+        except requests.RequestException as err:
+            detail = err
+        raise AssertionError(
+            "cross-shard traversal retriever never fused every reached "
+            f"document: {detail}"
+        )
+    # The seed leads the text list and the first leaf (by id) leads the
+    # traversal list; under RRF they tie for the top score, and ties order by id.
+    top = fused["responses"][0]["hits"]["hits"]
+    assert top[0]["_score"] == top[1]["_score"], top[:2]
+    assert {top[0]["_id"], top[1]["_id"]} == {"seed", "blocked-leaf"}, hit_ids(fused)
+
+    # A `query` filter excludes a reached document across shards exactly as
+    # it does within one shard: the blocked leaf never appears, while every
+    # other leaf -- reached through the same traversal -- still does.
+    filtered_payload = traversal_payload(
+        {"bool": {"must_not": [{"term": {"field": "blocked", "value": True}}]}}
+    )
+    filtered = wait_until(
+        lambda: (
+            result
+            if (result := _try_query_table(backup_api, table_name, filtered_payload))
+            is not None
+            and {"seed", *leaf_ids} <= set(hit_ids(result))
+            else None
+        ),
+        timeout_s=120.0,
+        interval_s=0.5,
+    )
+    assert filtered is not None
+    assert "blocked-leaf" not in hit_ids(filtered), hit_ids(filtered)
+
+
+@pytest.mark.fresh_antfly_process
+@pytest.mark.parametrize("scoped", [False, True], ids=["default", "scoped"])
+def test_stateful_join_reviewed_claims_to_graph(stateful_api, scoped):
+    api = stateful_api
+    table = f"claims_graph_{time.time_ns()}"
+    database = f"claims_{time.time_ns()}" if scoped else "default"
+    if scoped:
+        api.post(f"/databases/{database}", {})
+    path = (
+        f"/databases/{database}/namespaces/public/tables/{table}"
+        if scoped
+        else f"/tables/{table}"
+    )
+    api.post(
+        path,
+        {
+            "num_shards": 1,
+            "indexes": {
+                "knowledge": {
+                    "type": "graph",
+                    "edge_types": [{"name": "link", "field": "links"}],
+                }
+            },
+        },
+    )
+    api.post(
+        path + "/batch",
+        {
+            "inserts": {"root": {"links": ["pilot"]}, "pilot": {"stage": "pilot"}},
+            "sync_level": "full_index",
+        },
+    )
+    root = api.url.removesuffix("/db/v1") + "/memory/v1/spaces"
+    space = f"review_{time.time_ns()}"
+    url = f"{root}/{space}"
+
+    def call(method, path, body=None, status=200, *, wait_for_storage=False):
+        headers = {
+            "Idempotency-Key": f"review-{time.time_ns()}",
+            "x-antfly-database": database,
+        }
+
+        def attempt():
+            response = api.s.request(
+                method, path, json=body, headers=headers, timeout=30
+            )
+            if wait_for_storage and response.status_code == 503:
+                assert response.json()["retryable"], response.text
+                return None
+            assert response.status_code == status, response.text
+            return response.json()
+
+        if wait_for_storage:
+            result = wait_until(attempt, timeout_s=30, interval_s=0.25)
+            assert result is not None, "memory space did not become ready"
+            return result
+        return attempt()
+
+    call(
+        "POST",
+        root,
+        {"space": space, "config": {"intake_screening": {"mode": "redact"}}},
+        201,
+        wait_for_storage=True,
+    )
+    try:
+        call(
+            "POST",
+            url + "/observations",
+            {
+                "recorded_at": 100,
+                "evidence": [
+                    {
+                        "id": "e",
+                        "source_id": "s",
+                        "source_version": "1",
+                        "text": "Pilot",
+                    }
+                ],
+                "assertions": [
+                    {
+                        "id": "review",
+                        "subject": "pilot",
+                        "predicate": "stage",
+                        "value": "pilot",
+                        "statement": "Pilot",
+                        "evidence": [{"id": "e"}],
+                    }
+                ],
+            },
+        )
+        query = {
+            "limit": 0,
+            "graph_queries": {
+                "links": {
+                    "index": "knowledge",
+                    "traverse": {"start": {"keys": ["root"]}, "max_depth": 1},
+                }
+            },
+        }
+        request = {
+            "table": table,
+            "graph": "links",
+            "query": query,
+            "claims": {"known_at": 100, "lifecycle": "active"},
+        }
+        joined = call("POST", url + "/join", request)
+        assert joined["matches"] == [{"row": 0, "claim": 0}]
+        assert joined["claims"]["items"][0]["assertion"]["id"] == "review"
+        request["claims"]["known_at"] = 99
+        assert call("POST", url + "/join", request)["matches"] == []
+    finally:
+        state = call("GET", url)["state"]
+        delete = {"table_id": state["table_id"], "expected_revision": state["revision"]}
+        call("DELETE", url, {**delete, "expected_revision": state["revision"] - 1}, 409)
+        call("DELETE", url, delete)
+        call("GET", url, status=404)

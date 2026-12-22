@@ -19,6 +19,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const storage_engine = @import("engine_dispatch.zig").implementation;
 pub const scraping = if (builtin.os.tag == .freestanding) @import("db/scraping_stub.zig") else @import("antfly_scraping");
+pub const InferenceConnections = @import("../common/config.zig").Config.ConnectionsConfig;
 const common_secrets = @import("../common/secrets.zig");
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const backups_api = @import("../api/backups.zig");
@@ -292,7 +293,7 @@ pub fn reclaimStaleNativeSnapshotAttempts(
 }
 
 pub const local_schema_json_key = "\x00\x00__metadata__:schema_json";
-const owner_catalog_initialized_key = "\x00\x00__metadata__:owner_catalog_initialized";
+const owner_catalog_initialized_key = @import("internal_keys.zig").owner_catalog_initialized_key;
 
 fn loadOwnerCatalogContract(alloc: std.mem.Allocator, db: *db_mod.DB) !?[]u8 {
     return db.core.store.get(alloc, owner_catalog_initialized_key) catch |err| switch (err) {
@@ -310,12 +311,9 @@ fn persistOwnerCatalogContract(alloc: std.mem.Allocator, db: *db_mod.DB, indexes
 
 fn persistPrivacyExecution(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !void {
     if (indexes_json.len == 0) return;
-    var tree = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
-    defer tree.deinit();
-    var resource = (try @import("../privacy/catalog.zig").current(alloc, tree.value)) orelse return;
-    defer resource.deinit();
+    const execution = (try @import("../privacy/catalog.zig").ownerExecution(alloc, indexes_json)) orelse return;
     const document = @import("../privacy/document.zig");
-    const raw = try std.json.Stringify.valueAlloc(alloc, document.ExecutionOverride{ .policy_version = resource.value.policy_version, .execution = resource.value.policy.execution }, .{});
+    const raw = try std.json.Stringify.valueAlloc(alloc, execution, .{});
     defer alloc.free(raw);
     const prior = try db.core.getStoreValue(alloc, document.execution_key);
     defer if (prior) |value| alloc.free(value);
@@ -380,6 +378,7 @@ pub fn corruptEmbeddingArtifactInDb(
 }
 
 pub const ManagedDbOpenOptions = struct {
+    online_source_authority: ?@import("source_authority.zig").Kind = null,
     /// Private restore installs its historical read schema before physical
     /// projections. The ordinary empty producer config must not drop persisted
     /// projections on reopen; exact reservation reconciliation follows open.
@@ -409,6 +408,7 @@ pub const ManagedDbOpenOptions = struct {
     /// Node-level default credential for `inference_api_url`. Managed
     /// embedders without their own `api_key` inherit it with the endpoint.
     inference_api_key: ?[]const u8 = null,
+    inference_connections: ?*const InferenceConnections = null,
     remote_capability_cache: ?*remote_capabilities.Cache = null,
     replication_write_gate: ?db_mod.ReplicationWriteGate = null,
     replication_async_effect_mirror: ?db_mod.ReplicationAsyncEffectMirror = null,
@@ -548,6 +548,7 @@ pub fn chunkProviderForRuntime(
     var result = db_mod.enrichment_runtime.ChunkProvider{
         .execution = .{
             .default_endpoint = inference_api_url,
+            .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
             .capability_cache = resolved_cache,
             .io = io,
             .routing = .{ .source_table = source_table },
@@ -590,8 +591,9 @@ pub fn createManagedDbEnrichments(
     source_table: []const u8,
     store: ?*common_secrets.FileStore,
     remote: ?*const scraping.RemoteContentConfig,
+    inference_connections: ?*const InferenceConnections,
 ) !ManagedDbEnrichmentSet {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeCreateManagedDbEnrichments", .{ allocator, raw_indexes_json, runtime, local_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, store, remote });
+    if (comptime storage_engine.enabled) return storage_engine.call("writeCreateManagedDbEnrichments", .{ allocator, raw_indexes_json, runtime, local_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, store, remote, inference_connections });
     // Managed HTTP providers use a concurrent watchdog to enforce the
     // whole-request deadline. Reuse the table's backend executor so write
     // enrichment never falls back to the process-global single-threaded I/O,
@@ -606,12 +608,14 @@ pub fn createManagedDbEnrichments(
             .inference_api_url = inference_api_url,
             .inference_api_key = inference_api_key,
             .secret_store = store,
+            .inference_connections = inference_connections,
+            .enable_index_attribution = true,
             .remote_capability_cache = remote_capability_cache,
             .source_table = source_table,
         });
     } else null;
-    result.dense = try managed_embedder.ManagedEmbedder.createDenseEmbedderWithOptions(allocator, raw_indexes_json, .{ .antfly_provider = local_provider, .remote_capability_cache = remote_capability_cache, .io = managed_io, .bounded_http_request = managed_io != null, .secret_store = store, .remote_content = remote, .inference_api_url = inference_api_url, .inference_api_key = inference_api_key, .source_table = source_table });
-    result.sparse = try managed_embedder.ManagedEmbedder.createSparseEmbedderWithOptions(allocator, raw_indexes_json, .{ .antfly_provider = local_provider, .remote_capability_cache = remote_capability_cache, .io = managed_io, .bounded_http_request = managed_io != null, .secret_store = store, .remote_content = remote, .inference_api_url = inference_api_url, .inference_api_key = inference_api_key, .source_table = source_table });
+    result.dense = try managed_embedder.ManagedEmbedder.createDenseEmbedderWithOptions(allocator, raw_indexes_json, .{ .antfly_provider = local_provider, .remote_capability_cache = remote_capability_cache, .io = managed_io, .bounded_http_request = managed_io != null, .secret_store = store, .inference_connections = inference_connections, .enable_index_attribution = true, .remote_content = remote, .inference_api_url = inference_api_url, .inference_api_key = inference_api_key, .source_table = source_table });
+    result.sparse = try managed_embedder.ManagedEmbedder.createSparseEmbedderWithOptions(allocator, raw_indexes_json, .{ .antfly_provider = local_provider, .remote_capability_cache = remote_capability_cache, .io = managed_io, .bounded_http_request = managed_io != null, .secret_store = store, .inference_connections = inference_connections, .enable_index_attribution = true, .remote_content = remote, .inference_api_url = inference_api_url, .inference_api_key = inference_api_key, .source_table = source_table });
     result.chunk_provider = try chunkProviderForRuntime(
         allocator,
         local_provider,
@@ -638,8 +642,9 @@ pub fn reconfigureManagedDbEnrichmentRuntime(
     source_table: []const u8,
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
+    inference_connections: ?*const InferenceConnections,
 ) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconfigureManagedDbEnrichmentRuntime", .{ ignored_allocator, db, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content });
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconfigureManagedDbEnrichmentRuntime", .{ ignored_allocator, db, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content, inference_connections });
     var enrichments = try createManagedDbEnrichments(
         db.runtime_alloc,
         indexes_json,
@@ -651,6 +656,7 @@ pub fn reconfigureManagedDbEnrichmentRuntime(
         source_table,
         secret_store,
         remote_content,
+        inference_connections,
     );
     defer enrichments.deinit(db.runtime_alloc);
     // An empty replacement is meaningful: dropping the last managed producer
@@ -727,7 +733,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
         reconcile_options.replication_async_batch_mirror = null;
         reconcile_options.replication_async_metadata_mirror = null;
     }
-    var enrichments = try createManagedDbEnrichments(alloc, indexes_json, backend_runtime, antfly_provider, options.remote_capability_cache, options.inference_api_url, options.inference_api_key, options.source_table, secret_store, remote_content);
+    var enrichments = try createManagedDbEnrichments(alloc, indexes_json, backend_runtime, antfly_provider, options.remote_capability_cache, options.inference_api_url, options.inference_api_key, options.source_table, secret_store, remote_content, options.inference_connections);
     // takeConfig() clears every transferred owner. An unconditional defer is
     // therefore both the success-path cleanup for an unused provider-only set
     // and the error-path cleanup for a partially constructed replacement.
@@ -749,6 +755,9 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
             namespace: ?doc_identity.Namespace,
             open_options: ManagedDbOpenOptions,
         ) !db_mod.DB {
+            var unclaimed_enrichment = enrichment_cfg;
+            defer if (unclaimed_enrichment) |*config|
+                db_mod.enrichment_runtime.releaseConfigProviders(allocator, config);
             const schema_before_index_load = try prepareManagedSchemaBeforeIndexLoad(allocator, open_mode, open_options.schema_json_before_index_load);
             defer if (schema_before_index_load) |schema| storage_schema.freeSchema(allocator, schema.runtime_schema);
 
@@ -769,6 +778,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                     resolved.identity_namespace = namespace;
                     resolved.prefer_existing_identity_namespace = namespace != null;
                     resolved.enrichment = enrichment_cfg;
+                    resolved.online_source_authority = open_options.online_source_authority orelse resolved.online_source_authority;
                     resolved.replication_write_gate = open_options.replication_write_gate;
                     resolved.replication_async_effect_mirror = null;
                     resolved.replication_async_batch_mirror = null;
@@ -798,6 +808,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                     .identity_namespace = namespace,
                     .prefer_existing_identity_namespace = namespace != null,
                     .enrichment = enrichment_cfg,
+                    .online_source_authority = open_options.online_source_authority,
                     .replication_write_gate = open_options.replication_write_gate,
                     .replication_async_effect_mirror = open_options.replication_async_effect_mirror,
                     .replication_async_batch_mirror = open_options.replication_async_batch_mirror,
@@ -821,6 +832,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .remote_content = remote,
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .replication_async_effect_mirror = open_options.replication_async_effect_mirror,
                             .replication_async_batch_mirror = open_options.replication_async_batch_mirror,
@@ -842,6 +854,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
                             .enrichment = enrichment_cfg,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .replication_async_effect_mirror = open_options.replication_async_effect_mirror,
                             .replication_async_batch_mirror = open_options.replication_async_batch_mirror,
@@ -868,6 +881,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .remote_content = remote,
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .replication_async_effect_mirror = open_options.replication_async_effect_mirror,
                             .replication_async_batch_mirror = open_options.replication_async_batch_mirror,
@@ -889,6 +903,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                         .remote_content = remote,
                         .identity_namespace = namespace,
                         .prefer_existing_identity_namespace = namespace != null,
+                        .online_source_authority = open_options.online_source_authority,
                         .replication_write_gate = open_options.replication_write_gate,
                         .schema_before_index_load = schema_before_index_load,
                         .start_resolver_workers = !open_options.defer_resolver_workers,
@@ -933,6 +948,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
                             .enrichment = enrichment_cfg,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .schema_before_index_load = schema_before_index_load,
                             .start_resolver_workers = !open_options.defer_resolver_workers,
@@ -956,6 +972,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .remote_content = remote,
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .schema_before_index_load = schema_before_index_load,
                             .start_resolver_workers = !open_options.defer_resolver_workers,
@@ -980,6 +997,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
                             .enrichment = enrichment_cfg,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .open_mode = .query_readonly,
                             .start_index_workers = false,
@@ -999,6 +1017,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .remote_content = remote,
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .open_mode = .query_readonly,
                             .start_index_workers = false,
@@ -1019,6 +1038,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
                             .enrichment = enrichment_cfg,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .open_mode = .status_only,
                             .start_index_workers = false,
@@ -1038,6 +1058,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                             .remote_content = remote,
                             .identity_namespace = namespace,
                             .prefer_existing_identity_namespace = namespace != null,
+                            .online_source_authority = open_options.online_source_authority,
                             .replication_write_gate = open_options.replication_write_gate,
                             .open_mode = .status_only,
                             .start_index_workers = false,
@@ -1047,6 +1068,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
                         },
                 };
             };
+            unclaimed_enrichment = null;
             return try db_mod.DB.open(allocator, db_path, resolved_options);
         }
     }.run;
@@ -1084,6 +1106,11 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
         .embedding_options = .{
             .antfly_provider = antfly_provider,
             .inference_api_url = options.inference_api_url,
+            .inference_api_key = options.inference_api_key,
+            .inference_connections = options.inference_connections,
+            .secret_store = secret_store,
+            .source_table = options.source_table,
+            .enable_index_attribution = true,
         },
         .source_table = options.source_table,
         .destination_authorizer = options.destination_authorizer,
@@ -1114,6 +1141,7 @@ pub fn openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdent
             options.source_table,
             secret_store,
             remote_content,
+            options.inference_connections,
         );
         db = blk: {
             const enrichment_cfg = if (enrichments.enabled()) enrichments.takeConfig() else null;
@@ -1487,7 +1515,7 @@ pub fn backupStorageKernelOwnerDb(
     return backupStorageKernelOwnerDbWithControl(alloc, db, db_path, group_id, backup_root, backup_id, format, null, null, .{ .deadline_ns = std.math.maxInt(u64) });
 }
 
-pub fn backupStorageKernelOwnerDbWithControl(alloc: std.mem.Allocator, db: *db_mod.DB, db_path: []const u8, group_id: u64, backup_root: []const u8, backup_id: []const u8, format: backups_api.BackupFormat, cohort: ?@import("db/relational_integrity_topology_contract.zig").Fence, sealed: ?@import("db/native_backup_seal_contract.zig").Handle, control: backups_api.BackupOperationControl) ![]backups_api.ShardSnapshot {
+pub fn backupStorageKernelOwnerDbWithControl(alloc: std.mem.Allocator, db: *db_mod.DB, db_path: []const u8, group_id: u64, backup_root: []const u8, backup_id: []const u8, format: backups_api.BackupFormat, cohort: ?@import("db/relational/integrity/topology_contract.zig").Fence, sealed: ?@import("db/native_backup_seal_contract.zig").Handle, control: backups_api.BackupOperationControl) ![]backups_api.ShardSnapshot {
     if (comptime storage_engine.enabled) return storage_engine.call("writeBackupStorageKernelOwnerDbWithControl", .{ alloc, db, db_path, group_id, backup_root, backup_id, format, cohort, sealed, control });
     try control.ensureActive();
     if (cohort) |fence| {
@@ -1558,7 +1586,7 @@ pub fn resolveWritesForSchemaValidation(
         const existing_from_db = if (!has_request_state) try db.get(alloc, transform.key) else null;
         defer if (existing_from_db) |body| alloc.free(body);
         const existing = existing_from_request orelse existing_from_db;
-        const resolved = db_mod.transform.resolveDocumentTransform(alloc, existing, transform) catch |err| switch (err) {
+        const resolved = db_mod.transform.resolveDocumentTransformWithReservedFields(alloc, existing, transform) catch |err| switch (err) {
             error.InvalidArgument, error.UnsupportedTransformOperation => return error.InvalidBatchRequest,
             else => return err,
         } orelse continue;
@@ -1631,6 +1659,13 @@ pub fn validateTableBatchAgainstLocalSchema(
     // CPU and allocation cost without improving error timing: both paths are
     // synchronous and return InvalidBatchRequest before any durable mutation.
     if (db.usesRelationalStorage()) return;
+    {
+        var view = db.core.acquireSchemaView();
+        defer if (view) |*pinned| pinned.release();
+        // The pinned native document pipeline now validates ordinary schemas
+        // as well as generated expressions, after final transform coalescing.
+        if (view) |pinned| if (pinned.validator() != null) return;
+    }
     const schema_json = (try loadLocalTableSchemaJson(alloc, db)) orelse return;
     defer alloc.free(schema_json);
     if (schema_json.len == 0) return;
@@ -1650,6 +1685,14 @@ pub fn applyLocalTableSchemaJson(
     schema_json: []const u8,
 ) !void {
     if (comptime storage_engine.enabled) return storage_engine.call("writeApplyLocalTableSchemaJson", .{ alloc, db, schema_json });
+    return applyLocalTableSchemaJsonMode(alloc, db, schema_json, false, null, null);
+}
+
+fn reportOwnerReconcile(id: ?u64, db: *db_mod.DB, phase: []const u8) void {
+    if (id) |n| std.log.info("antfly_stall_reconcile id={d} path={s} phase={s}", .{ n, db.core.path, phase });
+}
+
+fn applyLocalTableSchemaJsonMode(alloc: std.mem.Allocator, db: *db_mod.DB, schema_json: []const u8, reconcile: bool, prepared: ?*db_mod.DB.PreparedSchemaRehydration, reconcile_id: ?u64) !void {
     // The absent/empty catalog contract has the same canonical schema as
     // table creation. Never overwrite only the public marker: its validator
     // and the durable runtime layout must be committed in the same epoch.
@@ -1658,18 +1701,22 @@ pub fn applyLocalTableSchemaJson(
     // immediately use the same authoritative validator as API writes.
     // A cold owner may reopen while its durable backup fence is held. Opening
     // an exact descriptor is a read, not a schema mutation or a new HA event.
-    const rehydrated = try db.rehydrateSchemaJson(effective_schema_json);
+    reportOwnerReconcile(reconcile_id, db, "schema_rehydrate");
+    const rehydrated = if (prepared) |candidate| try candidate.publish(true) else try db.rehydrateSchemaJsonMode(effective_schema_json, reconcile);
     if (!rehydrated) {
-        try db.setSchemaJson(alloc, effective_schema_json);
+        reportOwnerReconcile(reconcile_id, db, "schema_install");
+        if (reconcile) try db.trySetOwnerSchemaJson(alloc, effective_schema_json) else try db.setSchemaJson(alloc, effective_schema_json);
     }
     // Propagate schema-derived changes to live algebraic indexes so dynamic
     // template updates take effect without a reopen.
-    try db.reloadAlgebraicSchemaConfigs(effective_schema_json);
+    reportOwnerReconcile(reconcile_id, db, "schema_algebraic_catalog");
+    try db.core.index_manager.reloadAlgebraicSchemaConfigsMode(effective_schema_json, reconcile);
 }
 
 /// Installed producer configuration for a live compiled owner. Reconciliation
 /// of unchanged catalog JSON must not cancel/join the same runtime again.
 pub const OwnerManagedConfig = struct {
+    missing_graph_index: bool = false,
     fingerprint: ?[32]u8 = null,
 
     fn digest(indexes_json: []const u8) [32]u8 {
@@ -1717,6 +1764,7 @@ pub fn freeOwnerSchemaBeforeIndexLoad(alloc: std.mem.Allocator, prepared: ?db_mo
 pub const InferenceDefaults = struct {
     api_url: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    connections: ?*const InferenceConnections = null,
     /// Node secret store that resolves `api_key` (and index-scoped secret
     /// references) on paths that take no explicit store, such as owner
     /// reconciliation. Without it a `${secret:...}` reference would fall back
@@ -1759,6 +1807,21 @@ pub fn configureStorageKernelOwnerDbAtOpen(
     historical_ordered_apply: u8,
 ) !bool {
     if (comptime storage_engine.enabled) return storage_engine.call("writeConfigureStorageKernelOwnerDbAtOpen", .{ alloc, db, table_name, schema_json, indexes_json, backend_runtime, antfly_provider, secret_store, remote_content, inference, installed, historical_ordered_apply });
+    const schema_policy = try db.schemaOwnerCatalogPolicy(schema_json, historical_ordered_apply != 0);
+    if (schema_policy != .unprotected) {
+        if (schema_policy == .deferred) return true;
+        const durable = (try loadOwnerCatalogContract(alloc, db)) orelse return true;
+        defer alloc.free(durable);
+        if (!std.mem.eql(u8, durable, indexes_json)) return true;
+        // Restore only the already durable query/producer runtime. No schema,
+        // index reconciliation or desired-contract write is admitted here.
+        if (backend_runtime != null and (if (installed) |state| !state.matches(durable) else true)) {
+            try reconfigureManagedDbEnrichmentRuntimePaused(alloc, db, durable, backend_runtime, antfly_provider, null, inference.api_url, inference.api_key, table_name, secret_store, remote_content, inference.connections);
+            try db.resumeEnrichmentRuntimeAfterReconfigure("protected schema owner reopen", "*");
+        }
+        if (installed) |state| state.publish(durable);
+        return false;
+    }
     if (historical_ordered_apply != 0) {
         if (historical_ordered_apply == 2) try metadata_table_provisioner.ensureGraphReplayIndexes(alloc, db, indexes_json);
         const stored = try loadOwnerCatalogContract(alloc, db);
@@ -1769,7 +1832,7 @@ pub fn configureStorageKernelOwnerDbAtOpen(
             // the physical index catalog. "1" is the prior marker format;
             // the next current-catalog acquisition upgrades it to JSON.
             if (!std.mem.eql(u8, value, "1") and backend_runtime != null) {
-                try reconfigureManagedDbEnrichmentRuntimePaused(alloc, db, value, backend_runtime, antfly_provider, null, inference.api_url, inference.api_key, table_name, secret_store, remote_content);
+                try reconfigureManagedDbEnrichmentRuntimePaused(alloc, db, value, backend_runtime, antfly_provider, null, inference.api_url, inference.api_key, table_name, secret_store, remote_content, inference.connections);
                 try db.resumeEnrichmentRuntimeAfterReconfigure("historical owner reopen", "*");
                 if (installed) |state| state.publish(value);
             }
@@ -1824,10 +1887,22 @@ pub fn configureStorageKernelOwnerDbAtOpen(
             table_name,
             secret_store,
             remote_content,
+            inference.connections,
         );
-        _ = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
+        const reconciled = try metadata_table_provisioner.reconcileDbIndexesWithOptions(alloc, db, indexes_json, .{
             .drain_resolver_backfill = false,
+            .source_table = table_name,
+            .embedding_options = .{
+                .antfly_provider = antfly_provider,
+                .inference_api_url = inference.api_url,
+                .inference_api_key = inference.api_key,
+                .inference_connections = inference.connections,
+                .secret_store = secret_store,
+                .source_table = table_name,
+                .enable_index_attribution = true,
+            },
         });
+        if (installed) |state| state.missing_graph_index = reconciled.missing_graph_index;
         if (replace) try db.resumeEnrichmentRuntimeAfterReconfigure("owner configuration", "*");
         if (!installed_matches) try persistOwnerCatalogContract(alloc, db, indexes_json);
         if (installed) |state| state.publish(indexes_json);
@@ -1851,11 +1926,11 @@ test "fenced owner reopen defers index deletion until exact cancellation" {
     try db.setSchemaJson(alloc, schema_json);
     try std.testing.expect(!(try configureStorageKernelOwnerDbAtOpen(alloc, &db, "rows", schema_json, old_indexes, null, null, null, null, .{}, null, 0)));
     try std.testing.expect(db.hasIndex("old"));
-    const catalog = try db.core.store.get(alloc, @import("db/relational_integrity_catalog.zig").key);
+    const catalog = try db.core.store.get(alloc, @import("db/relational/integrity/catalog.zig").key);
     defer alloc.free(catalog);
     var catalog_digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(catalog, &catalog_digest, .{});
-    const fence: @import("db/relational_integrity_topology.zig").Fence = .{
+    const fence: @import("db/relational/integrity/topology.zig").Fence = .{
         .transition_id = 1,
         .attempt = 1,
         .peer_group_id = 19,
@@ -1871,7 +1946,7 @@ test "fenced owner reopen defers index deletion until exact cancellation" {
     defer alloc.free(pinned_contract);
     try std.testing.expectEqualStrings(old_indexes, pinned_contract);
     try std.testing.expectEqual(contract.StorageKernelReconcileState.busy, (try reconcileStorageKernelOwnerDb(alloc, &db, "rows", schema_json, "{}", null, false, null, null, .{}, null)).state);
-    const transition: @import("db/relational_integrity_generation_admission.zig").Transition = .{
+    const transition: @import("db/relational/integrity/generation_admission.zig").Transition = .{
         .child_table_id = 17,
         .child_table_name = "rows",
         .constraint_name = "fk",
@@ -1892,13 +1967,14 @@ test "fenced owner reopen defers index deletion until exact cancellation" {
 pub fn openStorageKernelRestoreDb(
     alloc: std.mem.Allocator,
     path: []const u8,
+    schema_json: []const u8,
     indexes_json: []const u8,
     lsm_root_generation: u64,
     backend_runtime: *db_mod.background_runtime.BackendRuntime,
     identity_namespace: ?doc_identity.Namespace,
     prepared_restore: *const backup_restore.PreparedRestore,
 ) !db_mod.DB {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeOpenStorageKernelRestoreDb", .{ alloc, path, indexes_json, lsm_root_generation, backend_runtime, identity_namespace, prepared_restore });
+    if (comptime storage_engine.enabled) return storage_engine.call("writeOpenStorageKernelRestoreDb", .{ alloc, path, schema_json, indexes_json, lsm_root_generation, backend_runtime, identity_namespace, prepared_restore });
     return try openManagedDbWithIndexesJsonAndCacheModeWithRuntimeAndLocalAntflyAndIdentityWithOptions(
         alloc,
         path,
@@ -1914,6 +1990,9 @@ pub fn openStorageKernelRestoreDb(
         null,
         identity_namespace,
         .{
+            // Destination schema must own the first reconstructed postings.
+            // Installing it after repair strands a schema-less Lite projection.
+            .schema_json_before_index_load = schema_json,
             .staged_generation = prepared_restore.stagedGeneration(),
             .native_restore_open_plan = prepared_restore.nativeOpenPlan(),
         },
@@ -1985,12 +2064,81 @@ pub fn reconcileStorageKernelOwnerDb(
     inference: InferenceDefaults,
     installed: ?*OwnerManagedConfig,
 ) !StorageKernelReconcileResult {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed });
-    if (schema_json.len > 0 and try db.childGenerationSourcePinsSchemaJson(schema_json))
+    return reconcileStorageKernelOwnerDbControlled(alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, .{}, false);
+}
+
+pub fn reconcileStorageKernelOwnerDbControlled(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    schema_json: []const u8,
+    indexes_json: []const u8,
+    target_index_name: ?[]const u8,
+    advance_index_repair: bool,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    antfly_provider: ?managed_embedder.AntflyProvider,
+    inference: InferenceDefaults,
+    installed: ?*OwnerManagedConfig,
+    repair_options: db_mod.types.ArtifactRepairRunOptions,
+    staged_publication: bool,
+) !StorageKernelReconcileResult {
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconcileStorageKernelOwnerDb", .{ alloc, db, table_name, schema_json, indexes_json, target_index_name, advance_index_repair, backend_runtime, antfly_provider, inference, installed, repair_options, staged_publication });
+    const trace = db_mod.types.write_stall_trace;
+    const reconcile_id = if (trace.enabled()) trace.nextId() else null;
+    const report = reportOwnerReconcile;
+    defer report(reconcile_id, db, "returned");
+    // The caller holds a shared pin on the exact live owner. Preparation
+    // borrows immutable schema bytes and never installs a runtime or a catalog.
+    var staged: ?db_mod.DB.PreparedSchemaRehydration = null;
+    defer if (staged) |*candidate| candidate.deinit();
+    if (staged_publication) {
+        const fence = repair_options.activation_check orelse return error.InvalidArgument;
+        if (target_index_name != null or advance_index_repair or schema_json.len == 0) return error.InvalidArgument;
+        report(reconcile_id, db, "schema_prepare");
+        staged = db.prepareSchemaRehydration(schema_json) catch |err| switch (err) {
+            error.PreparedGenerationChanged => {
+                report(reconcile_id, db, "schema_prepare_generation_changed");
+                return .{ .state = .busy };
+            },
+            else => return err,
+        };
+        report(reconcile_id, db, "schema_publication_admission");
+        if (!try fence.current()) return .{ .state = .busy };
+    }
+    report(reconcile_id, db, "child_fences");
+    // A scheduler hint cannot repair or mutate this protected catalog, even
+    // if the visible descriptor happens to equal the newly installed schema.
+    if (try db.schemaOwnerCatalogPolicyMode("", true, true) != .unprotected)
         return .{ .state = .busy };
-    if (try db.childGenerationSourceDefersOwnerCatalog())
+    if (try db.ownerReconcileMustDefer(schema_json)) {
+        report(reconcile_id, db, "child_fence_deferred");
         return .{ .state = .busy };
-    if (target_index_name == null and schema_json.len > 0) try applyLocalTableSchemaJson(alloc, db, schema_json);
+    }
+    if (repair_options.replica_local_only) {
+        const fence = repair_options.activation_check orelse return error.RepairOwnershipLost;
+        if (repair_options.cancelled() or !try fence.current()) return error.RepairOwnershipLost;
+        if (advance_index_repair or target_index_name != null) return error.InvalidArgument;
+        if (indexes_json.len == 0) return .{};
+        const indexes = try metadata_table_provisioner.reconcileReplicaLocalIndexes(alloc, db, indexes_json);
+        return .{
+            .state = if (indexes.indexes_pending != 0) .repair_pending else .complete,
+            .indexes_added = @intCast(indexes.indexes_added),
+            .indexes_removed = @intCast(indexes.indexes_removed),
+            .indexes_pending = @intCast(indexes.indexes_pending),
+        };
+    }
+    report(reconcile_id, db, "schema");
+    if (target_index_name == null and schema_json.len > 0) {
+        applyLocalTableSchemaJsonMode(alloc, db, schema_json, true, if (staged) |*candidate| candidate else null, reconcile_id) catch |err| switch (err) {
+            // Retry from a fresh descriptor if publication raced a catalog change.
+            error.WriterLocked, error.PreparedGenerationChanged => {
+                report(reconcile_id, db, if (err == error.WriterLocked) "schema_writer_busy" else "schema_publish_generation_changed");
+                return .{ .state = .busy };
+            },
+            else => return err,
+        };
+    }
+    report(reconcile_id, db, "privacy");
     try persistPrivacyExecution(alloc, db, indexes_json);
     const installed_matches = if (installed) |state| state.matches(indexes_json) else false;
     const replace = indexes_json.len > 0 and backend_runtime != null and !installed_matches;
@@ -2006,9 +2154,23 @@ pub fn reconcileStorageKernelOwnerDb(
         table_name,
         inference.secret_store,
         null,
+        inference.connections,
     );
+    report(reconcile_id, db, "indexes");
     const provisioned = if (indexes_json.len > 0) blk: {
-        const options: metadata_table_provisioner.ReconcileDbIndexOptions = .{ .drain_resolver_backfill = false };
+        const options: metadata_table_provisioner.ReconcileDbIndexOptions = .{
+            .drain_resolver_backfill = false,
+            .source_table = table_name,
+            .embedding_options = .{
+                .antfly_provider = antfly_provider,
+                .inference_api_url = inference.api_url,
+                .inference_api_key = inference.api_key,
+                .inference_connections = inference.connections,
+                .secret_store = inference.secret_store,
+                .source_table = table_name,
+                .enable_index_attribution = true,
+            },
+        };
         break :blk if (target_index_name) |target|
             try metadata_table_provisioner.reconcileDbIndexTargetWithOptions(alloc, db, indexes_json, target, options)
         else
@@ -2032,6 +2194,7 @@ pub fn reconcileStorageKernelOwnerDb(
     // structural pass so graph/artifact reconstruction remains bounded and
     // observable through the same compiled owner that serves the generation.
     // This work is independent of operator-controlled index-repair scheduling.
+    report(reconcile_id, db, "restore");
     if (try db.restoreRuntimeRepairNeeded()) {
         result.restore_repair_attempted = 1;
         const progressed = db.repairRestoreRuntimeStateStepIfNeeded(alloc) catch |err| switch (err) {
@@ -2057,6 +2220,7 @@ pub fn reconcileStorageKernelOwnerDb(
         }
     }
 
+    report(reconcile_id, db, "repair");
     const repair = try repairStorageKernelOwnerDb(alloc, db, target_index_name, advance_index_repair, .{});
     result.repair_discovered = repair.repair_discovered;
     result.repair_attempted = repair.repair_attempted;
@@ -2065,6 +2229,7 @@ pub fn reconcileStorageKernelOwnerDb(
     result.repair_terminal = repair.repair_terminal;
     result.repair_paused = repair.repair_paused;
     result.repair_busy = repair.repair_busy;
+    result.repair_continuation = repair.repair_continuation;
     result.repair_disk_waits = repair.repair_disk_waits;
     result.next_retry_at_ms = repair.next_retry_at_ms;
     result.state = if (repair.state != .complete) repair.state else if (result.restore_repair_pending != 0) .restore_repair_pending else if (provisioned.indexes_pending != 0) .busy else .complete;
@@ -2104,7 +2269,8 @@ pub fn repairStorageKernelOwnerDb(
         repair_summary = try db.indexRepairIntentSummaryForIndex(alloc, target_index_name);
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
         result.repair_terminal = repair_summary.terminal;
-        result.next_retry_at_ms = repair_summary.earliest_retry_at_ms;
+        result.repair_continuation = repair.runnableContinuation() and repair_summary.wake == .immediate;
+        result.next_retry_at_ms = if (result.repair_continuation) 0 else repair_summary.earliest_retry_at_ms;
     } else {
         result.repair_remaining = repair_summary.runnable + repair_summary.paused + repair_summary.terminal;
         result.repair_terminal = repair_summary.terminal;
@@ -2116,13 +2282,44 @@ pub fn repairStorageKernelOwnerDb(
     result.repair_paused = repair_summary.paused;
     result.state = if (repair_summary.terminal != 0)
         .degraded
-    else if (result.repair_busy != 0)
+    else if (result.repair_busy != 0 and !result.repair_continuation)
         .busy
     else if (repair_summary.runnable != 0 or repair_summary.paused != 0 or automatic_pending)
         .repair_pending
     else
         .complete;
     return result;
+}
+
+test "storage owner reports a resumable full text repair page as pending work" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/repair-owner", .{tmp.sub_path});
+    defer alloc.free(path);
+    var db = try db_mod.DB.open(alloc, path, .{ .start_index_workers = false, .start_optional_runtime_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value = "{\"text\":\"first page\"}" },
+        .{ .key = "b", .value = "{\"text\":\"second page\"}" },
+    }, .sync_level = .write });
+    const name = "page_text";
+    _ = try db.admitManagedFullTextIndex(.{ .name = name, .kind = .full_text, .config_json = "{}" });
+    const manager = @import("db/catalog/index_manager.zig");
+    manager.test_text_backfill_batch_size = 1;
+    defer manager.test_text_backfill_batch_size = null;
+    var context: u8 = 0;
+    const result = try repairStorageKernelOwnerDb(alloc, &db, name, true, .{ .yield_check = .{
+        .ptr = &context,
+        .is_requested = struct {
+            fn requested(_: *anyopaque) bool {
+                return true;
+            }
+        }.requested,
+    } });
+    try std.testing.expectEqual(StorageKernelReconcileState.repair_pending, result.state);
+    try std.testing.expect(result.repair_continuation);
+    try std.testing.expectEqual(@as(u64, 0), result.next_retry_at_ms);
 }
 
 pub fn validateProvisionedDbIdentityNamespaceWithPolicy(
@@ -2312,8 +2509,9 @@ pub fn reconfigureManagedDbEnrichmentRuntimePaused(
     source_table: []const u8,
     secret_store: ?*common_secrets.FileStore,
     remote_content: ?*const scraping.RemoteContentConfig,
+    inference_connections: ?*const InferenceConnections,
 ) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("writeReconfigureManagedDbEnrichmentRuntimePaused", .{ ignored_allocator, db, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content });
+    if (comptime storage_engine.enabled) return storage_engine.call("writeReconfigureManagedDbEnrichmentRuntimePaused", .{ ignored_allocator, db, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content, inference_connections });
     var enrichments = try createManagedDbEnrichments(
         db.runtime_alloc,
         indexes_json,
@@ -2325,6 +2523,7 @@ pub fn reconfigureManagedDbEnrichmentRuntimePaused(
         source_table,
         secret_store,
         remote_content,
+        inference_connections,
     );
     defer enrichments.deinit(db.runtime_alloc);
     try db.reconfigureEnrichmentRuntimePaused(enrichments.takeConfig());
@@ -2509,6 +2708,7 @@ test "managed enrichments inherit the default inference credential with the defa
             base_uri,
             "node-default-key",
             "docs",
+            null,
             null,
             null,
         );

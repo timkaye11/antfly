@@ -30,10 +30,11 @@ const InferenceExecutionControl = @import("../execution_control.zig").InferenceE
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const ml = @import("ml");
+const tensor_dispatch = @import("tensor_dispatch.zig");
 const ops_mod = @import("../ops/ops.zig");
 const contracts = @import("backend_contracts.zig");
 const transpose_utils = @import("transpose_utils.zig");
-const buffer_plan_mod = @import("buffer_plan.zig");
+const buffer_plan_mod = @import("../execution/buffer_plan.zig");
 const runtime_slice = @import("runtime_slice.zig");
 const runtime_shape_values = @import("runtime_shape_values.zig");
 
@@ -61,7 +62,34 @@ pub const InterpreterError = error{
 pub const RuntimeInput = struct {
     node_id: NodeId,
     value: CT,
+    /// Current storage owner, independent of the proposed node placement.
+    /// Null preserves the default execution backend contract.
+    source_backend: ?*const ComputeBackend = null,
 };
+
+/// Borrow tensor owners while remapping bindings through a pruned graph.
+/// Removed nodes contribute no binding; malformed source/destination IDs are
+/// rejected before allocation. Only the returned metadata slice is owned.
+pub fn remapRuntimeInputs(allocator: std.mem.Allocator, groups: []const []const RuntimeInput, id_map: []const NodeId, target_nodes: usize) ![]RuntimeInput {
+    var count: usize = 0;
+    for (groups) |inputs| for (inputs) |input| {
+        if (input.node_id >= id_map.len) return error.InvalidRuntimeInputNode;
+        const mapped = id_map[input.node_id];
+        if (mapped == @import("ml").graph.null_node) continue;
+        if (mapped >= target_nodes) return error.InvalidRuntimeInputNode;
+        count = try std.math.add(usize, count, 1);
+    };
+    const result = try allocator.alloc(RuntimeInput, count);
+    var index: usize = 0;
+    for (groups) |inputs| for (inputs) |input| {
+        const mapped = id_map[input.node_id];
+        if (mapped == @import("ml").graph.null_node) continue;
+        result[index] = input;
+        result[index].node_id = mapped;
+        index += 1;
+    };
+    return result;
+}
 
 /// Pre-computed graph analysis that can be cached across executions.
 /// For a given graph these are invariant — recomputing them every
@@ -140,7 +168,27 @@ pub const CachedAnalysis = struct {
 /// Side channels and runtime data for graph execution. Stateful ops
 /// (paged attention, embedding lookup, MoE routing) pull from these
 /// rather than from the graph, since their data varies per invocation.
+pub const OutputPlacement = enum {
+    /// Compatibility for consumers expecting one backend for every output.
+    default_backend,
+    /// Keep each result on its producer. Use Runtime.Result.backendFor before
+    /// materializing it; the prepared runtime must outlive resident results.
+    producer,
+};
+
 pub const ExecuteOptions = struct {
+    /// Borrowed semantic-role mask, prepared once from ModelProgram bindings.
+    /// Input/state values can change each invocation even at a stable address.
+    mutable_parameters: ?[]const bool = null,
+    output_placement: OutputPlacement = .default_backend,
+    /// Forbid activation readbacks at actual transfer boundaries. Exact index
+    /// metadata processing is separately counted; an outer transfer Audit can
+    /// forbid every host access. Final output materialization is outside this
+    /// submission scope.
+    activation_readbacks: enum { allowed, forbidden } = .allowed,
+    /// Decline before numerical dispatch if the physical replay plan or its
+    /// bindings are unavailable. An admitted plan may execute its warmup.
+    require_physical_replay_admission: bool = false,
     /// Request lifetime checked before graph setup and at every reachable node.
     /// A backend operation that is already executing still owns its buffers and
     /// must return before cleanup, but graph-scale work can no longer ignore a
@@ -159,6 +207,9 @@ pub const ExecuteOptions = struct {
 
     /// Per-node CT overrides (e.g. pre-computed tensors).
     runtime_inputs: ?[]const RuntimeInput = null,
+    /// Borrowed host payloads for a prepared frame's declared input uploads.
+    /// Sources are copied into owned staging before graph capture/submission.
+    host_inputs: ?[]const @import("../execution/host_ingress.zig").Input = null,
 
     /// Buffer donation flags, parallel to runtime_inputs. When
     /// donate[i] is true the interpreter transfers ownership of
@@ -192,11 +243,24 @@ pub const ExecuteOptions = struct {
     /// provided, execute() skips recomputing these per-call — a win
     /// for the decode loop where the graph never changes.
     cached_analysis: ?CachedAnalysis = null,
+    /// Submission-order last uses, prepared for this exact partition plan.
+    cached_partition_last_use: ?[]const u32 = null,
 
     /// Pre-computed graph buffer/lifetime plan. This is invariant for a fixed
     /// graph and partition plan, so compiled training sessions can borrow it
     /// across repeated steps.
     cached_buffer_plan: ?*const buffer_plan_mod.BufferPlan = null,
+    /// The immutable plan was validated against this graph/placement at prepare.
+    /// External/debug plans retain validation unless their owner proves this.
+    cached_buffer_plan_validated: bool = false,
+    physical_frame: ?*@import("../execution/physical_buffers.zig").Frame = null,
+    require_assigned_kernels: bool = false,
+    storage_admission: ?@import("../execution/storage_admission.zig").Capability = null,
+    prepared_routes: ?*@import("../execution/prepared_routes.zig").PreparedRoutes = null,
+    physical_frame_claim: ?*@import("../execution/physical_buffers.zig").FrameClaim = null,
+    region_claims: ?*@import("../execution/region_claims.zig").Set = null,
+    region_execution_profile: ?*@import("../execution/region_execution_profile.zig").Claim = null,
+    backend_operation: ?@import("../execution/backend_operation.zig").Borrowed = null,
 
     /// Skip Metal graph-fusion probes for graphs whose hot path is already
     /// covered by backend primitive/runtime commands.
@@ -367,25 +431,25 @@ fn hasFutureParameterCtAlias(
 }
 
 fn graphExecTraceEnabled() bool {
-    const value = platform.env.getenv("TERMITE_GRAPH_EXEC_TRACE") orelse return false;
+    const value = platform.env.getenv("ANTFLY_GRAPH_EXEC_TRACE") orelse return false;
     return value.len > 0 and !std.mem.eql(u8, value, "0") and !std.ascii.eqlIgnoreCase(value, "false");
 }
 
 fn graphOpProfileEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_OP_PROFILE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_OP_PROFILE", false);
 }
 
 fn graphFiniteTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_FINITE_TRACE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_FINITE_TRACE", false);
 }
 
 fn graphFiniteTraceMaxElems() usize {
-    const value = platform.env.getenv("TERMITE_GRAPH_FINITE_TRACE_MAX_ELEMS") orelse return 200_000;
+    const value = platform.env.getenv("ANTFLY_GRAPH_FINITE_TRACE_MAX_ELEMS") orelse return 200_000;
     return std.fmt.parseUnsigned(usize, value, 10) catch 200_000;
 }
 
 fn graphOpSlowThresholdNs() u64 {
-    const value = platform.env.getenv("TERMITE_GRAPH_OP_SLOW_MS") orelse return 0;
+    const value = platform.env.getenv("ANTFLY_GRAPH_OP_SLOW_MS") orelse return 0;
     const ms = std.fmt.parseFloat(f64, value) catch return 0;
     if (ms <= 0) return 0;
     return @intFromFloat(ms * 1_000_000.0);
@@ -435,7 +499,7 @@ fn checkNodeFinite(
             return error.NonFiniteGraphNode;
         }
     }
-    if (platform.env.getenvBoolDefault("TERMITE_GRAPH_ABS_TRACE", false)) {
+    if (platform.env.getenvBoolDefault("ANTFLY_GRAPH_ABS_TRACE", false)) {
         var abs_sum: f64 = 0;
         for (data) |value| abs_sum += @abs(value);
         std.debug.print("[abs] {d} {d:.6}\n", .{ node_id, abs_sum });
@@ -451,7 +515,7 @@ fn checkNodeFinite(
             );
         }
     }
-    if (platform.env.getenv("TERMITE_GRAPH_NODE_VALUES")) |spec| {
+    if (platform.env.getenv("ANTFLY_GRAPH_NODE_VALUES")) |spec| {
         var it = std.mem.splitScalar(u8, spec, ',');
         while (it.next()) |tok| {
             const want = std.fmt.parseUnsigned(u32, std.mem.trim(u8, tok, " "), 10) catch continue;
@@ -468,7 +532,7 @@ fn checkNodeFinite(
 }
 
 fn graphZeroTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_ZERO_TRACE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_ZERO_TRACE", false);
 }
 
 fn graphExecDiag(comptime fmt: []const u8, args: anytype) void {
@@ -492,77 +556,13 @@ fn currentResidentBytes() usize {
     return platform.time.residentBytes();
 }
 
-/// Compute which nodes are reachable from graph outputs (walking
-/// backward through inputs). Unreachable nodes (e.g. decomposed
-/// primitive subgraphs stored in vjp_alternate) are skipped during
-/// execution.
-pub fn computeReachable(allocator: std.mem.Allocator, graph: *const Graph) ![]bool {
-    const count = graph.nodeCount();
-    const reachable = try allocator.alloc(bool, count);
-    @memset(reachable, false);
-
-    // Seed with output nodes
-    for (graph.outputs.items) |out_id| {
-        markReachable(graph, reachable, out_id);
-    }
-
-    return reachable;
-}
-
-/// Compute which nodes are reachable from an explicit target set. This is used
-/// by debug/artifact capture paths that should not execute the full model tail.
-pub fn computeReachableFromNodes(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
-    target_node_ids: []const NodeId,
-) ![]bool {
-    const count = graph.nodeCount();
-    const reachable = try allocator.alloc(bool, count);
-    @memset(reachable, false);
-
-    for (target_node_ids) |node_id| {
-        markReachable(graph, reachable, node_id);
-    }
-
-    return reachable;
-}
-
-fn markReachable(graph: *const Graph, reachable: []bool, id: NodeId) void {
-    if (id == null_node or id >= reachable.len) return;
-    if (reachable[id]) return; // already visited
-
-    reachable[id] = true;
-
-    const n = graph.node(id);
-    for (n.getInputs()) |input_id| {
-        markReachable(graph, reachable, input_id);
-    }
-    // Note: we do NOT follow vjp_alternate — those are for autograd only.
-}
+pub const computeReachable = ml.graph.passes.dce.computeReachable;
+pub const computeReachableFromNodes = ml.graph.passes.dce.computeReachableFromNodes;
 
 /// Compute the last node index that uses each node as an input.
 /// Used for liveness-based tensor freeing.
 pub fn computeLastUse(allocator: std.mem.Allocator, graph: *const Graph, reachable: []const bool) ![]u32 {
-    const count = graph.nodeCount();
-    const last_use = try allocator.alloc(u32, count);
-    @memset(last_use, std.math.maxInt(u32)); // "no use" sentinel
-
-    for (0..count) |i| {
-        if (!reachable[i]) continue;
-        const n = graph.node(@intCast(i));
-        for (n.getInputs()) |input_id| {
-            if (input_id != null_node and input_id < count) {
-                last_use[input_id] = @intCast(i);
-            }
-        }
-    }
-
-    // Output nodes are live beyond the graph — mark them as never freed
-    for (graph.outputs.items) |out_id| {
-        last_use[out_id] = std.math.maxInt(u32);
-    }
-
-    return last_use;
+    return ml.graph.passes.memory.computeLastUse(allocator, graph, .{ .reachable = reachable });
 }
 
 /// Compute the last use of every backing-storage alias group.
@@ -583,15 +583,12 @@ fn computeDonationLastUse(
     reachable: []const bool,
     last_use: []const u32,
 ) ![]u32 {
-    const count = graph.nodeCount();
-    const roots = try allocator.alloc(NodeId, count);
-    defer allocator.free(roots);
-    for (roots, 0..) |*root, i| root.* = @intCast(i);
-
-    for (0..count) |i| {
-        if (!reachable[i]) continue;
-        const node_id: NodeId = @intCast(i);
-        const node = graph.node(node_id);
+    const sources = try allocator.alloc(NodeId, graph.nodeCount());
+    defer allocator.free(sources);
+    @memset(sources, null_node);
+    for (sources, 0..) |*source, index| {
+        if (!reachable[index]) continue;
+        const node = graph.node(@intCast(index));
         const aliases_input = switch (node.op) {
             .reshape,
             .transpose,
@@ -603,23 +600,9 @@ fn computeDonationLastUse(
             => true,
             else => false,
         };
-        if (!aliases_input or node.num_inputs == 0) continue;
-        const input_id = node.inputs[0];
-        if (input_id == null_node or input_id >= count) continue;
-        roots[i] = roots[@intCast(input_id)];
+        if (aliases_input and node.num_inputs != 0) source.* = node.inputs[0];
     }
-
-    const donation_last_use = try allocator.dupe(u32, last_use);
-    for (0..count) |i| {
-        if (!reachable[i]) continue;
-        const root_idx: usize = @intCast(roots[i]);
-        donation_last_use[root_idx] = @max(donation_last_use[root_idx], last_use[i]);
-    }
-    for (0..count) |i| {
-        if (!reachable[i]) continue;
-        donation_last_use[i] = donation_last_use[@intCast(roots[i])];
-    }
-    return donation_last_use;
+    return ml.graph.passes.memory.computeAliasLastUse(allocator, last_use, sources, .{ .reachable = reachable });
 }
 
 fn computeGatherAddBiasPreserveSet(allocator: std.mem.Allocator, graph: *const Graph, reachable: []const bool) ![]bool {
@@ -670,8 +653,22 @@ pub fn execute(
     cb: *const ComputeBackend,
     options: ExecuteOptions,
 ) !ExecutionResult {
+    if (options.host_inputs != null) return error.PreparedHostIngressUnavailable;
     if (options.execution_control) |control| try control.check();
     const count = graph.nodeCount();
+    if (options.runtime_inputs) |inputs| for (inputs) |input| {
+        if (input.node_id >= count) return error.InvalidRuntimeInputNode;
+        if (input.source_backend) |source| {
+            if (source.ptr != cb.ptr or source.vtable != cb.vtable) return error.RuntimeInputBackendMismatch;
+        }
+    };
+    const transfer_audit = @import("../execution/transfer_audit.zig");
+    var audit = transfer_audit.Audit{ .forbid_activation_readbacks = options.activation_readbacks == .forbidden };
+    if (audit.forbid_activation_readbacks) {
+        try transfer_audit.validateBackend(cb.kind());
+        try transfer_audit.begin(&audit);
+    }
+    defer if (audit.forbid_activation_readbacks) transfer_audit.end();
     const trace_nodes = graphExecTraceEnabled();
     const profile_ops = graphOpProfileEnabled();
     const finite_trace = graphFiniteTraceEnabled();
@@ -757,6 +754,7 @@ pub fn execute(
 
     // 5. Mutable execution state
     var exec_state = ExecState{
+        .allocator = allocator,
         .attention_layer = 0,
         .options = options,
         .last_use = donation_last_use,
@@ -1089,6 +1087,7 @@ pub fn captureNodeValues(
     }
 
     var exec_state = ExecState{
+        .allocator = allocator,
         .attention_layer = 0,
         .options = options,
         .last_use = donation_last_use,
@@ -1413,6 +1412,8 @@ const MoeGroupedState = struct {
 /// Mutable state carried across node executions within a single
 /// execute() call. Tracks counters for side-channel consumption.
 pub const ExecState = struct {
+    /// Borrowed invocation allocator for shared temporary materialization.
+    allocator: ?std.mem.Allocator = null,
     /// Auto-incremented for each attention node, so each layer gets
     /// the correct layer_index in its AttentionContext.
     attention_layer: usize,
@@ -1896,33 +1897,7 @@ fn executeGeluBackwardFallback(
 
     const output = try allocator.alloc(f32, input_data.len);
     defer allocator.free(output);
-    for (input_data, upstream_data, output) |x, upstream, *dst| {
-        if (!std.math.isFinite(x)) {
-            dst.* = 0.0;
-            continue;
-        }
-        if (exact) {
-            const cdf = 0.5 * (1.0 + erfApproxF32(x * 0.7071067811865476));
-            const pdf = std.math.exp(-0.5 * x * x) * 0.3989422804014327;
-            const derivative = cdf + x * pdf;
-            dst.* = if (std.math.isFinite(derivative)) upstream * derivative else 0.0;
-            continue;
-        }
-        const x2 = x * x;
-        const inner = 0.7978845608028654 * (x + 0.044715 * x * x2);
-        if (inner > 10.0) {
-            dst.* = upstream;
-            continue;
-        }
-        if (inner < -10.0) {
-            dst.* = 0.0;
-            continue;
-        }
-        const t = std.math.tanh(inner);
-        const sech2 = 1.0 - t * t;
-        const derivative = 0.5 * (1.0 + t) + 0.5 * x * sech2 * 0.7978845608028654 * (1.0 + 0.134145 * x2);
-        dst.* = if (std.math.isFinite(derivative)) upstream * derivative else 0.0;
-    }
+    @import("../backends/activations.zig").geluBackwardInto(output, input_data, upstream_data, exact);
 
     var shape_buf: [8]i32 = undefined;
     const rank = output_shape.rank();
@@ -1974,7 +1949,7 @@ fn erfApproxF32(x: f32) f32 {
 }
 
 fn graphTraceShapesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_TRACE_SHAPES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_TRACE_SHAPES", false);
 }
 
 fn logNodeRuntimeShape(graph: *const Graph, cb: *const ComputeBackend, node_id: NodeId, value: CT) void {
@@ -1982,7 +1957,7 @@ fn logNodeRuntimeShape(graph: *const Graph, cb: *const ComputeBackend, node_id: 
     const actual = cb.tensorShape(value, std.heap.page_allocator) catch return;
     defer std.heap.page_allocator.free(actual);
     const inputs = graph.node(node_id).getInputs();
-    std.log.info("termite graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
+    std.log.info("inference graph shape node_id={d} op={s} inputs={any} declared={any} actual={any}", .{
         node_id,
         @tagName(std.meta.activeTag(graph.node(node_id).op)),
         inputs,
@@ -2509,6 +2484,47 @@ fn disentangledMaskFromBias(
     return mask;
 }
 
+/// Materialize a validated graph literal without losing its dtype or rank.
+pub fn materializeConstant(graph: *const Graph, cb: *const ComputeBackend, shape: Shape, attrs: ml.graph.node.ConstantAttrs, strict_integer: bool) !CT {
+    if (shape.rank() > 8) return error.UnsupportedShape;
+    const byte_count = std.math.mul(usize, attrs.data_len, shape.dtype.byteSize()) catch return error.UnsupportedShape;
+    if (attrs.data_offset > graph.constant_pool.items.len or byte_count > graph.constant_pool.items.len - attrs.data_offset) return error.UnsupportedShape;
+    const elements = shape.numElements() orelse return error.UnsupportedShape;
+    if (elements != attrs.data_len) return error.UnsupportedShape;
+    if (try cb.fromReadOnlyBytes(graph.constant_pool.items[attrs.data_offset..][0..byte_count], shape.dtype, shape.dims[0..shape.rank()])) |tensor| return tensor;
+    if (strict_integer) switch (shape.dtype) {
+        .i32 => {
+            const data = graph.constantDataAs(i32, attrs.data_offset, attrs.data_len);
+            if (shape.rank() > 8) return error.UnsupportedShape;
+            var dimensions: [8]i32 = undefined;
+            var fallback_elements: usize = 1;
+            for (0..shape.rank()) |axis| {
+                const dimension = shape.dim(@intCast(axis));
+                if (dimension < 0) return error.UnsupportedShape;
+                dimensions[axis] = std.math.cast(i32, dimension) orelse return error.UnsupportedShape;
+                fallback_elements = std.math.mul(usize, fallback_elements, @intCast(dimension)) catch return error.UnsupportedShape;
+            }
+            if (fallback_elements != data.len) return error.UnsupportedShape;
+            return (try cb.fromInt32Shape(data, dimensions[0..shape.rank()])) orelse return error.UnsupportedIntegerTensor;
+        },
+        .i8, .i16, .i64, .u8, .bool_ => return error.UnsupportedIntegerTensor,
+        else => {},
+    };
+    const constant = try graph.constantDataAsF32(
+        graph.allocator,
+        shape.dtype,
+        attrs.data_offset,
+        attrs.data_len,
+    );
+    defer constant.deinit(graph.allocator);
+    var shape_buf: [8]i32 = undefined;
+    const rank = shape.rank();
+    for (0..rank) |axis| {
+        shape_buf[axis] = std.math.cast(i32, shape.dim(@intCast(axis))) orelse return error.UnsupportedShape;
+    }
+    return cb.fromFloat32Shape(constant.data, shape_buf[0..rank]);
+}
+
 pub fn executeNode(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -2516,7 +2532,12 @@ pub fn executeNode(
     node_id: NodeId,
     state: *ExecState,
 ) !CT {
+    if (state.options.physical_frame) |frame| {
+        if (try frame.execute(cb, values, node_id, if (graph.node(node_id).op == .fused_rope) (try ropePositionOverride(state.options.attention)) else null)) |output| return output;
+    }
     const n = graph.node(node_id);
+    if (state.options.require_assigned_kernels and !(n.op == .constant and n.output_shape.dtype == .f32 and
+        n.output_shape.numElements() == 0 and n.op.constant.data_len == 0)) return error.UnsupportedCompiledGraphRuntime;
     const ins = n.getInputs();
 
     // Helper to get a computed input CT
@@ -2538,53 +2559,31 @@ pub fn executeNode(
         .parameter => |attrs| {
             const name = graph.parameterName(n);
             _ = attrs;
-            return cb.acquireWeight(name);
+            const value = try cb.acquireWeight(name);
+            if (n.output_shape.dtype == .bf16 or n.output_shape.dtype == .f16) {
+                errdefer cb.free(value);
+                // A resident weight may already have its declared physical
+                // format. Keep the acquired handle and let the projection
+                // consume it directly instead of rounding it a second time.
+                const physical = cb.tensorDType(value) catch |err| switch (err) {
+                    error.UnsupportedTensorType => null,
+                    else => return err,
+                };
+                if ((physical == .f16 and n.output_shape.dtype == .f16) or
+                    (physical == .bf16 and n.output_shape.dtype == .bf16)) return value;
+                const converted = (try cb.tryConvertDType(value, n.output_shape.dtype)) orelse return error.UnsupportedTensorType;
+                if (converted != value) cb.free(value);
+                return converted;
+            }
+            return value;
         },
 
-        .constant => |attrs| {
-            if (n.output_shape.rank() > 8) return error.UnsupportedShape;
-            if (state.options.strict_integer_constants) switch (n.output_shape.dtype) {
-                .i32 => {
-                    const byte_count = std.math.mul(usize, attrs.data_len, @sizeOf(i32)) catch return error.UnsupportedShape;
-                    if (attrs.data_offset > graph.constant_pool.items.len or byte_count > graph.constant_pool.items.len - attrs.data_offset) return error.UnsupportedShape;
-                    const data = graph.constantDataAs(i32, attrs.data_offset, attrs.data_len);
-                    if (n.output_shape.rank() > 8) return error.UnsupportedShape;
-                    var dimensions: [8]i32 = undefined;
-                    var elements: usize = 1;
-                    for (0..n.output_shape.rank()) |axis| {
-                        const dimension = n.output_shape.dim(@intCast(axis));
-                        if (dimension < 0) return error.UnsupportedShape;
-                        dimensions[axis] = std.math.cast(i32, dimension) orelse return error.UnsupportedShape;
-                        elements = std.math.mul(usize, elements, @intCast(dimension)) catch return error.UnsupportedShape;
-                    }
-                    if (elements != data.len) return error.UnsupportedShape;
-                    return (try cb.fromInt32Shape(data, dimensions[0..n.output_shape.rank()])) orelse return error.UnsupportedIntegerTensor;
-                },
-                .i8, .i16, .i64, .u8, .bool_ => return error.UnsupportedIntegerTensor,
-                else => {},
-            };
-            const byte_count = std.math.mul(usize, attrs.data_len, n.output_shape.dtype.byteSize()) catch return error.UnsupportedShape;
-            if (attrs.data_offset > graph.constant_pool.items.len or byte_count > graph.constant_pool.items.len - attrs.data_offset) return error.UnsupportedShape;
-            if (try cb.fromConstantBytes(graph.constant_pool.items[attrs.data_offset..][0..byte_count], n.output_shape.dtype, n.output_shape.dims[0..n.output_shape.rank()])) |tensor| return tensor;
-            const constant = try graph.constantDataAsF32(
-                graph.allocator,
-                n.output_shape.dtype,
-                attrs.data_offset,
-                attrs.data_len,
-            );
-            defer constant.deinit(graph.allocator);
-            var shape_buf: [8]i32 = undefined;
-            const rank = n.output_shape.rank();
-            for (0..rank) |axis| {
-                shape_buf[axis] = std.math.cast(i32, n.output_shape.dim(@intCast(axis))) orelse return error.UnsupportedShape;
-            }
-            return cb.fromFloat32Shape(constant.data, shape_buf[0..rank]);
-        },
+        .constant => |attrs| materializeConstant(graph, cb, n.output_shape, attrs, state.options.strict_integer_constants),
 
         // ── Fused ops → backend dispatch ──────────────────────────────
 
         .fused_linear => |attrs| {
-            return cb.linear(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_linear_no_bias => |attrs| {
@@ -2599,34 +2598,19 @@ pub fn executeNode(
                     attrs.num_projections,
                 );
             }
-            return cb.linearNoBias(V.get(ins[0]), V.get(ins[1]), attrs.rows, attrs.in_dim, attrs.out_dim);
+            return tensor_dispatch.linear(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.rows, attrs.in_dim, attrs.out_dim);
         },
 
         .fused_embedding_lookup => |attrs| {
-            if (try cb.embeddingLookupTensor(V.get(ins[0]), V.get(ins[1]), attrs.total, attrs.dim)) |device_result| {
-                return device_result;
-            }
-            var owned_ids: ?[]i64 = null;
-            defer if (owned_ids) |buf| std.heap.page_allocator.free(buf);
-            const ids = blk: {
-                if (graph.node(ins[1]).op == .fused_from_float32) {
-                    break :blk state.options.embedding_ids orelse return error.MissingRuntimeInput;
-                }
-                const raw = try cb.toFloat32(V.get(ins[1]), std.heap.page_allocator);
-                defer std.heap.page_allocator.free(raw);
-                const converted = try std.heap.page_allocator.alloc(i64, raw.len);
-                for (converted, raw) |*dst, value| dst.* = @intFromFloat(@round(value));
-                owned_ids = converted;
-                break :blk converted;
-            };
-            return cb.embeddingLookup(V.get(ins[0]), ids, attrs.total, attrs.dim);
+            const indices: EmbeddingIndices = if (graph.node(ins[1]).op == .fused_from_float32)
+                .{ .host = state.options.embedding_ids orelse return error.MissingRuntimeInput }
+            else
+                .{ .tensor = values[ins[1]] orelse return error.MissingRuntimeInput };
+            return executeEmbeddingLookup(state.allocator orelse graph.allocator, cb, V.get(ins[0]), indices, attrs.total, attrs.dim);
         },
 
         .fused_layer_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.layerNormConsumeInput(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.layerNorm(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_rope_table => |attrs| {
@@ -2648,17 +2632,11 @@ pub fn executeNode(
         },
 
         .fused_rms_norm => |attrs| {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.rmsNormConsumeInput(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps)) |consumed| return consumed;
-            }
-            return cb.rmsNorm(V.get(ins[0]), V.get(ins[1]), attrs.dim, attrs.eps);
+            return tensor_dispatch.normalize(cb, V.get(ins[0]), V.get(ins[1]), null, attrs.dim, attrs.eps, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
-        .fused_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.gelu(V.get(ins[0]));
+        .fused_gelu, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_sigmoid, .fused_tanh_act, .fused_elem_add, .fused_elem_multiply, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => {
+            return tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, V.get(ins[0]), if (ins.len == 2) V.get(ins[1]) else null, state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0]));
         },
 
         .fused_gelu_exact => {
@@ -2690,54 +2668,19 @@ pub fn executeNode(
             return executeGeluBackwardFallback(graph.allocator, graph.node(ins[0]).output_shape, cb, V.get(ins[0]), V.get(ins[1]), true);
         },
 
-        .fused_relu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.relu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.relu(V.get(ins[0]));
-        },
-
         .fused_silu_backward, .fused_sigmoid_backward, .fused_prefix_scan_v1, .frozen_span_features_v1 => return error.UnsupportedPrimitiveOp,
-        .fused_silu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.silu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.silu(V.get(ins[0]));
-        },
-
-        .fused_quick_gelu => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.quick_gelu, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.quickGelu(V.get(ins[0]));
-        },
-
-        .fused_sigmoid => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sigmoid, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.sigmoid(V.get(ins[0]));
-        },
-
-        .fused_tanh_act => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_act, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.tanh_act(V.get(ins[0]));
-        },
-
-        .fused_elem_add => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.addConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.add(V.get(ins[0]), V.get(ins[1]));
-        },
-
-        .fused_elem_multiply => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.multiplyConsumeLeft(V.get(ins[0]), V.get(ins[1]))) |consumed| return consumed;
-            }
-            return cb.multiply(V.get(ins[0]), V.get(ins[1]));
+        .fused_gated_delta => |params| {
+            if (ins.len != 3) return error.InvalidInputShape;
+            const allocator = state.allocator orelse graph.allocator;
+            const mixed = try cb.toFloat32(V.get(ins[0]), allocator);
+            defer allocator.free(mixed);
+            const beta = try cb.toFloat32(V.get(ins[1]), allocator);
+            defer allocator.free(beta);
+            const decay = try cb.toFloat32(V.get(ins[2]), allocator);
+            defer allocator.free(decay);
+            const output = try @import("../ops/gated_delta_recurrence.zig").fullPrefix(allocator, mixed, beta, decay, params);
+            defer allocator.free(output);
+            return cb.fromFloat32Shape(output, &.{ @intCast(params.rows), @intCast(@as(usize, params.value_heads) * params.value_dim) });
         },
 
         .fused_selected_tied_head_logits => |attrs| {
@@ -2801,8 +2744,13 @@ pub fn executeNode(
             });
         },
 
-        .fused_add_mul_scalar => {
-            if (try cb.addMultiplyScalarTensor(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]))) |fused| return fused;
+        .fused_add_mul_scalar => |attrs| {
+            if (attrs.scale_before_add) {
+                if (!attrs.separate_rounding) if (try cb.addMultiplyScalarTensor(V.get(ins[0]), V.get(ins[1]), V.get(ins[2]))) |fused| return fused;
+                const scaled = try cb.multiply(V.get(ins[0]), V.get(ins[2]));
+                defer cb.free(scaled);
+                return cb.add(scaled, V.get(ins[1]));
+            }
             const sum = try cb.add(V.get(ins[0]), V.get(ins[1]));
             errdefer cb.free(sum);
             const scaled = try cb.multiply(sum, V.get(ins[2]));
@@ -2834,6 +2782,10 @@ pub fn executeNode(
                     if (batch == 0 and num_heads > 0 and actual[0] > 0) batch = @intCast(@divFloor(actual[0], @as(i64, @intCast(num_heads))));
                 }
             }
+            if (cb.kind() == .cuda and state.options.sdpa_mask == null and batch != 0 and seq_len != 0 and num_heads != 0 and head_dim != 0) {
+                if (try tensor_dispatch.fullAttention(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), V.getOpt(if (n.num_inputs == 4) ins[3] else null_node), batch, seq_len, num_heads, head_dim)) |output|
+                    return output;
+            }
             var synthesized_mask: ?[]i64 = null;
             defer if (synthesized_mask) |buf| std.heap.page_allocator.free(buf);
             const mask = blk: {
@@ -2850,11 +2802,12 @@ pub fn executeNode(
                 synthesized_mask = full_mask;
                 break :blk full_mask;
             };
-            return cb.scaledDotProductAttention(
+            return tensor_dispatch.attention(
+                cb,
+                .{ .dense = mask },
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
-                mask,
                 V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
                 batch,
                 seq_len,
@@ -2863,30 +2816,11 @@ pub fn executeNode(
             );
         },
 
-        .fused_causal_self_attention => |attrs| {
-            // If an attention context is provided, use paged attention
-            // path (auto-incrementing layer_index).
-            if (state.options.attention) |base_attn| {
-                var attn = base_attn;
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_heads, // kv_heads = num_heads for non-GQA
-                    attrs.head_dim,
-                );
-            }
-            return cb.causalSelfAttention(
+        inline .fused_causal_self_attention, .fused_gqa_causal_attention => |attrs, tag| {
+            const mode = tensor_dispatch.causalMode(tag == .fused_gqa_causal_attention, attrs, state.options.attention, &state.attention_layer);
+            return tensor_dispatch.attention(
+                cb,
+                mode,
                 V.get(ins[0]),
                 V.get(ins[1]),
                 V.get(ins[2]),
@@ -2899,8 +2833,7 @@ pub fn executeNode(
         },
 
         .fused_cross_attention => |attrs| {
-            const mask = state.options.cross_attention_mask orelse
-                return error.MissingRuntimeInput;
+            const mask: ?[]const i64 = if (attrs.all_keys_visible) null else state.options.cross_attention_mask orelse return error.MissingRuntimeInput;
             return cb.crossAttention(
                 V.get(ins[0]),
                 V.get(ins[1]),
@@ -2910,42 +2843,6 @@ pub fn executeNode(
                 attrs.dec_seq,
                 attrs.enc_seq,
                 attrs.num_heads,
-                attrs.head_dim,
-            );
-        },
-
-        .fused_gqa_causal_attention => |attrs| {
-            // If an attention context is provided, route through
-            // gqaPagedAttention with auto-incremented layer_index.
-            if (state.options.attention) |base_attn| {
-                var attn = base_attn;
-                attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
-                    state.attention_layer
-                else
-                    attrs.layer_index;
-                attn.skip_kv_write = attrs.skip_kv_write;
-                state.attention_layer += 1;
-                return cb.gqaPagedAttention(
-                    V.get(ins[0]),
-                    V.get(ins[1]),
-                    V.get(ins[2]),
-                    V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                    attn,
-                    attrs.batch,
-                    attrs.num_heads,
-                    attrs.num_kv_heads,
-                    attrs.head_dim,
-                );
-            }
-            return cb.gqaCausalAttention(
-                V.get(ins[0]),
-                V.get(ins[1]),
-                V.get(ins[2]),
-                V.getOpt(if (n.num_inputs > 3) ins[3] else null_node),
-                attrs.batch,
-                attrs.seq_len,
-                attrs.num_heads,
-                attrs.num_kv_heads,
                 attrs.head_dim,
             );
         },
@@ -3065,11 +2962,9 @@ pub fn executeNode(
 
         .fused_rope => |attrs| {
             const rope_dim: usize = if (attrs.rope_dim > 0) attrs.rope_dim else attrs.head_dim;
-            const position_offset = if (state.options.attention) |attn|
-                attn.total_sequence_len - attn.query_sequence_len
-            else
-                attrs.position_offset;
-            return cb.rope(
+            const position_offset = (try ropePositionOverride(state.options.attention)) orelse attrs.position_offset;
+            return tensor_dispatch.rotary(
+                cb,
                 V.get(ins[0]),
                 attrs.seq_len,
                 attrs.head_dim,
@@ -3120,6 +3015,26 @@ pub fn executeNode(
                 attrs.padding_w,
                 attrs.groups,
             );
+        },
+
+        .fused_segment_attention => |attrs| {
+            const source = graph.node(ins[3]);
+            if (source.op != .constant or source.output_shape.dtype != .i32) return error.InvalidAttentionMetadata;
+            const metadata = graph.constantDataAs(i32, source.op.constant.data_offset, source.op.constant.data_len);
+            const ranges_len = try std.math.mul(usize, attrs.queries, 6);
+            if (metadata.len != try std.math.add(usize, ranges_len, try std.math.add(usize, attrs.queries, attrs.keys))) return error.InvalidAttentionMetadata;
+            const ranges: []const u32 = @ptrCast(metadata[0..ranges_len]);
+            if (attrs.num_kv_heads != 0) {
+                const request = ops_mod.SegmentAttentionGrouped{
+                    .visibility = .{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim },
+                    .num_kv_heads = attrs.num_kv_heads,
+                    .bf16_probability = attrs.bf16_probability,
+                    .score_scale = attrs.score_scale orelse (1 / @sqrt(@as(f32, @floatFromInt(attrs.head_dim)))),
+                    .control = state.options.execution_control,
+                };
+                return (try tensor_dispatch.segment(cb, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &request)) orelse error.UnsupportedGroupedAttention;
+            }
+            return cb.segmentAttention(state.allocator orelse graph.allocator, V.get(ins[0]), V.get(ins[1]), V.get(ins[2]), &.{ .ranges = ranges, .query_positions = metadata[ranges_len..][0..attrs.queries], .key_positions = metadata[ranges_len + attrs.queries ..], .window = attrs.window, .queries = attrs.queries, .keys = attrs.keys, .num_heads = attrs.num_heads, .head_dim = attrs.head_dim });
         },
 
         .fused_windowed_self_attention => {
@@ -3272,7 +3187,7 @@ pub fn executeNode(
         // This opt-in backward profile requires the resident executor's
         // admitted FP32 reduction kernel. CPU/Metal default VJPs remain
         // decomposed; do not silently replace requested fused arithmetic.
-        .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
+        .fused_backend_call, .fused_training, .fused_softmax_backward, .fused_boundary_training_attention_v1, .fused_boundary_training_attention_backward_v1 => return error.UnsupportedResidentProgramInstruction,
 
         .fused_softmax => |attrs| {
             const input_ct = V.get(ins[0]);
@@ -3357,66 +3272,6 @@ pub fn executeNode(
         // The ordinary alias/liveness machinery transfers or clones this
         // identity exactly like other backend-consumed operation outputs.
         .stop_gradient => return V.get(ins[0]),
-        .neg => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.negate, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primNegate(V.get(ins[0]));
-        },
-        .sqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSqrt(V.get(ins[0]));
-        },
-        .rsqrt => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.rsqrt, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primRsqrt(V.get(ins[0]));
-        },
-        .exp => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.exp, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primExp(V.get(ins[0]));
-        },
-        .log => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.log, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primLog(V.get(ins[0]));
-        },
-        .sin => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.sin, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primSin(V.get(ins[0]));
-        },
-        .cos => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.cos, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primCos(V.get(ins[0]));
-        },
-        .tanh => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.tanh_prim, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primTanh(V.get(ins[0]));
-        },
-        .erf => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.erf, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primErf(V.get(ins[0]));
-        },
-        .abs => {
-            if (state.isLastUseBy(ins[0], node_id) and !isNonDonatedRuntimeInput(state.options, ins[0])) {
-                if (try cb.unaryConsume(.abs, V.get(ins[0]))) |consumed| return consumed;
-            }
-            return cb.primAbs(V.get(ins[0]));
-        },
         .add, .mul, .sub, .div, .less_than => {
             // For backends that track tensor shapes (MLX), ensure inputs
             // match their declared shapes before the binary op. The native
@@ -3523,8 +3378,7 @@ pub fn executeNode(
             const result = switch (n.op) {
                 .add => cb.add(a_ct, b_ct),
                 .mul => cb.multiply(a_ct, b_ct),
-                .sub => cb.primSubtract(a_ct, b_ct),
-                .div => cb.primDivide(a_ct, b_ct),
+                .sub, .div => tensor_dispatch.elementwise(std.meta.activeTag(n.op), cb, a_ct, b_ct, false),
                 .less_than => cb.primLessThan(a_ct, b_ct) catch |err| {
                     if (err == error.ShapeMismatch) {
                         std.log.warn("less_than execution failed node_id={d} lhs_id={d} rhs_id={d} lhs_shape={any} rhs_shape={any}", .{
@@ -4093,6 +3947,10 @@ pub fn executeNode(
                 null;
             defer if (scalar_indices) |value| cb.free(value);
             const result = try cb.primGather(V.get(ins[0]), scalar_indices orelse V.get(ins[1]), attrs.axis, in_shape);
+            if (ensureDeclaredShape(cb, result, n.output_shape)) |restored| {
+                if (restored != result) cb.free(result);
+                return restored;
+            }
             return result;
         },
         .slice => |attrs| {
@@ -4272,8 +4130,14 @@ pub fn executeNode(
                 return V.get(ins[0]);
             }
 
-            if (try cb.tryConvertDType(V.get(ins[0]), attrs.target)) |converted| {
+            if (try tensor_dispatch.convert(cb, V.get(ins[0]), attrs.target)) |converted| {
                 return converted;
+            }
+
+            // Some backends publish BF16 through an owning F32 tensor.
+            // A declined storage conversion still needs the rounding step.
+            if (attrs.target == .bf16) {
+                if (try cb.tryRoundBf16F32(V.get(ins[0]))) |rounded| return rounded;
             }
 
             // The native interpreter stores all tensors as f32 buffers.
@@ -4306,8 +4170,9 @@ pub fn executeNode(
                     }
                     return cb.fromFloat32(data);
                 },
-                // float → float (f32/f16/bf16): the underlying buffer is
-                // already f32 in the native backend, so pass through.
+                // A declined narrowing must never silently keep extra
+                // precision. Widening an F32 transport is an identity.
+                .f16, .bf16 => return error.UnsupportedTensorType,
                 else => return V.get(ins[0]),
             }
         },
@@ -4403,7 +4268,7 @@ pub fn executeNode(
                 return result orelse error.UnsupportedPrimitiveOp;
             }
 
-            if (attrs.num_spatial == 1 and attrs.groups == 1 and
+            if (attrs.num_spatial == 1 and
                 input_shape.rank() == 3 and weight_shape.rank() == 3 and
                 attrs.padding[0][0] == attrs.padding[0][1] and
                 attrs.dilations[0] > 0 and attrs.output_padding[0] == 0)
@@ -4416,66 +4281,108 @@ pub fn executeNode(
                 const stride = std.math.cast(usize, attrs.strides[0]) orelse return error.UnsupportedShape;
                 const padding = std.math.cast(usize, attrs.padding[0][0]) orelse return error.UnsupportedShape;
                 const dilation = std.math.cast(usize, attrs.dilations[0]) orelse return error.UnsupportedShape;
+                const groups = std.math.cast(usize, attrs.groups) orelse return error.UnsupportedShape;
+                if (groups == 0 or in_channels % groups != 0 or out_channels % groups != 0) return error.UnsupportedShape;
+                const in_per_group = in_channels / groups;
 
-                const tmp_alloc = std.heap.page_allocator;
-                const bias_data = try tmp_alloc.alloc(f32, out_channels);
-                defer tmp_alloc.free(bias_data);
-                @memset(bias_data, 0.0);
-                const bias = try cb.fromFloat32(bias_data);
-                defer cb.free(bias);
+                if (groups == 1) {
+                    const tmp_alloc = std.heap.page_allocator;
+                    const bias_data = try tmp_alloc.alloc(f32, out_channels);
+                    defer tmp_alloc.free(bias_data);
+                    @memset(bias_data, 0.0);
+                    const bias = try cb.fromFloat32(bias_data);
+                    defer cb.free(bias);
 
-                // A dilated kernel is the dense kernel of size d*(k-1)+1
-                // with zeros between the taps; the dense conv1d then
-                // produces exactly the dilated result.
-                const effective_kernel = if (dilation > 1) dilation * (kernel_size - 1) + 1 else kernel_size;
-                var dilated_weight: ?CT = null;
-                defer if (dilated_weight) |w| cb.free(w);
-                if (dilation > 1) {
-                    const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
-                    defer tmp_alloc.free(dense);
-                    if (dense.len != out_channels * in_channels * kernel_size) return error.InvalidInputShape;
-                    const expanded = try tmp_alloc.alloc(f32, out_channels * in_channels * effective_kernel);
-                    defer tmp_alloc.free(expanded);
-                    @memset(expanded, 0);
-                    for (0..out_channels * in_channels) |oc_ic| {
-                        for (0..kernel_size) |tap| {
-                            expanded[oc_ic * effective_kernel + tap * dilation] = dense[oc_ic * kernel_size + tap];
+                    // A dilated kernel is the dense kernel of size d*(k-1)+1
+                    // with zeros between the taps; the dense conv1d then
+                    // produces exactly the dilated result.
+                    const effective_kernel = if (dilation > 1) dilation * (kernel_size - 1) + 1 else kernel_size;
+                    var dilated_weight: ?CT = null;
+                    defer if (dilated_weight) |w| cb.free(w);
+                    if (dilation > 1) {
+                        const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                        defer tmp_alloc.free(dense);
+                        if (dense.len != out_channels * in_channels * kernel_size) return error.InvalidInputShape;
+                        const expanded = try tmp_alloc.alloc(f32, out_channels * in_channels * effective_kernel);
+                        defer tmp_alloc.free(expanded);
+                        @memset(expanded, 0);
+                        for (0..out_channels * in_channels) |oc_ic| {
+                            for (0..kernel_size) |tap| {
+                                expanded[oc_ic * effective_kernel + tap * dilation] = dense[oc_ic * kernel_size + tap];
+                            }
                         }
+                        dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_channels), @intCast(effective_kernel) });
                     }
-                    dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_channels), @intCast(effective_kernel) });
+
+                    return cb.conv1d(
+                        V.get(ins[0]),
+                        dilated_weight orelse V.get(ins[1]),
+                        bias,
+                        batch,
+                        in_channels,
+                        out_channels,
+                        time_steps,
+                        effective_kernel,
+                        stride,
+                        padding,
+                    ) catch |err| {
+                        if (err == error.UnsupportedShape or err == error.InvalidInputShape) {
+                            std.log.warn("conv_general 1d execution failed node_id={d} input_shape={any} weight_shape={any} strides={any} padding={any} groups={d}", .{
+                                node_id,
+                                input_shape,
+                                weight_shape,
+                                attrs.strides,
+                                attrs.padding,
+                                attrs.groups,
+                            });
+                        }
+                        return err;
+                    };
                 }
 
-                return cb.conv1d(
-                    V.get(ins[0]),
-                    dilated_weight orelse V.get(ins[1]),
-                    bias,
-                    batch,
-                    in_channels,
-                    out_channels,
-                    time_steps,
-                    effective_kernel,
-                    stride,
-                    padding,
-                ) catch |err| {
-                    if (err == error.UnsupportedShape or err == error.InvalidInputShape) {
-                        std.log.warn("conv_general 1d execution failed node_id={d} input_shape={any} weight_shape={any} strides={any} padding={any} groups={d}", .{
-                            node_id,
-                            input_shape,
-                            weight_shape,
-                            attrs.strides,
-                            attrs.padding,
-                            attrs.groups,
-                        });
+                // `cb.conv1d` has no notion of groups; grouped (including
+                // depthwise, groups == in_channels) 1-D convolution is
+                // computed directly on the host, matching the Metal direct
+                // kernel's indexing exactly.
+                const tmp_alloc = std.heap.page_allocator;
+                const input_host = try cb.toFloat32(V.get(ins[0]), tmp_alloc);
+                defer tmp_alloc.free(input_host);
+                const weight_host = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                defer tmp_alloc.free(weight_host);
+                if (input_host.len != batch * in_channels * time_steps) return error.InvalidInputShape;
+                if (weight_host.len != out_channels * in_per_group * kernel_size) return error.InvalidInputShape;
+                const effective_kernel = (kernel_size - 1) * dilation + 1;
+                if (time_steps + 2 * padding < effective_kernel) return error.InvalidInputShape;
+                const out_time = (time_steps + 2 * padding - effective_kernel) / stride + 1;
+                const out_channels_per_group = out_channels / groups;
+                const output_host = try tmp_alloc.alloc(f32, batch * out_channels * out_time);
+                defer tmp_alloc.free(output_host);
+                for (0..batch) |b| {
+                    for (0..out_channels) |oc| {
+                        const group = oc / out_channels_per_group;
+                        for (0..out_time) |ot| {
+                            var acc: f32 = 0.0;
+                            for (0..in_per_group) |ig| {
+                                const ic = group * in_per_group + ig;
+                                for (0..kernel_size) |k| {
+                                    const in_pos_signed = @as(i64, @intCast(ot * stride + k * dilation)) - @as(i64, @intCast(padding));
+                                    if (in_pos_signed < 0 or in_pos_signed >= @as(i64, @intCast(time_steps))) continue;
+                                    const in_pos: usize = @intCast(in_pos_signed);
+                                    acc += input_host[(b * in_channels + ic) * time_steps + in_pos] * weight_host[(oc * in_per_group + ig) * kernel_size + k];
+                                }
+                            }
+                            output_host[(b * out_channels + oc) * out_time + ot] = acc;
+                        }
                     }
-                    return err;
-                };
+                }
+                return try cb.fromFloat32Shape(output_host, &[_]i32{ @intCast(batch), @intCast(out_channels), @intCast(out_time) });
             }
 
             if (attrs.num_spatial == 2 and
                 input_shape.rank() == 4 and weight_shape.rank() == 4 and
                 attrs.padding[0][0] == attrs.padding[0][1] and
                 attrs.padding[1][0] == attrs.padding[1][1] and
-                attrs.dilations[0] == 1 and attrs.dilations[1] == 1 and
+                attrs.dilations[0] > 0 and attrs.dilations[1] > 0 and
                 attrs.output_padding[0] == 0 and attrs.output_padding[1] == 0)
             {
                 const batch = try positiveResolvedDim(input_actual, input_shape, 0);
@@ -4490,10 +4397,10 @@ pub fn executeNode(
                 const padding_h = std.math.cast(usize, attrs.padding[0][0]) orelse return error.UnsupportedShape;
                 const padding_w = std.math.cast(usize, attrs.padding[1][0]) orelse return error.UnsupportedShape;
                 const groups = std.math.cast(usize, attrs.groups) orelse return error.UnsupportedShape;
-                if (attrs.hasDilation()) {
-                    std.log.warn("conv_general 2d with dilation is not supported node_id={d} dilations={any}", .{ node_id, attrs.dilations });
-                    return error.UnsupportedShape;
-                }
+                const dilation_h = std.math.cast(usize, attrs.dilations[0]) orelse return error.UnsupportedShape;
+                const dilation_w = std.math.cast(usize, attrs.dilations[1]) orelse return error.UnsupportedShape;
+                if (groups == 0 or in_channels % groups != 0) return error.UnsupportedShape;
+                const in_per_group = in_channels / groups;
 
                 const tmp_alloc = std.heap.page_allocator;
                 const bias_data = try tmp_alloc.alloc(f32, out_channels);
@@ -4502,17 +4409,43 @@ pub fn executeNode(
                 const bias = try cb.fromFloat32(bias_data);
                 defer cb.free(bias);
 
+                // Dilation is expanded into a dense kernel with zeros between
+                // the taps on both spatial axes, exactly as the 1-D case
+                // does; the dense conv2d (which already supports `groups`)
+                // then produces exactly the dilated result.
+                const effective_kh = if (dilation_h > 1) dilation_h * (kernel_h - 1) + 1 else kernel_h;
+                const effective_kw = if (dilation_w > 1) dilation_w * (kernel_w - 1) + 1 else kernel_w;
+                var dilated_weight: ?CT = null;
+                defer if (dilated_weight) |w| cb.free(w);
+                if (dilation_h > 1 or dilation_w > 1) {
+                    const dense = try cb.toFloat32(V.get(ins[1]), tmp_alloc);
+                    defer tmp_alloc.free(dense);
+                    if (dense.len != out_channels * in_per_group * kernel_h * kernel_w) return error.InvalidInputShape;
+                    const expanded = try tmp_alloc.alloc(f32, out_channels * in_per_group * effective_kh * effective_kw);
+                    defer tmp_alloc.free(expanded);
+                    @memset(expanded, 0);
+                    for (0..out_channels * in_per_group) |oc_ic| {
+                        for (0..kernel_h) |ky| {
+                            for (0..kernel_w) |kx| {
+                                expanded[(oc_ic * effective_kh + ky * dilation_h) * effective_kw + kx * dilation_w] =
+                                    dense[(oc_ic * kernel_h + ky) * kernel_w + kx];
+                            }
+                        }
+                    }
+                    dilated_weight = try cb.fromFloat32Shape(expanded, &[_]i32{ @intCast(out_channels), @intCast(in_per_group), @intCast(effective_kh), @intCast(effective_kw) });
+                }
+
                 return cb.conv2d(
                     V.get(ins[0]),
-                    V.get(ins[1]),
+                    dilated_weight orelse V.get(ins[1]),
                     bias,
                     batch,
                     in_channels,
                     out_channels,
                     height,
                     width,
-                    kernel_h,
-                    kernel_w,
+                    effective_kh,
+                    effective_kw,
                     stride_h,
                     stride_w,
                     padding_h,
@@ -5170,10 +5103,7 @@ const TestCompute = struct {
     fn stubSdpa(_: *anyopaque, _: CT, _: CT, _: CT, _: []const i64, _: ?CT, _: usize, _: usize, _: usize, _: usize) anyerror!CT {
         return error.UnsupportedPrimitiveOp;
     }
-    fn stubCausalAttn(_: *anyopaque, _: CT, _: CT, _: CT, _: ?CT, _: usize, _: usize, _: usize, _: usize) anyerror!CT {
-        return error.UnsupportedPrimitiveOp;
-    }
-    fn stubCrossAttn(_: *anyopaque, _: CT, _: CT, _: CT, _: []const i64, _: usize, _: usize, _: usize, _: usize, _: usize) anyerror!CT {
+    fn stubCrossAttn(_: *anyopaque, _: CT, _: CT, _: CT, _: ?[]const i64, _: usize, _: usize, _: usize, _: usize, _: usize) anyerror!CT {
         return error.UnsupportedPrimitiveOp;
     }
     fn stubRelPosBias(_: *anyopaque, _: CT, _: usize, _: usize, _: usize, _: usize, _: usize, _: bool) anyerror!CT {
@@ -8723,6 +8653,9 @@ test "native GatherND widens floating weight slices when exact import is unavail
         // only the legacy F32 download API. Both decline exact float import.
         for ([_]bool{ true, false }) |raw_export| {
             var vtable = backend.vtable.*;
+            // Native now imports these dtypes exactly; the exact path has its
+            // own test. Decline import here to exercise the F32 fallback.
+            vtable.fromConstantBytes = null;
             if (!raw_export) vtable.exportTensorData = null;
             var cb = backend;
             cb.vtable = &vtable;
@@ -8754,5 +8687,122 @@ test "native GatherND widens floating weight slices when exact import is unavail
         const empty_shape = try backend.tensorShape(empty_out, a);
         defer a.free(empty_shape);
         try std.testing.expectEqualSlices(i64, &.{ 0, 3 }, empty_shape);
+    }
+}
+
+/// Shared resident-first embedding dispatch. Legacy host ID tensors use exact
+/// integer export when a resident implementation is unavailable.
+/// Traced host IDs have no materialized placeholder tensor. Imported tensor
+/// IDs keep the resident fast path and exact integer fallback.
+pub const EmbeddingIndices = union(enum) { host: []const i64, tensor: CT };
+
+pub fn executeEmbeddingLookup(allocator: std.mem.Allocator, cb: *const ComputeBackend, weight: CT, source: EmbeddingIndices, total: usize, dim: usize) !CT {
+    const indices = switch (source) {
+        .host => |ids| return tensor_dispatch.embedding(cb, weight, ids, total, dim),
+        .tensor => |tensor| tensor,
+    };
+    if (try tensor_dispatch.embeddingTensor(cb, weight, indices, total, dim)) |device_result| {
+        return device_result;
+    }
+    var owned_ids: ?[]i64 = null;
+    defer if (owned_ids) |buf| allocator.free(buf);
+    const ids = blk: {
+        const dtype = try cb.tensorDType(indices);
+        if (dtype == .i64 or dtype == .i32) {
+            const exported = (try cb.exportTensorData(indices, allocator)) orelse return error.UnsupportedIntegerTensor;
+            const bytes = switch (exported.payload) {
+                .bytes => |bytes| bytes,
+                .quantized_f32 => |quantized| {
+                    allocator.free(quantized.raw_bytes);
+                    allocator.free(quantized.shape);
+                    return error.UnsupportedIntegerTensor;
+                },
+            };
+            defer allocator.free(bytes);
+            if (exported.dtype != dtype or bytes.len != try std.math.mul(usize, total, dtype.byteSize())) return error.InvalidTensorShape;
+            const converted = try allocator.alloc(i64, total);
+            for (converted, 0..) |*id, i| id.* = if (dtype == .i64) std.mem.readInt(i64, bytes[i * 8 ..][0..8], .little) else std.mem.readInt(i32, bytes[i * 4 ..][0..4], .little);
+            owned_ids = converted;
+            break :blk converted;
+        }
+        const raw = try cb.toFloat32(indices, allocator);
+        defer allocator.free(raw);
+        const converted = try allocator.alloc(i64, raw.len);
+        for (converted, raw) |*dst, value| dst.* = @intFromFloat(@round(value));
+        owned_ids = converted;
+        break :blk converted;
+    };
+    return tensor_dispatch.embedding(cb, weight, ids, total, dim);
+}
+
+/// Preserve the ordinary interpreter's per-invocation attention position when
+/// binding a frozen logical RoPE descriptor to assigned storage.
+pub fn ropePositionOverride(attention: ?contracts.AttentionContext) error{InvalidRoPEInput}!?usize {
+    if (attention) |value| return std.math.sub(usize, value.total_sequence_len, value.query_sequence_len) catch return error.InvalidRoPEInput;
+    return null;
+}
+
+fn checkPrunedRuntimeBindings(allocator: std.mem.Allocator) !void {
+    var values = [_]u64{ 1, 2, 3, 4 };
+    const backend: ComputeBackend = undefined;
+    const inputs = [_]RuntimeInput{
+        .{ .node_id = 0, .value = @ptrCast(&values[0]), .source_backend = &backend },
+        .{ .node_id = 1, .value = @ptrCast(&values[1]) },
+        .{ .node_id = 2, .value = @ptrCast(&values[2]) },
+    };
+    const extra = [_]RuntimeInput{.{ .node_id = 3, .value = @ptrCast(&values[3]) }};
+    const map = [_]NodeId{ 2, @import("ml").graph.null_node, 0, 1 };
+    const result = try remapRuntimeInputs(allocator, &.{ &inputs, &extra }, &map, 3);
+    defer allocator.free(result);
+    try std.testing.expectEqual(@as(usize, 3), result.len);
+    try std.testing.expectEqual(@as(NodeId, 2), result[0].node_id);
+    try std.testing.expect(result[0].source_backend == &backend);
+    try std.testing.expectEqual(@as(NodeId, 0), result[1].node_id);
+    try std.testing.expectEqual(@as(NodeId, 1), result[2].node_id);
+    try std.testing.expect(result[0].value == inputs[0].value);
+    try std.testing.expect(result[1].value == inputs[2].value);
+    try std.testing.expect(result[2].value == extra[0].value);
+    try std.testing.expectError(error.InvalidRuntimeInputNode, remapRuntimeInputs(allocator, &.{&extra}, map[0..3], 3));
+    try std.testing.expectError(error.InvalidRuntimeInputNode, remapRuntimeInputs(allocator, &.{&inputs}, &map, 2));
+}
+
+test "runtime input remapping prunes removed bindings and preserves owners atomically" {
+    try checkPrunedRuntimeBindings(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPrunedRuntimeBindings, .{});
+}
+
+test "scalar affine graph forms preserve scaled branch versus scaled sum" {
+    const a = std.testing.allocator;
+    const ml_graph = @import("ml").graph;
+    var graph = ml_graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml_graph.Builder.init(&graph);
+    const lhs = try builder.parameter("lhs", Shape.init(.f32, &.{4}));
+    const rhs = try builder.parameter("rhs", Shape.init(.f32, &.{4}));
+    const scalar = try builder.parameter("scale", Shape.init(.f32, &.{1}));
+    try graph.markOutput(try builder.addMulScalar(lhs, rhs, scalar));
+    try graph.markOutput(try builder.scaledAdd(lhs, rhs, scalar));
+    for ([_]@import("../backends/backends.zig").BackendType{ .native, .metal }) |kind| {
+        if (kind == .metal) {
+            if (comptime !@import("build_options").enable_metal) continue;
+            if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) continue;
+        }
+        var context = try @import("../backends/compute_context.zig").BackendContext.init(a, kind, null);
+        defer context.deinit(a);
+        const cb = context.computeBackend();
+        const x = try cb.fromFloat32Shape(&.{ 1, -2, 3.5, 0.25 }, &.{4});
+        defer cb.free(x);
+        const y = try cb.fromFloat32Shape(&.{ 0.5, 4, -1.5, 1.75 }, &.{4});
+        defer cb.free(y);
+        const scale = try cb.fromFloat32Shape(&.{0.25}, &.{1});
+        defer cb.free(scale);
+        const inputs = [_]RuntimeInput{ .{ .node_id = lhs, .value = x }, .{ .node_id = rhs, .value = y }, .{ .node_id = scalar, .value = scale } };
+        var result = try execute(a, &graph, &cb, .{ .runtime_inputs = &inputs });
+        defer result.deinit(&cb);
+        for (result.outputs, [_][4]f32{ .{ 0.375, 0.5, 0.5, 0.5 }, .{ 0.75, 3.5, -0.625, 1.8125 } }) |value, expected| {
+            const actual = try cb.toFloat32(value, a);
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, &expected, actual);
+        }
     }
 }

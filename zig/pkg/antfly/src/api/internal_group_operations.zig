@@ -15,6 +15,7 @@
 
 //! Transport-neutral operations for internal group coordination.
 
+const storage_descriptor_errors = @import("storage_descriptor_errors.zig");
 const std = @import("std");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const batch_api = @import("antfly_local_sources").api_internal_batch;
@@ -48,12 +49,21 @@ fn logUnknownTransitionFailure(group_id: u64, action: metadata_mod.TransitionAct
     std.log.warn("private transition failed group_id={} action={s} err={s}", .{ group_id, @tagName(action), @errorName(err) });
 }
 
-pub const Error = operation.ApiError || @import("relational_integrity_errors.zig").Error || @import("relational_row_errors.zig").Error || error{
+pub const Error = @import("external_transaction_errors.zig").Error || @import("source_transaction_errors.zig").Error || operation.ApiError || @import("dag_errors.zig").Error || @import("relational_integrity_errors.zig").Error || @import("relational_row_errors.zig").Error || error{
+    SqlRelationOwnerChanged,
+    SqlTemporaryRelationNotOwned,
+    SqlRelationRecoveryIncomplete,
+    InvalidSqlRelationPersistence,
+    ResourceBudgetExceeded,
     RetainedEffectsFull,
+    HistoryFull,
     AuthoritativeLookupMissing,
     TopologyChanged,
     IdentityReadGenerationChanged,
     IndexGenerationMismatch,
+    CapacityUnavailable,
+    IndexRebuilding,
+    IncompletePublishedSnapshot,
     GenerationTransitionActive,
     HierarchyCursorStale,
     DocumentArtifactPublicationFailed,
@@ -65,11 +75,19 @@ pub const Error = operation.ApiError || @import("relational_integrity_errors.zig
     GraphExploredEdgesBudgetExceeded,
     GraphExploredEdgeBytesBudgetExceeded,
     GroupLeaderUnavailable,
+    TransitionOperationBusy,
+    TransactionTopologyBusy,
+    SplitSourceProjectionNotReady,
+    SplitSourceProjectionAdvanced,
+    DurableRootIncarnationUnavailable,
     PreDecisionDeadlineExceeded,
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
+    IdentifiedBatchUnsupported,
+    RequestConflict,
     OnlineMergeArtifactCatalogUncoordinated,
     DecisionConflict,
+    DecisionNotProposed,
     TransactionConflict,
     TransactionTooLarge,
     EnrichmentWaitCanceled,
@@ -79,6 +97,8 @@ pub const Error = operation.ApiError || @import("relational_integrity_errors.zig
     RepairCanceled,
     InvalidRepairCancelToken,
     UnsupportedQueryRequest,
+    ValueSearchLimitExceeded,
+    ValueSearchRequiresScan,
 };
 
 /// A rejected primary mutation can be retried after retention catches up.
@@ -202,8 +222,8 @@ fn validateHandoffReceiptLookup(input: LookupInput, request: operation.RequestCo
         (!hidden_scoped and (!published_routed or identity)) or
         input.key.len != 0 or input.consistency != .read_index or
         input.options.generation_handoff_install_read_index_certified or
-        input.options.include_primary_digest or input.options.relational_integrity_catalog or input.options.relational_integrity_action or
-        input.options.relational_integrity_jobs_json.len != 0 or input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or
+        input.options.include_primary_digest or input.options.include_json_null_fields or input.options.relational_integrity_catalog or input.options.relational_integrity_action or
+        input.options.relational_integrity_jobs_json.len != 0 or input.options.sql_lock_query_json.len != 0 or input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or
         input.options.relational_activation_json.len != 0 or input.options.fields.len != 0)
         return error.InvalidArgument;
 }
@@ -277,6 +297,10 @@ pub const Operations = struct {
     txn_validator: ?TxnValidator = null,
     repair_cancellation_lookup: ?RepairCancellationLookup = null,
     routed_raft_batch_writer: ?RoutedRaftBatchWriter = null,
+    sql_lock_validator: ?struct {
+        ptr: *anyopaque,
+        check: *const fn (*anyopaque, std.mem.Allocator, operation.RequestContext, u64, []const u8, @import("antfly_local_sources").storage_pessimistic_lock_control.Command) anyerror!@import("antfly_local_sources").storage_pessimistic_lock_control.Command,
+    } = null,
 
     fn routedReads(
         self: Operations,
@@ -289,11 +313,21 @@ pub const Operations = struct {
             error.UnsupportedCatalogRouteFence => return error.Unsupported,
             else => return error.InvalidArgument,
         };
-        if (reads.route_fence) |*fence| fence.admission_deadline_io = request.deadline_io;
+        if (reads.route_fence) |*fence| {
+            fence.admission_deadline_io = request.deadline_io;
+            // Only trusted ingress can set this field after verifying the
+            // body-bound native read grant; route JSON always omits it.
+            if (fence.route.execution == .native_local) if (request.sql_relation_owner) |owner| {
+                fence.route.execution.native_local.requireConnectionOwner(owner) catch return error.SqlTemporaryRelationNotOwned;
+                fence.admission_sql_relation_owner = owner;
+            };
+        }
         return reads;
     }
 
     fn mapCommonReadError(err: anyerror) ?Error {
+        if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+        if (storage_descriptor_errors.isPressure(err)) return error.StorageReadTemporarilyUnavailable;
         if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
         if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
         return switch (err) {
@@ -305,6 +339,9 @@ pub const Operations = struct {
             error.TopologyChanged => error.TopologyChanged,
             error.IdentityReadGenerationChanged => error.IdentityReadGenerationChanged,
             error.IndexGenerationMismatch => error.IndexGenerationMismatch,
+            error.CapacityUnavailable => error.CapacityUnavailable,
+            error.IndexRebuilding => error.IndexRebuilding,
+            error.IncompletePublishedSnapshot => error.IncompletePublishedSnapshot,
             error.GenerationTransitionActive => error.GenerationTransitionActive,
             error.DocIdentityNamespaceMismatch => error.DocIdentityNamespaceMismatch,
             error.DocumentArtifactPublicationFailed => error.DocumentArtifactPublicationFailed,
@@ -413,24 +450,33 @@ pub const Operations = struct {
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
-            error.LeaderUnavailable,
-            error.GroupLeaderUnavailable,
-            error.MetadataSnapshotUnavailable,
+            error.TransitionOperationBusy,
+            error.TransactionTopologyBusy,
             error.SplitSourceProjectionNotReady,
             error.SplitSourceProjectionAdvanced,
             error.DurableRootIncarnationUnavailable,
+            => |retry| return retry,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.MetadataSnapshotUnavailable,
             error.AutoBulkIngestBusy,
             error.ApplyStoreGroupRetired,
             error.ApplyStoreShuttingDown,
             error.BackgroundOwnerClosing,
             error.BackgroundOwnerClosed,
-            error.TransitionOperationBusy,
             error.MergeTransitionNotReady,
             error.MergeReceiverProjectionNotReady,
             error.MergeSourceProjectionNotReady,
             error.MergeSourceProjectionAdvanced,
             error.StorageBusy,
-            => return error.GroupLeaderUnavailable,
+            => {
+                std.log.debug("transition temporarily unavailable group_id={} action={s} err={s}", .{
+                    group_id,
+                    @tagName(action),
+                    @errorName(err),
+                });
+                return error.GroupLeaderUnavailable;
+            },
             else => {
                 logUnknownTransitionFailure(group_id, action, err);
                 return error.Internal;
@@ -446,17 +492,49 @@ pub const Operations = struct {
         table_name: []const u8,
         input: db_mod.types.BatchRequest,
     ) Error!batch_api.BatchResult {
+        return self.batchWithRoute(alloc, request, group_id, table_name, input, null);
+    }
+
+    pub fn nativeAtomicBatch(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, fence: metadata_api.CatalogRouteFence) Error!batch_api.BatchResult {
+        if (fence.route.execution != .native_local or fence.route.group_id != group_id) return error.InvalidArgument;
+        if (input.activate_range_tracking) {
+            // A native marker is a strict control-only request. It consumes
+            // the same verified route/OwnerGrant and never accepts row work.
+            @import("antfly_local_sources").storage_range_protection.validateRequest(input) catch return error.InvalidArgument;
+        } else input.requireAtomicIntentShape() catch return error.InvalidArgument;
+        var checked = request;
+        // Native ingress has already verified the body-bound OwnerGrant and
+        // attached this process-local field. Validation and owner execution
+        // must use that same authenticated connection, not the empty HTTP
+        // request context. This field is never accepted from route JSON.
+        if (fence.admission_sql_relation_owner) |owner| {
+            if (request.sql_relation_owner) |captured| if (!captured.eql(owner)) return error.SqlTemporaryRelationNotOwned;
+            checked.sql_relation_owner = owner;
+        }
+        return self.batchWithRoute(alloc, checked, group_id, table_name, input, fence);
+    }
+
+    fn batchWithRoute(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, fence: ?metadata_api.CatalogRouteFence) Error!batch_api.BatchResult {
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) return error.InvalidArgument;
         try request.ensureActive();
-        if (self.reject_unrouted_batch) return error.Unsupported;
+        if (self.reject_unrouted_batch and fence == null) return error.Unsupported;
+        var admitted = input;
+        if (input.sql_lock) |command| {
+            @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(input) catch return error.InvalidArgument;
+            const validator = self.sql_lock_validator orelse return error.Unavailable;
+            admitted.sql_lock = validator.check(validator.ptr, alloc, request, group_id, table_name, command) catch return error.Unavailable;
+        }
         const writes = self.writes orelse return error.NotFound;
         const validator = self.batch_validator orelse return error.Unavailable;
         validator.validate(request, table_name, input.writes) catch |err| switch (err) {
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.TableNotFound => return error.NotFound,
             error.ResourceTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => return error.Unavailable,
             error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return error.DeadlineExceeded,
             error.Canceled, error.Cancelled => return error.Canceled,
             else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 std.log.err("group-local Raft batch validation failed group_id={} table={s} err={s}", .{
                     group_id,
@@ -466,11 +544,17 @@ pub const Operations = struct {
                 return error.Internal;
             },
         };
-        _ = (writes.batchGroupLocal(alloc, group_id, table_name, input) catch |err| switch (err) {
+        _ = ((if (fence) |captured| writes.batchGroupLocalRouted(alloc, group_id, table_name, admitted, captured) else writes.batchGroupLocal(alloc, group_id, table_name, admitted)) catch |err| switch (err) {
+            error.SqlRelationOwnerChanged => return error.SqlRelationOwnerChanged,
+            error.SqlTemporaryRelationNotOwned => return error.SqlTemporaryRelationNotOwned,
+            error.SqlRelationRecoveryIncomplete => return error.SqlRelationRecoveryIncomplete,
+            error.InvalidSqlRelationPersistence => return error.InvalidSqlRelationPersistence,
             error.OnlineMergeArtifactCatalogUncoordinated => return error.OnlineMergeArtifactCatalogUncoordinated,
             error.OnlineSourcePinPending => return error.RaftBatchWriteOutcomeUnknown,
             error.RetainedEffectsFull => return retainedBatchPressure(input),
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.InvalidIntegrityTopologyFence => return error.InvalidArgument,
             error.IntegrityTopologyBusy, error.TransactionTopologyBusy, error.ConstraintRetirementInProgress => return error.Unavailable,
             error.IntegrityTopologyChanged, error.IntegrityTopologyCompleted, error.IntegrityTopologyFenceMissing, error.IntegrityCatalogChanged => return error.TopologyChanged,
@@ -482,6 +566,7 @@ pub const Operations = struct {
             error.EnrichmentWorkerFailed => return error.EnrichmentWorkerFailed,
             error.LeaderUnavailable, error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable, error.Unavailable => return error.GroupLeaderUnavailable,
             else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
                 std.log.err("group-local Raft batch failed group_id={} table={s} err={s}", .{
@@ -508,10 +593,20 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
+        if (request.batch_identity) |identity| {
+            if (identity.group != group_id or identity.id == 0 or request.catalog_route_fence_json.len == 0 or
+                input.sync_level != .write or !input.hasOnlyOrdinaryDocumentEffects()) return error.IdentifiedBatchUnsupported;
+        }
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
+            if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
+                txn.resolve.external_decision_owner == null or txn.resolve.status != .committed or txn.resolve.commit_version == 0)
+                return error.InvalidArgument;
+        };
         try request.ensureActive();
         const validator = self.batch_validator orelse return error.Unavailable;
         validator.validate(request, table_name, input.writes) catch |err| switch (err) {
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
             // The sender's catalog can lead this replica's projection during
             // provisioning/restart. Validation has not called the writer, so
             // preserve the explicit not-proposed availability response.
@@ -522,6 +617,7 @@ pub const Operations = struct {
             error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return error.DeadlineExceeded,
             error.Canceled, error.Cancelled => return error.Canceled,
             else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 std.log.err("routed Raft batch validation failed group_id={} table={s} err={s}", .{
                     group_id,
@@ -543,11 +639,20 @@ pub const Operations = struct {
                 .{ .ignore_unknown_fields = false },
             ) catch return error.InvalidArgument;
             parsed_fence.?.value.validate() catch return error.InvalidArgument;
+            if (parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol and
+                (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
+            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
+            if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .raft or
+                parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
             parsed_fence.?.value.admission_cancellation = request.cancellation;
             break :fence .{ .catalog = parsed_fence.?.value };
+        } else if (input.sql_lock != null) lock: {
+            @import("antfly_local_sources").storage_pessimistic_lock_control.validateBatch(input) catch return error.InvalidArgument;
+            if (input.sql_lock.?.admission.binding.namespace.group != group_id) return error.InvalidArgument;
+            break :lock .transaction;
         } else if (input.merge_source_transition != null) rollback: {
             // Authenticated private cleanup only. The replicated donor state
             // remains responsible for matching this transition and receiver;
@@ -589,6 +694,7 @@ pub const Operations = struct {
                     if (ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidArgument;
                     for (ack.participants) |participant| if (distributed_txn.parseParticipantRef(participant) == null) return error.InvalidArgument;
                 },
+                .publish_completion => |publication| if (publication.completion_owner.group_id != group_id) return error.InvalidArgument,
                 .cleanup => {},
             }
             break :transaction .transaction;
@@ -650,7 +756,10 @@ pub const Operations = struct {
             error.OnlineMergeArtifactCatalogUncoordinated => return error.OnlineMergeArtifactCatalogUncoordinated,
             error.OnlineSourcePinPending => return error.RaftBatchWriteOutcomeUnknown,
             error.RetainedEffectsFull => return retainedBatchPressure(input),
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
+            error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
+            error.DecisionNotProposed => return error.DecisionNotProposed,
             error.InvalidIntegrityTopologyFence => return error.InvalidArgument,
             error.IntegrityTopologyBusy, error.TransactionTopologyBusy, error.ConstraintRetirementInProgress => return error.Unavailable,
             error.IntegrityTopologyChanged, error.IntegrityTopologyCompleted, error.IntegrityTopologyFenceMissing, error.IntegrityCatalogChanged => return error.TopologyChanged,
@@ -664,6 +773,8 @@ pub const Operations = struct {
             // not an internal defect or a proven conflict.
             error.StorageReadTemporarilyUnavailable => return error.Unavailable,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
+            error.IdentifiedBatchUnsupported => return error.IdentifiedBatchUnsupported,
+            error.RequestConflict => return error.RequestConflict,
             error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
             error.EnrichmentWaitCanceled => return error.EnrichmentWaitCanceled,
             error.EnrichmentWaitTimeout => return error.EnrichmentWaitTimeout,
@@ -671,8 +782,11 @@ pub const Operations = struct {
             error.EnrichmentWorkerFailed => return error.EnrichmentWorkerFailed,
             error.LeaderUnavailable, error.GroupLeaderUnavailable, error.MetadataSnapshotUnavailable, error.Unavailable => return error.GroupLeaderUnavailable,
             else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
                 std.log.err("routed Raft batch failed group_id={} table={s} err={s}", .{
                     group_id,
                     table_name,
@@ -690,19 +804,27 @@ pub const Operations = struct {
 
     pub fn txnBegin(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnBeginRequest) Error!void {
         try ensurePreDecisionRequestActive(request);
+        if (input.route_fence) |fence| {
+            if (fence.route.group_id != group_id or fence.topology_epoch != input.topology_epoch) return error.TopologyChanged;
+        }
         const writes = self.writes orelse return error.NotFound;
         const supports_pre_decision_context =
             writes.vtable.txn_begin_group_local_with_pre_decision_context != null;
         _ = (writes.txnBeginGroupLocalWithPreDecisionContext(alloc, group_id, table_name, input.txn_id, input.begin_timestamp, input.topology_epoch, input.retain_terminal, input.participants, .{
+            .external_decision_owner = input.external_decision_owner,
+            .sql_locks = input.sql_locks,
+            .route_fence = input.route_fence,
+            .source_producer = input.source_producer,
             .restore_staging_scope = input.restore_staging_scope,
             .restore_staging_plan_id = input.restore_staging_plan_id,
             .deadline_ns = request.deadline_ns,
             .deadline_io = request.deadline_io,
             .cancellation = request.cancellation,
         }) catch |err| switch (err) {
-            error.RetainedEffectsFull => return error.RetainedEffectsFull,
+            error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.Canceled, error.Cancelled => return error.Canceled,
             error.Timeout, error.DeadlineExceeded => return error.TransactionPreDecisionOutcomeUnknown,
             error.PreDecisionDeadlineExceeded => {
@@ -715,11 +837,28 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
+            // All four are raised before any Raft proposal for this txn: a
+            // leader/term/incarnation check (NotLeader) or a stale/unavailable
+            // local catalog snapshot (CatalogRoutingSnapshotTimeout), same as
+            // the two below. Nothing was proposed, so GroupLeaderUnavailable's
+            // "definitely not proposed, safe to retry another candidate or
+            // wait" contract holds. Omitting NotLeader/CatalogRoutingSnapshotTimeout
+            // here previously fell through to the generic `error.Internal` ->
+            // HTTP 500 below, which a client cannot safely retry (a 500 does
+            // not prove nothing was applied) -- turning an ordinary transient
+            // "not currently the leader" or "catalog view not yet caught up"
+            // condition (e.g. right after a Raft leader election following a
+            // network partition) into a permanent failure for the whole
+            // cross-group transaction.
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.MetadataSnapshotUnavailable,
+            error.NotLeader,
+            error.CatalogRoutingSnapshotTimeout,
             => return error.GroupLeaderUnavailable,
             else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
                 return error.Internal;
             },
@@ -728,7 +867,7 @@ pub const Operations = struct {
 
     pub fn txnPrepare(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnPrepareRequest) Error!void {
         try ensurePreDecisionRequestActive(request);
-        if (input.req.range_guards.len != 0 and input.route_fence == null) return error.InvalidArgument;
+        if ((input.req.range_guards.len != 0 or input.req.dag_domains.len != 0) and input.route_fence == null) return error.InvalidArgument;
         if (input.route_fence) |fence| {
             if (fence.route.group_id != group_id or fence.topology_epoch != input.topology_epoch) return error.TopologyChanged;
         }
@@ -738,15 +877,23 @@ pub const Operations = struct {
         // Hidden restore owners are absent from public schema metadata. The
         // writer validates the exact durable owner capability before admission;
         // native prepare still validates every command against its own catalog.
-        if (input.req.restore_staging_scope == null) {
+        // Phase-two activation cannot acquire new effects or user authority.
+        // The native transaction manager validates its already stored owner;
+        // a new schema/user-vote projection would incorrectly require a live
+        // TEMP connection after an immutable decision has been admitted.
+        if (input.req.restore_staging_scope == null and input.req.asBatch(input.txn_id, input.topology_epoch).externalActivationOwner() == null) {
             const validator = self.txn_validator orelse return error.Unavailable;
             validator.validate(request, table_name, input.req.writes) catch |err| switch (err) {
-                error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+                error.InvalidBatchRequest => return error.InvalidArgument,
+                error.RelationalCheckViolation => return error.RelationalCheckViolation,
+                error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
                 error.TableNotFound => return error.NotFound,
                 error.ResourceTemporarilyUnavailable, error.CatalogRoutingUnavailable, error.CatalogProjectionRefreshRequired => return error.Unavailable,
                 error.CatalogRoutingSnapshotTimeout, error.Timeout, error.DeadlineExceeded => return error.PreDecisionDeadlineExceeded,
                 error.Canceled, error.Cancelled => return error.Canceled,
                 else => {
+                    if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                    if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                     if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
                     return error.Internal;
                 },
@@ -759,10 +906,12 @@ pub const Operations = struct {
             .deadline_io = request.deadline_io,
             .cancellation = request.cancellation,
         }) catch |err| switch (err) {
-            error.RetainedEffectsFull => return error.RetainedEffectsFull,
+            error.RetainedEffectsFull, error.HistoryFull => return error.RetainedEffectsFull,
             error.OnlineSourcePinPending => return error.TransactionPreDecisionOutcomeUnknown,
             error.TransactionTooLarge => return error.TransactionTooLarge,
-            error.InvalidBatchRequest, error.RelationalCheckViolation => return error.InvalidArgument,
+            error.InvalidBatchRequest => return error.InvalidArgument,
+            error.RelationalCheckViolation => return error.RelationalCheckViolation,
+            error.StorageReadTemporarilyUnavailable => return error.StorageReadTemporarilyUnavailable,
             error.Canceled, error.Cancelled => return error.Canceled,
             error.Timeout, error.DeadlineExceeded => return error.TransactionPreDecisionOutcomeUnknown,
             error.PreDecisionDeadlineExceeded => {
@@ -775,15 +924,25 @@ pub const Operations = struct {
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
+            // See the matching comment in txnBegin: NotLeader and
+            // CatalogRoutingSnapshotTimeout are both raised before this
+            // prepare is proposed and belong in the same "definitely not
+            // proposed" bucket as the three below.
             error.LeaderUnavailable,
             error.GroupLeaderUnavailable,
             error.MetadataSnapshotUnavailable,
+            error.NotLeader,
+            error.CatalogRoutingSnapshotTimeout,
             => return error.GroupLeaderUnavailable,
             else => {
+                if (@import("source_transaction_errors.zig").classify(err)) |reason| return reason;
                 // One registry drives Raft terminal results and participant
                 // transport; adding a lifecycle fence must not silently turn
                 // its recoverable typed rejection into an HTTP 500.
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_row_errors.zig").classify(err)) |reason| return reason;
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
                 if (@import("relational_integrity_errors.zig").classify(err)) |reason| return reason;
                 return error.Internal;
             },
@@ -795,7 +954,8 @@ pub const Operations = struct {
         const writes = self.writes orelse return error.NotFound;
         _ = (distributed_txn.resolveGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
             error.OnlineSourcePinPending => return error.EnrichmentRetryInProgress,
-            error.RetainedEffectsFull => return if (input.status == .committed) error.EnrichmentRetryInProgress else error.Unavailable,
+            error.RetainedEffectsFull, error.HistoryFull => return if (input.status == .committed) error.EnrichmentRetryInProgress else error.Unavailable,
+            error.DecisionNotProposed => return error.DecisionNotProposed,
             error.DecisionConflict => return error.DecisionConflict,
             error.TopologyChanged => return error.TopologyChanged,
             error.DocIdentityNamespaceMismatch => return error.DocIdentityNamespaceMismatch,
@@ -805,7 +965,10 @@ pub const Operations = struct {
             error.EnrichmentWorkerFailed => return error.EnrichmentWorkerFailed,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return error.Internal,
+            else => {
+                if (@import("external_transaction_errors.zig").classify(err)) |reason| return reason;
+                return error.Internal;
+            },
         }) orelse return error.NotFound;
     }
 
@@ -816,7 +979,7 @@ pub const Operations = struct {
     pub fn txnStatusWithRequest(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnStatusRequest) Error!db_mod.types.TxnStatus {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        const status = if (input.restore_staging_scope != null or input.restore_staging_plan_id != null)
+        const status = if (input.restore_staging_scope != null or input.restore_staging_plan_id != null or input.route_fence != null)
             writes.txnStatusGroupLocalWithRequest(alloc, group_id, table_name, input, request)
         else if (request.deadline_ns) |deadline_ns|
             writes.txnStatusGroupAuthoritativeLocalUntil(alloc, group_id, table_name, input.txn_id, deadline_ns)
@@ -930,7 +1093,7 @@ pub const Operations = struct {
         table_name: []const u8,
         doc_key: []const u8,
         artifact_name: []const u8,
-    ) Error!void {
+    ) Error!db_mod.types.DocumentArtifactReprocessAcceptance {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
         const handled = (writes.reprocessDocumentArtifactGroupLocal(
@@ -946,7 +1109,8 @@ pub const Operations = struct {
             error.UnknownGroup, error.TableNotFound, error.NotFound => return error.NotFound,
             else => return error.Internal,
         }) orelse return error.NotFound;
-        if (!handled) return error.NotFound;
+        if (!handled.handled) return error.NotFound;
+        return handled;
     }
 
     /// The returned result owns its nested allocations and must be deinitialized
@@ -1060,10 +1224,23 @@ pub const Operations = struct {
     ) Error!table_reads.LookupResponse {
         try request.ensureActive();
         if (input.options.relational_topology_json.len != 0) {
-            if (input.options.relational_topology_json.len > 4096) return error.InvalidArgument;
+            const dag_activation = @import("antfly_local_sources").storage_db_dag_activation_contract;
+            const max_topology_bytes = if (dag_activation.isLookupControl(input.options.relational_topology_json)) dag_activation.max_lookup_control_bytes else 4096;
+            if (input.options.relational_topology_json.len > max_topology_bytes) return error.InvalidArgument;
             const Probe = struct { transition_id: ?u64 = null, mode: ?[]const u8 = null };
             var probe = std.json.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
             defer probe.deinit();
+            if (probe.value.mode) |mode| {
+                if (dag_activation.isLookupMode(mode)) {
+                    if (!dag_activation.isLookupControl(input.options.relational_topology_json) or
+                        input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
+                        input.options.restore_staging_plan_id != null or input.options.include_primary_digest or
+                        input.options.fields.len != 0 or input.options.relational_integrity_catalog or
+                        input.options.relational_integrity_action or input.options.relational_integrity_jobs_json.len != 0 or
+                        input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or
+                        input.options.relational_activation_json.len != 0 or probe.value.transition_id != null) return error.InvalidArgument;
+                }
+            }
             if (probe.value.mode) |mode| if (std.mem.eql(u8, mode, "online_source_status")) {
                 const StatusRequest = struct { mode: enum { online_source_status }, scope: @import("antfly_local_sources").storage_db_online_source_contract.Scope };
                 var scoped = std.json.parseFromSlice(StatusRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
@@ -1080,8 +1257,8 @@ pub const Operations = struct {
             };
             if (probe.value.transition_id != null) {
                 if (input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
-                    input.options.include_primary_digest or input.options.relational_integrity_catalog or input.options.relational_integrity_action or
-                    input.options.relational_integrity_jobs_json.len != 0 or input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or input.options.relational_activation_json.len != 0 or input.options.fields.len != 0) return error.InvalidArgument;
+                    input.options.include_primary_digest or input.options.include_json_null_fields or input.options.relational_integrity_catalog or input.options.relational_integrity_action or
+                    input.options.relational_integrity_jobs_json.len != 0 or input.options.sql_lock_query_json.len != 0 or input.options.group_source_query_json.len != 0 or input.options.relational_index_status_json.len != 0 or input.options.relational_activation_json.len != 0 or input.options.fields.len != 0) return error.InvalidArgument;
                 var scoped = std.json.parseFromSlice(@import("../raft/shard_ops.zig").TopologyReadRequest, alloc, input.options.relational_topology_json, .{}) catch return error.InvalidArgument;
                 defer scoped.deinit();
                 const ops = self.shard_ops orelse return error.NotFound;
@@ -1095,7 +1272,10 @@ pub const Operations = struct {
                 const deadline: Deadline = .{ .context = request };
                 const json = ops.topologyRead(alloc, input.group_id, input.table_name, scoped.value, .{ .ptr = &deadline, .is_cancelled_fn = Deadline.canceled }) catch |err| {
                     try request.ensureActive();
-                    const mapped = mapCommonReadError(err) orelse mapLookupError(err);
+                    const mapped = switch (err) {
+                        error.IntegrityTopologyBusy, error.TransactionTopologyBusy => error.StorageReadTemporarilyUnavailable,
+                        else => mapCommonReadError(err) orelse mapLookupError(err),
+                    };
                     if (mapped == error.Internal) {
                         const now = platform_time.monotonicNs();
                         const next = next_unknown_topology_read_log_ns.load(.monotonic);
@@ -1121,7 +1301,12 @@ pub const Operations = struct {
             input.key,
             options,
             input.consistency,
-        ) catch |err| return mapCommonReadError(err) orelse mapLookupError(err);
+        ) catch |err| {
+            if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(options.relational_topology_json)) {
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
+            }
+            return mapCommonReadError(err) orelse mapLookupError(err);
+        };
         if (result) |value| return value;
         try request.ensureActive();
         if (input.consistency == .read_index and reads.route_fence != null and reads.strict_read_index_absence) return error.AuthoritativeLookupMissing;
@@ -1144,6 +1329,7 @@ pub const Operations = struct {
         return (reads.documentArtifactManifestGroupLocalControlled(alloc, group_id, table_name, doc_key, artifact_name, .read_index, .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation }) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
+                error.ResourceBudgetExceeded => error.ResourceBudgetExceeded,
                 error.UnknownGroup, error.TableNotFound, error.NotFound => error.NotFound,
                 else => error.Internal,
             };
@@ -1225,6 +1411,8 @@ pub const Operations = struct {
             return switch (err) {
                 error.HierarchyCursorStale => error.HierarchyCursorStale,
                 error.UnsupportedQueryRequest => error.UnsupportedQueryRequest,
+                error.ValueSearchLimitExceeded => error.ValueSearchLimitExceeded,
+                error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
                 error.InvalidQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
                 else => error.Internal,
@@ -1317,17 +1505,20 @@ pub const Operations = struct {
         }) orelse error.NotFound;
     }
 
-    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) Error!query_api.QueryResponse {
+    pub fn algebraicPartials(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) (Error || error{OutOfMemory})!query_api.QueryResponse {
         try request.ensureActive();
         const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.algebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| {
+        return reads.requireAlgebraicPartialsGroupLocal(alloc, group_id, table_name, body) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
-                error.InvalidQueryRequest, error.UnsupportedQueryRequest => error.InvalidArgument,
+                error.InvalidQueryRequest => error.InvalidArgument,
+                error.HllCardinalityUnavailable, error.UnsupportedQueryRequest => error.Unsupported,
+                error.OutOfMemory => error.OutOfMemory,
+                error.QueryCandidateBudgetExceeded, error.AlgebraicResultBucketLimit => error.QueryCandidateBudgetExceeded,
                 error.TableNotFound, error.UnknownGroup => error.NotFound,
                 else => error.Internal,
             };
-        }) orelse error.NotFound;
+        };
     }
 
     /// The returned key, when present, is owned by `alloc`.
@@ -1342,7 +1533,7 @@ pub const Operations = struct {
         return adapter.fetchMedianKey(alloc, group_id) catch |err| switch (err) {
             error.UnknownGroup => error.NotFound,
             error.UnsupportedOperation => error.Unsupported,
-            else => error.Internal,
+            else => mapCommonReadError(err) orelse error.Internal,
         };
     }
 
@@ -1388,6 +1579,7 @@ pub const Operations = struct {
 };
 
 fn mapLookupError(err: anyerror) Error {
+    if (storage_descriptor_errors.isPressure(err)) return error.StorageReadTemporarilyUnavailable;
     return switch (err) {
         error.Timeout => error.DeadlineExceeded,
         error.Cancelled, error.Canceled => error.Canceled,
@@ -1400,7 +1592,6 @@ fn mapLookupError(err: anyerror) Error {
         error.UnknownGroup,
         error.ReadUnavailable,
         => error.GroupLeaderUnavailable,
-        error.PersistentDescriptorAdmissionExhausted,
         error.ResourceBudgetExceeded,
         error.WriterLocked,
         error.LsmRootWriterAlreadyOpen,
@@ -1510,6 +1701,7 @@ fn consumerTests() type {
         test "distributed txn internal operations preserve every semantic participant rejection" {
             const Source = struct {
                 failure: anyerror,
+                validation_failure: ?anyerror = null,
                 fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
                     return error.UnexpectedTestCall;
                 }
@@ -1517,7 +1709,10 @@ fn consumerTests() type {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
                     return self.failure;
                 }
-                pub fn validate(_: *anyopaque, _: operation.RequestContext, _: []const u8, _: []const db_mod.types.TransactionWrite) anyerror!void {}
+                pub fn validate(ptr: *anyopaque, _: operation.RequestContext, _: []const u8, _: []const db_mod.types.TransactionWrite) anyerror!void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (self.validation_failure) |failure| return failure;
+                }
             };
             var source = Source{ .failure = error.UnexpectedTestCall };
             const operations = Operations{
@@ -1531,11 +1726,15 @@ fn consumerTests() type {
                 source.failure = @field(errors.Error, field);
                 try std.testing.expectError(source.failure, operations.txnPrepare(std.testing.allocator, .{}, 7, "rows", .{ .txn_id = @splat(7), .req = .{} }));
             }
+            source.failure = error.StorageReadTemporarilyUnavailable;
+            try std.testing.expectError(source.failure, operations.txnPrepare(std.testing.allocator, .{}, 7, "rows", .{ .txn_id = @splat(7), .req = .{} }));
             const execution_errors = @import("antfly_local_sources").schema_relational_expression_errors.Error || @import("relational_row_errors.zig").PolicyError;
             inline for (@typeInfo(execution_errors).error_set.error_names.?) |field| {
                 source.failure = @field(execution_errors, field);
                 try std.testing.expectError(source.failure, operations.txnPrepare(std.testing.allocator, .{}, 7, "rows", .{ .txn_id = @splat(7), .req = .{} }));
             }
+            source.validation_failure = error.RelationalCheckViolation;
+            try std.testing.expectError(error.RelationalCheckViolation, operations.txnPrepare(std.testing.allocator, .{}, 7, "rows", .{ .txn_id = @splat(7), .req = .{} }));
         }
 
         test "internal transaction operations preserve pre-decision leader unavailability" {
@@ -1814,6 +2013,39 @@ fn consumerTests() type {
                 "docs",
                 .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
             ));
+
+            // NotLeader (a leader/term/incarnation check failing before any
+            // proposal) and CatalogRoutingSnapshotTimeout (a stale/unavailable
+            // local catalog snapshot, also checked before proposing) are both
+            // raised pre-decision, the same as LeaderUnavailable and
+            // MetadataSnapshotUnavailable above. A network partition that
+            // forces a Raft leader election, or otherwise disrupts catalog
+            // sync, routinely produces these on the node a client happens to
+            // have cached as "the leader." Regression for a prior gap where
+            // both fell through to the generic error.Internal (-> HTTP 500),
+            // which a client cannot safely retry against another candidate
+            // (a 500 does not prove nothing was applied) -- turning an
+            // ordinary transient condition into a permanent failure for the
+            // whole cross-group transaction instead of the "definitely not
+            // proposed, try the next candidate or wait" GroupLeaderUnavailable
+            // contract.
+            for ([_]anyerror{ error.NotLeader, error.CatalogRoutingSnapshotTimeout }) |failure| {
+                context_deadline_source.failure = failure;
+                try std.testing.expectError(error.GroupLeaderUnavailable, context_deadline_operations.txnBegin(
+                    std.testing.allocator,
+                    .{},
+                    7,
+                    "docs",
+                    .{ .txn_id = txn_id, .begin_timestamp = 1, .participants = &.{"table2:docs:group:7"} },
+                ));
+                try std.testing.expectError(error.GroupLeaderUnavailable, context_deadline_operations.txnPrepare(
+                    std.testing.allocator,
+                    .{},
+                    7,
+                    "docs",
+                    .{ .txn_id = txn_id, .req = .{} },
+                ));
+            }
         }
 
         test "typed routed batch preserves forwarding cancellation and identity conflicts" {
@@ -2132,6 +2364,26 @@ fn consumerTests() type {
                 state.visibility_error = failure;
                 try std.testing.expectError(error.GroupLeaderUnavailable, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));
             }
+
+            state.visibility_error = null;
+            const acceptances: []const db_mod.types.DagSourceAcceptance = &.{undefined};
+            const dag_resolution: db_mod.types.BatchRequest = .{ .transaction = .{ .resolve = .{
+                .txn_id = @splat(1),
+                .status = .committed,
+                .commit_version = 10,
+                .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+                .dag_source_acceptances = acceptances,
+            } } };
+            const prior_calls = state.calls;
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", dag_resolution, forwarding));
+            var authenticated = request;
+            authenticated.internal_dag_source_resolution = true;
+            authenticated.catalog_route_fence_json = "";
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding));
+            try std.testing.expectEqual(prior_calls, state.calls);
+            authenticated.catalog_route_fence_json = request.catalog_route_fence_json;
+            _ = try operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding);
+            try std.testing.expectEqual(prior_calls + 1, state.calls);
         }
 
         test "typed internal query workers preserve identity generation validation" {
@@ -2245,11 +2497,13 @@ fn consumerTests() type {
                 Operations.mapCommonReadError(error.CatalogRoutingUnavailable).?,
             );
             const FakeReads = struct {
+                artifact_error: anyerror = error.StorageReadTemporarilyUnavailable,
                 scan_error: anyerror = error.StorageReadTemporarilyUnavailable,
 
                 fn source(self: *@This()) table_reads.TableReadSource {
                     return .{ .ptr = self, .vtable = &.{
                         .lookup = lookup,
+                        .lookup_group_local = groupLookup,
                         .scan = scan,
                         .query = publicQuery,
                         .query_group_local = groupQuery,
@@ -2258,12 +2512,18 @@ fn consumerTests() type {
                         .text_stats_group_local = auxiliary,
                         .algebraic_partials_group_local = auxiliary,
                         .document_artifact_manifest_group_local = artifact,
+                        .document_artifact_manifest_group_local_controlled = artifactControlled,
                         .document_artifact_manifests_group_local = artifacts,
                     } };
                 }
 
-                fn lookup(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
-                    return null;
+                fn lookup(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: db_mod.types.LookupOptions, _: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.scan_error;
+                }
+
+                fn groupLookup(raw: *anyopaque, allocator: std.mem.Allocator, _: u64, table: []const u8, key: []const u8, options: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
+                    return lookup(raw, allocator, table, key, options, consistency);
                 }
 
                 fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
@@ -2274,12 +2534,14 @@ fn consumerTests() type {
                     return null;
                 }
 
-                fn groupQuery(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
-                    return error.StorageReadTemporarilyUnavailable;
+                fn groupQuery(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency) !?query_api.QueryResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.scan_error;
                 }
 
-                fn groupPreflight(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, _: u32) !?runtime_preflight.RuntimePreflightSummary {
-                    return error.StorageReadTemporarilyUnavailable;
+                fn groupPreflight(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.SearchRequest, _: raft_mod.ReadConsistency, _: u32) !?runtime_preflight.RuntimePreflightSummary {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.scan_error;
                 }
 
                 fn groupScan(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: []const u8, _: db_mod.types.ScanOptions, _: raft_mod.ReadConsistency) !?table_reads.ScanResponse {
@@ -2299,8 +2561,13 @@ fn consumerTests() type {
                     return error.StorageReadTemporarilyUnavailable;
                 }
 
-                fn artifact(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifest {
-                    return error.StorageReadTemporarilyUnavailable;
+                fn artifactControlled(raw: *anyopaque, allocator: std.mem.Allocator, group: u64, table: []const u8, key: []const u8, name: []const u8, consistency: raft_mod.ReadConsistency, _: db_mod.types.LookupOptions) !?db_mod.types.DocumentArtifactManifest {
+                    return artifact(raw, allocator, group, table, key, name, consistency);
+                }
+
+                fn artifact(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifest {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    return self.artifact_error;
                 }
 
                 fn artifacts(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: []const u8, _: raft_mod.ReadConsistency) !?db_mod.types.DocumentArtifactManifestList {
@@ -2317,6 +2584,14 @@ fn consumerTests() type {
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "chunks"));
             try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.documentArtifactManifests(alloc, .{}, 7, "docs", "doc:a"));
+            var optional_reads = fake.source();
+            var optional_vtable = optional_reads.vtable.*;
+            optional_vtable.algebraic_partials_group_local = null;
+            optional_reads.vtable = &optional_vtable;
+            const optional = Operations{ .reads = optional_reads, .shard_db_adapter = null };
+            try std.testing.expectError(error.Unsupported, optional.algebraicPartials(alloc, .{}, 7, "docs", "{}"));
+            fake.artifact_error = error.ResourceBudgetExceeded;
+            try std.testing.expectError(error.ResourceBudgetExceeded, operations.documentArtifactManifest(alloc, .{}, 7, "docs", "doc:a", "dense"));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.NotLeader));
             try std.testing.expectEqual(error.GroupLeaderUnavailable, mapLookupError(error.UnknownGroup));
             try std.testing.expectEqual(
@@ -2324,6 +2599,21 @@ fn consumerTests() type {
                 mapLookupError(error.ResourceBudgetExceeded),
             );
             try std.testing.expectEqual(error.Internal, mapLookupError(error.CorruptInput));
+            for ([_]anyerror{ error.CapacityUnavailable, error.IndexRebuilding, error.IncompletePublishedSnapshot }) |failure| {
+                fake.scan_error = failure;
+                try std.testing.expectError(failure, operations.query(alloc, .{}, 7, "docs", .{}));
+                try std.testing.expectError(failure, operations.queryPreflight(alloc, .{}, 7, "docs", .{}, 0));
+            }
+            for (storage_descriptor_errors.failures) |failure| {
+                fake.scan_error = failure;
+                try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, Operations.mapCommonReadError(failure).?);
+                try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, mapLookupError(failure));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
+                try std.testing.expectError(error.StorageReadTemporarilyUnavailable, operations.scan(alloc, .{}, 7, "docs", "", "", .{}));
+            }
+            fake.scan_error = error.InputOutput;
+            try std.testing.expectError(error.Internal, operations.lookup(alloc, .{}, .{ .group_id = 7, .table_name = "docs", .key = "key" }));
+            try std.testing.expect(Operations.mapCommonReadError(error.InputOutput) == null);
             const sink = table_reads.ScanStreamSink{ .context = null, .start_fn = FakeReads.unexpectedStart, .write_fn = FakeReads.unexpectedWrite };
             for ([_]anyerror{ error.NotLeader, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.UnknownGroup, error.ReadUnavailable }) |failure| {
                 fake.scan_error = failure;

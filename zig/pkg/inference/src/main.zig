@@ -20,6 +20,10 @@ const build_info = @import("build_info");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly.inference");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };
@@ -73,7 +77,6 @@ const InferenceSettings = struct {
     keep_alive: ?[]const u8 = null,
     max_loaded_models: ?usize = null,
     http_max_body_mb: ?usize = null,
-    pool_size: ?usize = null,
     generation_batching: ?platform.inference_settings.GenerationBatching = null,
     cooperative_execution: ?platform.inference_settings.CooperativeExecution = null,
     memorilla: platform.inference_settings.Memorilla = .{},
@@ -81,9 +84,12 @@ const InferenceSettings = struct {
     prompt_cache: ?PromptCacheConfig = null,
 };
 
+const ReaderConfigs = std.json.ArrayHashMap(@FieldType(inference.server.NamedImageReader, "config"));
+
 const RunConfig = struct {
     resources: platform.resource_policy.Resources = .{},
     inference: InferenceSettings = .{},
+    readers: ReaderConfigs = .{},
 };
 
 const MemoryBudgetFields = std.EnumSet(std.meta.FieldEnum(inference.runtime.tier.memory.BudgetOverridesMib));
@@ -279,16 +285,12 @@ pub fn main(init: std.process.Init) !void {
     if (try platform.inference_process_supervisor.runIfNeeded(init, 1, &worker_lifetime)) return;
     const allocator = platform.allocator.processAllocator(std.heap.smp_allocator);
 
+    // Keep every argument: commands such as `transcribe` take file lists.
     var args_iter = std.process.Args.Iterator.init(init.minimal.args);
-    var args_buf: [64][]const u8 = undefined;
-    var args_len: usize = 0;
-    while (args_iter.next()) |arg| {
-        if (args_len < args_buf.len) {
-            args_buf[args_len] = arg;
-            args_len += 1;
-        }
-    }
-    const args = args_buf[0..args_len];
+    var args_list: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer args_list.deinit(allocator);
+    while (args_iter.next()) |arg| try args_list.append(allocator, arg);
+    const args = args_list.items;
 
     if (args.len < 2) {
         printUsage("antfly-inference-dev");
@@ -349,6 +351,18 @@ pub fn runFromArgs(
         try inference.native_run_artifact.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "transcribe")) {
         try inference.native_transcribe.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "qwen4-ops")) {
+        try inference.native_qwen4_ops.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "gguf-merge")) {
+        try inference.native_gguf_merge.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "inkling2-ops")) {
+        try inference.native_inkling2_ops.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "diffusiongemma-ops")) {
+        try inference.native_diffusiongemma_ops.main(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "diarize")) {
+        try inference.native_nemotron3_diarization.diarizeMain(allocator, init.io, command_args);
+    } else if (std.mem.eql(u8, command, "shots")) {
+        try inference.native_transnetv2.shotsMain(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "read")) {
         try inference.native_read.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "extract")) {
@@ -387,12 +401,23 @@ const run_usage_options =
     \\options:
     \\  --host <address>                    Listen address (default: 127.0.0.1)
     \\  --port <port>                       Listen port (default: 8090)
+    \\  --pjrt-device <cpu|cuda>             Provider (CUDA needs explicit capacities)
+    \\  --pjrt-capacity-bytes <n>            PJRT allocator capacity
+    \\  --pjrt-device-bytes <n>              Physical CUDA capacity
+    \\  --pjrt-unified-memory <true|false>   Shared-memory accounting
+    \\  --pjrt-precision <f32|bf16>          Tensor publication policy
+    \\  --pjrt-gemm <profile>                 provider_default, vendor, vendor_deterministic
+    \\  --pjrt-extraction-batch-size <1..8>  Compiled request batch limit
+    \\  --pjrt-media-bucket-rows <0..256>    Media-prefix shape reuse
+    \\  --pjrt-decoder-cache <auto|true|false> Resident decoder state (default auto)
     \\  --models-dir <path>                 AI model directory
     \\  --ml-dir <path>                     Predictor model directory
     \\  --config <path>                     JSON run configuration
     \\  --max-loaded-models <count>          Residency limit; 0 means unlimited
     \\  --max-concurrent-requests <count>    Request concurrency limit
     \\  --max-work-units <count>             Independent weighted work/media capacity
+    \\  --http-max-connections <count>       Concurrent HTTP connections (default: 64)
+    \\  --http-max-request-tasks <count>     Concurrent HTTP handlers (default: 64)
     \\  --http-max-body-mb <n>                Encoded HTTP body limit (MiB; default: 10)
     \\  --process-memory-budget-mb <n>       Whole-process/container memory envelope
     \\  --host-budget-mb <n>                 Host-memory admission override (MiB)
@@ -472,6 +497,8 @@ fn consumeParsedMaxLoadedModelsOption(args: []const []const u8, index: *usize) b
 pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
     structlog.init(.{ .formatter = .json, .level = .info });
 
+    var pjrt_options = inference.pjrt_options.Options{};
+    var pjrt_configured = false;
     var host: []const u8 = "127.0.0.1";
     var port: u16 = 8090;
     var models_dir: []const u8 = defaultModelsDir(allocator);
@@ -481,6 +508,8 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     var max_concurrent_requests_override: ?usize = null;
     var max_work_units_override: ?usize = null;
     var http_max_body_bytes_override: ?usize = null;
+    var http_max_connections: ?u32 = null;
+    var http_max_request_tasks: ?u32 = null;
     var process_memory_budget_mb_override: ?usize = null;
     var budget_overrides_mib = inference.runtime.tier.memory.BudgetOverridesMib{};
     var budget_cli_fields: MemoryBudgetFields = .{};
@@ -494,7 +523,11 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
+        if (std.mem.startsWith(u8, args[i], "--pjrt-")) {
+            if (i + 1 >= args.len or !try pjrt_options.parse(args[i], args[i + 1])) return error.InvalidArguments;
+            pjrt_configured = true;
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             host = args[i + 1];
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
@@ -519,6 +552,12 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--max-work-units") and i + 1 < args.len) {
             max_work_units_override = try parseAdmissionLimit(args[i + 1]);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--http-max-connections") and i + 1 < args.len) {
+            http_max_connections = try std.fmt.parseInt(u32, args[i + 1], 10);
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--http-max-request-tasks") and i + 1 < args.len) {
+            http_max_request_tasks = try std.fmt.parseInt(u32, args[i + 1], 10);
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--http-max-body-mb") and i + 1 < args.len) {
             http_max_body_bytes_override = try inference.server.httpBodyLimitBytesFromMib(try parseAdmissionLimit(args[i + 1]));
@@ -557,6 +596,9 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
             allow_insecure_public_bind = true;
         } else if (std.mem.eql(u8, args[i], "--allow-unknown-models")) {
             allow_unknown_models = true;
+        } else if (std.mem.eql(u8, args[i], "--help") or std.mem.eql(u8, args[i], "-h")) {
+            print("{s}", .{run_usage_options});
+            return;
         } else {
             return error.InvalidArguments;
         }
@@ -607,7 +649,17 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         "process memory policy operator_source={s} configured_limit_bytes={d}",
         .{ if (process_memory_resolution.value_mib == null and resource_policy.memory.max_bytes != 0) "config" else @tagName(process_memory_resolution.source), process_memory_limit_bytes },
     );
+    const pjrt_policy = if (pjrt_configured) try pjrt_options.sessionOptions() else null;
+    const configured_readers = if (loaded_cfg) |parsed| try inference.server.NamedImageReader.collect(allocator, parsed.value.readers.map) else &.{};
+    defer allocator.free(configured_readers);
     var node_cfg = inference.server.NodeConfig{
+        .image_readers = configured_readers,
+        .pjrt_memory_policy = if (pjrt_policy) |policy| policy.memory_policy else null,
+        .pjrt_precision = pjrt_options.precision,
+        .pjrt_gemm = pjrt_options.gemm,
+        .pjrt_extraction_batch_size = pjrt_options.extraction_batch_size,
+        .pjrt_media_bucket_rows = pjrt_options.media_bucket_rows,
+        .pjrt_decoder_cache = pjrt_options.decoder_cache,
         .models_dir = models_dir,
         .ml_dir = ml_dir,
         .generation_budget_overrides = .{
@@ -644,7 +696,6 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         }
         if (cfg.inference.keep_alive) |value| node_cfg.keep_alive_ms = try platform.inference_settings.parseKeepAliveMs(value);
         if (cfg.inference.max_loaded_models) |value| node_cfg.max_loaded_models = value;
-        if (cfg.inference.pool_size) |value| node_cfg.pool_size = value;
         if (cfg.inference.http_max_body_mb) |value| node_cfg.http_max_body_bytes = try inference.server.httpBodyLimitBytesFromMib(value);
         if (cfg.inference.cooperative_execution) |value| node_cfg.cooperative_execution = inference.server.CooperativeExecutionConfig.fromSettings(value);
         node_cfg.memorilla = cfg.inference.memorilla;
@@ -674,6 +725,8 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
     if (max_concurrent_requests_override) |value| node_cfg.max_concurrent_requests = value;
     if (max_work_units_override) |value| node_cfg.max_work_units = value;
     if (http_max_body_bytes_override) |value| node_cfg.http_max_body_bytes = value;
+    if (http_max_connections) |value| node_cfg.http_max_connections = value;
+    if (http_max_request_tasks) |value| node_cfg.http_max_request_tasks = value;
 
     var node = try inference.server.Node.init(allocator, node_cfg);
     defer node.deinit();
@@ -828,6 +881,8 @@ fn printUsage(usage_name: []const u8) void {
         \\  quant-kernel-codegen Verify or rewrite dev-generated quant kernel sources
         \\  run-artifact Run or validate a compiled offline artifact
         \\  transcribe Run native audio transcription from the command line
+        \\  diarize    Run native speaker diarization from the command line
+        \\  shots      Run native video shot-boundary detection from the command line
         \\  read      Run image/document reading from the command line
         \\  extract   Run entity extraction or version 2 extraction with --request
         \\  compare   Compare inference backends or implementations
@@ -851,6 +906,8 @@ fn printUsage(usage_name: []const u8) void {
         \\  --max-loaded-models <n> Bound resident model count with LRU eviction
         \\  --max-concurrent-requests <n> Bound executing requests before returning 503
         \\  --max-work-units <n> Independent weighted work/media capacity
+        \\  --http-max-connections <n> Concurrent HTTP connections (default: 64)
+        \\  --http-max-request-tasks <n> Concurrent HTTP handlers (default: 64)
         \\  --host-budget-mb <n> Process-wide inference host-memory admission override (MiB)
         \\  --backend-budget-mb <n> Process-wide inference device-memory admission override (MiB)
         \\  --combined-budget-mb <n> Process-wide inference combined-memory admission override (MiB)
@@ -909,7 +966,6 @@ test "run config parses shared scraping fields and ignores canonical client sett
         \\      }
         \\    ],
         \\    "max_loaded_models": 8,
-        \\    "pool_size": 4,
         \\    "generation_batching": {
         \\      "mode": "on",
         \\      "max_step_items": 8,
@@ -949,7 +1005,6 @@ test "run config parses shared scraping fields and ignores canonical client sett
     try std.testing.expectEqualStrings("gguf", parsed.value.inference.preload[0].format.?);
     try std.testing.expectEqualStrings("q4_k", parsed.value.inference.preload[0].quantization.?);
     try std.testing.expectEqual(@as(?usize, 8), parsed.value.inference.max_loaded_models);
-    try std.testing.expectEqual(@as(?usize, 4), parsed.value.inference.pool_size);
     try std.testing.expectEqual(.on, parsed.value.inference.generation_batching.?.mode);
     try std.testing.expectEqual(@as(usize, 8), parsed.value.inference.generation_batching.?.max_step_items);
     try std.testing.expectEqual(@as(usize, 256), parsed.value.inference.generation_batching.?.max_step_query_tokens);
@@ -1182,4 +1237,18 @@ test "run config preserves evictable preload retention" {
     const models = try preloadModelsFromConfig(std.testing.allocator, parsed.value.inference.preload);
     defer std.testing.allocator.free(models);
     try std.testing.expect(!models[0].pin);
+}
+
+test "standalone inference publishes configured OpenAI-compatible reader aliases" {
+    const allocator = std.testing.allocator;
+    const parsed = try parseRunConfig(allocator,
+        \\{"readers":{"lighton-quantized":{"provider":"openai","base_url":"http://127.0.0.1:18090/v1","model":"lighton-q4","prompt":"","max_tokens":8192}}}
+    );
+    defer parsed.deinit();
+    const readers = try inference.server.NamedImageReader.collect(allocator, parsed.value.readers.map);
+    defer allocator.free(readers);
+    try std.testing.expectEqual(@as(usize, 1), readers.len);
+    try std.testing.expectEqualStrings("lighton-quantized", readers[0].name);
+    try std.testing.expectEqualStrings("lighton-q4", readers[0].config.model.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18090/v1", readers[0].config.base_url.?);
 }

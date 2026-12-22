@@ -54,6 +54,7 @@ pub const Runtime = struct {
     require_execution_lease: bool = false,
     /// Invocation-local allowance checked before each window/repair call.
     input_token_limit: ?u64 = null,
+    required_media: bool = false,
     invocation_usage: ?struct {
         ptr: *anyopaque,
         record: *const fn (*anyopaque, []const constrained.Item, constrained.Usage) void,
@@ -64,7 +65,16 @@ pub const Runtime = struct {
     } = null,
 
     pub fn capabilities(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig) !constrained.Capabilities {
-        const caps = try self.resolveCapabilities(a, cfg);
+        return self.planCapabilities(a, cfg, null);
+    }
+
+    pub fn capabilitiesForMedia(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig, media: bool) !constrained.Capabilities {
+        self.required_media = media;
+        return self.planCapabilities(a, cfg, .{ .items = 1, .media = media, .modalities = .{ .text = true, .image = media }, .output_tokens = std.math.cast(usize, cfg.max_tokens) });
+    }
+
+    fn planCapabilities(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig, shape: ?remote.DiscoveryShape) !constrained.Capabilities {
+        const caps = try self.resolveCapabilities(a, cfg, shape);
         self.capability_snapshot = caps;
         self.require_execution_lease = self.require_execution_lease or cfg.capability_token != null;
         return caps;
@@ -110,7 +120,7 @@ pub const Runtime = struct {
         context.cancellation = .{ .ptr = self, .is_cancelled_fn = cancellationRequested, .check_fn = checkCancellation };
         return context;
     }
-    fn resolveCapabilities(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig) !constrained.Capabilities {
+    fn resolveCapabilities(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig, shape: ?remote.DiscoveryShape) !constrained.Capabilities {
         try cfg.validate();
         if (cfg.provider != .antfly) return hostedCapabilities(cfg.*);
         var native: ?work.InferenceCapabilities = null;
@@ -128,7 +138,10 @@ pub const Runtime = struct {
             defer headers.deinit(a);
             // Constrained batches are scalar /generate requests, so their lease
             // must be scoped to that concrete operation as well.
-            const lease = try self.cache.getOrDiscoverLeaseWithContext(self.http, cfg.url, cfg.model, .generate, headers.entries[0..headers.count], self.waitContext());
+            var placement: remote.DiscoveryHeaders = .{};
+            const base = headers.entries[0..headers.count];
+            const discovery_headers = if (shape) |invocation| try placement.withShape(base, invocation) else base;
+            const lease = try self.cache.getOrDiscoverLeaseWithContext(self.http, cfg.url, cfg.model, .generate, discovery_headers, self.waitContext());
             native = lease.capabilities;
             cfg.capability_token = if (lease.routing_token) |token| try a.dupe(u8, token.slice()) else null;
             cfg.capability_revision = if (lease.descriptor_revision) |revision| try a.dupe(u8, revision.slice()) else null;
@@ -139,24 +152,76 @@ pub const Runtime = struct {
 
     /// Refresh routing credentials before dispatch, while keeping the model
     /// contract used for packing, probability evidence and response validation.
-    fn bindExecutionLease(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig) !void {
+    fn bindExecutionLease(self: *Runtime, a: Allocator, cfg: *generating.GeneratorConfig, shape: remote.DiscoveryShape) !void {
         if (cfg.provider != .antfly or cfg.url.len == 0) return;
-        const renewed = try self.resolveCapabilities(a, cfg);
+        const renewed = try self.resolveCapabilities(a, cfg, shape);
         if (self.require_execution_lease and cfg.capability_token == null) return error.InferenceCapabilitiesStale;
         self.require_execution_lease = self.require_execution_lease or cfg.capability_token != null;
         if (self.capability_snapshot) |snapshot| {
             if (!snapshot.sameModelContract(renewed)) return error.InferenceCapabilitiesStale;
         } else self.capability_snapshot = renewed;
     }
-    fn invalidateExecutionLease(self: *Runtime, a: Allocator, cfg: generating.GeneratorConfig) !void {
+    fn invalidateExecutionLease(self: *Runtime, a: Allocator, cfg: generating.GeneratorConfig, shape: remote.DiscoveryShape) !void {
         const headers = try self.remoteHeaders(a, cfg);
         defer headers.deinit(a);
-        try self.cache.invalidateLease(cfg.url, cfg.model, .generate, headers.entries[0..headers.count], try remote.LeaseIdentity.init(cfg.capability_token, cfg.capability_revision));
+        var placement: remote.DiscoveryHeaders = .{};
+        const base = headers.entries[0..headers.count];
+        const discovery_headers = try placement.withShape(base, shape);
+        const identity = try remote.LeaseIdentity.init(cfg.capability_token, cfg.capability_revision);
+        try self.cache.invalidateLease(cfg.url, cfg.model, .generate, discovery_headers, identity);
+        try self.cache.invalidateLease(cfg.url, cfg.model, .generate, base, identity);
     }
 
     pub fn execute(self: *Runtime, a: Allocator, cfg: generating.GeneratorConfig, mode: constrained.Output, schema: Json, instructions: []const u8, batch: constrained.Batch, inputs: []const []const u8) !constrained.Result {
         var backend = Backend{ .runtime = self, .cfg = cfg };
         return constrained.execute(a, .{ .ptr = &backend, .invoke = Backend.invoke, .checkpoint = Backend.checkpoint, .validate_item = Backend.validateItem }, mode, schema, instructions, batch, inputs);
+    }
+
+    /// Execute the public extraction envelope with a generator selected and
+    /// scoped by the caller. Transport options stay on the runtime client.
+    pub fn extract(self: *Runtime, a: Allocator, envelope: Json, selected_generator: Json, public_model: []const u8) ![]u8 {
+        const extractor = constrained.extraction;
+        const inputs = envelope.object.get("inputs") orelse return error.InvalidGeneratedExtractorConfig;
+        if (inputs != .array or inputs.array.items.len == 0 or inputs.array.items.len > 128) return error.InvalidGeneratedExtractorConfig;
+        var texts: [128][]const u8 = undefined;
+        for (inputs.array.items, texts[0..inputs.array.items.len]) |item, *text| {
+            if (item != .object) return error.InvalidGeneratedExtractorConfig;
+            for (item.object.keys()) |key| {
+                if (!std.mem.eql(u8, key, "id") and !std.mem.eql(u8, key, "content")) return error.InvalidGeneratedExtractorConfig;
+            }
+            if (item.object.get("id")) |id| {
+                if (id != .string or id.string.len == 0 or id.string.len > 1024 or !std.unicode.utf8ValidateSlice(id.string)) return error.InvalidGeneratedExtractorConfig;
+            }
+            const content = item.object.get("content") orelse return error.InvalidGeneratedExtractorConfig;
+            if (content != .string or content.string.len > 1024 * 1024) return error.InvalidGeneratedExtractorConfig;
+            text.* = content.string;
+        }
+        if (envelope.object.get("schema_version")) |version| {
+            if (version != .integer or version.integer != 2) return error.InvalidGeneratedExtractorConfig;
+        }
+        var fields = try envelope.object.clone(a);
+        _ = fields.swapRemove("inputs");
+        _ = fields.swapRemove("schema_version");
+        try fields.put(a, "generator", selected_generator);
+        var parsed = try extractor.parse(a, try std.json.Stringify.valueAlloc(a, Json{ .object = fields }, .{}));
+        defer parsed.deinit();
+        var config = parsed.value;
+        const caps = try self.capabilitiesForMedia(a, &config.generator, false);
+        const mode = try caps.select(config.output, config.probabilities);
+        config.generator.logprobs = config.probabilities == .token_logprobs;
+        const text_control: @import("antfly_extracting").text_processing.Checkpoint = .{ .ptr = self, .check_fn = checkCancellation };
+        const sources = texts[0..inputs.array.items.len];
+        const planned = try extractor.planWithControl(a, config, sources, text_control);
+        const instructions = try std.fmt.allocPrint(a, "Extract only entities and relations grounded in each input. Use literal source surface forms. Relations reference entity positions. Set present=false for absent candidates. Never invent offsets or confidence. {s}", .{config.instructions});
+        var validation = extractor.Validation{ .config = config };
+        self.semantic_validation = .{ .ptr = &validation, .validate = extractor.Validation.validate };
+        defer self.semantic_validation = null;
+        const generated = try self.execute(a, config.generator, mode, try extractor.outputSchema(a, config), instructions, config.batch, planned.inputs);
+        const values = try extractor.materializeWithControl(a, config, sources, planned, generated, text_control);
+        // The standard generated extraction envelope omits usage without a
+        // complete measurement from every constituent provider call.
+        const response = try extractor.responseValueWithUsage(a, public_model, inputs.array.items, values, null);
+        return std.json.Stringify.valueAlloc(a, response, .{});
     }
 
     pub fn executeEvidence(self: *Runtime, a: Allocator, cfg: generating.GeneratorConfig, mode: constrained.Output, schema: Json, instructions: []const u8, batch: constrained.Batch, inputs: []const Json) !constrained.Result {
@@ -190,7 +255,6 @@ pub const Runtime = struct {
                 if (self.runtime.invocation_usage) |sink| sink.record(sink.ptr, request.items, usage.*);
             };
             var cfg = self.cfg;
-            try self.runtime.bindExecutionLease(a, &cfg);
             const wire_schema = try constrained.providerSchema(a, cfg, request.mode, request.schema);
             // Invocation-owned options must never mutate the registered spec.
             cfg.tools_json = null;
@@ -214,6 +278,15 @@ pub const Runtime = struct {
             const schema_text = try std.json.Stringify.valueAlloc(a, request.schema, .{});
             const system = try std.fmt.allocPrint(a, "Return one structured result per input item. Preserve the item IDs exactly. The JSON schema is: {s}", .{schema_text});
             const messages = try constrained.evidenceMessages(a, request, system, cfg.provider == .openai);
+            var modalities = remote.generationModalities(messages);
+            modalities.image = modalities.image or self.runtime.required_media;
+            const shape: remote.DiscoveryShape = .{
+                .items = 1,
+                .media = self.runtime.required_media or remote.generationHasMedia(messages),
+                .modalities = modalities,
+                .output_tokens = std.math.cast(usize, cfg.max_tokens),
+            };
+            try self.runtime.bindExecutionLease(a, &cfg, shape);
             var refreshed = false;
             var result = while (true) {
                 const generated = generating.executeChainWithOptions(a, self.runtime.http, &.{.{ .generator = cfg }}, .{
@@ -232,10 +305,10 @@ pub const Runtime = struct {
                         // An authoritative rejection happened before inference.
                         // Revoke even on the final attempt; never resurrect its
                         // stale tuple if rediscovery encounters an outage.
-                        try self.runtime.invalidateExecutionLease(a, cfg);
+                        try self.runtime.invalidateExecutionLease(a, cfg, shape);
                         if (refreshed) return err;
                         try checkpoint(ptr);
-                        try self.runtime.bindExecutionLease(a, &cfg);
+                        try self.runtime.bindExecutionLease(a, &cfg, shape);
                         refreshed = true;
                         continue;
                     }

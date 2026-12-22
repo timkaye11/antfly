@@ -66,7 +66,7 @@ fn bindTemplate(alloc: std.mem.Allocator, txn: anytype, request: requests.Genera
 pub fn authorizeDocument(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot) !?DocumentAuthority {
     const authority = (try publication.authority(txn)) orelse return null;
     if (request.input_kind != .document or request.embedding_input != .text or request.chunk_size != 0 or
-        request.neighbor_context_json.len != 0 or request.upstream_artifact_name.len != 0 or
+        (request.neighbor_context_json.len != 0 or request.context_sources_json.len != 0) or request.upstream_artifact_name.len != 0 or
         (request.kind != .dense_embedding and request.kind != .sparse_embedding)) return error.OnlineMergeArtifactTailsUnsupported;
     const bound = try bindTemplate(alloc, txn, request, plan, authority);
     const requirement = bound.requirement;
@@ -88,6 +88,8 @@ pub const Token = struct {
     execution_identity: ?publication.Digest = null,
     output_guard: ?publication.ArtifactSource = null,
     effect_protocol: u16 = 14,
+    /// Process-local authority from before the provider attempt.
+    work_token: ?publication.WorkToken = null,
 
     pub fn deinit(self: *@This()) void {
         if (self.output_guard) |guard| self.alloc.free(@constCast(guard.key));
@@ -200,7 +202,7 @@ pub fn sameDefinition(a: requests.GeneratedEnrichmentRequest, b: requests.Genera
 }
 
 fn definitionField(comptime name: []const u8) bool {
-    return !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "consumer_indexes");
+    return !std.mem.eql(u8, name, "execution_json") and !std.mem.eql(u8, name, "expected_vector_digest") and !std.mem.eql(u8, name, "expected_source_hash") and !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "consumer_indexes") and !std.mem.eql(u8, name, "seed_mapping_json");
 }
 
 /// Stable identity for exactly the fields used by sameDefinition. Framed
@@ -258,6 +260,7 @@ test "ordered artifact inventory producer definition identity binds every provid
     var routed = request;
     routed.doc_key = "other";
     routed.sequence = 123;
+    routed.execution_json = "{\"max_output_tokens_per_item\":8192}";
     var consumers = [_][]u8{@constCast("other-consumer")};
     routed.consumer_indexes = &consumers;
     try std.testing.expect(sameDefinition(request, routed));
@@ -279,7 +282,7 @@ pub fn capture(
     materializer: ?Materializer,
 ) !?Token {
     const authorized = (try authorizeDocument(alloc, txn, request, plan)) orelse return null;
-    try @import("artifact_reprocess_intent.zig").requireEmbeddingGeneration(alloc, txn, request.doc_key, requests.requestEmbeddingName(request), request.producer_json, request.reprocess_generation);
+    try @import("artifact_reprocess_intent.zig").requireEmbeddingGeneration(alloc, txn, request.doc_key, requests.requestEmbeddingName(request), request.reprocess_generation);
     if (root == 0) return error.DurableRootIncarnationUnavailable;
     const authority = authorized.authority;
     const producer_generation = authorized.generation;

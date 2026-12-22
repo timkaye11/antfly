@@ -33,6 +33,8 @@
  * ```
  */
 
+export { type AnswerRetrievalOptions, answerRetrieval } from "./answer-retrieval.js";
+
 // Main client export
 export {
   AntflyClient,
@@ -53,8 +55,8 @@ export {
   ResearchJobAdvanceConflictError,
   type RestoreOptions,
   type SchemaMutationOptions,
+  type SourceDiagnostic,
   SQLExecutionError,
-  StorageReadTemporarilyUnavailableError,
   StorageResourceExhaustedError,
 } from "./client.js";
 export {
@@ -144,7 +146,6 @@ export type {
   InferenceChatMessage,
   InferenceConfig,
   InferenceError,
-  Level,
   MediaChunkPolicy,
   ModelsResponse,
   RequestOptions,
@@ -153,11 +154,9 @@ export type {
   RerankResponse,
   RewriteRequest,
   RewriteResponse,
-  Style,
   TextContentPart,
   TransientCapacityError,
 } from "./inference-types.js";
-export { logLevels, logStyles } from "./inference-types.js";
 // Re-export the generated types for advanced users
 export type { components, operations, paths } from "./public-api.js";
 export type { components as query_components } from "./query.js";
@@ -183,6 +182,9 @@ export {
 export { Client, type SDKConfig } from "./sdk.js";
 // Type exports
 export type {
+  AgentContextDiagnostics,
+  AgentContextEvent,
+  AgentContextManagement,
   // Chat Agent types
   AgentDecision,
   AgentQuestion,
@@ -250,7 +252,11 @@ export type {
   DocumentArtifactReprocessJob,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
+  DocumentArtifactReprocessRetry,
   DocumentArtifactReprocessShardCursor,
+  DocumentArtifactReprocessStatus,
+  DocumentArtifactReprocessWorker,
+  DocumentArtifactRetryBacklog,
   DocumentArtifactTableReprocessRequest,
   DocumentArtifactTableReprocessResponse,
   // Schema types
@@ -336,8 +342,6 @@ export type {
   GraphPathResult,
   GraphPathsResult,
   GraphQuery,
-  GraphQueryParams,
-  GraphQueryType,
   GraphRelationshipFilter,
   GraphRelationshipPropertyPredicate,
   GraphResult,
@@ -360,6 +364,11 @@ export type {
   IndexMaintenanceOwnerProof,
   IndexMaintenanceRequest,
   IndexMaintenanceResponse,
+  IndexPublicationFailure,
+  IndexPublicationPhase,
+  IndexPublicationState,
+  IndexPublicationStatus,
+  IndexPublicationToken,
   IndexRuntimeCapabilities,
   IndexStatus,
   IndexType,
@@ -373,16 +382,11 @@ export type {
   JoinProfile,
   JoinStrategy,
   JoinType,
-  LegacyGraphQuery,
-  LegacyGraphSearchResult,
   LinearMergeRequest,
   LinearMergeResult,
   MergeProfile,
   MultiBatchRequest,
   MultiBatchResult,
-  PathWeightMode,
-  PatternMatch,
-  PatternStep,
   Permission,
   PermissionType,
   // Query Builder Agent types
@@ -483,10 +487,16 @@ export type {
   SQLArrayElementType,
   SQLArrayValue,
   SQLBuiltinType,
+  SQLCatalogObjectKind,
+  SQLCatalogOperationKind,
+  SQLCatalogOperationReceipt,
+  SQLCatalogOperationState,
+  SQLCatalogRecoveryRequest,
   SQLColumn,
   SQLColumnType,
   SQLConnectionOpenRequest,
   SQLConnectionResponse,
+  SQLDDLReceipt,
   SQLDiagnostic,
   SQLMutationOutcome,
   SQLNumericModifier,
@@ -559,11 +569,17 @@ export type {
 } from "./memory.js";
 export { parseMemoryJSON, stringifyMemoryJSON } from "./memory.js";
 export * from "./models.js";
+export {
+  ClientCapacityError,
+  RequestAdmission,
+  type RequestAdmissionOptions,
+} from "./request-admission.js";
 export type {
   SeriesBucket,
   SeriesPoint,
   SeriesQueryOptions,
   SeriesRange,
+  SeriesSQLOptions,
   TimeSeries,
 } from "./time-series.js";
 export {

@@ -37,6 +37,11 @@ const native_generate = @import("native_generate.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const ops = @import("ops/ops.zig");
 
+const Qwen4 = @import("architectures/qwen4_session.zig");
+const InklingCuda = @import("architectures/inkling2_session.zig");
+const InklingMetal = @import("architectures/inkling2_session_metal.zig");
+const InklingOptions = @import("architectures/inkling2_chat.zig").ChatOptions;
+const chat_media = @import("chat_media.zig");
 const print = std.debug.print;
 
 const default_max_tokens: i32 = 512;
@@ -46,12 +51,52 @@ const hard_max_context: usize = 32768;
 /// default of five minutes assumes server request churn, not a REPL.
 const context_slack_tokens: usize = 64;
 
+const EffortModel = enum { unknown, qwen4, inkling2 };
+
+const ChatEffort = union(enum) {
+    name: []const u8,
+    number: f64,
+
+    fn parse(input: []const u8) !ChatEffort {
+        // /set reads from a reusable line buffer. Keep only canonical names.
+        if (std.meta.stringToEnum(Qwen4.Effort, input)) |name| return .{ .name = @tagName(name) };
+        if (InklingOptions.named_efforts.getIndex(input)) |index| return .{ .name = InklingOptions.named_efforts.keys()[index] };
+        const number = std.fmt.parseFloat(f64, input) catch return error.InvalidParamValue;
+        _ = InklingOptions.parseEffort(.{ .float = number }) catch return error.InvalidParamValue;
+        return .{ .number = number };
+    }
+
+    fn wire(self: ChatEffort) std.json.Value {
+        return switch (self) {
+            .name => |name| .{ .string = name },
+            .number => |n| .{ .float = n },
+        };
+    }
+
+    fn validate(self: ChatEffort, model: EffortModel) !void {
+        switch (model) {
+            .qwen4 => _ = try Qwen4.Effort.resolve(self.wire(), null),
+            .inkling2 => _ = try InklingOptions.parseEffort(self.wire()),
+            .unknown => {},
+        }
+    }
+
+    pub fn format(self: ChatEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .name => |name| try writer.writeAll(name),
+            .number => |n| try writer.print("{d}", .{n}),
+        }
+    }
+};
+
 const Options = struct {
     model: []const u8,
+    reasoning_effort: ?ChatEffort = null,
+    cache_dtype: ?[]const u8 = null,
     backend: native_backend_choice.Choice = .auto,
     max_tokens: i32 = default_max_tokens,
     max_context: usize = 0,
-    temperature: f32 = 0.7,
+    temperature: ?f32 = null,
     top_p: f32 = 0.95,
     top_k: i32 = 64,
     repetition_penalty: f32 = 1.0,
@@ -63,20 +108,35 @@ const Options = struct {
     /// until both local and server paths can preserve correct behavior.
     prompt_cache: bool = false,
     print_timing: bool = false,
+    /// `--image`/`--audio`: attached at the start of the first message.
+    startup_media: [max_startup_media]StartupMedia = undefined,
+    startup_media_len: usize = 0,
+
+    fn startupMedia(self: *const Options) []const StartupMedia {
+        return self.startup_media[0..self.startup_media_len];
+    }
 };
+
+const max_startup_media = 8;
+const StartupMedia = struct { kind: chat_media.Kind, path: []const u8 };
 
 /// Sampling parameters the REPL can mutate via `/set`.
 const ChatParams = struct {
+    effort_model: EffortModel = .unknown,
+    reasoning_effort: ?ChatEffort = null,
+    cache_dtype: ?[]const u8 = null,
     max_tokens: i32,
     temperature: f32,
     top_p: f32,
     top_k: i32,
     repetition_penalty: f32,
 
-    fn fromOptions(opts: Options) ChatParams {
+    fn fromOptions(opts: Options, default_temperature: f32) ChatParams {
         return .{
+            .reasoning_effort = opts.reasoning_effort,
+            .cache_dtype = opts.cache_dtype,
             .max_tokens = opts.max_tokens,
-            .temperature = opts.temperature,
+            .temperature = opts.temperature orelse default_temperature,
             .top_p = opts.top_p,
             .top_k = opts.top_k,
             .repetition_penalty = opts.repetition_penalty,
@@ -90,6 +150,8 @@ const ReplCommand = union(enum) {
     show,
     help,
     set: struct { param: []const u8, value: []const u8 },
+    /// `/image <path>`, `/audio <path>`: attach to the next message.
+    attach: struct { kind: chat_media.Kind, path: []const u8 },
     unknown: []const u8,
 };
 
@@ -113,6 +175,11 @@ fn classifyReplLine(line: []const u8) ReplLine {
     if (std.mem.eql(u8, cmd, "/clear")) return .{ .command = .clear };
     if (std.mem.eql(u8, cmd, "/show")) return .{ .command = .show };
     if (std.mem.eql(u8, cmd, "/help")) return .{ .command = .help };
+    if (std.mem.eql(u8, cmd, "/image") or std.mem.eql(u8, cmd, "/audio")) {
+        const path = std.mem.trim(u8, trimmed[cmd.len..], " \t");
+        if (path.len == 0) return .{ .command = .{ .unknown = trimmed } };
+        return .{ .command = .{ .attach = .{ .kind = if (std.mem.eql(u8, cmd, "/image")) .image else .audio, .path = path } } };
+    }
     if (std.mem.eql(u8, cmd, "/set")) {
         const param = it.next() orelse return .{ .command = .{ .unknown = trimmed } };
         const value = it.next() orelse return .{ .command = .{ .unknown = trimmed } };
@@ -122,7 +189,11 @@ fn classifyReplLine(line: []const u8) ReplLine {
 }
 
 fn applySet(params: *ChatParams, param: []const u8, value: []const u8) !void {
-    if (std.mem.eql(u8, param, "temperature")) {
+    if (std.mem.eql(u8, param, "reasoning-effort") or std.mem.eql(u8, param, "reasoning_effort")) {
+        const level = try ChatEffort.parse(value);
+        try level.validate(params.effort_model);
+        params.reasoning_effort = level;
+    } else if (std.mem.eql(u8, param, "temperature")) {
         const parsed = try std.fmt.parseFloat(f32, value);
         if (!std.math.isFinite(parsed) or parsed < 0 or parsed > 2) return error.InvalidParamValue;
         params.temperature = parsed;
@@ -191,9 +262,41 @@ const ChatHistory = struct {
         try self.messages.append(self.arena.allocator(), .{ .role = "user", .content = owned });
     }
 
-    fn appendAssistant(self: *ChatHistory, text: []const u8) !void {
+    /// A user message with media, kept in the order the user wrote it.
+    fn appendUserMedia(self: *ChatHistory, text: []const u8, parts: []const chat_media.Part, attachments: []const chat_media.Attachment) !void {
+        const a = self.arena.allocator();
+        var images: std.ArrayListUnmanaged([]const u8) = .empty;
+        var clips: std.ArrayListUnmanaged([]const u8) = .empty;
+        const ordered = try a.alloc(generation.Message.ContentPart, parts.len);
+        for (parts, ordered) |part, *out| out.* = switch (part) {
+            .text => |segment| .{ .text = try a.dupe(u8, segment) },
+            .media => |index| switch (attachments[index].kind) {
+                .image => image: {
+                    try images.append(a, try a.dupe(u8, attachments[index].bytes));
+                    break :image .{ .image = images.items.len - 1 };
+                },
+                .audio => audio: {
+                    try clips.append(a, try a.dupe(u8, attachments[index].bytes));
+                    break :audio .{ .audio = clips.items.len - 1 };
+                },
+            },
+        };
+        try self.messages.append(a, .{
+            .role = "user",
+            .content = try a.dupe(u8, text),
+            .image_bytes = if (images.items.len != 0) images.items else null,
+            .audio_bytes = if (clips.items.len != 0) clips.items else null,
+            .content_parts = ordered,
+        });
+    }
+
+    fn appendAssistant(self: *ChatHistory, text: []const u8, reasoning: ?[]const u8) !void {
         const owned = try self.arena.allocator().dupe(u8, text);
-        try self.messages.append(self.arena.allocator(), .{ .role = "assistant", .content = owned });
+        try self.messages.append(self.arena.allocator(), .{
+            .role = "assistant",
+            .content = owned,
+            .reasoning_content = if (reasoning) |value| try self.arena.allocator().dupe(u8, value) else null,
+        });
     }
 
     /// Drop the most recent message (used to roll back a user turn whose
@@ -248,8 +351,21 @@ const ChatHistory = struct {
             try retained.append(replacement_allocator, .{ .role = "system", .content = sys });
         }
         for (self.messages.items[retained_start..]) |msg| {
-            const content = try replacement_allocator.dupe(u8, msg.content);
-            try retained.append(replacement_allocator, .{ .role = msg.role, .content = content });
+            try retained.append(replacement_allocator, .{
+                .role = msg.role,
+                .content = try replacement_allocator.dupe(u8, msg.content),
+                .reasoning_content = if (msg.reasoning_content) |thought| try replacement_allocator.dupe(u8, thought) else null,
+                .image_bytes = try dupeMedia(replacement_allocator, msg.image_bytes),
+                .audio_bytes = try dupeMedia(replacement_allocator, msg.audio_bytes),
+                .content_parts = if (msg.content_parts) |parts| parts: {
+                    const copied = try replacement_allocator.alloc(generation.Message.ContentPart, parts.len);
+                    for (parts, copied) |part, *out| out.* = switch (part) {
+                        .text => |segment| .{ .text = try replacement_allocator.dupe(u8, segment) },
+                        else => part,
+                    };
+                    break :parts copied;
+                } else null,
+            });
         }
 
         self.arena.deinit();
@@ -259,6 +375,62 @@ const ChatHistory = struct {
         self.start = self.system_count;
     }
 };
+
+fn dupeMedia(allocator: std.mem.Allocator, items: ?[]const []const u8) !?[]const []const u8 {
+    const list = items orelse return null;
+    const copied = try allocator.alloc([]const u8, list.len);
+    for (list, copied) |bytes, *out| out.* = try allocator.dupe(u8, bytes);
+    return copied;
+}
+
+/// Media attached with `/image`, `/audio` or a startup flag, waiting for the
+/// next message.
+const PendingMedia = struct {
+    arena: std.heap.ArenaAllocator,
+    items: std.ArrayListUnmanaged(chat_media.Attachment) = .empty,
+
+    fn init(allocator: std.mem.Allocator) PendingMedia {
+        return .{ .arena = std.heap.ArenaAllocator.init(allocator) };
+    }
+
+    fn deinit(self: *PendingMedia) void {
+        self.arena.deinit();
+    }
+
+    fn clear(self: *PendingMedia) void {
+        self.items = .empty;
+        _ = self.arena.reset(.retain_capacity);
+    }
+
+    fn add(self: *PendingMedia, path: []const u8, kind: chat_media.Kind, support: ?chat_media.Support) !void {
+        const a = self.arena.allocator();
+        const attachment = try chat_media.load(a, path, kind, chat_media.Resolver.disk(), support);
+        try self.items.append(a, attachment);
+        echoAttachment(attachment);
+    }
+};
+
+fn echoAttachment(attachment: chat_media.Attachment) void {
+    switch (attachment.kind) {
+        .image => if (@import("pipelines/image.zig").inspectEncodedForInference(attachment.bytes, null)) |info| {
+            print("attached {s} ({d}x{d})\n", .{ attachment.name, info.width, info.height });
+        } else |_| {
+            print("attached {s} (image, {d} KB)\n", .{ attachment.name, attachment.bytes.len / 1024 });
+        },
+        .audio => print("attached {s} (audio, {d} KB)\n", .{ attachment.name, attachment.bytes.len / 1024 }),
+    }
+}
+
+fn printMediaRefusal(err: anyerror) bool {
+    switch (err) {
+        error.UnsupportedImageInput => print("this model has no image encoder; nothing was sent\n", .{}),
+        error.UnsupportedAudioInput => print("this model has no audio encoder; nothing was sent\n", .{}),
+        error.FileNotFound => print("no such media file\n", .{}),
+        error.UnexpectedMediaKind => print("that file is not the kind of media the command attaches (images: png jpg jpeg webp gif; audio: wav mp3 m4a)\n", .{}),
+        else => return false,
+    }
+    return true;
+}
 
 /// Set from the SIGINT handler; polled by the token callback so Ctrl-C stops
 /// the in-flight generation instead of killing the REPL. A second Ctrl-C
@@ -339,38 +511,17 @@ fn resolveModelDir(allocator: std.mem.Allocator, io: std.Io, opts: Options) ![]c
     };
 
     const models_dir = opts.models_dir orelse defaultModelsDir(allocator);
-    const dest = try registry_mod.modelInstallDirAlloc(allocator, models_dir, ref);
-    errdefer allocator.free(dest);
-
-    const dir_exists = if (std.Io.Dir.cwd().access(io, dest, .{})) |_| true else |_| false;
-    const installed = switch (registry_mod.download.managedDownloadState(allocator, io, dest)) {
-        .complete => if (std.mem.eql(u8, ref.variant, "auto"))
-            true
-        else if (registry_mod.download.managedDownloadMatchesSource(
-            allocator,
-            io,
-            dest,
-            ref.owner,
-            ref.name,
-            ref.variant,
-        ))
-            true
-        else
-            return error.ManagedModelIdentityMismatch,
-        // Directories not created by `pull` (hand-placed models) have no
-        // receipt; trust them when they exist.
-        .unmanaged => dir_exists,
-        .incomplete => false,
-    };
-    if (!installed) {
-        const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
-        print("pulling {s}...\n", .{ref_str});
-        var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
-        defer reg.deinit();
-        try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
-        print("pull complete.\n", .{});
-    }
-    return dest;
+    // An installation of exactly this reference, in the repository container
+    // or at its pre-container location. Hand-placed directories at the
+    // install location are trusted as before.
+    if (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) |installed| return installed;
+    const token = opts.hf_token orelse platform.env.getenv("HF_TOKEN");
+    print("pulling {s}...\n", .{ref_str});
+    var reg = registry_mod.ModelRegistry.init(allocator, models_dir);
+    defer reg.deinit();
+    try reg.pull(io, ref_str, .{ .token = token }, null, null, .auto);
+    print("pull complete.\n", .{});
+    return (try registry_mod.installedModelDirAlloc(allocator, io, models_dir, ref)) orelse error.ModelNotFound;
 }
 
 pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
@@ -413,6 +564,7 @@ const LocalChatSession = struct {
     effective_max_context: usize,
     print_timing: bool,
     ansi: bool,
+    media: chat_media.Support = .{},
 
     fn promptBudget(self: *const LocalChatSession, params: ChatParams) usize {
         const reserved = @as(usize, @intCast(@max(params.max_tokens, 1))) + context_slack_tokens;
@@ -468,6 +620,7 @@ const LocalChatSession = struct {
     }
 
     fn runTurn(self: *LocalChatSession, history: *ChatHistory, params: ChatParams) !void {
+        if (params.reasoning_effort != null) return error.UnsupportedReasoningEffort;
         var turn_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer turn_arena.deinit();
         const turn_allocator = turn_arena.allocator();
@@ -514,24 +667,11 @@ const LocalChatSession = struct {
             .repetition_penalty = params.repetition_penalty,
         };
 
-        const turn_started_at = std.Io.Timestamp.now(self.io, .awake);
-        var result = try pipeline.generateStreaming(messages, config, @ptrCast(&printer), StreamPrinter.onToken);
-        defer result.deinit();
-        const turn_finished_at = std.Io.Timestamp.now(self.io, .awake);
-        if (!printer.wrote_text and result.text.len > 0) {
-            print("{s}", .{result.text});
-        }
-        if (!printer.wrote_text and result.text.len == 0 and result.tokens_used > 0) {
-            printDim(self.ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
-        }
-        print("\n", .{});
+        try streamLocalTurn(self.io, self.ansi, history, &printer, &pipeline, messages, config);
+    }
 
-        const interrupted = chat_interrupt.load(.acquire);
-        const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;
-        printTurnFooter(self.ansi, &result, ttft_ms, durationMillis(turn_started_at, turn_finished_at), interrupted);
-        chat_interrupt.store(false, .release);
-
-        try history.appendAssistant(result.text);
+    fn mediaSupport(self: *LocalChatSession) ?chat_media.Support {
+        return self.media;
     }
 
     fn showInfo(self: *LocalChatSession, params: ChatParams) void {
@@ -553,6 +693,115 @@ const LocalChatSession = struct {
         print("prompt cache: unavailable in streaming chat\n", .{});
     }
 };
+
+fn streamLocalTurn(io: std.Io, ansi: bool, history: *ChatHistory, printer: *StreamPrinter, pipeline: anytype, messages: []const generation.Message, config: generation.GenerationConfig) !void {
+    const turn_started_at = std.Io.Timestamp.now(io, .awake);
+    var result = pipeline.generateStreaming(messages, config, @ptrCast(printer), StreamPrinter.onToken) catch |err| {
+        if (err == error.Cancelled and chat_interrupt.load(.acquire)) return error.ChatInterrupted;
+        return err;
+    };
+    defer result.deinit();
+    const turn_finished_at = std.Io.Timestamp.now(io, .awake);
+    if (!printer.wrote_text and result.text.len > 0) {
+        print("{s}", .{result.text});
+    }
+    if (!printer.wrote_text and result.text.len == 0 and result.tokens_used > 0) {
+        printDim(ansi, "(the model produced {d} private thought-channel tokens and no public reply)", .{result.tokens_used});
+    }
+    print("\n", .{});
+    // `ANTFLY_QWEN4_OPS_DUMP_IDS=1`: print the exact greedy token ids this
+    // turn produced, so `qwen4-ops`'s ids can be diffed against the
+    // hand-built session's instead of comparing decoded text (which hides a
+    // divergence that still decodes to the same bytes, or masks one that
+    // doesn't).
+    if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_OPS_DUMP_IDS")) {
+        if (result.token_ids) |ids| {
+            print("[ids]", .{});
+            for (ids) |id| print(" {d}", .{id});
+            print("\n", .{});
+        }
+    }
+
+    const interrupted = chat_interrupt.load(.acquire);
+    const ttft_ms: ?u64 = if (printer.first_token_at) |at| durationMillis(turn_started_at, at) else null;
+    printTurnFooter(ansi, &result, ttft_ms, durationMillis(turn_started_at, turn_finished_at), interrupted);
+    chat_interrupt.store(false, .release);
+
+    try history.appendAssistant(result.text, result.reasoning_text);
+}
+
+fn runResidentChat(comptime Pipeline: type, allocator: std.mem.Allocator, io: std.Io, opts: Options, model: *model_manager_mod.LoadedModel, resident: anytype, context_limit: usize) !void {
+    const is_qwen4 = Pipeline == Qwen4.Pipeline;
+    if (!is_qwen4 and opts.cache_dtype != null) return error.UnsupportedCacheDType;
+    const Runner = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        model: *model_manager_mod.LoadedModel,
+        resident: @TypeOf(resident),
+        max_context: usize,
+
+        fn runTurn(self: *@This(), history: *ChatHistory, params: ChatParams) !void {
+            const output: usize = @intCast(params.max_tokens);
+            if (output > self.max_context) return error.InferenceInputTokensExceeded;
+            const config: generation.GenerationConfig = .{
+                .max_tokens = params.max_tokens,
+                .temperature = params.temperature,
+                .repetition_penalty = params.repetition_penalty,
+                .top_k = params.top_k,
+                .top_p = params.top_p,
+                .cache_dtype = params.cache_dtype,
+                .reasoning_effort = if (params.reasoning_effort) |level| level.wire() else null,
+            };
+            var messages = std.ArrayListUnmanaged(generation.Message).empty;
+            defer messages.deinit(self.allocator);
+            var pipeline = while (true) {
+                try history.collectVisible(self.allocator, &messages);
+                break Pipeline.init(self.allocator, self.resident, self.model.session, self.model.getTokenizer(), .{}, messages.items, config, self.max_context - output + 1) catch |err| {
+                    if (err != error.InferenceInputTokensExceeded) return err;
+                    const drop = history.nextTrimDrop() orelse return err;
+                    try history.trimOldest(drop);
+                    continue;
+                };
+            };
+            defer pipeline.deinit();
+            var printer = StreamPrinter{ .io = self.io };
+            pipeline.continue_ctx = @ptrCast(&printer);
+            pipeline.continue_fn = StreamPrinter.shouldContinue;
+            try streamLocalTurn(self.io, supportsAnsi(self.io), history, &printer, &pipeline, messages.items, config);
+        }
+
+        /// Inkling 2 has a vision encoder; Qwen4 here is text only.
+        fn mediaSupport(_: *@This()) ?chat_media.Support {
+            return if (is_qwen4) .{} else .{ .image = true };
+        }
+
+        fn showInfo(self: *@This(), params: ChatParams) void {
+            const default_effort = ChatEffort{ .name = if (is_qwen4) "off" else "none" };
+            print("{s} {s}, context {d}", .{
+                if (is_qwen4) "Qwen4" else "Inkling 2 Mini",
+                if (self.model.session.backend() == .cuda) "CUDA" else "Metal",
+                self.max_context,
+            });
+            if (is_qwen4) print(", KV {s}", .{params.cache_dtype orelse "f16"});
+            print(", reasoning effort {f}, max tokens {d}\n", .{ params.reasoning_effort orelse default_effort, params.max_tokens });
+        }
+    };
+    var session = Runner{
+        .allocator = allocator,
+        .io = io,
+        .model = model,
+        .resident = resident,
+        .max_context = @min(if (opts.max_context != 0) opts.max_context else if (is_qwen4) hard_max_context else default_max_context, context_limit),
+    };
+    var history = try ChatHistory.init(allocator, opts.system);
+    defer history.deinit();
+    var params = ChatParams.fromOptions(opts, 0);
+    params.effort_model = if (is_qwen4) .qwen4 else .inkling2;
+    if (params.reasoning_effort) |level| try level.validate(params.effort_model);
+    installSigintHandler();
+    session.showInfo(params);
+    return runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
+}
 
 const StreamPrinter = struct {
     io: std.Io,
@@ -592,7 +841,10 @@ fn printTurnFooter(
     total_ms: u64,
     interrupted: bool,
 ) void {
-    const decode_ms = if (result.timing_ms) |timing| timing.decode else total_ms;
+    // Resident sessions (Qwen4, Inkling 2) report no stage timing. Without
+    // it the decode span is the turn after the first token, not the whole
+    // turn, which would count prefill as decode time.
+    const decode_ms = if (result.timing_ms) |timing| timing.decode else if (ttft_ms) |ttft| total_ms -| ttft else total_ms;
     const reason = if (interrupted) "interrupted" else result.finish_reason;
     if (ttft_ms) |ttft| {
         printDim(ansi, "({d} tok \u{b7} {d:.1} tok/s \u{b7} ttft {d}ms \u{b7} {d} prompt / {d} cached \u{b7} {s})\n", .{
@@ -619,8 +871,14 @@ fn printReplHelp() void {
         \\slash commands:
         \\  /bye, /exit, /quit      leave the chat
         \\  /clear                  reset conversation history
-        \\  /set <param> <value>    temperature, top-p, top-k, max-tokens, repetition-penalty
+        \\  /set <param> <value>    temperature, top-p, top-k, max-tokens, repetition-penalty, reasoning-effort
         \\  /show                   model, parameter, and prompt-cache info
+        \\  /image <path>           attach an image to your next message
+        \\  /audio <path>           attach an audio clip to your next message
+        \\
+        \\media: a path to an existing image (png jpg jpeg webp gif) or audio clip
+        \\(wav mp3 m4a) inside a message is sent in its place; quoted, escaped
+        \\(My\ Shots) and ~ paths work. Start a token with \ to keep it as text.
         \\  /help                   this list
         \\  """                     begin/end multi-line input
         \\
@@ -632,6 +890,9 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     defer allocator.free(model_dir);
 
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
+    // The chat process owns its native calls (the Gemma 4 A4B runtime).
+    session_manager.native_call_policy = .in_process;
+    session_manager.process_termination_available = false;
     native_backend_choice.configureSessionPreference(&session_manager, opts.backend);
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
@@ -641,6 +902,20 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     const model = try model_manager.loadFromDir(model_dir);
     const load_finished_at = std.Io.Timestamp.now(io, .awake);
 
+    if (comptime build_options.enable_cuda) {
+        if (Qwen4.Runtime.fromSession(model.session)) |resident| {
+            const core = @import("architectures/qwen4_graph.zig");
+            const limit: usize = if (std.mem.eql(u8, opts.cache_dtype orelse "", "fp8")) core.fp8_max_ctx else core.max_ctx;
+            return runResidentChat(Qwen4.Pipeline, allocator, io, opts, model, resident, limit);
+        }
+        if (InklingCuda.Runtime.fromSession(model.session)) |resident|
+            return runResidentChat(InklingCuda.Pipeline, allocator, io, opts, model, resident, resident.model.text.model_max_length);
+    }
+    if (comptime build_options.enable_metal) {
+        if (InklingMetal.Runtime.fromSession(model.session)) |resident|
+            return runResidentChat(InklingMetal.ServingPipeline, allocator, io, opts, model, resident, resident.model.text.model_max_length);
+    }
+    if (opts.cache_dtype != null) return error.UnsupportedCacheDType;
     const gpt_config = session_factory.getGptConfig(model.session) orelse {
         print("{s} is not a generative model\n", .{model_dir});
         return error.InvalidModelForGeneration;
@@ -677,8 +952,7 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
     );
 
     const budget_class: runtime.tier.memory.BackendClass = if (backend_kind != .native) .gpu else .cpu;
-    var budget_limits = runtime.tier.memory.defaultLimitsForBackend(budget_class);
-    budget_limits = session_factory.widenBudgetLimitsForSession(model.session, budget_limits);
+    const budget_limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, runtime.tier.memory.defaultLimitsForBackend(budget_class), .{});
     var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
     run_budget.reserveEstimate(try runtime.tier.memory.estimateGptGeneration(
         backend_kind,
@@ -743,14 +1017,30 @@ fn runLocalChat(allocator: std.mem.Allocator, io: std.Io, opts: Options) !void {
         .effective_max_context = effective_max_context,
         .print_timing = opts.print_timing,
         .ansi = ansi,
+        .media = localMediaSupport(allocator, model, gpt_config),
     };
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts);
+    var params = ChatParams.fromOptions(opts, 0.7);
 
     installSigintHandler();
-    try runRepl(allocator, io, &history, &params, &session);
+    try runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
+}
+
+/// What a generation model's projector (or built-in vision config) takes.
+fn localMediaSupport(allocator: std.mem.Allocator, model: *model_manager_mod.LoadedModel, config: gpt_mod.Config) chat_media.Support {
+    const projector = @import("architectures/projector_format.zig");
+    if (model.manifest.gguf_projector_path) |path| {
+        const kind = projector.detectPath(allocator, path) catch return .{ .image = config.isMultimodal() };
+        return switch (kind) {
+            .clip_gemma4_image_audio => .{ .image = true, .audio = true },
+            .clip_gemma4_audio => .{ .audio = true },
+            .unknown => .{ .image = config.isMultimodal() },
+            else => .{ .image = true },
+        };
+    }
+    return .{ .image = config.isMultimodal() };
 }
 
 fn supportsAnsi(io: std.Io) bool {
@@ -765,7 +1055,14 @@ fn runRepl(
     history: *ChatHistory,
     params: *ChatParams,
     runner: anytype,
+    startup: []const StartupMedia,
 ) !void {
+    var pending = PendingMedia.init(allocator);
+    defer pending.deinit();
+    for (startup) |media| pending.add(media.path, media.kind, runner.mediaSupport()) catch |err| {
+        if (!printMediaRefusal(err)) print("cannot attach {s}: {s}\n", .{ media.path, @errorName(err) });
+        return err;
+    };
     var stdin_buf: [64 * 1024]u8 = undefined;
     // readerStreaming: piped stdin stats as size 0, so the positional
     // File.reader would report EOF immediately (scripted use, smoke tests).
@@ -790,7 +1087,7 @@ fn runRepl(
             if (std.mem.eql(u8, trimmed, "\"\"\"")) {
                 const message = std.mem.trim(u8, buf.items, " \t\r\n");
                 if (message.len > 0) {
-                    try submitMessage(history, params.*, runner, message);
+                    try submitMessage(history, params.*, runner, message, &pending);
                 }
                 buf.deinit(allocator);
                 multiline = null;
@@ -806,18 +1103,22 @@ fn runRepl(
             .multiline_toggle => {
                 multiline = .empty;
             },
-            .message => |text| try submitMessage(history, params.*, runner, text),
+            .message => |text| try submitMessage(history, params.*, runner, text, &pending),
             .command => |cmd| switch (cmd) {
                 .bye => break,
                 .clear => {
                     try history.clear();
+                    pending.clear();
                     print("conversation cleared\n", .{});
+                },
+                .attach => |media| pending.add(media.path, media.kind, runner.mediaSupport()) catch |err| {
+                    if (!printMediaRefusal(err)) print("cannot attach {s}: {s}\n", .{ media.path, @errorName(err) });
                 },
                 .show => runner.showInfo(params.*),
                 .help => printReplHelp(),
                 .set => |set| {
                     applySet(params, set.param, set.value) catch {
-                        print("usage: /set <temperature|top-p|top-k|max-tokens|repetition-penalty> <value>\n", .{});
+                        print("usage: /set <temperature|top-p|top-k|max-tokens|repetition-penalty|reasoning-effort> <value>\n", .{});
                         continue;
                     };
                     print("{s} = {s}\n", .{ set.param, set.value });
@@ -830,8 +1131,32 @@ fn runRepl(
     }
 }
 
-fn submitMessage(history: *ChatHistory, params: ChatParams, runner: anytype, text: []const u8) !void {
-    try history.appendUser(text);
+fn submitMessage(history: *ChatHistory, params: ChatParams, runner: anytype, text: []const u8, pending: *PendingMedia) !void {
+    var scratch = std.heap.ArenaAllocator.init(history.arena.child_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const parsed = chat_media.parse(a, text, chat_media.Resolver.disk(), runner.mediaSupport()) catch |err| {
+        if (printMediaRefusal(err)) return;
+        return err;
+    };
+    if (pending.items.items.len == 0 and parsed.attachments.len == 0) {
+        try history.appendUser(text);
+    } else {
+        // Attached media goes first, then the message in the order written.
+        const offset = pending.items.items.len;
+        const attachments = try a.alloc(chat_media.Attachment, offset + parsed.attachments.len);
+        @memcpy(attachments[0..offset], pending.items.items);
+        @memcpy(attachments[offset..], parsed.attachments);
+        const parts = try a.alloc(chat_media.Part, offset + parsed.parts.len);
+        for (parts[0..offset], 0..) |*part, index| part.* = .{ .media = index };
+        for (parsed.parts, parts[offset..]) |part, *out| out.* = switch (part) {
+            .text => part,
+            .media => |index| .{ .media = index + offset },
+        };
+        for (parsed.attachments) |attachment| echoAttachment(attachment);
+        try history.appendUserMedia(parsed.text, parts, attachments);
+        pending.clear();
+    }
     runner.runTurn(history, params) catch |err| {
         history.popLast();
         if (err == error.ChatInterrupted) {
@@ -883,7 +1208,7 @@ const ServerChatSession = struct {
     /// token, with fixed room for chat-template role markers per message.
     fn estimatedPromptTokenUpperBound(messages: []const generation.Message) usize {
         var total: usize = 32;
-        for (messages) |msg| total +|= msg.content.len +| 16;
+        for (messages) |msg| total +|= msg.textBytes() +| 16;
         return total;
     }
 
@@ -932,17 +1257,21 @@ const ServerChatSession = struct {
                 .user;
             messages[i] = .{
                 .role = role,
-                .content = .{ .string = msg.content },
+                .content = if (msg.content_parts) |parts| try serverContentParts(turn_allocator, msg, parts) else .{ .string = msg.content },
+                .reasoning_content = msg.reasoning_content,
             };
         }
 
         const request = makeServerGenerateRequest(self.model_name, messages, params, self.backend);
         const body = try httpx.json.Json.stringify(turn_allocator, request);
 
+        var thought = std.ArrayListUnmanaged(u8).empty;
+        defer thought.deinit(self.allocator);
         var capture = std.ArrayListUnmanaged(u8).empty;
         var stream_writer = native_generate.ServerGenerateSseWriter{
             .allocator = self.allocator,
             .capture = &capture,
+            .reasoning_capture = &thought,
         };
         defer capture.deinit(self.allocator);
         defer stream_writer.deinit();
@@ -956,7 +1285,7 @@ const ServerChatSession = struct {
             printDim(self.ansi, "({d}ms \u{b7} interrupted)\n", .{durationMillis(started_at, finished_at)});
             chat_interrupt.store(false, .release);
             if (capture.items.len == 0) return error.ChatInterrupted;
-            try history.appendAssistant(capture.items);
+            try history.appendAssistant(capture.items, if (thought.items.len == 0) null else thought.items);
             return;
         };
         defer resp.deinit();
@@ -978,10 +1307,16 @@ const ServerChatSession = struct {
         const finish_reason = if (stream_writer.finish_reason) |reason| @tagName(reason) else "unknown";
         printDim(self.ansi, "({d}ms \u{b7} {s})\n", .{ durationMillis(started_at, finished_at), finish_reason });
 
-        try history.appendAssistant(capture.items);
+        try history.appendAssistant(capture.items, if (thought.items.len == 0) null else thought.items);
+    }
+
+    /// The server checks media against the model it loads.
+    fn mediaSupport(_: *ServerChatSession) ?chat_media.Support {
+        return null;
     }
 
     fn showInfo(self: *ServerChatSession, params: ChatParams) void {
+        if (params.reasoning_effort) |level| print("reasoning effort: {f}\n", .{level});
         print("server: {s}\n", .{self.url});
         print("model: {s}\n", .{self.model_name});
         print("backend: {s}  context: {d}\n", .{
@@ -997,6 +1332,34 @@ const ServerChatSession = struct {
         });
     }
 };
+
+/// A message with media as ordered `text` and `media` parts.
+fn serverContentParts(allocator: std.mem.Allocator, msg: generation.Message, parts: []const generation.Message.ContentPart) !std.json.Value {
+    var array = std.json.Array.init(allocator);
+    for (parts) |part| {
+        var object: std.json.ObjectMap = .empty;
+        switch (part) {
+            .text => |text| {
+                try object.put(allocator, "type", .{ .string = "text" });
+                try object.put(allocator, "text", .{ .string = text });
+            },
+            .image, .audio => {
+                const kind: chat_media.Kind = if (part == .image) .image else .audio;
+                const list = (if (kind == .image) msg.image_bytes else msg.audio_bytes) orelse return error.InvalidMessageMedia;
+                const index = if (part == .image) part.image else part.audio;
+                if (index >= list.len) return error.InvalidMessageMedia;
+                const bytes = list[index];
+                const encoded = try allocator.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+                _ = std.base64.standard.Encoder.encode(encoded, bytes);
+                try object.put(allocator, "type", .{ .string = "media" });
+                try object.put(allocator, "data", .{ .string = encoded });
+                try object.put(allocator, "mime_type", .{ .string = chat_media.sniffMime(bytes, kind) });
+            },
+        }
+        try array.append(.{ .object = object });
+    }
+    return .{ .array = array };
+}
 
 fn serverBackendOverride(choice: native_backend_choice.Choice) ?api.ModelBackend {
     return switch (choice) {
@@ -1023,6 +1386,8 @@ fn makeServerGenerateRequest(
         .top_k = params.top_k,
         .repetition_penalty = params.repetition_penalty,
         .backend = serverBackendOverride(backend),
+        .cache_dtype = params.cache_dtype,
+        .reasoning_effort = if (params.reasoning_effort) |level| level.wire() else null,
         .stream = true,
     };
 }
@@ -1056,11 +1421,11 @@ fn runServerChat(allocator: std.mem.Allocator, io: std.Io, opts: Options, server
 
     var history = try ChatHistory.init(allocator, opts.system);
     defer history.deinit();
-    var params = ChatParams.fromOptions(opts);
+    var params = ChatParams.fromOptions(opts, if (opts.reasoning_effort != null or opts.cache_dtype != null) 0 else 0.7);
 
     print("chatting with {s} via {s}. Type /help for commands, /bye to exit.\n", .{ model_name, server_url });
     installSigintHandler();
-    try runRepl(allocator, io, &history, &params, &session);
+    try runRepl(allocator, io, &history, &params, &session, opts.startupMedia());
 }
 
 fn parseArgs(args: []const []const u8) !Options {
@@ -1086,16 +1451,25 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokens;
             opts.max_tokens = try std.fmt.parseInt(i32, args[i], 10);
             if (opts.max_tokens < 1) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
+            i += 1;
+            if (i >= args.len or !(std.mem.eql(u8, args[i], "fp8") or std.mem.eql(u8, args[i], "f16"))) return error.InvalidArguments;
+            opts.cache_dtype = args[i];
         } else if (std.mem.eql(u8, arg, "--max-context")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
             opts.max_context = try std.fmt.parseInt(usize, args[i], 10);
             if (opts.max_context < 256 or opts.max_context > hard_max_context) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--reasoning-effort")) {
+            i += 1;
+            if (i >= args.len) return error.InvalidArguments;
+            opts.reasoning_effort = ChatEffort.parse(args[i]) catch return error.InvalidArguments;
         } else if (std.mem.eql(u8, arg, "--temperature")) {
             i += 1;
             if (i >= args.len) return error.MissingTemperature;
-            opts.temperature = try std.fmt.parseFloat(f32, args[i]);
-            if (!std.math.isFinite(opts.temperature) or opts.temperature < 0 or opts.temperature > 2) return error.InvalidArguments;
+            const temperature = try std.fmt.parseFloat(f32, args[i]);
+            if (!std.math.isFinite(temperature) or temperature < 0 or temperature > 2) return error.InvalidArguments;
+            opts.temperature = temperature;
         } else if (std.mem.eql(u8, arg, "--top-p")) {
             i += 1;
             if (i >= args.len) return error.MissingTopP;
@@ -1133,6 +1507,11 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.prompt_cache = false;
         } else if (std.mem.eql(u8, arg, "--print-timing")) {
             opts.print_timing = true;
+        } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio")) {
+            i += 1;
+            if (i >= args.len or opts.startup_media_len >= max_startup_media) return error.InvalidArguments;
+            opts.startup_media[opts.startup_media_len] = .{ .kind = if (std.mem.eql(u8, arg, "--image")) .image else .audio, .path = args[i] };
+            opts.startup_media_len += 1;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             printUsage();
             return error.HelpRequested;
@@ -1158,7 +1537,10 @@ fn printUsage() void {
         \\  --max-tokens <n>          per-turn response limit (default: 512)
         \\  --max-context <n>         context window budget in tokens
         \\                            (default: min(model context, 8192))
-        \\  --temperature <float>     sampling temperature (default: 0.7; 0 = greedy)
+        \\  --cache-dtype <f16|fp8>    Qwen4 CUDA KV storage (default f16)
+        \\  --reasoning-effort <level>  Qwen4: off, low, high, xhigh
+        \\                            Inkling 2: none, minimal, low, medium, high, xhigh, max or 0..0.99
+        \\  --temperature <float>     sampling temperature (local Qwen4/Inkling, explicit effort or cache dtype: 0; otherwise 0.7)
         \\  --top-p <float>           nucleus sampling (default: 0.95)
         \\  --top-k <n>               top-k sampling (default: 64)
         \\  --repetition-penalty <f>  repetition penalty (default: 1.0)
@@ -1209,6 +1591,17 @@ test "applySet validates parameters and values" {
     };
     try applySet(&params, "temperature", "0.2");
     try std.testing.expectApproxEqAbs(@as(f32, 0.2), params.temperature, 0.0001);
+    try applySet(&params, "reasoning-effort", "low");
+    try std.testing.expectEqualStrings("low", params.reasoning_effort.?.name);
+    params.effort_model = .qwen4;
+    try std.testing.expectError(error.InvalidQwen4Effort, applySet(&params, "reasoning-effort", "medium"));
+    params.effort_model = .inkling2;
+    try applySet(&params, "reasoning-effort", "medium");
+    try std.testing.expectEqualStrings("medium", params.reasoning_effort.?.wire().string);
+    try applySet(&params, "reasoning-effort", "0.35");
+    try std.testing.expectEqual(@as(f64, 0.35), params.reasoning_effort.?.wire().float);
+    try std.testing.expectError(error.InvalidParamValue, applySet(&params, "reasoning-effort", "1"));
+    try std.testing.expectError(error.InvalidInkling2Effort, applySet(&params, "reasoning-effort", "off"));
     try applySet(&params, "top-p", "0.9");
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), params.top_p, 0.0001);
     try applySet(&params, "top_k", "40");
@@ -1233,7 +1626,7 @@ test "ChatHistory keeps the system message across clear and trims in pairs" {
 
     try std.testing.expectEqual(@as(usize, 1), history.messages.items.len);
     try history.appendUser("first question");
-    try history.appendAssistant("first answer");
+    try history.appendAssistant("first answer", null);
     try history.appendUser("second question");
     try std.testing.expectEqual(@as(usize, 4), history.messages.items.len);
     try std.testing.expectEqual(@as(usize, 4), history.visibleCount());
@@ -1262,6 +1655,18 @@ test "ChatHistory keeps the system message across clear and trims in pairs" {
     try std.testing.expectEqual(@as(usize, 1), history.start);
 }
 
+test "ChatHistory preserves retained reasoning when trimming older turns" {
+    var history = try ChatHistory.init(std.testing.allocator, null);
+    defer history.deinit();
+    try history.appendUser("first");
+    try history.appendAssistant("one", "first thought");
+    try history.appendUser("second");
+    try history.appendAssistant("two", "second thought");
+    try history.appendUser("third");
+    try history.trimOldest(history.nextTrimDrop().?);
+    try std.testing.expectEqualStrings("second thought", history.messages.items[1].reasoning_content.?);
+}
+
 test "ChatHistory without system prompt trims single leading messages" {
     var history = try ChatHistory.init(std.testing.allocator, null);
     defer history.deinit();
@@ -1270,7 +1675,7 @@ test "ChatHistory without system prompt trims single leading messages" {
     try history.appendUser("only question");
     try std.testing.expect(history.nextTrimDrop() == null);
 
-    try history.appendAssistant("answer");
+    try history.appendAssistant("answer", null);
     try history.appendUser("follow-up");
     try std.testing.expectEqual(@as(usize, 2), history.nextTrimDrop().?);
 }
@@ -1290,7 +1695,7 @@ test "parseArgs parses model, flags, and rejects unknown options" {
     });
     try std.testing.expectEqualStrings("gemma4-e2b", opts.model);
     try std.testing.expectEqual(@as(i32, 128), opts.max_tokens);
-    try std.testing.expectApproxEqAbs(@as(f32, 0), opts.temperature, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), opts.temperature.?, 0.0001);
     try std.testing.expectEqualStrings("be brief", opts.system.?);
     try std.testing.expect(opts.prompt_cache);
     try std.testing.expectEqualStrings("http://127.0.0.1:8090", opts.server_url.?);
@@ -1301,6 +1706,9 @@ test "parseArgs parses model, flags, and rejects unknown options" {
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-p", "inf" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--top-k", "-1" }));
     try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "gemma4-e2b", "--repetition-penalty", "nan" }));
+    const fp8 = try parseArgs(&.{ "qwen/model", "--cache-dtype", "fp8" });
+    try std.testing.expectEqualStrings("fp8", fp8.cache_dtype.?);
+    try std.testing.expectError(error.InvalidArguments, parseArgs(&.{ "qwen/model", "--cache-dtype", "bad" }));
     try std.testing.expectError(error.HelpRequested, parseArgs(&.{"--help"}));
 }
 
@@ -1342,6 +1750,18 @@ test "server request carries backend and sampling options" {
     try std.testing.expect(request.prompt_cache_key == null);
     try std.testing.expectEqual(@as(?i64, 37), request.max_tokens);
     try std.testing.expectEqual(@as(?i64, 12), request.top_k);
+}
+
+test "chat forwards Qwen4 cache precision with named effort and Inkling numeric effort" {
+    const qwen = try parseArgs(&.{ "qwen/model", "--cache-dtype", "fp8", "--reasoning-effort", "high" });
+    const qwen_request = makeServerGenerateRequest(qwen.model, &.{}, ChatParams.fromOptions(qwen, 0), .cuda);
+    try std.testing.expectEqualStrings("fp8", qwen_request.cache_dtype.?);
+    try std.testing.expectEqualStrings("high", qwen_request.reasoning_effort.?.string);
+
+    const inkling = try parseArgs(&.{ "inkling/model", "--reasoning-effort", "0.35" });
+    const inkling_request = makeServerGenerateRequest(inkling.model, &.{}, ChatParams.fromOptions(inkling, 0), .cuda);
+    try std.testing.expect(inkling_request.cache_dtype == null);
+    try std.testing.expectEqual(@as(f64, 0.35), inkling_request.reasoning_effort.?.float);
 }
 
 test "server request cancellation interrupts a blocked response" {
@@ -1405,12 +1825,16 @@ test "runRepl drives a stub runner through commands and messages" {
             const len = @min(last.content.len, self.last_message.len);
             @memcpy(self.last_message[0..len], last.content[0..len]);
             self.last_message_len = len;
-            try history.appendAssistant("ok");
+            try history.appendAssistant("ok", null);
         }
 
         fn showInfo(self: *@This(), params: ChatParams) void {
             _ = params;
             self.shows += 1;
+        }
+
+        fn mediaSupport(_: *@This()) ?chat_media.Support {
+            return null;
         }
     };
 
@@ -1426,8 +1850,10 @@ test "runRepl drives a stub runner through commands and messages" {
         .repetition_penalty = 1.0,
     };
     var runner = StubRunner{};
+    var pending = PendingMedia.init(std.testing.allocator);
+    defer pending.deinit();
 
-    try submitMessage(&history, params, &runner, "hello");
+    try submitMessage(&history, params, &runner, "hello", &pending);
     try std.testing.expectEqual(@as(usize, 1), runner.turns);
     try std.testing.expectEqualStrings("hello", runner.last_message[0..runner.last_message_len]);
     try std.testing.expectEqual(@as(usize, 2), history.messages.items.len);
@@ -1443,4 +1869,41 @@ test "runRepl drives a stub runner through commands and messages" {
 
     try history.clear();
     try std.testing.expectEqual(@as(usize, 0), history.messages.items.len);
+}
+
+test "chat history keeps media parts in order and through trims" {
+    const attachments = [_]chat_media.Attachment{
+        .{ .kind = .image, .bytes = "png-bytes", .name = "a.png", .mime = "image/png" },
+        .{ .kind = .audio, .bytes = "wav-bytes", .name = "b.wav", .mime = "audio/wav" },
+    };
+    const parts = [_]chat_media.Part{ .{ .text = "look at " }, .{ .media = 0 }, .{ .text = " and hear " }, .{ .media = 1 } };
+    var fresh = try ChatHistory.init(std.testing.allocator, null);
+    defer fresh.deinit();
+    try fresh.appendUserMedia("look at  and hear ", &parts, &attachments);
+    try fresh.appendUser("next");
+    try fresh.trimOldest(0 + 1);
+    try fresh.appendUserMedia("look at  and hear ", &parts, &attachments);
+    try fresh.appendAssistant("ok", null);
+    try fresh.trimOldest(1);
+    const retained = fresh.messages.items[fresh.start];
+    try std.testing.expectEqualStrings("look at ", retained.content_parts.?[0].text);
+    try std.testing.expectEqualStrings("png-bytes", retained.image_bytes.?[retained.content_parts.?[1].image]);
+    try std.testing.expectEqualStrings("wav-bytes", retained.audio_bytes.?[retained.content_parts.?[3].audio]);
+}
+
+test "/image and /audio commands carry their path" {
+    switch (classifyReplLine("/image '/Users/me/My Shots/a.png'")) {
+        .command => |cmd| switch (cmd) {
+            .attach => |media| {
+                try std.testing.expectEqual(chat_media.Kind.image, media.kind);
+                try std.testing.expectEqualStrings("'/Users/me/My Shots/a.png'", media.path);
+            },
+            else => return error.TestUnexpectedResult,
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    switch (classifyReplLine("/audio")) {
+        .command => |cmd| try std.testing.expect(cmd == .unknown),
+        else => return error.TestUnexpectedResult,
+    }
 }

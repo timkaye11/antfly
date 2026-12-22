@@ -157,13 +157,13 @@ def main():
             if phase == "physical":
                 path = changed[phase]
                 source = path.read_text()
-                marker = "memo, policy.allow_reuse, policy.identity_spill_bytes) catch"
+                marker = "policy.allow_reuse"
                 if source.count(marker) != 1:
                     raise RuntimeError("physical probe marker changed")
                 path.write_text(
                     source.replace(
                         marker,
-                        "memo, lakeCacheProbeReuse(policy.allow_reuse), policy.identity_spill_bytes) catch",
+                        "lakeCacheProbeReuse(policy.allow_reuse)",
                     )
                     + "\nfn lakeCacheProbeReuse(value: bool) callconv(.c) bool { return value; }\n"
                 )
@@ -185,7 +185,7 @@ def main():
                 path = changed[phase]
                 source = path.read_text()
                 marker = (
-                    'return .of("antfly_lake_execute_v3", Function, Request, Response);'
+                    'return .of("antfly_lake_execute_v4", Function, Request, Response);'
                 )
                 if source.count(marker) != 1:
                     raise RuntimeError("contract probe marker changed")
@@ -193,7 +193,7 @@ def main():
                     source.replace(
                         marker,
                         marker.replace(
-                            "antfly_lake_execute_v3",
+                            "antfly_lake_execute_v4",
                             "antfly_lake_execute_cache_probe_v1",
                         ),
                     )

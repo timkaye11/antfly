@@ -22,6 +22,16 @@ pub fn resolveDocumentTransform(
     existing_json: ?[]const u8,
     transform: types.DocumentTransform,
 ) !?[]u8 {
+    return resolveDocumentTransformWithCancellation(alloc, existing_json, transform, .none);
+}
+
+pub fn resolveDocumentTransformWithCancellation(
+    alloc: Allocator,
+    existing_json: ?[]const u8,
+    transform: types.DocumentTransform,
+    cancellation: @import("antfly_cancellation").CancellationToken,
+) !?[]u8 {
+    try cancellation.check();
     // The mutable tree and operands share one request-budgeted scratch region.
     // Parse the base directly into it instead of cloning a second full DOM.
     // Only the final encoded document escapes this scope.
@@ -39,7 +49,11 @@ pub fn resolveDocumentTransform(
         break :blk parsed;
     } else std.json.Value{ .object = std.json.ObjectMap.empty };
 
-    for (prepared.operations) |*op| try applyPreparedTransformOp(scratch_alloc, &root, op, is_insert);
+    for (prepared.operations) |*op| {
+        try cancellation.check();
+        try applyPreparedTransformOp(scratch_alloc, &root, op, is_insert);
+    }
+    try cancellation.check();
 
     return try std.json.Stringify.valueAlloc(alloc, root, .{});
 }
@@ -345,6 +359,120 @@ pub fn graphProjectionPath(path: []const u8) !?GraphProjectionPath {
         .index_name = parts[1],
         .edge_type = parts[2],
     };
+}
+
+/// DB-owned reserved document fields addressed by transforms with exactly
+/// `<field>.<name>`: explicit vectors (`_embeddings.<index>`) and artifact
+/// seeds (`_artifacts.<name>`, `_chunks.<name>`). They are stripped from the
+/// stored row, so resolving them as ordinary JSON against the stored document
+/// would be meaningless. Only `$set` (write) and `$unset` (delete, the same
+/// as a `null` value in an insert) are defined; every other operator fails
+/// closed, as for `_edges`.
+pub const ReservedProjectionPath = struct {
+    field: Field,
+    name: []const u8,
+
+    pub const Field = enum {
+        embeddings,
+        artifacts,
+        chunks,
+        /// `_seed_conflict` (one segment): the policy for this write's seeds.
+        seed_conflict,
+
+        pub fn jsonName(self: Field) []const u8 {
+            return switch (self) {
+                .embeddings => "_embeddings",
+                .artifacts => "_artifacts",
+                .chunks => "_chunks",
+                .seed_conflict => "_seed_conflict",
+            };
+        }
+    };
+};
+
+pub fn reservedProjectionPath(path: []const u8) !?ReservedProjectionPath {
+    const normalized = try normalizeJsonPath(path);
+    const parts = normalized.slice();
+    if (parts.len == 0) return null;
+    const field: ReservedProjectionPath.Field = inline for (@typeInfo(ReservedProjectionPath.Field).@"enum".field_names) |name| {
+        const candidate = @field(ReservedProjectionPath.Field, name);
+        if (std.mem.eql(u8, parts[0], candidate.jsonName())) break candidate;
+    } else return null;
+    if (field == .seed_conflict) {
+        if (parts.len != 1) return error.InvalidArgument;
+        return .{ .field = field, .name = "" };
+    }
+    if (parts.len != 2) return error.InvalidArgument;
+    return .{ .field = field, .name = parts[1] };
+}
+
+pub const ReservedProjectionOperation = struct {
+    path: ReservedProjectionPath,
+    /// Null deletes; otherwise the operand JSON of `$set`.
+    value_json: ?[]const u8,
+};
+
+/// Classifies one reserved-path operation, rejecting undefined operators.
+pub fn reservedProjectionOperation(op: types.TransformOp) !?ReservedProjectionOperation {
+    const path = try reservedProjectionPath(op.path) orelse return null;
+    return switch (op.op) {
+        .set => .{ .path = path, .value_json = op.value_json orelse return error.InvalidArgument },
+        .set_on_insert => if (path.field == .seed_conflict) .{ .path = path, .value_json = op.value_json orelse return error.InvalidArgument } else error.UnsupportedTransformOperation,
+        .unset => .{ .path = path, .value_json = null },
+        else => error.UnsupportedTransformOperation,
+    };
+}
+
+/// Folds reserved-path operations into a resolved document so the ordinary
+/// document mapper extracts them exactly as it does for an insert. Later
+/// operations for the same path win. Returns an owned JSON object.
+pub fn applyReservedProjectionOperationsAlloc(alloc: Allocator, resolved: []const u8, operations: []const ReservedProjectionOperation) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var root = std.json.parseFromSliceLeaky(std.json.Value, a, resolved, .{ .parse_numbers = false }) catch return error.InvalidArgument;
+    if (root != .object) return error.InvalidArgument;
+    for (operations) |operation| {
+        const field_name = operation.path.field.jsonName();
+        if (operation.path.field == .seed_conflict) {
+            if (operation.value_json) |json| {
+                const value = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return error.InvalidArgument;
+                try root.object.put(a, field_name, value);
+            } else _ = root.object.swapRemove(field_name);
+            continue;
+        }
+        const holder = try root.object.getOrPut(a, field_name);
+        if (!holder.found_existing or holder.value_ptr.* != .object) holder.value_ptr.* = .{ .object = .empty };
+        const value: std.json.Value = if (operation.value_json) |json|
+            std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return error.InvalidArgument
+        else
+            .null;
+        try holder.value_ptr.object.put(a, operation.path.name, value);
+    }
+    return try std.json.Stringify.valueAlloc(alloc, root, .{});
+}
+
+/// `resolveDocumentTransform` with reserved-path operations classified the
+/// same way as in mutation coalescing: they fold into the resolved document
+/// as reserved fields rather than resolving as ordinary JSON.
+pub fn resolveDocumentTransformWithReservedFields(alloc: Allocator, existing_json: ?[]const u8, transform: types.DocumentTransform) !?[]u8 {
+    var reserved = std.ArrayListUnmanaged(ReservedProjectionOperation).empty;
+    defer reserved.deinit(alloc);
+    var document = std.ArrayListUnmanaged(types.TransformOp).empty;
+    defer document.deinit(alloc);
+    for (transform.operations) |operation| {
+        if (try reservedProjectionOperation(operation)) |classified| {
+            if (operation.op != .set_on_insert or existing_json == null) try reserved.append(alloc, classified);
+        } else try document.append(alloc, operation);
+    }
+    if (document.items.len == transform.operations.len) return resolveDocumentTransform(alloc, existing_json, transform);
+    if (existing_json == null and (!transform.upsert or document.items.len == 0)) {
+        for (reserved.items) |op| if (op.path.field == .artifacts or op.path.field == .chunks) return error.ArtifactSeedDocumentNotFound;
+    }
+    const resolved = try resolveDocumentTransform(alloc, existing_json, .{ .key = transform.key, .operations = document.items, .upsert = transform.upsert }) orelse return null;
+    if (reserved.items.len == 0) return resolved;
+    defer alloc.free(resolved);
+    return try applyReservedProjectionOperationsAlloc(alloc, resolved, reserved.items);
 }
 
 const NumericTransform = enum { add, min, max };
@@ -920,4 +1048,132 @@ test "invalid transform operands are rejected before missing-document no-op reso
             .operations = &overflowing_integer_increment,
         }),
     );
+}
+
+/// The native transform parser is also the authority for UPDATE OF provenance.
+/// SQL document paths keep literal segments, while transform paths use dots.
+pub fn touchesDeclaredPath(a: Allocator, operation: types.TransformOp, path: []const []const u8) !bool {
+    const source = try normalizeJsonPath(operation.path);
+    if (pathsOverlap(source.slice(), path)) return true;
+    if (operation.op == .rename) {
+        const bytes = operation.value_json orelse return error.InvalidArgument;
+        var destination = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer destination.deinit();
+        if (destination.value != .string) return error.InvalidArgument;
+        const target = try normalizeJsonPath(destination.value.string);
+        return pathsOverlap(target.slice(), path);
+    }
+    return false;
+}
+fn pathsOverlap(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    for (a[0..@min(a.len, b.len)], b[0..@min(a.len, b.len)]) |x, y| if (!std.mem.eql(u8, x, y)) return false;
+    return true;
+}
+
+test "transform UPDATE OF uses native nested and rename paths with literal column components" {
+    const a = std.testing.allocator;
+    try std.testing.expect(try touchesDeclaredPath(a, .{ .op = .set, .path = "$.payload.n", .value_json = "1" }, &.{"payload"}));
+    try std.testing.expect(!try touchesDeclaredPath(a, .{ .op = .set, .path = "payload_other.n", .value_json = "1" }, &.{"payload"}));
+    try std.testing.expect(try touchesDeclaredPath(a, .{ .op = .rename, .path = "source", .value_json = "\"payload.n\"" }, &.{"payload"}));
+    try std.testing.expect(!try touchesDeclaredPath(a, .{ .op = .set, .path = "literal.dot", .value_json = "1" }, &.{"literal.dot"}));
+}
+
+/// Reconstruct only the explicit JSON-null cells affected by document ops.
+/// SQL NULL is represented by an absent flag. Declared non-JSON columns never
+/// acquire a JSON-null flag merely because an operand spells the JSON null.
+pub fn resolveJsonNullFields(a: Allocator, before: []const []const u8, json_columns: []const []const u8, transform: types.DocumentTransform, is_insert: bool) ![]const []const u8 {
+    var columns: std.StringHashMapUnmanaged(void) = .empty;
+    defer columns.deinit(a);
+    for (json_columns) |column| try columns.put(a, column, {});
+    var flags: std.StringHashMapUnmanaged(void) = .empty;
+    defer flags.deinit(a);
+    // Rename destinations become flag keys; their parsed bytes must outlive
+    // every later lookup in this loop.
+    var rename_arena = std.heap.ArenaAllocator.init(a);
+    defer rename_arena.deinit();
+    for (before) |field| if (columns.contains(field)) try flags.put(a, field, {});
+    for (transform.operations) |operation| {
+        if (operation.op == .set_on_insert and !is_insert) continue;
+        const path = try normalizeJsonPath(operation.path);
+        if (path.len == 0) continue;
+        const root = path.parts[0];
+        if (operation.op == .rename) {
+            const bytes = operation.value_json orelse return error.InvalidArgument;
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, rename_arena.allocator(), bytes, .{});
+            if (parsed != .string) return error.InvalidArgument;
+            const destination = try normalizeJsonPath(parsed.string);
+            if (destination.len == 0) return error.InvalidArgument;
+            const retained_null = path.len == 1 and flags.contains(root);
+            _ = flags.remove(root);
+            _ = flags.remove(destination.parts[0]);
+            if (retained_null and destination.len == 1 and columns.contains(destination.parts[0])) try flags.put(a, destination.parts[0], {});
+            continue;
+        }
+        _ = flags.remove(root);
+        if (path.len != 1 or !columns.contains(root) or (operation.op != .set and operation.op != .set_on_insert)) continue;
+        const bytes = operation.value_json orelse return error.InvalidArgument;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        if (parsed.value == .null) try flags.put(a, root, {});
+    }
+    const result = try a.alloc([]const u8, flags.count());
+    var initialized: usize = 0;
+    errdefer {
+        for (result[0..initialized]) |field| a.free(field);
+        a.free(result);
+    }
+    var iterator = flags.keyIterator();
+    for (result) |*field| {
+        field.* = try a.dupe(u8, iterator.next().?.*);
+        initialized += 1;
+    }
+    std.mem.sort([]const u8, result, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    return result;
+}
+
+test "shared transform typing preserves SQL NULL and JSON null through nested updates and rename" {
+    const a = std.testing.allocator;
+    const fields = try resolveJsonNullFields(a, &.{"json_before"}, &.{ "json_before", "json_after", "untouched" }, .{ .key = "row", .operations = &.{
+        .{ .op = .rename, .path = "json_before", .value_json = "\"json_after\"" },
+        .{ .op = .set, .path = "integer_col", .value_json = "null" },
+        .{ .op = .set, .path = "untouched", .value_json = "null" },
+        .{ .op = .set, .path = "json_after.n", .value_json = "1" },
+    } }, false);
+    defer {
+        for (fields) |field| a.free(field);
+        a.free(fields);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fields.len);
+    try std.testing.expectEqualStrings("untouched", fields[0]);
+}
+
+test "commit requirements transform cancellation precedes allocation" {
+    var failed = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var canceled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, resolveDocumentTransformWithCancellation(failed.allocator(), "{}", .{ .key = "doc", .operations = &.{.{ .op = .unset, .path = "x" }} }, @import("antfly_cancellation").CancellationToken.fromAtomic(&canceled)));
+    try std.testing.expect(!failed.has_induced_failure);
+}
+
+test "reserved field transforms fold into the resolved document instead of resolving as JSON" {
+    const a = std.testing.allocator;
+    const resolved = (try resolveDocumentTransformWithReservedFields(a, "{\"title\":\"t\",\"n\":1}", .{ .key = "doc", .operations = &.{
+        .{ .op = .inc, .path = "n", .value_json = "2" },
+        .{ .op = .set, .path = "_artifacts.summary", .value_json = "{\"value\":\"s\"}" },
+        .{ .op = .unset, .path = "_embeddings.vec" },
+    } })).?;
+    defer a.free(resolved);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, resolved, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("n").?.integer);
+    try std.testing.expect(parsed.value.object.get("_embeddings").?.object.get("vec").? == .null);
+    try std.testing.expectEqualStrings("s", parsed.value.object.get("_artifacts").?.object.get("summary").?.object.get("value").?.string);
+    try std.testing.expectError(error.UnsupportedTransformOperation, resolveDocumentTransformWithReservedFields(a, "{}", .{ .key = "doc", .operations = &.{.{ .op = .push, .path = "_embeddings.vec", .value_json = "1" }} }));
+    try std.testing.expectError(error.InvalidArgument, reservedProjectionPath("_chunks"));
+    try std.testing.expect((try reservedProjectionPath("_edges.g.R")) == null);
+    try std.testing.expect((try reservedProjectionPath("title")) == null);
 }

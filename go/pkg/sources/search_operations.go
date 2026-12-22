@@ -31,7 +31,7 @@ import (
 // calls. Provider-specific model/prompt settings remain ordinary native config.
 func PreviewProcessing(input management.ProcessingPreset) (management.ProcessingPreview, error) {
 	var out management.ProcessingPreview
-	preset := TextProcessingPreset{Name: input.Name, Purpose: string(input.Kind), Field: "content.text"}
+	preset := TextProcessingPreset{SubstringIndex: input.SubstringIndex, Name: input.Name, Purpose: string(input.Kind), Field: "content.text"}
 	switch input.Kind {
 	case "content":
 		if len(input.ProducerConfig) > 0 {
@@ -78,6 +78,20 @@ func ProcessingJobPath(source management.Source, input management.ProcessingJobR
 		return "", "", nil, fmt.Errorf("invalid artifact")
 	}
 	declared := false
+	if source.Knowledge != nil {
+		for _, g := range source.Knowledge.Graphs {
+			for _, a := range g.Artifacts {
+				if a == input.Artifact {
+					declared = true
+				}
+			}
+		}
+		for _, e := range source.Knowledge.Entities {
+			if e.SourceArtifact == input.Artifact {
+				declared = true
+			}
+		}
+	}
 	for _, artifact := range source.Artifacts {
 		if artifact.Artifact == input.Artifact {
 			declared = true
@@ -138,12 +152,23 @@ func (p *Publisher) ProcessingJob(ctx context.Context, source management.Source,
 	return DecodeProcessingJob(raw)
 }
 func (b localManagement) PreviewProcessing(ctx context.Context, id string, input management.ProcessingPreset) (management.ProcessingPreview, error) {
-	if _, err := b.GetSource(ctx, id); err != nil {
+	source, err := b.configuredSource(id)
+	if err != nil {
 		return management.ProcessingPreview{}, err
 	}
 	result, err := PreviewProcessing(input)
 	if err != nil {
 		return result, management.Failure(400, "invalid_processing_preset")
+	}
+	if len(result.Processing.SubstringFields) > 0 {
+		plan, err := b.searchPublisher().PreviewSubstringSchema(ctx, source.Table, result.Processing.SubstringFields)
+		if status, ok := err.(*PublishHTTPError); ok && status.Status == 404 {
+			return result, nil
+		}
+		if err != nil {
+			return result, err
+		}
+		result.SchemaPlan = &plan
 	}
 	return result, nil
 }

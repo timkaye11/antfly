@@ -19,6 +19,11 @@ const transactions_mod = @import("antfly_local_sources").storage_transactions;
 
 pub const ResolveParticipantFn = *const fn (*anyopaque, transactions_mod.TxnId, []const u8, transactions_mod.TxnStatus, u64) anyerror!void;
 
+pub const Scope = struct {
+    ctx: *anyopaque,
+    close: *const fn (*anyopaque) void,
+};
+
 pub const Config = struct {
     enabled: bool = false,
     lease_owned: bool = false,
@@ -36,10 +41,25 @@ pub const Config = struct {
     clock: platform_clock.Clock = platform_clock.Clock.real(),
     resolver_ctx: ?*anyopaque = null,
     resolve_participant_fn: ?ResolveParticipantFn = null,
+    /// External votes require the exact durable admission on every delivery.
+    /// Missing support retains recovery debt rather than dropping authority.
+    resolve_external_participant_fn: ?*const fn (
+        *anyopaque,
+        transactions_mod.TxnId,
+        []const u8,
+        transactions_mod.TxnStatus,
+        u64,
+        transactions_mod.ExternalDecisionOwner,
+    ) anyerror!void = null,
     /// Replicated DBs route all transaction metadata changes through their
     /// coordinator Raft group. Standalone stores keep the direct local path.
     replicated_metadata: bool = false,
+    /// Copies an original-owner observation into a bounded deferred job. Success
+    /// is scheduling only; it cannot acknowledge participants or release debt.
+    enqueue_completion_fn: ?*const fn (*anyopaque, @import("antfly_local_sources").storage_history_recovery_wire.Request) anyerror!void = null,
     owns_recovery_fn: ?*const fn (ctx: *anyopaque, owner_participant: []const u8) bool = null,
+    /// Hold the same authority across this record's deliveries and acknowledgements.
+    open_scope_fn: ?*const fn (ctx: *anyopaque, owner_participant: []const u8) anyerror!?Scope = null,
     acknowledge_participant_fn: ?*const fn (
         ctx: *anyopaque,
         txn_id: transactions_mod.TxnId,

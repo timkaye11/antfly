@@ -45,7 +45,6 @@ pub fn build(b: *std.Build) void {
     unit_tests.dependOn(&b.addRunArtifact(artifacts.runtime.antfly_main_tests).step);
     var template: ?*std.Build.Step.Compile = null;
     var vopr_test_found = false;
-    var lmdb_test_found = false;
     var pjrt_test_found = false;
     var host_count: usize = 0;
     var test_count: usize = 0;
@@ -57,12 +56,29 @@ pub fn build(b: *std.Build) void {
                 openapi.dependOn(&run.step);
         }
         const artifact = entry.*.cast(std.Build.Step.Compile) orelse continue;
+        inline for (.{
+            .{ "antfly-storage-engine-bitcode", "storage/read_session_source.zig" },
+            .{ "antfly-storage-kernel-bitcode", "storage/read_session_client.zig" },
+        }) |expected| {
+            if (std.mem.eql(u8, artifact.name, expected[0])) {
+                const backend = artifact.root_module.import_table.get("read_session_backend").?.root_source_file.?;
+                const types = artifact.root_module.import_table.get("read_session_types").?;
+                if (backend != .src_path or !std.mem.endsWith(u8, backend.src_path.sub_path, expected[1]) or
+                    !types.import_table.contains("read_session_types_root"))
+                    std.debug.panic("{s} has an unbound or incorrect read-session implementation", .{artifact.name});
+            }
+        }
         // Shared native owners keep their real imports, options and native
         // objects. The cache fixture replaces expensive bodies for these
         // providers just as it does for the eight runtime archives below.
         if (std.mem.eql(u8, artifact.name, "antfly-storage-engine") or
+            std.mem.eql(u8, artifact.name, "antfly-storage-engine-bitcode") or
             std.mem.eql(u8, artifact.name, "antfly-inference-core"))
-            artifact.root_module.root_source_file = sources.add(b.fmt("{s}-cache-body.zig", .{artifact.name}), "comptime {}\n");
+        {
+            if (!artifact.root_module.import_table.contains("antfly_archive_source"))
+                artifact.root_module.root_source_file = sources.add(b.fmt("{s}-cache-body.zig", .{artifact.name}), "comptime {}\n");
+            artifact.step.max_rss = 0;
+        }
         profiles.check(artifact);
         profiles.addInferenceWasmProbe(b, artifact);
         profiles.addBenchmarkProbe(b, artifact);
@@ -79,18 +95,6 @@ pub fn build(b: *std.Build) void {
         }
         if (artifact.root_module.root_source_file) |source| switch (source) {
             .src_path => |path| {
-                if (artifact.kind.isTest() and artifact.filters.len == 0 and std.mem.endsWith(u8, path.sub_path, "lib/lmdb/src/lmdb.zig")) {
-                    artifact.root_module.root_source_file = b.addWriteFiles().add("lmdb_test.zig",
-                        \\test "LMDB cache probe" {
-                        \\    const lmdb = @import("lmdb_engine");
-                        \\    try @import("std").testing.expectEqualStrings(@import("build_options").lmdb_backend, lmdb.selected_backend_name);
-                        \\    @import("std").debug.print("LMDB_PROBE {s} {} {d}\n", .{lmdb.selected_backend_name, lmdb.cache_test_evented, lmdb.cache_test_revision});
-                        \\}
-                    );
-                    artifact.filters = &.{"LMDB cache probe"};
-                    b.step("cache-lmdb-tests", "Exercise actual LMDB consumer imports and options").dependOn(&b.addRunArtifact(artifact).step);
-                    lmdb_test_found = true;
-                }
                 if (artifact.kind.isTest() and std.mem.eql(u8, artifact.name, "test") and
                     artifact.test_runner != null and artifact.test_runner.?.mode == .simple and
                     std.mem.endsWith(u8, path.sub_path, "/api_http_runtime_test_root.zig"))
@@ -139,7 +143,7 @@ pub fn build(b: *std.Build) void {
     profiles.addDataToolChecks(b, &steps);
     profiles.addAssetToolChecks(b, &steps);
     profiles.addOnnxTestChecks(b);
-    if (host_count != 4 or test_count == 0 or !vopr_test_found or !lmdb_test_found or !pjrt_test_found or openapi.dependencies.items.len != 2) @panic("cache fixture did not inspect the expected production graph");
+    if (host_count != 4 or test_count == 0 or !vopr_test_found or !pjrt_test_found or openapi.dependencies.items.len != 2) @panic("cache fixture did not inspect the expected production graph");
     const wasm = artifacts.wasm;
     inline for (.{ .{ "httpx_profile", "lib/httpx/src/httpx.zig" }, .{ "json_profile", "lib/json/src/mod.zig" } }) |probe| {
         var visited = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
@@ -186,7 +190,8 @@ pub fn build(b: *std.Build) void {
         b.step(probe[0], "Read actual configured backend options").dependOn(&b.addRunArtifact(executable).step);
     }
     inline for (std.meta.tags(runtime.RuntimeLibraryUnit)) |unit| {
-        const artifact = artifacts.runtime.runtime_library_artifacts[@backingInt(unit)].?;
+        const archive = artifacts.runtime.runtime_library_artifacts[@backingInt(unit)].?;
+        const artifact = artifacts.runtime.runtime_bitcode[@backingInt(unit)] orelse archive;
         if (artifact.root_module.resolved_target.?.result.ofmt == .elf and artifact.use_llvm != true)
             std.debug.panic("{s} runtime archive differs from its provider callback backend", .{@tagName(unit)});
         var seen = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
@@ -233,6 +238,7 @@ pub fn build(b: *std.Build) void {
             .{ declarations, @tagName(unit), expression },
         ));
         artifact.step.max_rss = 0;
+        archive.step.max_rss = 0;
     }
     artifacts.runtime.antfly_main.root_module.root_source_file = sources.add("main.zig",
         \\const std = @import("std");
@@ -352,8 +358,6 @@ fn inspect(module: *std.Build.Module, unit: runtime.RuntimeLibraryUnit, metadata
             std.debug.panic("compute archive depends on storage contract {s}", .{name});
         if (std.mem.eql(u8, name, "vopr"))
             std.debug.panic("{s} archive depends on simulation test support", .{@tagName(unit)});
-        if (std.mem.eql(u8, name, "lmdb_engine"))
-            std.debug.panic("{s} archive depends on disabled LMDB", .{@tagName(unit)});
         if (unit != .distributed and unit != .storage_kernel and std.mem.eql(u8, name, "antfly_lite_options"))
             std.debug.panic("{s} archive depends on Lite capability settings", .{@tagName(unit)});
         if (unit != .api_kernel and (std.mem.eql(u8, name, "antfly_mcp") or std.mem.eql(u8, name, "antfly_a2a")))
@@ -365,7 +369,7 @@ fn inspect(module: *std.Build.Module, unit: runtime.RuntimeLibraryUnit, metadata
         if (unit != .inference and (std.mem.eql(u8, name, "metal_jit_identity") or std.mem.eql(u8, name, "cuda_jit_identity")))
             std.debug.panic("{s} archive depends on inference backend identity", .{@tagName(unit)});
         if (unit == .cli and (std.mem.startsWith(u8, name, "inference_") or std.mem.eql(u8, name, "sentencepiece_proto") or
-            std.mem.eql(u8, name, "lmdb_engine") or std.mem.eql(u8, name, "raft_engine")))
+            std.mem.eql(u8, name, "raft_engine")))
             std.debug.panic("remote CLI depends on local implementation: {s}", .{name});
         inspect(entry.value_ptr.*, unit, metadata, seen);
     }

@@ -43,6 +43,9 @@ pub const Batch = struct {
         stored_data: []const u8,
         fields: []const FieldTerms,
         doc_ordinal: ?u32 = null,
+        /// This copy's version (lite-full-text-storage.md), when indexed
+        /// under one.
+        doc_version: ?u64 = null,
     };
 
     pub const FieldTerms = struct {
@@ -453,12 +456,16 @@ fn buildSegmentWithExtraSections(
     var doc_ordinals = std.ArrayListUnmanaged(u32).empty;
     defer doc_ordinals.deinit(alloc);
     var has_doc_ordinal = false;
+    var doc_versions = std.ArrayListUnmanaged(u64).empty;
+    defer doc_versions.deinit(alloc);
     for (batch.docs) |doc| {
         const ordinal = doc.doc_ordinal orelse 0;
         has_doc_ordinal = has_doc_ordinal or ordinal != 0;
         try doc_ordinals.append(alloc, ordinal);
+        try doc_versions.append(alloc, doc.doc_version orelse 0);
     }
     if (has_doc_ordinal) try seg_writer.addDocOrdinals(doc_ordinals.items);
+    try seg_writer.addDocVersions(doc_versions.items);
 
     // Build inverted indexes and attach to segment
     var fit = field_builders.iterator();
@@ -520,15 +527,29 @@ pub const TypedFieldValue = struct {
 
 /// A document with raw text fields that will be analyzed before indexing.
 pub const NamedSortValue = struct { field_name: []const u8, value: segment_mod.SegmentIndexSortBoundValue };
+pub const NumericCoverageRejection = struct {
+    path: []const u8,
+    kind: enum { field, descendants, subtree, exact_source },
+};
+
 pub const TextDocument = struct {
     /// Native navigation tuples may include nulls without inventing typed column values.
     index_sort_values: []const NamedSortValue = &.{},
     /// A mapped projection may reject a non-null scalar or multivalued key.
     index_sort_projection_valid: bool = true,
+    /// Exact numeric fields whose source and typed projection agree for this row.
+    numeric_coverage_rejections: []const NumericCoverageRejection = &.{},
+    complete_numeric_fields: []const []const u8 = &.{},
+    /// When supplied, includes owned subsets and the builder's shared list
+    /// allocation on the row that creates it.
+    numeric_coverage_bytes: ?usize = null,
+    numeric_witness_segment_bytes: ?usize = null,
     id: []const u8,
     stored_data: []const u8,
     text_fields: []const TextField,
     doc_ordinal: ?u32 = null,
+    /// This copy's version (lite-full-text-storage.md), when indexed under one.
+    doc_version: ?u64 = null,
     recursive_typed_fields: bool = false,
     infer_type_dynamic_paths: []const []const u8 = &.{},
     /// Subtrees the document schema declares with `x-antfly-index: false`.
@@ -539,6 +560,14 @@ pub const TextDocument = struct {
     stored_source: ?std.json.Value = null,
     /// Exact typed source size for columnar builders without a JSON body.
     stored_source_bytes: u64 = 0,
+
+    pub fn numericCoverageInputBytes(self: TextDocument) usize {
+        return self.numeric_coverage_bytes orelse (self.complete_numeric_fields.len * @sizeOf([]const u8) + self.numeric_coverage_rejections.len * @sizeOf(NumericCoverageRejection));
+    }
+
+    pub fn numericWitnessSegmentBytes(self: TextDocument) usize {
+        return self.numeric_witness_segment_bytes orelse segment_mod.estimateNumericRangeWitnessBytes(self.complete_numeric_fields);
+    }
 };
 
 pub const TextField = struct {
@@ -749,6 +778,7 @@ fn estimateTextDocumentInputBytes(alloc: Allocator, doc: TextDocument) !u64 {
         aliases.finish();
     }
     var total: u64 = @intCast(doc.id.len + doc.stored_data.len);
+    total +|= doc.numericCoverageInputBytes();
     if (doc.stored_source_bytes != 0) total +|= estimateTypedSourceBytes(doc.stored_source.?, &aliases);
     total +|= @as(u64, @intCast(doc.text_fields.len)) * (@sizeOf(TextField) + 16);
     for (doc.text_fields) |field| {
@@ -768,6 +798,7 @@ fn estimateTextDocumentInputBytes(alloc: Allocator, doc: TextDocument) !u64 {
 
 pub fn estimateTextDocumentSegmentBytes(doc: TextDocument) u64 {
     var total: u64 = 64 + @as(u64, @intCast(doc.id.len)) + @max(doc.stored_data.len, doc.stored_source_bytes);
+    if (doc.doc_ordinal != null) total +|= @sizeOf(u64) + @sizeOf(u32);
     for (doc.text_fields) |field| {
         total +|= 16 + @as(u64, @intCast(field.field_name.len + field.text.len));
     }
@@ -788,7 +819,9 @@ pub fn estimateTextDocumentBuildMemoryBytes(alloc: Allocator, doc: TextDocument)
     }
     const typed_count: u64 = if (doc.typed_fields) |typed_fields| @intCast(typed_fields.len) else 0;
     const field_count: u64 = @intCast(doc.text_fields.len);
+    const inverse_ordinal_bytes: u64 = if (doc.doc_ordinal != null) 2 * @sizeOf(u64) + @sizeOf(u32) else 0;
     return (try estimateTextDocumentInputBytes(alloc, doc)) +
+        inverse_ordinal_bytes +
         estimateStoredDocBytes(&.{doc}) +
         text_bytes * 4 +
         field_count * 384 +
@@ -826,11 +859,13 @@ pub fn splitTextDocumentsForBuildBudget(
     var end = start;
     var build_bytes: u64 = 0;
     var segment_bytes: u64 = 0;
+    var witness_bytes: u64 = 0;
     while (end < docs.len) {
         const doc_build_bytes = try estimateTextDocumentBuildMemoryBytes(alloc, docs[end]);
         const doc_segment_bytes = estimateTextDocumentSegmentBytes(docs[end]);
         const next_build_bytes = build_bytes +| doc_build_bytes;
-        const next_segment_bytes = segment_bytes +| doc_segment_bytes;
+        const next_witness_bytes = @max(witness_bytes, docs[end].numericWitnessSegmentBytes());
+        const next_segment_bytes = segment_bytes +| doc_segment_bytes +| (next_witness_bytes - witness_bytes);
         if (end > start and next_build_bytes > target_build) {
             return .{
                 .end = end,
@@ -850,6 +885,7 @@ pub fn splitTextDocumentsForBuildBudget(
         end += 1;
         build_bytes = next_build_bytes;
         segment_bytes = next_segment_bytes;
+        witness_bytes = next_witness_bytes;
         if (end == start + 1 and (build_bytes > target_build or segment_bytes > target_segment)) {
             return .{
                 .end = end,
@@ -1055,6 +1091,8 @@ fn writeTextSegmentWithScratch(
     var doc_ordinals = std.ArrayListUnmanaged(u32).empty;
     defer doc_ordinals.deinit(alloc);
     var has_doc_ordinal = false;
+    var doc_versions = std.ArrayListUnmanaged(u64).empty;
+    defer doc_versions.deinit(alloc);
     var min_doc_key: ?[]const u8 = null;
     var max_doc_key: ?[]const u8 = null;
 
@@ -1164,6 +1202,7 @@ fn writeTextSegmentWithScratch(
         const doc_ordinal = text_doc.doc_ordinal orelse 0;
         has_doc_ordinal = has_doc_ordinal or doc_ordinal != 0;
         try doc_ordinals.append(alloc, doc_ordinal);
+        try doc_versions.append(alloc, text_doc.doc_version orelse 0);
 
         if (!try orderTextFields(alloc, &scratch.field_order, text_doc.text_fields)) {
             for (text_doc.text_fields) |tf| {
@@ -1333,6 +1372,7 @@ fn writeTextSegmentWithScratch(
 
     const segment_encode_start_ns = if (profile_timings) platform_time.monotonicNs() else 0;
     if (has_doc_ordinal) try seg_writer.addDocOrdinals(doc_ordinals.items);
+    try seg_writer.addDocVersions(doc_versions.items);
     if (!options.store_documents) {
         try seg_writer.addDocKeyRange(min_doc_key orelse return error.InvalidSegment, max_doc_key orelse return error.InvalidSegment);
     }
@@ -1370,6 +1410,70 @@ fn writeTextSegmentWithScratch(
         });
         producer_count += 1;
     }
+    var numeric_coverage: std.StringHashMapUnmanaged(usize) = .empty;
+    defer numeric_coverage.deinit(alloc);
+    var start: usize = 0;
+    while (start < docs.len) {
+        const complete = docs[start].complete_numeric_fields;
+        if (complete.len == 0) {
+            numeric_coverage.clearRetainingCapacity();
+            break;
+        }
+        // Ordinary rows share the schema's complete field list. Count a run
+        // once instead of hashing every declared field for every row.
+        var end = start + 1;
+        while (end < docs.len) : (end += 1) {
+            const next = docs[end].complete_numeric_fields;
+            if (next.ptr != complete.ptr or next.len != complete.len) break;
+        }
+        for (complete) |name| {
+            const count = try numeric_coverage.getOrPutValue(alloc, name, 0);
+            count.value_ptr.* += end - start;
+        }
+        start = end;
+    }
+    var rejected_fields: std.StringHashMapUnmanaged(void) = .empty;
+    defer rejected_fields.deinit(alloc);
+    var rejected_parents: std.StringHashMapUnmanaged(void) = .empty;
+    defer rejected_parents.deinit(alloc);
+    var projected_only: std.StringHashMapUnmanaged(void) = .empty;
+    defer projected_only.deinit(alloc);
+    if (numeric_coverage.count() != 0) for (docs) |doc| {
+        for (doc.numeric_coverage_rejections) |rejection| {
+            switch (rejection.kind) {
+                .field => try rejected_fields.put(alloc, rejection.path, {}),
+                .descendants => try rejected_parents.put(alloc, rejection.path, {}),
+                .subtree => {
+                    try rejected_fields.put(alloc, rejection.path, {});
+                    try rejected_parents.put(alloc, rejection.path, {});
+                },
+                .exact_source => try projected_only.put(alloc, rejection.path, {}),
+            }
+        }
+    };
+    var witnesses: std.ArrayListUnmanaged(segment_mod.NumericRangeWitness) = .empty;
+    defer witnesses.deinit(alloc);
+    var coverage_it = numeric_coverage.iterator();
+    fields: while (coverage_it.next()) |entry| {
+        if (entry.value_ptr.* != docs.len) continue;
+        const name = entry.key_ptr.*;
+        if (rejected_fields.contains(name)) continue;
+        var components = std.mem.splitScalar(u8, name, '.');
+        while (components.next() != null) {
+            const next = components.index orelse break;
+            if (rejected_parents.contains(name[0 .. next - 1])) continue :fields;
+        }
+        const collector = typed_fields.getPtr(name);
+        if (collector) |typed| if (typed.conflicted) continue;
+        const populated = if (collector) |typed|
+            (typed.writer != null and typed.writer.?.entries.items.len != 0) or typed.staged.items.len != 0
+        else
+            false;
+        const coverage: segment_mod.NumericRangeCoverage = if (!populated) .empty else if (projected_only.contains(name)) .projected else .populated;
+        try witnesses.append(alloc, .{ .field = name, .coverage = coverage });
+    }
+    try seg_writer.addNumericRangeWitnesses(witnesses.items);
+
     var source_fields: std.StringHashMapUnmanaged(void) = .empty;
     defer source_fields.deinit(alloc);
     if (options.store_source_columns and options.store_document_source) {
@@ -1905,14 +2009,20 @@ fn addSingleTextFieldToBuilders(
     var streaming = if (replay == null and capture != null and field.text.len >= SourceCapture.stream_min_bytes and !reuse.repeated(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = capture.?.signature })) analyzer.sourceStream(alloc, field.text) else null;
     defer if (streaming) |*stream| stream.deinit();
     const producer = if (capture == null and field.text.len >= 128) analyzer.tokenStream(field.text) else null;
-    var shared: ?AnalysisReuse.Lease = null;
-    if (replay == null and streaming == null and producer == null and reuse.entries.count() != 0) shared = try reuse.acquire(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null);
-    defer if (shared) |held| held.release();
+    const can_share = producer == null and reuse.entries.count() != 0;
     var field_acc = FieldAcc.init(alloc);
     defer field_acc.deinit();
-    // Compiled contributions contain positions, but not original source spans.
-    // Source capture and document-local token leases must finish before this
-    // optional cross-document acceleration can replace analysis.
+    // When any binding can capture offsets, preserve local token sharing so
+    // sibling bindings reuse the one analysis that provides original spans.
+    const cached = !source_capture.active and replay == null and streaming == null and
+        try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer), if (can_share) .{
+            .reuse = reuse,
+            .source = source_capture,
+            .field = field.source_field orelse field.field_name,
+        } else null);
+    var shared: ?AnalysisReuse.Lease = null;
+    if (!cached and replay == null and streaming == null and can_share) shared = try reuse.acquire(.{ .field = field.source_field orelse field.field_name, .text = field.text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null);
+    defer if (shared) |held| held.release();
     if (replay != null or streaming != null) {
         const Consumer = struct {
             a: Allocator,
@@ -1933,7 +2043,9 @@ fn addSingleTextFieldToBuilders(
             p.token_count +|= count;
             if (profile_timings) p.analyzer_ns +|= platform_time.monotonicNs() - analyzer_start_ns;
         }
-    } else if (capture == null and shared == null and try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer))) {
+    } else if (cached or (source_capture.active and capture == null and shared == null and
+        try accumulateCachedContribution(doc_alloc, &field_acc, analyzer, field.text, profile, contribution_cache, repeatedContribution(contribution_uses, field, analyzer), null)))
+    {
         // The cached term contribution already has exact norms and positions.
     } else if (producer) |stream| {
         const started = if (profile_timings) platform_time.monotonicNs() else 0;
@@ -2076,14 +2188,22 @@ fn accumulateAnalyzedField(a: Allocator, scratch: Allocator, fields: *std.String
         return;
     }
     const producer = if (capture == null and text.len >= 128) analyzer.tokenStream(text) else null;
-    const shared = if (producer == null and reuse.entries.count() != 0) try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null) else null;
+    const can_share = producer == null and reuse.entries.count() != 0;
+    var shared: ?AnalysisReuse.Lease = if (source_capture.active and can_share)
+        try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, capture != null)
+    else
+        null;
     defer if (shared) |held| held.release();
     if (capture == null and shared == null and contribution_cache != null and text.len >= contribution_cache_mod.minimum_input) {
         const existing = fields.getPtr(name);
         var fresh = FieldAcc.init(scratch);
         var transferred = false;
         defer if (existing == null and !transferred) fresh.deinit();
-        if (try accumulateCachedContribution(a, existing orelse &fresh, analyzer, text, profile, contribution_cache, known_reuse)) {
+        if (try accumulateCachedContribution(a, existing orelse &fresh, analyzer, text, profile, contribution_cache, known_reuse, if (!source_capture.active and can_share) .{
+            .reuse = reuse,
+            .source = source_capture,
+            .field = source_field,
+        } else null)) {
             if (existing == null and fresh.token_offset != 0) {
                 try fields.put(a, name, fresh);
                 transferred = true;
@@ -2091,6 +2211,8 @@ fn accumulateAnalyzedField(a: Allocator, scratch: Allocator, fields: *std.String
             return;
         }
     }
+    if (!source_capture.active and can_share)
+        shared = try reuse.acquire(.{ .field = source_field, .text = text, .signature = try source_capture.signatureFor(analyzer) }, analyzer, false);
     if (producer) |stream| {
         const started = if (timings) platform_time.monotonicNs() else 0;
         const existing = fields.getPtr(name);
@@ -2170,7 +2292,13 @@ fn mergeEncodedContribution(a: Allocator, target: *FieldAcc, lease: *const Analy
     target.token_offset = next;
 }
 
-fn accumulateCachedContribution(a: Allocator, target: *FieldAcc, analyzer: *const analysis_mod.Analyzer, text: []const u8, profile: ?*BuildTextProfile, optional_cache: ?*AnalyzedContributionCache, known_reuse: bool) !bool {
+const LocalContribution = struct {
+    reuse: *AnalysisReuse,
+    source: *SourceCapture,
+    field: []const u8,
+};
+
+fn accumulateCachedContribution(a: Allocator, target: *FieldAcc, analyzer: *const analysis_mod.Analyzer, text: []const u8, profile: ?*BuildTextProfile, optional_cache: ?*AnalyzedContributionCache, known_reuse: bool, local_input: ?LocalContribution) !bool {
     const cache = optional_cache orelse return false;
     if (text.len < contribution_cache_mod.minimum_input) return false;
     const digest = try AnalyzedContributionCache.key(analyzer, text);
@@ -2190,7 +2318,17 @@ fn accumulateCachedContribution(a: Allocator, target: *FieldAcc, analyzer: *cons
     // permits the same body to participate in body/_all and reordered batches.
     var local = FieldAcc.init(target.scratch);
     defer local.deinit();
-    if (analyzer.tokenStream(text)) |stream| {
+    const shared = if (local_input) |input|
+        try input.reuse.acquire(.{ .field = input.field, .text = text, .signature = try input.source.signatureFor(analyzer) }, analyzer, false)
+    else
+        null;
+    defer if (shared) |held| held.release();
+    if (shared) |held| {
+        // Keep the document-local tokens available if the cache cannot admit
+        // this contribution. Copy term keys before releasing the lease.
+        for (held.tokens) |token| try accumulateToken(a, &local, token, 0, true);
+        local.token_offset = std.math.cast(u32, held.tokens.len) orelse return error.Overflow;
+    } else if (analyzer.tokenStream(text)) |stream| {
         _ = try accumulateTokenStream(a, &local, stream);
     } else {
         const tokens = try analyzer.analyze(a, text);
@@ -2204,10 +2342,12 @@ fn accumulateCachedContribution(a: Allocator, target: *FieldAcc, analyzer: *cons
     } else {
         var hits: std.ArrayListUnmanaged(contribution_cache_mod.Hit) = .empty;
         defer hits.deinit(target.scratch);
-        try hits.ensureTotalCapacity(target.scratch, local.term_map.count());
-        var it = local.term_map.iterator();
-        while (it.next()) |entry| hits.appendAssumeCapacity(.{ .term = entry.key_ptr.*, .positions = entry.value_ptr.positionSlice() });
-        cache.put(digest, hits.items, local.token_offset, text.len);
+        // Scratch used only for memoization is optional under memory pressure.
+        if (hits.ensureTotalCapacity(target.scratch, local.term_map.count())) {
+            var it = local.term_map.iterator();
+            while (it.next()) |entry| hits.appendAssumeCapacity(.{ .term = entry.key_ptr.*, .positions = entry.value_ptr.positionSlice() });
+            cache.put(digest, hits.items, local.token_offset, text.len);
+        } else |_| {}
     }
     const tokens = local.token_offset;
     if (target.term_map.count() == 0 and target.token_offset == 0) {
@@ -5547,6 +5687,32 @@ test "observed physical ordering uses signed timestamp keys and releases failed 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
 }
 
+test "declined full text contributions keep sibling fields on one token analysis" {
+    const a = std.testing.allocator;
+    var text: std.Io.Writer.Allocating = .init(a);
+    defer text.deinit();
+    // Unique terms exceed the compact contribution dictionary limit.
+    for (0..2048) |i| try text.writer.print("token{d:0>4} ", .{i});
+    var resources = resource_manager_mod.ResourceManager.init(.{});
+    defer resources.deinit(a);
+    const cache = try AnalyzedContributionCache.create(&resources);
+    defer cache.deinit();
+    var profile: BuildTextProfile = .{};
+    const fields = [_]TextField{
+        .{ .field_name = "body", .source_field = "body", .text = text.written() },
+        .{ .field_name = "_all", .source_field = "body", .text = text.written() },
+    };
+    const bytes = try buildSegmentFromTextWithAnalysisOptions(a, &.{.{
+        .id = "row",
+        .stored_data = "{}",
+        .text_fields = &fields,
+    }}, &analysis_mod.default_analyzer, .{}, .{ .contribution_cache = cache, .profile = &profile });
+    defer a.free(bytes);
+    try std.testing.expectEqual(@as(u64, 0), profile.contribution_cache_hits);
+    try std.testing.expectEqual(@as(u64, 1), profile.shared_analysis_runs);
+    try std.testing.expectEqual(@as(u64, 1), profile.shared_analysis_reuses);
+}
+
 test "highlight indexing captures original offsets once across physical bindings without column reanalysis" {
     const testing = std.testing;
     if (comptime @import("builtin").os.tag == .freestanding) return;
@@ -5743,4 +5909,23 @@ test "highlight compact alias indexing fits a bounded working set with one analy
         try std.testing.expectEqual(@as(usize, 1), result.hits.len);
         std.debug.print("ALIAS_INDEX_BUDGET input={d} tokens={d} peak={d} quota={d} analyses={d} reuses={d}\n", .{ text.len, profile.token_count, budget.peak, budget.limit, profile.shared_analysis_runs, profile.shared_analysis_reuses });
     }
+}
+
+test "optional numeric range witness bytes are budgeted once per segment" {
+    const a = std.testing.allocator;
+    const fields: []const []const u8 = &.{ "rank", "size" };
+    const docs = [_]TextDocument{
+        .{ .id = "a", .stored_data = "{}", .text_fields = &.{}, .complete_numeric_fields = fields },
+        .{ .id = "b", .stored_data = "{}", .text_fields = &.{}, .complete_numeric_fields = fields },
+    };
+    const row_bytes = estimateTextDocumentSegmentBytes(docs[0]);
+    const witness_bytes = docs[0].numericWitnessSegmentBytes();
+    const full = try splitTextDocumentsForBuildBudget(a, &docs, 0, .{ .target_segment_bytes = @intCast(row_bytes * 2 + witness_bytes) });
+    try std.testing.expectEqual(@as(usize, 2), full.end);
+    try std.testing.expectEqual(row_bytes * 2 + witness_bytes, full.estimated_segment_bytes);
+    const split = try splitTextDocumentsForBuildBudget(a, &docs, 0, .{ .target_segment_bytes = @intCast(row_bytes * 2 + witness_bytes - 1) });
+    try std.testing.expectEqual(@as(usize, 1), split.end);
+    try std.testing.expectEqual(TextBuildSplitReason.segment_bytes, split.reason);
+    const next = try splitTextDocumentsForBuildBudget(a, &docs, split.end, .{});
+    try std.testing.expectEqual(row_bytes + witness_bytes, next.estimated_segment_bytes);
 }

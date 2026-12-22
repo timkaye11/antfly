@@ -100,70 +100,13 @@ pub fn interactiveActivity(kind: u32, delta: i32) callconv(.c) u32 {
     return previous;
 }
 
-pub const ExecutionPolicy = struct {
-    batch_items: ?usize = null,
-    batch_bytes: ?usize = null,
-    max_document_pages: ?usize = null,
-};
-
-pub fn parseExecutionPolicyJson(alloc: Allocator, execution_json: []const u8) !ExecutionPolicy {
-    if (execution_json.len == 0) return .{};
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, execution_json, .{});
-    defer parsed.deinit();
-    return try parseExecutionPolicyValue(parsed.value);
-}
-
-pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
-    if (value != .object) return error.InvalidEnrichmentExecutionConfig;
-    var out = ExecutionPolicy{};
-    var iter = value.object.iterator();
-    while (iter.next()) |entry| {
-        if (std.mem.eql(u8, entry.key_ptr.*, "batch_items")) {
-            if (entry.value_ptr.* == .null) continue;
-            out.batch_items = try parsePositiveExecutionInteger(entry.value_ptr.*);
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "batch_bytes")) {
-            if (entry.value_ptr.* == .null) continue;
-            out.batch_bytes = try parsePositiveExecutionInteger(entry.value_ptr.*);
-        } else if (std.mem.eql(u8, entry.key_ptr.*, "max_document_pages")) {
-            if (entry.value_ptr.* == .null) continue;
-            out.max_document_pages = try parsePositiveExecutionInteger(entry.value_ptr.*);
-        } else {
-            return error.InvalidEnrichmentExecutionConfig;
-        }
-    }
-    return out;
-}
-
-fn parsePositiveExecutionInteger(value: std.json.Value) !usize {
-    const raw = switch (value) {
-        .integer => |n| n,
-        else => return error.InvalidEnrichmentExecutionConfig,
-    };
-    if (raw <= 0) return error.InvalidEnrichmentExecutionConfig;
-    return std.math.cast(usize, raw) orelse error.InvalidEnrichmentExecutionConfig;
-}
-
-pub fn executionBatchItemsOrDefault(alloc: Allocator, execution_json: []const u8, default_value: usize) usize {
-    const policy = parseExecutionPolicyJson(alloc, execution_json) catch return default_value;
-    return policy.batch_items orelse default_value;
-}
-
-pub fn executionBatchBytesOrDefault(alloc: Allocator, execution_json: []const u8, default_value: usize) usize {
-    const policy = parseExecutionPolicyJson(alloc, execution_json) catch return default_value;
-    return policy.batch_bytes orelse default_value;
-}
-
-test "execution policy admits a positive PDF document page ceiling" {
-    const policy = try parseExecutionPolicyJson(
-        std.testing.allocator,
-        "{\"batch_items\":4,\"batch_bytes\":1024,\"max_document_pages\":200}",
-    );
-    try std.testing.expectEqual(@as(?usize, 200), policy.max_document_pages);
-    try std.testing.expectError(
-        error.InvalidEnrichmentExecutionConfig,
-        parseExecutionPolicyJson(std.testing.allocator, "{\"max_document_pages\":0}"),
-    );
-}
+const execution_policy = @import("execution_policy.zig");
+pub const ExecutionPolicy = execution_policy.ExecutionPolicy;
+pub const parseExecutionPolicyJson = execution_policy.parseExecutionPolicyJson;
+pub const parseExecutionPolicyValue = execution_policy.parseExecutionPolicyValue;
+pub const executionBatchItemsOrDefault = execution_policy.executionBatchItemsOrDefault;
+pub const executionBatchBytesOrDefault = execution_policy.executionBatchBytesOrDefault;
+pub const withGenerationBudgetAlloc = execution_policy.withGenerationBudgetAlloc;
 
 pub const GeneratedEnrichmentKind = enum {
     dense_embedding,
@@ -200,9 +143,15 @@ pub const GeneratedEnrichmentRequest = struct {
     /// instead of extracting a single source_field.
     source_template: []const u8 = "",
     expected_dims: u32 = 0,
+    /// Provenance of an elided embedding; checked before re-embedding.
+    expected_source_hash: ?u64 = null,
+    /// Fallback proof for legacy artifacts without an immutable producer revision.
+    expected_vector_digest: ?u64 = null,
     chunk_size: u32 = 0,
     chunk_overlap: u32 = 0,
     chunker_json: []const u8 = "",
+    /// Set by the replay plan for a materialized model-aware chunk route.
+    model_aware_chunking: bool = false,
     full_text_index: bool = false,
     /// Persist generated chunk records even when no text index consumes them.
     /// Materialized embedding and graph consumers both require durable chunks.
@@ -216,6 +165,10 @@ pub const GeneratedEnrichmentRequest = struct {
     /// non-empty, the runtime samples the document's same-shard graph
     /// adjacency into the rendered producer input before dispatch.
     neighbor_context_json: []const u8 = "",
+    /// Canonical context-source declaration (`context_sources.zig` stored
+    /// form). When non-empty, the runtime binds, registers, and renders named
+    /// cross-document context into the producer input before dispatch.
+    context_sources_json: []const u8 = "",
     group_source_json: []const u8 = "",
     group_artifact_name: []const u8 = "",
     group_configuration: [32]u8 = @splat(0),
@@ -233,9 +186,29 @@ pub const GeneratedEnrichmentRequest = struct {
     /// Replay sequence of the source document change. This is attached when a
     /// cached request plan is instantiated for a pending journal group.
     sequence: u64 = 0,
-    /// Document-owned reprocess generation, resolved once before execution.
+    /// Canonical enrichment field mapping (`artifact_seeds.Mapping`): a record
+    /// field that supplies this output's seed. Ingestion configuration, not
+    /// producer identity: it never enters the definition digest.
+    seed_mapping_json: []const u8 = "",
+    /// Document/producer-owned reprocess epoch, resolved once before execution.
+    /// Monotonic across model configuration changes, including rollbacks.
     /// Zero preserves legacy source-hash identities.
     reprocess_generation: u64 = 0,
+};
+
+pub const PreparedProducer = struct {
+    definition: [32]u8,
+    doc_key: []const u8,
+    revision: ?[32]u8 = null,
+
+    pub fn identity(self: @This()) [32]u8 {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&self.definition);
+        hash.update(self.doc_key);
+        var result: [32]u8 = undefined;
+        hash.final(&result);
+        return result;
+    }
 };
 
 pub const GeneratedEnrichmentRef = struct {
@@ -284,8 +257,10 @@ pub fn freeGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReques
     if (request.group_artifact_name.len > 0) alloc.free(request.group_artifact_name);
     if (request.prior_context_json.len > 0) alloc.free(request.prior_context_json);
     if (request.neighbor_context_json.len > 0) alloc.free(request.neighbor_context_json);
+    if (request.context_sources_json.len > 0) alloc.free(request.context_sources_json);
     if (request.execution_json.len > 0) alloc.free(request.execution_json);
     if (request.upstream_artifact_name.len > 0) alloc.free(request.upstream_artifact_name);
+    if (request.seed_mapping_json.len > 0) alloc.free(request.seed_mapping_json);
     for (request.consumer_indexes) |name| alloc.free(name);
     if (request.consumer_indexes.len > 0) alloc.free(request.consumer_indexes);
 }
@@ -317,10 +292,14 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
     errdefer if (prior_context_json.len > 0) alloc.free(prior_context_json);
     const neighbor_context_json = if (request.neighbor_context_json.len > 0) try alloc.dupe(u8, request.neighbor_context_json) else "";
     errdefer if (neighbor_context_json.len > 0) alloc.free(neighbor_context_json);
+    const context_sources_json = if (request.context_sources_json.len > 0) try alloc.dupe(u8, request.context_sources_json) else "";
+    errdefer if (context_sources_json.len > 0) alloc.free(context_sources_json);
     const execution_json = if (request.execution_json.len > 0) try alloc.dupe(u8, request.execution_json) else "";
     errdefer if (execution_json.len > 0) alloc.free(execution_json);
     const upstream_artifact_name = if (request.upstream_artifact_name.len > 0) try alloc.dupe(u8, request.upstream_artifact_name) else "";
     errdefer if (upstream_artifact_name.len > 0) alloc.free(upstream_artifact_name);
+    const seed_mapping_json = if (request.seed_mapping_json.len > 0) try alloc.dupe(u8, request.seed_mapping_json) else "";
+    errdefer if (seed_mapping_json.len > 0) alloc.free(seed_mapping_json);
     const consumer_indexes = try alloc.alloc([]u8, request.consumer_indexes.len);
     var consumer_indexes_initialized: usize = 0;
     errdefer {
@@ -345,6 +324,7 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
         .chunk_size = request.chunk_size,
         .chunk_overlap = request.chunk_overlap,
         .chunker_json = chunker_json,
+        .model_aware_chunking = request.model_aware_chunking,
         .full_text_index = request.full_text_index,
         .persist_artifact = request.persist_artifact,
         .independently_required = request.independently_required,
@@ -356,8 +336,10 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
         .group_configuration = request.group_configuration,
         .prior_context_json = prior_context_json,
         .neighbor_context_json = neighbor_context_json,
+        .context_sources_json = context_sources_json,
         .execution_json = execution_json,
         .upstream_artifact_name = upstream_artifact_name,
+        .seed_mapping_json = seed_mapping_json,
         .consumer_indexes = consumer_indexes,
         .sequence = request.sequence,
         .reprocess_generation = request.reprocess_generation,

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const write_stage_profile = @import("../../write_stage_profile.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -22,6 +23,39 @@ const index_manager_mod = @import("../catalog/index_manager.zig");
 const types = @import("../types.zig");
 const platform_clock = @import("antfly_platform").clock;
 const background_runtime_mod = @import("../../background_runtime.zig");
+
+/// The producer thread an assisted merge on this thread runs for. That
+/// producer is blocked on the merge until it finishes or is drained, so the
+/// merge may use what the producer holds: Lite lends it the producer's
+/// writer lease, which its commit needs and the producer cannot release
+/// mid-batch.
+pub threadlocal var assisting_producer: ?std.Thread.Id = null;
+
+/// The runtime whose merge task this thread runs, and the lending producer
+/// whose lease it borrowed (`mergeMayUseLeaseOf`).
+threadlocal var merge_runtime: ?*PlatformTextMergeRuntime = null;
+threadlocal var merge_borrowed_from: ?u64 = null;
+
+/// Whether this thread's merge may use the writer lease `holder` holds:
+/// `holder` is a producer blocked on this runtime's admission, which only
+/// merges can relieve (`TextMergeRuntime.lending_producers`). A merge that
+/// borrows keeps the lease until its task ends; the producer resumes only
+/// once no merge still borrows. Lite asks from `WriterLane`.
+pub fn mergeMayUseLeaseOf(holder: std.Thread.Id) bool {
+    if (builtin.os.tag == .freestanding) return false;
+    const id: u64 = @intCast(holder);
+    if (merge_borrowed_from) |lender| return lender == id;
+    const runtime = merge_runtime orelse return false;
+    // Count the borrow before looking, so a producer that stops lending
+    // either sees it and waits, or this sees the producer gone.
+    _ = runtime.lent_borrows.fetchAdd(1, .seq_cst);
+    for (&runtime.lending_producers) |*slot| if (slot.load(.seq_cst) == id) {
+        merge_borrowed_from = id;
+        return true;
+    };
+    _ = runtime.lent_borrows.fetchSub(1, .seq_cst);
+    return false;
+}
 const storage_io_mod = @import("../../lsm_backend/storage_io.zig");
 
 pub const Config = struct {
@@ -65,6 +99,7 @@ pub var test_execute_admission_failures_remaining: std.atomic.Value(u32) = .init
 pub var test_finish_admission_failures_remaining: std.atomic.Value(u32) = .init(0);
 pub var test_task_failure_error: anyerror = error.PersistentDescriptorAdmissionExhausted;
 pub var test_finish_lookup_required_remaining: std.atomic.Value(u32) = .init(0);
+pub var test_publication_grace: std.atomic.Value(bool) = .init(false);
 pub var test_publication_handoffs: std.atomic.Value(u32) = .init(0);
 pub var test_lookup_prepare_apply_lock_released: std.atomic.Value(bool) = .init(false);
 pub var test_wait_for_fd_admission: std.atomic.Value(bool) = .init(false);
@@ -142,6 +177,10 @@ const UnsupportedTextMergeRuntime = struct {
         return .not_needed;
     }
 
+    pub fn mergeAtCapBeforeWrite(self: *@This()) void {
+        _ = self;
+    }
+
     pub const ProducerPermit = struct {
         pub fn release(_: *@This()) void {}
     };
@@ -205,6 +244,7 @@ const PlatformTextMergeRuntime = struct {
     shutdown: bool = false,
     notified: bool = false,
     backpressure_events: u64 = 0,
+    draining_producers: std.atomic.Value(usize) = .init(0),
     backpressure_ns: u64 = 0,
     backpressure_timeouts: u64 = 0,
     backpressure_failures: u64 = 0,
@@ -213,12 +253,39 @@ const PlatformTextMergeRuntime = struct {
     producer_byte_reservations: u64 = 0,
     producer_release_epoch: u64 = 0,
     producer_wait_epoch: std.atomic.Value(u32) = .init(0),
+    /// Producers blocked on admission (by thread id, 0 when free). In Lite
+    /// such a producer can hold the writer lease mid-batch while a merge
+    /// that would admit it needs that lease to commit; see
+    /// `mergeMayUseLeaseOf`.
+    lending_producers: [max_lending_producers]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Merges currently using a lending producer's lease.
+    lent_borrows: std.atomic.Value(u32) = .init(0),
     producer_admission_head: ?*ProducerAdmissionWaiter = null,
     producer_admission_tail: ?*ProducerAdmissionWaiter = null,
     admission_closed: bool = false,
     fd_retry_epoch: ?u32 = null,
     future: ?background_runtime_mod.MaintenanceScheduler.Handle = null,
     backend_runtime: ?*background_runtime_mod.BackendRuntime = null,
+
+    const max_lending_producers = 8;
+
+    fn startLending(self: *TextMergeRuntime) ?usize {
+        const id: u64 = @intCast(std.Thread.getCurrentId());
+        for (&self.lending_producers, 0..) |*slot, i| {
+            if (slot.cmpxchgStrong(0, id, .seq_cst, .seq_cst) == null) return i;
+        }
+        return null;
+    }
+
+    /// Ends this producer's lending, then waits out every merge still using
+    /// a lent lease: this producer uses its lease again on return.
+    fn stopLending(self: *TextMergeRuntime, slot: usize) void {
+        self.lending_producers[slot].store(0, .seq_cst);
+        while (self.lent_borrows.load(.seq_cst) != 0) {
+            const io = self.io orelse return;
+            io.sleep(.fromMicroseconds(100), .awake) catch {};
+        }
+    }
 
     pub const ProducerPermit = struct {
         runtime: *TextMergeRuntime,
@@ -431,8 +498,12 @@ const PlatformTextMergeRuntime = struct {
         next: ?*AssistedMerge = null,
         done: Io.Event = .unset,
         result: anyerror!bool = undefined,
+        producer: std.Thread.Id,
 
         fn run(self: *@This()) void {
+            const previous = assisting_producer;
+            assisting_producer = self.producer;
+            defer assisting_producer = previous;
             self.result = self.runtime.runOnceTask();
             self.done.set(self.io);
         }
@@ -467,7 +538,7 @@ const PlatformTextMergeRuntime = struct {
                 previous.release();
             }
             const work = try self.alloc.create(AssistedMerge);
-            work.* = .{ .runtime = self, .alloc = self.alloc, .io = io, .next = self.assisted_merges };
+            work.* = .{ .runtime = self, .alloc = self.alloc, .io = io, .next = self.assisted_merges, .producer = std.Thread.getCurrentId() };
             (if (builtin.is_test and test_force_concurrency_unavailable.load(.acquire))
                 @as(anyerror!void, error.ConcurrencyUnavailable)
             else
@@ -547,7 +618,41 @@ const PlatformTextMergeRuntime = struct {
         return self.runOnceTask();
     }
 
+    // The registered turn pins its prepared output, but holds neither
+    // index lock here. Leave admission open behind cold readers instead
+    // of making every new reader queue behind merge publication. A
+    // producer waiting for capacity, shutdown, or one elapsed pressure
+    // budget restores fair admission. Lookup retries share that budget.
+    fn lockForPublication(self: *TextMergeRuntime, started: *?u64) void {
+        const io = self.io.?;
+        var delay_us: u64 = 100;
+        while (!self.apply_mutex.tryLockExclusive()) {
+            if (started.* == null) started.* = self.backpressureNowNs();
+            self.mutex.lockUncancelable(io);
+            const urgent = self.shutdown or self.admission_closed or self.producer_admission_head != null;
+            self.mutex.unlock(io);
+            if (urgent or self.draining_producers.load(.acquire) != 0 or self.backpressureExpired(started.*.?)) break;
+            if (builtin.is_test) test_publication_grace.store(true, .release);
+            // Cancellation cannot discard an in-flight merge. Fall through
+            // to the normal uncancelable retirement path.
+            io.sleep(.fromMicroseconds(@intCast(delay_us)), .awake) catch break;
+            delay_us = @min(delay_us * 2, 8000);
+        } else return;
+        lockApplyExclusive(self.apply_mutex);
+    }
+
     fn runOnceTask(self: *TextMergeRuntime) !bool {
+        const profile_span = write_stage_profile.begin(.merge);
+        defer profile_span.end();
+        const previous_runtime = merge_runtime;
+        const previous_borrow = merge_borrowed_from;
+        merge_runtime = self;
+        merge_borrowed_from = null;
+        defer {
+            if (merge_borrowed_from != null) _ = self.lent_borrows.fetchSub(1, .seq_cst);
+            merge_runtime = previous_runtime;
+            merge_borrowed_from = previous_borrow;
+        }
         var maybe_task: ?index_manager_mod.IndexManager.TextMergeTask = null;
         const io = self.io orelse return false;
         // A bare tryLockExclusive() has no writer-preference: under a
@@ -561,6 +666,9 @@ const PlatformTextMergeRuntime = struct {
         // during a gap. The deadline still degrades to the same
         // idle_interval_ms-cadence retry as a plain failed tryLockExclusive
         // when it cannot get in.
+        // A refused merge's reload of its index from the tip runs here,
+        // before the database-wide lock, never under it.
+        self.index_manager.refreshTextIndexesBehindTip();
         self.apply_mutex.lockExclusiveDeadlineIo(io, .fromNow(io, .{
             .raw = .fromMilliseconds(@intCast(self.config.idle_interval_ms)),
             .clock = .awake,
@@ -579,7 +687,10 @@ const PlatformTextMergeRuntime = struct {
                 return false;
             },
         };
-        maybe_task = self.index_manager.beginTextMergeTask() catch |err| {
+        self.mutex.lockUncancelable(io);
+        const producer_waiting = self.producer_admission_head != null;
+        self.mutex.unlock(io);
+        maybe_task = self.index_manager.beginTextMergeTaskWithPressure(self.config.max_pending_segments, producer_waiting) catch |err| {
             self.apply_mutex.unlockExclusive();
             return err;
         };
@@ -626,6 +737,7 @@ const PlatformTextMergeRuntime = struct {
         defer result.deinit(work_alloc);
 
         var preparation_passes: usize = 0;
+        var grace_started: ?u64 = null;
         var next_lease: ?*std.atomic.Mutex = null;
         defer if (next_lease) |lease| lease.unlock();
         while (true) {
@@ -639,10 +751,17 @@ const PlatformTextMergeRuntime = struct {
             if (!handed_off) {
                 if (publication_lease) |lease| lease.unlock();
                 publication_lease = null;
-                lockApplyExclusive(self.apply_mutex);
+                self.lockForPublication(&grace_started);
             }
             const finish_fd_epoch = self.native_storage_pool.admissionEpoch();
-            _ = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, publication_lease != null) catch |err| {
+            const trace_lock = self.apply_mutex.trace_id;
+            const trace_op = self.apply_mutex.trace_holder;
+            const clock = @import("antfly_platform").time;
+            const started = if (trace_lock != 0) clock.monotonicNs() else 0;
+            var profile = index_manager_mod.IndexManager.TextMergeResult.PublicationProfile{ .last_ns = started };
+            if (trace_lock != 0) result.publication_profile = &profile;
+            defer result.publication_profile = null;
+            const applied = finishTextMergeTaskForRuntime(self.index_manager, &task, &result, .{ .global = self.apply_mutex, .borrowed = &publication_lease }) catch |err| {
                 if (err == error.TextMergePublicationLookupRequired) {
                     // A post-snapshot deletion needs an output identity map.
                     // Release the database-wide apply lock before the O(n)
@@ -709,9 +828,34 @@ const PlatformTextMergeRuntime = struct {
                 self.signalProducerAdmissionChanged();
                 return err;
             };
+            const finish_op = self.apply_mutex.trace_holder;
+            const finished = if (trace_lock != 0) clock.monotonicNs() else 0;
             self.apply_mutex.unlockExclusive();
+            if (trace_lock != 0) std.log.info("antfly_stall_text_publish lock={d} op={d} applied={} validation_ns={d} storage_wait_ns={d} materialize_ns={d} txn_open_validate_ns={d} prepare_writer_ns={d} metadata_ns={d} commit_ns={d} swap_ns={d} rejoin_ns={d} finish_op={d} remaining_ns={d} total_ns={d}", .{
+                trace_lock, trace_op, applied, profile.validation_ns, profile.storage_wait_ns, profile.materialize_ns, profile.txn_open_validate_ns, profile.prepare_writer_ns, profile.metadata_ns, profile.commit_ns, profile.swap_ns, profile.rejoin_ns, finish_op, finished -| profile.last_ns -| profile.rejoin_ns, finished -| started,
+            });
             self.signalProducerAdmissionChanged();
             return true;
+        }
+    }
+
+    /// Lite runs no merge worker, and inline writes take no merge
+    /// admission: an index at `max_pending_segments` sends writes down the
+    /// replay path until something merges it. A writer that finds one there
+    /// merges on its own thread first, before it takes the apply lock and
+    /// under the writer lease it already holds (a merge commit borrows it as
+    /// a nested lease), so its write stays inline.
+    pub fn mergeAtCapBeforeWrite(self: *TextMergeRuntime) void {
+        if (!self.config.enabled or !self.config.manual_producer_assistance or self.config.max_pending_segments == 0) return;
+        var rounds: usize = 0;
+        while (rounds < 4) : (rounds += 1) {
+            lockApplyShared(self.apply_mutex);
+            const shared_started = self.apply_mutex.sharedTraceStart();
+            const at_cap = self.index_manager.textMergeAtSegmentCap(self.config.max_pending_segments);
+            self.apply_mutex.unlockSharedTraced(shared_started, @src());
+            if (!at_cap) return;
+            const merged = self.runOnce() catch return;
+            if (!merged) return;
         }
     }
 
@@ -729,6 +873,8 @@ const PlatformTextMergeRuntime = struct {
             self.backpressure_events += 1;
         }
         defer self.recordBackpressureElapsed(started_ns);
+        _ = self.draining_producers.fetchAdd(1, .acq_rel);
+        defer _ = self.draining_producers.fetchSub(1, .acq_rel);
         self.notify();
         while (!isShutdown(self)) {
             const wait_epoch = self.producer_wait_epoch.load(.acquire);
@@ -822,6 +968,8 @@ const PlatformTextMergeRuntime = struct {
         const started_ns = self.backpressureNowNs();
         var wait_started_ns = started_ns;
         var recorded_wait = false;
+        var lending: ?usize = null;
+        defer if (lending) |slot| self.stopLending(slot);
         var waiter = ProducerAdmissionWaiter{ .index_name = index_name };
         defer self.removeProducerAdmissionWaiter(&waiter);
         defer if (recorded_wait) self.recordBackpressureElapsed(started_ns);
@@ -846,6 +994,7 @@ const PlatformTextMergeRuntime = struct {
                     return error.EnrichmentRetryInProgress;
                 }
                 if (!waiter.enqueued) self.enqueueProducerAdmissionWaiter(&waiter);
+                if (lending == null) lending = self.startLending();
                 if (!recorded_wait) {
                     self.backpressure_events += 1;
                     recorded_wait = true;
@@ -864,6 +1013,7 @@ const PlatformTextMergeRuntime = struct {
             self.mutex.unlock(io);
 
             if (!apply_owned) lockApplyShared(self.apply_mutex);
+            const admission_started = if (apply_owned) 0 else self.apply_mutex.sharedTraceStart();
             const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
             const active_segments = self.index_manager.textActiveSegmentCountSnapshot(index_name);
             // Quarantine is exceptional, so keep the common admission path to
@@ -874,7 +1024,7 @@ const PlatformTextMergeRuntime = struct {
                 quarantineBlocks(self.index_manager.textMergeStatsSnapshotForIndex(index_name))
             else
                 false;
-            if (!apply_owned) self.apply_mutex.unlockShared();
+            if (!apply_owned) self.apply_mutex.unlockSharedTraced(admission_started, @src());
 
             self.mutex.lockUncancelable(io);
             if (self.admission_closed) {
@@ -943,6 +1093,7 @@ const PlatformTextMergeRuntime = struct {
                 return error.EnrichmentRetryInProgress;
             }
             if (!waiter.enqueued) self.enqueueProducerAdmissionWaiter(&waiter);
+            if (lending == null) lending = self.startLending();
             // The shared byte dimension imposes cross-index FIFO whenever it
             // blocks this request, including when the per-index segment
             // dimension is blocked at the same time.
@@ -989,12 +1140,13 @@ const PlatformTextMergeRuntime = struct {
                     if (delay_ms != 0) try io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
                 }
                 lockApplyShared(self.apply_mutex);
+                const shared_started = self.apply_mutex.sharedTraceStart();
                 const segments_after = self.index_manager.textActiveSegmentCountSnapshot(index_name);
                 const heap_after = if (!request_bytes_admissible)
                     self.index_manager.textMergeStatsSnapshot().pending_heap_bytes
                 else
                     stats_snapshot.pending_heap_bytes;
-                self.apply_mutex.unlockShared();
+                self.apply_mutex.unlockSharedTraced(shared_started, @src());
                 // A manual owner has no worker to make progress during a
                 // sleep. Credit only a reduction in a blocked dimension, not
                 // stale tasks or merges for an unrelated index. One slow but
@@ -1142,7 +1294,8 @@ const PlatformTextMergeRuntime = struct {
 
     pub fn stats(self: *TextMergeRuntime) types.TextMergeStats {
         lockApplyShared(self.apply_mutex);
-        defer self.apply_mutex.unlockShared();
+        const shared_started = self.apply_mutex.sharedTraceStart();
+        defer self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return self.statsAssumeApplyLockHeld();
     }
 
@@ -1181,16 +1334,18 @@ const PlatformTextMergeRuntime = struct {
 
     fn backpressureNeeded(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return (self.config.max_pending_segments > 0 and stats_snapshot.pending_segments > self.config.max_pending_segments) or
             (self.config.max_pending_bytes > 0 and stats_snapshot.pending_heap_bytes > self.config.max_pending_bytes);
     }
 
     fn backpressureDrained(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         const segment_low = @min(self.config.resume_pending_segments, self.config.max_pending_segments);
         const bytes_low = self.config.max_pending_bytes / 2;
         return (self.config.max_pending_segments == 0 or stats_snapshot.pending_segments <= segment_low) and
@@ -1199,8 +1354,9 @@ const PlatformTextMergeRuntime = struct {
 
     fn backpressureBlockedByQuarantine(self: *TextMergeRuntime) bool {
         lockApplyShared(self.apply_mutex);
+        const shared_started = self.apply_mutex.sharedTraceStart();
         const stats_snapshot = self.index_manager.textMergeStatsSnapshot();
-        self.apply_mutex.unlockShared();
+        self.apply_mutex.unlockSharedTraced(shared_started, @src());
         return quarantineBlocks(stats_snapshot);
     }
 };
@@ -1209,6 +1365,13 @@ fn quarantineBlocks(stats: types.TextMergeStats) bool {
     return stats.pending_segments > 0 and
         stats.quarantined_segments >= stats.pending_segments;
 }
+
+/// Backoff used when there is no full-text index at all. Far longer than
+/// `idle_interval_ms` (an in-progress-merge idle cadence) since there is
+/// nothing a demand-triggered wake (notify()) could not already deliver
+/// sooner; this is only a safety net for catalog changes that don't call
+/// notify().
+const no_text_index_interval_ms: u64 = 5_000;
 
 fn workerStep(runtime: *TextMergeRuntime) ?u64 {
     if (isShutdown(runtime)) return null;
@@ -1225,6 +1388,14 @@ fn workerStep(runtime: *TextMergeRuntime) ?u64 {
         };
         runtime.native_storage_pool.releaseDescriptorsForTest(io, 1);
     }
+    // Edge-triggered: zero full-text indexes means runOnceTask() could not
+    // possibly find anything, so skip the exclusive apply lock this tick
+    // would otherwise take. This check comes after the test-only descriptor-
+    // admission hook above, so that hook still fires regardless of index
+    // count (see "db text merge shutdown cancels a worker blocked on
+    // descriptor admission" in db.zig, which exercises it with zero text
+    // indexes configured).
+    if (runtime.index_manager.text_indexes.items.len == 0) return no_text_index_interval_ms;
     const ran = runtime.runOnceTask() catch |err| {
         if (index_manager_mod.IndexManager.isTextMergeCancellation(err)) {
             // A canceled wait is not necessarily a graceful shutdown: the
@@ -1298,7 +1469,7 @@ fn finishTextMergeTaskForRuntime(
     index_manager: *index_manager_mod.IndexManager,
     task: *const index_manager_mod.IndexManager.TextMergeTask,
     result: *index_manager_mod.IndexManager.TextMergeResult,
-    borrowed_apply_lease: bool,
+    admission: index_manager_mod.IndexManager.MergeAdmission,
 ) !bool {
     if (builtin.is_test and consumeTestFailure(&test_finish_lookup_required_remaining)) {
         return error.TextMergePublicationLookupRequired;
@@ -1306,7 +1477,7 @@ fn finishTextMergeTaskForRuntime(
     if (builtin.is_test and consumeTestFailure(&test_finish_admission_failures_remaining)) {
         return test_task_failure_error;
     }
-    return if (borrowed_apply_lease) try index_manager.finishTextMergeTaskWithPublicationLease(task, result) else try index_manager.finishTextMergeTask(task, result);
+    return index_manager.publishRuntimeTextMerge(task, result, admission);
 }
 
 fn consumeTestFailure(counter: *std.atomic.Value(u32)) bool {

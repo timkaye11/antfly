@@ -2368,6 +2368,7 @@ pub const PendingEnrichmentPrediction = struct {
                 .chunk_preview => self.chunk_preview_pending_documents,
                 .chunk_embeddings => self.chunk_embeddings_pending_documents,
                 .rerank_terms => self.rerank_terms_pending_documents,
+                .named => 0,
             };
             if (pending > 0) return spec.stage;
         }
@@ -2381,6 +2382,7 @@ pub const PendingEnrichmentPrediction = struct {
             .chunk_preview => self.chunk_preview_pending_documents,
             .chunk_embeddings => self.chunk_embeddings_pending_documents,
             .rerank_terms => self.rerank_terms_pending_documents,
+            .named => 0,
         };
     }
 };
@@ -2483,7 +2485,7 @@ pub fn predictPendingEnrichmentAlloc(
             false;
         const has_chunk_source = blk: {
             if (!requested.needsChunkSource()) break :blk false;
-            if (projection.chunk_embeddings_pending) break :blk true;
+            if (projection.chunk_embeddings_pending or projection.chunk_embeddings_terminal) break :blk true;
             break :blk if (projection.chunk_preview) |chunks|
                 chunks.len > 0
             else

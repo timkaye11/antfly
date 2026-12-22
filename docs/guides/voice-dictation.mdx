@@ -14,14 +14,34 @@ order: 8
 
 ## Install the macOS example
 
-[Download Antfly Dictation v0.1.0-beta.1 for Apple Silicon](https://releases.antfly.io/antfly-dictation/releases/0.1.0-beta.1/Antfly-Dictation-0.1.0-beta.1-arm64.zip)
-when the signed beta release is published. Unzip it, move **Antfly Dictation.app**
+[Download Antfly Dictation for Apple Silicon](https://antfly.io/download/dictation).
+The permanent link follows the latest successfully published beta until a stable
+app release is available, then follows stable releases. Unzip it, move **Antfly Dictation.app**
 to Applications, and open it. Allow microphone and Accessibility access for the
 Fn/Globe shortcut and automatic paste. **On this Mac** uses the included Antfly
 runtime; ready Apple Speech is selected automatically, with Whisper Tiny available
 as a download. Use **Check for Updates…** for subsequent app releases.
 
 See the [example setup and configuration](https://github.com/antflydb/antfly/tree/main/examples/dictation).
+
+The desktop example handles “new line” and “new paragraph” locally, including
+without a cleanup generator. Settings → Voice formatting controls spoken breaks
+and spaces between separate insertions. A trailing “press enter” command is a
+separate opt-in: it can submit a message and requires a confirmed paste into the
+original field. See the example README for supported commands and limitations.
+
+With voice formatting enabled, Clean-mode cleanup uses bounded batches that
+account for both formatting markers and the model's output budget. A recent
+editable tail lets a correction retract words from the previous batch or live
+segment. Older text is committed; corrections referring further back need Whole
+utterance processing. Unicode word/grapheme boundaries support text without
+spaces. Portable cleanup requires a request-specific completion token before
+accepting output, including from older Apple runtimes. Rewrite and Whole utterance
+modes preserve a single generation context; oversized inputs are
+rejected before generation with the raw transcript available to insert or copy.
+Enter requires a readable cursor position before any paste is sent. Failed or
+canceled insertion attempts preserve the clipboard payload for the normal
+delivery grace period rather than restoring it while Paste may still be queued.
 
 ## The Result
 
@@ -213,7 +233,7 @@ curl -X POST http://127.0.0.1:8080/ai/v1/dictate \
   -d '{"model":"openai/whisper-tiny","audio":"'"$(base64 < clip.wav)"'"}'
 ```
 
-`audio` is base64 of any container the runtime decodes (WAV, Opus, MP3, FLAC, M4A). `text` equals `transcript.text` because no generator ran. `transcript.segments` holds one entry per phrase, bracketed by Whisper's own timestamp tokens at 20 ms resolution, and each phrase carries `words` whose spans are spread across the phrase by word length. Phrase boundaries are exact; word boundaries inside a phrase are estimates, because exact word timing needs the decoder's cross-attention alignment, which the runtime does not expose yet.
+For local Whisper, `audio` is base64 of a recording the runtime can decode, such as WAV, WebM/Opus, Ogg Opus, MP3, FLAC, or M4A. `text` equals `transcript.text` because no generator ran. `transcript.segments` holds one entry per phrase, bracketed by Whisper's own timestamp tokens at 20 ms resolution, and each phrase carries `words` whose spans are spread across the phrase by word length. Phrase boundaries are exact; word boundaries inside a phrase are estimates, because exact word timing needs the decoder's cross-attention alignment, which the runtime does not expose yet.
 
 Clips longer than 30 seconds are cut into windows at the quietest pause near each boundary. Each window is decoded with the previous window's text as context, so casing and phrasing stay consistent across the cut:
 
@@ -226,7 +246,15 @@ Clips longer than 30 seconds are cut into windows at the quietest pause near eac
 
 Pass `language` (`"en"`, `"es"`) when you know it. Without it Whisper detects the language from the first window, which costs nothing extra but can misfire on a clip that opens with a name.
 
-The same request can also travel as the framed attachment transport: send the JSON as the envelope metadata with `"audio": "attachment:0"` and the clip bytes as the single attachment, which skips base64 for large clips.
+For framed uploads, put `"audio": "attachment:0"` in the JSON metadata and
+send the recording bytes as the single attachment with their media type, such
+as `audio/webm`. This saves base64 overhead and carries explicit codec metadata,
+such as `audio/webm;codecs=opus`.
+
+Named [Apple Speech transcribers](/docs/guides/providers/apple#push-to-talk-dictation)
+accept WAV and WebM/Opus. For hosted transcribers, use a format the configured
+provider and model accept. The gateway forwards the recording without
+transcoding it.
 
 ### 2. Add the Cleanup Pass
 
@@ -474,7 +502,7 @@ managed-local-runtime installation and release activation.
 
 Official Apple Silicon Antfly Dictation builds require macOS 15+ and include a pinned, released Antfly engine. New installs
 start it automatically; Settings offers an explicit Whisper Tiny download.
-The bundled rc.13 runtime includes the native Apple bridge. Automatic local
+The bundled released runtime includes the native Apple bridge. Automatic local
 presets prefer Apple speech on macOS 26+ when the server reports it ready and
 otherwise use Whisper; explicit model choices are preserved. Existing external-server settings
 are preserved. The app and compatible engine update together using signed
@@ -484,6 +512,5 @@ Keychain. External Antfly servers remain supported and are updated separately.
 Unzip the signed app and move it into `/Applications` or `~/Applications` before
 launching. Grant microphone and Accessibility access; bundled mode requires no
 server address or bearer token. Download Whisper Tiny if Apple speech is not ready.
-The first signed Dictation app release must be published before a public app
-download URL is available. See the [example installation guide](https://github.com/antflydb/antfly/blob/main/examples/dictation/README.md#install-the-macos-app)
+See the [example installation guide](https://github.com/antflydb/antfly/blob/main/examples/dictation/README.md#install-the-macos-app)
 and [release guide](https://github.com/antflydb/antfly/blob/main/examples/dictation/UPDATES.md) for installation, packaging, and recovery.

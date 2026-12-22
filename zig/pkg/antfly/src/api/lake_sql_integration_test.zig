@@ -27,7 +27,7 @@ test "lake SQL admission retains physical float key precision in its WAL payload
     try std.testing.expect(std.mem.indexOf(u8, payload, "16777217") == null);
 }
 const server_mod = @import("http_server.zig");
-const Adapter = @import("sql_execution.zig").Adapter;
+const Adapter = @import("sql/execution/execution.zig").Adapter;
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const operation = @import("antfly_local_sources").api_operation;
 const reads = @import("antfly_local_sources").api_table_read_source;
@@ -128,6 +128,9 @@ const Fixture = struct {
             if (self.policy_catalog_changed) return error.RowPolicyCatalogChanged;
             return alloc.dupe(u8, "null");
         }
+        // Serializable transactions pin the database cohort at first read.
+        // Its lake table is external: reads use accepted-token admission.
+        if (call == .sql_snapshot_cohort) return std.json.Stringify.valueAlloc(alloc, .{ .revision = 1, .tables = .{.{ .id = 7, .table = "events", .schema_version = 0, .external = true }} }, .{});
         if (call != .resolve_many) return error.UnexpectedCatalogCall;
         const input = call.resolve_many;
         if (input.expected_revision) |revision| if (revision != 1) return error.CatalogGenerationChanged;
@@ -207,6 +210,14 @@ fn acceptedTransactionFixture(isolation: @import("antfly_local_sources").sql_ses
         fn free(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
         fn catalog(raw: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call == .lake_source_owner_read) {
+                try context.ensureActive();
+                const view = @import("../metadata/lake_source_owner_view.zig");
+                var scratch = std.heap.ArenaAllocator.init(alloc);
+                defer scratch.deinit();
+                const owner = try view.fromLifecycle(scratch.allocator(), self.lifecycle_rows.get(call.lake_source_owner_read) orelse "{}");
+                return view.encode(alloc, owner);
+            }
             return Fixture.catalog(&self.fixture, alloc, context, call);
         }
         fn replace(raw: *anyopaque, expected: table_manager.TableRecord, replacement: table_manager.TableRecord) !void {
@@ -761,7 +772,9 @@ test "lake SQL object table native API binds storage and fails closed on policy 
         source.recreate_on_snapshot = change;
         var conflict = try server.handlePublicTableQueryWithContentType("docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null, null);
         defer conflict.deinit(a);
-        try std.testing.expectEqual(@as(u16, 409), conflict.status);
+        // A binding race is retryable: the retry binds the new incarnation.
+        try std.testing.expectEqual(@as(u16, 503), conflict.status);
+        try std.testing.expect(std.mem.indexOf(u8, conflict.body, "storage_read_temporarily_unavailable") != null);
         source.table[0] = original;
         source.recreate_on_snapshot = change;
         try std.testing.expectError(error.TableGenerationChanged, server.executeCatalogRetrievalQuery(a, .{}, "docs", "{\"full_text_search\":{\"query\":\"body:alpha\"}}", null));

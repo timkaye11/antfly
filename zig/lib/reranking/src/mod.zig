@@ -148,7 +148,6 @@ pub const Config = struct {
     project_id: []const u8 = "",
     credentials_path: []const u8 = "",
     candidate_count: ?u32 = null,
-    top_n: ?u32 = null,
 
     pub fn clone(self: Config, alloc: std.mem.Allocator) !Config {
         var result = self;
@@ -182,13 +181,24 @@ pub const Config = struct {
     }
 
     pub fn validate(self: Config) !void {
-        if (self.provider == .cloudflare) {
+        return self.validateConfig(false);
+    }
+
+    pub fn validateForRegistry(self: Config) !void {
+        return self.validateConfig(true);
+    }
+
+    fn validateConfig(self: Config, allow_connection_reference: bool) !void {
+        const qualified = allow_connection_reference and std.mem.startsWith(u8, self.model, "connections/");
+        if (qualified and self.provider == .cloudflare) {
+            if (self.account_id != null or self.gateway_id != null) return error.InvalidCloudflareConfig;
+        } else if (self.provider == .cloudflare) {
             try cloudflare.identifier(self.account_id orelse return error.InvalidCloudflareConfig);
             try cloudflare.modelId(self.model);
             if (self.gateway_id) |id| try cloudflare.identifier(id);
         } else if (self.account_id != null or self.gateway_id != null) return error.InvalidCloudflareConfig;
         if (self.field.len == 0 and self.template.len == 0) return error.InvalidRerankerConfig;
-        if (self.provider == .cloudflare and !std.mem.eql(u8, self.model, "@cf/baai/bge-reranker-base")) return error.UnsupportedCloudflareModel;
+        if (!qualified and self.provider == .cloudflare and !std.mem.eql(u8, self.model, "@cf/baai/bge-reranker-base")) return error.UnsupportedCloudflareModel;
         const capabilities = providerCapabilities(self.provider);
         const model = std.mem.trim(u8, self.model, " \t\r\n");
         if ((self.model.len > 0 and model.len == 0) or (capabilities.model_required and model.len == 0))
@@ -197,13 +207,6 @@ pub const Config = struct {
         if (self.candidate_count) |candidate_count| {
             if (candidate_count == 0) return error.InvalidRerankerConfig;
             if (candidate_count > provider_max) return candidateLimitExceeded(self.provider);
-        }
-        if (self.top_n) |top_n| {
-            if (top_n == 0) return error.InvalidRerankerConfig;
-            if (top_n > provider_max) return candidateLimitExceeded(self.provider);
-        }
-        if (self.candidate_count != null and self.top_n != null and self.top_n.? > self.candidate_count.?) {
-            return error.InvalidRerankerConfig;
         }
     }
 
@@ -225,9 +228,8 @@ test "reranker rejects a blank explicit routing model" {
 /// `candidate_count` is optional for ergonomic small queries, but omitting it
 /// must not let `offset + limit` bypass the same provider-work ceiling.
 pub fn validateQueryWindow(cfg: Config, offset: u32, limit: u32) !void {
-    try cfg.validate();
-    const output_limit = cfg.top_n orelse limit;
-    const page_end = offset +| output_limit;
+    try cfg.validateForRegistry();
+    const page_end = offset +| limit;
     if (cfg.candidate_count) |candidate_count| {
         // An explicit cost window must still contain the requested page. Fail
         // before retrieval instead of returning a misleading short page.
@@ -273,12 +275,8 @@ pub fn configFromOpenApi(alloc: Allocator, generated: openapi.RerankerConfig) !C
             std.math.cast(u32, candidate_count) orelse return error.InvalidRerankerConfig
         else
             null,
-        .top_n = if (generated.top_n) |top_n|
-            std.math.cast(u32, top_n) orelse return error.InvalidRerankerConfig
-        else
-            null,
     };
-    try cfg.validate();
+    try cfg.validateForRegistry();
     return cfg.clone(alloc);
 }
 
@@ -324,14 +322,13 @@ pub fn openApiFromConfig(cfg: Config) openapi.RerankerConfig {
         .project_id = if (cfg.project_id.len > 0) cfg.project_id else null,
         .credentials_path = if (cfg.credentials_path.len > 0) cfg.credentials_path else null,
         .candidate_count = if (cfg.candidate_count) |candidate_count| candidate_count else null,
-        .top_n = if (cfg.top_n) |top_n| top_n else null,
     };
 }
 
 test "reranker config round trip" {
     const alloc = std.testing.allocator;
     const raw =
-        \\{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","url":"http://localhost:8082","field":"body","candidate_count":16,"top_n":8}
+        \\{"provider":"antfly","model":"cross-encoder/ms-marco-MiniLM-L-6-v2","url":"http://localhost:8082","field":"body","candidate_count":16}
     ;
     var cfg = try parseConfigFromSlice(alloc, raw);
     defer cfg.deinit(alloc);
@@ -340,7 +337,6 @@ test "reranker config round trip" {
     try std.testing.expectEqualStrings("body", cfg.field);
     try std.testing.expectEqualStrings("cross-encoder/ms-marco-MiniLM-L-6-v2", cfg.model);
     try std.testing.expectEqual(@as(?u32, 16), cfg.candidate_count);
-    try std.testing.expectEqual(@as(?u32, 8), cfg.top_n);
 
     const encoded = try stringifyAlloc(alloc, cfg);
     defer alloc.free(encoded);
@@ -348,17 +344,6 @@ test "reranker config round trip" {
     defer reparsed.deinit(alloc);
     try std.testing.expectEqual(.antfly, reparsed.provider);
     try std.testing.expectEqualStrings("body", reparsed.field);
-}
-
-test "reranker output count cannot exceed candidate count" {
-    const cfg = Config{
-        .provider = .antfly,
-        .field = "body",
-        .model = "reranker",
-        .candidate_count = 4,
-        .top_n = 5,
-    };
-    try std.testing.expectError(error.InvalidRerankerConfig, cfg.validate());
 }
 
 test "reranker work is bounded with and without an explicit candidate count" {

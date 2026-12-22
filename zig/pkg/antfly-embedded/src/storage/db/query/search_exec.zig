@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("predicate.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 const aggregations_mod = @import("../aggregations.zig");
@@ -27,6 +28,7 @@ const doc_identity = @import("../doc_identity.zig");
 const typed_dv_coverage = @import("../typed_doc_values_coverage.zig");
 const dense_exact = @import("../dense_exact.zig");
 const graph_exec = @import("graph_exec.zig");
+const WorkBudget = @import("../../../graph/work_budget.zig").WorkBudget;
 const result_shape = @import("result_shape.zig");
 const search_mod = @import("../../../search/search.zig");
 const query_mod = @import("../../../search/query.zig");
@@ -37,6 +39,7 @@ const typed_dv = @import("../../../section/typed_doc_values.zig");
 const roaring = @import("../../../encoding/roaring.zig");
 const snappy = @import("../../../encoding/snappy.zig");
 const distributed_stats_mod = @import("../../../search/distributed_stats.zig");
+const text_stats_ownership = @import("../../../search/text_stats_ownership.zig");
 const runtime_preflight = @import("../runtime_preflight.zig");
 const control_contract = @import("control_contract.zig");
 const analysis_mod = @import("../../../search/analysis.zig");
@@ -121,6 +124,9 @@ pub const PinnedTextSource = struct {
     owner: ?*anyopaque = null,
     release_owner: ?*const fn (*anyopaque) void = null,
     selected_field: ?[]const u8 = null,
+    // External snapshots may predate schema-aware selected-field projection.
+    // Their selected field alone cannot attest companion postings.
+    value_projection_scope: ?index_manager_mod.ValueProjectionScope = null,
     /// Authenticated source fields present in every stored sidecar document.
     /// Empty means no coverage proof; native document IDs alone are not one.
     stored_projection_fields: []const []const u8 = &.{},
@@ -138,6 +144,10 @@ pub const PinnedTextSource = struct {
             self.allocator.destroy(self);
         }
     };
+    pub fn valueProjectionScope(self: PinnedTextSource) index_manager_mod.ValueProjectionScope {
+        return self.value_projection_scope orelse (if (self.selected_field != null) index_manager_mod.ValueProjectionScope.none else .all);
+    }
+
     /// Consume this pin into shared query ownership. Ranking and deferred
     /// delivery keep the same native document-number space and authority;
     /// only the final owner quiesces the source and releases provider metadata.
@@ -214,6 +224,7 @@ pub const NativeTieOrder = struct {
 pub const LogicalSourceOpener = *const fn (?*anyopaque, Allocator) anyerror!?LogicalSourceReader;
 
 pub const SearchTextQueryExecutor = struct {
+    worker_stop: ?*const std.atomic.Value(bool) = null,
     open_logical_sources: ?LogicalSourceOpener = null,
     load_many_stored_values: ?*const fn (?*anyopaque, Allocator, []const []const u8) anyerror![]?[]u8 = null,
 
@@ -286,6 +297,8 @@ pub const SearchTextQueryExecutor = struct {
         doc_ids: []const []const u8,
         generation: ?u64,
     ) anyerror!doc_set.ResolvedDocSet = null,
+    primary_residual_scope: ?PrimaryResidualScope = null,
+    range_projection_current: ?RangeProjectionCurrent = null,
     live_filter_doc_set: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -308,13 +321,28 @@ pub const SearchTextQueryExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
-    postprocess: *const fn (
+    postprocess_with_visibility: ?*const fn (
+        ?*anyopaque,
+        Allocator,
+        types.SearchRequest,
+        types.SearchResult,
+        bool,
+        ?*const std.atomic.Value(bool),
+        bool,
+    ) anyerror!types.SearchResult = null,
+    postprocess: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
         req: types.SearchRequest,
         raw: types.SearchResult,
         chunk_backed: bool,
-    ) anyerror!types.SearchResult,
+    ) anyerror!types.SearchResult = null,
+
+    fn postprocessResult(self: @This(), a: Allocator, req: types.SearchRequest, raw: types.SearchResult, chunk_backed: bool, identity_visibility_proven: bool) !types.SearchResult {
+        if (self.postprocess_with_visibility) |run|
+            return run(self.ctx, a, req, raw, chunk_backed, self.worker_stop, identity_visibility_proven);
+        return self.postprocess.?(self.ctx, a, req, raw, chunk_backed);
+    }
 };
 
 pub const SearchTextStatsExecutor = struct {
@@ -355,6 +383,7 @@ pub const GraphIndexEstimate = runtime_preflight.GraphIndexEstimate;
 pub const RuntimePreflightSummary = runtime_preflight.RuntimePreflightSummary;
 
 pub const DenseSearchExecutor = struct {
+    load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     /// The provider maps public document IDs exactly into its native identity space.
     exact_doc_id_filters: bool = false,
     load_projected_documents: ?LoadProjectedDocuments = null,
@@ -381,6 +410,7 @@ pub const DenseSearchExecutor = struct {
         entry: *index_manager_mod.IndexManager.DenseIndex,
         key: []const u8,
     ) anyerror![]u8 = null,
+    lookup_residual_vector_ids: ?*const fn (?*anyopaque, Allocator, []const u8, []const []const u8, QueryExecutionControl) anyerror![]u64 = null,
     lookup_vector_id: *const fn (
         ctx: ?*anyopaque,
         index_name: []const u8,
@@ -414,6 +444,7 @@ pub const DenseSearchExecutor = struct {
         index_name: []const u8,
         vector_ids: []const u64,
         generation: ?u64,
+        hint: DenseOrdinalHint,
     ) anyerror![]?doc_set.DocOrdinal = null,
     resolve_doc_set_doc_ids: ?*const fn (
         ctx: ?*anyopaque,
@@ -427,6 +458,8 @@ pub const DenseSearchExecutor = struct {
         doc_ids: []const []const u8,
         generation: ?u64,
     ) anyerror!doc_set.ResolvedDocSet = null,
+    primary_residual_scope: ?PrimaryResidualScope = null,
+    range_projection_current: ?RangeProjectionCurrent = null,
     live_filter_doc_set: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -476,6 +509,7 @@ pub const ProfiledDenseSearchResult = struct {
 };
 
 pub const SparseSearchExecutor = struct {
+    load_many_stored_values: @FieldType(StructuredFilterResolverExecutor, "load_many_stored_values") = null,
     score_spill: ?@import("../../../spill_sort.zig").Options = null,
     /// The provider maps public document IDs exactly into its native identity space.
     exact_doc_id_filters: bool = false,
@@ -506,6 +540,8 @@ pub const SparseSearchExecutor = struct {
         doc_ids: []const []const u8,
         generation: ?u64,
     ) anyerror!doc_set.ResolvedDocSet = null,
+    primary_residual_scope: ?PrimaryResidualScope = null,
+    range_projection_current: ?RangeProjectionCurrent = null,
     live_filter_doc_set: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -517,6 +553,8 @@ pub const SparseSearchExecutor = struct {
         alloc: Allocator,
         generation: ?u64,
     ) anyerror!?doc_set.ResolvedDocSet = null,
+    lookup_doc_nums_for_parent_keys: ?*const fn (?*anyopaque, Allocator, []const u8, []const []const u8, QueryExecutionControl) anyerror![]const u32 = null,
+    lookup_doc_nums_for_ordinal_set: ?*const fn (?*anyopaque, Allocator, []const u8, *const doc_set.ResolvedDocSet, QueryExecutionControl) anyerror![]const u32 = null,
     lookup_doc_nums_for_ordinals: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -559,6 +597,13 @@ pub const SparseSearchExecutor = struct {
 pub const MatchAllCandidate = struct {
     id: []u8,
     ordinal: ?doc_set.DocOrdinal = null,
+    native_text_doc_id: ?u32 = null,
+
+    pub fn take(self: *MatchAllCandidate) MatchAllCandidate {
+        const candidate = self.*;
+        self.* = .{ .id = @constCast(&[_]u8{}) };
+        return candidate;
+    }
 
     pub fn deinit(self: *MatchAllCandidate, alloc: Allocator) void {
         if (self.id.len > 0) alloc.free(self.id);
@@ -584,11 +629,30 @@ pub const MatchAllCandidateCollectOptions = struct {
     primary_key_stop_before: ?[]const u8 = null,
     primary_key_reverse: bool = false,
     stop_after_accepted: ?usize = null,
+    // Complete candidate seeds for collectors that do not require key order.
+    exact_primary_keys: ?[]const []const u8 = null,
+    exact_primary_ordinals: ?[]const doc_set.DocOrdinal = null,
+    require_complete_primary_population: bool = false,
+
+    pub fn hasCompletePrimaryKeyScope(self: MatchAllCandidateCollectOptions) bool {
+        if (self.exact_primary_keys != null) return true;
+        const constraints = self.constraints orelse return false;
+        return constraints.filter_doc_ids.len != 0;
+    }
+
+    pub fn exceptionalPrimaryKeys(self: MatchAllCandidateCollectOptions) []const []const u8 {
+        if (self.exact_primary_keys) |keys| return keys;
+        const constraints = self.constraints orelse return &.{};
+        if (constraints.filter_doc_ids.len != 0) return constraints.filter_doc_ids;
+        if (constraints.legacy_filter == .doc_keys) return constraints.legacy_filter.doc_keys;
+        return &.{};
+    }
 };
 
+/// The stream owns the candidate until the consumer takes it.
 pub const MatchAllCandidateConsumer = *const fn (
     ctx: ?*anyopaque,
-    candidate: MatchAllCandidate,
+    candidate: *MatchAllCandidate,
 ) anyerror!void;
 
 pub const MatchAllCandidateStreamStats = struct {
@@ -619,6 +683,7 @@ pub const MatchAllExecutor = struct {
         ctx: ?*anyopaque,
         index_name: ?[]const u8,
     ) anyerror!?*index_manager_mod.IndexManager.TextIndex,
+    resolve_primary_ordinal_keys: ?*const fn (?*anyopaque, Allocator, []const doc_set.DocOrdinal, ?u64, []?[]const u8) anyerror!void = null,
     resolve_doc_set_doc_ids: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -631,6 +696,8 @@ pub const MatchAllExecutor = struct {
         doc_ids: []const []const u8,
         generation: ?u64,
     ) anyerror!doc_set.ResolvedDocSet = null,
+    primary_residual_scope: ?PrimaryResidualScope = null,
+    range_projection_current: ?RangeProjectionCurrent = null,
     live_filter_doc_set: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -671,12 +738,15 @@ pub const MatchAllExecutor = struct {
     ) anyerror!bool = null,
 };
 
+pub const PrimaryCandidateVisitor = *const fn (?*anyopaque, []const u8, ?doc_set.DocOrdinal, bool, bool) anyerror!docstore_mod.DocStore.ScanAction;
+
 pub const MatchAllCandidateCollector = struct {
     ctx: ?*anyopaque,
     // Point enumeration must retain the physical owner range of an identity scan.
     primary_key_range: types.ByteRange = .{ .start = "", .end = "" },
     /// Snapshot-pinned row providers stream public identities directly.
     scan_ids_ctx: ?*anyopaque = null,
+    scan_primary_ids: ?*const fn (?*anyopaque, Allocator, MatchAllCandidateCollectOptions, ?*anyopaque, PrimaryCandidateVisitor) anyerror!void = null,
     scan_ids: ?*const fn (?*anyopaque, Allocator, MatchAllCandidateCollectOptions, ?*anyopaque, *const fn (?*anyopaque, []const u8) anyerror!docstore_mod.DocStore.ScanAction) anyerror!void = null,
     scan_store_range: *const fn (
         ctx: ?*anyopaque,
@@ -711,21 +781,30 @@ pub const ComposedComponent = struct {
 };
 pub const ComposedComponentBatch = struct {
     alloc: Allocator,
-    results: []?types.SearchResult,
+    results: []?types.SearchResult = &.{},
     execution_ns: []u64 = &.{},
+    pair: ?struct { results: [2]?types.SearchResult, execution_ns: [2]u64 } = null,
     position: usize = 0,
+
+    fn slots(self: *@This()) []?types.SearchResult {
+        return if (self.pair) |*pair| &pair.results else self.results;
+    }
+
     pub fn deinit(self: *@This()) void {
-        for (self.results) |*result| if (result.*) |*owned| owned.deinit();
+        for (self.slots()) |*result| if (result.*) |*owned| owned.deinit();
         self.alloc.free(self.results);
         self.alloc.free(self.execution_ns);
     }
     pub fn lastExecutionNs(self: *const @This()) ?u64 {
-        return if (self.position != 0 and self.execution_ns.len == self.results.len) self.execution_ns[self.position - 1] else null;
+        if (self.position == 0) return null;
+        if (self.pair) |*pair| return pair.execution_ns[self.position - 1];
+        return if (self.execution_ns.len == self.results.len) self.execution_ns[self.position - 1] else null;
     }
     fn take(self: *@This()) !types.SearchResult {
-        if (self.position >= self.results.len) return error.InvalidQueryRequest;
-        const result = self.results[self.position] orelse return error.InvalidQueryRequest;
-        self.results[self.position] = null;
+        const results = self.slots();
+        if (self.position >= results.len) return error.InvalidQueryRequest;
+        const result = results[self.position] orelse return error.InvalidQueryRequest;
+        results[self.position] = null;
         self.position += 1;
         return result;
     }
@@ -734,51 +813,53 @@ pub const ComposedComponentBatch = struct {
 // source list prevents native point membership and ordered top-K admission.
 fn namedTextComponentRequest(req: types.SearchRequest, name: []const u8, query: types.TextQuery) types.SearchRequest {
     var child = req;
-    child.index_name = name;
+    // A list without its own index uses the request's (default) text index.
+    if (name.len > 0) child.index_name = name;
     child.full_text = query;
     child.full_text_queries = &.{};
     return child;
 }
 
-fn composedComponents(a: Allocator, req: types.SearchRequest) ![]ComposedComponent {
-    var components: std.ArrayList(ComposedComponent) = .empty;
-    errdefer components.deinit(a);
+fn composedComponents(buffer: []ComposedComponent, req: types.SearchRequest) []ComposedComponent {
+    var components: std.ArrayList(ComposedComponent) = .initBuffer(buffer);
     if (req.full_text_queries.len == 0) {
-        if (req.full_text) |text| try components.append(a, .{ .request = req, .query = .{ .text = text } }) else if (!isDefaultMatchAll(req.query) and isTextQuery(req.query)) try components.append(a, .{ .request = req, .query = .default_text });
+        if (req.full_text) |text| components.appendAssumeCapacity(.{ .request = req, .query = .{ .text = text } }) else if (!isDefaultMatchAll(req.query) and isTextQuery(req.query)) components.appendAssumeCapacity(.{ .request = req, .query = .default_text });
     } else {
         for (req.full_text_queries) |named| {
             const child = namedTextComponentRequest(req, named.index_name, named.query);
-            try components.append(a, .{ .request = child, .query = .{ .text = named.query } });
+            components.appendAssumeCapacity(.{ .request = child, .query = .{ .text = named.query } });
         }
     }
     var vectors = req;
     vectors.full_text = null;
     if (vectors.dense_queries.len == 0 and vectors.dense != null) {
-        try components.append(a, .{ .request = vectors, .query = .{ .dense = vectors.dense.? } });
+        components.appendAssumeCapacity(.{ .request = vectors, .query = .{ .dense = vectors.dense.? } });
     } else {
         for (vectors.dense_queries) |named| {
             var child = vectors;
             child.index_name = named.index_name;
-            try components.append(a, .{ .request = child, .query = .{ .dense = named.query } });
+            components.appendAssumeCapacity(.{ .request = child, .query = .{ .dense = named.query } });
         }
     }
     if (vectors.sparse_queries.len == 0 and vectors.sparse != null) {
-        try components.append(a, .{ .request = vectors, .query = .{ .sparse = vectors.sparse.? } });
+        components.appendAssumeCapacity(.{ .request = vectors, .query = .{ .sparse = vectors.sparse.? } });
     } else {
         for (vectors.sparse_queries) |named| {
             var child = vectors;
             child.index_name = named.index_name;
-            try components.append(a, .{ .request = child, .query = .{ .sparse = named.query } });
+            components.appendAssumeCapacity(.{ .request = child, .query = .{ .sparse = named.query } });
         }
     }
-    return components.toOwnedSlice(a);
+    return components.items;
 }
 
 pub const ComposedSearchExecutor = struct {
     ctx: ?*anyopaque,
     /// Optional independent component executions. Results must retain input
     /// order; fusion, graph dependencies and transforms remain on the caller.
-    search_components: ?*const fn (?*anyopaque, Allocator, []const ComposedComponent) anyerror!ComposedComponentBatch = null,
+    /// Returning null declines admission and uses the ordinary serial path.
+    search_components: ?*const fn (?*anyopaque, Allocator, []const ComposedComponent) anyerror!?ComposedComponentBatch = null,
+    component_ctx: ?*anyopaque = null,
     resolve_structured_doc_filter: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -847,6 +928,15 @@ pub const ComposedSearchExecutor = struct {
         base: *types.SearchResult,
         named_sets: []const graph_exec.NamedResultSet,
     ) anyerror!void,
+    /// Runs one traversal seeded from `base_hits` and returns the reached
+    /// nodes as hits scored by path distance. Required by graph retrievers.
+    search_graph: ?*const fn (
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        req: types.SearchRequest,
+        query: @FieldType(types.NamedGraphRetriever, "query"),
+        base_hits: []const types.SearchHit,
+    ) anyerror!types.SearchResult = null,
 };
 
 const TextDocNumSet = union(enum) {
@@ -885,6 +975,7 @@ pub const ResolvedTextDocNumFilter = struct {
 
 pub fn searchLookupOptions(req: types.SearchRequest) types.LookupOptions {
     return .{
+        .preserve_json_numbers = req.preserve_json_numbers,
         .fields = req.fields,
         .include_all_fields = req.include_all_fields,
     };
@@ -1060,16 +1151,21 @@ pub fn searchComposed(
         null;
     defer if (shared_text_filter) |*filter| filter.deinit(alloc);
 
+    var list_filters = ListFilterSet{ .alloc = alloc, .original = req };
+    defer list_filters.deinit();
+
     // Component bodies are not inputs to score fusion. The fusion executor
     // hydrates its final winners under the same pinned read authority. Keep
     // eager payloads where named graph inputs, highlights or hierarchy output
     // require those component-local bodies.
-    const defer_component_bodies = req.include_stored and
-        composedTextSourceCount(req) + composedEmbeddingSourceCount(req) > 1 and
-        req.graph_queries.len == 0 and req.highlight == null and !req.hasHitEvaluation() and
-        req.return_mode == .parent and !req.hierarchy_include_source and !req.hierarchy_include_unit and
-        !req.hierarchy_grouped_matches and req.aggregations_json.len == 0;
+    const defer_component_bodies = composedDefersComponentBodies(req);
     var shared_req = req;
+    const capture = req.captured_relations.len > 0 and !req.fusion_union;
+    const capture_window = capture and req.relationAggregationsNeedWindow();
+    if (capture) {
+        shared_req.offset = 0;
+        shared_req.limit = req.offset +| req.limit;
+    }
     if (defer_component_bodies) shared_req.include_stored = false;
     if (shared_filter) |*filter| {
         shared_req.resolved_doc_filter = filter;
@@ -1088,20 +1184,26 @@ pub fn searchComposed(
 
     var component_batch: ?ComposedComponentBatch = null;
     defer if (component_batch) |*batch| batch.deinit();
-    if (executor.search_components) |run| {
+    // Batched components share one request; per-list filters need their own.
+    if (executor.search_components != null and shared_req.list_filters.len == 0) {
+        const run = executor.search_components.?;
         // The optional single-dense profile sink is caller-owned mutable state.
         // Its existing serial executor remains authoritative when enabled.
         if (executor.search_dense_profiled == null or executor.dense_profile_sink == null) {
-            const components = try composedComponents(alloc, shared_req);
-            defer alloc.free(components);
-            if (components.len > 1) component_batch = try run(executor.ctx, alloc, components);
+            const count = composedTextSourceCount(shared_req) + composedEmbeddingSourceCount(shared_req);
+            if (count > 1) {
+                var pair: [2]ComposedComponent = undefined;
+                const buffer: []ComposedComponent = if (count == pair.len) &pair else try alloc.alloc(ComposedComponent, count);
+                defer if (count != pair.len) alloc.free(buffer);
+                component_batch = try run(executor.component_ctx orelse executor.ctx, alloc, composedComponents(buffer, shared_req));
+            }
         }
     }
 
     if (shared_req.full_text_queries.len == 0) {
         if (shared_req.full_text) |text| {
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, shared_req, text);
+            const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, try list_filters.request(executor, shared_req, "$full_text_results"), text);
             owned_results.appendAssumeCapacity(text_result);
             if (bench_query_profile) text_ns += if (component_batch) |*batch| batch.lastExecutionNs() orelse (platform_time.monotonicNs() - phase_start_ns) else platform_time.monotonicNs() - phase_start_ns;
             composed_candidate_count += text_result.hits.len;
@@ -1138,7 +1240,7 @@ pub fn searchComposed(
         }
     } else {
         for (shared_req.full_text_queries) |full_text_query| {
-            const text_req = namedTextComponentRequest(shared_req, full_text_query.index_name, full_text_query.query);
+            const text_req = namedTextComponentRequest(try list_filters.request(executor, shared_req, full_text_query.name), full_text_query.index_name, full_text_query.query);
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const text_result = if (component_batch) |*batch| try batch.take() else try executor.search_text_query(executor.ctx, alloc, text_req, full_text_query.query);
             owned_results.appendAssumeCapacity(text_result);
@@ -1173,7 +1275,7 @@ pub fn searchComposed(
         const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
             alloc,
-            vector_req,
+            try list_filters.request(executor, vector_req, vector_req.index_name orelse ""),
             vector_req.dense.?,
             executor,
             profile_dense_component,
@@ -1191,7 +1293,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.dense_queries) |dense_query| {
-            var dense_req = vector_req;
+            var dense_req = try list_filters.request(executor, vector_req, dense_query.index_name);
             dense_req.index_name = dense_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const dense_result = if (component_batch) |*batch| try batch.take() else try searchComposedDenseComponent(
@@ -1231,7 +1333,7 @@ pub fn searchComposed(
         });
     } else {
         for (vector_req.sparse_queries) |sparse_query| {
-            var sparse_req = vector_req;
+            var sparse_req = try list_filters.request(executor, vector_req, sparse_query.index_name);
             sparse_req.index_name = sparse_query.index_name;
             const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
             const sparse_result = if (component_batch) |*batch| try batch.take() else try executor.search_sparse(executor.ctx, alloc, sparse_req, sparse_query.query);
@@ -1249,12 +1351,32 @@ pub fn searchComposed(
         }
     }
 
+    if (shared_req.graph_retrievers.len > 0) {
+        try appendGraphRetrieverSets(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets, if (shared_filter) |*filter| filter else null, shared_text_filter != null);
+    }
+
     const fuse_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
     // Reranking and pruning are coordinator transforms. Keep their bounded
     // retrieval window through local fusion instead of truncating it to the
     // final page, and defer pruning until provider scores exist when present.
     var fusion_req = composedFusionRequest(shared_req);
     if (defer_component_bodies) fusion_req.include_stored = true;
+    if (shared_req.fusion_union) {
+        // The coordinator fuses globally from every shard's lists: keep each
+        // list's window, but return all its candidates with their per-list
+        // scores (`index_scores`) instead of a fused page.
+        var union_size: usize = 0;
+        for (named_sets.items) |set| union_size +|= set.hits.len;
+        fusion_req.offset = 0;
+        fusion_req.limit = @intCast(@min(union_size, std.math.maxInt(u32)));
+        fusion_req.pruner = null;
+    }
+    // In-process callers (Lite) capture the relations the request reads
+    // beyond the page; the fused window is the page plus its offset.
+    if (capture_window) {
+        fusion_req.offset = 0;
+        fusion_req.limit = shared_req.offset +| shared_req.limit;
+    }
     var base = if (named_sets.items.len == 0)
         try emptySearchResult(alloc)
     else if (named_sets.items.len == 1)
@@ -1263,30 +1385,46 @@ pub fn searchComposed(
         try executor.fuse_named_sets(executor.ctx, alloc, fusion_req, named_sets.items);
     if (bench_query_profile) fuse_ns = platform_time.monotonicNs() - fuse_start_ns;
     errdefer base.deinit();
-
-    const fused_resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, base.hits);
-    try named_sets.append(alloc, .{
-        .name = "$fused_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-    try named_sets.append(alloc, .{
-        .name = "$query_results",
-        .hits = base.hits,
-        .total_hits = base.total_hits,
-        .total_hits_relation = base.total_hits_relation,
-        .resolved_doc_set = fused_resolved_doc_set,
-    });
-
     try appendEmbeddingsResultAlias(alloc, shared_req, executor, &named_sets, &owned_results, &owned_resolved_sets);
+    const window = if (capture) base.hits[0..@min(base.hits.len, shared_req.limit)] else base.hits;
+    const skip = if (capture) @min(window.len, req.offset) else 0;
+    const page = window[skip..];
+    if (capture) {
+        for (shared_req.captured_relations) |name| {
+            if (types.isRetrieverListRelation(name)) {
+                if (graph_exec.findNamedSetByRef(named_sets.items, name)) |set| try base.recordRelationMembers(name, set.hits);
+            } else {
+                try base.recordRelationMembers(name, window);
+            }
+        }
+    }
+
+    const fused_set: graph_exec.NamedResultSet = .{
+        .name = "$fused_results",
+        .hits = window,
+        .total_hits = if (capture_window) @intCast(window.len) else base.total_hits,
+        .total_hits_relation = base.total_hits_relation,
+        .resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, window),
+    };
+    try named_sets.append(alloc, fused_set);
+    if (shared_req.relation_aggregation_sources.candidates) {
+        var candidates = fused_set;
+        candidates.name = "$candidates";
+        try named_sets.append(alloc, candidates);
+    }
+    var page_set = fused_set;
+    page_set.name = "$query_results";
+    page_set.hits = page;
+    if (capture) page_set.total_hits = @intCast(page.len);
+    if (skip != 0) page_set.resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, &owned_resolved_sets, page);
+    try named_sets.append(alloc, page_set);
 
     if (shared_req.graph_queries.len > 0) {
         const graph_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
         try executor.attach_graph_results(executor.ctx, alloc, shared_req, &base, named_sets.items);
         if (bench_query_profile) graph_ns = platform_time.monotonicNs() - graph_start_ns;
     }
+    if (capture and page.len != base.hits.len) try pageCapturedWindow(&base, skip, window.len);
     if (collect_sort_profile) {
         try base.setOwnedSortProfile(if (requestHasSortPageOptions(shared_req))
             composedExactSortProfileOrFallback(shared_req, exact_component_sort_profile, composed_candidate_count, base.hits.len, platform_time.monotonicNs() - composed_start_ns)
@@ -1310,6 +1448,22 @@ pub fn searchComposed(
         );
     }
     return base;
+}
+
+/// Move the selected page after graph consumers release their window slices.
+pub fn pageCapturedWindow(result: *types.SearchResult, start: usize, end: usize) !void {
+    const kept = try result.alloc.dupe(types.SearchHit, result.hits[start..end]);
+    for ([_][]types.SearchHit{ result.hits[0..start], result.hits[end..] }) |discarded| {
+        for (discarded) |*hit| {
+            if (result.stored_data_allocator) |body_allocator| {
+                if (hit.stored_data) |body| body_allocator.free(body);
+                hit.stored_data = null;
+            }
+            hit.deinit(result.alloc);
+        }
+    }
+    result.alloc.free(result.hits);
+    result.hits = kept;
 }
 
 fn validateComposedExactSortComponent(req: types.SearchRequest, result: types.SearchResult) !void {
@@ -1424,7 +1578,11 @@ fn appendEmbeddingsResultAlias(
     owned_results: *std.ArrayListUnmanaged(types.SearchResult),
     owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
 ) !void {
-    if (req.graph_queries.len == 0) return;
+    if (req.graph_queries.len == 0) {
+        for (req.captured_relations) |name| {
+            if (std.mem.eql(u8, name, "$embeddings_results")) break;
+        } else return;
+    }
     if (findComposedNamedSet(named_sets.items, "$embeddings_results") != null) return;
 
     var embedding_sets = std.ArrayListUnmanaged(graph_exec.NamedResultSet).empty;
@@ -1531,6 +1689,14 @@ fn approximateSortPageDiagnosticField(req: types.SearchRequest) []const u8 {
     }
     if (req.order_by.len > 0) return req.order_by[0].field;
     return "*";
+}
+
+/// `_score` descending, optionally followed by `_id` ascending: the order a
+/// top-k by score already defines, with ties broken by id.
+fn orderIsScoreOnly(order_by: []const types.SortField) bool {
+    if (order_by.len == 0 or order_by.len > 2) return false;
+    if (!sortFieldIsScore(order_by[0]) or !order_by[0].desc) return false;
+    return order_by.len == 1 or (sortFieldIsId(order_by[1]) and !order_by[1].desc);
 }
 
 fn sortFieldIsId(field: types.SortField) bool {
@@ -1655,6 +1821,180 @@ fn validateSortPageOptions(req: types.SearchRequest) !void {
     try validateSortCursorContract(req);
 }
 
+/// Resolves each per-list filter once, as the request filter AND the list's
+/// own filter, and hands out component requests that carry it.
+const ListFilterSet = struct {
+    alloc: Allocator,
+    original: types.SearchRequest,
+    resolved: std.ArrayListUnmanaged(struct { list: []const u8, filter: *doc_set.ResolvedDocFilter }) = .empty,
+    /// Composed parsed filters, alive as long as the filters resolved from them.
+    composed: std.ArrayListUnmanaged(*const filter_predicate.Parsed) = .empty,
+
+    fn deinit(self: *ListFilterSet) void {
+        for (self.resolved.items) |entry| {
+            entry.filter.deinit(self.alloc);
+            self.alloc.destroy(entry.filter);
+        }
+        self.resolved.deinit(self.alloc);
+        for (self.composed.items) |parsed| filter_predicate.destroyOwned(self.alloc, parsed);
+        self.composed.deinit(self.alloc);
+    }
+
+    fn request(self: *ListFilterSet, executor: anytype, base: types.SearchRequest, list: []const u8) !types.SearchRequest {
+        const own = for (self.original.list_filters) |entry| {
+            if (std.mem.eql(u8, entry.list, list)) break entry.filter_query_json;
+        } else return base;
+        for (self.resolved.items) |entry| if (std.mem.eql(u8, entry.list, list)) return withFilter(base, entry.filter);
+        const resolve = executor.resolve_structured_doc_filter orelse return error.UnsupportedQueryRequest;
+        var combined = self.original;
+        combined.filter_query_json = if (self.original.filter_query_json.len == 0)
+            own
+        else
+            try std.fmt.allocPrint(self.alloc, "{{\"bool\":{{\"filter\":[{s},{s}]}}}}", .{ self.original.filter_query_json, own });
+        defer if (self.original.filter_query_json.len != 0) self.alloc.free(combined.filter_query_json);
+        // The combined filter's parsed form, built from the parsed parts.
+        const own_parsed = filter_predicate.lookup(self.original.parsed_filters, own);
+        const request_parsed = filter_predicate.cachedFor(self.original.parsed_filter, null, self.original.filter_query_json);
+        if (own_parsed) |list_part| {
+            if (self.original.filter_query_json.len == 0) {
+                combined.parsed_filter = list_part;
+            } else if (request_parsed) |request_part| {
+                const composed = try filter_predicate.composeAllOwned(self.alloc, combined.filter_query_json, &.{ request_part, list_part });
+                self.composed.append(self.alloc, composed) catch |err| {
+                    filter_predicate.destroyOwned(self.alloc, composed);
+                    return err;
+                };
+                combined.parsed_filter = composed;
+            }
+        }
+        const filter = try self.alloc.create(doc_set.ResolvedDocFilter);
+        errdefer self.alloc.destroy(filter);
+        filter.* = (try resolve(executor.ctx, self.alloc, combined)) orelse return error.UnsupportedQueryRequest;
+        errdefer filter.deinit(self.alloc);
+        try self.resolved.append(self.alloc, .{ .list = list, .filter = filter });
+        return withFilter(base, filter);
+    }
+
+    fn withFilter(base: types.SearchRequest, filter: *doc_set.ResolvedDocFilter) types.SearchRequest {
+        var out = base;
+        out.resolved_doc_filter = filter;
+        out.resolved_doc_filter_owned = false;
+        out.filter_text = null;
+        out.exclusion_text = null;
+        out.filter_query_json = "";
+        out.exclusion_query_json = "";
+        return out;
+    }
+};
+
+/// A single named semantic arm also owns the public embeddings result alias.
+pub fn graphRetrieverSeedSet(req: types.SearchRequest, sets: []const graph_exec.NamedResultSet, ref: []const u8) ?graph_exec.NamedResultSet {
+    if (graph_exec.findNamedSetByRef(sets, ref)) |set| return set;
+    if (!std.mem.eql(u8, ref, "$embeddings_results") or composedEmbeddingSourceCount(req) != 1) return null;
+    if (req.dense_queries.len == 1) return findComposedNamedSet(sets, req.dense_queries[0].name);
+    if (req.sparse_queries.len == 1) return findComposedNamedSet(sets, req.sparse_queries[0].name);
+    return null;
+}
+
+/// Ranked traversals run before fusion: each starts from an earlier list, and
+/// a reached node scores 1 / (1 + path distance). Hits keep the request's
+/// membership filter, like every other retrieval list.
+fn appendGraphRetrieverSets(
+    alloc: Allocator,
+    shared_req: types.SearchRequest,
+    executor: anytype,
+    named_sets: *std.ArrayListUnmanaged(graph_exec.NamedResultSet),
+    owned_results: anytype,
+    owned_resolved_sets: *std.ArrayListUnmanaged(*doc_set.ResolvedDocSet),
+    filter: ?*const doc_set.ResolvedDocFilter,
+    has_text_filter: bool,
+) !void {
+    const search_graph = executor.search_graph orelse return error.UnsupportedQueryRequest;
+    if (has_text_filter) return error.UnsupportedQueryRequest;
+    if (filter) |value| {
+        if (value.hasLegacy() or value.include == .doc_keys or value.exclude == .doc_keys) return error.UnsupportedQueryRequest;
+    }
+    try owned_results.ensureUnusedCapacity(alloc, shared_req.graph_retrievers.len);
+    for (shared_req.graph_retrievers) |retriever| {
+        const start = graphRetrieverSeedSet(shared_req, named_sets.items, retriever.start_set) orelse return error.InvalidQueryRequest;
+        var graph_req = shared_req;
+        graph_req.graph_retrievers = &.{};
+        graph_req.clearGraphQueries();
+        // The seeds arrive as `base_hits`; the seeded traversal reads them
+        // through the `$query_results` selector whatever list they came from.
+        var query = retriever.query;
+        switch (query.start_nodes) {
+            .result_ref => |selector| {
+                var seeded = selector;
+                seeded.ref = "$query_results";
+                query.start_nodes = .{ .result_ref = seeded };
+            },
+            else => {},
+        }
+        // Reached nodes take the retriever's `score`, seeded by the start list.
+        const scoring = try @import("../../../api/traverse_score.zig").NodeScoring.create(alloc, retriever.score_json, start.hits);
+        defer scoring.destroy(alloc);
+        query.retriever_score = scoring.callback();
+        var result = try search_graph(executor.ctx, alloc, graph_req, query, start.hits);
+        errdefer result.deinit();
+        var kept = std.ArrayListUnmanaged(types.SearchHit).empty;
+        errdefer {
+            for (kept.items) |*hit| hit.deinit(result.alloc);
+            kept.deinit(result.alloc);
+        }
+        try kept.ensureTotalCapacity(result.alloc, result.hits.len);
+        for (result.hits) |*hit| {
+            const admitted = hit.source_table == null and if (filter) |value| blk: {
+                const ordinal = hit.doc_ordinal orelse break :blk false;
+                break :blk value.include.containsOrdinal(ordinal) and !value.exclude.containsOrdinal(ordinal);
+            } else true;
+            if (!admitted) {
+                hit.deinit(result.alloc);
+                continue;
+            }
+            kept.appendAssumeCapacity(hit.*);
+        }
+        // Every hit moved into `kept` or was released; retire the old array.
+        if (result.hits.len > 0) result.alloc.free(result.hits);
+        result.hits = &.{};
+        result.hits = try kept.toOwnedSlice(result.alloc);
+        const kept_len = result.hits.len;
+        std.mem.sort(types.SearchHit, result.hits, {}, struct {
+            fn less(_: void, left: types.SearchHit, right: types.SearchHit) bool {
+                const l = left.score orelse 0;
+                const r = right.score orelse 0;
+                if (l != r) return l > r;
+                return std.mem.lessThan(u8, left.id, right.id);
+            }
+        }.less);
+        result.total_hits = @intCast(kept_len);
+        result.total_hits_relation = .exact;
+        const resolved_doc_set = try resolveComposedHitsToDocSet(alloc, shared_req, executor, owned_resolved_sets, result.hits);
+        try named_sets.append(alloc, .{
+            .name = retriever.name,
+            .hits = result.hits,
+            .total_hits = result.total_hits,
+            .total_hits_relation = result.total_hits_relation,
+            .resolved_doc_set = resolved_doc_set,
+        });
+        owned_results.appendAssumeCapacity(result);
+    }
+}
+
+pub fn composedDefersComponentBodies(req: types.SearchRequest) bool {
+    return req.include_stored and
+        composedTextSourceCount(req) + composedEmbeddingSourceCount(req) > 1 and
+        req.graph_queries.len == 0 and req.highlight == null and !req.hasHitEvaluation() and
+        req.return_mode == .parent and !req.hierarchy_include_source and !req.hierarchy_include_unit and
+        !req.hierarchy_grouped_matches and req.aggregations_json.len == 0;
+}
+
+/// Ranked lists a composed search fuses (text, dense and sparse), before
+/// any traversal retrievers.
+pub fn composedListCount(req: types.SearchRequest) usize {
+    return composedTextSourceCount(req) + composedEmbeddingSourceCount(req);
+}
+
 fn composedTextSourceCount(req: types.SearchRequest) usize {
     if (req.full_text_queries.len > 0) return req.full_text_queries.len;
     if (req.full_text != null) return 1;
@@ -1734,26 +2074,15 @@ test "composed fusion preserves the coordinator reranker window" {
 
 test "reranker component paging includes the post-rerank offset" {
     const paging = componentPaging(.{
-        .limit = 5,
+        .limit = 10,
         .offset = 7,
         .reranker = .{
             .provider = .antfly,
             .field = "body",
-            .top_n = 10,
         },
     });
     try std.testing.expectEqual(@as(u32, 0), paging.offset);
     try std.testing.expectEqual(@as(u32, 17), paging.limit);
-
-    const legacy_top_n = componentPaging(.{
-        .limit = 5,
-        .reranker = .{
-            .provider = .antfly,
-            .field = "body",
-            .top_n = 2,
-        },
-    });
-    try std.testing.expectEqual(@as(u32, 2), legacy_top_n.limit);
 }
 
 test "composed vector component window matches component paging" {
@@ -1849,7 +2178,9 @@ fn rejectSortedQueryWithUnresolvedStoredFilters(
     }
 }
 
+pub const DenseOrdinalHint = @import("../catalog/filter_ordinals.zig").Hint;
 const NativeDenseConstraints = struct {
+    ordinal_hint: DenseOrdinalHint = .{},
     positive_filter: bool = false,
     filter_ids: []const u64 = &.{},
     filter_ids_owned: bool = false,
@@ -1866,6 +2197,7 @@ const NativeDenseConstraints = struct {
     exclusion_query_json_resolved: bool = false,
 
     pub fn deinit(self: *NativeDenseConstraints, alloc: Allocator) void {
+        if (self.ordinal_hint.ordinals.len > 0) alloc.free(self.ordinal_hint.ordinals);
         if (self.filter_ids_owned and self.filter_ids.len > 0) alloc.free(@constCast(self.filter_ids));
         if (self.exclude_ids_owned and self.exclude_ids.len > 0) alloc.free(@constCast(self.exclude_ids));
         if (self.broad_live_exclude_ids_owned and self.broad_live_exclude_ids.len > 0) alloc.free(@constCast(self.broad_live_exclude_ids));
@@ -1873,8 +2205,111 @@ const NativeDenseConstraints = struct {
     }
 };
 
+// The frozen owner has one index, immutable primary data and a fixed policy.
+// Materialize its actual native selection, never IDs from the scoring oracle.
+// Only the explicit fixture sets this thread-local for a single search call.
+pub const PassageFilter = struct {
+    arena: Allocator,
+    generation: *const anyopaque,
+    predicate: []const u8,
+    value: ?NativeDenseConstraints = null,
+    preparing: bool = true,
+    resolved: ?doc_set.ResolvedDocFilter = null,
+    identity: ?u64 = null,
+    owner: ?*const anyopaque = null,
+    hits: std.atomic.Value(usize) = .init(0),
+
+    pub fn bind(self: *@This(), owner: *const anyopaque, req: types.SearchRequest) !void {
+        if (!std.mem.eql(u8, self.predicate, req.filter_query_json) or req.resolved_doc_filter != null or req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or req.exclude_doc_ids.len != 0 or req.doc_filter_bindings.len != 0 or req.exclusion_query_json.len != 0 or req.filter_prefix.len != 0) return error.InvalidCoverPredicate;
+        if (self.preparing) {
+            self.owner = owner;
+            self.identity = req.identity_read_generation;
+        } else if (self.owner != owner or self.identity != req.identity_read_generation) return error.StaleCoverAuthority;
+    }
+
+    fn effectivePredicate(self: *@This(), req: types.SearchRequest) ![]const u8 {
+        // Algebraic lowering consumes the JSON and replaces it with a
+        // resolved include/exclude set. Reuse only the exact frozen binding.
+        if (req.filter_query_json.len != 0) return req.filter_query_json;
+        if (self.owner == null or self.identity != req.identity_read_generation) return error.UnboundCoverPredicate;
+        const ptr = req.resolved_doc_filter orelse return error.MissingResolvedSelection;
+        if (self.preparing) {
+            const src: *const doc_set.ResolvedDocFilter = @ptrCast(@alignCast(ptr));
+            self.resolved = .{
+                .include = try doc_set.cloneAlloc(self.arena, &src.include),
+                .exclude = try doc_set.cloneAlloc(self.arena, &src.exclude),
+                .legacy_include = try doc_set.cloneAlloc(self.arena, &src.legacy_include),
+                .legacy_exclude = try doc_set.cloneAlloc(self.arena, &src.legacy_exclude),
+            };
+        } else if (self.resolved == null or ptr != @as(*const anyopaque, &self.resolved.?)) return error.ForeignResolvedSelection;
+        return self.predicate;
+    }
+
+    fn copy(input: NativeDenseConstraints, a: Allocator) !NativeDenseConstraints {
+        var result = input;
+        result.filter_ids_owned = false;
+        result.exclude_ids_owned = false;
+        result.broad_live_exclude_ids_owned = false;
+        result.ordinal_hint.ordinals = &.{};
+        errdefer result.deinit(a);
+        result.filter_ids = try a.dupe(u64, input.filter_ids);
+        result.filter_ids_owned = true;
+        result.exclude_ids = try a.dupe(u64, input.exclude_ids);
+        result.exclude_ids_owned = true;
+        result.broad_live_exclude_ids = try a.dupe(u64, input.broad_live_exclude_ids);
+        result.broad_live_exclude_ids_owned = true;
+        result.ordinal_hint.ordinals = try a.dupe(u32, input.ordinal_hint.ordinals);
+        return result;
+    }
+    pub fn bytes(self: *const @This()) usize {
+        const v = self.value.?;
+        return 8 * (v.filter_ids.len + v.exclude_ids.len + v.broad_live_exclude_ids.len) + 4 * v.ordinal_hint.ordinals.len;
+    }
+    fn read(self: *@This(), a: Allocator, generation: *const anyopaque, rev: u64, predicate: []const u8) !NativeDenseConstraints {
+        const stored = self.value orelse return error.NoPreparedFilter;
+        if (generation != self.generation or stored.ordinal_hint.revision != rev or !std.mem.eql(u8, predicate, self.predicate)) return error.StalePreparedFilter;
+        _ = self.hits.fetchAdd(1, .monotonic);
+        return copy(stored, a);
+    }
+};
+pub threadlocal var passage_filter: ?*PassageFilter = null;
+// Only the post-timing reopen oracle uses this. Adaptive cost observations
+// can otherwise switch a small filtered search between exact and ANN.
+pub threadlocal var passage_selected: ?[]const u8 = null;
+pub threadlocal var passage_route: ?[]const u8 = null;
+pub threadlocal var passage_verify_hbc: bool = false;
+
+test "passage cover retains exclusions and refuses stale generation, predicate or ordinal identity" {
+    const a = std.testing.allocator;
+    var first: u8 = 0;
+    var second: u8 = 1;
+    const original = NativeDenseConstraints{
+        .positive_filter = true,
+        .filter_ids = &.{ 12, 27 },
+        .exclude_ids = &.{27},
+        .broad_live_exclude_ids = &.{27},
+        .ordinal_hint = .{ .revision = 4, .ordinals = &.{ 7, 8 } },
+    };
+    var selection = PassageFilter{ .arena = a, .generation = &first, .predicate = "tenant-a", .value = try PassageFilter.copy(original, a), .preparing = false };
+    defer selection.value.?.deinit(a);
+    var borrowed = try selection.read(a, &first, 4, "tenant-a");
+    defer borrowed.deinit(a);
+    try std.testing.expectEqualSlices(u64, original.filter_ids, borrowed.filter_ids);
+    try std.testing.expectEqualSlices(u32, original.ordinal_hint.ordinals, borrowed.ordinal_hint.ordinals);
+    try std.testing.expectEqualSlices(u64, original.exclude_ids, borrowed.exclude_ids);
+    try std.testing.expectEqualSlices(u64, original.broad_live_exclude_ids, borrowed.broad_live_exclude_ids);
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &second, 4, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 5, "tenant-a"));
+    try std.testing.expectError(error.StalePreparedFilter, selection.read(a, &first, 4, "tenant-b"));
+    try std.testing.expectEqual(1, selection.hits.load(.monotonic));
+}
+
 const NativeDocIdConstraints = struct {
     positive_filter: bool = false,
+    legacy_filter: doc_set.ResolvedDocSet = .none,
+    legacy_exclude: doc_set.ResolvedDocSet = .none,
+    primary_include: doc_set.ResolvedDocSet = .all,
+    primary_include_compact: bool = false,
     filter_doc_ids: []const []const u8 = &.{},
     exclude_doc_ids: []const []const u8 = &.{},
     filter_doc_nums: []const u32 = &.{},
@@ -1895,9 +2330,24 @@ const NativeDocIdConstraints = struct {
         if (self.filter_doc_nums_owned and self.filter_doc_nums.len > 0) alloc.free(@constCast(self.filter_doc_nums));
         if (self.exclude_doc_nums_owned and self.exclude_doc_nums.len > 0) alloc.free(@constCast(self.exclude_doc_nums));
         if (self.broad_live_exclude_doc_nums_owned and self.broad_live_exclude_doc_nums.len > 0) alloc.free(@constCast(self.broad_live_exclude_doc_nums));
+        self.legacy_filter.deinit(alloc);
+        self.legacy_exclude.deinit(alloc);
+        self.primary_include.deinit(alloc);
         self.* = undefined;
     }
 };
+
+pub const RangeProjectionCurrent = *const fn (?*anyopaque, Allocator, []const u8) anyerror!bool;
+pub const PrimaryResidualPopulation = struct {
+    rows: doc_set.ResolvedDocSet = .none,
+    legacy: doc_set.ResolvedDocSet = .none,
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        self.rows.deinit(alloc);
+        self.legacy.deinit(alloc);
+    }
+};
+pub const PrimaryResidualScope = *const fn (?*anyopaque, Allocator, ?u64, QueryExecutionControl, ?u64) anyerror!?PrimaryResidualPopulation;
 
 pub const StructuredFilterResolverExecutor = struct {
     open_logical_sources: ?LogicalSourceOpener = null,
@@ -1923,6 +2373,14 @@ pub const StructuredFilterResolverExecutor = struct {
         doc_ids: []const []const u8,
         generation: ?u64,
     ) anyerror!doc_set.ResolvedDocSet = null,
+    lookup_live_identity: ?*const fn (?*anyopaque, Allocator, []const []const u8, ?u64) anyerror!?[]?doc_set.DocOrdinal = null,
+    primary_residual_scope: ?PrimaryResidualScope = null,
+    range_projection_current: ?RangeProjectionCurrent = null,
+    share_legacy_matches: bool = false,
+    retain_primary_legacy_union: bool = false,
+    retain_legacy_union: bool = false,
+    legacy_matches: ?*doc_set.ResolvedDocSet = null,
+    structured_visibility_verified: ?*bool = null,
     live_filter_doc_set: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -1943,6 +2401,8 @@ pub const StructuredFilterResolverExecutor = struct {
         ctx: ?*anyopaque,
         generation: ?u64,
     ) anyerror!bool = null,
+    lookup_doc_nums_for_parent_keys: ?*const fn (?*anyopaque, Allocator, []const u8, []const []const u8, QueryExecutionControl) anyerror![]const u32 = null,
+    lookup_doc_nums_for_ordinal_set: ?*const fn (?*anyopaque, Allocator, []const u8, *const doc_set.ResolvedDocSet, QueryExecutionControl) anyerror![]const u32 = null,
     lookup_doc_nums_for_ordinals: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -1953,8 +2413,22 @@ pub const StructuredFilterResolverExecutor = struct {
     require_doc_num_projection_mapper: bool = false,
     project_ordinals_to_doc_ids: bool = true,
     text_snapshot_for_doc_num_projection: ?*const index_mod.IndexSnapshot = null,
+    text_project_parent_keys: bool = false,
+    control: query_mod.ExecutionControl = .{},
     apply_live_all_docs: bool = false,
     identity_read_generation: ?u64 = null,
+    /// A local text search pins this entry's analysis for its entire snapshot.
+    /// Re-entering reader admission after a mapper writer queues would wait
+    /// for that writer while still holding the lease it needs to proceed.
+    pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null,
+
+    fn lockAnalysis(self: @This(), entry: *index_manager_mod.IndexManager.TextIndex) void {
+        if (self.pinned_analysis == entry) {
+            entry.analysis_mutex.retainShared();
+        } else {
+            entry.lockAnalysisShared();
+        }
+    }
 };
 
 pub fn resolveStructuredDocFilterForComposedAlloc(
@@ -1973,18 +2447,21 @@ pub fn resolveStructuredDocFilterForComposedAlloc(
 
     var active_executor = executor;
     if (active_executor.identity_read_generation == null) active_executor.identity_read_generation = req.identity_read_generation;
-    var cache = StructuredFilterDocSetCache{};
-    defer cache.deinit(alloc);
 
+    const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     var out = doc_set.ResolvedDocFilter{};
     var owns_out = true;
     defer if (owns_out) out.deinit(alloc);
     var changed = false;
+    // Graph and explicit text-scope predicates have their own identity
+    // algebra. Keep the mixed result on the retrieval-only shared path.
+    const can_share_legacy = executor.share_legacy_matches and req.graph_queries.len == 0 and
+        req.doc_filter_bindings.len == 0 and req.return_mode == .parent and req.filter_text == null and req.exclusion_text == null;
 
     if (req.filter_text) |filter_text| {
         var include = (try collectFullTextResolvedDocSetAlloc(alloc, req, active_executor, filter_text)) orelse return null;
         defer include.deinit(alloc);
-        const next_include = (try doc_set.intersectAlloc(alloc, &out.include, &include)) orelse return null;
+        const next_include = (try combineComposedScope(alloc, active_executor, &out.include, &include, .intersection, control)) orelse return null;
         out.include.deinit(alloc);
         out.include = next_include;
         changed = true;
@@ -1993,25 +2470,39 @@ pub fn resolveStructuredDocFilterForComposedAlloc(
     if (req.exclusion_text) |exclusion_text| {
         var exclude = (try collectFullTextResolvedDocSetAlloc(alloc, req, active_executor, exclusion_text)) orelse return null;
         defer exclude.deinit(alloc);
-        const next_exclude = (try doc_set.unionAlloc(alloc, &out.exclude, &exclude)) orelse return null;
+        const next_exclude = (try combineComposedScope(alloc, active_executor, &out.exclude, &exclude, .union_set, control)) orelse return null;
         out.exclude.deinit(alloc);
         out.exclude = next_exclude;
         changed = true;
     }
 
     if (req.filter_query_json.len > 0) {
-        var include = (try collectStructuredFilterResolvedDocSetCachedAlloc(alloc, req, active_executor, &cache, req.filter_query_json)) orelse return null;
+        var scoped = req;
+        scoped.resolved_doc_filter = &out;
+        var resolver = active_executor;
+        if (can_share_legacy) resolver.legacy_matches = &out.legacy_include;
+        var include = (try collectStructuredFilterResolvedDocSetAlloc(alloc, scoped, resolver, req.filter_query_json)) orelse return null;
         defer include.deinit(alloc);
-        const next_include = (try doc_set.intersectAlloc(alloc, &out.include, &include)) orelse return null;
+        const next_include = (try combineComposedScope(alloc, active_executor, &out.include, &include, .intersection, control)) orelse return null;
         out.include.deinit(alloc);
         out.include = next_include;
         changed = true;
     }
 
     if (req.exclusion_query_json.len > 0) {
-        var exclude = (try collectStructuredFilterResolvedDocSetCachedAlloc(alloc, req, active_executor, &cache, req.exclusion_query_json)) orelse return null;
+        var scoped = req;
+        scoped.resolved_doc_filter = &out;
+        var resolver = active_executor;
+        if (can_share_legacy) resolver.legacy_matches = &out.legacy_exclude;
+        var exclude = (if (out.legacy_include != .none)
+            try collectExclusionWithinResidualUnion(alloc, req, resolver, &.{
+                .primary_include = out.include,
+                .legacy_filter = out.legacy_include,
+            })
+        else
+            try collectStructuredFilterResolvedDocSetAlloc(alloc, scoped, resolver, req.exclusion_query_json)) orelse return null;
         defer exclude.deinit(alloc);
-        const next_exclude = (try doc_set.unionAlloc(alloc, &out.exclude, &exclude)) orelse return null;
+        const next_exclude = (try combineComposedScope(alloc, active_executor, &out.exclude, &exclude, .union_set, control)) orelse return null;
         out.exclude.deinit(alloc);
         out.exclude = next_exclude;
         changed = true;
@@ -2020,6 +2511,100 @@ pub fn resolveStructuredDocFilterForComposedAlloc(
     if (!changed) return null;
     owns_out = false;
     return out;
+}
+
+fn combineComposedScope(
+    alloc: Allocator,
+    executor: StructuredFilterResolverExecutor,
+    left: *const doc_set.ResolvedDocSet,
+    right: *const doc_set.ResolvedDocSet,
+    operation: enum { intersection, union_set },
+    control: query_mod.ExecutionControl,
+) !?doc_set.ResolvedDocSet {
+    try control.check();
+    const combine: *const fn (Allocator, *const doc_set.ResolvedDocSet, *const doc_set.ResolvedDocSet) anyerror!?doc_set.ResolvedDocSet = switch (operation) {
+        .intersection => &doc_set.intersectAlloc,
+        .union_set => &doc_set.unionAlloc,
+    };
+    if (try combine(alloc, left, right)) |resolved| return resolved;
+    if (operation == .intersection) if (executor.resolve_doc_ids_to_doc_set) |lookup| {
+        const keys = if (left.* == .doc_keys) left else right;
+        const ordinals = if (left.* == .doc_keys) right else left;
+        if (keys.doc_keys.len < (ordinals.estimatedCardinality() orelse 0)) {
+            var mapped = try lookup(executor.ctx, alloc, keys.doc_keys, executor.identity_read_generation);
+            defer mapped.deinit(alloc);
+            if (try doc_set.intersectAlloc(alloc, &mapped, ordinals)) |resolved| return resolved;
+        }
+    };
+    const resolve = executor.resolve_doc_set_doc_ids orelse return null;
+    if (operation == .intersection) {
+        const keys = if (left.* == .doc_keys) left else right;
+        const ordinals = if (left.* == .doc_keys) right else left;
+        if (keys.doc_keys.len < (ordinals.estimatedCardinality() orelse 0)) {
+            return intersectOrdinalScopeWithKeysAlloc(alloc, executor, keys.doc_keys, ordinals, control);
+        }
+    }
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const left_keys = (try resolve(executor.ctx, a, left, executor.identity_read_generation)) orelse return null;
+    const right_keys = (try resolve(executor.ctx, a, right, executor.identity_read_generation)) orelse return null;
+    return combine(alloc, &.{ .doc_keys = left_keys }, &.{ .doc_keys = right_keys });
+}
+
+// Legacy keys can have a reverse mapping without a forward mapping. Walk the
+// ordinal operand in bounded batches and retain only identities in the intersection.
+pub fn intersectOrdinalScopeWithKeysAlloc(
+    alloc: Allocator,
+    executor: StructuredFilterResolverExecutor,
+    keys: []const []const u8,
+    ordinals: *const doc_set.ResolvedDocSet,
+    control: query_mod.ExecutionControl,
+) !?doc_set.ResolvedDocSet {
+    if (executor.lookup_live_identity) |lookup| if (try lookup(executor.ctx, alloc, keys, executor.identity_read_generation)) |mapped| {
+        defer alloc.free(mapped);
+        if (mapped.len != keys.len) return error.InvalidData;
+        var matches: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer matches.deinit(alloc);
+        for (keys, mapped) |key, ordinal| {
+            try control.check();
+            if (ordinal) |id| if (ordinals.containsOrdinal(id)) try matches.append(alloc, key);
+        }
+        return try doc_set.cloneDocKeysAlloc(alloc, matches.items);
+    };
+    var wanted: std.StringHashMapUnmanaged(void) = .empty;
+    defer wanted.deinit(alloc);
+    for (keys) |key| {
+        try control.check();
+        try wanted.put(alloc, key, {});
+    }
+    var matches: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer matches.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var bitmap_items = if (ordinals.* == .ordinal_bitmap) ordinals.ordinal_bitmap.iterator() else null;
+    var batch: [64]doc_set.DocOrdinal = undefined;
+    var offset: usize = 0;
+    while (wanted.count() != 0) {
+        try control.check();
+        const values = if (bitmap_items) |*items| values: {
+            var count: usize = 0;
+            while (count < batch.len) : (count += 1) batch[count] = items.next() orelse break;
+            break :values batch[0..count];
+        } else values: {
+            const start = offset;
+            offset = @min(start + batch.len, ordinals.ordinals.len);
+            break :values ordinals.ordinals[start..offset];
+        };
+        if (values.len == 0) break;
+        _ = scratch.reset(.retain_capacity);
+        const set: doc_set.ResolvedDocSet = .{ .ordinals = values };
+        const projected = (try executor.resolve_doc_set_doc_ids.?(executor.ctx, scratch.allocator(), &set, executor.identity_read_generation)) orelse return null;
+        for (projected) |key| {
+            if (wanted.fetchRemove(key)) |match| try matches.append(alloc, match.key);
+        }
+    }
+    return try doc_set.cloneDocKeysAlloc(alloc, matches.items);
 }
 
 pub fn resolveStructuredTextDocNumFilterForComposedAlloc(
@@ -2184,8 +2769,8 @@ fn deriveNativeDocIdConstraintsArena(
     var out = NativeDocIdConstraints{};
 
     if (req.filter_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_filter, req.filter_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectPositiveDocIdSuperset(alloc, compiled, &doc_ids)) {
                 out.filter_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2199,8 +2784,8 @@ fn deriveNativeDocIdConstraintsArena(
     }
 
     if (req.exclusion_query_json.len > 0) {
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, req.exclusion_query_json, .{});
-        if (try compilePatternFilterOptional(alloc, parsed.value)) |compiled| {
+        const parsed_tree = try filter_predicate.treeFor(alloc, req.parsed_exclusion, req.exclusion_query_json);
+        if (try compilePatternFilterOptional(alloc, parsed_tree)) |compiled| {
             var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
             if (try collectExactDocIds(alloc, compiled, &doc_ids)) {
                 const exclusion_doc_ids = try doc_ids.toOwnedSlice(alloc);
@@ -2233,6 +2818,101 @@ fn unionDocIdsArena(
     return try out.toOwnedSlice(alloc);
 }
 
+fn collectStructuredFilterWithinConstraints(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: StructuredFilterResolverExecutor,
+    constraints: *const NativeDocIdConstraints,
+    json: []const u8,
+) !?doc_set.ResolvedDocSet {
+    if (!constraints.positive_filter) return collectStructuredFilterResolvedDocSetAlloc(alloc, req, executor, json);
+    var scope = if (resolvedDocFilterFromRequest(req)) |prior| prior.* else doc_set.ResolvedDocFilter{};
+    var projected: ?[]u32 = null;
+    defer if (projected) |ordinals| alloc.free(ordinals);
+    var key_scope = std.heap.ArenaAllocator.init(alloc);
+    defer key_scope.deinit();
+    if (constraints.filter_doc_nums.len != 0) {
+        if (executor.text_snapshot_for_doc_num_projection) |snapshot| {
+            projected = try snapshot.docOrdinalsForDocNumsAlloc(alloc, constraints.filter_doc_nums);
+            if (projected) |ordinals| {
+                scope.include = .{ .ordinals = ordinals };
+            } else {
+                const key_alloc = key_scope.allocator();
+                var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+                const control = QueryExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
+                for (constraints.filter_doc_nums) |number| {
+                    try control.check();
+                    const key = (try snapshot.storedIdScoped(key_alloc, number)) orelse continue;
+                    try keys.append(key_alloc, key);
+                }
+                if (keys.items.len == 0) return .none;
+                scope.include = .{ .doc_keys = keys.items };
+            }
+        } else if (constraints.primary_include != .all) {
+            scope.include = constraints.primary_include;
+        } else if (!executor.project_ordinals_to_doc_ids and executor.lookup_doc_nums_for_ordinals == null and executor.lookup_doc_nums_for_ordinal_set == null and !executor.require_doc_num_projection_mapper) {
+            scope.include = .{ .ordinals = constraints.filter_doc_nums };
+            if (constraints.exclude_doc_nums.len != 0) scope.exclude = .{ .ordinals = constraints.exclude_doc_nums };
+        }
+    } else if (constraints.filter_doc_ids.len == 0) {
+        if (constraints.legacy_filter == .none and !constraints.primary_include_compact) return .none;
+        scope.include = constraints.primary_include;
+    }
+    var scoped = req;
+    if (constraints.filter_doc_ids.len != 0) {
+        scoped.filter_doc_ids = constraints.filter_doc_ids;
+        scoped.filter_doc_ids_positive = true;
+    }
+    scoped.exclude_doc_ids = constraints.exclude_doc_ids;
+    if (scope.include != .all) scoped.resolved_doc_filter = &scope;
+    return collectStructuredFilterResolvedDocSetAlloc(alloc, scoped, executor, json);
+}
+
+fn collectExclusionWithinResidualUnion(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: StructuredFilterResolverExecutor,
+    constraints: *const NativeDocIdConstraints,
+) !?doc_set.ResolvedDocSet {
+    var ordinal_scope = if (resolvedDocFilterFromRequest(req)) |prior| prior.* else doc_set.ResolvedDocFilter{};
+    ordinal_scope.include = constraints.primary_include;
+    var scoped = req;
+    scoped.resolved_doc_filter = &ordinal_scope;
+    var local = executor;
+    local.legacy_matches = null;
+    var rows_visible = false;
+    local.structured_visibility_verified = &rows_visible;
+    var known = (try collectStructuredFilterResolvedDocSetAlloc(alloc, scoped, local, req.exclusion_query_json)) orelse return null;
+    errdefer known.deinit(alloc);
+
+    var keys = req;
+    var key_scope = if (resolvedDocFilterFromRequest(req)) |prior| prior.* else doc_set.ResolvedDocFilter{};
+    key_scope.include = .all;
+    keys.resolved_doc_filter = &key_scope;
+    keys.filter_doc_ids = constraints.legacy_filter.doc_keys;
+    keys.filter_doc_ids_positive = true;
+    var keys_visible = false;
+    local.structured_visibility_verified = &keys_visible;
+    var legacy = (try collectStructuredFilterResolvedDocSetAlloc(alloc, keys, local, req.exclusion_query_json)) orelse {
+        known.deinit(alloc);
+        return null;
+    };
+    defer legacy.deinit(alloc);
+    if (executor.structured_visibility_verified) |verified| verified.* = rows_visible and keys_visible;
+    if (legacy == .none) return known;
+    if (try doc_set.unionAlloc(alloc, &known, &legacy)) |united| {
+        known.deinit(alloc);
+        return united;
+    }
+    if (legacy == .doc_keys and (known == .ordinals or known == .ordinal_bitmap)) {
+        executor.legacy_matches.?.* = legacy;
+        legacy = .none;
+        return known;
+    }
+    known.deinit(alloc);
+    return null;
+}
+
 fn deriveNativeDocIdConstraintsAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -2246,15 +2926,30 @@ fn deriveNativeDocIdConstraintsAlloc(
     if (active_executor.identity_read_generation == null) active_executor.identity_read_generation = req.identity_read_generation;
     var out = NativeDocIdConstraints{};
     errdefer out.deinit(alloc);
-    var structured_filter_doc_sets = StructuredFilterDocSetCache{};
-    defer structured_filter_doc_sets.deinit(alloc);
+
+    if ((req.filter_doc_ids_positive and req.filter_doc_ids.len == 0) or
+        (if (resolvedDocFilterFromRequest(req)) |filter| filter.exclude == .all else false))
+    {
+        markNativeDocIdConstraintsEmpty(&out, alloc);
+        out.filter_query_json_resolved = true;
+        out.exclusion_query_json_resolved = true;
+        return out;
+    }
 
     if (resolvedDocFilterFromRequest(req)) |filter| {
-        try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, filter, active_executor);
+        if (filter.hasLegacy()) {
+            try applySharedResidualUnionAlloc(alloc, &out, filter, active_executor);
+        } else try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, filter, active_executor);
     }
 
     const resolved_request_doc_ids = !active_executor.project_ordinals_to_doc_ids and active_executor.resolve_doc_ids_to_doc_set != null;
     if (req.filter_doc_ids_positive or req.filter_doc_ids.len > 0) {
+        if (out.legacy_filter == .doc_keys) {
+            const allowed = doc_set.ResolvedDocSet{ .doc_keys = req.filter_doc_ids };
+            const narrowed = (try doc_set.intersectAlloc(alloc, &out.legacy_filter, &allowed)).?;
+            out.legacy_filter.deinit(alloc);
+            out.legacy_filter = narrowed;
+        }
         if (resolved_request_doc_ids) {
             var resolved = try active_executor.resolve_doc_ids_to_doc_set.?(
                 active_executor.ctx,
@@ -2269,15 +2964,7 @@ fn deriveNativeDocIdConstraintsAlloc(
             };
             try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, active_executor);
         } else {
-            if (out.positive_filter) {
-                const intersected = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, req.filter_doc_ids);
-                if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
-                out.filter_doc_ids = intersected;
-                out.filter_doc_ids_owned = true;
-            } else {
-                out.filter_doc_ids = req.filter_doc_ids;
-            }
-            out.positive_filter = true;
+            try mergeNativePositiveKeys(alloc, &out, req.filter_doc_ids, false);
         }
         out.resolved_stored_filters = true;
     }
@@ -2316,6 +3003,7 @@ fn deriveNativeDocIdConstraintsAlloc(
                 .include = owned_resolved,
                 .exclude = .none,
             };
+            try intersectLegacyPositiveSetAlloc(alloc, &out, &owned_resolved, active_executor);
             try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, active_executor);
         }
     }
@@ -2333,6 +3021,7 @@ fn deriveNativeDocIdConstraintsAlloc(
             .include = owned_resolved,
             .exclude = .none,
         };
+        try intersectLegacyPositiveSetAlloc(alloc, &out, &owned_resolved, active_executor);
         try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, active_executor);
     }
 
@@ -2354,51 +3043,68 @@ fn deriveNativeDocIdConstraintsAlloc(
 
     if (req.filter_query_json.len > 0) {
         const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-        if (try collectStructuredFilterResolvedDocSetCachedAlloc(alloc, req, active_executor, &structured_filter_doc_sets, req.filter_query_json)) |resolved| {
+        var visible = false;
+        var resolver = active_executor;
+        resolver.structured_visibility_verified = &visible;
+        var matches_legacy: doc_set.ResolvedDocSet = .none;
+        defer matches_legacy.deinit(alloc);
+        if (resolver.retain_legacy_union) resolver.legacy_matches = &matches_legacy;
+        if (try collectStructuredFilterWithinConstraints(alloc, req, resolver, &out, req.filter_query_json)) |resolved| {
             var owned_resolved = resolved;
             defer owned_resolved.deinit(alloc);
+            if (out.legacy_filter == .doc_keys) {
+                var key_req = req;
+                var key_scope = if (resolvedDocFilterFromRequest(req)) |prior| prior.* else doc_set.ResolvedDocFilter{};
+                key_scope.include = .all;
+                key_req.resolved_doc_filter = &key_scope;
+                key_req.filter_doc_ids = out.legacy_filter.doc_keys;
+                key_req.filter_doc_ids_positive = true;
+                var key_resolver = resolver;
+                key_resolver.legacy_matches = null;
+                var keys = (try collectStructuredFilterResolvedDocSetAlloc(alloc, key_req, key_resolver, req.filter_query_json)) orelse return error.UnsupportedQueryRequest;
+                defer keys.deinit(alloc);
+                try intersectLegacyPositiveSetAlloc(alloc, &out, &keys, active_executor);
+            } else {
+                out.legacy_filter = matches_legacy;
+                matches_legacy = .none;
+            }
             const filter = doc_set.ResolvedDocFilter{
                 .include = owned_resolved,
                 .exclude = .none,
             };
-            try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, active_executor);
+            var application = active_executor;
+            if (visible) {
+                application.live_filter_doc_set = null;
+                application.nonvisible_doc_set = null;
+            }
+            if (out.legacy_filter != .none) {
+                out.primary_include.deinit(alloc);
+                out.primary_include = try doc_set.cloneAlloc(alloc, &owned_resolved);
+            }
+            if (out.legacy_filter != .none and application.retain_primary_legacy_union) {
+                out.primary_include_compact = true;
+                out.positive_filter = true;
+                out.resolved_stored_filters = true;
+            } else try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, application);
             out.filter_query_json_resolved = true;
         } else if (try collectStructuredFilterDocIdsAlloc(alloc, req, active_executor, req.filter_query_json)) |doc_ids| {
-            if (out.positive_filter) {
-                const intersected = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, doc_ids);
-                if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
-                freeDocIdSlice(alloc, doc_ids);
-                out.filter_doc_ids = intersected;
-            } else {
-                out.filter_doc_ids = doc_ids;
-            }
-            out.filter_doc_ids_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveKeys(alloc, &out, doc_ids, true);
             out.resolved_stored_filters = true;
             out.filter_query_json_resolved = true;
         } else {
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 const exact = active_executor.exact_doc_id_filters and try collectExactDocIds(arena_alloc, compiled, &doc_ids);
                 if (!exact) doc_ids.clearRetainingCapacity();
                 if (exact or try collectPositiveDocIdSuperset(arena_alloc, compiled, &doc_ids)) {
                     const owned_doc_ids = try dupeDocIdSliceAlloc(alloc, doc_ids.items);
-                    if (out.positive_filter) {
-                        const intersected = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, owned_doc_ids);
-                        if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
-                        freeDocIdSlice(alloc, owned_doc_ids);
-                        out.filter_doc_ids = intersected;
-                    } else {
-                        out.filter_doc_ids = owned_doc_ids;
-                    }
-                    out.filter_doc_ids_owned = true;
-                    out.positive_filter = true;
+                    try mergeNativePositiveKeys(alloc, &out, owned_doc_ids, true);
                     if (exact) {
                         out.filter_query_json_resolved = true;
                         out.resolved_stored_filters = true;
@@ -2415,8 +3121,8 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.filter_query_json, .{});
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_filter, req.filter_query_json);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var excluded_doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer excluded_doc_ids.deinit(arena_alloc);
                 try collectBoolMustNotExactDocIds(arena_alloc, compiled, &excluded_doc_ids);
@@ -2439,14 +3145,36 @@ fn deriveNativeDocIdConstraintsAlloc(
 
     if (req.exclusion_query_json.len > 0) {
         const phase_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
-        if (try collectStructuredFilterResolvedDocSetCachedAlloc(alloc, req, active_executor, &structured_filter_doc_sets, req.exclusion_query_json)) |resolved| {
+        var visible = false;
+        var resolver = active_executor;
+        resolver.structured_visibility_verified = &visible;
+        var matches_legacy: doc_set.ResolvedDocSet = .none;
+        defer matches_legacy.deinit(alloc);
+        if (resolver.retain_legacy_union) resolver.legacy_matches = &matches_legacy;
+        // A positive residual union includes keys outside its ordinal operand.
+        // Evaluate the exclusion over the request scope in this case.
+        const resolved_exclusion = if (out.legacy_filter == .none)
+            try collectStructuredFilterWithinConstraints(alloc, req, resolver, &out, req.exclusion_query_json)
+        else
+            try collectExclusionWithinResidualUnion(alloc, req, resolver, &out);
+        if (resolved_exclusion) |resolved| {
             var owned_resolved = resolved;
             defer owned_resolved.deinit(alloc);
+            if (matches_legacy != .none) {
+                const united = (try doc_set.unionAlloc(alloc, &out.legacy_exclude, &matches_legacy)).?;
+                out.legacy_exclude.deinit(alloc);
+                out.legacy_exclude = united;
+            }
             const filter = doc_set.ResolvedDocFilter{
                 .include = .all,
                 .exclude = owned_resolved,
             };
-            try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, active_executor);
+            var application = active_executor;
+            if (visible) {
+                application.live_filter_doc_set = null;
+                application.nonvisible_doc_set = null;
+            }
+            try applyResolvedDocFilterToNativeConstraintsAlloc(alloc, &out, &filter, application);
             out.exclusion_query_json_resolved = true;
         } else if (try collectStructuredFilterDocIdsAlloc(alloc, req, active_executor, req.exclusion_query_json)) |doc_ids| {
             if (out.exclude_doc_ids.len > 0) {
@@ -2464,9 +3192,9 @@ fn deriveNativeDocIdConstraintsAlloc(
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const arena_alloc = arena.allocator();
-            const parsed = try std.json.parseFromSlice(std.json.Value, arena_alloc, req.exclusion_query_json, .{});
-            try rejectStoredMatchFallback(parsed.value);
-            if (try compilePatternFilterOptional(arena_alloc, parsed.value)) |compiled| {
+            const parsed_tree = try filter_predicate.treeFor(arena_alloc, req.parsed_exclusion, req.exclusion_query_json);
+            try rejectStoredMatchFallback(parsed_tree);
+            if (try compilePatternFilterOptional(arena_alloc, parsed_tree)) |compiled| {
                 var doc_ids = std.ArrayListUnmanaged([]const u8).empty;
                 defer doc_ids.deinit(arena_alloc);
                 if (try collectExactDocIds(arena_alloc, compiled, &doc_ids)) {
@@ -2486,6 +3214,18 @@ fn deriveNativeDocIdConstraintsAlloc(
             }
         }
         if (bench_query_profile) exclusion_json_ns += platform_time.monotonicNs() - phase_start_ns;
+    }
+
+    if (out.legacy_filter == .doc_keys and req.exclude_doc_ids.len != 0) {
+        const denied = doc_set.ResolvedDocSet{ .doc_keys = req.exclude_doc_ids };
+        const narrowed = (try doc_set.differenceAlloc(alloc, &out.legacy_filter, &denied)).?;
+        out.legacy_filter.deinit(alloc);
+        out.legacy_filter = narrowed;
+    }
+
+    if (active_executor.text_snapshot_for_doc_num_projection) |snapshot| {
+        const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
+        try mergeLegacyResidualTextDocNumsAlloc(alloc, snapshot, &out, control, active_executor.text_project_parent_keys);
     }
 
     if (active_executor.apply_live_all_docs and !out.positive_filter) {
@@ -2510,6 +3250,29 @@ fn deriveNativeDocIdConstraintsAlloc(
     return out;
 }
 
+fn intersectLegacyPositiveSetAlloc(
+    alloc: Allocator,
+    out: *NativeDocIdConstraints,
+    include: *const doc_set.ResolvedDocSet,
+    executor: StructuredFilterResolverExecutor,
+) !void {
+    if (out.legacy_filter != .doc_keys or include.* == .all) return;
+    if (try doc_set.intersectAlloc(alloc, &out.legacy_filter, include)) |intersection| {
+        out.legacy_filter.deinit(alloc);
+        out.legacy_filter = intersection;
+        return;
+    }
+
+    // Preserve compatibility for analyzed predicates represented only as
+    // ordinals. These sets may contain a reverse-only identity.
+    const keys = (try docIdsForResolvedDocSetAlloc(alloc, include, executor)) orelse return error.UnsupportedQueryRequest;
+    defer freeDocIdSlice(alloc, keys);
+    const key_set = doc_set.ResolvedDocSet{ .doc_keys = keys };
+    const intersection = (try doc_set.intersectAlloc(alloc, &out.legacy_filter, &key_set)).?;
+    out.legacy_filter.deinit(alloc);
+    out.legacy_filter = intersection;
+}
+
 fn collectFullTextResolvedDocSetAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -2517,7 +3280,7 @@ fn collectFullTextResolvedDocSetAlloc(
     text_query: types.TextQuery,
 ) !?doc_set.ResolvedDocSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -2534,6 +3297,7 @@ fn collectFullTextResolvedDocSetAlloc(
         true,
         .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
         .{ .query = text_query, .request = req },
+        null,
     );
 }
 
@@ -2568,16 +3332,7 @@ fn applyResolvedTextDocNumFilterAlloc(
         .all => {},
         .doc_nums => |doc_nums| {
             const owned = try alloc.dupe(u32, doc_nums);
-            if (out.positive_filter and out.filter_doc_nums.len > 0) {
-                const intersected = try intersectDocNumsAlloc(alloc, out.filter_doc_nums, owned);
-                if (out.filter_doc_nums_owned and out.filter_doc_nums.len > 0) alloc.free(@constCast(out.filter_doc_nums));
-                alloc.free(owned);
-                out.filter_doc_nums = intersected;
-            } else {
-                out.filter_doc_nums = owned;
-            }
-            out.filter_doc_nums_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveNumbers(alloc, out, owned);
             out.resolved_stored_filters = true;
         },
     }
@@ -2600,6 +3355,79 @@ fn applyResolvedTextDocNumFilterAlloc(
     }
 }
 
+fn mergeLegacyResidualTextDocNumsAlloc(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    out: *NativeDocIdConstraints,
+    control: query_mod.ExecutionControl,
+    parent_keys: bool,
+) !void {
+    const includes = if (out.legacy_filter == .doc_keys) out.legacy_filter.doc_keys else &.{};
+    const excludes = if (out.legacy_exclude == .doc_keys) out.legacy_exclude.doc_keys else &.{};
+    if (includes.len == 0 and excludes.len == 0) return;
+    if (parent_keys) {
+        const added = try textDocNumsForParentKeysAlloc(alloc, snapshot, includes, control);
+        defer alloc.free(added);
+        const removed = try textDocNumsForParentKeysAlloc(alloc, snapshot, excludes, control);
+        defer alloc.free(removed);
+        var surviving: std.ArrayListUnmanaged(u32) = .empty;
+        defer surviving.deinit(alloc);
+        for (added) |doc| if (!containsSortedU32(removed, doc)) try surviving.append(alloc, doc);
+        try mergeResidualDocNumsAlloc(alloc, &out.filter_doc_nums, &out.filter_doc_nums_owned, surviving.items);
+        try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, removed);
+        return;
+    }
+    var slots: std.StringHashMapUnmanaged(u32) = .empty;
+    defer slots.deinit(alloc);
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    for ([_][]const []const u8{ includes, excludes }) |keys| {
+        for (keys) |key| {
+            try control.check();
+            const slot = try slots.getOrPut(alloc, key);
+            if (slot.found_existing) continue;
+            const id = std.math.cast(u32, frontier.count()) orelse return error.InvalidData;
+            slot.value_ptr.* = id;
+            try frontier.put(alloc, id, key);
+        }
+    }
+    var documents = try snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, frontier, control);
+    defer documents.deinit();
+    var included = try std.DynamicBitSetUnmanaged.initEmpty(alloc, frontier.count());
+    defer included.deinit(alloc);
+    for (includes) |key| included.set(slots.get(key).?);
+    var excluded = std.DynamicBitSetUnmanaged{};
+    defer excluded.deinit(alloc);
+    excluded = try std.DynamicBitSetUnmanaged.initEmpty(alloc, frontier.count());
+    for (excludes) |key| excluded.set(slots.get(key).?);
+
+    var added = std.ArrayListUnmanaged(u32).empty;
+    defer added.deinit(alloc);
+    var removed = std.ArrayListUnmanaged(u32).empty;
+    defer removed.deinit(alloc);
+    var matches = documents.ordinals.iterator();
+    while (matches.next()) |match| {
+        try control.check();
+        const doc_num = match.key_ptr.*;
+        const slot = match.value_ptr.*;
+        if (excluded.isSet(slot)) {
+            try removed.append(alloc, doc_num);
+        } else if (included.isSet(slot)) {
+            try added.append(alloc, doc_num);
+        }
+    }
+    try mergeResidualDocNumsAlloc(alloc, &out.filter_doc_nums, &out.filter_doc_nums_owned, added.items);
+    try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, removed.items);
+}
+
+fn mergeResidualDocNumsAlloc(alloc: Allocator, doc_nums: *[]const u32, owned: *bool, added: []const u32) !void {
+    if (added.len == 0) return;
+    const merged = try unionDocNumsAlloc(alloc, doc_nums.*, added);
+    if (owned.* and doc_nums.*.len != 0) alloc.free(doc_nums.*);
+    doc_nums.* = merged;
+    owned.* = true;
+}
+
 fn applyResolvedDocFilterAlloc(
     alloc: Allocator,
     out: *NativeDocIdConstraints,
@@ -2615,6 +3443,8 @@ fn applyResolvedDocFilterAlloc(
     const exclude_set = try maybeLiveFilterResolvedDocSetAlloc(alloc, &filter.exclude, executor, &live_exclude);
 
     if (exclude_set.* == .all) {
+        out.legacy_filter.deinit(alloc);
+        out.primary_include.deinit(alloc);
         markNativeDocIdConstraintsEmpty(out, alloc);
         return;
     }
@@ -2624,34 +3454,21 @@ fn applyResolvedDocFilterAlloc(
     }
 
     var include_represented = include_set.* == .all;
-    if (executor.project_ordinals_to_doc_ids or resolvedSetHasDocKeys(include_set)) {
+    if (include_set.* == .doc_keys and executor.lookup_doc_nums_for_parent_keys != null) {
+        const project = executor.lookup_doc_nums_for_parent_keys.?;
+        try mergeNativePositiveNumbers(alloc, out, try project(executor.ctx, alloc, executor.doc_num_index_name.?, include_set.doc_keys, executor.control));
+        out.resolved_stored_filters = true;
+        include_represented = true;
+    } else if (executor.project_ordinals_to_doc_ids or resolvedSetHasDocKeys(include_set)) {
         if (try docIdsForResolvedDocSetAlloc(alloc, include_set, executor)) |ids| {
-            if (out.positive_filter) {
-                const intersected = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, ids);
-                if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
-                freeDocIdSlice(alloc, ids);
-                out.filter_doc_ids = intersected;
-            } else {
-                out.filter_doc_ids = ids;
-            }
-            out.filter_doc_ids_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveKeys(alloc, out, ids, true);
             out.resolved_stored_filters = true;
             include_represented = true;
         }
     }
     if (!executor.project_ordinals_to_doc_ids) {
         if (try docNumsForResolvedDocSetWithExecutorAlloc(alloc, include_set, executor)) |doc_nums| {
-            if (out.positive_filter and out.filter_doc_nums.len > 0) {
-                const intersected = try intersectDocNumsAlloc(alloc, out.filter_doc_nums, doc_nums);
-                if (out.filter_doc_nums_owned and out.filter_doc_nums.len > 0) alloc.free(@constCast(out.filter_doc_nums));
-                alloc.free(doc_nums);
-                out.filter_doc_nums = intersected;
-            } else {
-                out.filter_doc_nums = doc_nums;
-            }
-            out.filter_doc_nums_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveNumbers(alloc, out, doc_nums);
             out.resolved_stored_filters = true;
             include_represented = true;
         }
@@ -2674,7 +3491,14 @@ fn applyResolvedDocFilterAlloc(
             exclude_represented = true;
         }
     }
-    if (executor.project_ordinals_to_doc_ids or resolvedSetHasDocKeys(exclude_set)) {
+    if (exclude_set.* == .doc_keys and executor.lookup_doc_nums_for_parent_keys != null) {
+        const project = executor.lookup_doc_nums_for_parent_keys.?;
+        const numbers = try project(executor.ctx, alloc, executor.doc_num_index_name.?, exclude_set.doc_keys, executor.control);
+        defer alloc.free(numbers);
+        try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, numbers);
+        out.resolved_stored_filters = true;
+        exclude_represented = true;
+    } else if (executor.project_ordinals_to_doc_ids or resolvedSetHasDocKeys(exclude_set)) {
         if (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) |ids| {
             if (out.exclude_doc_ids.len > 0) {
                 const merged = try unionDocIdsAlloc(alloc, out.exclude_doc_ids, ids);
@@ -2707,7 +3531,7 @@ fn applyLiveAllDocFilterToNativeConstraintsAlloc(
     // docs — their old doc nums map to no live ordinal — and an exclusion of
     // non-visible ordinals cannot express that.
     const exclusion_representable = executor.text_snapshot_for_doc_num_projection == null and
-        executor.lookup_doc_nums_for_ordinals == null and
+        executor.lookup_doc_nums_for_ordinals == null and executor.lookup_doc_nums_for_ordinal_set == null and
         !executor.require_doc_num_projection_mapper;
     if (executor.nonvisible_doc_set != null and exclusion_representable) {
         const nonvisible = executor.nonvisible_doc_set.?;
@@ -2774,19 +3598,121 @@ fn applyLiveAllDocFilterToNativeConstraintsAlloc(
     out.resolved_stored_filters = resolved_stored_filters_before_live_filter;
 }
 
+fn applySharedResidualUnionAlloc(alloc: Allocator, out: *NativeDocIdConstraints, filter: *const doc_set.ResolvedDocFilter, executor: StructuredFilterResolverExecutor) !void {
+    var ready = executor;
+    ready.live_filter_doc_set = null;
+    ready.nonvisible_doc_set = null;
+    if (!executor.retain_legacy_union) {
+        if (executor.resolve_doc_set_doc_ids == null) return error.UnsupportedQueryRequest;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        var flattened = doc_set.ResolvedDocFilter{};
+        defer flattened.deinit(alloc);
+        flattened.include = if (filter.legacy_include == .none)
+            try doc_set.cloneAlloc(alloc, &filter.include)
+        else
+            try mergeResidualPopulationMatches(alloc, scratch.allocator(), executor, &filter.include, &filter.legacy_include);
+        flattened.exclude = if (filter.legacy_exclude == .none)
+            try doc_set.cloneAlloc(alloc, &filter.exclude)
+        else
+            try mergeResidualPopulationMatches(alloc, scratch.allocator(), executor, &filter.exclude, &filter.legacy_exclude);
+        return applyResolvedDocFilterToNativeConstraintsAlloc(alloc, out, &flattened, ready);
+    }
+    out.legacy_filter = try doc_set.cloneAlloc(alloc, &filter.legacy_include);
+    out.legacy_exclude = try doc_set.cloneAlloc(alloc, &filter.legacy_exclude);
+    if (executor.retain_primary_legacy_union and filter.legacy_include != .none) {
+        out.primary_include = try doc_set.cloneAlloc(alloc, &filter.include);
+        out.primary_include_compact = true;
+        out.positive_filter = true;
+        out.resolved_stored_filters = true;
+        return applyResolvedDocFilterToNativeConstraintsAlloc(alloc, out, &.{ .exclude = filter.exclude }, ready);
+    }
+    return applyResolvedDocFilterToNativeConstraintsAlloc(alloc, out, filter, ready);
+}
+
 fn applyResolvedDocFilterToNativeConstraintsAlloc(
     alloc: Allocator,
     out: *NativeDocIdConstraints,
     filter: *const doc_set.ResolvedDocFilter,
     executor: StructuredFilterResolverExecutor,
 ) !void {
+    if (executor.require_doc_num_projection_mapper and filter.include != .all and filter.include != .doc_keys) {
+        if (try doc_set.intersectAlloc(alloc, &out.primary_include, &filter.include)) |narrowed| {
+            out.primary_include.deinit(alloc);
+            out.primary_include = narrowed;
+        }
+    }
     if (executor.text_snapshot_for_doc_num_projection) |snapshot| {
         return try applyResolvedDocFilterToTextDocNumsAlloc(alloc, snapshot, out, filter, executor);
     }
     return try applyResolvedDocFilterAlloc(alloc, out, filter, executor);
 }
 
+// A positive constraint with neither representation is the canonical empty
+// set. Populated representations are independent conjuncts.
+fn mergeNativePositiveKeys(alloc: Allocator, out: *NativeDocIdConstraints, keys: []const []const u8, owned: bool) !void {
+    if (keys.len == 0 or (out.positive_filter and out.filter_doc_ids.len == 0 and out.filter_doc_nums.len == 0 and !out.primary_include_compact)) {
+        if (owned) freeDocIdSlice(alloc, keys);
+        markNativeDocIdConstraintsEmpty(out, alloc);
+        return;
+    }
+    if (out.filter_doc_ids.len != 0) {
+        defer if (owned) freeDocIdSlice(alloc, keys);
+        const intersection = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, keys);
+        if (intersection.len == 0) {
+            freeDocIdSlice(alloc, intersection);
+            markNativeDocIdConstraintsEmpty(out, alloc);
+            return;
+        }
+        if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
+        out.filter_doc_ids = intersection;
+        out.filter_doc_ids_owned = true;
+    } else {
+        out.filter_doc_ids = keys;
+        out.filter_doc_ids_owned = owned;
+    }
+    out.positive_filter = true;
+}
+
+fn mergeNativePositiveNumbers(alloc: Allocator, out: *NativeDocIdConstraints, numbers: []const u32) !void {
+    if (numbers.len == 0 or (out.positive_filter and out.filter_doc_ids.len == 0 and out.filter_doc_nums.len == 0 and !out.primary_include_compact)) {
+        alloc.free(numbers);
+        markNativeDocIdConstraintsEmpty(out, alloc);
+        return;
+    }
+    if (out.filter_doc_nums.len != 0) {
+        defer alloc.free(numbers);
+        const intersection = try intersectDocNumsAlloc(alloc, out.filter_doc_nums, numbers);
+        if (intersection.len == 0) {
+            alloc.free(intersection);
+            markNativeDocIdConstraintsEmpty(out, alloc);
+            return;
+        }
+        if (out.filter_doc_nums_owned) alloc.free(out.filter_doc_nums);
+        out.filter_doc_nums = intersection;
+    } else out.filter_doc_nums = numbers;
+    out.filter_doc_nums_owned = true;
+    out.positive_filter = true;
+}
+
+test "optional numeric range intersects native constraints across identity representations" {
+    const alloc = std.testing.allocator;
+    var constraints = NativeDocIdConstraints{};
+    defer constraints.deinit(alloc);
+    try mergeNativePositiveNumbers(alloc, &constraints, try alloc.dupe(u32, &.{ 3, 5 }));
+    try mergeNativePositiveKeys(alloc, &constraints, &.{ "b", "c" }, false);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 5 }, constraints.filter_doc_nums);
+    try std.testing.expectEqual(@as(usize, 2), constraints.filter_doc_ids.len);
+
+    try mergeNativePositiveKeys(alloc, &constraints, &.{"different"}, false);
+    try mergeNativePositiveNumbers(alloc, &constraints, try alloc.dupe(u32, &.{3}));
+    try std.testing.expect(constraints.positive_filter);
+    try std.testing.expectEqual(@as(usize, 0), constraints.filter_doc_nums.len);
+    try std.testing.expectEqual(@as(usize, 0), constraints.filter_doc_ids.len);
+}
+
 fn markNativeDocIdConstraintsEmpty(out: *NativeDocIdConstraints, alloc: Allocator) void {
+    if (out.primary_include_compact) out.primary_include.deinit(alloc);
     if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
     if (out.exclude_doc_ids_owned) freeDocIdSlice(alloc, out.exclude_doc_ids);
     if (out.filter_doc_nums_owned and out.filter_doc_nums.len > 0) alloc.free(@constCast(out.filter_doc_nums));
@@ -2819,6 +3745,8 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
     const exclude_set = try maybeLiveFilterResolvedDocSetAlloc(alloc, &filter.exclude, executor, &live_exclude);
 
     if (exclude_set.* == .all) {
+        out.legacy_filter.deinit(alloc);
+        out.primary_include.deinit(alloc);
         markNativeDocIdConstraintsEmpty(out, alloc);
         return;
     }
@@ -2831,33 +3759,22 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
     var include_represented = include_set.* == .all;
     if (can_project_ordinals) {
         if (try textDocNumsForResolvedDocSetAlloc(alloc, snapshot, include_set)) |doc_nums| {
-            if (out.positive_filter and out.filter_doc_nums.len > 0) {
-                const intersected = try intersectDocNumsAlloc(alloc, out.filter_doc_nums, doc_nums);
-                if (out.filter_doc_nums_owned and out.filter_doc_nums.len > 0) alloc.free(@constCast(out.filter_doc_nums));
-                alloc.free(doc_nums);
-                out.filter_doc_nums = intersected;
-            } else {
-                out.filter_doc_nums = doc_nums;
-            }
-            out.filter_doc_nums_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveNumbers(alloc, out, doc_nums);
             out.resolved_stored_filters = true;
             include_represented = true;
         }
     }
 
+    if (!include_represented and executor.text_project_parent_keys) {
+        const ids = (try docIdsForResolvedDocSetAlloc(alloc, include_set, executor)) orelse return error.UnsupportedQueryRequest;
+        defer freeDocIdSlice(alloc, ids);
+        try mergeNativePositiveNumbers(alloc, out, try textDocNumsForParentKeysAlloc(alloc, snapshot, ids, executor.control));
+        out.resolved_stored_filters = true;
+        include_represented = true;
+    }
     if (!include_represented) {
         if (try docIdsForResolvedDocSetAlloc(alloc, include_set, executor)) |ids| {
-            if (out.positive_filter) {
-                const intersected = try intersectDocIdsAlloc(alloc, out.filter_doc_ids, ids);
-                if (out.filter_doc_ids_owned) freeDocIdSlice(alloc, out.filter_doc_ids);
-                freeDocIdSlice(alloc, ids);
-                out.filter_doc_ids = intersected;
-            } else {
-                out.filter_doc_ids = ids;
-            }
-            out.filter_doc_ids_owned = true;
-            out.positive_filter = true;
+            try mergeNativePositiveKeys(alloc, out, ids, true);
             out.resolved_stored_filters = true;
             include_represented = true;
         }
@@ -2881,6 +3798,15 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
         }
     }
 
+    if (!exclude_represented and executor.text_project_parent_keys) {
+        const ids = (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) orelse return error.UnsupportedQueryRequest;
+        defer freeDocIdSlice(alloc, ids);
+        const numbers = try textDocNumsForParentKeysAlloc(alloc, snapshot, ids, executor.control);
+        defer alloc.free(numbers);
+        try mergeResidualDocNumsAlloc(alloc, &out.exclude_doc_nums, &out.exclude_doc_nums_owned, numbers);
+        out.resolved_stored_filters = true;
+        exclude_represented = true;
+    }
     if (!exclude_represented) {
         if (try docIdsForResolvedDocSetAlloc(alloc, exclude_set, executor)) |ids| {
             if (out.exclude_doc_ids.len > 0) {
@@ -2897,6 +3823,40 @@ fn applyResolvedDocFilterToTextDocNumsAlloc(
         }
     }
     if (!exclude_represented) return error.UnsupportedQueryRequest;
+}
+
+fn textDocNumsForParentKeysAlloc(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    keys: []const []const u8,
+    control: query_mod.ExecutionControl,
+) ![]u32 {
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    for (keys, 0..) |key, i| {
+        try control.check();
+        try frontier.put(alloc, std.math.cast(u32, i) orelse return error.InvalidData, key);
+    }
+    var documents = try snapshot.collectParentKeyDocNumsAlloc(alloc, frontier, control);
+    defer documents.deinit();
+    var exact: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer exact.deinit(alloc);
+    var wanted = frontier.iterator();
+    while (wanted.next()) |key| {
+        try control.check();
+        const id = key.value_ptr.*;
+        if (internal_keys.isChunkArtifactRecordKey(id) or internal_keys.isAssetArtifactKey(id) or internal_keys.isDocumentUnitArtifactRecordKey(id))
+            try exact.put(alloc, key.key_ptr.*, id);
+    }
+    if (exact.count() != 0) {
+        var matches = try snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, exact, control);
+        defer matches.deinit();
+        try documents.bitmap.orWith(&matches.bitmap);
+    }
+    const numbers = try alloc.alloc(u32, documents.bitmap.cardinality());
+    var members = documents.bitmap.iterator();
+    for (numbers) |*number| number.* = members.next().?;
+    return numbers;
 }
 
 fn textDocNumsForResolvedDocSetAlloc(
@@ -2932,6 +3892,7 @@ fn maybeLiveFilterResolvedDocSetAlloc(
             if (try nonvisible(executor.ctx, alloc, executor.identity_read_generation)) |resolved_nonvisible| {
                 var owned_nonvisible = resolved_nonvisible;
                 defer owned_nonvisible.deinit(alloc);
+                if (owned_nonvisible == .none) return set;
                 if (try doc_set.differenceAlloc(alloc, set, &owned_nonvisible)) |visible| {
                     owned.* = visible;
                     return &owned.*.?;
@@ -2976,6 +3937,10 @@ fn docNumsForResolvedDocSetWithExecutorAlloc(
 ) !?[]const u32 {
     switch (set.*) {
         .ordinals, .ordinal_bitmap => {
+            if (executor.lookup_doc_nums_for_ordinal_set) |lookup| {
+                const index_name = executor.doc_num_index_name orelse return error.UnsupportedQueryRequest;
+                return try lookup(executor.ctx, alloc, index_name, set, executor.control);
+            }
             const lookup = executor.lookup_doc_nums_for_ordinals orelse {
                 if (executor.require_doc_num_projection_mapper) return error.UnsupportedQueryRequest;
                 return try docNumsForResolvedDocSetAlloc(alloc, set);
@@ -3297,6 +4262,7 @@ const SortValue = union(enum) {
 const NativeSortValueLoader = struct {
     ctx: ?*anyopaque = null,
     require_native: bool = false,
+    prepare_hit: ?*const fn (?*anyopaque, Allocator, *types.SearchHit) anyerror!void = null,
     load: *const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -7166,6 +8132,9 @@ const TextDocValueSortContext = struct {
     reads: ?segment_mod.TypedReadScope = null,
     snapshot: *const index_mod.IndexSnapshot,
     ordinal_to_text_doc_id: ?*const std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32) = null,
+    exceptional_doc_nums: ?*const std.StringHashMapUnmanaged(u32) = null,
+    control: QueryExecutionControl = .{},
+
     fn deinit(self: *TextDocValueSortContext) void {
         if (self.reads) |*reads| reads.deinit();
     }
@@ -7196,7 +8165,7 @@ fn nativeSortValueFromTextDocValuesAlloc(
     defer segment_lease.deinit();
     const segment = segment_lease.entry;
     try reads.retainSegment(segment_lease);
-    const reader = (try reads.get(&segment.reader, field)) orelse {
+    const reader = (try reads.get(segment.reader.encoded(), field)) orelse {
         if (try segment.reader.provesNullIndexSortField(field)) return .null_value;
         logNativeDocValueLoadFailure(field, "missing_doc_values_section");
         return error.UnsupportedExactSort;
@@ -7301,6 +8270,26 @@ fn nativeSortValueFromTextDocValuesAlloc(
     };
 }
 
+fn prepareTextSortHit(ctx: ?*anyopaque, alloc: Allocator, hit: *types.SearchHit) anyerror!void {
+    const sort_ctx: *TextDocValueSortContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    if (hit.native_text_doc_id != null) return;
+    if (hit.doc_ordinal) |ordinal| {
+        if (sort_ctx.ordinal_to_text_doc_id) |map| {
+            if (map.contains(ordinal)) return;
+        }
+    }
+    if (sort_ctx.exceptional_doc_nums) |map| {
+        if (map.contains(hit.id)) return;
+    }
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    try frontier.put(alloc, 0, hit.id);
+    var matches = try sort_ctx.snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, frontier, sort_ctx.control);
+    defer matches.deinit();
+    var docs = matches.bitmap.iterator();
+    while (docs.next()) |doc_num| hit.native_text_doc_id = doc_num;
+}
+
 fn loadTextDocValueSortValue(
     ctx: ?*anyopaque,
     alloc: Allocator,
@@ -7309,9 +8298,15 @@ fn loadTextDocValueSortValue(
 ) anyerror!?SortValue {
     const sort_ctx: *TextDocValueSortContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     const native_text_doc_id = hit.native_text_doc_id orelse blk: {
-        const ordinal = hit.doc_ordinal orelse return null;
-        const ordinal_map = sort_ctx.ordinal_to_text_doc_id orelse return null;
-        break :blk ordinal_map.get(ordinal) orelse return null;
+        if (hit.doc_ordinal) |ordinal| {
+            if (sort_ctx.ordinal_to_text_doc_id) |map| {
+                if (map.get(ordinal)) |doc_num| break :blk doc_num;
+            }
+        }
+        if (sort_ctx.exceptional_doc_nums) |map| {
+            if (map.get(hit.id)) |doc_num| break :blk doc_num;
+        }
+        return null;
     };
     if (sort_ctx.reads == null) sort_ctx.reads = segment_mod.TypedReadScope.init(alloc);
     return try nativeSortValueFromTextDocValuesAlloc(alloc, &sort_ctx.reads.?, sort_ctx.snapshot, native_text_doc_id, field);
@@ -7329,6 +8324,9 @@ fn decorateSortHitAlloc(
 ) !DecoratedSortHit {
     var owned_hit = hit;
     errdefer owned_hit.deinit(alloc);
+    if (native_loader) |loader| {
+        if (loader.prepare_hit) |prepare| try prepare(loader.ctx, alloc, &owned_hit);
+    }
 
     const keys = try alloc.alloc(SortValue, req.order_by.len);
     var keys_initialized: usize = 0;
@@ -7392,7 +8390,9 @@ fn decorateSortHitAlloc(
         keys_initialized += 1;
         try appendSortValueJson(alloc, &values, plan, field.field, sort_value);
     }
-    owned_hit.sort_values = try values.toOwnedSlice(alloc);
+    const sort_values = try values.toOwnedSlice(alloc);
+    types.freeJsonValues(alloc, owned_hit.sort_values);
+    owned_hit.sort_values = sort_values;
     return .{ .hit = owned_hit, .keys = keys };
 }
 
@@ -7453,14 +8453,14 @@ fn sortAndPageSearchResultInPlace(
     observeSortCandidateSource(if (collect_sort_profile) &profile else null, "existing_hits");
     const alloc = result.alloc;
     const input_hits = result.hits;
-    result.hits = &.{};
-    const window_capacity = sortWindowCapacity(effective_req);
+    const window_capacity = @min(input_hits.len, sortWindowCapacity(effective_req));
     if (collect_sort_profile) profile.window_capacity = window_capacity;
     const keep_previous_page = effective_req.search_before.len > 0;
     var window: []DecoratedSortHit = if (window_capacity > 0)
         try alloc.alloc(DecoratedSortHit, window_capacity)
     else
         &.{};
+    result.hits = &.{};
     var window_len: usize = 0;
     var processed_hits: usize = 0;
     var input_owned = true;
@@ -7554,6 +8554,40 @@ fn sortAndPageSearchResultInPlace(
     }
 }
 
+fn admitMatchAllSortCandidates(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: MatchAllExecutor,
+    options: MatchAllCandidateCollectOptions,
+    budget: u32,
+    plan: SortExecutionPlan,
+) !MatchAllCandidates {
+    const Admission = struct {
+        alloc: Allocator,
+        budget: u32,
+        items: std.ArrayListUnmanaged(MatchAllCandidate) = .empty,
+
+        fn accept(raw: ?*anyopaque, candidate: *MatchAllCandidate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.items.items.len >= self.budget) return error.QueryCandidateBudgetExceeded;
+            try self.items.ensureUnusedCapacity(self.alloc, 1);
+            self.items.appendAssumeCapacity(candidate.take());
+        }
+    };
+    var admission = Admission{ .alloc = alloc, .budget = budget };
+    errdefer {
+        for (admission.items.items) |*candidate| candidate.deinit(alloc);
+        admission.items.deinit(alloc);
+    }
+    const stream = executor.collect_candidates_stream orelse return rejectSortCandidateStreamUnavailable(plan);
+    _ = stream(executor.ctx, alloc, req, options, &admission, Admission.accept) catch |err| {
+        if (err == error.QueryCandidateBudgetExceeded)
+            logExactSortBudgetRejection("match_all", .match_all_exact_candidate_window, req.index_name, budget +| 1, budget, plan);
+        return err;
+    };
+    return .{ .items = try admission.items.toOwnedSlice(alloc) };
+}
+
 fn sortAndPageMatchAllCandidatesAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -7633,6 +8667,7 @@ fn sortAndPageMatchAllCandidatesAlloc(
         const raw_hit = types.SearchHit{
             .id = candidate.id,
             .doc_ordinal = candidate.ordinal,
+            .native_text_doc_id = candidate.native_text_doc_id,
             .score = 1.0,
             .stored_data = null,
         };
@@ -7736,18 +8771,34 @@ const MatchAllCountStreamContext = struct {
     alloc: Allocator,
     req: types.SearchRequest,
     accepted_count: usize = 0,
+    executor: ?MatchAllExecutor = null,
+    plan: SortExecutionPlan = .{ .kind = .none },
+    native_loader: ?NativeSortValueLoader = null,
 };
 
-fn countMatchAllSortCandidate(ctx: ?*anyopaque, candidate: MatchAllCandidate) !void {
+fn countMatchAllSortCandidate(ctx: ?*anyopaque, candidate: *MatchAllCandidate) !void {
     const count_ctx: *MatchAllCountStreamContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    var owned_candidate = candidate;
+    var owned_candidate = candidate.take();
     defer owned_candidate.deinit(count_ctx.alloc);
 
+    if (count_ctx.executor) |executor| {
+        try checkSearchRequestDeadline(count_ctx.req);
+        const source = owned_candidate.take();
+        const hit: types.SearchHit = .{
+            .id = source.id,
+            .doc_ordinal = source.ordinal,
+            .native_text_doc_id = source.native_text_doc_id,
+            .score = 1.0,
+        };
+        var decorated = try decorateSortHitAlloc(count_ctx.alloc, count_ctx.req, count_ctx.plan, hit, executor.ctx, executor.load_stored, count_ctx.native_loader, null);
+        defer decorated.deinit(count_ctx.alloc);
+        if (!try decoratedHitAllowedByCursor(count_ctx.req, count_ctx.plan, decorated)) return;
+    }
     count_ctx.accepted_count += 1;
     if (count_ctx.accepted_count % 1024 == 0) try checkSearchRequestDeadline(count_ctx.req);
 }
 
-fn consumeMatchAllSortCandidate(ctx: ?*anyopaque, candidate: MatchAllCandidate) !void {
+fn consumeMatchAllSortCandidate(ctx: ?*anyopaque, candidate: *MatchAllCandidate) !void {
     const stream_ctx: *MatchAllSortStreamContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     const alloc = stream_ctx.alloc;
     const next_candidate_count = stream_ctx.total_hits +| 1;
@@ -7765,14 +8816,14 @@ fn consumeMatchAllSortCandidate(ctx: ?*anyopaque, candidate: MatchAllCandidate) 
     if (stream_ctx.profile) |profile| profile.candidate_count += 1;
     stream_ctx.total_hits = next_candidate_count;
 
-    var owned_candidate = candidate;
+    const owned_candidate = candidate.take();
     const raw_hit = types.SearchHit{
         .id = owned_candidate.id,
         .doc_ordinal = owned_candidate.ordinal,
+        .native_text_doc_id = owned_candidate.native_text_doc_id,
         .score = 1.0,
         .stored_data = null,
     };
-    owned_candidate.id = @constCast(&[_]u8{});
 
     const decorate_start_ns = if (stream_ctx.profile != null) platform_time.monotonicNs() else 0;
     var decorated = try decorateSortHitAlloc(
@@ -7829,6 +8880,9 @@ fn sortAndPageMatchAllCandidateStreamAlloc(
         var count_ctx = MatchAllCountStreamContext{
             .alloc = alloc,
             .req = effective_req,
+            .executor = if (activeSortCursor(effective_req).len != 0) executor else null,
+            .plan = plan,
+            .native_loader = native_loader,
         };
         var count_options = options;
         count_options.candidate_limit = null;
@@ -7954,21 +9008,17 @@ const MatchAllPageContext = struct {
     }
 };
 
-fn consumeMatchAllPageCandidate(ctx: ?*anyopaque, candidate: MatchAllCandidate) !void {
+fn consumeMatchAllPageCandidate(ctx: ?*anyopaque, candidate: *MatchAllCandidate) !void {
     const seek_ctx: *MatchAllPageContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     const alloc = seek_ctx.alloc;
 
-    var owned_candidate = candidate;
-    // The stream retains ownership on callback failure. On success this
-    // consumer either releases the candidate or transfers it into its page.
+    const owned_candidate = candidate;
 
     seek_ctx.accepted_count += 1;
     if (seek_ctx.accepted_count <= seek_ctx.skip_count) {
-        owned_candidate.deinit(alloc);
         return;
     }
     if (seek_ctx.hits.items.len >= seek_ctx.limit) {
-        owned_candidate.deinit(alloc);
         return;
     }
 
@@ -7987,7 +9037,7 @@ fn consumeMatchAllPageCandidate(ctx: ?*anyopaque, candidate: MatchAllCandidate) 
         .sort_values = sort_values,
         .stored_data = null,
     });
-    owned_candidate.id = @constCast(&[_]u8{});
+    _ = candidate.take();
 }
 
 fn idOnlySearchAfterCursor(req: types.SearchRequest) ?[]const u8 {
@@ -8033,6 +9083,7 @@ fn sortAndPageMatchAllIdSeekAlloc(
         };
         const stats = try collect_stream(executor.ctx, alloc, effective_req, .{
             .constraints = constraints,
+            .require_complete_primary_population = true,
             .primary_key_start_after = idOnlySearchAfterCursor(effective_req),
             .primary_key_stop_before = idOnlySearchBeforeCursor(effective_req),
             .primary_key_reverse = reverse,
@@ -8077,6 +9128,7 @@ fn sortAndPageMatchAllIdSeekAlloc(
 
     const stats = try collect_stream(executor.ctx, alloc, req, .{
         .constraints = constraints,
+        .require_complete_primary_population = true,
         .primary_key_start_after = idOnlySearchAfterCursor(effective_req),
         .primary_key_stop_before = idOnlySearchBeforeCursor(effective_req),
         .primary_key_reverse = reverse,
@@ -8554,11 +9606,11 @@ fn sortedSegmentConstraintsAreEmpty(constraints: *const NativeDocIdConstraints) 
         constraints.filter_doc_ids.len == 0 and
         constraints.filter_doc_nums.len == 0 and
         constraints.exclude_doc_ids.len == 0 and
-        constraints.exclude_doc_nums.len == 0;
+        constraints.exclude_doc_nums.len == 0 and constraints.legacy_exclude == .none;
 }
 
 fn sortedSegmentConstraintsAreKnownEmpty(constraints: *const NativeDocIdConstraints) bool {
-    return constraints.positive_filter and constraints.filter_doc_ids.len == 0 and constraints.filter_doc_nums.len == 0;
+    return constraints.positive_filter and constraints.filter_doc_ids.len == 0 and constraints.filter_doc_nums.len == 0 and constraints.legacy_filter == .none;
 }
 
 fn sortedSegmentLiveDocCount(snapshot: *const index_mod.IndexSnapshot) usize {
@@ -8783,6 +9835,25 @@ fn sortedSegmentSeekStartDocWithTiesAlloc(
     return @as(i64, @intCast(low)) - 1;
 }
 
+fn sortedCandidateOrdinal(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: MatchAllExecutor,
+    constraints: *const NativeDocIdConstraints,
+    reader: *const segment_mod.SegmentReader,
+    doc: u32,
+    key: *[]const u8,
+) !?doc_set.DocOrdinal {
+    const ordinal = try reader.docOrdinal(doc);
+    if (ordinal != null or (constraints.filter_doc_nums.len == 0 and constraints.exclude_doc_nums.len == 0)) return ordinal;
+    const resolve = executor.resolve_doc_ids_to_doc_set orelse return null;
+    if (key.len == 0) key.* = (try reader.storedIdScoped(alloc, doc)) orelse return null;
+    var identity = try resolve(executor.ctx, alloc, &.{key.*}, req.identity_read_generation);
+    defer identity.deinit(alloc);
+    if (identity == .ordinals and identity.ordinals.len == 1) return identity.ordinals[0];
+    return null;
+}
+
 fn nextSortedSegmentHeadAlloc(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -8835,11 +9906,11 @@ fn nextSortedSegmentHeadAlloc(
             if (!(try m.containsLocal(iterator.segment_index, local_doc_id))) continue;
         }
         identity_scratch.reset();
-        const stored = .{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
+        var stored = struct { id: []const u8 }{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
         if (executor.is_expired_key) |is_expired| {
             if (try is_expired(executor.ctx, alloc, stored.id)) continue;
         }
-        const ordinal = try segment.reader.docOrdinal(local_doc_id);
+        const ordinal = try sortedCandidateOrdinal(identity_scratch.allocator(), req, executor, constraints, segment.reader.encoded(), local_doc_id, &stored.id);
         const candidate = MatchAllCandidate{
             .id = @constCast(stored.id),
             .ordinal = ordinal,
@@ -8860,6 +9931,7 @@ fn nextSortedSegmentHeadAlloc(
             executor.load_stored,
             profile,
         );
+        decorated.hit.doc_ordinal = ordinal;
         errdefer decorated.deinit(alloc);
 
         if (!(try decoratedHitAllowedByCursor(req, plan, decorated))) {
@@ -8926,13 +9998,14 @@ fn countSortedSegmentVisibleCandidatesWithoutSortValuesAlloc(
                 if (!(try m.containsLocal(segment_index, local_doc_id))) continue;
             }
             identity_scratch.reset();
-            const stored = .{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
+            var stored = struct { id: []const u8 }{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
             if (executor.is_expired_key) |is_expired| {
                 if (try is_expired(executor.ctx, alloc, stored.id)) continue;
             }
+            const ordinal = try sortedCandidateOrdinal(identity_scratch.allocator(), req, executor, constraints, segment.reader.encoded(), local_doc_id, &stored.id);
             const candidate = MatchAllCandidate{
                 .id = @constCast(stored.id),
-                .ordinal = try segment.reader.docOrdinal(local_doc_id),
+                .ordinal = ordinal,
             };
             if (!matchAllCandidateAllowedWithMembership(candidate, constraints, &constraint_membership)) continue;
             count +|= 1;
@@ -8995,13 +10068,14 @@ fn countSortedSegmentVisibleCandidatesFromSeekAlloc(
                 if (!(try m.containsLocal(iterator.segment_index, local_doc_id))) continue;
             }
             identity_scratch.reset();
-            const stored = .{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
+            var stored = struct { id: []const u8 }{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc_id)) orelse return error.InvalidSegment else &.{} };
             if (executor.is_expired_key) |is_expired| {
                 if (try is_expired(executor.ctx, alloc, stored.id)) continue;
             }
+            const ordinal = try sortedCandidateOrdinal(identity_scratch.allocator(), req, executor, constraints, segment.reader.encoded(), local_doc_id, &stored.id);
             const candidate = MatchAllCandidate{
                 .id = @constCast(stored.id),
-                .ordinal = try segment.reader.docOrdinal(local_doc_id),
+                .ordinal = ordinal,
             };
             if (!matchAllCandidateAllowedWithMembership(candidate, constraints, &constraint_membership)) continue;
             count +|= 1;
@@ -9434,6 +10508,7 @@ const GraphOrdinalBatch = struct {
     count: usize = 0,
     bytes: usize = 0,
     alloc: Allocator,
+    skip_unmapped: bool = false,
 
     fn deinit(self: *@This()) void {
         for (self.keys[0..self.count]) |key| self.alloc.free(key);
@@ -9451,6 +10526,15 @@ const GraphOrdinalBatch = struct {
         switch (resolved) {
             .ordinals => |values| for (values) |value| try rows.add(value),
             .ordinal_bitmap => |*values| try rows.orWith(values),
+            .doc_keys => |keys| {
+                if (!self.skip_unmapped) return error.UnsupportedQueryRequest;
+                for (keys) |key| {
+                    try control.check();
+                    var single = try resolve(executor.ctx, self.alloc, &.{key}, generation);
+                    defer single.deinit(self.alloc);
+                    if (single != .doc_keys) try addResolvedOrdinals(rows, &single);
+                }
+            },
             .none => {},
             else => return error.UnsupportedQueryRequest,
         }
@@ -9463,15 +10547,1450 @@ const GraphOrdinalBatch = struct {
     }
 };
 
-/// Compressed, snapshot- and analyzer-bound graph membership. Repeated shard
-/// admission batches reuse the same immutable set instead of executing postings
-/// and expanding matching document-number arrays for every hop.
-pub fn graphIndexedPredicateAlloc(a: Allocator, req: types.SearchRequest, executor: StructuredFilterResolverExecutor, json: []const u8) !doc_set.ResolvedDocSet {
+test "optional numeric range ordinal gate distinguishes unmapped legacy postings" {
+    const Harness = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, keys: []const []const u8, _: ?u64) anyerror!doc_set.ResolvedDocSet {
+            for (keys) |key| {
+                if (std.mem.eql(u8, key, "legacy")) return doc_set.cloneDocKeysAlloc(a, keys);
+            }
+            return doc_set.fromOrdinalsAlloc(a, &.{7});
+        }
+
+        fn noIndex(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
+            return null;
+        }
+    };
+    const alloc = std.testing.allocator;
+    const executor = StructuredFilterResolverExecutor{ .ctx = null, .text_index_entry = Harness.noIndex, .resolve_doc_ids_to_doc_set = Harness.resolve };
+    var rows = roaring.RoaringBitmap.init(alloc);
+    defer rows.deinit();
+    var batch = GraphOrdinalBatch{ .alloc = alloc };
+    defer batch.deinit();
+    try batch.append("known", &rows, executor, null, .{});
+    try batch.append("legacy", &rows, executor, null, .{});
+    try std.testing.expectError(error.UnsupportedQueryRequest, batch.flush(&rows, executor, null, .{}));
+    batch.skip_unmapped = true;
+    try batch.append("known", &rows, executor, null, .{});
+    try batch.append("legacy", &rows, executor, null, .{});
+    try batch.flush(&rows, executor, null, .{});
+    try std.testing.expect(rows.contains(7));
+    try std.testing.expectEqual(@as(usize, 1), rows.cardinality());
+}
+
+pub const IndexedClauseCache = struct { memory: *IndexedClauseMembership, alloc: Allocator, budget: ?*WorkBudget };
+
+pub const IndexedClauseMembership = struct {
+    entries: std.StringHashMapUnmanaged(roaring.RoaringBitmap) = .empty,
+    bytes: usize = 0,
+    rejected: [64]u64 = @splat(0),
+    const max_bytes = 4 * 1024 * 1024;
+
+    pub fn deinit(self: *@This(), alloc: Allocator, budget: ?*WorkBudget) void {
+        var it = self.entries.iterator();
+        while (it.next()) |entry| {
+            alloc.free(entry.key_ptr.*);
+            entry.value_ptr.deinit();
+        }
+        self.entries.deinit(alloc);
+        if (budget) |work| work.releaseStateBytes(self.bytes);
+    }
+
+    fn shouldProbe(self: *const @This(), key: []const u8) bool {
+        const hash = std.hash.Wyhash.hash(0, key) | 1;
+        return self.rejected[@intCast(hash % self.rejected.len)] == hash;
+    }
+
+    fn put(self: *@This(), alloc: Allocator, budget: ?*WorkBudget, key: []const u8, rows: *const roaring.RoaringBitmap) void {
+        const hash = std.hash.Wyhash.hash(0, key) | 1;
+        var retained = false;
+        defer if (!retained) {
+            self.rejected[@intCast(hash % self.rejected.len)] = hash;
+        };
+        const bytes = key.len +| rows.cloneStorageBound() +| (3 * @sizeOf(roaring.RoaringBitmap));
+        if (bytes > max_bytes - self.bytes or self.entries.contains(key)) return;
+        if (budget) |work| {
+            if (bytes > work.max_retained_state_bytes -| work.retained_state_bytes) return;
+            work.retainStateBytes(bytes) catch return;
+        }
+        defer if (!retained) if (budget) |work| work.releaseStateBytes(bytes);
+        const owned = alloc.dupe(u8, key) catch return;
+        defer if (!retained) alloc.free(owned);
+        var bitmap = rows.cloneExact(alloc) catch return;
+        defer if (!retained) bitmap.deinit();
+        self.entries.put(alloc, owned, bitmap) catch return;
+        self.bytes += bytes;
+        retained = true;
+    }
+};
+
+const IndexedPredicateEvaluator = struct {
+    snapshot: *index_mod.IndexSnapshot,
+    analysis: introducer_mod.TextAnalysisConfig,
+    schema: ?runtime_schema_mod.TableSchema,
+    executor: StructuredFilterResolverExecutor,
+    control: query_mod.ExecutionControl,
+    alloc: Allocator,
+    scratch: Allocator,
+    budget: ?*WorkBudget = null,
+    cache_prefix: []const u8,
+    frontier: ?std.AutoHashMapUnmanaged(doc_set.DocOrdinal, []const u8) = null,
+    missing_rows: ?*roaring.RoaringBitmap = null,
+    key_domain: ?*const std.StringHashMapUnmanaged(u32) = null,
+    skip_unmapped: bool = false,
+    reconcile_primary_ranges: bool = false,
+    empty_analyzed_fields_authoritative: bool = false,
+    range_projection_is_current: bool = true,
+    presence_cache_prefix: ?[]const u8 = null,
+    local_cache: ?LocalCache = null,
+    probe_input: ?*FrontierProbeInput = null,
+    applied_gates: ?*AppliedGates = null,
+
+    thresholds: ?*Thresholds = null,
+
+    const ThresholdPlan = struct {
+        path: []const u8,
+        clauses: []const search_mod.SearchQuery,
+        required: u32,
+    };
+    const ThresholdState = struct {
+        counts: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+        residual: []const Clause,
+    };
+    const Thresholds = std.StringHashMapUnmanaged(ThresholdState);
+
+    fn releaseThresholds(self: IndexedPredicateEvaluator, thresholds: *Thresholds) void {
+        var states = thresholds.valueIterator();
+        while (states.next()) |state| state.counts.deinit(self.alloc);
+        thresholds.deinit(self.alloc);
+    }
+
+    const AppliedGates = std.StringHashMapUnmanaged(enum { exact, necessary });
+
+    const LocalCache = IndexedClauseCache;
+    const FrontierProbeInput = struct {
+        const Batch = struct {
+            pairs: []u64,
+            ordinals: std.AutoHashMapUnmanaged(u32, u32),
+
+            fn deinit(self: *Batch, alloc: Allocator) void {
+                alloc.free(self.pairs);
+                self.ordinals.deinit(alloc);
+            }
+
+            fn appendDocs(self: Batch, ordinal: u32, selection: *roaring.RoaringBitmap, control: query_mod.ExecutionControl) !void {
+                const key = @as(u64, ordinal) << 32;
+                var low: usize = 0;
+                var high = self.pairs.len;
+                while (low < high) {
+                    const mid = low + (high - low) / 2;
+                    if (self.pairs[mid] < key) low = mid + 1 else high = mid;
+                }
+                while (low < self.pairs.len and self.pairs[low] >> 32 == ordinal) : (low += 1) {
+                    try control.check();
+                    try selection.add(@truncate(self.pairs[low]));
+                }
+            }
+        };
+
+        attempted: bool = false,
+        range_projection_disabled: bool = false,
+        batches: std.ArrayListUnmanaged(Batch) = .empty,
+        covered: ?roaring.RoaringBitmap = null,
+        scanned_legacy: ?roaring.RoaringBitmap = null,
+
+        fn deinit(self: *FrontierProbeInput, alloc: Allocator) void {
+            for (self.batches.items) |*batch| batch.deinit(alloc);
+            self.batches.deinit(alloc);
+            if (self.covered) |*covered| covered.deinit();
+            if (self.scanned_legacy) |*scanned| scanned.deinit();
+        }
+
+        // Keep each older batch more than twice the size of its successor.
+        // Merge only the suffix while the incoming batch can pay for the work.
+        fn appendBatch(self: *FrontierProbeInput, alloc: Allocator, incoming: Batch, control: query_mod.ExecutionControl) !void {
+            var start = self.batches.items.len;
+            var total = incoming.pairs.len;
+            while (start != 0 and self.batches.items[start - 1].pairs.len <= total *| 2) {
+                start -= 1;
+                total = try std.math.add(usize, total, self.batches.items[start].pairs.len);
+            }
+            if (start == self.batches.items.len) return self.batches.append(alloc, incoming);
+
+            var merged = Batch{ .pairs = try alloc.alloc(u64, total), .ordinals = .empty };
+            errdefer merged.deinit(alloc);
+            try merged.ordinals.ensureTotalCapacity(alloc, std.math.cast(u32, total) orelse return error.OutOfMemory);
+            var used: usize = 0;
+            for (self.batches.items[start..]) |batch| try copyBatch(batch, &merged, &used, control);
+            try copyBatch(incoming, &merged, &used, control);
+            if (used != total) merged.pairs = try alloc.realloc(merged.pairs, used);
+            std.mem.sort(u64, merged.pairs, {}, std.sort.asc(u64));
+            try control.check();
+            for (self.batches.items[start..]) |*batch| batch.deinit(alloc);
+            var owned = incoming;
+            owned.deinit(alloc);
+            self.batches.items[start] = merged;
+            self.batches.items.len = start + 1;
+        }
+
+        fn copyBatch(batch: Batch, merged: *Batch, used: *usize, control: query_mod.ExecutionControl) !void {
+            for (batch.pairs) |pair| {
+                try control.check();
+                const ordinal: u32 = @truncate(pair >> 32);
+                const entry = merged.ordinals.getOrPutAssumeCapacity(@truncate(pair));
+                if (entry.found_existing) {
+                    if (entry.value_ptr.* != ordinal) return error.InvalidData;
+                    continue;
+                }
+                entry.value_ptr.* = ordinal;
+                merged.pairs[used.*] = pair;
+                used.* += 1;
+            }
+        }
+
+        fn publishCoverage(self: *FrontierProbeInput, alloc: Allocator, keys: std.AutoHashMapUnmanaged(u32, []const u8), control: QueryExecutionControl) !void {
+            errdefer {
+                self.deinit(alloc);
+                self.* = .{ .attempted = true, .range_projection_disabled = self.range_projection_disabled };
+            }
+            var ordinals = keys.keyIterator();
+            while (ordinals.next()) |ordinal| {
+                try control.check();
+                try self.covered.?.add(ordinal.*);
+            }
+        }
+
+        fn ordinalForDoc(self: *const FrontierProbeInput, doc: u32) !u32 {
+            for (self.batches.items) |batch| if (batch.ordinals.get(doc)) |ordinal| return ordinal;
+            return error.InvalidData;
+        }
+    };
+
+    fn extendProbeMemo(self: IndexedPredicateEvaluator, memo: *FrontierProbeInput, missing: std.AutoHashMapUnmanaged(u32, []const u8), complete: ?std.AutoHashMapUnmanaged(u32, []const u8)) !void {
+        const scanned = &memo.scanned_legacy.?;
+        var newly_scanned = roaring.RoaringBitmap.init(self.alloc);
+        defer newly_scanned.deinit();
+        var resolved = if (self.key_domain != null)
+            try self.snapshot.collectGraphKeyFrontierDocNumsAlloc(self.alloc, complete orelse missing, self.control)
+        else
+            try self.snapshot.extendGraphFrontierDocNumsAlloc(self.alloc, missing, complete, scanned, &newly_scanned, self.control);
+        defer resolved.deinit();
+
+        // Transfer the physical-to-ordinal map instead of rehashing the
+        // resolver's output. Only the compact seek directory is additional.
+        resolved.bitmap.deinit();
+        resolved.bitmap = roaring.RoaringBitmap.init(self.alloc);
+        const pairs = try self.alloc.alloc(u64, resolved.ordinals.count());
+        errdefer self.alloc.free(pairs);
+        var entries = resolved.ordinals.iterator();
+        var n: usize = 0;
+        while (entries.next()) |entry| : (n += 1) {
+            try self.control.check();
+            pairs[n] = (@as(u64, entry.value_ptr.*) << 32) | entry.key_ptr.*;
+        }
+        std.mem.sort(u64, pairs, {}, std.sort.asc(u64));
+        try self.control.check();
+
+        var combined: ?roaring.RoaringBitmap = null;
+        errdefer if (combined) |*bitmap| bitmap.deinit();
+        if (newly_scanned.cardinality() != 0) {
+            combined = try scanned.cloneExact(self.alloc);
+            try combined.?.orWith(&newly_scanned);
+        }
+        if (pairs.len != 0) {
+            try memo.appendBatch(self.alloc, .{ .pairs = pairs, .ordinals = resolved.ordinals }, self.control);
+            resolved.ordinals = .empty;
+        }
+        if (combined) |bitmap| {
+            scanned.deinit();
+            scanned.* = bitmap;
+        }
+    }
+
+    fn indexed(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery) !bool {
+        if (self.reconcile_primary_ranges and hasStoredStandardRange(query)) return false;
+        return searchQueryCanUseSnapshotWithCoverage(self.snapshot, query, self.analysis, self.schema, false, self.control, self.empty_analyzed_fields_authoritative);
+    }
+
+    fn executeIndexed(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery) !roaring.RoaringBitmap {
+        const filter = try search_mod.searchQueryToFilterArena(self.scratch, query);
+        var docs = try self.snapshot.executeFilterBitmap(self.alloc, filter.withControl(self.control));
+        defer docs.deinit();
+        return self.resolveOrdinals(&docs);
+    }
+
+    fn executeIndexedClause(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: ?*const roaring.RoaringBitmap, path: []const u8) !roaring.RoaringBitmap {
+        if (scope) |domain| if (domain.cardinality() == 0) return roaring.RoaringBitmap.init(self.alloc);
+        const key = try std.fmt.allocPrint(self.scratch, "clause:{d}:{s}:{s}", .{ self.cache_prefix.len, self.cache_prefix, path });
+        if (self.key_domain != null) {
+            if (scope) |domain| if (self.probe_input) |memo| {
+                const count = self.snapshot.filterPhysicalDocCount();
+                const estimate = try self.estimateIndexedMembership(query, count);
+                if (memo.attempted or @as(u64, estimate) * 8 >= count) {
+                    if (try self.probeFrontier(query, domain)) |rows| return rows;
+                }
+            };
+            var rows = try self.executeIndexed(query);
+            if (scope) |domain| rows.andWith(domain);
+            return rows;
+        }
+        if (self.local_cache) |local| {
+            if (local.memory.entries.getPtr(key)) |rows| return self.copyMembership(rows, scope);
+        }
+        const cache = &self.snapshot.graph_predicates;
+        // Scoped callers use real ordinals. Unmapped postings cannot
+        // belong to their domain, but must remain visible to strict callers.
+        const ordinal_only = scope != null and !self.skip_unmapped;
+        const global_key = if (ordinal_only) try std.fmt.allocPrint(self.scratch, "ordinal-only:{s}", .{key}) else key;
+        if (ordinal_only) {
+            if (self.local_cache) |local| if (local.memory.entries.getPtr(global_key)) |rows| return self.copyMembership(rows, scope);
+        }
+        if (try cache.getScoped(self.alloc, global_key, self.control, scope)) |rows| return rows;
+        if (scope) |domain| if (self.probe_input != null) {
+            const physical_count = self.snapshot.filterPhysicalDocCount();
+            const small_frontier = physical_count >= 65_536 and domain.cardinality() *| 32 <= physical_count;
+            const available = if (self.budget) |budget| budget.max_retained_state_bytes -| budget.retained_state_bytes else std.math.maxInt(usize);
+            const estimate = if (small_frontier or @as(u64, physical_count) * 8 > available)
+                self.estimateIndexedMembership(query, physical_count) catch |err| switch (err) {
+                    error.Canceled, error.Timeout => return err,
+                    else => physical_count,
+                }
+            else
+                physical_count;
+            const low_headroom = @as(u64, estimate) * 8 > available;
+            const prefer_probe = small_frontier and estimate > @max(@as(u64, 256), @as(u64, domain.cardinality()) * 8, self.snapshot.graphOrdinalScanCost() / 32);
+            if (prefer_probe or low_headroom or (self.local_cache != null and self.local_cache.?.memory.shouldProbe(global_key))) {
+                if (try self.probeFrontier(query, domain)) |rows| return rows;
+            }
+        };
+        const flight = try cache.lockFlight(global_key, self.control);
+        defer flight.unlock();
+        if (try cache.getScoped(self.alloc, global_key, self.control, scope)) |rows| return rows;
+        var global = self;
+        global.skip_unmapped = self.skip_unmapped or ordinal_only;
+        var all = global.executeIndexed(query) catch |err| {
+            if (err == error.OutOfMemory) if (scope) |domain| {
+                if (try self.probeFrontier(query, domain)) |rows| return rows;
+            };
+            return err;
+        };
+        cache.put(self.snapshot.alloc, global_key, &all);
+        if (self.local_cache) |local| local.memory.put(local.alloc, local.budget, global_key, &all);
+        if (scope == null) return all;
+        defer all.deinit();
+        return self.copyMembership(&all, scope);
+    }
+
+    // Seekable terms can be cheaper to materialize than building a cold
+    // reverse directory. This estimate only chooses execution order.
+    fn estimateIndexedMembership(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, ceiling: u32) !u32 {
+        const filter = try search_mod.searchQueryToFilterArena(self.scratch, query);
+        return self.indexedCandidateEstimate(filter, ceiling);
+    }
+
+    fn indexedCandidateEstimate(self: IndexedPredicateEvaluator, filter: query_mod.Filter, ceiling: u32) anyerror!u32 {
+        try self.control.check();
+        return switch (filter) {
+            .term => |term| estimate: {
+                for (self.snapshot.segments) |*segment| {
+                    try self.control.check();
+                    if (segment.liveDocCount() != 0 and segment.reader.hasSection(term.field, .synonym)) break :estimate ceiling;
+                }
+                break :estimate @min(ceiling, try self.snapshot.termDocFreq(self.alloc, term.field, term.term));
+            },
+            .bool_filter => |boolean| estimate: {
+                // Global Boolean execution can materialize each clause before
+                // intersecting it. A narrow final result cannot bound that work.
+                var peak: u32 = 0;
+                for (boolean.must) |required| peak = @max(peak, try self.indexedCandidateEstimate(required, ceiling));
+                for (boolean.must_not) |excluded| peak = @max(peak, try self.indexedCandidateEstimate(excluded, ceiling));
+                if (boolean.must.len == 0 or boolean.min_should_match != 0) {
+                    var votes: u32 = 0;
+                    for (boolean.should) |optional| votes = @min(ceiling, votes +| try self.indexedCandidateEstimate(optional, ceiling));
+                    peak = @max(peak, votes);
+                }
+                break :estimate peak;
+            },
+            else => ceiling,
+        };
+    }
+
+    fn collectMissingProbeOrdinals(
+        self: IndexedPredicateEvaluator,
+        memo: *const FrontierProbeInput,
+        scope: *const roaring.RoaringBitmap,
+        frontier: std.AutoHashMapUnmanaged(u32, []const u8),
+        missing: *std.AutoHashMapUnmanaged(u32, []const u8),
+    ) !void {
+        var requested = scope.iterator();
+        while (requested.next()) |ordinal| {
+            try self.control.check();
+            if (memo.covered.?.contains(ordinal)) continue;
+            try missing.put(self.alloc, ordinal, frontier.get(ordinal) orelse return error.InvalidData);
+        }
+    }
+
+    fn extendProbeScope(
+        self: IndexedPredicateEvaluator,
+        memo: *FrontierProbeInput,
+        missing: std.AutoHashMapUnmanaged(u32, []const u8),
+        complete: ?std.AutoHashMapUnmanaged(u32, []const u8),
+    ) !void {
+        if (memo.scanned_legacy == null) memo.scanned_legacy = roaring.RoaringBitmap.init(self.alloc);
+        self.extendProbeMemo(memo, missing, complete) catch |err| {
+            if (self.key_domain != null or err != error.OutOfMemory or complete == null) return err;
+            try self.extendProbeMemo(memo, missing, null);
+        };
+    }
+
+    fn collectPhysicalProbeScope(self: IndexedPredicateEvaluator, scope: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        const memo = self.probe_input orelse return error.InvalidData;
+        const frontier = self.frontier orelse return error.InvalidData;
+        memo.attempted = true;
+        if (memo.covered == null) memo.covered = roaring.RoaringBitmap.init(self.alloc);
+        var missing: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        defer missing.deinit(self.alloc);
+        try self.collectMissingProbeOrdinals(memo, scope, frontier, &missing);
+        if (missing.count() != 0) {
+            const available = if (self.budget) |budget| budget.max_retained_state_bytes -| budget.retained_state_bytes else std.math.maxInt(usize);
+            const complete = if (self.key_domain != null or @as(u64, frontier.count()) * 96 + 4096 <= available) frontier else null;
+            self.extendProbeScope(memo, missing, complete) catch |err| {
+                if (self.key_domain != null or err != error.OutOfMemory or memo.batches.items.len == 0) return err;
+                // Rebuild only the current scope when a merge cannot fit the
+                // graph work budget alongside its input batches.
+                memo.deinit(self.alloc);
+                memo.* = .{
+                    .attempted = true,
+                    .range_projection_disabled = memo.range_projection_disabled,
+                    .covered = roaring.RoaringBitmap.init(self.alloc),
+                };
+                missing.clearRetainingCapacity();
+                try self.collectMissingProbeOrdinals(memo, scope, frontier, &missing);
+                try self.extendProbeScope(memo, missing, null);
+            };
+            // Discard the physical batches if the last publication step fails.
+            try memo.publishCoverage(self.alloc, if (self.key_domain != null) frontier else missing, self.control);
+        }
+        var requested = scope.iterator();
+        var physical_candidates = roaring.RoaringBitmap.init(self.alloc);
+        errdefer physical_candidates.deinit();
+        while (requested.next()) |ordinal| {
+            try self.control.check();
+            for (memo.batches.items) |batch| try batch.appendDocs(ordinal, &physical_candidates, self.control);
+        }
+        return physical_candidates;
+    }
+
+    fn probeFrontier(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: *const roaring.RoaringBitmap) !?roaring.RoaringBitmap {
+        const memo = self.probe_input orelse return null;
+        if (self.frontier == null) return null;
+        var physical_candidates = try self.collectPhysicalProbeScope(scope);
+        defer physical_candidates.deinit();
+        const filter = (try search_mod.searchQueryToFilterArena(self.scratch, query)).withControl(self.control);
+        const plan = try query_mod.PredicateProbePlan.compile(filter);
+        var rows = roaring.RoaringBitmap.init(self.alloc);
+        errdefer rows.deinit();
+        var candidates = physical_candidates.iterator();
+        var next = candidates.next();
+        var offset: u32 = 0;
+        for (self.snapshot.segments, 0..) |segment, segment_index| {
+            const upper = try std.math.add(u32, offset, segment.reader.doc_count);
+            if (next == null) break;
+            if (next.? >= upper) {
+                offset = upper;
+                continue;
+            }
+            try self.control.check();
+            var lease = try self.snapshot.leaseSegment(segment_index);
+            defer lease.deinit();
+            var pending = roaring.RoaringBitmap.init(self.alloc);
+            defer pending.deinit();
+            {
+                try lease.entry.shared.lockDeletionSharedWithControl(self.control);
+                defer lease.entry.shared.unlockDeletionShared();
+                while (next) |doc| {
+                    if (doc >= upper) break;
+                    try self.control.check();
+                    const local_doc = doc - offset;
+                    next = candidates.next();
+                    if (lease.entry.shared.deleted) |deleted| if (deleted.contains(local_doc)) continue;
+                    try pending.add(local_doc);
+                }
+            }
+            if (pending.cardinality() != 0) {
+                const probe = if (plan) |*compiled| try query_mod.ExactPredicateProbe.create(self.alloc, compiled, self.snapshot, segment_index, offset) else null;
+                defer if (probe) |active| active.destroy();
+                var matched = if (probe) |active| result: {
+                    var rows_in_segment = roaring.RoaringBitmap.init(self.alloc);
+                    errdefer rows_in_segment.deinit();
+                    var docs = pending.iterator();
+                    while (docs.next()) |doc| {
+                        try self.control.check();
+                        if (try active.contains(doc)) try rows_in_segment.add(doc);
+                    }
+                    break :result rows_in_segment;
+                } else try filter.executeWithinScope(self.alloc, lease.entry, offset, &pending, self.control);
+                defer matched.deinit();
+                {
+                    try lease.entry.shared.lockDeletionSharedWithControl(self.control);
+                    defer lease.entry.shared.unlockDeletionShared();
+                    if (lease.entry.shared.deleted) |deleted| matched.andNotWith(&deleted);
+                }
+                var docs = matched.iterator();
+                while (docs.next()) |doc| {
+                    try self.control.check();
+                    try rows.add(try memo.ordinalForDoc(offset + doc));
+                }
+            }
+            offset = upper;
+        }
+        return rows;
+    }
+
+    fn copyMembership(self: IndexedPredicateEvaluator, source: *const roaring.RoaringBitmap, scope: ?*const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        const domain = scope orelse return source.cloneExact(self.alloc);
+        return index_mod.scopedGraphMembership(self.alloc, source, domain, self.control);
+    }
+
+    fn initialScope(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery) !roaring.RoaringBitmap {
+        return (try self.necessaryScope(query)) orelse try self.executeIndexedClause(.{ .match_all = {} }, null, "/universe");
+    }
+
+    fn necessaryScope(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery) !?roaring.RoaringBitmap {
+        var necessary: std.ArrayListUnmanaged(search_mod.SearchQuery) = .empty;
+        var plans: std.ArrayListUnmanaged(ThresholdPlan) = .empty;
+        try self.collectNecessaryIndexed(query, "", &necessary, &plans);
+        var result = if (necessary.items.len != 0)
+            try self.executeIndexedClause(.{ .bool_query = .{ .must = necessary.items } }, null, "/initial")
+        else
+            null;
+        errdefer if (result) |*rows| rows.deinit();
+        for (plans.items) |plan| {
+            var threshold = try self.prepareThreshold(plan, if (result) |*rows| rows else null);
+            if (result) |*rows| {
+                const before = rows.cardinality();
+                rows.andWith(&threshold);
+                threshold.deinit();
+                if (rows.cardinality() < before) try self.restrictThresholdCounts(rows);
+            } else result = threshold;
+        }
+        return result;
+    }
+
+    fn compactThresholdCounts(self: IndexedPredicateEvaluator, counts: *std.AutoHashMapUnmanaged(u32, u32)) !void {
+        if (counts.count() == 0) {
+            counts.deinit(self.alloc);
+            counts.* = .empty;
+            return;
+        }
+        if (counts.capacity() <= @as(u64, counts.count()) * 2 + 16) return;
+        var compact: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        errdefer compact.deinit(self.alloc);
+        compact.ensureTotalCapacity(self.alloc, counts.count()) catch return;
+        var entries = counts.iterator();
+        while (entries.next()) |entry| {
+            try self.control.check();
+            compact.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+        }
+        counts.deinit(self.alloc);
+        counts.* = compact;
+    }
+
+    fn restrictThresholdCounts(self: IndexedPredicateEvaluator, scope: *const roaring.RoaringBitmap) !void {
+        const thresholds = self.thresholds orelse return;
+        var states = thresholds.valueIterator();
+        while (states.next()) |state| {
+            var entries = state.counts.iterator();
+            while (entries.next()) |entry| {
+                try self.control.check();
+                if (!scope.contains(entry.key_ptr.*)) state.counts.removeByPtr(entry.key_ptr);
+            }
+            try self.compactThresholdCounts(&state.counts);
+        }
+    }
+
+    fn prepareThreshold(self: IndexedPredicateEvaluator, plan: ThresholdPlan, scope: ?*const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        var residual: std.ArrayListUnmanaged(Clause) = .empty;
+        var counts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        errdefer counts.deinit(self.alloc);
+        for (plan.clauses, 0..) |clause, i| {
+            const child_path = try self.clausePath(plan.path, 's', i);
+            if (!requiresTextPosting(clause) or !try self.indexed(clause)) {
+                try residual.append(self.scratch, .{ .query = clause, .path = child_path });
+                continue;
+            }
+            var rows = try self.executeIndexedClause(clause, scope, child_path);
+            defer rows.deinit();
+            var ids = rows.iterator();
+            while (ids.next()) |id| {
+                try self.control.check();
+                const entry = try counts.getOrPutValue(self.alloc, id, 0);
+                entry.value_ptr.* += 1;
+            }
+        }
+        var necessary = roaring.RoaringBitmap.init(self.alloc);
+        errdefer necessary.deinit();
+        var it = counts.iterator();
+        while (it.next()) |entry| {
+            try self.control.check();
+            if (@as(usize, entry.value_ptr.*) + residual.items.len >= plan.required) {
+                try necessary.add(entry.key_ptr.*);
+            } else {
+                counts.removeByPtr(entry.key_ptr);
+            }
+        }
+        try self.compactThresholdCounts(&counts);
+        const state = try self.thresholds.?.getOrPut(self.alloc, plan.path);
+        if (state.found_existing) state.value_ptr.counts.deinit(self.alloc);
+        state.value_ptr.* = .{ .counts = counts, .residual = residual.items };
+        return necessary;
+    }
+
+    fn requiresTextPosting(query: search_mod.SearchQuery) bool {
+        if (query == .match_all or query == .doc_id) return false;
+        if (query != .bool_query) return true;
+        const boolean = query.bool_query;
+        for (boolean.must) |child| if (requiresTextPosting(child)) return true;
+        var possible_without_posting: usize = 0;
+        for (boolean.should) |child| {
+            if (!requiresTextPosting(child)) possible_without_posting += 1;
+        }
+        return requiredShould(boolean) > possible_without_posting;
+    }
+
+    fn collectNecessaryIndexed(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, path: []const u8, out: *std.ArrayListUnmanaged(search_mod.SearchQuery), plans: *std.ArrayListUnmanaged(ThresholdPlan)) anyerror!void {
+        if (requiresTextPosting(query) and try self.indexed(query)) {
+            try out.append(self.scratch, query);
+            if (self.applied_gates) |gates| try gates.put(self.scratch, path, .exact);
+            return;
+        }
+        if (query != .bool_query) return;
+        const boolean = query.bool_query;
+        for (boolean.must, 0..) |child, i| {
+            try self.collectNecessaryIndexed(child, try self.clausePath(path, 'm', i), out, plans);
+        }
+        const required = requiredShould(boolean);
+        if (try self.indexedShouldGate(boolean.should, required)) |gate| {
+            const exact = gate.bool_query.should.len == boolean.should.len;
+            if (!exact and self.thresholds != null) {
+                try plans.append(self.scratch, .{ .path = path, .clauses = boolean.should, .required = required });
+            } else {
+                try out.append(self.scratch, gate);
+            }
+            if (self.applied_gates) |gates| {
+                const gate_path = try self.clausePath(path, 't', 0);
+                try gates.put(self.scratch, gate_path, if (exact) .exact else .necessary);
+            }
+        }
+    }
+
+    fn requiredShould(boolean: search_mod.BoolQuery) u32 {
+        return if (boolean.should.len != 0 and boolean.must.len == 0 and !boolean.pure_should_optional)
+            @max(@as(u32, 1), boolean.min_should)
+        else
+            boolean.min_should;
+    }
+
+    fn indexedShouldGate(self: IndexedPredicateEvaluator, clauses: []const search_mod.SearchQuery, required: u32) !?search_mod.SearchQuery {
+        if (required == 0) return null;
+        var native: std.ArrayListUnmanaged(search_mod.SearchQuery) = .empty;
+        for (clauses) |clause| if (requiresTextPosting(clause) and try self.indexed(clause)) try native.append(self.scratch, clause);
+        const residual = clauses.len - native.items.len;
+        if (required <= residual) return null;
+        return .{ .bool_query = .{ .should = native.items, .min_should = required - @as(u32, @intCast(residual)) } };
+    }
+
+    const Clause = struct {
+        query: search_mod.SearchQuery,
+        path: []const u8,
+    };
+
+    fn clausePath(self: IndexedPredicateEvaluator, parent: []const u8, kind: u8, i: usize) ![]const u8 {
+        return std.fmt.allocPrint(self.scratch, "{s}/{c}{d}", .{ parent, kind, i });
+    }
+
+    fn execute(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: *const roaring.RoaringBitmap, path: []const u8) anyerror!roaring.RoaringBitmap {
+        try self.control.check();
+        if (scope.cardinality() == 0 or query == .match_none) return roaring.RoaringBitmap.init(self.alloc);
+        if (query == .match_all) return scope.cloneExact(self.alloc);
+        if (self.applied_gates) |gates| if (gates.contains(path)) return scope.clone(self.alloc);
+        if (requiresTextPosting(query) and try self.indexed(query)) return self.executeIndexedClause(query, scope, path);
+        return switch (query) {
+            .bool_query => |boolean| self.executeBoolean(boolean, scope, path),
+            .numeric_range => self.executeMixedRange(query, scope),
+            .doc_id => |ids| self.executePrimaryIds(ids.ids, scope),
+            else => error.UnsupportedQueryRequest,
+        };
+    }
+
+    fn executeBoolean(self: IndexedPredicateEvaluator, boolean: search_mod.BoolQuery, scope: *const roaring.RoaringBitmap, path: []const u8) !roaring.RoaringBitmap {
+        var indexed_must: std.ArrayListUnmanaged(search_mod.SearchQuery) = .empty;
+        var residual_must: std.ArrayListUnmanaged(Clause) = .empty;
+        for (boolean.must, 0..) |clause, i| {
+            const child_path = try self.clausePath(path, 'm', i);
+            if (self.applied_gates) |gates| if (gates.contains(child_path)) continue;
+            if (clause == .match_all) continue;
+            if (requiresTextPosting(clause) and try self.indexed(clause)) {
+                try indexed_must.append(self.scratch, clause);
+            } else {
+                try residual_must.append(self.scratch, .{ .query = clause, .path = child_path });
+            }
+        }
+        var result: ?roaring.RoaringBitmap = null;
+        errdefer if (result) |*rows| rows.deinit();
+        if (indexed_must.items.len != 0) {
+            result = try self.executeIndexedClause(.{ .bool_query = .{ .must = indexed_must.items } }, scope, try self.clausePath(path, 'g', 0));
+        }
+        var residual_exclusions: std.ArrayListUnmanaged(Clause) = .empty;
+        for (boolean.must_not, 0..) |clause, i| {
+            const child_path = try self.clausePath(path, 'n', i);
+            if (!requiresTextPosting(clause) or !try self.indexed(clause)) {
+                try residual_exclusions.append(self.scratch, .{ .query = clause, .path = child_path });
+                continue;
+            }
+            var excluded = try self.executeIndexedClause(clause, if (result) |*rows| rows else scope, child_path);
+            defer excluded.deinit();
+            if (result == null) result = try scope.clone(self.alloc);
+            result.?.andNotWith(&excluded);
+        }
+        const required_should = requiredShould(boolean);
+        const gate_path = try self.clausePath(path, 't', 0);
+        const applied = if (self.applied_gates) |gates| gates.get(gate_path) else null;
+        var should_complete = applied != null and applied.? == .exact;
+        var local_thresholds: Thresholds = .empty;
+        defer self.releaseThresholds(&local_thresholds);
+        var evaluator = self;
+        if (applied == null) if (try self.indexedShouldGate(boolean.should, required_should)) |gate| {
+            const domain = if (result) |*rows| rows else scope;
+            should_complete = gate.bool_query.should.len == boolean.should.len;
+            const narrowed = if (should_complete)
+                try self.executeIndexedClause(gate, domain, gate_path)
+            else partial: {
+                if (evaluator.thresholds == null) evaluator.thresholds = &local_thresholds;
+                break :partial try evaluator.prepareThreshold(.{ .path = path, .clauses = boolean.should, .required = required_should }, domain);
+            };
+            if (result) |*rows| rows.deinit();
+            result = narrowed;
+        };
+        for (residual_must.items) |clause| {
+            const next = try self.execute(clause.query, if (result) |*rows| rows else scope, clause.path);
+            if (result) |*rows| rows.deinit();
+            result = next;
+        }
+        if (required_should != 0 and !should_complete) {
+            const matched = try evaluator.executeShould(boolean.should, required_should, if (result) |*rows| rows else scope, path);
+            if (result) |*rows| rows.deinit();
+            result = matched;
+        }
+        if (result == null) result = try scope.clone(self.alloc);
+        for (residual_exclusions.items) |clause| {
+            var excluded = try self.execute(clause.query, &result.?, clause.path);
+            defer excluded.deinit();
+            result.?.andNotWith(&excluded);
+        }
+        return result.?;
+    }
+
+    fn executeShould(self: IndexedPredicateEvaluator, clauses: []const search_mod.SearchQuery, required: u32, scope: *const roaring.RoaringBitmap, path: []const u8) !roaring.RoaringBitmap {
+        var result = roaring.RoaringBitmap.init(self.alloc);
+        errdefer result.deinit();
+        if (required > clauses.len) return result;
+        if (self.thresholds) |thresholds| if (thresholds.fetchRemove(path)) |entry| {
+            var counts = entry.value.counts;
+            defer counts.deinit(self.alloc);
+            var remaining = try scope.clone(self.alloc);
+            defer remaining.deinit();
+            var votes = counts.iterator();
+            while (votes.next()) |vote| {
+                try self.control.check();
+                if (!scope.contains(vote.key_ptr.*)) {
+                    counts.removeByPtr(vote.key_ptr);
+                } else if (vote.value_ptr.* >= required) {
+                    try result.add(vote.key_ptr.*);
+                    counts.removeByPtr(vote.key_ptr);
+                }
+            }
+            remaining.andNotWith(&result);
+            try self.completeThreshold(entry.value.residual, required, &counts, &remaining, &result);
+            return result;
+        };
+
+        if (required == 1) {
+            var remaining = try scope.clone(self.alloc);
+            defer remaining.deinit();
+            var residual: std.ArrayListUnmanaged(Clause) = .empty;
+            for (clauses, 0..) |clause, i| {
+                const child_path = try self.clausePath(path, 's', i);
+                if (!requiresTextPosting(clause) or !try self.indexed(clause)) {
+                    try residual.append(self.scratch, .{ .query = clause, .path = child_path });
+                    continue;
+                }
+                var matched = try self.executeIndexedClause(clause, &remaining, child_path);
+                defer matched.deinit();
+                remaining.andNotWith(&matched);
+                try result.orWith(&matched);
+                if (remaining.cardinality() == 0) return result;
+            }
+            for (residual.items) |clause| {
+                var matched = try self.execute(clause.query, &remaining, clause.path);
+                defer matched.deinit();
+                remaining.andNotWith(&matched);
+                try result.orWith(&matched);
+                if (remaining.cardinality() == 0) break;
+            }
+            return result;
+        }
+        if (required == clauses.len) return self.execute(.{ .bool_query = .{ .must = clauses } }, scope, try self.clausePath(path, 'a', 0));
+        var counts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        defer counts.deinit(self.alloc);
+        var remaining = try scope.clone(self.alloc);
+        defer remaining.deinit();
+        var residual: std.ArrayListUnmanaged(Clause) = .empty;
+        for (clauses, 0..) |clause, i| {
+            const child_path = try self.clausePath(path, 's', i);
+            if (!requiresTextPosting(clause) or !try self.indexed(clause)) {
+                try residual.append(self.scratch, .{ .query = clause, .path = child_path });
+                continue;
+            }
+            var matched = try self.executeIndexedClause(clause, &remaining, child_path);
+            defer matched.deinit();
+            try self.addThresholdMatches(&matched, required, &counts, &result);
+            remaining.andNotWith(&result);
+            if (remaining.cardinality() == 0) return result;
+        }
+        try self.completeThreshold(residual.items, required, &counts, &remaining, &result);
+        return result;
+    }
+
+    fn completeThreshold(self: IndexedPredicateEvaluator, residual: []const Clause, required: u32, counts: *std.AutoHashMapUnmanaged(u32, u32), remaining: *roaring.RoaringBitmap, result: *roaring.RoaringBitmap) !void {
+        for (residual, 0..) |clause, i| {
+            var undecided = remaining.iterator();
+            var impossible = roaring.RoaringBitmap.init(self.alloc);
+            defer impossible.deinit();
+            while (undecided.next()) |doc| {
+                try self.control.check();
+                if (@as(usize, counts.get(doc) orelse 0) + residual.len - i < required) try impossible.add(doc);
+            }
+            remaining.andNotWith(&impossible);
+            if (remaining.cardinality() == 0) break;
+            var matched = try self.execute(clause.query, remaining, clause.path);
+            defer matched.deinit();
+            try self.addThresholdMatches(&matched, required, counts, result);
+            remaining.andNotWith(result);
+        }
+    }
+
+    fn addThresholdMatches(
+        self: IndexedPredicateEvaluator,
+        matched: *const roaring.RoaringBitmap,
+        required: u32,
+        counts: *std.AutoHashMapUnmanaged(u32, u32),
+        result: *roaring.RoaringBitmap,
+    ) !void {
+        var iterator = matched.iterator();
+        while (iterator.next()) |doc| {
+            try self.control.check();
+            const count = try counts.getOrPutValue(self.alloc, doc, 0);
+            count.value_ptr.* += 1;
+            if (count.value_ptr.* == required) {
+                try result.add(doc);
+                _ = counts.remove(doc);
+            }
+        }
+    }
+
+    fn executePrimaryIds(self: IndexedPredicateEvaluator, keys: []const []const u8, scope: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        var rows = roaring.RoaringBitmap.init(self.alloc);
+        errdefer rows.deinit();
+        if (self.key_domain) |domain| {
+            for (keys) |key| {
+                try self.control.check();
+                if (domain.get(key)) |ordinal| if (scope.contains(ordinal)) try rows.add(ordinal);
+            }
+        } else {
+            const lookup = self.executor.resolve_doc_ids_to_doc_set orelse return error.UnsupportedQueryRequest;
+            var resolved = try lookup(self.executor.ctx, self.alloc, keys, self.executor.identity_read_generation);
+            defer resolved.deinit(self.alloc);
+            if (resolved != .doc_keys) {
+                try addResolvedOrdinals(&rows, &resolved);
+                rows.andWith(scope);
+                return rows;
+            }
+            if (self.frontier) |frontier| {
+                var wanted: std.StringHashMapUnmanaged(void) = .empty;
+                defer wanted.deinit(self.alloc);
+                for (resolved.doc_keys) |key| {
+                    try self.control.check();
+                    try wanted.put(self.alloc, key, {});
+                }
+                var candidates = scope.iterator();
+                while (candidates.next()) |ordinal| {
+                    try self.control.check();
+                    if (wanted.contains(frontier.get(ordinal) orelse return error.InvalidData)) try rows.add(ordinal);
+                }
+                return rows;
+            }
+            const reverse = self.executor.resolve_doc_set_doc_ids orelse return error.UnsupportedQueryRequest;
+            var wanted: std.StringHashMapUnmanaged(void) = .empty;
+            defer wanted.deinit(self.alloc);
+            for (resolved.doc_keys) |key| {
+                try self.control.check();
+                try wanted.put(self.alloc, key, {});
+            }
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            var ids = scope.iterator();
+            while (true) {
+                try self.control.check();
+                var ordinals: [64]u32 = undefined;
+                var count: usize = 0;
+                while (count < ordinals.len) : (count += 1) ordinals[count] = ids.next() orelse break;
+                if (count == 0) break;
+                _ = scratch.reset(.retain_capacity);
+                const requested = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
+                const candidate_keys = (try reverse(self.executor.ctx, scratch.allocator(), &requested, self.executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
+                if (candidate_keys.len != count) return error.InvalidData;
+                for (candidate_keys, ordinals[0..count]) |key, ordinal| {
+                    if (wanted.contains(key)) try rows.add(ordinal);
+                }
+            }
+        }
+        return rows;
+    }
+
+    const RangeEvidence = struct {
+        covered: roaring.RoaringBitmap,
+        matches: roaring.RoaringBitmap,
+        complete: bool = true,
+
+        fn init(alloc: Allocator) RangeEvidence {
+            return .{ .covered = roaring.RoaringBitmap.init(alloc), .matches = roaring.RoaringBitmap.init(alloc) };
+        }
+    };
+
+    fn collectRangeEvidence(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, physical: ?*const roaring.RoaringBitmap, capture_coverage: bool) !RangeEvidence {
+        const field = query.numeric_range.field;
+        var filter = (try search_mod.searchQueryToFilterArena(self.scratch, query)).withControl(self.control);
+        filter.range.require_numeric_column = true;
+        var covered_docs = roaring.RoaringBitmap.init(self.alloc);
+        defer covered_docs.deinit();
+        var matched_docs = roaring.RoaringBitmap.init(self.alloc);
+        defer matched_docs.deinit();
+        var physical_it = if (physical) |rows| rows.iterator() else null;
+        var next = if (physical_it) |*iter| iter.next() else null;
+        var offset: u32 = 0;
+        var complete = true;
+        for (self.snapshot.segments, 0..) |segment, index| {
+            try self.control.check();
+            const base = offset;
+            offset = try std.math.add(u32, base, segment.reader.doc_count);
+            if (physical != null and next == null) break;
+            if (physical != null and next.? >= offset) continue;
+            var lease = self.snapshot.leaseSegment(index) catch |err| switch (err) {
+                error.StorageReadTemporarilyUnavailable => {
+                    complete = false;
+                    if (physical_it) |*iter| while (next != null and next.? < offset) {
+                        try self.control.check();
+                        next = iter.next();
+                    };
+                    continue;
+                },
+                else => return err,
+            };
+            defer lease.deinit();
+            const entry = lease.entry;
+            const witness = entry.reader.numericRangeCoverage(field) catch |err| switch (err) {
+                error.InvalidSegment, error.CrcMismatch => null,
+                error.StorageReadTemporarilyUnavailable => unavailable: {
+                    complete = false;
+                    break :unavailable null;
+                },
+                else => return err,
+            };
+            const exact = entry.liveDocCount() != 0 and witness != null and witness != .projected;
+            var pending = roaring.RoaringBitmap.init(self.alloc);
+            defer pending.deinit();
+            if (physical_it) |*iter| {
+                while (next != null and next.? < offset) {
+                    try self.control.check();
+                    if (exact) try pending.add(next.? - base);
+                    next = iter.next();
+                }
+            }
+            if (!exact) continue;
+            const use_points = physical != null and pending.cardinality() *| 8 <= entry.reader.doc_count;
+            if (witness != .empty and (use_points or self.control.cancellation != null or self.control.deadline_ns != null) and
+                !entry.reader.hasCheapTypedNavigation(field))
+            {
+                complete = false;
+                continue;
+            }
+            var matches = (if (witness == .empty)
+                roaring.RoaringBitmap.init(self.alloc)
+            else if (use_points)
+                filter.executeWithinScope(self.alloc, entry, base, &pending, self.control)
+            else
+                filter.executeWithOffset(self.alloc, entry, base)) catch |err| switch (err) {
+                error.StorageReadTemporarilyUnavailable, error.InvalidData, error.InvalidSegment, error.CrcMismatch => {
+                    complete = false;
+                    continue;
+                },
+                else => return err,
+            };
+            defer matches.deinit();
+            if (physical != null and !use_points) matches.andWith(&pending);
+            var deleted = deleted: {
+                try entry.shared.lockDeletionSharedWithControl(self.control);
+                defer entry.shared.unlockDeletionShared();
+                break :deleted if (entry.shared.deleted) |*mask| try mask.cloneExact(self.alloc) else null;
+            };
+            defer if (deleted) |*mask| mask.deinit();
+
+            if (deleted) |*mask| matches.andNotWith(mask);
+            var hits = matches.iterator();
+            while (hits.next()) |doc| {
+                try self.control.check();
+                try matched_docs.add(base + doc);
+            }
+            if (!capture_coverage) continue;
+            if (physical == null) {
+                if (deleted) |*mask| {
+                    var live_ranges = mask.absentRanges(0, entry.reader.doc_count);
+                    while (live_ranges.next()) |range| {
+                        try self.control.check();
+                        try covered_docs.addRange(base + range.start, base + range.end);
+                    }
+                } else try covered_docs.addRange(base, offset);
+            } else {
+                if (deleted) |*mask| pending.andNotWith(mask);
+                var candidates = pending.iterator();
+                while (candidates.next()) |doc| {
+                    try self.control.check();
+                    try covered_docs.add(base + doc);
+                }
+            }
+        }
+        if (physical != null) {
+            const memo = self.probe_input orelse return error.InvalidData;
+            var evidence = RangeEvidence{ .covered = roaring.RoaringBitmap.init(self.alloc), .matches = roaring.RoaringBitmap.init(self.alloc) };
+            errdefer {
+                evidence.covered.deinit();
+                evidence.matches.deinit();
+            }
+            var all = covered_docs.iterator();
+            while (all.next()) |doc| {
+                try self.control.check();
+                try evidence.covered.add(try memo.ordinalForDoc(doc));
+            }
+            var hits = matched_docs.iterator();
+            while (hits.next()) |doc| {
+                try self.control.check();
+                try evidence.matches.add(try memo.ordinalForDoc(doc));
+            }
+            return evidence;
+        }
+        var ordinal_only = self;
+        ordinal_only.skip_unmapped = true;
+        var covered = if (capture_coverage) try ordinal_only.resolveOrdinals(&covered_docs) else roaring.RoaringBitmap.init(self.alloc);
+        errdefer covered.deinit();
+        return .{ .covered = covered, .matches = try ordinal_only.resolveOrdinals(&matched_docs), .complete = complete };
+    }
+
+    fn numericBoundCacheBytes(bound: ?typed_dv.NumericValue) [9]u8 {
+        var bytes: [9]u8 = @splat(0);
+        const value = bound orelse return bytes;
+        bytes[0] = @as(u8, @backingInt(std.meta.activeTag(value))) + 1;
+        const bits: u64 = switch (value) {
+            .u64_val => |n| n,
+            .i64_val => |n| @bitCast(n),
+            .f64_val => |n| @bitCast(n),
+        };
+        std.mem.writeInt(u64, bytes[1..], bits, .little);
+        return bytes;
+    }
+
+    fn collectKeyRangeEvidence(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: *const roaring.RoaringBitmap) !RangeEvidence {
+        var physical = try self.collectPhysicalProbeScope(scope);
+        defer physical.deinit();
+        return self.collectRangeEvidence(query, &physical, true);
+    }
+
+    fn discardRangeFrontier(self: IndexedPredicateEvaluator) void {
+        if (self.probe_input) |memo| {
+            memo.deinit(self.alloc);
+            memo.* = .{ .range_projection_disabled = true };
+        }
+    }
+
+    fn rangeEvidence(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: *const roaring.RoaringBitmap) !RangeEvidence {
+        if (self.probe_input) |memo| {
+            if (memo.range_projection_disabled) return RangeEvidence.init(self.alloc);
+        }
+        if (self.key_domain != null) {
+            if (self.probe_input == null) return RangeEvidence.init(self.alloc);
+            return self.collectKeyRangeEvidence(query, scope) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    self.discardRangeFrontier();
+                    return RangeEvidence.init(self.alloc);
+                },
+                else => return err,
+            };
+        }
+        const cache = &self.snapshot.graph_predicates;
+        const coverage_key = try std.fmt.allocPrint(self.scratch, "range-field:{s}:{s}", .{ self.presence_cache_prefix orelse self.cache_prefix, query.numeric_range.field });
+        const prefix = self.presence_cache_prefix orelse self.cache_prefix;
+        const range = query.numeric_range;
+        const bounds = range.exact_bounds.?;
+        const min = numericBoundCacheBytes(bounds.min);
+        const max = numericBoundCacheBytes(bounds.max);
+        const match_key = try std.fmt.allocPrint(self.scratch, "range-match:{d}:{s}:{d}:{s}:{d}{d}{s}{s}", .{
+            prefix.len,                        prefix,                            range.field.len, range.field,
+            @intFromBool(range.inclusive_min), @intFromBool(range.inclusive_max), &min,            &max,
+        });
+        var cached_coverage = try cache.getScoped(self.alloc, coverage_key, self.control, scope);
+        defer if (cached_coverage) |*rows| rows.deinit();
+        if (cached_coverage) |covered| {
+            if (covered.cardinality() == 0) return RangeEvidence.init(self.alloc);
+            if (try cache.getScoped(self.alloc, match_key, self.control, scope)) |matches| {
+                cached_coverage = null;
+                return .{ .covered = covered, .matches = matches };
+            }
+        }
+
+        const narrow = self.budget != null or scope.cardinality() <= 8 or scope.cardinality() *| 32 <= self.snapshot.filterPhysicalDocCount();
+        if (narrow) {
+            if (self.snapshot.graphOrdinalScanCost() > scope.cardinality() *| 8) return RangeEvidence.init(self.alloc);
+            if (self.probe_input != null) {
+                var physical = try self.collectPhysicalProbeScope(scope);
+                defer physical.deinit();
+                return self.collectRangeEvidence(query, &physical, true);
+            }
+            if (self.executor.resolve_doc_set_doc_ids) |resolve| {
+                var temporary = std.heap.ArenaAllocator.init(self.alloc);
+                defer temporary.deinit();
+                const a = temporary.allocator();
+                const requested = doc_set.ResolvedDocSet{ .ordinal_bitmap = scope.* };
+                const ids = (try resolve(self.executor.ctx, a, &requested, self.executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
+                if (ids.len != scope.cardinality()) return error.InvalidData;
+                var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+                var ordinals = scope.iterator();
+                for (ids) |id| {
+                    try self.control.check();
+                    try frontier.put(a, ordinals.next().?, id);
+                }
+                var memo: FrontierProbeInput = .{};
+                defer memo.deinit(self.alloc);
+                var candidate = self;
+                candidate.frontier = frontier;
+                candidate.probe_input = &memo;
+                candidate.scratch = a;
+                var physical = try candidate.collectPhysicalProbeScope(scope);
+                defer physical.deinit();
+                return candidate.collectRangeEvidence(query, &physical, true);
+            }
+            return RangeEvidence.init(self.alloc);
+        }
+        const flight = try cache.lockFlight(if (cached_coverage == null) coverage_key else match_key, self.control);
+        defer flight.unlock();
+        if (cached_coverage == null) cached_coverage = try cache.getScoped(self.alloc, coverage_key, self.control, scope);
+        if (cached_coverage) |covered| {
+            if (covered.cardinality() == 0) return RangeEvidence.init(self.alloc);
+            if (try cache.getScoped(self.alloc, match_key, self.control, scope)) |matches| {
+                cached_coverage = null;
+                return .{ .covered = covered, .matches = matches };
+            }
+        }
+        var evidence = try self.collectRangeEvidence(query, null, cached_coverage == null);
+        if (evidence.complete) {
+            if (cached_coverage) |covered| {
+                evidence.covered.deinit();
+                evidence.covered = covered;
+                cached_coverage = null;
+            } else cache.put(self.snapshot.alloc, coverage_key, &evidence.covered);
+            cache.put(self.snapshot.alloc, match_key, &evidence.matches);
+        } else if (cached_coverage != null) {
+            // The cached coverage may include a temporarily unavailable
+            // segment. Treat this attempt as residual-only.
+            evidence.covered.deinit();
+            evidence.matches.deinit();
+            return RangeEvidence.init(self.alloc);
+        }
+        return evidence;
+    }
+
+    fn executeMixedRange(self: IndexedPredicateEvaluator, query: search_mod.SearchQuery, scope: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        const range = query.numeric_range;
+        const stored = (range.stored_standard_range orelse return error.UnsupportedQueryRequest).*;
+        const schema = self.schema orelse return self.executeStoredRange(stored, scope);
+        if (!self.reconcile_primary_ranges or !self.range_projection_is_current or range.exact_bounds == null or !runtime_schema_mod.hasNumericRangeCoverageMapping(schema, range.field)) {
+            return self.executeStoredRange(stored, scope);
+        }
+        if (self.key_domain != null and (scope.cardinality() <= 128 or scope.cardinality() *| 32 <= self.snapshot.filterPhysicalDocCount())) {
+            return self.executeStoredRange(stored, scope);
+        }
+        const evidence = self.rangeEvidence(query, scope) catch |err| switch (err) {
+            error.StorageReadTemporarilyUnavailable => return self.executeStoredRange(stored, scope),
+            error.OutOfMemory => {
+                self.discardRangeFrontier();
+                return self.executeStoredRange(stored, scope);
+            },
+            else => return err,
+        };
+        return self.finishMixedRange(stored, scope, evidence);
+    }
+
+    fn finishMixedRange(self: IndexedPredicateEvaluator, stored: std.json.Value, scope: *const roaring.RoaringBitmap, owned: RangeEvidence) !roaring.RoaringBitmap {
+        var evidence = owned;
+        evidence.covered.andWith(scope);
+        evidence.matches.andWith(scope);
+        const covered_count = evidence.covered.cardinality();
+        const scope_count = scope.cardinality();
+        if (covered_count == scope_count) {
+            evidence.covered.deinit();
+            return evidence.matches;
+        }
+        if (covered_count == 0) {
+            evidence.covered.deinit();
+            evidence.matches.deinit();
+            return self.executeStoredRange(stored, scope);
+        }
+        var missing = scope.cloneExact(self.alloc) catch {
+            evidence.covered.deinit();
+            evidence.matches.deinit();
+            self.discardRangeFrontier();
+            return self.executeStoredRange(stored, scope);
+        };
+        missing.andNotWith(&evidence.covered);
+        evidence.covered.deinit();
+        // If the budget cannot pay for a replay, reserve the result before
+        // reading residual rows. Rejected rows only clear preexisting bits.
+        if (self.budget) |budget| {
+            if (scope_count +| (scope_count - covered_count) > budget.remaining_anchors) {
+                evidence.matches.orWith(&missing) catch {
+                    missing.deinit();
+                    evidence.matches.deinit();
+                    self.discardRangeFrontier();
+                    return self.executeStoredRange(stored, scope);
+                };
+                self.evaluateStoredRange(stored, &missing, &evidence.matches, true) catch |err| {
+                    missing.deinit();
+                    evidence.matches.deinit();
+                    if (err != error.OutOfMemory) return err;
+                    self.discardRangeFrontier();
+                    return self.executeStoredRange(stored, scope);
+                };
+                missing.deinit();
+                return evidence.matches;
+            }
+        }
+        const residual = self.executeStoredRange(stored, &missing) catch |err| {
+            missing.deinit();
+            evidence.matches.deinit();
+            if (err != error.OutOfMemory) return err;
+            self.discardRangeFrontier();
+            return self.executeStoredRange(stored, scope);
+        };
+        missing.deinit();
+        return self.joinMixedRangeMatches(stored, scope, evidence.matches, residual);
+    }
+
+    fn joinMixedRangeMatches(self: IndexedPredicateEvaluator, stored: std.json.Value, scope: *const roaring.RoaringBitmap, native_matches: roaring.RoaringBitmap, stored_matches: roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        var native = native_matches;
+        var residual = stored_matches;
+        if (native.isEmpty()) {
+            native.deinit();
+            return residual;
+        }
+        native.orWith(&residual) catch {
+            native.deinit();
+            residual.deinit();
+            self.discardRangeFrontier();
+            return self.executeStoredRange(stored, scope);
+        };
+        residual.deinit();
+        return native;
+    }
+
+    fn executeStoredRange(self: IndexedPredicateEvaluator, range: std.json.Value, scope: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        var matches = roaring.RoaringBitmap.init(self.alloc);
+        errdefer matches.deinit();
+        try self.evaluateStoredRange(range, scope, &matches, false);
+        return matches;
+    }
+
+    fn evaluateStoredRange(self: IndexedPredicateEvaluator, range: std.json.Value, scope: *const roaring.RoaringBitmap, matches: *roaring.RoaringBitmap, comptime prefilled: bool) !void {
+        const load = self.executor.load_many_stored_values orelse return error.UnsupportedQueryRequest;
+        var wrapper: std.json.ObjectMap = .empty;
+        defer wrapper.deinit(self.scratch);
+        try wrapper.put(self.scratch, "range", range);
+        var predicate = try graph_exec.PreparedPatternFilter.initValue(self.alloc, .{ .object = wrapper });
+        defer predicate.deinit();
+        var row = std.heap.ArenaAllocator.init(self.alloc);
+        defer row.deinit();
+
+        var rejected = if (prefilled) matches.sortedRemover() else {};
+        defer if (prefilled) rejected.finish();
+
+        var docs = scope.iterator();
+        while (true) {
+            try self.control.check();
+            var skipped: [64]u32 = undefined;
+            var skipped_count: usize = 0;
+            var frontier_keys: [64][]const u8 = undefined;
+            var ordinals: [64]doc_set.DocOrdinal = undefined;
+            var count: usize = 0;
+            while (count + skipped_count < ordinals.len) {
+                const ordinal = docs.next() orelse break;
+                if (self.missing_rows) |missing| {
+                    if (missing.contains(ordinal)) {
+                        if (prefilled) {
+                            skipped[skipped_count] = ordinal;
+                            skipped_count += 1;
+                        }
+                        continue;
+                    }
+                }
+                ordinals[count] = ordinal;
+                if (self.frontier) |frontier| frontier_keys[count] = frontier.get(ordinal) orelse return error.InvalidData;
+                count += 1;
+            }
+            if (count == 0) {
+                if (skipped_count == 0) break;
+                if (prefilled) for (skipped[0..skipped_count]) |ordinal| rejected.remove(ordinal);
+                continue;
+            }
+            if (self.budget) |budget| try budget.consumeAnchors(count);
+            _ = row.reset(.retain_capacity);
+            const scratch = row.allocator();
+            const keys = if (self.frontier != null) frontier_keys[0..count] else keys: {
+                const resolve = self.executor.resolve_doc_set_doc_ids orelse return error.UnsupportedQueryRequest;
+                const set = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
+                const resolved = (try resolve(self.executor.ctx, scratch, &set, self.executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
+                if (resolved.len != count) return error.InvalidData;
+                break :keys resolved;
+            };
+            const stored = try load(self.executor.ctx, scratch, keys);
+            if (stored.len != count) return error.InvalidData;
+            var skipped_pos: usize = 0;
+            for (keys, ordinals[0..count], stored) |key, ordinal, raw| {
+                if (prefilled) while (skipped_pos < skipped_count and skipped[skipped_pos] < ordinal) : (skipped_pos += 1) {
+                    rejected.remove(skipped[skipped_pos]);
+                };
+                try self.control.check();
+                const value = raw orelse {
+                    const missing = self.missing_rows orelse return error.StorageReadTemporarilyUnavailable;
+                    try missing.add(ordinal);
+                    if (prefilled) rejected.remove(ordinal);
+                    continue;
+                };
+                const matched = try predicate.matchesStored(scratch, key, value);
+                if (prefilled) {
+                    if (!matched) rejected.remove(ordinal);
+                } else if (matched) try matches.add(ordinal);
+            }
+            if (prefilled) for (skipped[skipped_pos..skipped_count]) |ordinal| rejected.remove(ordinal);
+        }
+    }
+
+    fn resolveOrdinals(self: IndexedPredicateEvaluator, docs: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+        var rows = roaring.RoaringBitmap.init(self.alloc);
+        errdefer rows.deinit();
+        var identities = segment_mod.SegmentReadScratch.init(self.alloc, 64 * 1024);
+        defer identities.deinit();
+        var fallback = GraphOrdinalBatch{ .alloc = self.alloc, .skip_unmapped = self.skip_unmapped };
+        defer fallback.deinit();
+        var it = docs.iterator();
+        var next = it.next();
+        var offset: u32 = 0;
+        for (self.snapshot.segments, 0..) |seg, segment_index| {
+            try self.control.check();
+            const upper = try std.math.add(u32, offset, seg.reader.doc_count);
+            if (next == null) break;
+            if (next.? >= upper) {
+                offset = upper;
+                continue;
+            }
+            var lease = try self.snapshot.leaseSegment(segment_index);
+            defer lease.deinit();
+            var ordinals = try segment_mod.DocOrdinalCursor.init(lease.entry.reader.encoded());
+            while (next) |doc| {
+                if (doc >= upper) break;
+                try self.control.check();
+                if (self.key_domain) |keys| {
+                    identities.reset();
+                    if (try lease.entry.reader.storedIdScoped(identities.allocator(), doc - offset)) |id| {
+                        if (keys.get(id)) |ordinal| try rows.add(ordinal);
+                    }
+                } else if (try ordinals.get(doc - offset)) |ordinal| {
+                    try rows.add(ordinal);
+                } else {
+                    identities.reset();
+                    if (try lease.entry.reader.storedIdScoped(identities.allocator(), doc - offset)) |id| {
+                        try fallback.append(id, &rows, self.executor, self.executor.identity_read_generation, self.control);
+                    }
+                }
+                next = it.next();
+            }
+            offset = upper;
+        }
+        try fallback.flush(&rows, self.executor, self.executor.identity_read_generation, self.control);
+        try self.control.check();
+        return rows;
+    }
+};
+
+pub const GraphKeyProbe = struct {
+    snapshot: ?*index_mod.IndexSnapshot = null,
+    memo: IndexedPredicateEvaluator.FrontierProbeInput = .{},
+
+    pub fn deinit(self: *GraphKeyProbe, alloc: Allocator) void {
+        self.memo.deinit(alloc);
+        if (self.snapshot) |snapshot| snapshot.release();
+        self.* = .{};
+    }
+
+    fn forSnapshot(self: *GraphKeyProbe, alloc: Allocator, snapshot: *index_mod.IndexSnapshot) *IndexedPredicateEvaluator.FrontierProbeInput {
+        if (self.snapshot != snapshot) {
+            self.deinit(alloc);
+            self.snapshot = snapshot.retain();
+        }
+        return &self.memo;
+    }
+};
+
+pub const GraphPredicateFrontier = struct {
+    ptr: *anyopaque,
+    key_domain: bool = false,
+    key_probe: ?*GraphKeyProbe = null,
+    collect: *const fn (*anyopaque, Allocator) anyerror!std.AutoHashMapUnmanaged(doc_set.DocOrdinal, []const u8),
+};
+
+/// Native membership is snapshot-bound and reusable. Hybrid membership is
+/// computed in the authorized frontier's ordinal space.
+pub fn graphIndexedPredicateAlloc(
+    a: Allocator,
+    req: types.SearchRequest,
+    executor: StructuredFilterResolverExecutor,
+    json: []const u8,
+    frontier: ?GraphPredicateFrontier,
+    budget: *WorkBudget,
+    frontier_scoped: *bool,
+    local_cache: ?IndexedClauseCache,
+    mode: enum { indexed_only, allow_residual },
+) !doc_set.ResolvedDocSet {
     const control = query_mod.ExecutionControl{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     try control.check();
     const entry = (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) orelse return error.UnsupportedQueryRequest;
-    entry.lockAnalysisShared();
+    executor.lockAnalysis(entry);
     defer entry.unlockAnalysisShared();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = try graph_exec.parsePatternJsonLeaky(scratch, json);
+    if (patternFilterValueHasRole(parsed)) return error.UnsupportedQueryRequest;
+    const search_query = try patternFilterValueToSearchQuery(scratch, parsed, entry.text_analysis, entry.runtime_schema);
+    const has_range = hasStoredStandardRange(search_query);
+    const complete_source = entry.coversPrimaryDocuments() and entry.source_artifact_names.len == 0;
+    const projection_current = if (has_range or (complete_source and try patternFilterContainsMatch(parsed, 0))) try isRangeProjectionCurrent(executor, a, entry.config.name) else false;
     const snapshot = entry.persistent.acquireSnapshot();
     defer snapshot.release();
     var deletion_hash = std.hash.Wyhash.init(0);
@@ -9482,71 +12001,479 @@ pub fn graphIndexedPredicateAlloc(a: Allocator, req: types.SearchRequest, execut
     const key = try std.fmt.allocPrint(a, "{d}:{d}:{d}:{d}:{s}", .{ entry.instance_id, entry.projection_revision, req.identity_read_generation orelse 0, deletion_hash.final(), json });
     defer a.free(key);
     const cache = &snapshot.graph_predicates;
-    if (try cache.get(a, key, control)) |rows| {
-        var owned = rows;
-        errdefer owned.deinit();
+    var probe_input: IndexedPredicateEvaluator.FrontierProbeInput = .{};
+    defer probe_input.deinit(a);
+    var matcher = IndexedPredicateEvaluator{
+        .snapshot = snapshot,
+        .range_projection_is_current = projection_current,
+        .analysis = entry.text_analysis,
+        .schema = entry.runtime_schema,
+        .executor = executor,
+        .control = control,
+        .alloc = a,
+        .scratch = scratch,
+        .budget = budget,
+        .cache_prefix = key,
+        .presence_cache_prefix = if (has_range) try std.fmt.allocPrint(scratch, "graph-presence:{d}:{d}:{d}:{d}", .{ entry.instance_id, entry.projection_revision, req.identity_read_generation orelse 0, deletion_hash.final() }) else null,
+        .local_cache = local_cache,
+        .probe_input = if (frontier) |input| if (input.key_probe) |shared| shared.forSnapshot(a, snapshot) else &probe_input else &probe_input,
+        .empty_analyzed_fields_authoritative = complete_source and projection_current,
+    };
+    matcher.reconcile_primary_ranges = has_range;
+    const primary_ids = containsPrimaryIds(search_query);
+    const indexed = try matcher.indexed(search_query);
+    const fully_indexed = !primary_ids and indexed;
+    // ID predicates can be resolved within the frontier without reading
+    // stored rows. Apply these exclusions before any residual range work.
+    if (!fully_indexed and (frontier == null or (mode == .indexed_only and !indexed))) return error.GraphResidualFrontierRequired;
+    const physical_count = snapshot.filterPhysicalDocCount();
+    const available = budget.max_retained_state_bytes -| budget.retained_state_bytes;
+    const use_global = frontier == null or (!frontier.?.key_domain and fully_indexed and mode != .indexed_only and physical_count < 65_536 and
+        @as(u64, physical_count) * 32 + 8192 <= available);
+    if (use_global) global: {
+        const clone_limit = if (frontier == null) std.math.maxInt(usize) else available;
+        const cached = cache.getWithinLimit(a, key, control, null, clone_limit) catch |err| switch (err) {
+            error.GraphCacheCloneTooLarge, error.OutOfMemory => if (frontier != null) break :global else return err,
+            else => return err,
+        };
+        if (cached) |rows| return .{ .ordinal_bitmap = rows };
+        const flight = try cache.lockFlight(key, control);
+        defer flight.unlock();
+        if (cache.getWithinLimit(a, key, control, null, clone_limit) catch |err| switch (err) {
+            error.GraphCacheCloneTooLarge, error.OutOfMemory => if (frontier != null) break :global else return err,
+            else => return err,
+        }) |rows| return .{ .ordinal_bitmap = rows };
+        var rows = matcher.executeIndexed(search_query) catch |err| switch (err) {
+            error.OutOfMemory => if (frontier != null) break :global else return err,
+            else => return err,
+        };
+        errdefer rows.deinit();
+        cache.put(snapshot.alloc, key, &rows);
         try control.check();
-        return .{ .ordinal_bitmap = owned };
+        return .{ .ordinal_bitmap = rows };
     }
-    const flight = try cache.lockFlight(key, control);
-    defer flight.unlock();
-    if (try cache.get(a, key, control)) |rows| {
-        var owned = rows;
-        errdefer owned.deinit();
+    if (frontier) |input| {
+        frontier_scoped.* = true;
+        matcher.frontier = try input.collect(input.ptr, scratch);
+        var domain = roaring.RoaringBitmap.init(a);
+        defer domain.deinit();
+        var items = matcher.frontier.?.keyIterator();
+        while (items.next()) |ordinal| {
+            try control.check();
+            try domain.add(ordinal.*);
+        }
+        if (input.key_domain) {
+            var keys: std.StringHashMapUnmanaged(u32) = .empty;
+            var entries = matcher.frontier.?.iterator();
+            while (entries.next()) |row| {
+                try control.check();
+                try keys.put(scratch, row.value_ptr.*, row.key_ptr.*);
+            }
+            matcher.key_domain = &keys;
+            var rows = try matcher.execute(search_query, &domain, "");
+            defer rows.deinit();
+            const matching_keys = try scratch.alloc([]const u8, rows.cardinality());
+            var slots = rows.iterator();
+            for (matching_keys) |*id| id.* = matcher.frontier.?.get(slots.next().?) orelse return error.InvalidData;
+            return doc_set.cloneDocKeysAlloc(a, matching_keys);
+        }
+        if (try cache.getScoped(a, key, control, &domain)) |rows| return .{ .ordinal_bitmap = rows };
+        var rows = try matcher.execute(search_query, &domain, "");
+        errdefer rows.deinit();
         try control.check();
-        return .{ .ordinal_bitmap = owned };
+        return .{ .ordinal_bitmap = rows };
     }
-    var arena = std.heap.ArenaAllocator.init(a);
+
+    unreachable;
+}
+
+fn ordinalResidualScope(identity: ResidualIdentityContext, set: *const doc_set.ResolvedDocSet) anyerror!roaring.RoaringBitmap {
+    var rows = roaring.RoaringBitmap.init(identity.alloc);
+    errdefer rows.deinit();
+    switch (set.*) {
+        .none => {},
+        .ordinals => |ordinals| for (ordinals) |ordinal| {
+            try identity.control.check();
+            try rows.add(ordinal);
+        },
+        .ordinal_bitmap => return set.ordinal_bitmap.cloneExact(identity.alloc),
+        .doc_keys => |keys| {
+            const resolve = identity.executor.resolve_doc_ids_to_doc_set orelse return error.UnsupportedQueryRequest;
+            var result = try resolve(identity.executor.ctx, identity.alloc, keys, identity.executor.identity_read_generation);
+            defer result.deinit(identity.alloc);
+            if (result != .doc_keys) return ordinalResidualScope(identity, &result);
+            // Historical identities may return a mixed key set. Resolve the
+            // surviving candidates individually without enumerating the table.
+            for (result.doc_keys) |key| {
+                try identity.control.check();
+                var one = try resolve(identity.executor.ctx, identity.alloc, &.{key}, identity.executor.identity_read_generation);
+                defer one.deinit(identity.alloc);
+                if (one == .doc_keys) {
+                    const load = identity.executor.load_many_stored_values orelse return error.UnsupportedQueryRequest;
+                    var scratch = std.heap.ArenaAllocator.init(identity.alloc);
+                    defer scratch.deinit();
+                    const stored = try load(identity.executor.ctx, scratch.allocator(), &.{key});
+                    if (stored.len != 1) return error.InvalidData;
+                    if (stored[0] != null) return error.UnsupportedQueryRequest;
+                    continue;
+                }
+                var resolved = try ordinalResidualScope(identity, &one);
+                defer resolved.deinit();
+                try rows.orWith(&resolved);
+            }
+        },
+        .all => return error.UnsupportedQueryRequest,
+    }
+    return rows;
+}
+
+fn verifyPrimaryResidualBatch(
+    identity: ResidualIdentityContext,
+    req: types.SearchRequest,
+    work: ?*value_query.Work,
+    keys: []const []const u8,
+    accepted: []bool,
+    predicate: ?*const graph_exec.PreparedPatternFilter,
+    policy: ?*const graph_exec.PreparedPatternFilter,
+) !void {
+    const executor = identity.executor;
+    const load = executor.load_many_stored_values.?;
+    const memory = @import("../../../sql/memory_budget.zig");
+    const scratch = memory.reclaimingAllocator(identity.alloc);
+    if (work) |budget| try value_query.Work.charge(&budget.documents, keys.len, req.value_search_execution.max_documents);
+
+    // Preserve batched reads for small rows. A large payload shrinks the batch
+    // before it can keep many large values live together. Only a single row
+    // can require the ordinary request allocator to read before charging bytes.
+    var width = keys.len;
+    var offset: usize = 0;
+    while (offset < keys.len) {
+        try identity.control.check();
+        const count = @min(width, keys.len - offset);
+        const end = offset + count;
+        var window: memory = .{ .backing = scratch, .limit = 8 * 1024 * 1024 };
+        const bounded_window = work != null and count > 1;
+        var batch = std.heap.ArenaAllocator.init(if (bounded_window) window.allocator() else scratch);
+        defer batch.deinit();
+        const stored = load(executor.ctx, batch.allocator(), keys[offset..end]) catch |err| {
+            if (err != error.OutOfMemory or !bounded_window or !window.allocationFailureIsLocal()) return err;
+            width = count / 2;
+            continue;
+        };
+        if (stored.len != count) return error.InvalidData;
+        if (work) |budget| {
+            var bytes: u64 = 0;
+            for (stored) |maybe_value| if (maybe_value) |value| {
+                bytes +|= value.len;
+            };
+            try value_query.Work.charge(&budget.bytes, bytes, req.value_search_execution.max_bytes);
+        }
+        for (keys[offset..end], stored, accepted[offset..end]) |key, maybe_value, *keep| {
+            try identity.control.check();
+            keep.* = false;
+            const value = maybe_value orelse continue;
+            var row = std.heap.ArenaAllocator.init(scratch);
+            defer row.deinit();
+            if (policy) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            if (predicate) |prepared| if (!try prepared.matchesStored(row.allocator(), key, value)) continue;
+            keep.* = true;
+        }
+        offset = end;
+    }
+}
+
+test "bounded stored residual retries smaller loads without charging documents again" {
+    const alloc = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        fn load(ctx: ?*anyopaque, a: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls += 1;
+            if (keys.len > 1) {
+                // Force this window to shrink without consuming any byte budget.
+                const oversized = try a.alloc(u8, 9 * 1024 * 1024);
+                defer a.free(oversized);
+                return error.TestUnexpectedResult;
+            }
+            const values = try a.alloc(?[]u8, keys.len);
+            values[0] = try a.dupe(u8, if (std.mem.eql(u8, keys[0], "a")) "{}" else "null");
+            return values;
+        }
+    };
+    var loader: Loader = .{};
+    const identity: ResidualIdentityContext = .{
+        .alloc = alloc,
+        .executor = .{ .ctx = &loader, .text_index_entry = undefined, .load_many_stored_values = Loader.load },
+        .control = .{},
+    };
+    var work: value_query.Work = .{};
+    defer work.deinit(alloc);
+    const req: types.SearchRequest = .{ .value_search_execution = .{ .allow_scan = true, .max_documents = 2, .max_bytes = 6 } };
+    const keys = &.{ "a", "b" };
+    var accepted: [2]bool = undefined;
+    try verifyPrimaryResidualBatch(identity, req, &work, keys, &accepted, null, null);
+    try std.testing.expectEqual(@as(usize, 3), loader.calls);
+    try std.testing.expectEqual(@as(u64, 2), work.documents.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 6), work.bytes.load(.monotonic));
+    try std.testing.expectEqualSlices(bool, &.{ true, true }, &accepted);
+}
+
+fn collectPrimaryResidualKeys(
+    identity: ResidualIdentityContext,
+    req: types.SearchRequest,
+    seed: *const doc_set.ResolvedDocSet,
+    already_visible: bool,
+    work: ?*value_query.Work,
+    predicate: ?*const graph_exec.PreparedPatternFilter,
+    policy: ?*const graph_exec.PreparedPatternFilter,
+) !doc_set.ResolvedDocSet {
+    const alloc = identity.alloc;
+    const executor = identity.executor;
+    const resolve = executor.resolve_doc_set_doc_ids.?;
+    var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{});
-    if (patternFilterValueHasRole(parsed)) return error.UnsupportedQueryRequest;
-    const search_query = try patternFilterValueToSearchQuery(scratch, parsed, entry.text_analysis, entry.runtime_schema);
-    if (!try searchQueryCanUseSnapshot(snapshot, search_query, entry.text_analysis, entry.runtime_schema, false)) return error.UnsupportedQueryRequest;
-    const filter = try search_mod.searchQueryToFilterArena(scratch, search_query);
-    var docs = try snapshot.executeFilterBitmap(a, filter.withControl(control));
-    defer docs.deinit();
-    var rows = roaring.RoaringBitmap.init(a);
-    errdefer rows.deinit();
-    var identities = segment_mod.SegmentReadScratch.init(a, 64 * 1024);
-    defer identities.deinit();
-    var fallback = GraphOrdinalBatch{ .alloc = a };
-    defer fallback.deinit();
-    var it = docs.iterator();
-    var next = it.next();
-    var offset: u32 = 0;
-    for (snapshot.segments, 0..) |seg, segment_index| {
-        try control.check();
-        const upper = try std.math.add(u32, offset, seg.reader.doc_count);
-        if (next == null) break;
-        if (next.? >= upper) {
-            offset = upper;
-            continue;
+    const keys = if (seed.* == .doc_keys) seed.doc_keys else (try resolve(executor.ctx, scratch, seed, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+    const prior = resolvedDocFilterFromRequest(req);
+    var included: std.StringHashMapUnmanaged(void) = .empty;
+    var excluded: std.StringHashMapUnmanaged(void) = .empty;
+    const limited = prior != null and prior.?.include != .all;
+    if (limited) {
+        const ids = (try resolve(executor.ctx, scratch, &prior.?.include, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+        for (ids) |id| {
+            try identity.control.check();
+            try included.put(scratch, id, {});
         }
-        var lease = try snapshot.leaseSegment(segment_index);
-        defer lease.deinit();
-        var ordinals = try segment_mod.DocOrdinalCursor.init(&lease.entry.reader);
-        while (next) |doc| {
-            if (doc >= upper) break;
-            try control.check();
-            if (try ordinals.get(doc - offset)) |ordinal| {
-                try rows.add(ordinal);
-            } else {
-                // Decode through bounded scratch, then resolve a bounded batch.
-                identities.reset();
-                if (try snapshot.storedIdScoped(identities.allocator(), doc)) |id| {
-                    try fallback.append(id, &rows, executor, req.identity_read_generation, control);
-                }
-            }
-            next = it.next();
-        }
-        offset = upper;
     }
-    try fallback.flush(&rows, executor, req.identity_read_generation, control);
-    try control.check();
-    cache.put(snapshot.alloc, key, &rows);
-    try control.check();
-    return .{ .ordinal_bitmap = rows };
+    if (prior) |filter| {
+        if (filter.exclude == .all) return .none;
+        const ids = (try resolve(executor.ctx, scratch, &filter.exclude, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+        for (ids) |id| {
+            try identity.control.check();
+            try excluded.put(scratch, id, {});
+        }
+    }
+    for (req.exclude_doc_ids) |id| {
+        try identity.control.check();
+        try excluded.put(scratch, id, {});
+    }
+    const key_filter = if (req.native_key_predicate) |*filter| filter.receiver() else null;
+    var batch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer batch_arena.deinit();
+    var matches: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (matches.items) |id| alloc.free(id);
+        matches.deinit(alloc);
+    }
+    var start: usize = 0;
+    while (start < keys.len) {
+        try identity.control.check();
+        _ = batch_arena.reset(.retain_capacity);
+        const a = batch_arena.allocator();
+        const batch = keys[start..@min(start + 64, keys.len)];
+        start += batch.len;
+        var candidates: [64][]const u8 = undefined;
+        var count: usize = 0;
+        for (batch) |key| {
+            if ((limited and !included.contains(key)) or excluded.contains(key) or !std.mem.startsWith(u8, key, req.filter_prefix)) continue;
+            if (key_filter) |filter| if (!try filter.allows(filter.ptr, key)) continue;
+            candidates[count] = key;
+            count += 1;
+        }
+        if (count == 0) continue;
+        const requested = doc_set.ResolvedDocSet{ .doc_keys = candidates[0..count] };
+        const visible = if (already_visible) requested else try executor.live_filter_doc_set.?(executor.ctx, a, &requested, executor.identity_read_generation);
+        const ids = (try resolve(executor.ctx, a, &visible, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+        if (req.graph_work_budget) |budget| try budget.consumeAnchors(ids.len);
+        if (ids.len > count) return error.InvalidData;
+        var accepted: [64]bool = @splat(true);
+        if (predicate != null or policy != null or !already_visible) {
+            try verifyPrimaryResidualBatch(identity, req, work, ids, accepted[0..ids.len], predicate, policy);
+        }
+        for (ids, accepted[0..ids.len]) |id, keep| {
+            try identity.control.check();
+            if (!keep) continue;
+            const copy = try alloc.dupe(u8, id);
+            errdefer alloc.free(copy);
+            try matches.append(alloc, copy);
+        }
+    }
+    if (matches.items.len == 0) return .none;
+    return .{ .doc_keys = try matches.toOwnedSlice(alloc) };
+}
+
+fn collectPrimaryResidualFilter(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: StructuredFilterResolverExecutor,
+    parsed: std.json.Value,
+    filter_json: []const u8,
+) anyerror!?doc_set.ResolvedDocSet {
+    if (req.resolved_text_doc_filter != null) return null;
+    if (executor.load_many_stored_values == null) return null;
+    const resolve = executor.resolve_doc_set_doc_ids orelse return null;
+    const live = executor.live_filter_doc_set orelse return null;
+    const identity = ResidualIdentityContext{
+        .alloc = alloc,
+        .executor = executor,
+        .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+    };
+    var predicate = graph_exec.PreparedPatternFilter.initValue(alloc, parsed) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer predicate.deinit();
+    // A sorted page needs the entire eligible set before it can apply its cursor.
+    // Permit stored verification only under the caller's shared scan budget.
+    const policy_json = req.authorization_filter_query_json;
+    const scan_allowed = policy_json.len != 0 and requestHasSortPageOptions(req) and
+        req.value_search_execution.allow_scan and req.value_search_work != null;
+    const predicate_needs_scan = !predicate.compiled.hasStandardRange() or predicate.compiled.hasLogicalValues();
+    if (predicate_needs_scan and !scan_allowed) return null;
+    var policy_parse = std.heap.ArenaAllocator.init(alloc);
+    defer policy_parse.deinit();
+    const scratch = policy_parse.allocator();
+    var policy: ?graph_exec.PreparedPatternFilter = null;
+    defer if (policy) |*prepared| prepared.deinit();
+    var user: ?graph_exec.PreparedPatternFilter = null;
+    defer if (user) |*prepared| prepared.deinit();
+    if (policy_json.len != 0 and !std.mem.eql(u8, policy_json, filter_json)) {
+        const policy_ast = try graph_exec.parsePatternJsonLeaky(scratch, policy_json);
+        if (patternFilterValueHasRole(policy_ast) or try patternFilterContainsMatch(policy_ast, 0)) return null;
+        policy = graph_exec.PreparedPatternFilter.initValue(alloc, policy_ast) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        if (std.mem.eql(u8, filter_json, req.filter_query_json)) {
+            if (try stripInjectedPolicyAlloc(scratch, filter_json, policy_json)) |original| {
+                user = try graph_exec.PreparedPatternFilter.init(alloc, original);
+            }
+        }
+    }
+    const prior = resolvedDocFilterFromRequest(req);
+    const explicit = req.filter_doc_ids_positive or req.filter_doc_ids.len != 0;
+    const positive = doc_set.ResolvedDocSet{ .doc_keys = req.filter_doc_ids };
+    var broad: PrimaryResidualPopulation = .{};
+    defer broad.deinit(alloc);
+    const user_predicate = if (user) |*prepared| prepared else &predicate;
+    const policy_predicate = if (policy) |*prepared| prepared else null;
+    const policy_needs_scan = if (policy_predicate) |prepared| prepared.compiled.hasLogicalValues() else false;
+    if (policy_needs_scan and !scan_allowed) return null;
+    const scan_work = if (predicate_needs_scan or policy_needs_scan) req.value_search_work else null;
+    if (scan_work) |work| {
+        try user_predicate.compiled.bindValueWork(work, req.value_search_execution, .scan);
+        if (policy_predicate) |prepared| try prepared.compiled.bindValueWork(work, req.value_search_execution, .scan);
+    }
+    const seed = if (explicit) &positive else if (prior != null and prior.?.include != .all) &prior.?.include else broad_seed: {
+        const open = executor.primary_residual_scope orelse return null;
+        // Exact exclusions can remove at most their cardinality. Stop opening
+        // the population when even that reduction cannot fit the remaining
+        // budget. Stored reads reserve their actual candidate count below.
+        const max_population: ?u64 = limit: {
+            const work = scan_work orelse break :limit null;
+            const excluded = if (prior) |filter| filter.exclude.estimatedCardinality() orelse return .none else 0;
+            if (req.filter_prefix.len != 0 or req.native_key_predicate != null) break :limit null;
+            const remaining = req.value_search_execution.max_documents -| work.documents.load(.monotonic);
+            break :limit remaining +| excluded +| req.exclude_doc_ids.len;
+        };
+        broad = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, max_population)) orelse return null;
+        if (broad.legacy != .none) {
+            var legacy = try collectPrimaryResidualKeys(identity, req, &broad.legacy, true, scan_work, user_predicate, policy_predicate);
+            errdefer legacy.deinit(alloc);
+            if (broad.rows == .none or broad.rows.estimatedCardinality() == 0) return legacy;
+            var known_req = req;
+            var known_scope = if (prior) |filter| filter.* else doc_set.ResolvedDocFilter{};
+            known_scope.include = broad.rows;
+            known_req.resolved_doc_filter = &known_scope;
+            var known = (try collectPrimaryResidualFilter(alloc, known_req, executor, parsed, filter_json)) orelse return error.UnsupportedQueryRequest;
+            errdefer known.deinit(alloc);
+            if (legacy == .none) return known;
+            const combined = try mergeResidualPopulationMatches(alloc, scratch, executor, &known, &legacy);
+            known.deinit(alloc);
+            legacy.deinit(alloc);
+            return combined;
+        }
+        break :broad_seed &broad.rows;
+    };
+    var domain = ordinalResidualScope(identity, seed) catch |err| switch (err) {
+        error.UnsupportedQueryRequest => return try collectPrimaryResidualKeys(identity, req, seed, false, scan_work, user_predicate, policy_predicate),
+        else => return err,
+    };
+    defer domain.deinit();
+    if (prior) |existing| {
+        if (explicit) try restrictMixedFilterScope(identity, &domain, &existing.include, true);
+        try restrictMixedFilterScope(identity, &domain, &existing.exclude, false);
+    }
+    if (req.exclude_doc_ids.len != 0) {
+        const exclude = doc_set.ResolvedDocSet{ .doc_keys = req.exclude_doc_ids };
+        try restrictMixedFilterScope(identity, &domain, &exclude, false);
+    }
+    if (explicit or (prior != null and prior.?.include != .all)) {
+        const candidate = doc_set.ResolvedDocSet{ .ordinal_bitmap = domain };
+        var visible = try live(executor.ctx, alloc, &candidate, executor.identity_read_generation);
+        defer visible.deinit(alloc);
+        try restrictMixedFilterScope(identity, &domain, &visible, true);
+    }
+    if (req.filter_prefix.len != 0 or req.native_key_predicate != null) {
+        var allowed = try authorizedMixedKeyScope(identity, req, &domain);
+        defer allowed.deinit();
+        domain.andWith(&allowed);
+    }
+
+    var matches = roaring.RoaringBitmap.init(alloc);
+    errdefer matches.deinit();
+    var row = std.heap.ArenaAllocator.init(alloc);
+    defer row.deinit();
+    var ids = domain.iterator();
+    while (true) {
+        try identity.control.check();
+        var ordinals: [64]doc_set.DocOrdinal = undefined;
+        var count: usize = 0;
+        while (count < ordinals.len) : (count += 1) ordinals[count] = ids.next() orelse break;
+        if (count == 0) break;
+        if (req.graph_work_budget) |budget| try budget.consumeAnchors(count);
+        _ = row.reset(.retain_capacity);
+        const row_alloc = row.allocator();
+        const requested = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
+        const keys = (try resolve(executor.ctx, row_alloc, &requested, executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
+        if (keys.len != count) return error.InvalidData;
+        var accepted: [64]bool = undefined;
+        try verifyPrimaryResidualBatch(identity, req, scan_work, keys, accepted[0..count], user_predicate, policy_predicate);
+        for (ordinals[0..count], accepted[0..count]) |ordinal, keep| {
+            if (keep) try matches.add(ordinal);
+        }
+    }
+    return .{ .ordinal_bitmap = matches };
+}
+
+fn mergeResidualPopulationMatches(alloc: Allocator, scratch: Allocator, executor: StructuredFilterResolverExecutor, known: *const doc_set.ResolvedDocSet, legacy: *const doc_set.ResolvedDocSet) !doc_set.ResolvedDocSet {
+    if (executor.legacy_matches) |sidecar| {
+        if (known.* == .ordinals or known.* == .ordinal_bitmap) {
+            std.debug.assert(sidecar.* == .none);
+            var rows = try doc_set.cloneAlloc(alloc, known);
+            errdefer rows.deinit(alloc);
+            sidecar.* = try doc_set.cloneAlloc(alloc, legacy);
+            return rows;
+        }
+        if (known.* == .none) return doc_set.cloneAlloc(alloc, legacy);
+    }
+    const project = executor.resolve_doc_set_doc_ids.?;
+    const known_ids = (try project(executor.ctx, scratch, known, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+    const legacy_ids = (try project(executor.ctx, scratch, legacy, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+    return .{ .doc_keys = try unionDocIdsAlloc(alloc, known_ids, legacy_ids) };
+}
+
+fn hasStoredStandardRange(query: search_mod.SearchQuery) bool {
+    switch (query) {
+        .numeric_range => |range| return range.stored_standard_range != null,
+        .bool_query => |boolean| {
+            for ([_][]const search_mod.SearchQuery{ boolean.must, boolean.should, boolean.must_not }) |children| {
+                for (children) |child| if (hasStoredStandardRange(child)) return true;
+            }
+            return false;
+        },
+        else => return false,
+    }
 }
 
 fn collectStructuredFilterResolvedDocSetAlloc(
@@ -9555,27 +12482,855 @@ fn collectStructuredFilterResolvedDocSetAlloc(
     executor: StructuredFilterResolverExecutor,
     filter_query_json: []const u8,
 ) !?doc_set.ResolvedDocSet {
-    const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
-    defer text_entry.unlockAnalysisShared();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = graph_exec.parsePatternJsonLeaky(scratch, filter_query_json) catch return null;
+    if (patternFilterValueHasRole(parsed)) return null;
+    const has_match = try patternFilterContainsMatch(parsed, 0);
+    if (try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name)) |text_entry| {
+        executor.lockAnalysis(text_entry);
+        defer text_entry.unlockAnalysisShared();
+        const query = patternFilterValueToSearchQuery(scratch, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch null;
+        if (query) |search_query| {
+            const finite = req.filter_doc_ids_positive or req.filter_doc_ids.len != 0 or
+                (if (resolvedDocFilterFromRequest(req)) |prior| prior.include != .all else false);
+            const has_range = hasStoredStandardRange(search_query);
+            const has_primary_ids = containsPrimaryIds(search_query);
+            if (!finite and !has_range and !has_primary_ids) if (try collectSearchQueryResolvedDocSetAlloc(
+                alloc,
+                scratch,
+                executor,
+                text_entry,
+                search_query,
+                false,
+                .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+                null,
+                filter_query_json,
+            )) |native| return native;
+            if (has_match or has_primary_ids or has_range or finite) {
+                if (collectMixedStructuredFilterAlloc(alloc, scratch, req, executor, text_entry, search_query, filter_query_json, false, false)) |mixed| {
+                    if (executor.structured_visibility_verified) |verified| verified.* = true;
+                    return mixed;
+                } else |err| if (err != error.UnsupportedQueryRequest) return err;
+            }
+            if (finite and !has_range and !has_match) {
+                return collectSearchQueryResolvedDocSetAlloc(alloc, scratch, executor, text_entry, search_query, false, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns }, null, filter_query_json);
+            }
+        }
+    }
+    if (has_match) return null;
+    const residual = collectPrimaryResidualFilter(alloc, req, executor, parsed, filter_query_json) catch |err| switch (err) {
+        error.UnsupportedQueryRequest => null,
+        else => return err,
+    };
+    if (residual != null) if (executor.structured_visibility_verified) |verified| {
+        verified.* = true;
+    };
+    return residual;
+}
+
+/// Resolve analyzed predicates through the index and evaluate only residual
+/// standard ranges against stored rows inside the authorized ordinal domain.
+/// Remove only the specific outer conjunction produced by policy injection.
+/// The separately evaluated policy still governs the candidate scope.
+pub fn stripInjectedPolicyAlloc(alloc: Allocator, filter_json: []const u8, policy_json: []const u8) !?[]const u8 {
+    if (filter_json.len == 0 or policy_json.len == 0) return null;
+    if (std.mem.eql(u8, filter_json, policy_json)) return "";
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, scratch, filter_json, .{ .parse_numbers = false });
+    if (parsed != .object or parsed.object.count() != 1) return null;
+    const conjuncts = parsed.object.get("conjuncts") orelse return null;
+    if (conjuncts != .array or conjuncts.array.items.len != 2) return null;
+    const policy = try std.json.parseFromSliceLeaky(std.json.Value, scratch, policy_json, .{ .parse_numbers = false });
+    const expected = try std.json.Stringify.valueAlloc(scratch, policy, .{});
+    const actual = try std.json.Stringify.valueAlloc(scratch, conjuncts.array.items[1], .{});
+    if (!std.mem.eql(u8, actual, expected)) return null;
+    return try std.json.Stringify.valueAlloc(alloc, conjuncts.array.items[0], .{});
+}
+
+fn addResolvedOrdinals(rows: *roaring.RoaringBitmap, set: *const doc_set.ResolvedDocSet) !void {
+    switch (set.*) {
+        .none => {},
+        .ordinals => |values| for (values) |ordinal| try rows.add(ordinal),
+        .ordinal_bitmap => |*bitmap| try rows.orWith(bitmap),
+        else => return error.InvalidData,
+    }
+}
+
+fn containsPrimaryIds(query: search_mod.SearchQuery) bool {
+    if (query == .doc_id) return true;
+    if (query == .bool_query) {
+        const boolean = query.bool_query;
+        for ([_][]const search_mod.SearchQuery{ boolean.must, boolean.should, boolean.must_not }) |children| {
+            for (children) |child| if (containsPrimaryIds(child)) return true;
+        }
+    }
+    return false;
+}
+
+fn requiredPrimaryIds(query: search_mod.SearchQuery) ?[]const []const u8 {
+    if (query == .doc_id) return query.doc_id.ids;
+    if (query == .bool_query) {
+        for (query.bool_query.must) |child| {
+            if (requiredPrimaryIds(child)) |ids| return ids;
+        }
+    }
+    return null;
+}
+
+fn isRangeProjectionCurrent(executor: StructuredFilterResolverExecutor, alloc: Allocator, index_name: []const u8) !bool {
+    const current = executor.range_projection_current orelse return true;
+    return checkRangeProjectionCurrent(current, executor.ctx, alloc, index_name);
+}
+
+fn checkRangeProjectionCurrent(current: RangeProjectionCurrent, ctx: ?*anyopaque, alloc: Allocator, index_name: []const u8) !bool {
+    return current(ctx, alloc, index_name) catch |err| switch (err) {
+        error.StorageReadTemporarilyUnavailable => false,
+        else => return err,
+    };
+}
+
+fn collectMixedStructuredFilterAlloc(
+    alloc: Allocator,
+    scratch: Allocator,
+    req: types.SearchRequest,
+    executor: StructuredFilterResolverExecutor,
+    entry: *index_manager_mod.IndexManager.TextIndex,
+    query: search_mod.SearchQuery,
+    filter_json: []const u8,
+    skip_unmapped: bool,
+    scope_already_visible: bool,
+) anyerror!doc_set.ResolvedDocSet {
+    if (executor.load_many_stored_values == null or executor.resolve_doc_set_doc_ids == null or executor.live_filter_doc_set == null or
+        req.resolved_text_doc_filter != null or
+        entry.chunk_name != null or entry.source_artifact_names.len != 0 or entry.selected_field != null) return error.UnsupportedQueryRequest;
+    const policy_query = if (req.authorization_filter_query_json.len != 0)
+        try patternFilterValueToSearchQuery(scratch, try graph_exec.parsePatternJsonLeaky(scratch, req.authorization_filter_query_json), entry.text_analysis, entry.runtime_schema)
+    else
+        null;
+    const has_range = hasStoredStandardRange(query);
+    const policy_has_range = if (policy_query) |auth| hasStoredStandardRange(auth) else false;
+    const projection_current = if (has_range or policy_has_range or requiresAnalyzedMatch(query) or
+        (if (policy_query) |auth| requiresAnalyzedMatch(auth) else false)) try isRangeProjectionCurrent(executor, alloc, entry.config.name) else false;
+    const snapshot = entry.persistent.acquireSnapshot();
+    defer snapshot.release();
+    var deletions = std.hash.Wyhash.init(0);
+    for (snapshot.segments) |seg| {
+        const revision = seg.shared.deletionRevision();
+        deletions.update(std.mem.asBytes(&revision));
+    }
+    const cache_prefix = try std.fmt.allocPrint(scratch, "{d}:{d}:{d}:{d}:{s}:{s}", .{ entry.instance_id, entry.projection_revision, executor.identity_read_generation orelse 0, deletions.final(), if (skip_unmapped) "ordinal" else "complete", filter_json });
+    const presence_key = try std.fmt.allocPrint(scratch, "primary-presence:{d}:{d}:{d}:{d}:{d}", .{ entry.instance_id, entry.projection_revision, executor.identity_read_generation orelse 0, deletions.final(), @intFromBool(skip_unmapped) });
+    var missing_rows = roaring.RoaringBitmap.init(alloc);
+    defer missing_rows.deinit();
+    const matcher = IndexedPredicateEvaluator{
+        .snapshot = snapshot,
+        .range_projection_is_current = projection_current,
+        .empty_analyzed_fields_authoritative = entry.coversPrimaryDocuments() and projection_current,
+        .analysis = entry.text_analysis,
+        .schema = entry.runtime_schema,
+        .executor = executor,
+        .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
+        .alloc = alloc,
+        .scratch = scratch,
+        .budget = req.graph_work_budget,
+        .cache_prefix = cache_prefix,
+        .missing_rows = &missing_rows,
+        .skip_unmapped = skip_unmapped,
+        .reconcile_primary_ranges = has_range,
+        .presence_cache_prefix = presence_key,
+    };
+    const identity = ResidualIdentityContext{ .executor = executor, .alloc = alloc, .control = matcher.control };
+    const original = if (std.mem.eql(u8, filter_json, req.filter_query_json))
+        try stripInjectedPolicyAlloc(scratch, filter_json, req.authorization_filter_query_json)
+    else
+        null;
+    const user_query = if (original) |json|
+        if (json.len == 0) search_mod.SearchQuery{ .match_all = {} } else try patternFilterValueToSearchQuery(scratch, try graph_exec.parsePatternJsonLeaky(scratch, json), entry.text_analysis, entry.runtime_schema)
+    else
+        query;
+    // The cache key must bind the lowered tree as well as its source text.
+    var applied_gates: IndexedPredicateEvaluator.AppliedGates = .empty;
+    var thresholds: IndexedPredicateEvaluator.Thresholds = .empty;
+    defer matcher.releaseThresholds(&thresholds);
+    var user_matcher = matcher;
+    user_matcher.thresholds = &thresholds;
+    user_matcher.applied_gates = &applied_gates;
+    if (original != null) user_matcher.cache_prefix = try std.fmt.allocPrint(scratch, "user:{s}", .{cache_prefix});
+    const prior_filter = resolvedDocFilterFromRequest(req);
+    const requested_ids = req.filter_doc_ids_positive or req.filter_doc_ids.len != 0;
+    const prior_is_finite = prior_filter != null and prior_filter.?.include != .all;
+    const gate_ids = if (!requested_ids and !prior_is_finite) requiredPrimaryIds(user_query) else null;
+    const explicit = requested_ids or gate_ids != null;
+    const positive = doc_set.ResolvedDocSet{ .doc_keys = gate_ids orelse req.filter_doc_ids };
+    const finite = explicit or prior_is_finite;
+    var population: PrimaryResidualPopulation = .{};
+    const owned_scope = &population.rows;
+    defer population.deinit(alloc);
+    var owned_keys: doc_set.ResolvedDocSet = .none;
+    defer owned_keys.deinit(alloc);
+    var key_domain: std.StringHashMapUnmanaged(u32) = .empty;
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    var domain = domain: {
+        if (!finite and user_query != .match_all) {
+            if (user_matcher.necessaryScope(user_query)) |necessary| {
+                if (necessary) |rows| break :domain rows;
+            } else |err| {
+                if (err != error.UnsupportedQueryRequest) return err;
+                user_matcher.releaseThresholds(&thresholds);
+                thresholds = .empty;
+                applied_gates.clearRetainingCapacity();
+            }
+        }
+        const seed = if (explicit) &positive else if (finite) &prior_filter.?.include else seed: {
+            const open = executor.primary_residual_scope orelse
+                break :domain try user_matcher.executeIndexedClause(.{ .match_all = {} }, null, "/universe");
+            population = (try open(executor.ctx, alloc, executor.identity_read_generation, identity.control, null)) orelse return error.UnsupportedQueryRequest;
+            if (population.legacy != .none) {
+                var key_req = req;
+                key_req.filter_doc_ids = population.legacy.doc_keys;
+                key_req.filter_doc_ids_positive = true;
+                var legacy = try collectMixedStructuredFilterAlloc(alloc, scratch, key_req, executor, entry, query, filter_json, false, true);
+                errdefer legacy.deinit(alloc);
+                if (population.rows == .none or population.rows.estimatedCardinality() == 0) return legacy;
+                var primary = if (prior_filter) |prior| prior.* else doc_set.ResolvedDocFilter{};
+                primary.include = population.rows;
+                var ordinal_req = req;
+                ordinal_req.resolved_doc_filter = &primary;
+                var known = try collectMixedStructuredFilterAlloc(alloc, scratch, ordinal_req, executor, entry, query, filter_json, true, true);
+                errdefer known.deinit(alloc);
+                if (legacy == .none) return known;
+                const combined = try mergeResidualPopulationMatches(alloc, scratch, executor, &known, &legacy);
+                known.deinit(alloc);
+                legacy.deinit(alloc);
+                return combined;
+            }
+            break :seed owned_scope;
+        };
+        if (ordinalResidualScope(identity, seed)) |ordinals| {
+            break :domain ordinals;
+        } else |err| if (err != error.UnsupportedQueryRequest) return err;
+        owned_keys = try collectPrimaryResidualKeys(identity, req, seed, scope_already_visible or seed == owned_scope, null, null, null);
+        if (owned_keys == .none) return .none;
+        var slots = roaring.RoaringBitmap.init(alloc);
+        errdefer slots.deinit();
+        for (owned_keys.doc_keys) |key| {
+            try identity.control.check();
+            const slot = std.math.cast(u32, key_domain.count()) orelse return error.InvalidData;
+            const entry_for_key = try key_domain.getOrPut(scratch, key);
+            if (entry_for_key.found_existing) continue;
+            entry_for_key.value_ptr.* = slot;
+            try frontier.put(scratch, slot, key);
+            try slots.add(slot);
+        }
+        user_matcher.key_domain = &key_domain;
+        user_matcher.frontier = frontier;
+        break :domain slots;
+    };
+    defer domain.deinit();
+    if (user_matcher.key_domain == null) {
+        if (prior_filter) |prior| {
+            if (explicit) try restrictMixedFilterScope(identity, &domain, &prior.include, true);
+            try restrictMixedFilterScope(identity, &domain, &prior.exclude, false);
+        }
+        if (req.exclude_doc_ids.len != 0) {
+            const exclude = doc_set.ResolvedDocSet{ .doc_keys = req.exclude_doc_ids };
+            try restrictMixedFilterScope(identity, &domain, &exclude, false);
+        }
+        if (!scope_already_visible and (finite or owned_scope.* == .none)) {
+            const candidate = doc_set.ResolvedDocSet{ .ordinal_bitmap = domain };
+            var visible = try executor.live_filter_doc_set.?(executor.ctx, alloc, &candidate, executor.identity_read_generation);
+            defer visible.deinit(alloc);
+            try restrictMixedFilterScope(identity, &domain, &visible, true);
+        }
+        if (req.filter_prefix.len != 0 or req.native_key_predicate != null) {
+            var authorized = try authorizedMixedKeyScope(identity, req, &domain);
+            defer authorized.deinit();
+            domain.andWith(&authorized);
+        }
+    }
+    var probe_input: IndexedPredicateEvaluator.FrontierProbeInput = .{};
+    defer probe_input.deinit(alloc);
+    // The finite domain can drive both residual reads and selective indexed probes.
+    if (user_matcher.key_domain != null) {
+        user_matcher.probe_input = &probe_input;
+    } else if (finite) {
+        const resolve = executor.resolve_doc_set_doc_ids.?;
+        const scoped = doc_set.ResolvedDocSet{ .ordinal_bitmap = domain };
+        if (domain.cardinality() *| 16 <= snapshot.filterPhysicalDocCount()) {
+            const keys = (try resolve(executor.ctx, scratch, &scoped, executor.identity_read_generation)) orelse return error.UnsupportedQueryRequest;
+            if (keys.len != domain.cardinality()) return error.InvalidData;
+            var ids = domain.iterator();
+            for (keys) |key| try frontier.put(scratch, ids.next().?, key);
+            user_matcher.frontier = frontier;
+            user_matcher.probe_input = &probe_input;
+        }
+    }
+    try user_matcher.restrictThresholdCounts(&domain);
+    if (policy_query) |auth| {
+        var policy_matcher = matcher;
+        policy_matcher.reconcile_primary_ranges = policy_has_range;
+        policy_matcher.frontier = user_matcher.frontier;
+        policy_matcher.probe_input = user_matcher.probe_input;
+        policy_matcher.key_domain = user_matcher.key_domain;
+        policy_matcher.cache_prefix = try std.fmt.allocPrint(scratch, "authorization:{d}:{s}:{s}", .{ cache_prefix.len, cache_prefix, req.authorization_filter_query_json });
+        var allowed = try policy_matcher.execute(auth, &domain, "");
+        defer allowed.deinit();
+        domain.andWith(&allowed);
+        domain.andNotWith(&missing_rows);
+    }
+    var result = try user_matcher.execute(user_query, &domain, "");
+    result.andNotWith(&missing_rows);
+    if (user_matcher.key_domain != null) {
+        defer result.deinit();
+        const keys = try scratch.alloc([]const u8, result.cardinality());
+        var ids = result.iterator();
+        for (keys) |*key| key.* = frontier.get(ids.next().?) orelse return error.InvalidData;
+        return doc_set.cloneDocKeysAlloc(alloc, keys);
+    }
+    return .{ .ordinal_bitmap = result };
+}
+
+test "optional numeric range keeps typed evidence in mixed segment generations" {
+    const alloc = std.testing.allocator;
+    const schema: runtime_schema_mod.TableSchema = .{
+        .default_type = "doc",
+        .exact_fields = &.{.{ .field = "rank", .source_field = "rank", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+    };
+    const modern = (try mapper_mod.buildTextSegmentFromDocuments(alloc, &.{
+        .{ .key = "modern", .doc_ordinal = 5, .value = "{\"body\":\"beacon\",\"rank\":2}" },
+        .{ .key = "sparse", .doc_ordinal = 7, .value = "{\"body\":\"beacon\"}" },
+    }, .{}, schema)).?;
+    defer alloc.free(modern);
+    const empty = (try mapper_mod.buildTextSegmentFromDocuments(alloc, &.{
+        .{ .key = "empty", .doc_ordinal = 8, .value = "{\"body\":\"beacon\"}" },
+    }, .{}, schema)).?;
+    defer alloc.free(empty);
+    const legacy = (try mapper_mod.buildTextSegmentFromDocuments(alloc, &.{
+        .{ .key = "legacy", .doc_ordinal = 6, .value = "{\"body\":\"beacon\",\"rank\":2}" },
+    }, .{}, null)).?;
+    defer alloc.free(legacy);
+    const rounded = (try mapper_mod.buildTextSegmentFromDocuments(alloc, &.{
+        .{ .key = "rounded", .doc_ordinal = 9, .value = "{\"body\":\"beacon\",\"rank\":1.99999999999999999}" },
+    }, .{}, schema)).?;
+    defer alloc.free(rounded);
+    const mismatched = try introducer_mod.buildSegmentFromTextWithAnalysis(alloc, &.{.{
+        .id = "mismatched",
+        .doc_ordinal = 10,
+        .stored_data = "{\"rank\":2}",
+        .text_fields = &.{},
+        .complete_numeric_fields = &.{"rank"},
+        .typed_fields = &.{.{ .field_name = "rank", .value_type = .bytes_val, .value = .{ .bytes_val = "2" } }},
+    }}, &analysis_mod.default_analyzer, .{});
+    defer alloc.free(mismatched);
+    var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer manager.deinit(alloc);
+    var writer = try index_mod.IndexWriter.init(alloc);
+    defer writer.deinit();
+    writer.attachResourceManager(&manager);
+    try writer.addSegment(modern);
+    try writer.addSegment(legacy);
+    try writer.addSegment(empty);
+    try writer.addSegment(rounded);
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch return null;
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed.value, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
+    const scratch = arena.allocator();
+    const parsed = try graph_exec.parsePatternJsonLeaky(scratch, "{\"range\":{\"rank\":{\"gte\":2}}}");
+    const query = try patternFilterValueToSearchQuery(scratch, parsed, .{}, schema);
+    var stored = try graph_exec.PreparedPatternFilter.init(alloc, "{\"range\":{\"rank\":{\"gte\":2}}}");
+    defer stored.deinit();
+    try std.testing.expect(!try stored.matchesStored(alloc, "string", "{\"rank\":\"abc\"}"));
+    const evaluator = IndexedPredicateEvaluator{
+        .snapshot = writer.snapshot(),
+        .schema = schema,
+        .analysis = .{},
+        .executor = .{ .ctx = null, .text_index_entry = testTextIndexEntryCallback },
+        .control = .{},
+        .alloc = alloc,
+        .scratch = scratch,
+        .cache_prefix = "",
+    };
+    for (evaluator.snapshot.segments) |segment| {
+        if ((try segment.reader.numericRangeCoverage("rank")) != .populated) continue;
+        for (segment.shared.typed_doc_values_coverage) |*column| {
+            if (!std.mem.eql(u8, column.field, "rank")) continue;
+            try std.testing.expect(column.initialization_mutex.tryLock());
+            defer std.Io.Threaded.mutexUnlock(&column.initialization_mutex);
+            var busy = try evaluator.collectRangeEvidence(query, null, true);
+            defer busy.covered.deinit();
+            defer busy.matches.deinit();
+            try std.testing.expect(busy.complete);
+            try std.testing.expect(busy.covered.contains(5));
+            try std.testing.expect(busy.matches.contains(5));
+        }
+    }
 
-    return try collectSearchQueryResolvedDocSetAlloc(
-        alloc,
-        arena_alloc,
-        executor,
-        text_entry,
-        search_query,
-        false,
-        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
-        null,
-    );
+    var evidence = try evaluator.collectRangeEvidence(query, null, true);
+    defer evidence.covered.deinit();
+    defer evidence.matches.deinit();
+    try std.testing.expectEqual(@as(usize, 3), evidence.covered.cardinality());
+    try std.testing.expect(evidence.covered.contains(7));
+    try std.testing.expect(evidence.covered.contains(8));
+    try std.testing.expect(!evidence.covered.contains(9));
+    try std.testing.expect(!evidence.matches.contains(9));
+    try std.testing.expectEqual(@as(usize, 1), evidence.matches.cardinality());
+    try std.testing.expect(evidence.covered.contains(5));
+    try std.testing.expect(evidence.matches.contains(5));
+
+    var matches_only = try evaluator.collectRangeEvidence(query, null, false);
+    defer matches_only.covered.deinit();
+    defer matches_only.matches.deinit();
+    try std.testing.expectEqual(@as(usize, 0), matches_only.covered.cardinality());
+    try std.testing.expect(matches_only.matches.contains(5));
+
+    var scope = roaring.RoaringBitmap.init(alloc);
+    defer scope.deinit();
+    try scope.addRange(0, 9);
+    var first_tree = evaluator;
+    first_tree.cache_prefix = "first tree";
+    first_tree.presence_cache_prefix = "same projection";
+    var first_range = try first_tree.rangeEvidence(query, &scope);
+    defer first_range.covered.deinit();
+    defer first_range.matches.deinit();
+    try std.testing.expect(first_range.matches.contains(5));
+    const misses = evaluator.snapshot.graph_predicates.misses;
+    var second_tree = first_tree;
+    second_tree.cache_prefix = "changed siblings";
+    var second_range = try second_tree.rangeEvidence(query, &scope);
+    defer second_range.covered.deinit();
+    defer second_range.matches.deinit();
+    try std.testing.expect(second_range.matches.contains(5));
+    try std.testing.expectEqual(misses, evaluator.snapshot.graph_predicates.misses);
+
+    try writer.addSegment(mismatched);
+    var mixed_evaluator = evaluator;
+    mixed_evaluator.snapshot = writer.snapshot();
+    var fallback = try mixed_evaluator.collectRangeEvidence(query, null, true);
+    defer fallback.covered.deinit();
+    defer fallback.matches.deinit();
+    try std.testing.expect(!fallback.covered.contains(10));
+    try std.testing.expect(!fallback.matches.contains(10));
+}
+
+test "optional numeric range frontier memo coalesces small extensions" {
+    const alloc = std.testing.allocator;
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{};
+    defer memo.deinit(alloc);
+    for (0..65) |i| {
+        const doc: u32 = @intCast(i);
+        const ordinal = doc % 7;
+        const pairs = try alloc.dupe(u64, &.{(@as(u64, ordinal) << 32) | doc});
+        errdefer alloc.free(pairs);
+        var ordinals: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        errdefer ordinals.deinit(alloc);
+        try ordinals.put(alloc, doc, ordinal);
+        try memo.appendBatch(alloc, .{ .pairs = pairs, .ordinals = ordinals }, .{});
+    }
+    try std.testing.expect(memo.batches.items.len <= 6);
+    var selected = roaring.RoaringBitmap.init(alloc);
+    defer selected.deinit();
+    for (memo.batches.items) |batch| try batch.appendDocs(3, &selected, .{});
+    for (0..65) |i| {
+        const doc: u32 = @intCast(i);
+        try std.testing.expectEqual(doc % 7, try memo.ordinalForDoc(doc));
+        try std.testing.expectEqual(doc % 7 == 3, selected.contains(doc));
+    }
+}
+
+test "optional numeric range frontier publication discards mappings after allocation failure" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    const alloc = failing.allocator();
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{ .range_projection_disabled = true, .covered = roaring.RoaringBitmap.init(alloc) };
+    defer memo.deinit(alloc);
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try map.put(alloc, 1, 1);
+    const pairs = try alloc.dupe(u64, &.{(@as(u64, 1) << 32) | 1});
+    try memo.appendBatch(alloc, .{ .pairs = pairs, .ordinals = map }, .{});
+    var keys: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer keys.deinit(alloc);
+    try keys.put(alloc, 1, "one");
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, memo.publishCoverage(alloc, keys, .{}));
+    try std.testing.expect(memo.covered == null);
+    try std.testing.expect(memo.range_projection_disabled);
+    try std.testing.expectEqual(@as(usize, 0), memo.batches.items.len);
+}
+
+test "optional numeric range releases a published frontier when candidate allocation fails" {
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    const alloc = failing.allocator();
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{ .covered = roaring.RoaringBitmap.init(alloc) };
+    defer memo.deinit(alloc);
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try map.put(alloc, 1, 1);
+    const pairs = try alloc.dupe(u64, &.{(@as(u64, 1) << 32) | 1});
+    try memo.appendBatch(alloc, .{ .pairs = pairs, .ordinals = map }, .{});
+    try memo.covered.?.add(1);
+
+    var domain = roaring.RoaringBitmap.init(alloc);
+    defer domain.deinit();
+    try domain.add(1);
+    const key_domain: std.StringHashMapUnmanaged(u32) = .empty;
+    const evaluator: IndexedPredicateEvaluator = .{
+        .snapshot = undefined,
+        .analysis = .{},
+        .schema = null,
+        .executor = undefined,
+        .control = .{},
+        .alloc = alloc,
+        .scratch = alloc,
+        .cache_prefix = "",
+        .frontier = .empty,
+        .key_domain = &key_domain,
+        .probe_input = &memo,
+    };
+    failing.fail_index = failing.alloc_index;
+    var evidence = try evaluator.rangeEvidence(.{ .numeric_range = .{ .field = "rank" } }, &domain);
+    defer evidence.covered.deinit();
+    defer evidence.matches.deinit();
+    try std.testing.expectEqual(@as(usize, 0), evidence.covered.cardinality());
+    try std.testing.expectEqual(@as(usize, 0), memo.batches.items.len);
+    try std.testing.expect(memo.range_projection_disabled);
+}
+
+test "optional numeric range releases a published frontier when evidence allocation fails" {
+    const backing = std.testing.allocator;
+    var segment = segment_mod.SegmentWriter.init(backing);
+    defer segment.deinit();
+    try segment.addStoredDoc("one", "{}");
+    var witnesses = [_]segment_mod.NumericRangeWitness{.{ .field = "rank", .coverage = .empty }};
+    try segment.addNumericRangeWitnesses(&witnesses);
+    const bytes = try segment.build();
+    defer backing.free(bytes);
+    var writer = try index_mod.IndexWriter.init(backing);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.acquireSnapshot();
+    defer snapshot.release();
+
+    var failing: std.testing.FailingAllocator = .init(backing, .{});
+    const alloc = failing.allocator();
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{ .covered = roaring.RoaringBitmap.init(alloc) };
+    defer memo.deinit(alloc);
+    var map: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    try map.put(alloc, 0, 1);
+    const pairs = try alloc.dupe(u64, &.{@as(u64, 1) << 32});
+    try memo.appendBatch(alloc, .{ .pairs = pairs, .ordinals = map }, .{});
+    try memo.covered.?.add(1);
+    var domain = roaring.RoaringBitmap.init(backing);
+    defer domain.deinit();
+    try domain.add(1);
+    const key_domain: std.StringHashMapUnmanaged(u32) = .empty;
+    const evaluator: IndexedPredicateEvaluator = .{
+        .snapshot = snapshot,
+        .analysis = .{},
+        .schema = null,
+        .executor = undefined,
+        .control = .{},
+        .alloc = alloc,
+        .scratch = alloc,
+        .cache_prefix = "",
+        .frontier = .empty,
+        .key_domain = &key_domain,
+        .probe_input = &memo,
+    };
+    const before = failing.alloc_index;
+    var physical = try evaluator.collectPhysicalProbeScope(&domain);
+    physical.deinit();
+    const projection_allocations = failing.alloc_index - before;
+    failing.fail_index = failing.alloc_index + projection_allocations;
+    var evidence = try evaluator.rangeEvidence(.{ .numeric_range = .{ .field = "rank" } }, &domain);
+    defer evidence.covered.deinit();
+    defer evidence.matches.deinit();
+    try std.testing.expectEqual(@as(usize, 0), evidence.covered.cardinality());
+    try std.testing.expectEqual(@as(usize, 0), memo.batches.items.len);
+    try std.testing.expect(memo.range_projection_disabled);
+}
+
+test "optional numeric range discards partial evidence when uncovered scope allocation fails" {
+    const backing = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(backing, .{});
+    const alloc = failing.allocator();
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{ .covered = roaring.RoaringBitmap.init(alloc) };
+    defer memo.deinit(alloc);
+    try memo.covered.?.add(1);
+    var scope = roaring.RoaringBitmap.init(backing);
+    defer scope.deinit();
+    try scope.addRange(1, 3);
+    var evidence = IndexedPredicateEvaluator.RangeEvidence.init(backing);
+    try evidence.covered.add(1);
+    try evidence.matches.add(1);
+    const evaluator: IndexedPredicateEvaluator = .{
+        .snapshot = undefined,
+        .analysis = .{},
+        .schema = null,
+        .executor = .{ .ctx = null, .text_index_entry = undefined },
+        .control = .{},
+        .alloc = alloc,
+        .scratch = alloc,
+        .cache_prefix = "",
+        .probe_input = &memo,
+    };
+    failing.fail_index = failing.alloc_index;
+    // The sentinel error confirms that the stored evaluator was called after
+    // the clone failed. The testing allocator checks evidence ownership.
+    try std.testing.expectError(error.UnsupportedQueryRequest, evaluator.finishMixedRange(.null, &scope, evidence));
+    try std.testing.expect(memo.range_projection_disabled);
+    try std.testing.expect(memo.covered == null);
+    var disabled = try evaluator.rangeEvidence(.{ .numeric_range = .{ .field = "rank" } }, &scope);
+    defer disabled.covered.deinit();
+    defer disabled.matches.deinit();
+    try std.testing.expectEqual(@as(usize, 0), disabled.covered.cardinality());
+
+    memo.range_projection_disabled = false;
+    failing.fail_index = std.math.maxInt(usize);
+    var native = roaring.RoaringBitmap.init(alloc);
+    try native.add(1);
+    var residual = roaring.RoaringBitmap.init(backing);
+    try residual.add(65537);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.UnsupportedQueryRequest, evaluator.joinMixedRangeMatches(.null, &scope, native, residual));
+    try std.testing.expect(memo.range_projection_disabled);
+}
+
+test "optional numeric range returns full stored results after residual or union allocation failure" {
+    const alloc = std.testing.allocator;
+    const Loader = struct {
+        calls: usize = 0,
+        fail_first: bool = true,
+        expected_count: usize = 2,
+
+        fn load(raw: ?*anyopaque, scratch: Allocator, keys: []const []const u8) ![]?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.calls += 1;
+            if (self.fail_first and self.calls == 1) {
+                try std.testing.expectEqual(@as(usize, 1), keys.len);
+                try std.testing.expectEqualStrings("stored", keys[0]);
+                return error.OutOfMemory;
+            }
+            try std.testing.expectEqual(self.expected_count, keys.len);
+            const values = try scratch.alloc(?[]u8, keys.len);
+            for (keys, values) |key, *value| {
+                if (std.mem.eql(u8, key, "absent")) {
+                    value.* = null;
+                    continue;
+                }
+                value.* = try scratch.dupe(u8, if (std.mem.eql(u8, key, "stored")) "{\"rank\":8}" else "{\"rank\":1}");
+            }
+            return values;
+        }
+    };
+    var loader: Loader = .{};
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"rank\":{\"gte\":5}}", .{});
+    defer parsed.deinit();
+    var scope = roaring.RoaringBitmap.init(alloc);
+    defer scope.deinit();
+    try scope.addRange(1, 3);
+    var keys: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer keys.deinit(alloc);
+    try keys.put(alloc, 1, "native");
+    try keys.put(alloc, 2, "stored");
+    try keys.put(alloc, 3, "absent");
+    try keys.put(alloc, 4, "known missing");
+    try keys.put(alloc, 5, "reject");
+    var memo: IndexedPredicateEvaluator.FrontierProbeInput = .{ .covered = roaring.RoaringBitmap.init(alloc) };
+    defer memo.deinit(alloc);
+    try memo.covered.?.add(1);
+    const evaluator: IndexedPredicateEvaluator = .{
+        .snapshot = undefined,
+        .analysis = .{},
+        .schema = null,
+        .executor = .{ .ctx = &loader, .text_index_entry = undefined, .load_many_stored_values = Loader.load },
+        .control = .{},
+        .alloc = alloc,
+        .scratch = alloc,
+        .cache_prefix = "",
+        .frontier = keys,
+        .probe_input = &memo,
+    };
+    var evidence = IndexedPredicateEvaluator.RangeEvidence.init(alloc);
+    try evidence.covered.add(1);
+    try evidence.matches.add(1);
+    var retried = try evaluator.finishMixedRange(parsed.value, &scope, evidence);
+    defer retried.deinit();
+    try std.testing.expectEqual(@as(usize, 2), loader.calls);
+    try std.testing.expect(memo.range_projection_disabled and memo.covered == null);
+    try std.testing.expectEqual(@as(usize, 1), retried.cardinality());
+    try std.testing.expect(retried.contains(2));
+
+    loader = .{ .fail_first = false };
+    memo = .{ .covered = roaring.RoaringBitmap.init(alloc) };
+    try memo.covered.?.add(1);
+    var failing: std.testing.FailingAllocator = .init(alloc, .{});
+    var native = roaring.RoaringBitmap.init(failing.allocator());
+    try native.add(1);
+    var residual = roaring.RoaringBitmap.init(alloc);
+    try residual.add(65537);
+    failing.fail_index = failing.alloc_index;
+    var joined = try evaluator.joinMixedRangeMatches(parsed.value, &scope, native, residual);
+    defer joined.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loader.calls);
+    try std.testing.expect(memo.range_projection_disabled and memo.covered == null);
+    try std.testing.expect(joined.eql(&retried));
+
+    loader = .{ .fail_first = false, .expected_count = 1 };
+    var budget = WorkBudget.init(10, 10);
+    budget.remaining_anchors = scope.cardinality();
+    var budgeted = evaluator;
+    budgeted.budget = &budget;
+    var partial = IndexedPredicateEvaluator.RangeEvidence.init(alloc);
+    try partial.covered.add(1);
+    try partial.matches.add(1);
+    var exact_budget = try budgeted.finishMixedRange(parsed.value, &scope, partial);
+    defer exact_budget.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loader.calls);
+    try std.testing.expectEqual(@as(usize, 1), budget.remaining_anchors);
+    try std.testing.expectEqual(@as(usize, 2), exact_budget.cardinality());
+    var one_row = roaring.RoaringBitmap.init(alloc);
+    defer one_row.deinit();
+    try one_row.add(2);
+    var next_clause = try budgeted.executeStoredRange(parsed.value, &one_row);
+    defer next_clause.deinit();
+    try std.testing.expectEqual(@as(usize, 0), budget.remaining_anchors);
+    try std.testing.expect(next_clause.eql(&retried));
+
+    loader = .{ .fail_first = false, .expected_count = 3 };
+    var larger_scope = roaring.RoaringBitmap.init(alloc);
+    defer larger_scope.deinit();
+    try larger_scope.addRange(1, 6);
+    var missing = roaring.RoaringBitmap.init(alloc);
+    defer missing.deinit();
+    try missing.add(4);
+    budgeted.missing_rows = &missing;
+    budget.remaining_anchors = 3;
+    var selective = IndexedPredicateEvaluator.RangeEvidence.init(alloc);
+    try selective.covered.add(1);
+    try selective.matches.add(1);
+    var pruned = try budgeted.finishMixedRange(parsed.value, &larger_scope, selective);
+    defer pruned.deinit();
+    try std.testing.expectEqual(@as(usize, 1), loader.calls);
+    try std.testing.expectEqual(@as(usize, 0), budget.remaining_anchors);
+    try std.testing.expect(pruned.eql(&exact_budget));
+    try std.testing.expect(missing.contains(3));
+}
+
+const ResidualIdentityContext = struct {
+    executor: StructuredFilterResolverExecutor,
+    alloc: Allocator,
+    control: query_mod.ExecutionControl,
+};
+
+fn authorizedMixedKeyScope(matcher: ResidualIdentityContext, req: types.SearchRequest, domain: *const roaring.RoaringBitmap) !roaring.RoaringBitmap {
+    const resolve = matcher.executor.resolve_doc_set_doc_ids orelse return error.UnsupportedQueryRequest;
+    const key_filter = if (req.native_key_predicate) |*filter| filter.receiver() else null;
+    var allowed = roaring.RoaringBitmap.init(matcher.alloc);
+    errdefer allowed.deinit();
+    var batch = std.heap.ArenaAllocator.init(matcher.alloc);
+    defer batch.deinit();
+    var ids = domain.iterator();
+    while (true) {
+        try matcher.control.check();
+        var ordinals: [64]doc_set.DocOrdinal = undefined;
+        var count: usize = 0;
+        while (count < ordinals.len) : (count += 1) ordinals[count] = ids.next() orelse break;
+        if (count == 0) break;
+        _ = batch.reset(.retain_capacity);
+        const set = doc_set.ResolvedDocSet{ .ordinals = ordinals[0..count] };
+        const keys = (try resolve(matcher.executor.ctx, batch.allocator(), &set, matcher.executor.identity_read_generation)) orelse return error.StorageReadTemporarilyUnavailable;
+        if (keys.len != count) return error.InvalidData;
+        var key_allowed: [64]bool = @splat(true);
+        if (key_filter) |filter| {
+            if (filter.allows_many) |allows_many| {
+                try allows_many(filter.ptr, keys, key_allowed[0..count]);
+            } else {
+                for (keys, key_allowed[0..count]) |key, *keep| keep.* = try filter.allows(filter.ptr, key);
+            }
+        }
+        for (keys, ordinals[0..count], key_allowed[0..count]) |key, ordinal, keep| {
+            if (keep and std.mem.startsWith(u8, key, req.filter_prefix)) try allowed.add(ordinal);
+        }
+    }
+    return allowed;
+}
+
+fn restrictMixedFilterScope(matcher: ResidualIdentityContext, domain: *roaring.RoaringBitmap, set: *const doc_set.ResolvedDocSet, keep_matches: bool) anyerror!void {
+    if (set.* == .all or set.* == .none) {
+        if ((set.* == .all) != keep_matches) {
+            domain.deinit();
+            domain.* = roaring.RoaringBitmap.init(matcher.alloc);
+        }
+        return;
+    }
+    if (set.* == .doc_keys) {
+        const resolve = matcher.executor.resolve_doc_ids_to_doc_set orelse return error.UnsupportedQueryRequest;
+        var resolved = try resolve(matcher.executor.ctx, matcher.alloc, set.doc_keys, matcher.executor.identity_read_generation);
+        defer resolved.deinit(matcher.alloc);
+        if (resolved == .doc_keys) {
+            // The legacy resolver returns keys when even one key lacks an
+            // ordinal. Retry only those requested keys, not the shard domain.
+            var matched = roaring.RoaringBitmap.init(matcher.alloc);
+            defer matched.deinit();
+            for (resolved.doc_keys) |key| {
+                try matcher.control.check();
+                var one = try resolve(matcher.executor.ctx, matcher.alloc, &.{key}, matcher.executor.identity_read_generation);
+                defer one.deinit(matcher.alloc);
+                switch (one) {
+                    .none, .doc_keys => {},
+                    .ordinals => |ordinals| for (ordinals) |ordinal| try matched.add(ordinal),
+                    .ordinal_bitmap => |*bitmap| try matched.orWith(bitmap),
+                    .all => return error.InvalidData,
+                }
+            }
+            if (keep_matches) domain.andWith(&matched) else domain.andNotWith(&matched);
+            return;
+        }
+        return restrictMixedFilterScope(matcher, domain, &resolved, keep_matches);
+    }
+    if (set.* == .ordinal_bitmap) {
+        if (keep_matches) domain.andWith(&set.ordinal_bitmap) else domain.andNotWith(&set.ordinal_bitmap);
+        return;
+    }
+    var matches = roaring.RoaringBitmap.init(matcher.alloc);
+    defer matches.deinit();
+    try matches.addSortedAscending(set.ordinals);
+    if (keep_matches) domain.andWith(&matches) else domain.andNotWith(&matches);
+}
+
+fn cacheableStructuredMembership(query: search_mod.SearchQuery) bool {
+    return switch (query) {
+        .match_all, .match_none, .term, .bool_field => true,
+        .numeric_range => |range| range.stored_standard_range == null,
+        .bool_query => |boolean| blk: {
+            for ([_][]const search_mod.SearchQuery{ boolean.must, boolean.should, boolean.must_not }) |clauses| {
+                for (clauses) |clause| if (!cacheableStructuredMembership(clause)) break :blk false;
+            }
+            break :blk true;
+        },
+        else => false,
+    };
+}
+
+/// Snapshot-local ordinal membership, before applying primary-store visibility.
+fn structuredOrdinalCacheKey(
+    scratch: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    instance: u64,
+    projection: u64,
+    predicate: []const u8,
+) ![]const u8 {
+    var key: std.Io.Writer.Allocating = .init(scratch);
+    defer key.deinit();
+    try key.writer.print("structured-ordinals:{d}:{d}:{d}:", .{ instance, projection, predicate.len });
+    try key.writer.writeAll(predicate);
+    for (snapshot.segments) |segment| {
+        try key.writer.writeInt(u64, segment.shared.deletionRevision(), .little);
+    }
+    return try key.toOwnedSlice();
 }
 
 fn collectSearchQueryResolvedDocSetAlloc(
@@ -9587,6 +13342,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
     allow_analyzed_terms: bool,
     control: query_mod.ExecutionControl,
     logical: ?struct { query: types.TextQuery, request: types.SearchRequest },
+    structured_json: ?[]const u8,
 ) !?doc_set.ResolvedDocSet {
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
@@ -9600,29 +13356,55 @@ fn collectSearchQueryResolvedDocSetAlloc(
     const snapshot_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const snapshot = text_entry.persistent.acquireSnapshot();
     defer snapshot.release();
-    var values = ValueExecution{ .a = alloc, .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
+    var values = ValueExecution{ .a = alloc, .scope = text_entry.valueProjectionScope(), .snapshot = snapshot, .req = if (logical) |l| l.request else .{}, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer values.deinit();
     const search_query = if (logical) |l| try textQueryToSearchQueryWithValues(arena_alloc, l.query, text_entry.text_analysis, text_entry.runtime_schema, &values) else unresolved_query;
 
     if (bench_profile) snapshot_ns = platform_time.monotonicNs() - snapshot_start_ns;
     const capability_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-    if (!(try searchQueryCanUseSnapshot(
+    if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
         text_entry.text_analysis,
         text_entry.runtime_schema,
         allow_analyzed_terms,
+        control,
     ))) return null;
     if (bench_profile) capability_ns = platform_time.monotonicNs() - capability_start_ns;
 
     const filter_compile_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
     if (bench_profile) filter_compile_ns = platform_time.monotonicNs() - filter_compile_start_ns;
+    const cache_key = if (structured_json) |json| key: {
+        if (json.len > 16 * 1024 or snapshot.graph_predicates.manager.load(.acquire) == null or
+            snapshot.scoringDocCount() < doc_set.bitmap_min_cardinality or !cacheableStructuredMembership(search_query)) break :key null;
+        break :key try structuredOrdinalCacheKey(arena_alloc, snapshot, text_entry.instance_id, text_entry.projection_revision, json);
+    } else null;
+    if (cache_key) |key| {
+        if (try snapshot.graph_predicates.get(alloc, key, control)) |rows| {
+            var owned = rows;
+            snapshot.checkScoringReadContext() catch |err| {
+                owned.deinit();
+                return err;
+            };
+            const visible: doc_set.ResolvedDocSet = if (owned.isEmpty()) empty: {
+                owned.deinit();
+                break :empty .none;
+            } else try reconcileOwnedOrdinalSet(alloc, .{ .ordinal_bitmap = owned }, executor);
+            if (bench_profile) std.log.info("antfly_bench_structured_filter total_us={d} result=cached_ordinals", .{nsToUs(platform_time.monotonicNs() - total_start_ns)});
+            return visible;
+        }
+    }
     const execute_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     const doc_nums = try snapshot.executeFilter(alloc, filter.withControl(control));
     if (bench_profile) execute_ns = platform_time.monotonicNs() - execute_start_ns;
     defer alloc.free(doc_nums);
     if (doc_nums.len == 0) {
+        if (cache_key) |key| {
+            var empty_rows = roaring.RoaringBitmap.init(alloc);
+            defer empty_rows.deinit();
+            snapshot.graph_predicates.put(snapshot.alloc, key, &empty_rows);
+        }
         const empty: doc_set.ResolvedDocSet = .none;
         if (bench_profile) {
             std.log.info(
@@ -9635,7 +13417,11 @@ fn collectSearchQueryResolvedDocSetAlloc(
 
     if (try snapshot.hasDocOrdinalCoverage()) {
         const ordinal_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        if (try resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(alloc, snapshot, doc_nums, executor)) |resolved| {
+        if (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) |resolved| {
+            if (cache_key) |key| {
+                if (resolved == .ordinal_bitmap) snapshot.graph_predicates.put(snapshot.alloc, key, &resolved.ordinal_bitmap);
+            }
+            const visible = try reconcileOwnedOrdinalSet(alloc, resolved, executor);
             if (bench_profile) {
                 ordinal_ns = platform_time.monotonicNs() - ordinal_start_ns;
                 std.log.info(
@@ -9643,7 +13429,7 @@ fn collectSearchQueryResolvedDocSetAlloc(
                     .{ nsToUs(platform_time.monotonicNs() - total_start_ns), nsToUs(snapshot_ns), nsToUs(capability_ns), nsToUs(filter_compile_ns), nsToUs(execute_ns), nsToUs(ordinal_ns), doc_nums.len },
                 );
             }
-            return resolved;
+            return visible;
         }
         if (bench_profile) ordinal_ns = platform_time.monotonicNs() - ordinal_start_ns;
     }
@@ -9673,24 +13459,31 @@ fn collectStructuredFilterTextDocNumsAlloc(
     filter_query_json: []const u8,
 ) !?TextDocNumSet {
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch return null;
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed.value, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (patternFilterValueHasRole(parsed)) return null;
+    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
+
+    if (hasStoredStandardRange(search_query) or containsPrimaryIds(search_query)) return null;
 
     const snapshot = text_entry.persistent.acquireSnapshot();
     defer snapshot.release();
-    if (!(try searchQueryCanUseSnapshot(
+    if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
         text_entry.text_analysis,
         text_entry.runtime_schema,
         false,
+        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
     ))) return null;
 
     const filter = search_mod.searchQueryToFilterArena(arena_alloc, search_query) catch return null;
@@ -9728,36 +13521,29 @@ fn resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(
     doc_nums: []const u32,
     executor: StructuredFilterResolverExecutor,
 ) !?doc_set.ResolvedDocSet {
-    const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
-    defer alloc.free(ordinals);
-    if (ordinals.len == 0) return null;
-    var resolved = try doc_set.fromOrdinalsAlloc(alloc, ordinals);
-    errdefer resolved.deinit(alloc);
-
-    var live_owned: ?doc_set.ResolvedDocSet = null;
-    defer if (live_owned) |*owned| owned.deinit(alloc);
-    const live_set = try maybeLiveFilterResolvedDocSetAlloc(alloc, &resolved, executor, &live_owned);
-    if (live_set != &resolved) {
-        resolved.deinit(alloc);
-        return try doc_set.cloneAlloc(alloc, live_set);
-    }
-    return resolved;
+    const set = (try projectTextDocOrdinalsAlloc(alloc, snapshot, doc_nums)) orelse return null;
+    return try reconcileOwnedOrdinalSet(alloc, set, executor);
 }
 
-fn collectStructuredFilterResolvedDocSetCachedAlloc(
-    alloc: Allocator,
-    req: types.SearchRequest,
-    executor: StructuredFilterResolverExecutor,
-    cache: *StructuredFilterDocSetCache,
-    filter_query_json: []const u8,
-) !?doc_set.ResolvedDocSet {
-    if (cache.get(filter_query_json, executor.identity_read_generation)) |cached| {
-        return try doc_set.cloneAlloc(alloc, cached);
+fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32) !?doc_set.ResolvedDocSet {
+    const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
+    if (ordinals.len == 0) {
+        alloc.free(ordinals);
+        return null;
     }
-    var resolved = (try collectStructuredFilterResolvedDocSetAlloc(alloc, req, executor, filter_query_json)) orelse return null;
-    errdefer resolved.deinit(alloc);
-    try cache.putCloneAlloc(alloc, filter_query_json, executor.identity_read_generation, &resolved);
-    return resolved;
+    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, .{});
+}
+
+fn reconcileOwnedOrdinalSet(alloc: Allocator, projected: doc_set.ResolvedDocSet, executor: StructuredFilterResolverExecutor) !doc_set.ResolvedDocSet {
+    var set = projected;
+    errdefer set.deinit(alloc);
+    var visible: ?doc_set.ResolvedDocSet = null;
+    _ = try maybeLiveFilterResolvedDocSetAlloc(alloc, &set, executor, &visible);
+    if (visible) |owned| {
+        set.deinit(alloc);
+        return owned;
+    }
+    return set;
 }
 
 fn collectStructuredFilterDocIdsAlloc(
@@ -9769,24 +13555,31 @@ fn collectStructuredFilterDocIdsAlloc(
     var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
     defer identity_scratch.deinit();
     const text_entry = try resolveFilterTextIndexEntry(executor, req.primary_text_index_name, req.index_name) orelse return null;
-    text_entry.lockAnalysisShared();
+    executor.lockAnalysis(text_entry);
     defer text_entry.unlockAnalysisShared();
 
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch return null;
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed.value, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
+    const cached = filter_predicate.cachedFor(req.parsed_filter, req.parsed_exclusion, filter_query_json);
+    const parsed = filter_predicate.patternTreeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (patternFilterValueHasRole(parsed)) return null;
+    const search_query = patternFilterValueToSearchQuery(arena_alloc, parsed, text_entry.text_analysis, text_entry.runtime_schema) catch return null;
+
+    if (hasStoredStandardRange(search_query)) return null;
 
     const snapshot = text_entry.persistent.acquireSnapshot();
     defer snapshot.release();
-    if (!(try searchQueryCanUseSnapshot(
+    if (!(try searchQueryCanUseSnapshotWithControl(
         snapshot,
         search_query,
         text_entry.text_analysis,
         text_entry.runtime_schema,
         false,
+        .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
     ))) return null;
     const k: u32 = @intCast(@min(snapshot.liveDocCount(), @as(u64, std.math.maxInt(u32))));
     var result = try search_mod.execute(alloc, snapshot, .{
@@ -9820,6 +13613,30 @@ fn searchQueryCanUseSnapshot(
     runtime_schema: ?runtime_schema_mod.TableSchema,
     allow_analyzed_terms: bool,
 ) !bool {
+    return searchQueryCanUseSnapshotWithControl(snapshot, query, text_analysis, runtime_schema, allow_analyzed_terms, .{});
+}
+
+fn searchQueryCanUseSnapshotWithControl(
+    snapshot: *const index_mod.IndexSnapshot,
+    query: search_mod.SearchQuery,
+    text_analysis: introducer_mod.TextAnalysisConfig,
+    runtime_schema: ?runtime_schema_mod.TableSchema,
+    allow_analyzed_terms: bool,
+    control: query_mod.ExecutionControl,
+) !bool {
+    return searchQueryCanUseSnapshotWithCoverage(snapshot, query, text_analysis, runtime_schema, allow_analyzed_terms, control, false);
+}
+
+fn searchQueryCanUseSnapshotWithCoverage(
+    snapshot: *const index_mod.IndexSnapshot,
+    query: search_mod.SearchQuery,
+    text_analysis: introducer_mod.TextAnalysisConfig,
+    runtime_schema: ?runtime_schema_mod.TableSchema,
+    allow_analyzed_terms: bool,
+    control: query_mod.ExecutionControl,
+    empty_analyzed_fields_authoritative: bool,
+) !bool {
+    try control.check();
     return switch (query) {
         .match_none,
         .match_all,
@@ -9828,7 +13645,7 @@ fn searchQueryCanUseSnapshot(
         => true,
         .knn => false,
         .hybrid => false,
-        .match => |item| try snapshot.hasInvertedField(item.field),
+        .match => |item| (empty_analyzed_fields_authoritative and analyzedFieldHasSourceCoverage(runtime_schema, item.field)) or try snapshot.hasInvertedField(item.field),
         .phrase => |item| try snapshot.hasInvertedField(item.field),
         .term_phrase => |item| try snapshot.hasInvertedField(item.field),
         .multi_phrase => |item| try snapshot.hasInvertedField(item.field),
@@ -9836,9 +13653,12 @@ fn searchQueryCanUseSnapshot(
             try queryFieldUsesKeywordAnalyzer(item.field, text_analysis, runtime_schema)) and
             (snapshot.liveDocCount() == 0 or try snapshot.hasInvertedField(item.field)),
         .fuzzy => |item| try snapshot.hasInvertedField(item.field),
-        .numeric_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric),
-        .date_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .datetime),
-        .bool_field => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .boolean),
+        .numeric_range => |item| if (item.stored_standard_range != null and item.exact_bounds == null)
+            false
+        else
+            try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .numeric, if (item.exact_bounds == null) .numeric_range else .standard_numeric_range, control),
+        .date_range => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .datetime, .sort_or_legacy_filter, control),
+        .bool_field => |item| try searchQueryCanUseMappedDocValues(snapshot, item.field, runtime_schema, .boolean, .sort_or_legacy_filter, control),
         .geo_distance => |item| try searchQueryCanUseMappedGeoDocValues(snapshot, item.field, runtime_schema),
         .geo_bbox => |item| try searchQueryCanUseMappedGeoDocValues(snapshot, item.field, runtime_schema),
         .term_range => |item| (try queryFieldUsesKeywordAnalyzer(item.field, text_analysis, runtime_schema)) and
@@ -9851,16 +13671,42 @@ fn searchQueryCanUseSnapshot(
         .regexp => |item| try snapshot.hasInvertedField(item.field),
         .bool_query => |item| {
             for (item.must) |child| {
-                if (!(try searchQueryCanUseSnapshot(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms))) return false;
+                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
             }
             for (item.should) |child| {
-                if (!(try searchQueryCanUseSnapshot(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms))) return false;
+                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
             }
             for (item.must_not) |child| {
-                if (!(try searchQueryCanUseSnapshot(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms))) return false;
+                if (!(try searchQueryCanUseSnapshotWithCoverage(snapshot, child, text_analysis, runtime_schema, allow_analyzed_terms, control, empty_analyzed_fields_authoritative))) return false;
             }
             return true;
         },
+    };
+}
+
+fn analyzedFieldHasSourceCoverage(schema: ?runtime_schema_mod.TableSchema, field: []const u8) bool {
+    if (schema) |selected| {
+        for (selected.full_text_documents) |document| {
+            if (runtime_schema_mod.pathFallsUnderAnyPrefix(document.unindexed_paths, field)) return false;
+            for (document.fields) |mapping| {
+                if (std.mem.eql(u8, mapping.emitted_name, field) and
+                    runtime_schema_mod.pathFallsUnderAnyPrefix(document.unindexed_paths, mapping.path)) return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn requiresAnalyzedMatch(query: search_mod.SearchQuery) bool {
+    return switch (query) {
+        .match => true,
+        .bool_query => |boolean| found: {
+            for ([_][]const search_mod.SearchQuery{ boolean.must, boolean.should, boolean.must_not }) |clauses| {
+                for (clauses) |child| if (requiresAnalyzedMatch(child)) break :found true;
+            }
+            break :found false;
+        },
+        else => false,
     };
 }
 
@@ -9869,6 +13715,8 @@ fn searchQueryCanUseMappedDocValues(
     field: []const u8,
     runtime_schema: ?runtime_schema_mod.TableSchema,
     expected_type: runtime_schema_mod.AntflyType,
+    numeric_range_mode: MappedCoverageMode,
+    control: query_mod.ExecutionControl,
 ) !bool {
     const schema = runtime_schema orelse return false;
     const mapping = runtime_schema_mod.resolveDeclaredFieldType(schema, field) orelse blk: {
@@ -9881,7 +13729,17 @@ fn searchQueryCanUseMappedDocValues(
     };
     if (mapping.field_type != expected_type) return false;
     if (!runtime_schema_mod.mappingHasNativeDocValues(mapping)) return false;
-    return try snapshotTypedDocValuesCoverageForMapping(snapshot, field, mapping) == .covered;
+    const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
+        snapshot,
+        field,
+        mapping,
+        .{ .execution_deadline_ns = control.deadline_ns, .cancellation = control.cancellation, .worker_stop = control.worker_stop, .join_initialization = true },
+        if (numeric_range_mode == .numeric_range and !runtime_schema_mod.hasNumericRangeCoverageMapping(schema, field))
+            .sort_or_legacy_filter
+        else
+            numeric_range_mode,
+    );
+    return coverage.status == .covered;
 }
 
 fn schemaInfersDynamicFieldType(schema: runtime_schema_mod.TableSchema, field: []const u8) bool {
@@ -10131,6 +13989,8 @@ const BorrowedDocNumSet = struct {
 };
 
 const NativeDocIdConstraintMembership = struct {
+    legacy_filter: ?BorrowedDocIdSet = null,
+    legacy_exclude: ?BorrowedDocIdSet = null,
     filter_doc_ids: ?BorrowedDocIdSet = null,
     exclude_doc_ids: ?BorrowedDocIdSet = null,
     filter_doc_nums: ?BorrowedDocNumSet = null,
@@ -10143,10 +14003,14 @@ const NativeDocIdConstraintMembership = struct {
         if (constraints.exclude_doc_ids.len > 0) out.exclude_doc_ids = try BorrowedDocIdSet.initAlloc(alloc, constraints.exclude_doc_ids);
         if (constraints.filter_doc_nums.len > 0) out.filter_doc_nums = try BorrowedDocNumSet.initAlloc(alloc, constraints.filter_doc_nums);
         if (constraints.exclude_doc_nums.len > 0) out.exclude_doc_nums = try BorrowedDocNumSet.initAlloc(alloc, constraints.exclude_doc_nums);
+        if (constraints.legacy_filter == .doc_keys) out.legacy_filter = try BorrowedDocIdSet.initAlloc(alloc, constraints.legacy_filter.doc_keys);
+        if (constraints.legacy_exclude == .doc_keys) out.legacy_exclude = try BorrowedDocIdSet.initAlloc(alloc, constraints.legacy_exclude.doc_keys);
         return out;
     }
 
     pub fn deinit(self: *NativeDocIdConstraintMembership, alloc: Allocator) void {
+        if (self.legacy_filter) |*set| set.deinit(alloc);
+        if (self.legacy_exclude) |*set| set.deinit(alloc);
         if (self.filter_doc_ids) |*set| set.deinit(alloc);
         if (self.exclude_doc_ids) |*set| set.deinit(alloc);
         if (self.filter_doc_nums) |*set| set.deinit(alloc);
@@ -10291,7 +14155,7 @@ fn patternFilterValueToSearchQuery(
             .auto_fuzzy = field_fuzzy.auto_fuzzy,
         } };
     }
-    if (value.object.get("range")) |range_query| return try parseStandardRangeQuery(alloc, range_query, runtime_schema);
+    if (value.object.getPtr("range")) |range_query| return try parseStandardRangeQuery(alloc, range_query, runtime_schema);
     if (value.object.get("numeric_range")) |range_query| return .{ .numeric_range = try parseNumericRangeQuery(range_query) };
     if (value.object.get("date_range")) |range_query| return .{ .date_range = try parseDateRangeQuery(range_query) };
     if (value.object.get("bool_field")) |bool_query| return .{ .bool_field = try parseBoolFieldQuery(bool_query) };
@@ -10395,6 +14259,14 @@ fn validateStructuredFilterGrammar(
     }
     if (value.object.get("range")) |range_query| {
         try validateStandardRangeGrammar(range_query);
+        return;
+    }
+    if (value.object.get("reachable")) |reachable| {
+        try validateReachableGrammar(reachable);
+        return;
+    }
+    if (value.object.get("similar")) |similar| {
+        try validateSimilarGrammar(similar);
         return;
     }
     inline for ([_][]const u8{ "conjuncts", "disjuncts" }) |compound| {
@@ -10504,6 +14376,80 @@ fn validateStructuredMatchGrammar(value: std.json.Value) !void {
     }
     var recognized: usize = 2;
     if (value.object.get("analyzer") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+const reachable_grammar_max_depth: u8 = 8;
+const reachable_grammar_max_leaf_values: usize = 16_384;
+
+/// Structural admission for `{"reachable": {...}}`. Resolution against a
+/// live graph index happens later, under the DB lock
+/// (`db.rewriteMembershipPredicatesLocked`); admission only bounds shape so
+/// malformed requests fail before any traversal work is scheduled.
+fn validateReachableGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const start = value.object.get("start") orelse return error.InvalidArgument;
+    if (start != .object or start.object.count() != 1) return error.InvalidArgument;
+    const keys = start.object.get("keys") orelse return error.InvalidArgument;
+    if (keys != .array or keys.array.items.len == 0 or keys.array.items.len > reachable_grammar_max_leaf_values) {
+        return error.InvalidArgument;
+    }
+    for (keys.array.items) |key| if (key != .string or key.string.len == 0) return error.InvalidArgument;
+    if (value.object.get("edge_types")) |edge_types| {
+        if (edge_types != .array or edge_types.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (edge_types.array.items) |edge_type| {
+            if (edge_type != .string or edge_type.string.len == 0) return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("direction")) |direction| {
+        if (direction != .string) return error.InvalidArgument;
+        if (!std.mem.eql(u8, direction.string, "out") and
+            !std.mem.eql(u8, direction.string, "in") and
+            !std.mem.eql(u8, direction.string, "both"))
+        {
+            return error.InvalidArgument;
+        }
+    }
+    if (value.object.get("max_depth")) |max_depth| {
+        const depth = jsonU8(max_depth) orelse return error.InvalidArgument;
+        if (depth < 1 or depth > reachable_grammar_max_depth) return error.InvalidArgument;
+    }
+    if (value.object.get("include_start")) |include_start| {
+        if (include_start != .bool) return error.InvalidArgument;
+    }
+    var recognized: usize = 2; // index, start
+    if (value.object.get("edge_types") != null) recognized += 1;
+    if (value.object.get("direction") != null) recognized += 1;
+    if (value.object.get("max_depth") != null) recognized += 1;
+    if (value.object.get("include_start") != null) recognized += 1;
+    if (recognized != value.object.count()) return error.InvalidArgument;
+}
+
+/// Structural admission for `{"similar": {...}}`. `vector` or `text` must be
+/// present (never both); dense resolution happens later, under the DB lock.
+fn validateSimilarGrammar(value: std.json.Value) !void {
+    if (value != .object) return error.InvalidArgument;
+    const index = value.object.get("index") orelse return error.InvalidArgument;
+    if (index != .string or index.string.len == 0) return error.InvalidArgument;
+    const vector = value.object.get("vector");
+    const text = value.object.get("text");
+    if ((vector == null) == (text == null)) return error.InvalidArgument;
+    if (vector) |v| {
+        if (v != .array or v.array.items.len == 0 or v.array.items.len > reachable_grammar_max_leaf_values) {
+            return error.InvalidArgument;
+        }
+        for (v.array.items) |item| _ = try jsonOptionalF64Strict(item) orelse return error.InvalidArgument;
+    }
+    if (text) |t| {
+        if (t != .string or t.string.len == 0) return error.InvalidArgument;
+    }
+    const max_distance = try jsonOptionalF64Strict(value.object.get("max_distance") orelse return error.InvalidArgument) orelse return error.InvalidArgument;
+    if (max_distance < 0) return error.InvalidArgument;
+    const recognized: usize = 3; // index, vector|text, max_distance
     if (recognized != value.object.count()) return error.InvalidArgument;
 }
 
@@ -11371,20 +15317,22 @@ const JsonRangeBound = struct {
 
 fn parseStandardRangeQuery(
     alloc: Allocator,
-    value: std.json.Value,
+    value: *const std.json.Value,
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !search_mod.SearchQuery {
-    if (value != .object) return error.InvalidArgument;
-    if (value.object.get("field") orelse value.object.get("path")) |field_value| {
+    if (value.* != .object) return error.InvalidArgument;
+    var query = if (value.object.get("field") orelse value.object.get("path")) |field_value| explicit: {
         const field = jsonString(field_value) orelse return error.InvalidArgument;
-        return try parseStandardRangeObject(try nativeFilterFieldAlloc(alloc, field), value.object, runtime_schema);
-    }
-
-    if (value.object.count() != 1) return error.InvalidArgument;
-    var it = value.object.iterator();
-    const entry = it.next() orelse return error.InvalidArgument;
-    if (entry.value_ptr.* != .object) return error.InvalidArgument;
-    return try parseStandardRangeObject(try nativeFilterFieldAlloc(alloc, entry.key_ptr.*), entry.value_ptr.object, runtime_schema);
+        break :explicit try parseStandardRangeObject(try nativeFilterFieldAlloc(alloc, field), value.object, runtime_schema);
+    } else shorthand: {
+        if (value.object.count() != 1) return error.InvalidArgument;
+        var it = value.object.iterator();
+        const entry = it.next() orelse return error.InvalidArgument;
+        if (entry.value_ptr.* != .object) return error.InvalidArgument;
+        break :shorthand try parseStandardRangeObject(try nativeFilterFieldAlloc(alloc, entry.key_ptr.*), entry.value_ptr.object, runtime_schema);
+    };
+    if (query == .numeric_range) query.numeric_range.stored_standard_range = value;
+    return query;
 }
 
 fn parseStandardRangeObject(
@@ -11399,13 +15347,22 @@ fn parseStandardRangeObject(
     if (lower == null and upper == null) return error.InvalidArgument;
 
     return switch (mapping.field_type) {
-        .numeric => .{ .numeric_range = .{
-            .field = field,
-            .min = if (lower) |bound| try jsonOptionalF64Strict(bound.value) else null,
-            .max = if (upper) |bound| try jsonOptionalF64Strict(bound.value) else null,
-            .inclusive_min = if (lower) |bound| bound.inclusive else true,
-            .inclusive_max = if (upper) |bound| bound.inclusive else false,
-        } },
+        .numeric => numeric: {
+            for ([_]?JsonRangeBound{ lower, upper }) |optional| if (optional) |bound| switch (bound.value) {
+                .integer, .float, .number_string => {},
+                else => return error.InvalidArgument,
+            };
+            const min = if (lower) |bound| graph_exec.exactStandardRangeBound(bound.value) else null;
+            const max = if (upper) |bound| graph_exec.exactStandardRangeBound(bound.value) else null;
+            break :numeric .{ .numeric_range = .{
+                .field = field,
+                .exact_bounds = if ((lower == null or min != null) and (upper == null or max != null)) .{ .min = min, .max = max } else null,
+                .min = if (lower) |bound| jsonOptionalF64Strict(bound.value) catch null else null,
+                .max = if (upper) |bound| jsonOptionalF64Strict(bound.value) catch null else null,
+                .inclusive_min = if (lower) |bound| bound.inclusive else true,
+                .inclusive_max = if (upper) |bound| bound.inclusive else false,
+            } };
+        },
         .datetime => .{ .date_range = .{
             .field = field,
             .start_ns = if (lower) |bound| try jsonOptionalDateOrNs(bound.value) else null,
@@ -11669,6 +15626,7 @@ fn jsonU8(value: std.json.Value) ?u8 {
             const parsed: i64 = @intFromFloat(number);
             break :blk std.math.cast(u8, parsed);
         },
+        .number_string => |text| std.fmt.parseInt(u8, text, 10) catch null,
         else => null,
     };
 }
@@ -11693,7 +15651,9 @@ fn deriveNativeDenseConstraintsAlloc(
     executor: DenseSearchExecutor,
     index_name: []const u8,
     apply_live_all_docs: bool,
+    member_backed: bool,
 ) !NativeDenseConstraints {
+    const control: QueryExecutionControl = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns };
     const bench_profile = getenv("ANTFLY_BENCH_QUERY_PROFILE") != null;
     const total_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
     var doc_constraints_ns: u64 = 0;
@@ -11716,12 +15676,16 @@ fn deriveNativeDenseConstraintsAlloc(
     var doc_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, req, .{
         .ctx = executor.ctx,
         .text_index_entry = executor.text_index_entry,
+        .load_many_stored_values = executor.load_many_stored_values,
         .exact_doc_id_filters = executor.exact_doc_id_filters,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
         .resolve_doc_ids_to_doc_set = executor.resolve_doc_ids_to_doc_set,
+        .primary_residual_scope = executor.primary_residual_scope,
+        .range_projection_current = executor.range_projection_current,
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
         .project_ordinals_to_doc_ids = false,
+        .retain_legacy_union = executor.lookup_vector_ids_for_ordinals != null,
         .apply_live_all_docs = apply_broad_live_docs,
     });
     if (bench_profile) doc_constraints_ns = platform_time.monotonicNs() - doc_constraints_start_ns;
@@ -11730,15 +15694,26 @@ fn deriveNativeDenseConstraintsAlloc(
     if (doc_constraints.positive_filter) {
         var mapped: []u64 = &.{};
         var mapped_owned = false;
+        errdefer if (mapped_owned) alloc.free(mapped);
         if (doc_constraints.filter_doc_nums.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
             mapped = try denseVectorIdsForDocNumsAlloc(alloc, doc_constraints.filter_doc_nums, executor, index_name);
+            if (!member_backed and doc_constraints.filter_doc_nums_owned and doc_constraints.filter_doc_nums.len <= 65536) {
+                out.ordinal_hint.ordinals = doc_constraints.filter_doc_nums;
+                doc_constraints.filter_doc_nums_owned = false;
+            }
             if (bench_profile) filter_doc_nums_ns += platform_time.monotonicNs() - phase_start_ns;
             mapped_owned = true;
         }
         if (doc_constraints.filter_doc_ids.len > 0) {
             const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-            const mapped_doc_ids = try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name);
+            // Source keys can own several vectors in a member-backed index.
+            // Expand those keys even when supplied directly by grouped search.
+            const mapped_doc_ids = if (member_backed or doc_constraints.filter_query_json_resolved)
+                try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name, control)
+            else
+                try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.filter_doc_ids, executor, index_name);
+            errdefer alloc.free(mapped_doc_ids);
             if (bench_profile) filter_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
             if (mapped_owned) {
                 const intersect_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
@@ -11750,6 +15725,14 @@ fn deriveNativeDenseConstraintsAlloc(
             } else {
                 mapped = mapped_doc_ids;
             }
+            mapped_owned = true;
+        }
+        if (doc_constraints.legacy_filter == .doc_keys) {
+            const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_filter.doc_keys, executor, index_name, control);
+            defer alloc.free(legacy);
+            const merged = try unionVectorIdsAlloc(alloc, mapped, legacy);
+            if (mapped_owned) alloc.free(mapped);
+            mapped = merged;
             mapped_owned = true;
         }
         if (out.positive_filter) {
@@ -11784,9 +15767,16 @@ fn deriveNativeDenseConstraintsAlloc(
     }
     if (doc_constraints.exclude_doc_ids.len > 0) {
         const phase_start_ns = if (bench_profile) platform_time.monotonicNs() else 0;
-        const mapped_excludes = try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name);
+        const mapped_excludes = if (member_backed or doc_constraints.exclusion_query_json_resolved)
+            try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name, control)
+        else
+            try denseVectorIdsForDocIdsAlloc(alloc, doc_constraints.exclude_doc_ids, executor, index_name);
         if (bench_profile) exclude_doc_ids_ns += platform_time.monotonicNs() - phase_start_ns;
         try mergeNativeExcludeIds(alloc, &out, mapped_excludes, req.exclude_ids);
+    }
+    if (doc_constraints.legacy_exclude == .doc_keys) {
+        const legacy = try denseVectorIdsForResidualKeysAlloc(alloc, doc_constraints.legacy_exclude.doc_keys, executor, index_name, control);
+        try mergeNativeExcludeIds(alloc, &out, legacy, req.exclude_ids);
     }
     if (out.exclude_ids.len == 0 and req.exclude_ids.len > 0) {
         out.exclude_ids = req.exclude_ids;
@@ -11889,7 +15879,7 @@ fn collectExactDocIds(
 }
 
 /// Return an owned, de-duplicated identity set only when the complete stored
-/// predicate is exactly an ID union. This is intentionally narrower than
+/// predicate is exactly a finite identity domain. This is intentionally narrower than
 /// `collectPositiveDocIdSuperset`: callers use it to bypass secondary-index
 /// planning without leaving a residual predicate that could be evaluated
 /// incompletely.
@@ -11897,16 +15887,36 @@ pub fn exactStructuredFilterDocIdsAlloc(
     alloc: Allocator,
     filter_query_json: []const u8,
 ) !?[]const []const u8 {
+    return exactStructuredFilterDocIdsCachedAlloc(alloc, filter_query_json, null);
+}
+
+/// `exactStructuredFilterDocIdsAlloc` reading the request's parsed filter
+/// when it belongs to `filter_query_json`.
+pub fn exactStructuredFilterDocIdsCachedAlloc(
+    alloc: Allocator,
+    filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
+) !?[]const []const u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const arena_alloc = arena.allocator();
-    const parsed = std.json.parseFromSlice(std.json.Value, arena_alloc, filter_query_json, .{}) catch
-        return null;
-    if (patternFilterValueHasRole(parsed.value)) return null;
-    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed.value)) orelse return null;
+    const parsed_tree = filter_predicate.treeFor(arena_alloc, cached, filter_query_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (patternFilterValueHasRole(parsed_tree)) return null;
+    const compiled = (try compilePatternFilterOptional(arena_alloc, parsed_tree)) orelse return null;
     var ids = std.ArrayListUnmanaged([]const u8).empty;
     defer ids.deinit(arena_alloc);
-    if (!(try collectExactDocIds(arena_alloc, compiled, &ids))) return null;
+    if (try collectExactDocIds(arena_alloc, compiled, &ids)) return try dupeDocIdSliceAlloc(alloc, ids.items);
+    // Authorization and canonical MATCH anchors intersect exact IDs. Resolve
+    // their complete Boolean domain, never just a positive candidate superset.
+    var domain = (try @import("identity_filter.zig").resolve(alloc, compiled)) orelse return null;
+    defer domain.deinit(alloc);
+    if (domain.complement) return null;
+    ids.clearRetainingCapacity();
+    var keys = domain.ids.keyIterator();
+    while (keys.next()) |key| try ids.append(arena_alloc, key.*);
     return try dupeDocIdSliceAlloc(alloc, ids.items);
 }
 
@@ -11973,6 +15983,21 @@ fn appendDocIds(
         }
         if (!exists) try out.append(alloc, id);
     }
+}
+
+fn denseVectorIdsForResidualKeysAlloc(alloc: Allocator, keys: []const []const u8, executor: DenseSearchExecutor, name: []const u8, control: QueryExecutionControl) ![]u64 {
+    try control.check();
+    if (executor.lookup_residual_vector_ids) |lookup| return lookup(executor.ctx, alloc, name, keys, control);
+    var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    defer ids.deinit(alloc);
+    var result: std.ArrayListUnmanaged(u64) = .empty;
+    errdefer result.deinit(alloc);
+    for (keys) |key| {
+        try control.check();
+        const id = (try executor.lookup_vector_id(executor.ctx, name, key)) orelse continue;
+        if (!(try ids.getOrPut(alloc, id)).found_existing) try result.append(alloc, id);
+    }
+    return result.toOwnedSlice(alloc);
 }
 
 fn denseVectorIdsForDocIdsAlloc(
@@ -12226,6 +16251,8 @@ const NativeSortPredicate = struct {
     const Field = struct {
         lower: ?Bound = null,
         upper: ?Bound = null,
+        needs_exact_numeric_source: bool = false,
+
         fn add(self: *@This(), lower: bool, bound: Bound) void {
             const destination = if (lower) &self.lower else &self.upper;
             if (destination.*) |previous| {
@@ -12236,6 +16263,7 @@ const NativeSortPredicate = struct {
         }
     };
     fields: []Field,
+    numeric_projection_current: bool = true,
     order: []const types.SortField,
     schema: runtime_schema_mod.TableSchema,
 
@@ -12247,8 +16275,8 @@ const NativeSortPredicate = struct {
         const fields = try a.alloc(Field, req.order_by.len);
         @memset(fields, .{});
         var self: @This() = .{ .fields = fields, .order = req.order_by, .schema = schema };
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{});
-        const compiled = try graph_exec.compilePatternFilter(a, parsed.value);
+        const parsed = try graph_exec.parsePatternJsonLeaky(a, req.filter_query_json);
+        const compiled = try graph_exec.compilePatternFilter(a, parsed);
         try self.required(compiled, 0);
         for (self.fields) |field| if (field.lower != null or field.upper != null) return self;
         return null;
@@ -12269,7 +16297,11 @@ const NativeSortPredicate = struct {
     fn operand(mapping: runtime_schema_mod.FieldMapping, value: std.json.Value, range: bool) ?SortValue {
         if (value == .null) return null;
         return switch (mapping.field_type) {
-            .numeric => switch (value) {
+            .numeric => if (range) switch (graph_exec.exactStandardRangeBound(value) orelse return null) {
+                .i64_val => |v| .{ .integer = v },
+                .u64_val => |v| .{ .u64_value = v },
+                .f64_val => |v| .{ .number = v },
+            } else switch (value) {
                 .integer => |v| .{ .integer = v },
                 .float => |v| if (std.math.isFinite(v)) .{ .number = v } else null,
                 else => null,
@@ -12305,6 +16337,7 @@ const NativeSortPredicate = struct {
                     // different domain, retaining its authoritative evaluator.
                     const lower: ?Bound = if (range.lower) |bound| .{ .value = operand(mapping, bound.value, true) orelse continue, .inclusive = bound.inclusive } else null;
                     const upper: ?Bound = if (range.upper) |bound| .{ .value = operand(mapping, bound.value, true) orelse continue, .inclusive = bound.inclusive } else null;
+                    if (mapping.field_type == .numeric) bounds.needs_exact_numeric_source = true;
                     if (lower) |bound| bounds.add(true, bound);
                     if (upper) |bound| bounds.add(false, bound);
                 }
@@ -12335,12 +16368,37 @@ const NativeSortPredicate = struct {
         }
         return low;
     }
+    fn hasExactNumericSource(snapshot: *const index_mod.IndexSnapshot, segment_index: usize, field: []const u8, req: types.SearchRequest) !bool {
+        try checkSearchRequestDeadline(req);
+        var lease = snapshot.leaseSegment(segment_index) catch |err| switch (err) {
+            error.OutOfMemory, error.StorageReadTemporarilyUnavailable => return false,
+            else => return err,
+        };
+        defer lease.deinit();
+        const segment = lease.entry;
+        const witness = segment.reader.numericRangeCoverage(field) catch |err| switch (err) {
+            error.CrcMismatch, error.InvalidSegment, error.OutOfMemory, error.StorageReadTemporarilyUnavailable => return false,
+            else => return err,
+        };
+        if (witness != .populated) return false;
+        return segment.hasDenseNumericNavigation(field, .{
+            .cancellation = req.cancellation,
+            .deadline_ns = req.execution_deadline_ns,
+        }) catch |err| switch (err) {
+            error.CrcMismatch, error.InvalidSegment, error.InvalidData, error.OutOfMemory, error.StorageReadTemporarilyUnavailable => false,
+            else => return err,
+        };
+    }
+
     /// Each key is monotone only inside a constant preceding-key group. Exact
     /// equality predicates narrow that group; otherwise compare its endpoints
     /// before considering the next key. Work is O(keys * log(segment rows)).
-    fn restrict(self: @This(), a: Allocator, req: types.SearchRequest, plan: SortExecutionPlan, loader: NativeSortValueLoader, iterator: *SortedSegmentIterator) !void {
+    fn restrict(self: @This(), a: Allocator, req: types.SearchRequest, plan: SortExecutionPlan, snapshot: *const index_mod.IndexSnapshot, loader: NativeSortValueLoader, iterator: *SortedSegmentIterator) !void {
         for (self.order, self.fields) |field, bounds| {
             if (iterator.lower_doc >= iterator.upper_doc.?) break;
+            if (bounds.needs_exact_numeric_source and
+                (!self.numeric_projection_current or
+                    !try hasExactNumericSource(snapshot, iterator.segment_index, field.field, req))) break;
             const descending = field.desc != plan.sorted_primary_reversed;
             if (if (descending) bounds.upper else bounds.lower) |bound|
                 iterator.lower_doc = try seek(a, req, plan, loader, iterator.*, field, bound, !bound.inclusive);
@@ -12395,7 +16453,7 @@ const SortedPrimaryCandidates = struct {
         const iterator = &self.iterators.items[run];
         if (self.predicate) |bounds| {
             var selected = iterator.*;
-            bounds.restrict(self.a, self.cursor_req, self.plan, self.loader(), &selected) catch |err| switch (err) {
+            bounds.restrict(self.a, self.cursor_req, self.plan, self.snapshot, self.loader(), &selected) catch |err| switch (err) {
                 // Live coverage can allow typed gaps on deleted documents.
                 // Such a binary probe cannot prove an interval. Discard all
                 // partial bounds and let ordinary iteration skip the holes.
@@ -12424,6 +16482,19 @@ const SortedPrimaryCandidates = struct {
             error.OutOfMemory, error.InvalidArgument => null,
             else => return err,
         };
+        if (self.predicate) |*predicate| {
+            for (predicate.fields) |bounds| {
+                if (!bounds.needs_exact_numeric_source) continue;
+                if (executor.range_projection_current) |current| {
+                    const entry = try executor.text_index_entry(executor.ctx, req.index_name);
+                    predicate.numeric_projection_current = if (entry) |text|
+                        try checkRangeProjectionCurrent(current, executor.ctx, a, text.config.name)
+                    else
+                        false;
+                }
+                break;
+            }
+        }
         if (executor.open_native_tie_order) |open_ties| self.tie_order = try open_ties(executor.ctx, a, snapshot);
         var base: u32 = 0;
         for (snapshot.segments, 0..) |*segment, index| {
@@ -13192,7 +17263,7 @@ const TextLiveVisibilityProducer = struct {
         defer segment.deinit();
         if (resolved.local_id != 0 or segment.entry.reader.doc_count != count) return error.InvalidQueryRequest;
         segment.entry.noteAccess();
-        var ordinal_cursor = try segment_mod.DocOrdinalCursor.init(&segment.entry.reader);
+        var ordinal_cursor = try segment_mod.DocOrdinalCursor.init(segment.entry.reader.encoded());
         var iterator = if (candidates) |bitmap| bitmap.iterator() else null;
         var position: u32 = 0;
         var docs: [64]u32 = undefined;
@@ -13339,6 +17410,33 @@ const ProvenTextPage = struct {
     }
 };
 
+/// Keep the ranked prefix and its boundary ties. The DB sort resolves public
+/// IDs within each tie. An unordered scorer result takes the full sort path.
+fn scoreWindowCandidates(
+    hits: []const search_mod.ScoredHit,
+    window: usize,
+    req: types.SearchRequest,
+    worker_stop: ?*const std.atomic.Value(bool),
+) ![]const search_mod.ScoredHit {
+    if (hits.len <= window) return hits;
+    const control: QueryExecutionControl = .{
+        .worker_stop = worker_stop,
+        .cancellation = req.cancellation,
+        .deadline_ns = req.execution_deadline_ns,
+    };
+    const boundary = hits[window - 1].score;
+    var kept = window;
+    var previous = hits[0].score;
+    for (hits, 0..) |hit, i| {
+        if (i % 1024 == 0) try control.check();
+        // Leave invalid scores to the same validation as an untrimmed page.
+        if (!std.math.isFinite(hit.score) or hit.score > previous) return hits;
+        if (i >= window and hit.score == boundary) kept = i + 1;
+        previous = hit.score;
+    }
+    return hits[0..kept];
+}
+
 pub fn searchTextQuery(
     alloc: Allocator,
     req: types.SearchRequest,
@@ -13361,12 +17459,14 @@ pub fn searchTextQuery(
     const collect_score_profile = collect_sort_profile and textQueryIsScoreBearing(text_query);
     const collect_score_timing = bench_query_profile or collect_score_profile;
     const total_start_ns = if (bench_query_profile or collect_score_profile) platform_time.monotonicNs() else 0;
+    var pinned_analysis: ?*index_manager_mod.IndexManager.TextIndex = null;
     var text_source = (if (executor.acquire_text_source) |acquire|
         try acquire(executor.ctx, effective_req.index_name)
     else local_source: {
         const entry = (try executor.text_index_entry(executor.ctx, effective_req.index_name)) orelse break :local_source null;
         entry.lockAnalysisShared();
-        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
+        pinned_analysis = entry;
+        break :local_source @as(?PinnedTextSource, .{ .snapshot = entry.persistent.acquireSnapshot(), .name = entry.config.name, .text_analysis = entry.text_analysis, .runtime_schema = entry.runtime_schema, .value_projection_scope = entry.valueProjectionScope(), .owner = entry, .release_owner = PinnedTextSource.releaseLocal });
     }) orelse return switch (text_query) {
         .match_all => executor.search_match_all(executor.ctx, alloc, effective_req),
         // Match-none is an index-independent empty relation. Requiring a text
@@ -13404,7 +17504,7 @@ pub fn searchTextQuery(
     // The trusted lake coordinator prepared this exact text query once under
     // the pinned index configuration. Borrow its analyzer and syntax identities
     // across windows; subsequent predicate/key transformations remain local.
-    var value_execution = ValueExecution{ .a = alloc, .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
+    var value_execution = ValueExecution{ .a = alloc, .scope = text_source.valueProjectionScope(), .snapshot = text_source.snapshot, .req = effective_req, .load_ctx = executor.ctx, .load = executor.load_stored, .load_many = executor.load_many_stored_values, .open_projected = executor.open_logical_sources };
     defer value_execution.deinit();
     var base_search_query = if (effective_req.text_navigation_plan) |prepared| prepared.query else try textQueryToSearchQueryWithValues(arena_alloc, text_query, text_source.text_analysis, text_source.runtime_schema, &value_execution);
     if (executor.native_key) |native_key| base_search_query = try projectTextQueryKeys(arena_alloc, executor.ctx, native_key, base_search_query);
@@ -13422,10 +17522,15 @@ pub fn searchTextQuery(
             if (filter.provesMembership(snapshot, effective_req.text_navigation_plan)) base_search_query = .{ .match_all = {} };
         }
     }
-    const can_apply_live_all_docs = !chunk_backed or (try snapshot.hasDocOrdinalCoverage());
+    const shared_legacy = if (resolvedDocFilterFromRequest(effective_req)) |filter| filter.hasLegacy() else false;
+    const shared_legacy_include = if (resolvedDocFilterFromRequest(effective_req)) |filter| filter.legacy_include != .none else false;
+    const can_apply_live_all_docs = !shared_legacy_include and (!chunk_backed or try snapshot.hasDocOrdinalCoverage());
     var apply_broad_live_all_docs = can_apply_live_all_docs;
     var live_visibility: ?TextLiveVisibilityProducer = null;
     defer if (live_visibility) |*visibility| visibility.deinit();
+    // Identity proves every candidate visible at the read generation: all
+    // documents are visible, or the live identity filter constrains scoring.
+    var identity_visibility_proven = false;
     if (can_apply_live_all_docs and executor.live_filter_doc_set != null and !executor.native_count_visibility_exact) {
         const needs_full_visibility = if (executor.requires_full_candidate_visibility_filter) |requires|
             try requires(executor.ctx, effective_req.identity_read_generation)
@@ -13438,14 +17543,16 @@ pub fn searchTextQuery(
                 false;
             if (all_visible) {
                 apply_broad_live_all_docs = false;
+                identity_visibility_proven = true;
             } else if (try snapshot.hasDocOrdinalCoverage()) {
+                identity_visibility_proven = true;
                 live_visibility = .{
                     .alloc = alloc,
                     .snapshot = snapshot,
                     .ctx = executor.ctx,
                     .live_filter = executor.live_filter_doc_set.?,
                     .generation = effective_req.identity_read_generation,
-                    .control = .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
+                    .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
                     .materialize_after = @max(1024, snapshot.liveDocCount() / 128),
                     .controlled_filter = executor.live_filter_doc_set_controlled,
                 };
@@ -13459,7 +17566,7 @@ pub fn searchTextQuery(
     var resolved_ordinal_filter_handled = false;
     if (!suppress_native_resolved_doc_filter and resolvedTextDocNumFilterFromRequest(effective_req) == null) {
         if (resolvedDocFilterFromRequest(effective_req)) |filter| {
-            if (filter.include != .doc_keys and filter.exclude != .doc_keys and try snapshot.hasDocOrdinalCoverage()) {
+            if (!filter.hasLegacy() and filter.include != .doc_keys and filter.exclude != .doc_keys and try snapshot.hasDocOrdinalCoverage()) {
                 resolved_ordinal_filter_handled = true;
                 if (filter.include != .all or filter.exclude != .none) {
                     if (live_visibility == null) live_visibility = .{
@@ -13468,7 +17575,7 @@ pub fn searchTextQuery(
                         .ctx = executor.ctx,
                         .live_filter = TextLiveVisibilityProducer.identityFilter,
                         .generation = effective_req.identity_read_generation,
-                        .control = .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
+                        .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
                         .materialize_after = @max(1024, snapshot.liveDocCount() / 128),
                         .skip_live_filter = true,
                     };
@@ -13518,7 +17625,7 @@ pub fn searchTextQuery(
         constraint_req.filter_query_json = "";
     };
     if (indexed_exclude != null) constraint_req.exclusion_query_json = "";
-    constraint_req.resolved_doc_filter = null;
+    if (!shared_legacy or suppress_native_resolved_doc_filter) constraint_req.resolved_doc_filter = null;
     constraint_req.full_text = null;
     if (suppress_native_resolved_doc_filter) {
         // deriveNativeDocIdConstraintsAlloc's own filter_query_json/
@@ -13540,15 +17647,24 @@ pub fn searchTextQuery(
     }
     var native_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, constraint_req, .{
         .load_stored = executor.load_stored,
+        .load_many_stored_values = executor.load_many_stored_values,
         .ctx = executor.ctx,
+        .pinned_analysis = pinned_analysis,
         .text_index_entry = executor.text_index_entry,
         .exact_doc_id_filters = executor.exact_doc_id_filters,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
         .resolve_doc_ids_to_doc_set = executor.resolve_doc_ids_to_doc_set,
+        .primary_residual_scope = executor.primary_residual_scope,
+        .range_projection_current = executor.range_projection_current,
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
         .project_ordinals_to_doc_ids = false,
+        .retain_legacy_union = executor.native_key == null and
+            (shared_legacy or constraint_req.filter_query_json.len != 0 or constraint_req.exclusion_query_json.len != 0) and
+            (chunk_backed or try snapshot.hasDocOrdinalCoverage()),
         .text_snapshot_for_doc_num_projection = snapshot,
+        .text_project_parent_keys = chunk_backed and executor.native_key == null,
+        .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         .apply_live_all_docs = apply_broad_live_all_docs,
     });
     defer native_constraints.deinit(alloc);
@@ -13564,17 +17680,22 @@ pub fn searchTextQuery(
         // postprocess below via effective_req.resolved_doc_filter.
     } else if (resolvedTextDocNumFilterFromRequest(effective_req)) |filter| {
         try applyResolvedTextDocNumFilterAlloc(alloc, &native_constraints, filter);
-    } else if (if (resolved_ordinal_filter_handled) null else resolvedDocFilterFromRequest(effective_req)) |filter| {
+    } else if (if (resolved_ordinal_filter_handled or shared_legacy) null else resolvedDocFilterFromRequest(effective_req)) |filter| {
         try applyResolvedDocFilterToTextDocNumsAlloc(alloc, snapshot, &native_constraints, filter, .{
             .ctx = executor.ctx,
+            .pinned_analysis = pinned_analysis,
             .text_index_entry = executor.text_index_entry,
             .exact_doc_id_filters = executor.exact_doc_id_filters,
             .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
             .resolve_doc_ids_to_doc_set = executor.resolve_doc_ids_to_doc_set,
+            .primary_residual_scope = executor.primary_residual_scope,
+            .range_projection_current = executor.range_projection_current,
             .live_filter_doc_set = executor.live_filter_doc_set,
             .nonvisible_doc_set = executor.nonvisible_doc_set,
             .project_ordinals_to_doc_ids = false,
             .identity_read_generation = effective_req.identity_read_generation,
+            .text_project_parent_keys = chunk_backed and executor.native_key == null,
+            .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns },
         });
     }
     const resolved_filter_ns = if (bench_query_profile) platform_time.monotonicNs() - resolved_filter_start_ns else 0;
@@ -13620,7 +17741,7 @@ pub fn searchTextQuery(
             .window_len = 0,
             .total_ns = platform_time.monotonicNs() - total_start_ns,
         }) else null;
-        return executor.postprocess(executor.ctx, alloc, requestAfterNativeFilters(
+        return executor.postprocessResult(alloc, requestAfterNativeFilters(
             effective_req,
             native_constraints.filter_query_json_resolved,
             native_constraints.exclusion_query_json_resolved,
@@ -13630,7 +17751,7 @@ pub fn searchTextQuery(
             .total_hits = 0,
             .sort_profile = score_profile,
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, false);
     }
     const late_visibility_paginate = try searchTextNeedsLateVisibilityFilter(
         executor,
@@ -13655,7 +17776,7 @@ pub fn searchTextQuery(
         effective_req.graph_queries.len == 0 and effective_req.aggregations_json.len == 0 and executor.is_expired_key == null)
     {
         try checkSearchRequestDeadline(effective_req);
-        const total = try search_mod.countMatchesPreparedWithControl(alloc, snapshot, search_query, effective_req.text_navigation_plan, .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs });
+        const total = try search_mod.countMatchesPreparedWithControl(alloc, snapshot, search_query, effective_req.text_navigation_plan, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs });
         try checkSearchRequestDeadline(effective_req);
         return .{ .alloc = alloc, .hits = &.{}, .total_hits = total, .total_hits_relation = .exact, .graph_results = &.{} };
     }
@@ -13689,7 +17810,7 @@ pub fn searchTextQuery(
             else => return err,
         };
         if (membership_filter) |filter| {
-            var membership = try buildSortedSegmentDocMembershipAlloc(alloc, snapshot, filter.withControl(.{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns }), .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns });
+            var membership = try buildSortedSegmentDocMembershipAlloc(alloc, snapshot, filter.withControl(.{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns }), .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns });
             defer membership.deinit(alloc);
 
             const cost_decision = sortedSegmentSelectiveCandidateDocValuesDecision(effective_req, membership.candidate_count, snapshot);
@@ -13779,7 +17900,7 @@ pub fn searchTextQuery(
                 alloc,
                 effective_req,
                 snapshot,
-                filter.withControl(.{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns }),
+                filter.withControl(.{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns }),
                 executor,
                 field_sort_plan,
             );
@@ -13841,6 +17962,15 @@ pub fn searchTextQuery(
     var execute_ns: u64 = 0;
     var hits_ns: u64 = 0;
     var postprocess_ns: u64 = 0;
+    // A score-only order (`_score` desc, optionally `_id` asc) needs no field
+    // values: order the scored candidates in memory and verify stored
+    // presence for the requested window, growing it when rows are missing,
+    // as the unordered top-k does, instead of for every candidate. Composed
+    // reciprocal-rank fusion orders each source this way.
+    var score_only_window = requires_field_sort and orderIsScoreOnly(effective_req.order_by) and
+        !chunk_backed and !group_chunk_parents and !effective_req.count_only and effective_req.limit != 0 and
+        effective_req.aggregations_json.len == 0 and effective_req.graph_queries.len == 0 and doc_predicate == null;
+    var score_window: u32 = @max(@as(u32, 16), (requested_visible_end +| 1) *| 2);
 
     while (true) {
         try checkSearchRequestDeadline(effective_req);
@@ -13867,12 +17997,12 @@ pub fn searchTextQuery(
 
         const execute_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         var result = if (effective_req.count_only)
-            try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
+            try search_mod.executeCountCandidatesWithControl(alloc, snapshot, search_query, .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns })
         else
             try search_mod.execute(alloc, snapshot, .{
                 .doc_num_predicate = doc_predicate,
                 .query = search_query,
-                .control = .{ .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
+                .control = .{ .worker_stop = executor.worker_stop, .cancellation = effective_req.cancellation, .deadline_ns = effective_req.execution_deadline_ns, .pattern_programs = effective_req.text_pattern_programs, .pattern_cache = effective_req.text_pattern_membership },
                 .k = if (collect_window_candidates) candidate_limit else paging.limit,
                 .offset = if (collect_window_candidates) 0 else paging.offset,
                 .include_stored = load_stored_in_search_engine,
@@ -13896,8 +18026,13 @@ pub fn searchTextQuery(
         else
             null;
 
+        const candidate_hits = if (score_only_window and effective_req.search_after.len == 0 and effective_req.search_before.len == 0)
+            try scoreWindowCandidates(result.hits, score_window, effective_req, executor.worker_stop)
+        else
+            result.hits;
+
         const hits_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
-        var hits = try alloc.alloc(types.SearchHit, result.hits.len);
+        var hits = try alloc.alloc(types.SearchHit, candidate_hits.len);
         var initialized: usize = 0;
         var owns_hits = true;
         errdefer {
@@ -13907,7 +18042,10 @@ pub fn searchTextQuery(
             }
         }
 
-        for (result.hits, 0..) |hit, i| {
+        for (candidate_hits, 0..) |hit, i| {
+            if (i % 256 == 0) {
+                try (QueryExecutionControl{ .worker_stop = executor.worker_stop }).check();
+            }
             if (i % 1024 == 0) try checkSearchRequestDeadline(effective_req);
             const doc_ordinal = try snapshot.docOrdinal(hit.doc_id);
             if (!chunk_backed) if (executor.project_doc_num) |project_doc_num| if (try project_doc_num(executor.ctx, alloc, snapshot, hit.doc_id)) |key| {
@@ -13966,10 +18104,24 @@ pub fn searchTextQuery(
         if (collect_score_timing) hits_ns += platform_time.monotonicNs() - hits_start_ns;
 
         owns_hits = false;
+        var skipped_score_candidates = false;
+        var score_window_full = false;
+        if (score_only_window) {
+            // Consumes `hits`: the cursor applies, then the window is kept.
+            var window: types.SearchResult = .{ .alloc = alloc, .hits = hits, .total_hits = result.total_hits, .graph_results = &.{} };
+            errdefer window.deinit();
+            var window_req = effective_req;
+            window_req.offset = 0;
+            window_req.limit = score_window;
+            try sortAndPageSearchResultInPlace(&window, window_req, executor.ctx, executor.load_stored, field_sort_plan, null);
+            skipped_score_candidates = window.hits.len < result.hits.len;
+            score_window_full = window.hits.len >= score_window;
+            hits = window.hits;
+        }
         const postprocess_start_ns = if (collect_score_timing) platform_time.monotonicNs() else 0;
         const exhaustive_candidate_window = candidate_limit >= full_candidate_limit and
             result.hits.len == @as(usize, result.total_hits);
-        var out = try executor.postprocess(executor.ctx, alloc, postprocess_req, .{
+        var out = try executor.postprocessResult(alloc, postprocess_req, .{
             .alloc = alloc,
             .hits = hits,
             .total_hits = result.total_hits,
@@ -13982,11 +18134,23 @@ pub fn searchTextQuery(
                 .gte => .gte,
             },
             .graph_results = &.{},
-        }, chunk_backed);
+        }, chunk_backed, identity_visibility_proven and effective_req.aggregation_doc_value_scan and !chunk_backed);
         errdefer out.deinit();
         if (collect_score_timing) postprocess_ns += platform_time.monotonicNs() - postprocess_start_ns;
 
         const visible_candidate_count: u32 = @intCast(@min(out.hits.len, @as(usize, std.math.maxInt(u32))));
+        if (skipped_score_candidates and out.hits.len < requested_visible_end) {
+            // A short page needs an exhaustion proof. Grow while the limit
+            // cut the window. If only the cursor cut it, verify the corpus
+            // once so the final page reports a consistent total.
+            out.deinit();
+            if (score_window_full) score_window = score_window *| 2 else score_only_window = false;
+            continue;
+        }
+        if (skipped_score_candidates) {
+            out.total_hits = visible_candidate_count;
+            out.total_hits_relation = .gte;
+        }
         const grouped_page_is_stable = group_chunk_parents and groupedResultHasStableRequestedPage(
             paging,
             out,
@@ -14076,6 +18240,7 @@ pub fn searchTextQuery(
                 .window_len = out.hits.len,
                 .total_ns = execute_ns + hits_ns + postprocess_ns,
             });
+            out.sort_profile.?.text_ranking_passes = candidate_iterations;
         }
         if (effective_req.include_stored and !chunk_backed) {
             const source_profile = try loadMissingProjectedTextHitDocuments(alloc, effective_req, executor, out.hits);
@@ -14447,44 +18612,21 @@ pub fn collectSearchRequestTextStats(
             text_entry.lockAnalysisShared();
             defer text_entry.unlockAnalysisShared();
             if (req.filter_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.filter_query_json, req.parsed_filter, text_entry.text_analysis, text_entry.runtime_schema);
             }
             if (req.exclusion_query_json.len > 0) {
-                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, text_entry.text_analysis, text_entry.runtime_schema);
+                try collectPatternFilterQueryTerms(alloc, &stats_map, filter_index_name, req.exclusion_query_json, req.parsed_exclusion, text_entry.text_analysis, text_entry.runtime_schema);
             }
         }
     }
 
     if (stats_map.count() == 0) return &.{};
 
-    var requests = try alloc.alloc(ExplicitTextStatRequest, stats_map.count());
-    defer {
-        for (requests) |request| {
-            for (request.terms) |term| alloc.free(term);
-            if (request.terms.len > 0) alloc.free(request.terms);
-        }
-        alloc.free(requests);
+    const requests = try text_stats_ownership.requestsFromMap(ExplicitTextStatRequest, alloc, &stats_map);
+    defer text_stats_ownership.freeRequests(alloc, requests, requests.len);
+    if (req.resolved_doc_filter) |raw| {
+        for (requests) |*request| request.resolved_doc_filter = @ptrCast(@alignCast(raw));
     }
-
-    var request_index: usize = 0;
-    var it = stats_map.iterator();
-    while (it.next()) |entry| {
-        const terms = try alloc.alloc([]const u8, entry.value_ptr.terms.count());
-        var term_index: usize = 0;
-        var term_it = entry.value_ptr.terms.keyIterator();
-        while (term_it.next()) |term| {
-            terms[term_index] = try alloc.dupe(u8, term.*);
-            term_index += 1;
-        }
-        requests[request_index] = .{
-            .index_name = entry.value_ptr.index_name,
-            .field = entry.value_ptr.field,
-            .terms = terms,
-            .resolved_doc_filter = if (req.resolved_doc_filter) |raw| @ptrCast(@alignCast(raw)) else null,
-        };
-        request_index += 1;
-    }
-
     return try collectExplicitTextStats(alloc, requests, executor);
 }
 
@@ -14517,10 +18659,7 @@ pub fn collectExplicitTextStats(
             if (term_doc_freqs.len > 0) alloc.free(term_doc_freqs);
         }
         for (request.terms, 0..) |term, term_index| {
-            term_doc_freqs[term_index] = .{
-                .term = try alloc.dupe(u8, term),
-                .doc_freq = try snapshot.termDocFreq(alloc, request.field, term),
-            };
+            term_doc_freqs[term_index] = try text_stats_ownership.termDocFreq(alloc, snapshot, request.field, term);
             initialized_terms += 1;
         }
         out[i] = .{
@@ -14771,9 +18910,10 @@ pub fn collectExplicitBackgroundTextStats(
             }
         }
 
+        const labels = try text_stats_ownership.backgroundLabels(alloc, request.aggregation_name, request.field);
         out[i] = .{
-            .aggregation_name = try alloc.dupe(u8, request.aggregation_name),
-            .field = try alloc.dupe(u8, request.field),
+            .aggregation_name = labels.aggregation_name,
+            .field = labels.field,
             .background_doc_count = if (request.resolved_doc_filter != null) background_doc_count else background_result.total_hits,
             .term_doc_freqs = term_doc_freqs,
         };
@@ -14965,22 +19105,7 @@ fn appendFieldTerm(
     term: []const u8,
 ) !void {
     const map_key = try textStatsMapKeyAlloc(alloc, index_name, field);
-    errdefer alloc.free(map_key);
-
-    const gop = try stats_map.getOrPut(alloc, map_key);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = map_key;
-        gop.value_ptr.* = .{
-            .field = try alloc.dupe(u8, field),
-            .index_name = index_name,
-        };
-    } else {
-        alloc.free(map_key);
-    }
-    const term_gop = try gop.value_ptr.terms.getOrPut(alloc, term);
-    if (!term_gop.found_existing) {
-        term_gop.key_ptr.* = try alloc.dupe(u8, term);
-    }
+    try text_stats_ownership.appendTerm(SearchRequestTextStatEntry, alloc, stats_map, map_key, index_name, field, term);
 }
 
 fn textStatsMapKeyAlloc(alloc: Allocator, index_name: ?[]const u8, field: []const u8) ![]u8 {
@@ -15032,9 +19157,11 @@ fn collectPatternFilterQueryTerms(
     stats_map: *std.StringHashMapUnmanaged(SearchRequestTextStatEntry),
     index_name: ?[]const u8,
     filter_query_json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
     text_analysis: introducer_mod.TextAnalysisConfig,
     runtime_schema: ?runtime_schema_mod.TableSchema,
 ) !void {
+    if (cached) |parsed| if (parsed.matches(filter_query_json)) return collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, filter_query_json, .{}) catch return;
     defer parsed.deinit();
     try collectPatternFilterValueTerms(alloc, stats_map, index_name, parsed.value, text_analysis, runtime_schema);
@@ -15194,7 +19321,7 @@ fn searchDenseInternal(
     if (returnModeRequiresUnitGrouping(req.return_mode) and !entry.supports_unit_grouping)
         return error.UnsupportedHierarchyGrouping;
 
-    const chunk_backed = entry.chunk_name != null;
+    const chunk_backed = entry.memberBacked();
     // Multi-source members need visibility filtering and identity translation,
     // but raw member modes do not collapse unrelated `(artifact, key)` values.
     // Start at the requested score-order window and grow from observed losses
@@ -15232,8 +19359,23 @@ fn searchDenseInternal(
         constraint_req.filter_query_json = "";
         constraint_req.exclusion_query_json = "";
     }
-    var native_constraints = try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true);
+    const mapping_revision = entry.ordinal_vector_ids.revision();
+    const prepared: ?*PassageFilter = if (builtin.is_test) passage_filter else null;
+    if (prepared != null and (chunk_backed or multi_source_members or req.native_key_predicate != null or req.filter_ids.len != 0 or req.exclude_ids.len != 0 or req.exclusion_query_json.len != 0)) return error.UnsupportedPreparedFilter;
+    const cover_predicate = if (prepared) |sel| try sel.effectivePredicate(req) else req.filter_query_json;
+    var native_constraints = if (prepared != null and !prepared.?.preparing) try prepared.?.read(alloc, entry.index, mapping_revision, cover_predicate) else try deriveNativeDenseConstraintsAlloc(alloc, constraint_req, executor, req.index_name orelse entry.config.name, true, chunk_backed);
     defer native_constraints.deinit(alloc);
+    native_constraints.ordinal_hint.revision = mapping_revision;
+    if (prepared) |snapshot| {
+        if (snapshot.preparing) {
+            if (@as(*const anyopaque, entry.index) != snapshot.generation) return error.ForeignPreparedGeneration;
+            if (!std.mem.eql(u8, snapshot.predicate, cover_predicate)) return error.ChangedPreparedPredicate;
+            if (!native_constraints.positive_filter or native_constraints.filter_ids.len == 0) return error.EmptyPreparedSelection;
+            if (entry.ordinal_vector_ids.revision() != mapping_revision) return error.ChangedOrdinalEpoch;
+            snapshot.value = try PassageFilter.copy(native_constraints, snapshot.arena);
+            return error.PassageFilterPrepared;
+        }
+    }
     var dense_residual = true;
     if (!chunk_backed and !multi_source_members) if (req.native_key_predicate) |predicate| if (predicate.select_dense) |select| {
         if (try select(predicate.ptr, alloc)) |selection| {
@@ -15343,6 +19485,7 @@ fn searchDenseInternal(
     while (true) {
         var score_exactness = SortPlanExactness.approximate;
         var projected_source_profile = ProjectedSourceLoadProfile{};
+        defer profile.projected_document_batches +|= projected_source_profile.batch_count;
         const hbc_effective_k: u32 = if (full_candidate_window) candidate_window else score_order_k;
         // Adaptive hierarchy grouping can grow k well beyond the original
         // query page. Calibrate recall for the window actually sent to HBC on
@@ -15356,6 +19499,7 @@ fn searchDenseInternal(
         const hbc_req: vectorindex_mod.SearchRequest = .{
             .query = dense.vector,
             .k = hbc_effective_k,
+            .exact_result_scores = true,
             .rerank_k = if (full_candidate_window)
                 @as(usize, @intCast(if (multi_source_members)
                     hbc_effective_k
@@ -15375,14 +19519,20 @@ fn searchDenseInternal(
             .distance_under = req.distance_under,
             .filter_ids = effective_filter_ids,
             .exclude_ids = effective_exclude_ids,
+            .deadline_ns = req.execution_deadline_ns,
             .cancellation = if (req.cancellation) |token|
                 vectorindex_mod.CancellationToken.fromCallback(token.ptr, token.is_cancelled_fn)
             else
                 null,
         };
 
+        const stage_io = vectorindex_mod.hbc_index.passage_io;
+        const parent_stage = stage_io.enter(.search);
+        defer _ = stage_io.enter(parent_stage);
         const hbc_search_start = platform_time.monotonicNs();
-        const route_costs = entry.index.denseRouteCostSnapshot();
+        var route_costs = entry.index.denseRouteCostSnapshot();
+        const exact_has_residual = hbc_req.key_predicate != null or hbc_req.filter_prefix.len != 0;
+        if (!exact_has_residual) route_costs.exact_residual_ns_per_candidate = 0;
         const hbc_cache_pressured = if (entry.index.resource_manager) |manager|
             manager.sliceStats(.hbc_node_metadata_cache).pressure != .normal
         else
@@ -15393,7 +19543,15 @@ fn searchDenseInternal(
             if (target == 0) break :blk 1000;
             break :blk @min(@as(u64, 1000), cache_slice.used_bytes *| 1000 / target);
         } else 1000;
-        const route = denseSearchRouteWithCosts(
+        var route = if (entry.leann_transient) DenseSearchRoute{
+            .exact_native_filter = false,
+            .name = "leann",
+            .reason = "leann_owns_transient_verification",
+        } else if (builtin.is_test and passage_verify_hbc) DenseSearchRoute{
+            .exact_native_filter = false,
+            .name = "hbc",
+            .reason = "reopen_verification",
+        } else denseSearchRouteWithCosts(
             native_constraints.positive_filter,
             effective_native_filter_candidate_count,
             index_stats.active_count,
@@ -15407,8 +19565,24 @@ fn searchDenseInternal(
             hbc_cache_pressured,
             hbc_cache_residency_permille,
         );
-        entry.index.noteDenseRouteChoice(if (route.exact_native_filter) .exact else .hbc);
-        profile.search_route = route.name;
+        // Only the standalone fixture installs this thread-local control.
+        if (builtin.is_test) if (passage_route) |mode| {
+            if (entry.index.leann != null or entry.leann_transient or passage_verify_hbc) return error.InvalidRouteControl;
+            if (std.mem.eql(u8, mode, "exact")) {
+                if (!native_constraints.positive_filter or effective_native_filter_candidate_count == 0 or
+                    effective_native_filter_candidate_count > selectiveExactCandidateWorkBudget(entry.dims)) return error.UnsafeExactControl;
+                route.exact_native_filter = true;
+                route.name = "exact_native_filter";
+                route.reason = "benchmark_exact";
+            } else if (std.mem.eql(u8, mode, "hbc")) {
+                route.exact_native_filter = false;
+                route.name = "hbc";
+                route.reason = "benchmark_hbc";
+            } else if (!std.mem.eql(u8, mode, "auto")) return error.InvalidRouteControl;
+            passage_selected = route.name;
+        };
+        if (entry.index.leann == null) entry.index.noteDenseRouteChoice(if (route.exact_native_filter) .exact else .hbc);
+        profile.search_route = if (entry.index.leann != null and !route.exact_native_filter) "leann" else route.name;
         profile.route_reason = route.reason;
         profile.route_estimated_exact_storage_bytes = route.estimated_exact_storage_bytes;
         profile.route_estimated_hbc_storage_bytes = route.estimated_hbc_storage_bytes;
@@ -15443,6 +19617,10 @@ fn searchDenseInternal(
             entry.index.observeExactDenseRouteCost(.{
                 .candidates = exact.profile.candidate_count,
                 .metadata_ns = exact.profile.metadata_lookup_ns,
+                .native_lookup_ns = exact.profile.native_lookup_ns,
+                .native_reads = exact.profile.raw_scalar_reads,
+                .residual_filter_ns = exact.profile.residual_filter_ns,
+                .vectors_scored = exact.vectors_scored,
                 .artifact_read_decode_ns = exact.profile.artifact_read_ns +| exact.profile.artifact_decode_ns,
                 .distance_ns = exact.profile.distance_ns,
                 .artifact_cache_hits = exact.profile.artifact_cache_hits,
@@ -15465,9 +19643,32 @@ fn searchDenseInternal(
                 },
                 else => return err,
             };
+            if (bench_query_profile) {
+                const h = &profiled.profile;
+                const misses = &h.native_leaf_misses;
+                std.log.info("antfly_bench_dense_artifact_source native_attempts={} native_ns={} block_hits={} block_misses={} primary_keys={} primary_ns={} primary_sequence_mismatch={} primary_no_sequence={}", .{
+                    h.rerank_native_attempts, h.rerank_native_ns,  h.rerank_vector_block_hits,         h.rerank_vector_block_misses,
+                    h.rerank_primary_keys,    h.rerank_primary_ns, h.rerank_primary_sequence_mismatch, h.rerank_primary_no_sequence,
+                });
+                std.log.info("antfly_bench_dense_reopen overlay={d} wal={d} delta={d} no_directory={d} no_row={d} ineligible={d} invalid={d} binding_hits={d} binding_misses={d} physical_reads={d} read_wall_ns={d} key_ns={d} score_ns={d}", .{
+                    misses.get(.overlay),         misses.get(.wal),               misses.get(.delta),             misses.get(.no_directory),    misses.get(.no_row),      misses.get(.ineligible),       misses.get(.invalid),
+                    h.rerank_member_binding_hits, h.rerank_member_binding_misses, h.rerank_vector_physical_reads, h.rerank_read_worker_wall_ns, h.rerank_artifact_key_ns, h.rerank_artifact_distance_ns,
+                });
+            }
+            if (bench_query_profile) std.log.info("antfly_bench_dense_rerank exact_vectors={d} artifact_vectors_loaded={d} mapped_requests={d} resort_ns={d}", .{
+                profiled.profile.exact_vectors_scored,
+                profiled.profile.rerank_artifact_vectors_loaded,
+                profiled.profile.rerank_read_mapped_requests,
+                profiled.profile.rerank_resort_ns,
+            });
+            profile.hbc_index_search_ns = profiled.profile.total_ns;
+            profile.hbc_setup_ns = profiled.profile.setup_ns;
+            profile.hbc_root_load_ns = profiled.profile.root_load_ns;
+            profile.hbc_rerank_ns = profiled.profile.rerank_ns;
             profile.hbc_runtime_txn_ns = profiled.profile.runtime_txn_ns;
             profile.hbc_admission_wait_ns = profiled.profile.admission_wait_ns;
             profile.hbc_scan_admission_wait_ns = profiled.profile.scan_admission_wait_ns;
+            profile.hbc_scan_bandwidth_queue_ns = profiled.profile.scan_bandwidth_queue_ns;
             profile.hbc_rerank_admission_wait_ns = profiled.profile.rerank_admission_wait_ns;
             profile.hbc_admission_estimated_scan_bytes = profiled.profile.admission_estimated_scan_bytes;
             profile.hbc_admission_selected_scan_bytes = profiled.profile.admission_selected_scan_bytes;
@@ -15505,10 +19706,22 @@ fn searchDenseInternal(
             profile.hbc_leaves_explored = profiled.profile.leaves_explored;
             profile.hbc_approx_vectors_scored = profiled.profile.approx_vectors_scored;
             profile.hbc_exact_vectors_scored = profiled.profile.exact_vectors_scored;
+            profile.hbc_exact_projection_vectors_scored = profiled.profile.exact_projection_vectors_scored;
+            profile.hbc_exact_vectors_pruned_by_bound = profiled.profile.exact_vectors_pruned_by_bound;
             profile.hbc_leaf_payload_stale = profiled.profile.leaf_payload_stale;
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
+            if (@import("builtin").is_test) if (vectorindex_mod.hbc_index.refinement_trace_ordinal) |ordinal| {
+                const stats = profiled.profile;
+                std.debug.print("passage_filter_total ordinal={d} eligible={d} candidates={d} rejected={d}\n", .{ ordinal, stats.traversal_eligible_vectors, stats.filter_candidates, stats.filter_rejected });
+                std.debug.print("passage_refine_total ordinal={d} scored={d} refined={d} reranked={d} fallbacks={d}\n", .{
+                    ordinal, stats.approx_vectors_scored, stats.ex_refined_vectors, stats.reranked_vectors, stats.native_leaf_scan_fallbacks,
+                });
+            };
+            profile.hbc_native_adjacent_leaf_hints = profiled.profile.native_adjacent_leaf_hints;
+            profile.hbc_native_adjacent_leaf_hint_bytes = profiled.profile.native_adjacent_leaf_hint_bytes;
             profile.hbc_native_leaf_scan_fallbacks = profiled.profile.native_leaf_scan_fallbacks;
+            profile.hbc_fallback_leaf_score_ns = profiled.profile.fallback_leaf_score_ns;
             profile.hbc_subgroup_leaves_scored = profiled.profile.subgroup_leaves_scored;
             profile.hbc_subgroup_vectors_skipped = profiled.profile.subgroup_vectors_skipped;
             profile.hbc_subgroup_compact_groups_scored = profiled.profile.subgroup_compact_groups_scored;
@@ -15600,6 +19813,7 @@ fn searchDenseInternal(
             },
             else => return err,
         };
+        _ = stage_io.enter(parent_stage);
         profile.hbc_search_ns += platform_time.monotonicNs() - hbc_search_start;
         defer results.deinit();
 
@@ -15614,7 +19828,7 @@ fn searchDenseInternal(
             hbc_effective_k,
             bounded_full_candidate_count,
             raw_hits.len,
-            route.exact_native_filter,
+            route.exact_native_filter or entry.index.leann != null,
         );
         const candidate_ceiling_reached = candidate_window >= candidate_ceiling;
         if (!candidate_window_incomplete and exhaustive_broad_live_window) {
@@ -15655,7 +19869,7 @@ fn searchDenseInternal(
             };
             var doc_key_owned = true;
             errdefer if (doc_key_owned) alloc.free(doc_key);
-            var source_artifact_ref = if (entry.embedding_names.len > 0 or entry.chunk_name != null)
+            var source_artifact_ref = if (entry.embedding_names.len > 0 or chunk_backed)
                 try artifact_ids.decodeArtifactRefAlloc(alloc, doc_key)
             else
                 null;
@@ -15675,7 +19889,7 @@ fn searchDenseInternal(
             errdefer if (stored_data_owned) {
                 if (stored_data) |data| alloc.free(data);
             };
-            const load_stored_before_postprocess = postprocess_req.include_stored and
+            const load_stored_before_postprocess = stored_data == null and postprocess_req.include_stored and
                 !(chunk_backed and group_chunk_parents) and
                 !unresolved_stored_filters;
             if (load_stored_before_postprocess and executor.load_projected_documents == null) {
@@ -15707,10 +19921,12 @@ fn searchDenseInternal(
             stored_data_owned = false;
             source_artifact_ref_owned = false;
         }
+        _ = stage_io.enter(.identity);
         const ordinal_lookup_start = platform_time.monotonicNs();
         // Hydration retains explicit identity requirements and residual
         // predicates; post-processing also consumes the native ID constraints.
-        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, hit_vector_ids.items, hits.items);
+        try lookupDenseHitDocOrdinals(alloc, hydration_req, executor, native_constraints.ordinal_hint, hit_vector_ids.items, hits.items, if (collect_hbc_profile) profile else null);
+        _ = stage_io.enter(parent_stage);
         profile.doc_ordinal_lookup_ns += platform_time.monotonicNs() - ordinal_lookup_start;
 
         const postprocess_start = platform_time.monotonicNs();
@@ -15734,13 +19950,17 @@ fn searchDenseInternal(
             };
             errdefer owned.deinit();
             if (executor.load_projected_documents != null and candidate_postprocess_req.include_stored and !(chunk_backed and group_chunk_parents) and !unresolved_stored_filters) {
+                const projection_stage = stage_io.enter(.projection);
+                defer _ = stage_io.enter(projection_stage);
                 const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, candidate_postprocess_req, executor, owned.hits);
                 profile.load_projected_document_ns +|= source_profile.total_ns;
                 projected_source_profile.requested_count += source_profile.requested_count;
                 projected_source_profile.loaded_count += source_profile.loaded_count;
                 projected_source_profile.batch_count += source_profile.batch_count;
                 projected_source_profile.total_ns +|= source_profile.total_ns;
-                try dropMissingStoredSearchHits(alloc, &owned, "dense");
+                // A chunk index can retain the vector without retaining the chunk payload.
+                // Vector postprocessing verifies that the backing member is still live.
+                if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &owned, "dense");
             }
             break :blk owned;
         };
@@ -15786,13 +20006,15 @@ fn searchDenseInternal(
         }
         profile.postprocess_ns += platform_time.monotonicNs() - postprocess_start;
         if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
+            const projection_stage = stage_io.enter(.projection);
+            defer _ = stage_io.enter(projection_stage);
             const source_profile = try loadMissingProjectedDenseHitDocuments(alloc, postprocess_req, executor, result.hits);
             profile.load_projected_document_ns += source_profile.total_ns;
             projected_source_profile.requested_count += source_profile.requested_count;
             projected_source_profile.loaded_count += source_profile.loaded_count;
             projected_source_profile.batch_count += source_profile.batch_count;
             projected_source_profile.total_ns +|= source_profile.total_ns;
-            try dropMissingStoredSearchHits(alloc, &result, "dense");
+            if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &result, "dense");
         }
         profile.returned_hit_count = result.total_hits;
         profile.total_ns = platform_time.monotonicNs() - total_start;
@@ -15918,6 +20140,8 @@ fn denseSearchRouteWithCosts(
     // overhead. The built-in scorer reads the HBC-resident f32 payload.
     const exact_lookup_overhead: u64 = if (external_vector_storage) 64 else 8;
     const exact_bytes_per_candidate = dimensions *| @sizeOf(f32) +| exact_lookup_overhead;
+    // Residual predicates can vary between requests. Budget every candidate
+    // until this request supplies an exact native selection.
     const exact_storage_bytes = candidate_count *| exact_bytes_per_candidate;
 
     // Estimate how many approximate candidates HBC must inspect to obtain k
@@ -15949,8 +20173,12 @@ fn denseSearchRouteWithCosts(
         const resolved_cost = resolveDenseRouteCosts(cost, vector_dims, external_vector_storage);
         const filter_ns = resolved_cost.filter_scan_ns_per_candidate;
         const artifact_ns = resolved_cost.artifact_miss_read_decode_ns_per_vector;
+        const exact_lookup_ns = if (external_vector_storage)
+            artifact_ns
+        else
+            denseRouteCostOrPrior(cost.exact_native_lookup_ns_per_read, artifact_ns);
         const exact_work_ns = candidate_count *|
-            (filter_ns +| artifact_ns +| resolved_cost.exact_distance_ns_per_vector);
+            (filter_ns +| cost.exact_residual_ns_per_candidate +| exact_lookup_ns +| resolved_cost.exact_distance_ns_per_vector);
         var hbc_work_ns = hbc_candidates *|
             (filter_ns +| resolved_cost.quantized_score_ns_per_candidate) +|
             rerank_candidates *| (artifact_ns +| resolved_cost.exact_distance_ns_per_vector);
@@ -16069,6 +20297,21 @@ test "dense search route reports exact native filter budget decisions" {
     try std.testing.expectEqual(@as(usize, 1), selectiveExactCandidateWorkBudget(std.math.maxInt(usize)));
 }
 
+test "native exact lookup costs affect the exact route without pricing HBC rerank" {
+    var costs: hbc_mod.HBCIndex.DenseRouteCostSnapshot = .{};
+    const prior = denseSearchRouteWithCosts(true, 100, 10_000, 768, 10, 128, 128, false, false, costs, false, 1000);
+    costs.exact_native_lookup_ns_per_read = 100_000;
+    const measured = denseSearchRouteWithCosts(true, 100, 10_000, 768, 10, 128, 128, false, false, costs, false, 1000);
+    try std.testing.expect(prior.exact_native_filter);
+    try std.testing.expect(!measured.exact_native_filter);
+    try std.testing.expectEqual(prior.estimated_hbc_work_ns, measured.estimated_hbc_work_ns);
+    costs.exact_residual_ns_per_candidate = 800;
+    const residual = denseSearchRouteWithCosts(true, 100, 10_000, 768, 10, 128, 128, false, false, costs, false, 1000);
+    try std.testing.expectEqual(measured.estimated_exact_storage_bytes, residual.estimated_exact_storage_bytes);
+    try std.testing.expectEqual(measured.estimated_exact_work_ns + 80_000, residual.estimated_exact_work_ns);
+    try std.testing.expectEqual(measured.estimated_hbc_work_ns, residual.estimated_hbc_work_ns);
+}
+
 test "dense search route uses measured per-index costs pressure and hysteresis" {
     const cold_50k = denseSearchRouteWithCosts(true, 500, 50_000, 768, 100, 8, 128, true, true, .{}, false, 1000);
     try std.testing.expect(cold_50k.exact_native_filter);
@@ -16176,10 +20419,10 @@ fn denseCandidateWindowIncomplete(
     candidate_window: u32,
     bounded_full_candidate_count: u32,
     raw_hit_count: usize,
-    exact_native_filter: bool,
+    coverage_counts_all_matches: bool,
 ) bool {
     return switch (coverage) {
-        .exhausted => !exact_native_filter and scoreOrderWindowTotalHitsRelation(candidate_window, bounded_full_candidate_count, raw_hit_count) == .gte,
+        .exhausted => !coverage_counts_all_matches and scoreOrderWindowTotalHitsRelation(candidate_window, bounded_full_candidate_count, raw_hit_count) == .gte,
         .more => true,
         .unknown => candidateWindowIncomplete(candidate_window, bounded_full_candidate_count),
     };
@@ -16545,7 +20788,7 @@ fn exactScoreNativeDenseFilter(
 
     const candidate_metadata = try alloc.alloc(
         ?[]const u8,
-        if (req.filter_prefix.len > 0) unique_candidate_ids.len else 0,
+        if (req.filter_prefix.len > 0 or req.key_predicate != null) unique_candidate_ids.len else 0,
     );
     defer alloc.free(candidate_metadata);
     if (candidate_metadata.len > 0) {
@@ -16566,6 +20809,12 @@ fn exactScoreNativeDenseFilter(
         exact_profile.metadata_lookup_ns = platform_time.monotonicNs() - metadata_start_ns;
     }
 
+    if (candidate_metadata.len > 0) {
+        const residual_start = platform_time.monotonicNs();
+        try dense_exact.filterMetadata(req, candidate_metadata);
+        exact_profile.residual_filter_ns = platform_time.monotonicNs() - residual_start;
+    }
+
     const vector_scratch = try alloc.alloc(f32, entry.dims);
     defer alloc.free(vector_scratch);
     const query_measure = vector_mod.norm(req.query);
@@ -16574,15 +20823,19 @@ fn exactScoreNativeDenseFilter(
 
     for (unique_candidate_ids, 0..) |vector_id, i| {
         if (i % exact_native_filter_cancellation_stride == 0) try checkVectorSearchCancelled(req);
-        if (req.filter_prefix.len > 0) {
-            const metadata = candidate_metadata[i] orelse continue;
-            if (!std.mem.startsWith(u8, metadata, req.filter_prefix)) continue;
-        }
-        const vector = (if (vector_cursor) |*cursor|
+        if (candidate_metadata.len > 0 and candidate_metadata[i] == null) continue;
+        const lookup_start = platform_time.monotonicNs();
+        exact_profile.raw_scalar_reads += 1;
+        const loaded_vector = if (vector_cursor) |*cursor|
             entry.index.getVectorViewOrScratchWithCursor(cursor, vector_id, vector_scratch)
         else
-            entry.index.getVectorViewOrScratch(&txn, vector_id, vector_scratch)) catch |err| switch (err) {
-            error.NotFound => continue,
+            entry.index.getVectorViewOrScratch(&txn, vector_id, vector_scratch);
+        exact_profile.native_lookup_ns += platform_time.monotonicNs() - lookup_start;
+        const vector = loaded_vector catch |err| switch (err) {
+            error.NotFound => {
+                exact_profile.missing_vectors += 1;
+                continue;
+            },
             else => return err,
         };
         if (vector.len != req.query.len) return error.DimensionMismatch;
@@ -16688,6 +20941,61 @@ test "built-in exact dense scorer filters metadata before vector reads" {
     try std.testing.expectEqual(@as(usize, 2), hits.len);
     try std.testing.expectEqual(@as(u64, 1), hits[0].vector_id);
     try std.testing.expectEqual(@as(u64, 2), hits[1].vector_id);
+
+    var residual = try exactScoreNativeDenseFilter(alloc, &entry, .{
+        .query = &.{ 0.0, 0.0 },
+        .k = 4,
+        .filter_ids = &.{ 4, 2, 3, 1 },
+        .key_predicate = .{
+            .ptr = &counter,
+            .allows = struct {
+                fn allows(_: *anyopaque, metadata: []const u8) !bool {
+                    return std.mem.eql(u8, metadata, "doc:keep:b");
+                }
+            }.allows,
+        },
+    });
+    defer residual.results.deinit();
+    try std.testing.expectEqual(@as(usize, 3), counter.count);
+    try std.testing.expectEqual(@as(usize, 1), residual.results.getHits().len);
+    try std.testing.expectEqual(@as(u64, 2), residual.results.getHits()[0].vector_id);
+
+    const BatchPredicate = struct {
+        calls: usize = 0,
+        cancel: bool = false,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn one(_: *anyopaque, _: []const u8) !bool {
+            return error.UnexpectedScalarPredicate;
+        }
+        fn many(raw: *anyopaque, keys: []const []const u8, allowed: []bool) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(@as(usize, 2), keys.len);
+            for (keys, allowed) |key, *keep| {
+                try std.testing.expect(std.mem.startsWith(u8, key, "doc:keep:"));
+                keep.* = std.mem.eql(u8, key, "doc:keep:b");
+            }
+            if (self.cancel) self.cancelled.store(true, .release);
+        }
+    };
+    var predicate = BatchPredicate{};
+    const batch_req: vectorindex_mod.SearchRequest = .{
+        .query = &.{ 0.0, 0.0 },
+        .k = 4,
+        .filter_ids = &.{ 4, 2, 3, 1 },
+        .filter_prefix = "doc:keep:",
+        .key_predicate = .{ .ptr = &predicate, .allows = BatchPredicate.one, .allows_many = BatchPredicate.many },
+        .cancellation = vectorindex_mod.search_types.CancellationToken.fromAtomic(&predicate.cancelled),
+    };
+    var batched = try exactScoreNativeDenseFilter(alloc, &entry, batch_req);
+    defer batched.results.deinit();
+    try std.testing.expectEqual(@as(usize, 1), predicate.calls);
+    try std.testing.expectEqual(@as(usize, 4), counter.count);
+    try std.testing.expectEqual(residual.results.getHits()[0].vector_id, batched.results.getHits()[0].vector_id);
+    predicate.cancel = true;
+    try std.testing.expectError(error.Cancelled, exactScoreNativeDenseFilter(alloc, &entry, batch_req));
+    try std.testing.expectEqual(@as(usize, 4), counter.count);
 }
 
 test "one percent filtered route preserves exact recall with candidate-linear IO" {
@@ -16816,18 +21124,12 @@ test "one percent native filter routes through integrated dense search exactly" 
     const path_z = try alloc.dupeSentinel(u8, path, 0);
     defer alloc.free(path_z);
 
-    const index = try alloc.create(hbc_mod.HBCIndex);
-    errdefer alloc.destroy(index);
-    index.* = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
+    var index = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
         .dims = dims,
         .leaf_size = 128,
         .branching_factor = 16,
     });
-    var index_owned = true;
-    defer if (index_owned) {
-        index.close();
-        alloc.destroy(index);
-    };
+    defer index.close();
 
     const vectors = try alloc.alloc(f32, active_count * dims);
     defer alloc.free(vectors);
@@ -16855,18 +21157,14 @@ test "one percent native filter routes through integrated dense search exactly" 
         .external = false,
         .chunk_name = null,
         .embedding_name = null,
-        .index = index,
+        .index = &index,
     };
-    index_owned = false;
-    defer {
-        entry.index.close();
-        alloc.destroy(entry.index);
-    }
 
     const Harness = struct {
         entry: *index_manager_mod.IndexManager.DenseIndex,
         include_ids: []const u64 = &.{},
         exclude_ids: []const u64 = &.{},
+        exact_calls: usize = 0,
         fn selectDense(raw: *anyopaque, a: Allocator) !?types.DenseIdSelection {
             const state: *@This() = @ptrCast(@alignCast(raw));
             const include = try a.dupe(u64, state.include_ids);
@@ -16900,6 +21198,10 @@ test "one percent native filter routes through integrated dense search exactly" 
         }
         fn unexpectedHbcProfiled(_: ?*anyopaque, _: *index_manager_mod.IndexManager.DenseIndex, _: vectorindex_mod.SearchRequest) anyerror!vectorindex_mod.ProfiledSearchResults {
             return error.UnexpectedHbcRoute;
+        }
+        fn exact(ctx: ?*anyopaque, dense_entry: *index_manager_mod.IndexManager.DenseIndex, req: vectorindex_mod.SearchRequest) anyerror!dense_exact.SearchOutcome {
+            self(ctx).exact_calls += 1;
+            return exactScoreNativeDenseFilter(dense_entry.index.alloc, dense_entry, req);
         }
         fn postprocess(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, raw: types.SearchResult, _: bool) anyerror!types.SearchResult {
             return raw;
@@ -16942,6 +21244,10 @@ test "one percent native filter routes through integrated dense search exactly" 
     harness.include_ids = filter_ids;
     harness.exclude_ids = filter_ids[filter_ids.len - 3 .. filter_ids.len - 2];
     var predicate: types.NativeKeyPredicate = .{ .ptr = &harness, .allows = Harness.unexpectedAllows, .select_dense = Harness.selectDense };
+    // These single-threaded cases exercise exact predicate semantics. Give
+    // each case the same cold planner state; the measured route selection
+    // tests exercise the feedback from previous requests independently.
+    index.dense_route_cost = .{};
     var native = try searchDenseProfiled(alloc, .{
         .index_name = "dense",
         .limit = result_count,
@@ -16964,6 +21270,57 @@ test "one percent native filter routes through integrated dense search exactly" 
     }, .{ .vector = &query, .k = result_count }, executor);
     defer empty.result.deinit();
     try std.testing.expectEqual(@as(usize, 0), empty.result.hits.len);
+
+    var paging_executor = executor;
+    paging_executor.exact_dense_search = Harness.exact;
+    paging_executor.filter_candidate_presence = true;
+    index.dense_route_cost = .{};
+    var page = try searchDenseProfiled(alloc, .{
+        .index_name = "dense",
+        .limit = result_count,
+        .include_stored = false,
+        .filter_ids = filter_ids,
+        .distance_under = 0.5,
+    }, .{ .vector = &query, .k = result_count }, paging_executor);
+    defer page.result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), harness.exact_calls);
+    try std.testing.expectEqual(@as(usize, 1), page.result.hits.len);
+    try std.testing.expectEqual(.exact, page.result.total_hits_relation);
+
+    const Residual = struct {
+        fn allows(raw: *anyopaque, _: []const u8) !bool {
+            const broad: *const bool = @ptrCast(@alignCast(raw));
+            return broad.*;
+        }
+    };
+    var broad = false;
+    const residual: types.NativeKeyPredicate = .{ .ptr = &broad, .allows = Residual.allows };
+    const rounds: usize = if (getenv("ANTFLY_BENCH_MIXED_RESIDUAL") != null) 1_000 else 1;
+    var elapsed: [2]u64 = @splat(0);
+    for (0..rounds) |_| {
+        for ([_]bool{ false, true }, &elapsed) |accept, *time| {
+            broad = accept;
+            index.dense_route_cost = .{};
+            const start = platform_time.monotonicNs();
+            var mixed = try searchDenseProfiled(alloc, .{
+                .index_name = "dense",
+                .limit = result_count,
+                .include_stored = false,
+                .profile = true,
+                .filter_ids = filter_ids,
+                .native_key_predicate = residual.receiver(),
+            }, .{ .vector = &query, .k = result_count }, executor);
+            time.* += platform_time.monotonicNs() - start;
+            defer mixed.result.deinit();
+            try std.testing.expectEqualStrings("exact_native_filter", mixed.profile.search_route);
+            try std.testing.expectEqual(@as(u64, if (accept) candidate_count else 0), mixed.profile.hbc_exact_vectors_scored);
+            try std.testing.expectEqual(profiled.profile.route_estimated_exact_storage_bytes, mixed.profile.route_estimated_exact_storage_bytes);
+            try std.testing.expectEqual(if (accept) result_count else 0, mixed.result.hits.len);
+        }
+    }
+    if (rounds > 1) std.debug.print("mixed residual native exact: {d} queries per arm, reject-all {d} ns/query, accept-all {d} ns/query\n", .{
+        rounds, elapsed[0] / rounds, elapsed[1] / rounds,
+    });
 }
 
 fn countActiveDenseVectorIdsAlloc(
@@ -17086,13 +21443,20 @@ fn lookupDenseHitDocOrdinals(
     alloc: Allocator,
     req: types.SearchRequest,
     executor: DenseSearchExecutor,
+    hint: DenseOrdinalHint,
     vector_ids: []const u64,
     hits: []types.SearchHit,
+    profile: ?*DenseSearchProfile,
 ) !void {
     if (!denseHitPageNeedsDocOrdinals(req) or hits.len == 0) return;
     if (executor.lookup_doc_ordinals_for_vector_ids) |lookup_for_vector_ids| {
         if (req.index_name) |index_name| {
-            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation);
+            const start_ns = if (profile != null) platform_time.monotonicNs() else 0;
+            const ordinals = try lookup_for_vector_ids(executor.ctx, alloc, index_name, vector_ids, req.identity_read_generation, hint);
+            if (profile) |p| {
+                p.doc_ordinal_vector_ids += vector_ids.len;
+                p.doc_ordinal_vector_lookup_ns += platform_time.monotonicNs() - start_ns;
+            }
             defer alloc.free(ordinals);
             if (ordinals.len != hits.len) return error.InvalidDocIdentity;
             var missing_count: usize = 0;
@@ -17103,6 +21467,10 @@ fn lookupDenseHitDocOrdinals(
             if (missing_count == 0) return;
         }
     }
+    const fallback_start = if (profile != null) platform_time.monotonicNs() else 0;
+    defer if (profile) |p| {
+        p.doc_ordinal_fallback_lookup_ns += platform_time.monotonicNs() - fallback_start;
+    };
     if (executor.lookup_doc_ordinals) |lookup_many| {
         var doc_ids = try std.ArrayListUnmanaged([]const u8).initCapacity(alloc, hits.len);
         defer doc_ids.deinit(alloc);
@@ -17114,6 +21482,7 @@ fn lookupDenseHitDocOrdinals(
             hit_indexes.appendAssumeCapacity(i);
         }
         if (doc_ids.items.len == 0) return;
+        if (profile) |p| p.doc_ordinal_fallback_ids += doc_ids.items.len;
         const ordinals = try lookup_many(executor.ctx, alloc, doc_ids.items, req.identity_read_generation);
         defer alloc.free(ordinals);
         if (ordinals.len != doc_ids.items.len) return error.InvalidDocIdentity;
@@ -17122,6 +21491,7 @@ fn lookupDenseHitDocOrdinals(
     }
     for (hits) |*hit| {
         if (hit.doc_ordinal != null) continue;
+        if (profile) |p| p.doc_ordinal_fallback_ids += 1;
         hit.doc_ordinal = try lookupDenseHitDocOrdinal(alloc, req, executor, hit.id);
     }
 }
@@ -17216,6 +21586,13 @@ fn logBenchDenseQueryProfile(
             profile.lookup_doc_key_hits,
         },
     );
+    std.log.info("antfly_bench_dense_leaf_timing index={s} native_leaf_lookup_us={d} leaf_score_us={d} fallback_leaf_score_us={d} child_expand_us={d}", .{
+        req.index_name orelse "",
+        nsToUs(profile.hbc_native_leaf_lookup_ns),
+        nsToUs(profile.hbc_leaf_score_ns),
+        nsToUs(profile.hbc_fallback_leaf_score_ns),
+        nsToUs(profile.hbc_child_expand_ns),
+    });
     if (profile.hbc_filter_candidates > 0 or profile.hbc_filter_metadata_batches > 0) {
         std.log.info(
             "antfly_bench_dense_query_filter index={s} candidates={d} rejected={d} metadata_batches={d} metadata_batch_us={d}",
@@ -17422,6 +21799,10 @@ pub fn searchSparse(
     const suppress_native_resolved_doc_filter = chunk_backed and raw_member_mode;
     const group_chunk_parents = shouldGroupChunkParents(req, chunk_backed);
     const multi_source_members = entry.embedding_names.len > 0;
+    const project_parents = if ((chunk_backed or multi_source_members) and executor.native_key == null)
+        executor.lookup_doc_nums_for_parent_keys
+    else
+        null;
     const paging = componentPaging(req);
     const constraint_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
     var constraint_req = req;
@@ -17442,12 +21823,20 @@ pub fn searchSparse(
     var native_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, constraint_req, .{
         .ctx = executor.ctx,
         .text_index_entry = executor.text_index_entry,
+        .load_many_stored_values = executor.load_many_stored_values,
         .exact_doc_id_filters = executor.exact_doc_id_filters,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
         .resolve_doc_ids_to_doc_set = executor.resolve_doc_ids_to_doc_set,
+        .primary_residual_scope = executor.primary_residual_scope,
+        .range_projection_current = executor.range_projection_current,
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
+        .retain_legacy_union = (executor.lookup_doc_nums_for_ordinal_set != null or executor.lookup_doc_nums_for_ordinals != null) and
+            ((!chunk_backed and !multi_source_members) or project_parents != null) and executor.native_key == null,
+        .lookup_doc_nums_for_parent_keys = project_parents,
         .lookup_doc_nums_for_ordinals = executor.lookup_doc_nums_for_ordinals,
+        .lookup_doc_nums_for_ordinal_set = executor.lookup_doc_nums_for_ordinal_set,
+        .control = .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns },
         .doc_num_index_name = req.index_name orelse entry.config.name,
         .require_doc_num_projection_mapper = true,
         .project_ordinals_to_doc_ids = false,
@@ -17455,6 +21844,24 @@ pub fn searchSparse(
     });
     if (bench_query_profile) constraint_ns = platform_time.monotonicNs() - constraint_start_ns;
     defer native_constraints.deinit(alloc);
+    if (native_constraints.legacy_filter != .none or native_constraints.legacy_exclude != .none) {
+        try checkSearchRequestDeadline(req);
+        const sides = [_]struct { keys: *const doc_set.ResolvedDocSet, numbers: *[]const u32, owned: *bool }{
+            .{ .keys = &native_constraints.legacy_filter, .numbers = &native_constraints.filter_doc_nums, .owned = &native_constraints.filter_doc_nums_owned },
+            .{ .keys = &native_constraints.legacy_exclude, .numbers = &native_constraints.exclude_doc_nums, .owned = &native_constraints.exclude_doc_nums_owned },
+        };
+        var read = if (project_parents == null) try entry.index.beginReadTxn() else null;
+        defer if (read) |*txn| txn.abort();
+        for (sides) |side| {
+            if (side.keys.* != .doc_keys) continue;
+            const numbers = if (project_parents) |project|
+                try project(executor.ctx, alloc, entry.config.name, side.keys.doc_keys, .{ .cancellation = req.cancellation, .deadline_ns = req.execution_deadline_ns })
+            else
+                try entry.index.docNumsForDocIdsAlloc(alloc, &read.?, side.keys.doc_keys);
+            defer alloc.free(numbers);
+            try mergeResidualDocNumsAlloc(alloc, side.numbers, side.owned, numbers);
+        }
+    }
     try projectConstraintKeys(alloc, executor.ctx, executor.native_key, &native_constraints);
     const unresolved_stored_filters =
         (req.filter_query_json.len > 0 and !native_constraints.filter_query_json_resolved) or
@@ -17500,13 +21907,6 @@ pub fn searchSparse(
             .graph_results = &.{},
         };
     }
-    const sparse_doc_nums_are_ordinals =
-        !chunk_backed and
-        !multi_source_members and
-        native_constraints.positive_filter and
-        native_constraints.filter_doc_nums.len > 0 and
-        native_constraints.filter_doc_ids.len == 0;
-
     while (true) {
         const effective_k = candidate_window;
         const index_search_start_ns = if (bench_query_profile) platform_time.monotonicNs() else 0;
@@ -17545,7 +21945,7 @@ pub fn searchSparse(
 
         var batch_doc_ordinals: []?doc_set.DocOrdinal = &.{};
         defer if (batch_doc_ordinals.len > 0) alloc.free(batch_doc_ordinals);
-        if (!chunk_backed and !multi_source_members and !sparse_doc_nums_are_ordinals) {
+        if (!chunk_backed and !multi_source_members) {
             if (executor.lookup_doc_ordinals) |lookup_many| {
                 const selected = raw_hits[@intCast(start)..@intCast(end)];
                 if (selected.len > 0) {
@@ -17583,8 +21983,6 @@ pub fn searchSparse(
                         try sparseHitOrdinal(alloc, executor, hit_id, req.identity_read_generation)
                 else if (chunk_backed)
                     try sparseHitParentOrdinal(alloc, executor, hit_id, req.identity_read_generation)
-                else if (sparse_doc_nums_are_ordinals and hit.doc_num != null)
-                    hit.doc_num.?
                 else if (batch_doc_ordinals.len > 0)
                     batch_doc_ordinals[i]
                 else
@@ -17660,7 +22058,7 @@ pub fn searchSparse(
         if (postprocess_req.include_stored and !(chunk_backed and group_chunk_parents)) {
             projected_source_profile = try loadMissingProjectedSparseHitDocuments(alloc, postprocess_req, executor, result.hits);
             if (bench_query_profile) hit_build_ns += projected_source_profile.total_ns;
-            try dropMissingStoredSearchHits(alloc, &result, "sparse");
+            if (!chunk_backed) try dropMissingStoredSearchHits(alloc, &result, "sparse");
         }
         if (collect_sort_profile) {
             result.sort_profile = vectorScoreTopKSortProfile(req, collect_sort_profile, .exact, raw_hits.len, result.hits.len, platform_time.monotonicNs() - total_start_ns);
@@ -18158,25 +22556,53 @@ fn snapshotTypedDocValuesCoverageDetailsForMapping(
     field: []const u8,
     mapping: runtime_schema_mod.FieldMapping,
 ) !TypedDocValuesCoverage {
-    return snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(snapshot, field, mapping, null);
+    return snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(snapshot, field, mapping, null, .sort_or_legacy_filter);
 }
+
+const MappedCoverageMode = enum {
+    sort_or_legacy_filter,
+    numeric_range,
+    standard_numeric_range,
+};
 
 fn snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
     snapshot: *const index_mod.IndexSnapshot,
     field: []const u8,
     mapping: runtime_schema_mod.FieldMapping,
     validation: ?index_mod.CoverageValidation,
+    mode: MappedCoverageMode,
 ) !TypedDocValuesCoverage {
     var expected_value_type: ?typed_dv.ValueType = null;
+    var used_sparse_witness = false;
+    var unwitnessed_input = false;
     for (snapshot.segments, 0..) |*physical, segment_index| {
         if (physical.liveDocCount() == 0) continue;
+        if (validation) |active| active.checkActive() catch |err| return if (err == error.Canceled) error.Cancelled else err;
         var segment_lease = snapshot.leaseSegment(segment_index) catch |err| switch (err) {
             error.Canceled => return error.Cancelled,
             else => return err,
         };
         defer segment_lease.deinit();
         const segment = segment_lease.entry;
-        const nulls_complete = try segment.reader.provesNullIndexSortField(field);
+        const numeric_coverage = if (mode != .sort_or_legacy_filter)
+            segment.reader.numericRangeCoverageWithValidation(field, validation) catch |err| switch (err) {
+                error.Canceled => return error.Cancelled,
+                error.InvalidSegment, error.CrcMismatch => return .{ .status = .malformed_doc_values_section },
+                else => return err,
+            }
+        else
+            null;
+        if (numeric_coverage == null) unwitnessed_input = true;
+        if (mode == .standard_numeric_range and numeric_coverage != .populated) {
+            // Standard ranges can compare nonnumeric source scalars as text.
+            // Both complete row membership and exact source values are needed.
+            return .{ .status = .sparse_live_doc_values };
+        }
+        if (numeric_coverage == .empty) {
+            used_sparse_witness = true;
+            continue;
+        }
+        const nulls_complete = mode != .standard_numeric_range and try segment.reader.provesNullIndexSortField(field);
         // Sort-only completeness is a producer witness, not general dense
         // column coverage. Validate the header/domain here and each selected
         // chunk when read; do not publish a false all-values-present summary.
@@ -18207,7 +22633,8 @@ fn snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
             return .{ .status = .missing_doc_values_section };
         };
         const value_type = cached.value_type orelse return .{ .status = cached.status };
-        if (!typedDocValuesTypeMatchesMappedSortField(value_type, mapping)) return .{ .status = .doc_values_kind_mismatch };
+        if ((numeric_coverage != null and value_type != .numeric_val) or
+            !typedDocValuesTypeMatchesMappedSortField(value_type, mapping)) return .{ .status = .doc_values_kind_mismatch };
         if (expected_value_type) |expected| {
             const both_numeric = (mapping.field_type == .numeric or mapping.field_type == .datetime) and
                 typedDocValuesTypeMatchesMappedSortField(expected, mapping) and
@@ -18217,8 +22644,14 @@ fn snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(
         } else {
             expected_value_type = value_type;
         }
-        if (cached.status != .covered and !(cached.status == .sparse_live_doc_values and mapping.missing_null_policy == .nulls_ordered and nulls_complete)) return .{ .status = cached.status, .value_type = expected_value_type };
+        const sparse_witness = mode == .numeric_range and numeric_coverage != null and
+            cached.status == .sparse_live_doc_values and !nulls_complete;
+        used_sparse_witness = used_sparse_witness or sparse_witness;
+        const sparse_complete = cached.status == .sparse_live_doc_values and
+            (sparse_witness or (nulls_complete and mapping.missing_null_policy == .nulls_ordered));
+        if (cached.status != .covered and !sparse_complete) return .{ .status = cached.status, .value_type = expected_value_type };
     }
+    if (used_sparse_witness and unwitnessed_input) return .{ .status = .sparse_live_doc_values };
     return .{ .status = .covered, .value_type = expected_value_type };
 }
 
@@ -18561,7 +22994,7 @@ fn snapshotSegmentsHaveIndexSortAlloc(
         defer segment_lease.deinit();
         const segment = segment_lease.entry;
         covered_live_segments = true;
-        if (!try segmentIndexSortMatchesSchemaAlloc(alloc, &segment.reader, schema)) return false;
+        if (!try segmentIndexSortMatchesSchemaAlloc(alloc, segment.reader.encoded(), schema)) return false;
     }
     return covered_live_segments;
 }
@@ -18719,7 +23152,7 @@ fn planTextNativeSortFields(
         const coverage = try snapshotTypedDocValuesCoverageDetailsForMappingWithValidation(snapshot, field.field, mapping, .{
             .execution_deadline_ns = effective_req.execution_deadline_ns,
             .cancellation = effective_req.cancellation,
-        });
+        }, .sort_or_legacy_filter);
         if (coverage.status != .covered) {
             const reason = typedDocValuesCoverageRejectionReason(coverage.status) orelse .missing_doc_values_capability;
             logNativeSortPlanRejection(
@@ -18805,118 +23238,398 @@ fn buildAllOrdinalTextDocIdMapAlloc(
     snapshot: *const index_mod.IndexSnapshot,
     ordinal_to_text_doc_id: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32),
 ) !bool {
-    if (!(try snapshot.hasDocOrdinalCoverage())) return false;
+    return try buildCompleteOrPartialTextDocIdMapAlloc(alloc, snapshot, ordinal_to_text_doc_id, false, &.{}, .{});
+}
 
+fn buildCompleteOrPartialTextDocIdMapAlloc(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    ordinal_to_text_doc_id: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32),
+    allow_missing: bool,
+    only_ordinals: []const u32,
+    control: QueryExecutionControl,
+) !bool {
+    if (!allow_missing and !(try snapshot.hasDocOrdinalCoverage())) return false;
+
+    if (only_ordinals.len != 0) {
+        var docs = try snapshot.collectOrdinalSortFrontierAlloc(alloc, only_ordinals, control);
+        defer docs.deinit();
+        var iter = docs.ordinals.iterator();
+        while (iter.next()) |entry| {
+            try control.check();
+            const choice = try ordinal_to_text_doc_id.getOrPut(alloc, entry.value_ptr.*);
+            if (!choice.found_existing or choice.value_ptr.* < entry.key_ptr.*) choice.value_ptr.* = entry.key_ptr.*;
+        }
+        return true;
+    }
     var doc_offset: u32 = 0;
     var saw_live_doc = false;
     for (snapshot.segments, 0..) |_, segment_index| {
+        try control.check();
         var segment_lease = try snapshot.leaseSegment(segment_index);
         defer segment_lease.deinit();
         const segment = segment_lease.entry;
         {
-            segment.shared.lockDeletionShared();
+            try segment.shared.lockDeletionSharedWithControl(control);
             defer segment.shared.unlockDeletionShared();
             for (0..segment.reader.doc_count) |local_usize| {
+                if (local_usize % 256 == 0) try control.check();
                 const local_doc: u32 = @intCast(local_usize);
                 if (segment.shared.deleted) |deleted| {
                     if (deleted.contains(local_doc)) continue;
                 }
                 saw_live_doc = true;
-                const ordinal = (try segment.reader.docOrdinal(local_doc)) orelse return false;
+                const ordinal = (try segment.reader.docOrdinal(local_doc)) orelse {
+                    if (allow_missing) continue;
+                    return false;
+                };
                 try ordinal_to_text_doc_id.put(alloc, ordinal, doc_offset + local_doc);
             }
         }
         doc_offset += segment.reader.doc_count;
     }
-    return !saw_live_doc or ordinal_to_text_doc_id.count() > 0;
+    return allow_missing or !saw_live_doc or ordinal_to_text_doc_id.count() > 0;
 }
 
-fn matchAllDocOrdinalsForDocIdsAlloc(
+fn projectSortKeyDocNumsAlloc(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    filter_keys: []const []const u8,
+    legacy_keys: []const []const u8,
+    out: *std.StringHashMapUnmanaged(u32),
+    control: QueryExecutionControl,
+    cursor_projection: ?*index_mod.IndexSnapshot.SortOrdinalBatchProjection,
+) !void {
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(alloc);
+    for ([_][]const []const u8{ filter_keys, legacy_keys }) |keys| {
+        for (keys) |key| {
+            try control.check();
+            const slot = try seen.getOrPut(alloc, key);
+            if (slot.found_existing) continue;
+            try frontier.put(alloc, std.math.cast(u32, frontier.count()) orelse return error.InvalidData, key);
+        }
+    }
+    if (frontier.count() == 0) return;
+    var matches = if (cursor_projection) |projection|
+        try snapshot.collectSortKeyFrontierDocNumsAlloc(alloc, frontier, control, projection)
+    else
+        try snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, frontier, control);
+    defer matches.deinit();
+    var docs = matches.ordinals.iterator();
+    while (docs.next()) |doc| {
+        try control.check();
+        const key = frontier.get(doc.value_ptr.*).?;
+        const slot = try out.getOrPut(alloc, key);
+        if (!slot.found_existing or slot.value_ptr.* < doc.key_ptr.*) slot.value_ptr.* = doc.key_ptr.*;
+    }
+}
+
+fn projectAdmittedSortCandidates(
+    alloc: Allocator,
+    snapshot: *index_mod.IndexSnapshot,
+    candidates: []MatchAllCandidate,
+    control: QueryExecutionControl,
+    cursor_projection: ?*index_mod.IndexSnapshot.SortOrdinalBatchProjection,
+) !void {
+    var ordinals: std.ArrayListUnmanaged(u32) = .empty;
+    defer ordinals.deinit(alloc);
+    for (candidates) |candidate| {
+        try control.check();
+        if (candidate.ordinal) |ordinal| try ordinals.append(alloc, ordinal);
+    }
+    var projected_ordinals: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer projected_ordinals.deinit(alloc);
+    if (cursor_projection) |projection| {
+        var found = try projection.project(alloc, snapshot, ordinals.items, control);
+        defer found.deinit();
+        var matches = found.ordinals.iterator();
+        while (matches.next()) |match| {
+            const slot = try projected_ordinals.getOrPut(alloc, match.value_ptr.*);
+            if (!slot.found_existing or slot.value_ptr.* < match.key_ptr.*) slot.value_ptr.* = match.key_ptr.*;
+        }
+    } else if (ordinals.items.len != 0) {
+        _ = try buildCompleteOrPartialTextDocIdMapAlloc(alloc, snapshot, &projected_ordinals, true, ordinals.items, control);
+    }
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer keys.deinit(alloc);
+    for (candidates) |*candidate| {
+        try control.check();
+        if (candidate.ordinal) |ordinal| candidate.native_text_doc_id = projected_ordinals.get(ordinal);
+        if (candidate.native_text_doc_id == null) try keys.append(alloc, candidate.id);
+    }
+    if (keys.items.len == 0) return;
+    var projected_keys: std.StringHashMapUnmanaged(u32) = .empty;
+    defer projected_keys.deinit(alloc);
+    try projectSortKeyDocNumsAlloc(alloc, snapshot, keys.items, &.{}, &projected_keys, control, cursor_projection);
+    for (candidates) |*candidate| {
+        if (candidate.native_text_doc_id == null) candidate.native_text_doc_id = projected_keys.get(candidate.id);
+    }
+}
+
+fn countNativeSortCursor(
     alloc: Allocator,
     req: types.SearchRequest,
-    snapshot: *const index_mod.IndexSnapshot,
-    doc_ids: []const []const u8,
-) ![]const u32 {
-    var identity_scratch = segment_mod.SegmentReadScratch.init(alloc, 64 * 1024);
-    defer identity_scratch.deinit();
-    var doc_id_set = try BorrowedDocIdSet.initAlloc(alloc, doc_ids);
-    defer doc_id_set.deinit(alloc);
-    var doc_num_set = std.AutoHashMapUnmanaged(u32, void).empty;
-    defer doc_num_set.deinit(alloc);
+    executor: MatchAllExecutor,
+    options: MatchAllCandidateCollectOptions,
+    plan: SortExecutionPlan,
+    snapshot: *index_mod.IndexSnapshot,
+    control: QueryExecutionControl,
+) !types.SearchResult {
+    const Batch = struct {
+        alloc: Allocator,
+        req: types.SearchRequest,
+        plan: SortExecutionPlan,
+        snapshot: *index_mod.IndexSnapshot,
+        control: QueryExecutionControl,
+        projection: index_mod.IndexSnapshot.SortOrdinalBatchProjection = .{},
+        items: []MatchAllCandidate,
+        expanded: bool = false,
+        attempted_expansion: bool = false,
+        len: usize = 0,
+        count: usize = 0,
 
-    var out = std.ArrayListUnmanaged(u32).empty;
-    errdefer out.deinit(alloc);
-    var scanned_count: u64 = 0;
-    for (snapshot.segments, 0..) |_, segment_index| {
-        var segment_lease = try snapshot.leaseSegment(segment_index);
-        defer segment_lease.deinit();
-        const segment = segment_lease.entry;
-        {
-            segment.shared.lockDeletionShared();
-            defer segment.shared.unlockDeletionShared();
-            for (0..segment.reader.doc_count) |local_usize| {
-                scanned_count +|= 1;
-                if (scanned_count == 1 or scanned_count % 1024 == 0) try checkSearchRequestDeadline(req);
-                const local_doc: u32 = @intCast(local_usize);
-                if (segment.shared.deleted) |deleted| {
-                    if (deleted.contains(local_doc)) continue;
+        fn deinit(self: *@This()) void {
+            self.clear();
+            self.projection.deinit(self.alloc);
+            if (self.expanded) self.alloc.free(self.items);
+        }
+
+        fn clear(self: *@This()) void {
+            for (self.items[0..self.len]) |*candidate| candidate.deinit(self.alloc);
+            self.len = 0;
+        }
+
+        fn accept(raw: ?*anyopaque, candidate: *MatchAllCandidate) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.items[self.len] = candidate.take();
+            self.len += 1;
+            if (self.len == self.items.len) {
+                try self.flush();
+                if (self.projection.spill_disabled and !self.attempted_expansion) {
+                    self.attempted_expansion = true;
+                    // Amortize scans whose navigation could not be admitted.
+                    if (self.alloc.alloc(MatchAllCandidate, 4096)) |items| {
+                        self.items = items;
+                        self.expanded = true;
+                    } else |_| {}
                 }
-                identity_scratch.reset();
-                const stored = .{ .id = (try segment.reader.storedIdScoped(identity_scratch.allocator(), local_doc)) orelse continue };
-                if (!doc_id_set.contains(stored.id)) continue;
-                const ordinal = (try segment.reader.docOrdinal(local_doc)) orelse {
-                    logNativeSortPlanRejection(
-                        "*",
-                        nativeSortPlanRejectionReasonName(.missing_doc_values_capability),
-                        "doc_ordinal_projection_unavailable",
-                    );
-                    return error.UnsupportedQueryRequest;
-                };
-                const gop = try doc_num_set.getOrPut(alloc, ordinal);
-                if (gop.found_existing) continue;
-                try out.append(alloc, ordinal);
             }
         }
-    }
-    return try out.toOwnedSlice(alloc);
+
+        fn flush(self: *@This()) !void {
+            if (self.len == 0) return;
+            defer self.clear();
+            const items = self.items[0..self.len];
+            try projectAdmittedSortCandidates(self.alloc, self.snapshot, items, self.control, &self.projection);
+            var sort_ctx = TextDocValueSortContext{ .snapshot = self.snapshot, .control = self.control };
+            defer sort_ctx.deinit();
+            const cursor = activeSortCursor(self.req);
+            const wanted: std.math.Order = if (self.req.search_before.len != 0) .lt else .gt;
+            for (items) |candidate| {
+                try self.control.check();
+                var order: std.math.Order = .eq;
+                for (self.req.order_by, cursor) |field, boundary| {
+                    const is_id = sortFieldIsId(field);
+                    var value: SortValue = if (is_id)
+                        .{ .string = candidate.id }
+                    else
+                        (try loadTextDocValueSortValue(&sort_ctx, self.alloc, .{
+                            .id = candidate.id,
+                            .native_text_doc_id = candidate.native_text_doc_id,
+                            .doc_ordinal = candidate.ordinal,
+                            .score = 1,
+                        }, field.field)) orelse return error.UnsupportedExactSort;
+                    defer if (!is_id) value.deinit(self.alloc);
+                    const comparable: SortValue = if (!is_id and sortFieldKindIsDatetime(self.plan, field) and value != .null_value)
+                        .{ .datetime_ns = sortValueAsDateTime(value) orelse return error.UnsupportedExactSort }
+                    else
+                        value;
+                    try validateSortValueForPlanField(self.plan, field, comparable);
+                    const bound = try sortValueFromCursorJsonForSortKey(self.plan, field.field, comparable, boundary);
+                    if (order == .eq) {
+                        const next = compareSortValues(comparable, bound);
+                        order = if (field.desc) next.invert() else next;
+                    }
+                }
+                if (order == wanted) self.count += 1;
+            }
+        }
+    };
+
+    try validateSortPageOptions(req);
+    try validateMatchAllSortDoesNotUseScore(req);
+    try validateSortExecutionPlanForRuntime(req, plan, .{ .ctx = null, .require_native = plan.require_native, .load = loadTextDocValueSortValue });
+    var small_batch: [256]MatchAllCandidate = undefined;
+    var batch = Batch{
+        .alloc = alloc,
+        .req = req,
+        .plan = plan,
+        .snapshot = snapshot,
+        .control = control,
+        .items = &small_batch,
+        .projection = .{ .remaining_scan_rows = @max(sortedSegmentScanBudget(), @as(u64, snapshot.filterPhysicalDocCount()) * 2) },
+    };
+    defer batch.deinit();
+    const stream = executor.collect_candidates_stream orelse return rejectSortCandidateStreamUnavailable(plan);
+    const profiling = req.profile or shouldLogBenchQueryProfile();
+    const started = if (profiling) platform_time.monotonicNs() else 0;
+    const stats = try stream(executor.ctx, alloc, req, options, &batch, Batch.accept);
+    try batch.flush();
+    try control.check();
+    var profile = SortCollectorProfile{ .candidate_count = stats.accepted_count };
+    observeSortCandidateSource(if (profiling) &profile else null, matchAllCandidateSourceForConstraints(options.constraints));
+    observeNativeFilterConstraints(if (profiling) &profile else null, options.constraints);
+    if (profiling) profile.total_ns = platform_time.monotonicNs() - started;
+    if (shouldLogBenchQueryProfile()) logBenchSortCollectorProfile(req, plan, true, profile);
+    return .{
+        .alloc = alloc,
+        .hits = &.{},
+        .total_hits = boundedU32(batch.count),
+        .total_hits_relation = if (stats.stopped_early or batch.count > std.math.maxInt(u32)) .gte else .exact,
+        .sort_profile = if (profiling) sortResultProfile(req, plan, true, profile) else null,
+        .graph_results = &.{},
+    };
 }
 
-fn convertNativeDocIdsToMatchAllDocOrdinalsAlloc(
+fn sortFieldKindIsDatetime(plan: SortExecutionPlan, field: types.SortField) bool {
+    const schema = plan.runtime_schema orelse return false;
+    const mapping = sortFieldMapping(schema, field.field) orelse return false;
+    return mapping.field_type == .datetime;
+}
+
+fn resolveTextSortOrdinalScope(
     alloc: Allocator,
+    scope_alloc: Allocator,
     req: types.SearchRequest,
+    executor: MatchAllExecutor,
     snapshot: *const index_mod.IndexSnapshot,
     constraints: *NativeDocIdConstraints,
-) !void {
-    if (constraints.filter_doc_ids.len > 0) {
-        const mapped = try matchAllDocOrdinalsForDocIdsAlloc(alloc, req, snapshot, constraints.filter_doc_ids);
-        if (constraints.filter_doc_nums.len > 0) {
-            const intersected = try intersectDocNumsAlloc(alloc, constraints.filter_doc_nums, mapped);
-            if (constraints.filter_doc_nums_owned and constraints.filter_doc_nums.len > 0) alloc.free(@constCast(constraints.filter_doc_nums));
-            alloc.free(mapped);
-            constraints.filter_doc_nums = intersected;
-        } else {
-            constraints.filter_doc_nums = mapped;
+    map: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32),
+    need_stream_scope: bool,
+    control: QueryExecutionControl,
+) !?[]const []const u8 {
+    const resolve = executor.resolve_primary_ordinal_keys orelse return null;
+    var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+    var stale: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer stale.deinit(alloc);
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var offset: usize = 0;
+    while (offset < constraints.filter_doc_nums.len) {
+        try control.check();
+        _ = scratch.reset(.retain_capacity);
+        const temp = scratch.allocator();
+        var batch: [256]doc_set.DocOrdinal = undefined;
+        var len: usize = 0;
+        while (offset < constraints.filter_doc_nums.len and len < batch.len) : (offset += 1) {
+            if (offset % 256 == 0) try control.check();
+            const ordinal = constraints.filter_doc_nums[offset];
+            if (!need_stream_scope and map.contains(ordinal)) continue;
+            batch[len] = ordinal;
+            len += 1;
         }
-        constraints.filter_doc_nums_owned = true;
-        if (constraints.filter_doc_ids_owned) freeDocIdSlice(alloc, constraints.filter_doc_ids);
-        constraints.filter_doc_ids = &.{};
-        constraints.filter_doc_ids_owned = false;
+        if (len == 0) continue;
+        var resolved: [256]?[]const u8 = undefined;
+        try resolve(executor.ctx, temp, batch[0..len], req.identity_read_generation, resolved[0..len]);
+        for (batch[0..len], resolved[0..len]) |ordinal, value| {
+            const key = value orelse {
+                try stale.put(alloc, ordinal, {});
+                _ = map.remove(ordinal);
+                continue;
+            };
+            const owned = try scope_alloc.dupe(u8, key);
+            try keys.append(scope_alloc, owned);
+            if (!map.contains(ordinal)) try frontier.put(alloc, ordinal, owned);
+        }
     }
-
-    if (constraints.exclude_doc_ids.len > 0) {
-        const mapped = try matchAllDocOrdinalsForDocIdsAlloc(alloc, req, snapshot, constraints.exclude_doc_ids);
-        if (constraints.exclude_doc_nums.len > 0) {
-            const merged = try unionDocNumsAlloc(alloc, constraints.exclude_doc_nums, mapped);
-            if (constraints.exclude_doc_nums_owned and constraints.exclude_doc_nums.len > 0) alloc.free(@constCast(constraints.exclude_doc_nums));
-            alloc.free(mapped);
-            constraints.exclude_doc_nums = merged;
-        } else {
-            constraints.exclude_doc_nums = mapped;
+    try appendSortOrdinalProjection(alloc, snapshot, frontier, map, control);
+    if (stale.count() != 0) {
+        const replacement = try alloc.alloc(u32, constraints.filter_doc_nums.len - stale.count());
+        var len: usize = 0;
+        for (constraints.filter_doc_nums) |ordinal| {
+            if (stale.contains(ordinal)) continue;
+            replacement[len] = ordinal;
+            len += 1;
         }
-        constraints.exclude_doc_nums_owned = true;
-        if (constraints.exclude_doc_ids_owned) freeDocIdSlice(alloc, constraints.exclude_doc_ids);
-        constraints.exclude_doc_ids = &.{};
-        constraints.exclude_doc_ids_owned = false;
+        if (constraints.filter_doc_nums_owned) alloc.free(constraints.filter_doc_nums);
+        constraints.filter_doc_nums = replacement;
+        constraints.filter_doc_nums_owned = true;
+    }
+    if (!need_stream_scope) {
+        if (map.count() == constraints.filter_doc_nums.len or constraints.filter_doc_ids.len != 0) return keys.items;
+        var docs = map.valueIterator();
+        while (docs.next()) |doc| {
+            try control.check();
+            const key = (try snapshot.storedIdScoped(scope_alloc, doc.*)) orelse return error.StoredDocMissing;
+            // In-memory segments can return a borrowed stored ID. The
+            // snapshot is pinned for the full sort, so both forms are safe.
+            try keys.append(scope_alloc, key);
+        }
+    }
+    if (constraints.legacy_filter == .doc_keys) try keys.appendSlice(scope_alloc, constraints.legacy_filter.doc_keys);
+    return keys.items;
+}
+
+fn repairTextSortOrdinalProjection(
+    alloc: Allocator,
+    req: types.SearchRequest,
+    executor: MatchAllExecutor,
+    snapshot: *const index_mod.IndexSnapshot,
+    ordinals: []const u32,
+    map: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32),
+    control: QueryExecutionControl,
+) !void {
+    const resolve = executor.resolve_doc_set_doc_ids orelse return;
+    var key_arena = std.heap.ArenaAllocator.init(alloc);
+    defer key_arena.deinit();
+    const key_alloc = key_arena.allocator();
+    var frontier: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+    defer frontier.deinit(alloc);
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var offset: usize = 0;
+    while (offset < ordinals.len) {
+        try control.check();
+        _ = scratch.reset(.retain_capacity);
+        const batch_alloc = scratch.allocator();
+        var missing: [256]doc_set.DocOrdinal = undefined;
+        var len: usize = 0;
+        while (offset < ordinals.len and len < missing.len) : (offset += 1) {
+            if (offset % 256 == 0) try control.check();
+            const ordinal = ordinals[offset];
+            if (map.contains(ordinal)) continue;
+            missing[len] = ordinal;
+            len += 1;
+        }
+        if (len == 0) continue;
+        const set = doc_set.ResolvedDocSet{ .ordinals = missing[0..len] };
+        const keys = (try resolve(executor.ctx, batch_alloc, &set, req.identity_read_generation)) orelse break;
+        if (keys.len != len) return error.InvalidDocIdentity;
+        for (missing[0..len], keys) |ordinal, key| try frontier.put(alloc, ordinal, try key_alloc.dupe(u8, key));
+    }
+    try appendSortOrdinalProjection(alloc, snapshot, frontier, map, control);
+}
+
+fn appendSortOrdinalProjection(
+    alloc: Allocator,
+    snapshot: *const index_mod.IndexSnapshot,
+    frontier: std.AutoHashMapUnmanaged(u32, []const u8),
+    map: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32),
+    control: QueryExecutionControl,
+) !void {
+    if (frontier.count() == 0) return;
+    var matches = try snapshot.collectGraphKeyFrontierDocNumsAlloc(alloc, frontier, control);
+    defer matches.deinit();
+    var docs = matches.ordinals.iterator();
+    while (docs.next()) |doc| {
+        try control.check();
+        const slot = try map.getOrPut(alloc, doc.value_ptr.*);
+        if (!slot.found_existing or slot.value_ptr.* < doc.key_ptr.*) slot.value_ptr.* = doc.key_ptr.*;
     }
 }
 
@@ -19054,6 +23767,7 @@ fn sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
             .id = @constCast(stored.id),
             .ordinal = ordinal,
         };
+        if (effective_req.native_key_predicate) |predicate| if (!try predicate.allows(predicate.ptr, stored.id)) continue;
         if (!matchAllCandidateAllowedWithMembership(candidate, constraints, &constraint_membership)) continue;
         if (executor.is_expired_key) |is_expired| {
             if (try is_expired(executor.ctx, alloc, stored.id)) continue;
@@ -19198,6 +23912,7 @@ fn visibleMatchAllOrdinalDocValueCandidateCountAfterCursorAlloc(
             .id = @constCast(stored.id),
             .ordinal = ordinal,
         };
+        if (req.native_key_predicate) |predicate| if (!try predicate.allows(predicate.ptr, stored.id)) continue;
         if (!matchAllCandidateAllowedWithMembership(candidate, constraints, &constraint_membership)) continue;
         if (executor.is_expired_key) |is_expired| {
             if (try is_expired(executor.ctx, alloc, stored.id)) continue;
@@ -19258,11 +23973,12 @@ fn visibleMatchAllOrdinalDocValueCandidateCount(
             return error.UnsupportedQueryRequest;
         };
         identity_scratch.reset();
-        const stored = .{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null)) (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_num)) orelse return error.StoredDocMissing else &.{} };
+        const stored = .{ .id = if (matchAllNeedsIdentity(constraints, executor.is_expired_key != null) or req.native_key_predicate != null) (try snapshot.storedIdScoped(identity_scratch.allocator(), doc_num)) orelse return error.StoredDocMissing else &.{} };
         const candidate = MatchAllCandidate{
             .id = @constCast(stored.id),
             .ordinal = ordinal,
         };
+        if (req.native_key_predicate) |predicate| if (!try predicate.allows(predicate.ptr, stored.id)) continue;
         if (!matchAllCandidateAllowedWithMembership(candidate, constraints, &constraint_membership)) continue;
         if (executor.is_expired_key) |is_expired| {
             if (try is_expired(executor.ctx, alloc, stored.id)) continue;
@@ -19349,8 +24065,9 @@ fn sortedSegmentSelectiveCandidateDocValuesDecision(req: types.SearchRequest, ca
 
 fn sortedSegmentSelectiveFilterDocValuesDecision(req: types.SearchRequest, constraints: *const NativeDocIdConstraints, snapshot: *const index_mod.IndexSnapshot) ?SortCostModelDecision {
     if (!constraints.positive_filter) return null;
-    if (constraints.filter_doc_nums.len == 0 or constraints.filter_doc_ids.len > 0) return null;
-    return sortedSegmentSelectiveCandidateDocValuesDecision(req, constraints.filter_doc_nums.len, snapshot);
+    const legacy_count = if (constraints.legacy_filter == .doc_keys) constraints.legacy_filter.doc_keys.len else 0;
+    const candidate_count = @max(constraints.filter_doc_nums.len, constraints.filter_doc_ids.len) +| legacy_count;
+    return sortedSegmentSelectiveCandidateDocValuesDecision(req, candidate_count, snapshot);
 }
 
 fn docValuesCollectorPlanForSelectiveFilter(plan: SortExecutionPlan) SortExecutionPlan {
@@ -19455,14 +24172,20 @@ pub fn searchMatchAll(
     else
         SortExecutionPlan{ .kind = .none };
 
+    const compact_primary = exec_req.order_by.len == 0 or planned_sort.kind == .id_seek;
     var native_constraints = try deriveNativeDocIdConstraintsAlloc(alloc, exec_req, .{
         .ctx = executor.ctx,
         .text_index_entry = executor.text_index_entry,
+        .load_many_stored_values = executor.load_many_stored,
         .resolve_doc_set_doc_ids = executor.resolve_doc_set_doc_ids,
         .resolve_doc_ids_to_doc_set = executor.resolve_doc_ids_to_doc_set,
+        .primary_residual_scope = executor.primary_residual_scope,
+        .range_projection_current = executor.range_projection_current,
         .live_filter_doc_set = executor.live_filter_doc_set,
         .nonvisible_doc_set = executor.nonvisible_doc_set,
         .project_ordinals_to_doc_ids = false,
+        .retain_legacy_union = true,
+        .retain_primary_legacy_union = compact_primary,
         .apply_live_all_docs = true,
     });
     defer native_constraints.deinit(alloc);
@@ -19503,6 +24226,7 @@ pub fn searchMatchAll(
         const stop_after: usize = @as(usize, paging.offset) +| @as(usize, paging.limit);
         const stats = try executor.collect_candidates_stream.?(executor.ctx, alloc, postprocess_req, .{
             .constraints = &native_constraints,
+            .require_complete_primary_population = true,
             .stop_after_accepted = if (count_only) null else stop_after,
             .scan_batch_size = if (count_only) default_match_all_primary_key_scan_batch_size else @max(@min(stop_after, default_match_all_primary_key_scan_batch_size), 1),
         }, &page, consumeMatchAllPageCandidate);
@@ -19531,22 +24255,6 @@ pub fn searchMatchAll(
         return out;
     }
 
-    if (exec_req.order_by.len > 0 and
-        (planned_sort.kind == .sorted_segment_seek or planned_sort.kind == .native_doc_values_top_n) and
-        (native_constraints.filter_doc_ids.len > 0 or native_constraints.exclude_doc_ids.len > 0))
-    {
-        const text_entry = (try executor.text_index_entry(executor.ctx, exec_req.index_name)) orelse {
-            logNativeSortPlanRejection(
-                "*",
-                nativeSortPlanRejectionReasonName(.missing_doc_values_capability),
-                "text_index_entry_unavailable",
-            );
-            return error.UnsupportedQueryRequest;
-        };
-        try convertNativeDocIdsToMatchAllDocOrdinalsAlloc(alloc, exec_req, text_entry.persistent.snapshot(), &native_constraints);
-        try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
-    }
-
     if (exec_req.order_by.len > 0 and planned_sort.kind == .sorted_segment_seek and !unresolved_stored_filters) {
         const text_entry = (try executor.text_index_entry(executor.ctx, exec_req.index_name)) orelse {
             logNativeSortPlanRejection(
@@ -19556,7 +24264,9 @@ pub fn searchMatchAll(
             );
             return error.UnsupportedQueryRequest;
         };
-        if (sortedSegmentSelectiveFilterDocValuesDecision(postprocess_req, &native_constraints, text_entry.persistent.snapshot())) |cost_decision| {
+        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        defer sort_snapshot.release();
+        if (sortedSegmentSelectiveFilterDocValuesDecision(postprocess_req, &native_constraints, sort_snapshot)) |cost_decision| {
             applySortCostModelDecision(&planned_sort, cost_decision);
             if (cost_decision.prefer_doc_values) {
                 planned_sort = docValuesCollectorPlanForSelectiveFilter(planned_sort);
@@ -19565,7 +24275,7 @@ pub fn searchMatchAll(
         }
         if (planned_sort.kind == .sorted_segment_seek) {
             var native_sort_ctx = TextDocValueSortContext{
-                .snapshot = text_entry.persistent.snapshot(),
+                .snapshot = sort_snapshot,
             };
             defer native_sort_ctx.deinit();
             const native_sort_loader = NativeSortValueLoader{
@@ -19573,12 +24283,12 @@ pub fn searchMatchAll(
                 .require_native = true,
                 .load = loadTextDocValueSortValue,
             };
-            var out = try sortAndPageMatchAllSortedSegmentsAlloc(
+            var out = try sortAndPageMatchAllSortedSnapshotAlloc(
                 alloc,
                 postprocess_req,
                 executor,
                 &native_constraints,
-                text_entry,
+                sort_snapshot,
                 planned_sort,
                 native_sort_loader,
                 null,
@@ -19613,6 +24323,35 @@ pub fn searchMatchAll(
     }
 
     if (exec_req.order_by.len > 0 and planned_sort.kind == .native_doc_values_top_n and !unresolved_stored_filters and executor.collect_candidates_stream != null) {
+        const no_sort_values = postprocess_req.limit == 0 and activeSortCursor(postprocess_req).len == 0;
+        try normalizeNativeDocNumConstraintsAlloc(alloc, &native_constraints);
+        const only_ordinals = if (native_constraints.positive_filter) native_constraints.filter_doc_nums else &.{};
+        const had_ordinal_scope = only_ordinals.len != 0;
+        const legacy_keys = if (native_constraints.legacy_filter == .doc_keys) native_constraints.legacy_filter.doc_keys else &.{};
+        const filter_keys = native_constraints.filter_doc_ids;
+        const finite_count = @max(only_ordinals.len, filter_keys.len) +| legacy_keys.len;
+        const defer_projection = postprocess_req.limit != 0 and (!native_constraints.positive_filter or finite_count > exact_sort_budget);
+        var exact_keys_arena = std.heap.ArenaAllocator.init(alloc);
+        defer exact_keys_arena.deinit();
+        const exact_key_alloc = exact_keys_arena.allocator();
+        var admission: MatchAllCandidateCollectOptions = .{ .constraints = &native_constraints, .require_complete_primary_population = !native_constraints.positive_filter };
+        if (native_constraints.positive_filter) {
+            if (filter_keys.len != 0 or !had_ordinal_scope) {
+                admission.exact_primary_keys = if (filter_keys.len == 0) legacy_keys else if (legacy_keys.len == 0)
+                    filter_keys
+                else
+                    try std.mem.concat(exact_key_alloc, []const u8, &.{ filter_keys, legacy_keys });
+            } else if ((defer_projection or postprocess_req.limit == 0) and executor.resolve_primary_ordinal_keys != null) {
+                admission.exact_primary_ordinals = only_ordinals;
+            }
+        }
+        if (no_sort_values) {
+            return sortAndPageMatchAllCandidateStreamAlloc(alloc, postprocess_req, executor, admission, planned_sort, .{
+                .ctx = null,
+                .require_native = planned_sort.require_native,
+                .load = loadTextDocValueSortValue,
+            });
+        }
         const text_entry = (try executor.text_index_entry(executor.ctx, exec_req.index_name)) orelse {
             logNativeSortPlanRejection(
                 "*",
@@ -19623,41 +24362,77 @@ pub fn searchMatchAll(
         };
         var ordinal_to_text_doc_id = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, u32).empty;
         defer ordinal_to_text_doc_id.deinit(alloc);
-        if (!(try buildAllOrdinalTextDocIdMapAlloc(alloc, text_entry.persistent.snapshot(), &ordinal_to_text_doc_id))) {
-            logNativeSortPlanRejection(
-                "*",
-                nativeSortPlanRejectionReasonName(.missing_doc_values_capability),
-                "doc_ordinal_projection_unavailable",
-            );
-            return error.UnsupportedQueryRequest;
+        const sort_snapshot = text_entry.persistent.acquireSnapshot();
+        defer sort_snapshot.release();
+        const has_legacy = native_constraints.legacy_filter != .none or native_constraints.legacy_exclude != .none or
+            native_constraints.filter_doc_ids.len != 0 or native_constraints.exclude_doc_ids.len != 0;
+        const control = QueryExecutionControl{ .cancellation = exec_req.cancellation, .deadline_ns = exec_req.execution_deadline_ns };
+        if (postprocess_req.limit == 0) {
+            return countNativeSortCursor(alloc, postprocess_req, executor, admission, planned_sort, sort_snapshot, control);
         }
-        if (native_constraints.positive_filter and
-            native_constraints.filter_doc_nums.len > 0 and
-            native_constraints.filter_doc_ids.len == 0)
+        if (!defer_projection and (had_ordinal_scope or !native_constraints.positive_filter)) {
+            _ = try buildCompleteOrPartialTextDocIdMapAlloc(alloc, sort_snapshot, &ordinal_to_text_doc_id, true, only_ordinals, control);
+        }
+        var resolved_exact_keys: ?[]const []const u8 = null;
+        if (!defer_projection and had_ordinal_scope and (ordinal_to_text_doc_id.count() != only_ordinals.len or
+            (has_legacy and native_constraints.filter_doc_ids.len == 0)))
+        {
+            resolved_exact_keys = try resolveTextSortOrdinalScope(alloc, exact_key_alloc, exec_req, executor, sort_snapshot, &native_constraints, &ordinal_to_text_doc_id, has_legacy and native_constraints.filter_doc_ids.len == 0, control);
+            if (resolved_exact_keys == null and ordinal_to_text_doc_id.count() != only_ordinals.len)
+                try repairTextSortOrdinalProjection(alloc, exec_req, executor, sort_snapshot, only_ordinals, &ordinal_to_text_doc_id, control);
+        }
+        if (!defer_projection and !has_legacy and ordinal_to_text_doc_id.count() == native_constraints.filter_doc_nums.len and
+            had_ordinal_scope and native_constraints.filter_doc_ids.len == 0)
         {
             return try sortAndPageMatchAllOrdinalDocValueCandidatesAlloc(
                 alloc,
                 postprocess_req,
                 executor,
-                text_entry.persistent.snapshot(),
+                sort_snapshot,
                 &native_constraints,
                 planned_sort,
                 &ordinal_to_text_doc_id,
             );
         }
+        var exceptional_sort_doc_nums: std.StringHashMapUnmanaged(u32) = .empty;
+        defer exceptional_sort_doc_nums.deinit(alloc);
+        var admitted: ?MatchAllCandidates = null;
+        defer if (admitted) |*candidates| candidates.deinit(alloc);
+        if (defer_projection) {
+            admitted = try admitMatchAllSortCandidates(alloc, postprocess_req, executor, admission, exact_sort_budget, planned_sort);
+            try projectAdmittedSortCandidates(alloc, sort_snapshot, admitted.?.items, control, null);
+        } else {
+            try projectSortKeyDocNumsAlloc(alloc, sort_snapshot, filter_keys, legacy_keys, &exceptional_sort_doc_nums, control, null);
+        }
         var native_sort_ctx = TextDocValueSortContext{
-            .snapshot = text_entry.persistent.snapshot(),
+            .snapshot = sort_snapshot,
             .ordinal_to_text_doc_id = &ordinal_to_text_doc_id,
+            .exceptional_doc_nums = &exceptional_sort_doc_nums,
+            .control = control,
         };
         defer native_sort_ctx.deinit();
         const native_sort_loader = NativeSortValueLoader{
             .ctx = &native_sort_ctx,
             .require_native = planned_sort.require_native,
+            .prepare_hit = prepareTextSortHit,
             .load = loadTextDocValueSortValue,
         };
-        var out = try sortAndPageMatchAllCandidateStreamAlloc(alloc, postprocess_req, executor, .{
-            .constraints = &native_constraints,
-        }, planned_sort, native_sort_loader);
+        const exact_keys = if (admission.exact_primary_keys) |keys|
+            keys
+        else if (resolved_exact_keys) |keys| keys else if (had_ordinal_scope and !defer_projection) blk: {
+            const resolve = executor.resolve_doc_set_doc_ids orelse break :blk null;
+            const set = doc_set.ResolvedDocSet{ .ordinals = only_ordinals };
+            const mapped = (try resolve(executor.ctx, exact_key_alloc, &set, exec_req.identity_read_generation)) orelse break :blk null;
+            const exceptional = if (native_constraints.legacy_filter == .doc_keys) native_constraints.legacy_filter.doc_keys else &.{};
+            break :blk try std.mem.concat(exact_key_alloc, []const u8, &.{ mapped, exceptional });
+        } else if (!had_ordinal_scope and native_constraints.positive_filter) legacy_keys else null;
+        var out = if (admitted) |*candidates|
+            try sortAndPageMatchAllCandidatesAlloc(alloc, postprocess_req, candidates, executor.ctx, executor.load_stored, planned_sort, native_sort_loader)
+        else
+            try sortAndPageMatchAllCandidateStreamAlloc(alloc, postprocess_req, executor, .{
+                .constraints = &native_constraints,
+                .exact_primary_keys = exact_keys,
+            }, planned_sort, native_sort_loader);
         errdefer out.deinit();
         if (postprocess_req.include_stored) {
             const source_profile = try loadMissingProjectedMatchAllHitDocuments(alloc, postprocess_req, executor, out.hits);
@@ -19671,7 +24446,7 @@ pub fn searchMatchAll(
     var candidates = executor.collect_candidates(executor.ctx, alloc, postprocess_req, if (postprocess_req.order_by.len > 0) .{
         .candidate_limit = exact_sort_budget,
         .constraints = &native_constraints,
-    } else .{}) catch |err| {
+    } else if (native_constraints.primary_include_compact or native_constraints.legacy_filter != .none or native_constraints.legacy_exclude != .none) .{ .constraints = &native_constraints } else .{}) catch |err| {
         if (postprocess_req.order_by.len > 0 and err == error.QueryCandidateBudgetExceeded) {
             logExactSortBudgetRejection(
                 "match_all",
@@ -19852,7 +24627,7 @@ fn applyMatchAllDocIdConstraintsAlloc(
     candidates: *MatchAllCandidates,
     constraints: *const NativeDocIdConstraints,
 ) !void {
-    if (!constraints.positive_filter and constraints.exclude_doc_ids.len == 0 and constraints.exclude_doc_nums.len == 0) return;
+    if (!constraints.positive_filter and constraints.exclude_doc_ids.len == 0 and constraints.exclude_doc_nums.len == 0 and constraints.legacy_exclude == .none) return;
 
     var membership = try NativeDocIdConstraintMembership.initAlloc(alloc, constraints);
     defer membership.deinit(alloc);
@@ -19892,7 +24667,7 @@ fn matchAllCandidateAllowed(
 }
 
 fn matchAllNeedsIdentity(constraints: *const NativeDocIdConstraints, has_ttl: bool) bool {
-    return has_ttl or (constraints.positive_filter and constraints.filter_doc_ids.len > 0) or constraints.exclude_doc_ids.len > 0;
+    return has_ttl or constraints.primary_include == .doc_keys or constraints.legacy_filter != .none or constraints.legacy_exclude != .none or (constraints.positive_filter and constraints.filter_doc_ids.len > 0) or constraints.exclude_doc_ids.len > 0;
 }
 
 fn matchAllCandidateAllowedWithMembership(
@@ -19900,8 +24675,21 @@ fn matchAllCandidateAllowedWithMembership(
     constraints: *const NativeDocIdConstraints,
     membership: ?*const NativeDocIdConstraintMembership,
 ) bool {
-    if (constraints.positive_filter) {
-        if (constraints.filter_doc_ids.len == 0 and constraints.filter_doc_nums.len == 0) return false;
+    const in_legacy = constraints.legacy_filter == .doc_keys and
+        (if (membership) |m| m.legacy_filter.?.contains(candidate.id) else containsDocId(constraints.legacy_filter.doc_keys, candidate.id));
+    if (constraints.legacy_exclude == .doc_keys and
+        (if (membership) |m| m.legacy_exclude.?.contains(candidate.id) else containsDocId(constraints.legacy_exclude.doc_keys, candidate.id))) return false;
+    if (constraints.positive_filter and !in_legacy) {
+        if (constraints.primary_include_compact) {
+            switch (constraints.primary_include) {
+                .doc_keys => |keys| if (!containsDocId(keys, candidate.id)) return false,
+                .all => {},
+                else => {
+                    const ordinal = candidate.ordinal orelse return false;
+                    if (!constraints.primary_include.containsOrdinal(ordinal)) return false;
+                },
+            }
+        } else if (constraints.filter_doc_ids.len == 0 and constraints.filter_doc_nums.len == 0) return false;
         if (constraints.filter_doc_ids.len > 0) {
             const contains = if (membership) |m|
                 m.containsFilterDocId(candidate.id)
@@ -20075,7 +24863,21 @@ fn collectMatchAllCandidateStateWithOptions(
         return state;
     }
 
-    if (collector.scan_ids) |scan| {
+    if (collector.scan_primary_ids) |scan| {
+        const Visitor = struct {
+            fn visit(raw: ?*anyopaque, id: []const u8, ordinal: ?doc_set.DocOrdinal, unique: bool, expiry_checked: bool) anyerror!docstore_mod.DocStore.ScanAction {
+                const target: *MatchAllCandidateCollectState = @ptrCast(@alignCast(raw.?));
+                try checkSearchRequestDeadline(target.req);
+                try target.consumeKey(try target.alloc.dupe(u8, id), @as(?doc_set.DocOrdinal, ordinal), unique, expiry_checked);
+                if (target.shouldStopAfterAccepted()) {
+                    target.stopped_early = true;
+                    return .stop;
+                }
+                return .@"continue";
+            }
+        };
+        try scan(collector.scan_ids_ctx orelse collector.ctx, alloc, options, &state, Visitor.visit);
+    } else if (collector.scan_ids) |scan| {
         const Visitor = struct {
             fn visit(raw: ?*anyopaque, id: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
                 const target: *MatchAllCandidateCollectState = @ptrCast(@alignCast(raw.?));
@@ -20259,15 +25061,19 @@ const MatchAllCandidateCollectState = struct {
     }
 
     fn consumeRawKey(self: *@This(), raw_key_owned: []u8) !void {
+        return self.consumeKey(raw_key_owned, null, false, false);
+    }
+
+    fn consumeKey(self: *@This(), raw_key_owned: []u8, resolved: ??doc_set.DocOrdinal, unique: bool, expiry_checked: bool) !void {
         var raw_key = raw_key_owned;
         errdefer self.alloc.free(raw_key);
 
-        if (try self.collector.is_expired_key(self.collector.ctx, self.alloc, raw_key)) {
+        if (!expiry_checked and try self.collector.is_expired_key(self.collector.ctx, self.alloc, raw_key)) {
             self.alloc.free(raw_key);
             return;
         }
 
-        if (self.seen.contains(raw_key)) {
+        if (!unique and self.seen.contains(raw_key)) {
             self.alloc.free(raw_key);
             return;
         }
@@ -20276,7 +25082,7 @@ const MatchAllCandidateCollectState = struct {
             return;
         };
 
-        const ordinal = if (self.collector.lookup_doc_ordinal) |lookup|
+        const ordinal = if (resolved) |known| known else if (self.collector.lookup_doc_ordinal) |lookup|
             try lookup(self.collector.ctx, self.alloc, raw_key, self.req.identity_read_generation)
         else
             null;
@@ -20303,21 +25109,19 @@ const MatchAllCandidateCollectState = struct {
 
         errdefer candidate.deinit(self.alloc);
         if (self.consumer) |consumer| {
-            {
+            if (!unique) {
                 const seen_key = try self.alloc.dupe(u8, candidate.id);
                 errdefer self.alloc.free(seen_key);
                 try self.seen.put(self.alloc, seen_key, {});
                 try self.seen_key_storage.append(self.alloc, seen_key);
             }
-            // Storage owns the dedup key before the consumer can fail. Its
-            // outer cleanup frees it; the candidate remains owned here until
-            // the consumer succeeds.
+            // The outer cleanup owns the dedup key independently of the candidate.
 
-            try consumer(self.consumer_ctx, candidate);
-            candidate.id = @constCast(&[_]u8{});
+            try consumer(self.consumer_ctx, &candidate);
+            candidate.deinit(self.alloc);
             self.accepted_count += 1;
         } else {
-            try self.seen.put(self.alloc, candidate.id, {});
+            if (!unique) try self.seen.put(self.alloc, candidate.id, {});
             try self.candidates.append(self.alloc, candidate);
             candidate.id = @constCast(&[_]u8{});
             self.accepted_count += 1;
@@ -20336,6 +25140,7 @@ const ValueExecution = struct {
         count: usize,
     };
     const Cohort = struct { known: roaring.RoaringBitmap, members: u64 = 0, literal_group: ?usize = null };
+    scope: index_manager_mod.ValueProjectionScope = .all,
     a: Allocator,
     snapshot: *const index_mod.IndexSnapshot,
     req: types.SearchRequest,
@@ -20647,24 +25452,10 @@ const ValueExecution = struct {
         errdefer producer.matcher.deinit();
         producer.matcher.work = self.req.value_search_work orelse &self.local_work;
         producer.matcher.policy = self.req.value_search_execution;
-        var candidate: ?search_mod.SearchQuery = null;
-        if (spec.case_sensitive and spec.text.len != 0) {
-            if (spec.kind == .equals) {
-                if (try valueRepresentation(arena, schema, analysis, spec.field, "keyword")) |field| {
-                    candidate = .{ .term = .{ .field = field, .term = spec.text } };
-                    producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, field);
-                }
-            } else {
-                const literal = if (spec.kind == .contains) spec.text else producer.matcher.pattern.?.prefilter;
-                if (longestAsciiFragment(literal)) |fragment| {
-                    if (try valueRepresentation(arena, schema, analysis, spec.field, "substring")) |field| {
-                        const folded = try arena.dupe(u8, fragment);
-                        for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
-                        candidate = .{ .prefix = .{ .field = field, .prefix = folded } };
-                    }
-                }
-            }
-        }
+        const candidate = try valueIndexCandidate(arena, self.scope, schema, analysis, &producer.matcher);
+        if (candidate) |query| if (query == .term) {
+            producer.exact_keyword = logicalKeywordProvesEquality(schema.?, spec.field, query.term.field);
+        };
         if (candidate) |query| {
             producer.candidate = try search_mod.searchQueryToFilterArena(arena, query);
         } else if (!self.req.value_search_execution.allow_scan) return error.ValueSearchRequiresScan;
@@ -21377,7 +26168,7 @@ fn logicalKeywordProvesEquality(schema: runtime_schema_mod.TableSchema, source: 
     return true;
 }
 
-fn longestAsciiFragment(text: []const u8) ?[]const u8 {
+pub fn longestAsciiFragment(text: []const u8) ?[]const u8 {
     var best: []const u8 = "";
     var start: usize = 0;
     for (text, 0..) |byte, i| {
@@ -21392,12 +26183,34 @@ fn longestAsciiFragment(text: []const u8) ?[]const u8 {
     return best[0..@min(best.len, 32)];
 }
 
+/// Use only candidates that cover every match of the original value predicate.
+pub fn valueIndexCandidate(
+    a: Allocator,
+    scope: index_manager_mod.ValueProjectionScope,
+    schema: ?runtime_schema_mod.TableSchema,
+    analysis: introducer_mod.TextAnalysisConfig,
+    matcher: *const value_query.Matcher,
+) !?search_mod.SearchQuery {
+    const spec = matcher.spec;
+    if (!spec.case_sensitive or spec.text.len == 0) return null;
+    if (spec.kind == .equals) {
+        const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "keyword")) orelse return null;
+        return .{ .term = .{ .field = field, .term = spec.text } };
+    }
+    const literal = if (spec.kind == .contains) spec.text else matcher.pattern.?.prefilter;
+    const fragment = longestAsciiFragment(literal) orelse return null;
+    const field = (try valueRepresentation(a, scope, schema, analysis, spec.field, "substring")) orelse return null;
+    const folded = try a.dupe(u8, fragment);
+    for (folded) |*byte| byte.* = std.ascii.toLower(byte.*);
+    return .{ .prefix = .{ .field = field, .prefix = folded } };
+}
+
 /// Resolve by source mapping and analyzer, never by a guessed suffix. Every
 /// document schema must agree; otherwise use the explicitly permitted scan.
-fn valueRepresentation(a: Allocator, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
+pub fn valueRepresentation(a: Allocator, scope: index_manager_mod.ValueProjectionScope, optional_schema: ?runtime_schema_mod.TableSchema, analysis: introducer_mod.TextAnalysisConfig, source: []const u8, analyzer: []const u8) !?[]const u8 {
     const schema = optional_schema orelse return null;
     const field = runtime_schema_mod.resolveLogicalTextRepresentation(schema, source, analyzer) orelse return null;
-    if (!fieldUsesAnalyzer(analysis, schema, field, analyzer)) return null;
+    if (!scope.permitsRepresentation(source, field) or !fieldUsesAnalyzer(analysis, schema, field, analyzer)) return null;
     return try a.dupe(u8, field);
 }
 
@@ -21417,6 +26230,12 @@ fn textQueryToSearchQueryWithValues(
     runtime_schema: ?runtime_schema_mod.TableSchema,
     values: ?*ValueExecution,
 ) anyerror!search_mod.SearchQuery {
+    if (try expandUnfedAllAlloc(alloc, text_query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return textQueryToSearchQueryWithValues(alloc, expanded, text_analysis, runtime_schema, values);
+    }
     return switch (text_query) {
         .value => |spec| if (values) |execution| try execution.prepare(alloc, spec, text_analysis, runtime_schema) else return error.UnsupportedQueryRequest,
         .autocomplete => |query| blk: {
@@ -21567,15 +26386,177 @@ fn textQueryToSearchQueryWithValues(
             .pattern = regexp.pattern,
             .boost = regexp.boost,
         } },
-        .bool_query => |bool_query| .{ .bool_query = .{
-            .must = try textQuerySliceToSearchQuerySlice(alloc, bool_query.must, text_analysis, runtime_schema, values, false),
-            .should = try textQuerySliceToSearchQuerySlice(alloc, bool_query.should, text_analysis, runtime_schema, values, true),
-            .must_not = try textQuerySliceToSearchQuerySlice(alloc, bool_query.must_not, text_analysis, runtime_schema, values, false),
-            .min_should = bool_query.min_should,
-            .pure_should_optional = bool_query.pure_should_optional,
-            .boost = bool_query.boost,
-        } },
+        .bool_query => |bool_query| if (bool_query.query_string != null)
+            (try lowerQueryStringClause(alloc, text_query, text_analysis, runtime_schema)) orelse .match_none
+        else
+            .{ .bool_query = .{
+                .must = try textQuerySliceToSearchQuerySlice(alloc, bool_query.must, text_analysis, runtime_schema, values, false),
+                .should = try textQuerySliceToSearchQuerySlice(alloc, bool_query.should, text_analysis, runtime_schema, values, true),
+                .must_not = try textQuerySliceToSearchQuerySlice(alloc, bool_query.must_not, text_analysis, runtime_schema, values, false),
+                .min_should = bool_query.min_should,
+                .pure_should_optional = bool_query.pure_should_optional,
+                .boost = bool_query.boost,
+            } },
     };
+}
+
+/// `_all` collects text a table's schema opts in (`x-antfly-include-in-all`);
+/// schemaless tables put every string there. When a declared schema feeds it
+/// nothing, a query on `_all` would match nothing, so it means what it does
+/// for a schemaless table: every declared text field. The expansion is a
+/// `should` over those fields plus the original `_all` clause, so an index
+/// that does hold `_all` postings (selected-field and member indexes) still
+/// matches. Nothing is reindexed; null leaves the query as written.
+/// Set while lowering an expansion: its own `_all` clause lowers as written.
+threadlocal var expanding_all = false;
+
+fn expandUnfedAllAlloc(alloc: Allocator, query: types.TextQuery, runtime_schema: ?runtime_schema_mod.TableSchema) !?types.TextQuery {
+    if (expanding_all) return null;
+    const field = switch (query) {
+        .match => |leaf| leaf.field,
+        .match_phrase => |leaf| leaf.field,
+        .prefix => |leaf| leaf.field,
+        .term => |leaf| leaf.field,
+        .fuzzy => |leaf| leaf.field,
+        .phrase => |leaf| leaf.field,
+        .multi_phrase => |leaf| leaf.field,
+        .wildcard => |leaf| leaf.field,
+        .regexp => |leaf| leaf.field,
+        else => return null,
+    };
+    if (!std.mem.eql(u8, field, "_all")) return null;
+    const schema = runtime_schema orelse return null;
+    if (!allFieldUnfed(schema)) return null;
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    defer names.deinit(alloc);
+    for (schema.full_text_documents) |document| for (document.fields) |text_field| {
+        // Roots only: companions (`.keyword`, `._2gram`, ...) never join `_all`.
+        if (!std.mem.eql(u8, text_field.emitted_name, text_field.path)) continue;
+        if (std.mem.eql(u8, text_field.emitted_name, "_all") or std.mem.eql(u8, text_field.analyzer, "keyword")) continue;
+        try names.put(alloc, text_field.emitted_name, {});
+    };
+    if (names.count() == 0) return null;
+    const clauses = try alloc.alloc(types.TextQuery, names.count() + 1);
+    for (names.keys(), clauses[0..names.count()]) |name, *clause| clause.* = withField(query, name);
+    clauses[names.count()] = withField(query, "_all");
+    return .{ .bool_query = .{ .should = clauses, .min_should = 1, .boost = textQueryBoost(query) } };
+}
+
+/// True when nothing in a declared schema writes into `_all` (see the
+/// document mapper's `_all` producers).
+fn allFieldUnfed(schema: runtime_schema_mod.TableSchema) bool {
+    if (!mapper_mod.runtimeHasSchemaDrivenText(schema)) return false;
+    for (schema.exact_fields) |exact| if (exact.mapping.include_in_all) return false;
+    for (schema.dynamic_templates) |template| if (template.mapping.include_in_all) return false;
+    for (schema.full_text_documents) |document| {
+        if (document.open_dynamic_paths.len != 0 or document.infer_type_dynamic_paths.len != 0) return false;
+        for (document.fields) |text_field| if (text_field.include_in_all) return false;
+        for (document.dynamic_rules) |rule| for (rule.variants) |variant| if (variant.include_in_all) return false;
+    }
+    return true;
+}
+
+fn textQueryBoost(query: types.TextQuery) f32 {
+    return switch (query) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |leaf| leaf.boost,
+        else => 1,
+    };
+}
+
+/// The same leaf on another field; the outer `should` carries its boost.
+fn withField(query: types.TextQuery, field: []const u8) types.TextQuery {
+    var copy = query;
+    switch (copy) {
+        inline .match, .match_phrase, .prefix, .term, .fuzzy, .phrase, .multi_phrase, .wildcard, .regexp => |*leaf| {
+            leaf.field = field;
+            leaf.boost = 1;
+        },
+        else => unreachable,
+    }
+    return copy;
+}
+
+// A missing clause means analysis removed its entire text. Keep actual
+// match-none queries and terms with no postings in the Boolean expression.
+fn lowerQueryStringClause(
+    alloc: Allocator,
+    query: types.TextQuery,
+    text_analysis: introducer_mod.TextAnalysisConfig,
+    runtime_schema: ?runtime_schema_mod.TableSchema,
+) anyerror!?search_mod.SearchQuery {
+    if (query == .bool_query) {
+        const boolean = query.bool_query;
+        const must = try lowerQueryStringClauses(alloc, boolean.must, text_analysis, runtime_schema);
+        const should = try lowerQueryStringClauses(alloc, boolean.should, text_analysis, runtime_schema);
+        const must_not = try lowerQueryStringClauses(alloc, boolean.must_not, text_analysis, runtime_schema);
+        if (must.len == 0 and should.len == 0 and must_not.len == 0) return null;
+        // The parser anchors a standalone negation with match-all. When
+        // analysis erases the exclusion, omit the whole negated clause.
+        if (must_not.len == 0 and boolean.must_not.len != 0 and
+            must.len == 1 and must[0] == .match_all and should.len == 0)
+        {
+            alloc.free(must);
+            return null;
+        }
+        // Use the same scoring path as the equivalent single-clause string.
+        if (boolean.boost == 1 and must_not.len == 0) {
+            if (must.len == 1 and should.len == 0 and boolean.must.len > 1) {
+                const clause = must[0];
+                alloc.free(must);
+                return clause;
+            }
+            if (should.len == 1 and must.len == 0 and boolean.should.len > 1 and boolean.min_should <= 1) {
+                const clause = should[0];
+                alloc.free(should);
+                return clause;
+            }
+        }
+        return .{ .bool_query = .{
+            .must = must,
+            .should = should,
+            .must_not = must_not,
+            .min_should = if (should.len == 0) 0 else boolean.min_should,
+            .boost = boolean.boost,
+        } };
+    }
+
+    // Expand before pruning so each field's clause is pruned by its own analysis.
+    if (try expandUnfedAllAlloc(alloc, query, runtime_schema)) |expanded| {
+        defer alloc.free(expanded.bool_query.should);
+        expanding_all = true;
+        defer expanding_all = false;
+        return lowerQueryStringClause(alloc, expanded, text_analysis, runtime_schema);
+    }
+    var lowered = try textQueryToSearchQuery(alloc, query, text_analysis, runtime_schema);
+    switch (lowered) {
+        inline .match, .phrase => |*clause| {
+            const analyzer = clause.analyzer orelse &analysis_mod.default_analyzer;
+            const tokens = try analyzer.analyze(alloc, clause.text);
+            if (tokens.len == 0) {
+                analysis_mod.Analyzer.freeTokens(alloc, tokens);
+                return null;
+            }
+            clause.analyzed_tokens = tokens;
+        },
+        else => {},
+    }
+    return lowered;
+}
+
+fn lowerQueryStringClauses(
+    alloc: Allocator,
+    queries: []const types.TextQuery,
+    text_analysis: introducer_mod.TextAnalysisConfig,
+    runtime_schema: ?runtime_schema_mod.TableSchema,
+) anyerror![]const search_mod.SearchQuery {
+    var clauses: std.ArrayListUnmanaged(search_mod.SearchQuery) = .empty;
+    defer clauses.deinit(alloc);
+    for (queries) |query| {
+        if (try lowerQueryStringClause(alloc, query, text_analysis, runtime_schema)) |clause| {
+            try clauses.append(alloc, clause);
+        }
+    }
+    return try clauses.toOwnedSlice(alloc);
 }
 
 fn textQuerySliceToSearchQuerySlice(
@@ -23501,6 +28482,48 @@ test "resolveSearchEffort maps effort to leaf-aware HBC width" {
     try std.testing.expectEqual(@as(usize, 12), resolveRerankFactor(1.0));
 }
 
+test "text on _all searches declared text fields when the schema feeds _all nothing" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const text_analysis: introducer_mod.TextAnalysisConfig = .{};
+    const fields = [_]runtime_schema_mod.FullTextField{
+        .{ .path = "body", .emitted_name = "body", .analyzer = "standard" },
+        .{ .path = "body", .emitted_name = "body.keyword", .analyzer = "keyword" },
+        .{ .path = "title", .emitted_name = "title", .analyzer = "standard" },
+        .{ .path = "sku", .emitted_name = "sku", .analyzer = "keyword" },
+    };
+    const documents = [_]runtime_schema_mod.FullTextDocument{
+        .{ .name = "doc", .fields = &fields },
+        .{ .name = "other", .fields = fields[0..1] },
+    };
+    const declared: runtime_schema_mod.TableSchema = .{ .full_text_documents = &documents };
+    const query: types.TextQuery = .{ .match = .{ .field = "_all", .text = "computer", .boost = 2 } };
+
+    const expanded = try textQueryToSearchQuery(alloc, query, text_analysis, declared);
+    try std.testing.expect(expanded == .bool_query);
+    const should = expanded.bool_query.should;
+    // Root text fields, then `_all` itself; companions and keyword roots are out.
+    try std.testing.expectEqual(@as(usize, 3), should.len);
+    try std.testing.expectEqualStrings("body", should[0].match.field);
+    try std.testing.expectEqualStrings("title", should[1].match.field);
+    try std.testing.expectEqualStrings("_all", should[2].match.field);
+    try std.testing.expectEqual(@as(f32, 2), expanded.bool_query.boost);
+    try std.testing.expectEqual(@as(f32, 1), should[0].match.boost);
+
+    // A schema that opts fields into `_all`, and schemaless tables, keep `_all`.
+    var opted_fields = fields;
+    opted_fields[0].include_in_all = true;
+    const opted_documents = [_]runtime_schema_mod.FullTextDocument{.{ .name = "doc", .fields = &opted_fields }};
+    const opted = try textQueryToSearchQuery(alloc, query, text_analysis, .{ .full_text_documents = &opted_documents });
+    try std.testing.expectEqualStrings("_all", opted.match.field);
+    const schemaless = try textQueryToSearchQuery(alloc, query, text_analysis, null);
+    try std.testing.expectEqualStrings("_all", schemaless.match.field);
+    // Named fields are never rewritten.
+    const named = try textQueryToSearchQuery(alloc, .{ .match = .{ .field = "body", .text = "x" } }, text_analysis, declared);
+    try std.testing.expectEqualStrings("body", named.match.field);
+}
+
 test "multi_match bool_prefix index prefix uses trailing shingle window" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -23880,7 +28903,7 @@ test "native dense constraints derive safe doc-id filter and exclusion ids" {
         .filter_query_json =
         \\{"bool":{"must":[{"doc_id":["doc:a","doc:b"]},{"term":{"category":"keep"}}],"must_not":[{"doc_id":["doc:c"]}]}}
         ,
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -23896,7 +28919,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
     var constraints = try deriveNativeDenseConstraintsAlloc(alloc, .{
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer constraints.deinit(alloc);
 
     try std.testing.expect(constraints.positive_filter);
@@ -23906,7 +28929,7 @@ test "native dense constraints preserve empty positive algebraic candidate sets"
         .filter_doc_ids = &.{},
         .filter_doc_ids_positive = true,
         .filter_ids = &.{ 11, 22 },
-    }, testDenseConstraintExecutor(), "dv_v1", false);
+    }, testDenseConstraintExecutor(), "dv_v1", false, false);
     defer intersected.deinit(alloc);
 
     try std.testing.expect(intersected.positive_filter);
@@ -23922,7 +28945,7 @@ test "native dense constraints fail closed without ordinal vector mapping" {
 
     try std.testing.expectError(error.UnsupportedQueryRequest, deriveNativeDenseConstraintsAlloc(alloc, .{
         .resolved_doc_filter = &filter,
-    }, testDenseConstraintExecutor(), "dv_v1", false));
+    }, testDenseConstraintExecutor(), "dv_v1", false, false));
 }
 
 test "native sparse constraints accept algebraic doc id candidate sets" {
@@ -24063,8 +29086,8 @@ fn testStreamMatchAllCandidatesCallback(
             if (options_inner.candidate_limit) |limit| {
                 if (accepted_inner.* >= limit) return error.QueryCandidateBudgetExceeded;
             }
-            try consumer_inner(consumer_ctx_inner, candidate);
-            candidate.id = @constCast(&[_]u8{});
+            try consumer_inner(consumer_ctx_inner, &candidate);
+            candidate.deinit(alloc_inner);
             accepted_inner.* += 1;
             if (test_ctx_inner.stream_accepted_count) |counter| counter.* += 1;
             return if (options_inner.stop_after_accepted) |limit| accepted_inner.* >= limit else false;
@@ -24102,8 +29125,8 @@ fn testStreamMatchAllCandidatesCallback(
         if (options.candidate_limit) |limit| {
             if (accepted >= limit) return error.QueryCandidateBudgetExceeded;
         }
-        try consumer(consumer_ctx, candidate);
-        candidate.id = @constCast(&[_]u8{});
+        try consumer(consumer_ctx, &candidate);
+        candidate.deinit(alloc);
         accepted += 1;
         if (test_ctx.stream_accepted_count) |counter| counter.* += 1;
         if (options.stop_after_accepted) |limit| {
@@ -25202,8 +30225,8 @@ test "match_all native doc values sort streams candidates without exact candidat
                         continue;
                     }
                 }
-                try consumer(consumer_ctx, candidate);
-                candidate.id = @constCast(&[_]u8{});
+                try consumer(consumer_ctx, &candidate);
+                candidate.deinit(alloc_inner);
                 accepted += 1;
             }
             self.stream_accepted += accepted;
@@ -25374,6 +30397,60 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
             return error.UnexpectedTestCall;
         }
 
+        /// Excluded IDs may have no ordinal, so each candidate is checked by ID.
+        fn streamOrdinals(
+            ctx: ?*anyopaque,
+            alloc_inner: Allocator,
+            _: types.SearchRequest,
+            options: MatchAllCandidateCollectOptions,
+            consumer_ctx: ?*anyopaque,
+            consumer: MatchAllCandidateConsumer,
+        ) anyerror!MatchAllCandidateStreamStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            self.stream_count += 1;
+            const constraints = options.constraints orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u32, &.{ 101, 103, 104 }, constraints.filter_doc_nums);
+            try std.testing.expectEqual(@as(usize, 1), constraints.exclude_doc_ids.len);
+            var accepted: usize = 0;
+            for ([_]struct { []const u8, u32 }{ .{ "doc:a", 101 }, .{ "doc:c", 103 }, .{ "doc:d", 104 } }) |row| {
+                var candidate = MatchAllCandidate{ .id = try alloc_inner.dupe(u8, row[0]), .ordinal = row[1] };
+                defer candidate.deinit(alloc_inner);
+                if (!matchAllCandidateAllowed(candidate, constraints)) continue;
+                try consumer(consumer_ctx, &candidate);
+                accepted += 1;
+            }
+            return .{ .accepted_count = accepted };
+        }
+
+        /// Explicit IDs seed the collector; nothing else may be scanned.
+        fn streamExactKeys(
+            ctx: ?*anyopaque,
+            alloc_inner: Allocator,
+            _: types.SearchRequest,
+            options: MatchAllCandidateCollectOptions,
+            consumer_ctx: ?*anyopaque,
+            consumer: MatchAllCandidateConsumer,
+        ) anyerror!MatchAllCandidateStreamStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            self.stream_count += 1;
+            const constraints = options.constraints orelse return error.TestUnexpectedResult;
+            const exact = options.exceptionalPrimaryKeys();
+            try std.testing.expect(options.hasCompletePrimaryKeyScope());
+            try std.testing.expectEqual(@as(usize, 2), exact.len);
+            var accepted: usize = 0;
+            for (exact) |id| {
+                var candidate = MatchAllCandidate{
+                    .id = try alloc_inner.dupe(u8, id),
+                    .ordinal = if (std.mem.eql(u8, id, "doc:a")) 101 else 104,
+                };
+                defer candidate.deinit(alloc_inner);
+                if (!matchAllCandidateAllowed(candidate, constraints)) continue;
+                try consumer(consumer_ctx, &candidate);
+                accepted += 1;
+            }
+            return .{ .accepted_count = accepted };
+        }
+
         fn textIndexEntry(
             ctx: ?*anyopaque,
             _: ?[]const u8,
@@ -25528,7 +30605,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamExactKeys,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -25536,16 +30613,13 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer direct_id_page.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), direct_id_page.total_hits);
     try std.testing.expectEqual(@as(usize, 1), direct_id_page.hits.len);
     try std.testing.expectEqualStrings("doc:a", direct_id_page.hits[0].id);
     const direct_id_profile = direct_id_page.sort_profile orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("native_doc_values_top_n", direct_id_profile.plan);
-    try std.testing.expectEqualStrings("native_filter", direct_id_profile.candidate_source);
-    try std.testing.expectEqualStrings("doc_nums", direct_id_profile.native_filter_mode);
-    try std.testing.expectEqual(@as(u64, 2), direct_id_profile.native_filter_candidate_count);
-    try std.testing.expectEqual(@as(u64, 1), direct_id_profile.native_filter_exclusion_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.candidate_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.selected_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.native_doc_value_hit_count);
@@ -25562,7 +30636,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamOrdinals,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -25570,7 +30644,8 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer exclude_id_page.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), exclude_id_page.total_hits);
     try std.testing.expectEqual(@as(usize, 1), exclude_id_page.hits.len);
     try std.testing.expectEqualStrings("doc:a", exclude_id_page.hits[0].id);
@@ -25595,7 +30670,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamOrdinals,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -25603,7 +30678,8 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer exclude_id_zero_limit.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), exclude_id_zero_limit.total_hits);
     try std.testing.expectEqual(@as(usize, 0), exclude_id_zero_limit.hits.len);
     const zero_profile = exclude_id_zero_limit.sort_profile orelse return error.TestUnexpectedResult;
@@ -27643,6 +32719,12 @@ test "score sort uses hit score and implicit id cursor" {
         .limit = 2,
     }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
 
+    try sortAndPageSearchResultInPlace(&first_page, .{
+        .order_by = &order_by,
+        .include_stored = false,
+        .limit = 2,
+    }, null, testUnexpectedLoadStoredCallback, .{ .kind = .score_top_k }, null);
+
     try std.testing.expectEqual(@as(usize, 2), first_page.hits.len);
     try std.testing.expectEqualStrings("doc:b", first_page.hits[0].id);
     try std.testing.expectEqualStrings("doc:c", first_page.hits[1].id);
@@ -28502,6 +33584,15 @@ fn buildTestSortedPriceSuffixSegmentAlloc(alloc: Allocator, docs: []const TestSo
         try seg_writer.addIndexSortMetadata(sort_fields);
     }
     return try seg_writer.build();
+}
+
+/// Sorted numeric rows through the production builder, so the segment carries
+/// the exact-source witnesses a range seek requires. Rows must be in sort order.
+fn buildTestWitnessedSortSegmentAlloc(alloc: Allocator, ids: []const []const u8, bodies: []const []const u8, schema: runtime_schema_mod.TableSchema) ![]u8 {
+    const docs = try alloc.alloc(mapper_mod.MapperDoc, ids.len);
+    defer alloc.free(docs);
+    for (docs, ids, bodies, 0..) |*doc, id, body, i| doc.* = .{ .key = id, .value = body, .doc_ordinal = @intCast(i + 1) };
+    return (try mapper_mod.buildTextSegmentFromDocuments(alloc, docs, .{}, schema)) orelse error.TestUnexpectedResult;
 }
 
 fn testSortedPriceSchema() runtime_schema_mod.TableSchema {
@@ -29978,6 +35069,10 @@ test "text ordered query rejects unresolved stored pattern filters" {
     try std.testing.expectEqualStrings("missing_native_filter_coverage", diagnostic.reason);
     try std.testing.expectEqualStrings("filter_query_json_unresolved", diagnostic.detail);
     try std.testing.expectEqual(@as(usize, 0), harness.postprocess_count);
+    // A queued mapper writer would block a second admission on this entry.
+    try std.testing.expectEqual(@as(u64, 1), text_entry.analysis_mutex.snapshot().shared_lock_calls);
+    try std.testing.expect(text_entry.analysis_mutex.tryLockExclusive());
+    text_entry.analysis_mutex.unlockExclusive();
 }
 
 test "text field sort uses sorted segment membership path when index sort matches" {
@@ -32224,9 +37319,9 @@ test "match_all id stream search_after skips cursor document child records" {
         seen: usize = 0,
     };
     const Consumer = struct {
-        fn consume(ctx: ?*anyopaque, candidate: MatchAllCandidate) anyerror!void {
+        fn consume(ctx: ?*anyopaque, candidate: *MatchAllCandidate) anyerror!void {
             const consumer_ctx: *ConsumerCtx = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            var owned = candidate;
+            var owned = candidate.take();
             defer owned.deinit(consumer_ctx.alloc);
             try std.testing.expectEqualStrings("doc:b", owned.id);
             consumer_ctx.seen += 1;
@@ -32319,9 +37414,9 @@ test "match_all id stream search_before excludes cursor document child records" 
         seen: usize = 0,
     };
     const Consumer = struct {
-        fn consume(ctx: ?*anyopaque, candidate: MatchAllCandidate) anyerror!void {
+        fn consume(ctx: ?*anyopaque, candidate: *MatchAllCandidate) anyerror!void {
             const consumer_ctx: *ConsumerCtx = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            var owned = candidate;
+            var owned = candidate.take();
             defer owned.deinit(consumer_ctx.alloc);
             try std.testing.expectEqualStrings("doc:a", owned.id);
             consumer_ctx.seen += 1;
@@ -32411,9 +37506,9 @@ test "match_all id reverse stream works without contextual scan support" {
         seen: usize = 0,
     };
     const Consumer = struct {
-        fn consume(ctx: ?*anyopaque, candidate: MatchAllCandidate) anyerror!void {
+        fn consume(ctx: ?*anyopaque, candidate: *MatchAllCandidate) anyerror!void {
             const consumer_ctx: *ConsumerCtx = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-            var owned = candidate;
+            var owned = candidate.take();
             defer owned.deinit(consumer_ctx.alloc);
             try std.testing.expect(consumer_ctx.seen < consumer_ctx.expected.len);
             try std.testing.expectEqualStrings(consumer_ctx.expected[consumer_ctx.seen], owned.id);
@@ -32845,8 +37940,8 @@ test "match_all stream sort enforces exact budget before decorating overflow can
                     .ordinal = @intCast(i + 1),
                 };
                 errdefer candidate.deinit(collect_alloc);
-                try consumer(consumer_ctx, candidate);
-                candidate.id = @constCast(&[_]u8{});
+                try consumer(consumer_ctx, &candidate);
+                candidate.deinit(collect_alloc);
                 self.accepted_count += 1;
             }
             return .{ .accepted_count = boundedU32(self.accepted_count), .stopped_early = false };
@@ -32947,8 +38042,8 @@ test "match_all native stream sort zero limit counts without decoration" {
                     .ordinal = @intCast(i + 1),
                 };
                 errdefer candidate.deinit(collect_alloc);
-                try consumer(consumer_ctx, candidate);
-                candidate.id = @constCast(&[_]u8{});
+                try consumer(consumer_ctx, &candidate);
+                candidate.deinit(collect_alloc);
                 self.accepted_count += 1;
             }
             return .{ .accepted_count = self.accepted_count, .stopped_early = false };
@@ -32974,11 +38069,11 @@ test "match_all native stream sort zero limit counts without decoration" {
     const Loader = struct {
         load_count: usize = 0,
 
-        fn load(ctx: ?*anyopaque, _: Allocator, _: types.SearchHit, field: []const u8) anyerror!?SortValue {
+        fn load(ctx: ?*anyopaque, _: Allocator, hit: types.SearchHit, field: []const u8) anyerror!?SortValue {
             const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
             self.load_count += 1;
             try std.testing.expectEqualStrings("rank", field);
-            return error.UnexpectedTestCall;
+            return .{ .integer = hit.doc_ordinal orelse return error.TestUnexpectedResult };
         }
     };
 
@@ -33037,6 +38132,29 @@ test "match_all native stream sort zero limit counts without decoration" {
     try std.testing.expectEqual(@as(u64, 0), profile.native_doc_value_hit_count);
     try std.testing.expectEqual(@as(u64, 0), profile.native_doc_value_miss_count);
     try std.testing.expectEqual(@as(u64, 0), profile.stored_json_load_count);
+
+    for ([_]bool{ true, false }) |after| {
+        const cursor: []const std.json.Value = &.{ .{ .integer = 2 }, .{ .string = "doc:b" } };
+        var count = try sortAndPageMatchAllCandidateStreamAlloc(alloc, .{
+            .index_name = "ft",
+            .order_by = &order_by,
+            .include_stored = false,
+            .limit = 0,
+            .search_after = if (after) cursor else &.{},
+            .search_before = if (after) &.{} else cursor,
+        }, executor, .{}, .{
+            .kind = .native_doc_values_top_n,
+            .require_native = true,
+            .runtime_schema = schema,
+        }, .{
+            .ctx = &loader,
+            .require_native = true,
+            .load = Loader.load,
+        });
+        defer count.deinit();
+        try std.testing.expectEqual(@as(u32, 1), count.total_hits);
+        try std.testing.expectEqual(@as(usize, 0), count.hits.len);
+    }
 }
 
 test "bounded primary match_all stops after the page and owns allocation failures (#1095)" {
@@ -34728,6 +39846,91 @@ test "text native constraints resolve explicit request doc ids through ordinal s
     try std.testing.expectEqual(@as(usize, 0), constraints.exclude_doc_ids.len);
 }
 
+test "optional numeric range shared legacy membership honors independent allowlists and all exclusions" {
+    const alloc = std.testing.allocator;
+    var filter = doc_set.ResolvedDocFilter{};
+    defer filter.deinit(alloc);
+    filter.include = try doc_set.fromOrdinalsAlloc(alloc, &.{7});
+    filter.legacy_include = try doc_set.cloneDocKeysAlloc(alloc, &.{ "legacy", "other" });
+
+    const executor = StructuredFilterResolverExecutor{
+        .ctx = null,
+        .text_index_entry = testTextIndexEntryCallback,
+        .retain_legacy_union = true,
+        .retain_primary_legacy_union = true,
+        .project_ordinals_to_doc_ids = false,
+    };
+    var narrowed = try deriveNativeDocIdConstraintsAlloc(alloc, .{
+        .resolved_doc_filter = &filter,
+        .filter_doc_ids = &.{"legacy"},
+    }, executor);
+    defer narrowed.deinit(alloc);
+    try std.testing.expect(matchAllCandidateAllowed(.{ .id = @constCast("legacy") }, &narrowed));
+    try std.testing.expect(!matchAllCandidateAllowed(.{ .id = @constCast("other") }, &narrowed));
+
+    for ([_][]const []const u8{ &.{"mapped"}, &.{ "mapped", "legacy" } }) |allow| {
+        var mixed = try deriveNativeDocIdConstraintsAlloc(alloc, .{
+            .resolved_doc_filter = &filter,
+            .filter_doc_ids = allow,
+        }, executor);
+        defer mixed.deinit(alloc);
+        try std.testing.expect(matchAllCandidateAllowed(.{ .id = @constCast("mapped"), .ordinal = 7 }, &mixed));
+        try std.testing.expect(!matchAllCandidateAllowed(.{ .id = @constCast("unlisted"), .ordinal = 7 }, &mixed));
+        try std.testing.expect(!matchAllCandidateAllowed(.{ .id = @constCast("mapped"), .ordinal = 8 }, &mixed));
+    }
+
+    var empty = try deriveNativeDocIdConstraintsAlloc(alloc, .{
+        .resolved_doc_filter = &filter,
+        .filter_doc_ids_positive = true,
+    }, executor);
+    defer empty.deinit(alloc);
+    try std.testing.expect(!matchAllCandidateAllowed(.{ .id = @constCast("legacy") }, &empty));
+
+    filter.exclude = .all;
+    var excluded = try deriveNativeDocIdConstraintsAlloc(alloc, .{ .resolved_doc_filter = &filter }, executor);
+    defer excluded.deinit(alloc);
+    try std.testing.expect(!matchAllCandidateAllowed(.{ .id = @constCast("legacy") }, &excluded));
+}
+
+test "optional numeric range text projects mixed parent identity to artifact members" {
+    const alloc = std.testing.allocator;
+    const covered_key = try internal_keys.chunkArtifactKeyAlloc(alloc, "mapped", "chunks", 0);
+    defer alloc.free(covered_key);
+    const legacy_key = try internal_keys.chunkArtifactKeyAlloc(alloc, "legacy", "chunks", 0);
+    defer alloc.free(legacy_key);
+    const excluded_key = try internal_keys.chunkArtifactKeyAlloc(alloc, "excluded", "chunks", 0);
+    defer alloc.free(excluded_key);
+    var segment = segment_mod.SegmentWriter.init(alloc);
+    defer segment.deinit();
+    try segment.addStoredDoc(covered_key, "{}");
+    try segment.addStoredDoc(legacy_key, "{}");
+    try segment.addStoredDoc(excluded_key, "{}");
+    try segment.addDocOrdinals(&.{ 7, 8, 9 });
+    const bytes = try segment.build();
+    defer alloc.free(bytes);
+    var writer = try index_mod.IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+
+    var filter = doc_set.ResolvedDocFilter{};
+    defer filter.deinit(alloc);
+    filter.include = try doc_set.fromOrdinalsAlloc(alloc, &.{7});
+    filter.legacy_include = try doc_set.cloneDocKeysAlloc(alloc, &.{ "legacy", "excluded" });
+    filter.legacy_exclude = try doc_set.cloneDocKeysAlloc(alloc, &.{excluded_key});
+
+    var constraints = try deriveNativeDocIdConstraintsAlloc(alloc, .{ .resolved_doc_filter = &filter }, .{
+        .ctx = null,
+        .text_index_entry = testTextIndexEntryCallback,
+        .retain_legacy_union = true,
+        .text_snapshot_for_doc_num_projection = writer.snapshot(),
+        .text_project_parent_keys = true,
+    });
+    defer constraints.deinit(alloc);
+    try std.testing.expect(constraints.positive_filter);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, constraints.filter_doc_nums);
+    try std.testing.expectEqualSlices(u32, &.{2}, constraints.exclude_doc_nums);
+}
+
 test "text native constraints fall back for mixed ordinal sidecar coverage" {
     const alloc = std.testing.allocator;
 
@@ -34874,6 +40077,91 @@ test "structured text filter hit resolution uses ordinal sidecar" {
         },
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "structured ordinal membership reuses sidecars and reapplies primary visibility" {
+    const a = std.testing.allocator;
+    var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/ordinal-membership", .{tmp.sub_path}, 0);
+    defer a.free(path);
+    var mutex = std.atomic.Mutex.unlocked;
+    var entry: index_manager_mod.IndexManager.TextIndex = .{
+        .instance_id = 1,
+        .io = std.testing.io,
+        .apply_mutex = &mutex,
+        .config = .{ .name = "ft", .kind = .full_text, .config_json = "{}" },
+        .chunk_name = null,
+        .text_analysis = .{},
+        .runtime_schema = null,
+        .rebuild_root_path = "",
+        .persistent = try persistent_mod.PersistentIndex.open(a, .{ .path = path.ptr, .main_backend = .lsm_memory }),
+    };
+    defer entry.persistent.close();
+    const writer = &entry.persistent.writer;
+    writer.attachResourceManager(&manager);
+    var seg = segment_mod.SegmentWriter.init(a);
+    defer seg.deinit();
+    var tenants = @import("../../../section/inverted.zig").InvertedIndexBuilder.init(a, .{});
+    defer tenants.deinit();
+    var ordinals: [2 * doc_set.bitmap_min_cardinality + 1]u32 = undefined;
+    for (&ordinals, 0..) |*ordinal, i| {
+        ordinal.* = @intCast(i + 1);
+        try tenants.addDocument(@intCast(i), &.{.{ .term = if (i % 2 == 0) "one" else "two", .freq = 1, .norm = 1 }});
+        var buf: [32]u8 = undefined;
+        try seg.addStoredDoc(try std.fmt.bufPrint(&buf, "doc-{d}", .{i}), "{}");
+    }
+    const postings = try tenants.build();
+    defer a.free(postings);
+    try seg.addSection(try seg.addField("tenant.keyword"), .inverted_text, postings);
+    try seg.addDocOrdinals(&ordinals);
+    const bytes = try seg.build();
+    defer a.free(bytes);
+    try writer.addSegment(bytes);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var executor = StructuredFilterResolverExecutor{ .ctx = null, .text_index_entry = testTextIndexEntryCallback };
+    const all = search_mod.SearchQuery{ .match_all = {} };
+    const json = "{\"match_all\":{}}";
+    var first = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer first.deinit(a);
+    try std.testing.expect(first.containsOrdinal(1));
+    const snapshot = writer.snapshot();
+    const hits = snapshot.graph_predicates.hits;
+    executor.nonvisible_doc_set = testNonVisibleDocSetCallback;
+    var warm = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer warm.deinit(a);
+    try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
+    try std.testing.expect(!warm.containsOrdinal(1) and warm.containsOrdinal(2));
+    executor.nonvisible_doc_set = null;
+    entry.projection_revision += 1;
+    var refreshed = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer refreshed.deinit(a);
+    try std.testing.expectEqual(hits + 1, snapshot.graph_predicates.hits);
+    try std.testing.expect(refreshed.containsOrdinal(1));
+    for (0..2) |_| {
+        var empty = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, .match_none, false, .{}, null, "{\"match_none\":{}}")).?;
+        defer empty.deinit(a);
+        try std.testing.expect(empty == .none);
+    }
+    try std.testing.expectEqual(hits + 2, snapshot.graph_predicates.hits);
+    for (0..2) |pass| {
+        for ([_][]const u8{ "one", "two" }, 0..) |tenant, i| {
+            const effective = try std.fmt.allocPrint(arena.allocator(), "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+            const scoped = search_mod.SearchQuery{ .term = .{ .field = "tenant.keyword", .term = tenant } };
+            var members = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, scoped, false, .{}, null, effective)).?;
+            defer members.deinit(a);
+            try std.testing.expectEqual(i == 0, members.containsOrdinal(1));
+            try std.testing.expectEqual(i == 1, members.containsOrdinal(2));
+        }
+        try std.testing.expectEqual(hits + 2 + 2 * pass, snapshot.graph_predicates.hits);
+    }
+    try std.testing.expect(try writer.deleteById("doc-1"));
+    var deleted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
+    defer deleted.deinit(a);
+    try std.testing.expect(deleted.containsOrdinal(1) and !deleted.containsOrdinal(2));
 }
 
 test "structured filter doc set cache returns owned clones" {
@@ -35870,7 +41158,7 @@ test "native text stats fallback supports range-backed segments and filters" {
     try std.testing.expectEqual(@as(u32, 1), stats.term_doc_freqs[0].doc_freq);
     try std.testing.expectEqual(@as(u32, 1), stats.term_doc_freqs[1].doc_freq);
     try std.testing.expectEqual(@as(u32, 0), stats.term_doc_freqs[2].doc_freq);
-    try std.testing.expectEqual(@as(usize, 0), writer.snapshot().segments[0].reader.native.?.identity_bytes);
+    try std.testing.expectEqual(@as(usize, 0), writer.snapshot().segments[0].reader.encoded().native.?.identity_bytes);
 }
 
 test "query reader reuse shares native sort navigation and decoded chunks" {
@@ -36076,11 +41364,19 @@ test "external lake ordinal identity projection avoids stored key I/O and preser
 test "primary match_all stream retains ownership on consumer error (#1095)" {
     var source = TestMatchAllCtx{ .ids = &.{"doc:a"}, .ordinals = &.{1} };
     const Consumer = struct {
-        fn fail(_: ?*anyopaque, _: MatchAllCandidate) !void {
+        fn fail(_: ?*anyopaque, _: *MatchAllCandidate) !void {
+            return error.ConsumerFailure;
+        }
+        fn takeAndFail(ctx: ?*anyopaque, candidate: *MatchAllCandidate) !void {
+            const alloc: *Allocator = @ptrCast(@alignCast(ctx.?));
+            var owned = candidate.take();
+            defer owned.deinit(alloc.*);
             return error.ConsumerFailure;
         }
     };
     try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, std.testing.allocator, .{}, .{}, null, Consumer.fail));
+    var alloc = std.testing.allocator;
+    try std.testing.expectError(error.ConsumerFailure, testStreamPrimaryMatchAllCandidatesCallback(&source, alloc, .{}, .{}, &alloc, Consumer.takeAndFail));
 }
 
 test "external lake ranked delivery shares exact snapshot authority until its final owner closes" {
@@ -36267,7 +41563,7 @@ test "external lake metadata navigation composed batches preserve component sema
         fn graph(_: ?*anyopaque, _: Allocator, _: types.SearchRequest, _: *types.SearchResult, _: []const graph_exec.NamedResultSet) !void {
             return error.UnexpectedGraphAttachment;
         }
-        fn batch(_: ?*anyopaque, alloc: Allocator, components: []const ComposedComponent) !ComposedComponentBatch {
+        fn batch(_: ?*anyopaque, alloc: Allocator, components: []const ComposedComponent) !?ComposedComponentBatch {
             try std.testing.expectEqual(@as(usize, 2), components.len);
             try std.testing.expect(components[0].query == .text and components[1].query == .dense);
             try std.testing.expect(components[0].request.full_text != null and components[1].request.full_text == null);
@@ -37064,7 +42360,7 @@ test "text live visibility refines posting candidates and skips an all-visible f
     var candidates = roaring.RoaringBitmap.init(a);
     defer candidates.deinit();
     try candidates.addRange(0, 512);
-    const cache = &pinned.segments[0].reader.native.?.metadata_cache.?;
+    const cache = &pinned.segments[0].reader.encoded().native.?.metadata_cache.?;
     const before = cache.cache.clock;
     var selected = try TextLiveVisibilityProducer.produce(&producer, a, 0, 5000, &candidates);
     defer selected.deinit();
@@ -37234,14 +42530,23 @@ test "native public ordering seeks complete ties with required predicate ranges"
     const docs = try ca.alloc(TestSortedPriceDoc, 4096);
     for ([_]bool{ true, false }) |constant_prefix| {
         for (docs, 0..) |*doc, i| doc.* = .{ .id = try std.fmt.allocPrint(ca, "row-{d:0>4}", .{i}), .price = if (constant_prefix) 0 else @floatFromInt(i / 2048), .ordinal = @intCast(i) };
-        const bytes = try buildTestSortedPriceSuffixSegmentAlloc(a, docs, true);
+        const mapping = testSortedPriceSchema().dynamic_templates[0].mapping;
+        const schema: runtime_schema_mod.TableSchema = .{
+            .exact_fields = &.{ .{ .field = "price", .source_field = "price", .mapping = mapping }, .{ .field = "revision", .source_field = "revision", .mapping = mapping } },
+            .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+            .index_sort = &.{ .{ .field = "price" }, .{ .field = "revision" }, .{ .field = "_id" } },
+        };
+        const ids = try ca.alloc([]const u8, docs.len);
+        const bodies = try ca.alloc([]const u8, docs.len);
+        for (docs, ids, bodies) |doc, *id, *body| {
+            id.* = doc.id;
+            body.* = try std.fmt.allocPrint(ca, "{{\"price\":{d},\"revision\":{d}}}", .{ doc.price, doc.ordinal });
+        }
+        const bytes = try buildTestWitnessedSortSegmentAlloc(a, ids, bodies, schema);
         defer a.free(bytes);
         var writer = try index_mod.IndexWriter.init(a);
         defer writer.deinit();
         try writer.addSegment(bytes);
-        var schema = testSortedPriceSchema();
-        schema.index_sort = &.{ .{ .field = "price" }, .{ .field = "revision" }, .{ .field = "_id" } };
-        schema.dynamic_templates = &.{ schema.dynamic_templates[0], .{ .name = "revision", .path_match = "revision", .mapping = schema.dynamic_templates[0].mapping } };
         for ([_]bool{ false, true }) |descending| {
             const prefix: f64 = if (constant_prefix) 0 else 1;
             var req: types.SearchRequest = .{ .include_stored = false, .limit = 2, .order_by = &.{ .{ .field = "price", .desc = descending }, .{ .field = "revision", .desc = descending }, .{ .field = "_id" } }, .filter_query_json = if (constant_prefix)
@@ -37331,9 +42636,42 @@ test "native public ordering seeks complete ties with exact signed and nullable 
             const req: types.SearchRequest = .{ .order_by = &.{ .{ .field = "price", .desc = reverse }, .{ .field = "_id" } }, .filter_query_json = json };
             const stream = (try SortedPrimaryCandidates.open(a, req, writer.snapshot(), try planTextNativeSortFields(req, writer.snapshot(), schema))).?;
             defer stream.close(stream.ptr);
-            for (0..3) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) 6 - i else 4 + i)), try stream.next(stream.ptr, 32));
+            // A nullable numeric column has no exact-source witness: its range
+            // declines the seek and leaves every row to the authoritative filter.
+            const rows: usize = if (datetime) 3 else 9;
+            const first_row: usize = if (datetime) 4 else 0;
+            for (0..rows) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) first_row + rows - 1 - i else first_row + i)), try stream.next(stream.ptr, 32));
             try std.testing.expect(try stream.next(stream.ptr, 32) == null);
         }
+    }
+    // Complete signed integers beyond f64 precision seek their exact interval.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ca = arena.allocator();
+    const schema: runtime_schema_mod.TableSchema = .{
+        .exact_fields = &.{.{ .field = "price", .source_field = "price", .mapping = testSortedPriceSchema().dynamic_templates[0].mapping }},
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .index_sort = &.{ .{ .field = "price" }, .{ .field = "_id" } },
+    };
+    var ids: [8][]const u8 = undefined;
+    var bodies: [8][]const u8 = undefined;
+    for (&ids, &bodies, 1..) |*id, *body, i| {
+        id.* = try std.fmt.allocPrint(ca, "row-{d}", .{i});
+        body.* = try std.fmt.allocPrint(ca, "{{\"price\":{d}}}", .{-9007199254741000 + @as(i64, @intCast(i))});
+    }
+    const bytes = try buildTestWitnessedSortSegmentAlloc(a, &ids, &bodies, schema);
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    for ([_]bool{ false, true }) |reverse| {
+        const req: types.SearchRequest = .{ .order_by = &.{ .{ .field = "price", .desc = reverse }, .{ .field = "_id" } }, .filter_query_json =
+            \\{"range":{"price":{"gt":-9007199254740997,"lte":-9007199254740994}}}
+        };
+        const stream = (try SortedPrimaryCandidates.open(a, req, writer.snapshot(), try planTextNativeSortFields(req, writer.snapshot(), schema))).?;
+        defer stream.close(stream.ptr);
+        for (0..3) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) 5 - i else 3 + i)), try stream.next(stream.ptr, 32));
+        try std.testing.expect(try stream.next(stream.ptr, 32) == null);
     }
 }
 
@@ -38369,4 +43707,607 @@ test "time series exact keyword filters admit empty shards without accepting mis
     defer a.free(bytes);
     try writer.addSegment(bytes);
     try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+}
+
+test "cold numeric range proof contention preserves filtered ANN eligibility" {
+    const a = std.testing.allocator;
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{.{ .field = "retention_years", .source_field = "retention_years", .mapping = .{ .field_type = .numeric, .doc_values = true } }},
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "match", .value = "{\"body\":\"page\",\"retention_years\":6}" },
+        .{ .key = "other", .value = "{\"body\":\"page\",\"retention_years\":2}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "retention_years", .min = 6, .max = 6, .inclusive_max = true } };
+    {
+        const directory = snapshot.segments[0].reader.encoded().numeric_range_directory.?;
+        try std.testing.expect(directory.lock.tryLock());
+        defer directory.lock.unlock();
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, snapshot.segments[0].reader.numericRangeCoverage("retention_years"));
+        try std.testing.expectError(error.Timeout, searchQueryCanUseSnapshotWithControl(snapshot, query, .{}, schema, false, .{
+            .deadline_ns = platform_time.monotonicNs() + 5 * std.time.ns_per_ms,
+        }));
+    }
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "retention_years", .min_val = 6, .max_val = 6, .inclusive_max = true } });
+    defer a.free(matches);
+    try std.testing.expectEqualSlices(u32, &.{0}, matches);
+}
+
+test "optional numeric range coverage survives compaction and rejects unproven inputs" {
+    const a = std.testing.allocator;
+    const numeric: runtime_schema_mod.FieldMapping = .{ .field_type = .numeric, .doc_values = true };
+    const schema: runtime_schema_mod.TableSchema = .{
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .exact_fields = &.{
+            .{ .field = "rank", .source_field = "rank", .mapping = numeric },
+            .{ .field = "size", .source_field = "size", .mapping = numeric },
+        },
+    };
+    const populated = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "a", .value = "{\"rank\":6.5}" },
+        .{ .key = "b", .value = "{\"size\":6e0}" },
+        .{ .key = "decimal", .value = "{\"rank\":0.1}" },
+    }, .{}, schema)).?;
+    defer a.free(populated);
+    const empty = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "c", .value = "{\"body\":\"beacon\",\"rank\":null}" },
+    }, .{}, schema)).?;
+    defer a.free(empty);
+    const conflicted = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "d", .value = "{\"body\":\"beacon\",\"rank\":[6]}" },
+        .{ .key = "e", .value = "{\"rank\":6}" },
+    }, .{}, schema)).?;
+    defer a.free(conflicted);
+    const legacy = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "f", .value = "{\"body\":\"beacon\",\"rank\":6}" },
+    }, .{}, null)).?;
+    defer a.free(legacy);
+
+    const merged = try segment_mod.mergeSegments(a, &.{ populated, empty });
+    defer a.free(merged);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(merged);
+    const rank: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "rank", .min = 6.5, .max = 6.5, .inclusive_max = true } };
+    const size: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "size", .min = 6, .max = 6, .inclusive_max = true } };
+    for ([_]search_mod.SearchQuery{ rank, size }, 0..) |query, expected_doc_num| {
+        try std.testing.expect(try searchQueryCanUseSnapshot(writer.snapshot(), query, .{}, schema, false));
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const filter = try search_mod.searchQueryToFilterArena(arena.allocator(), query);
+        const matches = try writer.snapshot().executeFilter(a, filter);
+        defer a.free(matches);
+        try std.testing.expectEqualSlices(u32, &.{@intCast(expected_doc_num)}, matches);
+    }
+    const decimal: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "rank", .min = 0.1, .max = 0.1, .inclusive_max = true } };
+    try std.testing.expect(try searchQueryCanUseSnapshot(writer.snapshot(), decimal, .{}, schema, false));
+    try std.testing.expectEqual(.projected, (try writer.snapshot().segments[0].reader.numericRangeCoverage("rank")).?);
+    const decimal_rows = try writer.snapshot().executeFilter(a, .{ .range = .{ .field = "rank", .min_val = 0.1, .max_val = 0.1, .inclusive_max = true } });
+    defer a.free(decimal_rows);
+    try std.testing.expectEqualSlices(u32, &.{2}, decimal_rows);
+    try std.testing.expectEqual(TypedDocValuesCoverageStatus.sparse_live_doc_values, try snapshotTypedDocValuesCoverageForMapping(writer.snapshot(), "rank", numeric));
+    try writer.addSegment(conflicted);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(writer.snapshot(), rank, .{}, schema, false));
+    try std.testing.expect(try searchQueryCanUseSnapshot(writer.snapshot(), size, .{}, schema, false));
+
+    const mixed = try segment_mod.mergeSegments(a, &.{ populated, legacy });
+    defer a.free(mixed);
+    var legacy_writer = try index_mod.IndexWriter.init(a);
+    defer legacy_writer.deinit();
+    try legacy_writer.addSegment(mixed);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(legacy_writer.snapshot(), rank, .{}, schema, false));
+
+    const unknown = try segment_mod.mergeSegments(a, &.{ populated, conflicted });
+    defer a.free(unknown);
+    var unknown_writer = try index_mod.IndexWriter.init(a);
+    defer unknown_writer.deinit();
+    try unknown_writer.addSegment(unknown);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(unknown_writer.snapshot(), rank, .{}, schema, false));
+    try std.testing.expect(try searchQueryCanUseSnapshot(unknown_writer.snapshot(), size, .{}, schema, false));
+
+    const collision_name = "\x00__antfly_numeric_range_coverage";
+    const colliding_schema: runtime_schema_mod.TableSchema = .{
+        .exact_fields = &.{.{ .field = collision_name, .source_field = collision_name, .mapping = numeric }},
+    };
+    const collision = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "reserved-name", .value = "{\"\\u0000__antfly_numeric_range_coverage\":6}" },
+    }, .{}, colliding_schema)).?;
+    defer a.free(collision);
+    const collision_merged = try segment_mod.mergeSegments(a, &.{ collision, collision });
+    defer a.free(collision_merged);
+    var collision_reader = try segment_mod.SegmentReader.init(a, collision_merged);
+    defer collision_reader.deinit();
+    try std.testing.expectEqual(segment_mod.NumericRangeCoverage.populated, (try collision_reader.numericRangeCoverage(collision_name)).?);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const raw_range = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(),
+        \\{"range":{"rank":{"gt":9007199254740992}}}
+    , .{});
+    const standard = try patternFilterValueToSearchQuery(arena.allocator(), raw_range, .{}, schema);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(legacy_writer.snapshot(), standard, .{}, schema, false));
+    try std.testing.expectEqual(@as(i64, 9007199254740992), standard.numeric_range.exact_bounds.?.min.?.i64_val);
+
+    const large_integers = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "lower", .value = "{\"rank\":9007199254740992}" },
+        .{ .key = "higher", .value = "{\"rank\":9007199254740993}" },
+    }, .{}, schema)).?;
+    defer a.free(large_integers);
+    var large_writer = try index_mod.IndexWriter.init(a);
+    defer large_writer.deinit();
+    try large_writer.addSegment(large_integers);
+    try std.testing.expectError(error.Timeout, searchQueryCanUseSnapshotWithControl(
+        large_writer.snapshot(),
+        standard,
+        .{},
+        schema,
+        false,
+        .{ .deadline_ns = 0 },
+    ));
+    try std.testing.expect(try searchQueryCanUseSnapshot(large_writer.snapshot(), standard, .{}, schema, false));
+    const exact_filter = try search_mod.searchQueryToFilterArena(arena.allocator(), standard);
+    const exact_matches = try large_writer.snapshot().executeFilter(a, exact_filter);
+    defer a.free(exact_matches);
+    try std.testing.expectEqualSlices(u32, &.{1}, exact_matches);
+}
+
+test "optional numeric range rejects legacy path aliases and standard nullable sort" {
+    const a = std.testing.allocator;
+    const mapping: runtime_schema_mod.FieldMapping = .{
+        .field_type = .numeric,
+        .doc_values = true,
+        .sortable = true,
+        .missing_null_policy = .nulls_ordered,
+    };
+    const schema: runtime_schema_mod.TableSchema = .{
+        .exact_fields = &.{.{ .field = "details.rank", .source_field = "details.rank", .mapping = mapping }},
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+    };
+    const docs: []const mapper_mod.MapperDoc = &.{
+        .{ .key = "real", .value = "{\"details\":{\"rank\":6}}" },
+        .{ .key = "null", .value = "{\"details\":{\"rank\":null},\"body\":\"beacon\"}" },
+    };
+    const sparse = (try mapper_mod.buildTextSegmentFromDocuments(a, docs, .{}, schema)).?;
+    defer a.free(sparse);
+    const legacy = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "alias", .value = "{\"details.rank\":6}" },
+    }, .{}, null)).?;
+    defer a.free(legacy);
+    const numeric: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "details.rank", .min = 6, .max = 6, .inclusive_max = true } };
+    var mixed_writer = try index_mod.IndexWriter.init(a);
+    defer mixed_writer.deinit();
+    try mixed_writer.addSegment(sparse);
+    try std.testing.expect(try searchQueryCanUseSnapshot(mixed_writer.snapshot(), numeric, .{}, schema, false));
+    try mixed_writer.addSegment(legacy);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(mixed_writer.snapshot(), numeric, .{}, schema, false));
+
+    var sorted_schema = schema;
+    sorted_schema.index_sort = &.{ .{ .field = "details.rank" }, .{ .field = "_id" } };
+    const sorted = (try mapper_mod.buildTextSegmentFromDocuments(a, docs, .{}, sorted_schema)).?;
+    defer a.free(sorted);
+    var sorted_writer = try index_mod.IndexWriter.init(a);
+    defer sorted_writer.deinit();
+    try sorted_writer.addSegment(sorted);
+    try std.testing.expect(try sorted_writer.snapshot().segments[0].reader.provesNullIndexSortField("details.rank"));
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var projection = mapper_mod.TextProjectionBatchBuilder.init(scratch, .{}, schema, null);
+    for (docs) |doc| {
+        const source = try std.json.parseFromSliceLeaky(std.json.Value, scratch, doc.value, .{});
+        try projection.appendSourceDocForIndex(.{ .key = doc.key, .root = source, .typed_source = source, .stored_data = doc.value }, null, true);
+    }
+    const projected = projection.batch().docs;
+    try std.testing.expect(projected[0].complete_numeric_fields.ptr == projected[1].complete_numeric_fields.ptr);
+    try std.testing.expectEqual(@sizeOf([]const u8), projected[0].numericCoverageInputBytes());
+    try std.testing.expectEqual(@as(usize, 0), projected[1].numericCoverageInputBytes());
+    const raw = try std.json.parseFromSliceLeaky(std.json.Value, scratch,
+        \\{"range":{"details.rank":{"gt":6}}}
+    , .{});
+    const standard = try patternFilterValueToSearchQuery(scratch, raw, .{}, sorted_schema);
+    try std.testing.expect(!try searchQueryCanUseSnapshot(sorted_writer.snapshot(), standard, .{}, sorted_schema, false));
+    try std.testing.expect(try searchQueryCanUseSnapshot(sorted_writer.snapshot(), numeric, .{}, sorted_schema, false));
+
+    const rounded_source = "{\"details\":{\"rank\":9007199254740993.0}}";
+    const lossy_sorted = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "rounded", .value = rounded_source },
+        .{ .key = "other", .value = "{\"details\":{\"rank\":9007199254740992}}" },
+    }, .{}, sorted_schema)).?;
+    defer a.free(lossy_sorted);
+    var lossy_writer = try index_mod.IndexWriter.init(a);
+    defer lossy_writer.deinit();
+    try lossy_writer.addSegment(lossy_sorted);
+    const range_json = "{\"range\":{\"details.rank\":{\"gt\":9007199254740992}}}";
+    var authoritative = try graph_exec.PreparedPatternFilter.init(a, range_json);
+    defer authoritative.deinit();
+    try std.testing.expect(try authoritative.matchesStored(a, "rounded", rounded_source));
+    const request = types.SearchRequest{
+        .filter_query_json = range_json,
+        .order_by = &.{.{ .field = "details.rank" }},
+    };
+    const plan = SortExecutionPlan{ .kind = .sorted_segment_seek, .runtime_schema = sorted_schema };
+    const bounds = (try NativeSortPredicate.prepare(scratch, request, plan)).?;
+    const reject_load = struct {
+        fn run(_: ?*anyopaque, _: Allocator, _: types.SearchHit, _: []const u8) !?SortValue {
+            return error.UnsafeSortProbe;
+        }
+    }.run;
+    var run = SortedSegmentIterator{ .segment_index = 0, .doc_base = 0, .next_doc = 0, .upper_doc = 2 };
+    try bounds.restrict(a, request, plan, lossy_writer.snapshot(), .{ .load = reject_load }, &run);
+    try std.testing.expectEqual(@as(u32, 0), run.lower_doc);
+    try std.testing.expectEqual(@as(?u32, 2), run.upper_doc);
+
+    var stale_bounds = bounds;
+    stale_bounds.numeric_projection_current = false;
+    const dense_sorted = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "one", .value = "{\"details\":{\"rank\":1}}" },
+        .{ .key = "two", .value = "{\"details\":{\"rank\":2}}" },
+    }, .{}, sorted_schema)).?;
+    defer a.free(dense_sorted);
+    var dense_writer = try index_mod.IndexWriter.init(a);
+    defer dense_writer.deinit();
+    try dense_writer.addSegment(dense_sorted);
+    try stale_bounds.restrict(a, request, plan, dense_writer.snapshot(), .{ .load = reject_load }, &run);
+    try std.testing.expectEqual(@as(u32, 0), run.lower_doc);
+    try std.testing.expectEqual(@as(?u32, 2), run.upper_doc);
+}
+
+test "optional numeric range projection rejects only affected paths across a segment" {
+    const a = std.testing.allocator;
+    const mapping: runtime_schema_mod.FieldMapping = .{ .field_type = .numeric, .doc_values = true };
+    const schema: runtime_schema_mod.TableSchema = .{ .exact_fields = &.{
+        .{ .field = "alias.rank", .source_field = "alias.rank", .mapping = mapping },
+        .{ .field = "alias.safe", .source_field = "alias.safe", .mapping = mapping },
+        .{ .field = "details.rank", .source_field = "details.rank", .mapping = mapping },
+        .{ .field = "meta._edges.rank", .source_field = "meta._edges.rank", .mapping = mapping },
+        .{ .field = "other.rank", .source_field = "other.rank", .mapping = mapping },
+        .{ .field = "unused", .source_field = "unused", .mapping = mapping },
+    } };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "one", .value = "{\"alias\":{\"rank\":6,\"safe\":8},\"other\":null,\"meta\":{\"_edges\":{\"rank\":8}}}" },
+        .{ .key = "two", .value = "{\"alias.rank\":9,\"details\":[{\"rank\":7}],\"other\":{\"rank\":10}}" },
+        .{ .key = "three", .value = "{}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    const reader = writer.snapshot().segments[0].reader;
+    try std.testing.expect((try reader.numericRangeCoverage("alias.rank")) == null);
+    try std.testing.expect((try reader.numericRangeCoverage("details.rank")) == null);
+    try std.testing.expect((try reader.numericRangeCoverage("meta._edges.rank")) == null);
+    try std.testing.expectEqual(.populated, (try reader.numericRangeCoverage("alias.safe")).?);
+    try std.testing.expectEqual(.populated, (try reader.numericRangeCoverage("other.rank")).?);
+    try std.testing.expectEqual(.empty, (try reader.numericRangeCoverage("unused")).?);
+}
+
+test "optional numeric range covers unsigned values and uses identical stored semantics" {
+    const a = std.testing.allocator;
+    const mapping: runtime_schema_mod.FieldMapping = .{ .field_type = .numeric, .doc_values = true };
+    const schema: runtime_schema_mod.TableSchema = .{
+        .exact_fields = &.{
+            .{ .field = "active", .source_field = "active", .mapping = .{ .field_type = .boolean, .doc_values = true } },
+            .{ .field = "created", .source_field = "created", .mapping = .{ .field_type = .datetime, .doc_values = true } },
+            .{ .field = "rank", .source_field = "rank", .mapping = mapping },
+        },
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .default_type = "doc",
+    };
+    const bytes = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "wide", .doc_ordinal = 1, .value = "{\"body\":\"beacon rare\",\"rank\":9223372036854775808,\"active\":true,\"created\":\"2024-01-01T00:00:00Z\"}" },
+        .{ .key = "absent", .doc_ordinal = 2, .value = "{\"body\":\"beacon relay\",\"active\":false,\"created\":\"2023-01-01T00:00:00Z\"}" },
+    }, .{}, schema)).?;
+    defer a.free(bytes);
+    var manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer manager.deinit(a);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    writer.attachResourceManager(&manager);
+    try writer.addSegment(bytes);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = "rank", .min = 9e18 } };
+    try std.testing.expect(try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false));
+    const matches = try snapshot.executeFilter(a, .{ .range = .{ .field = "rank", .min_val = 9e18 } });
+    defer a.free(matches);
+    try std.testing.expectEqualSlices(u32, &.{0}, matches);
+    const source = try std.json.parseFromSlice(std.json.Value, a, "{\"numeric_range\":{\"field\":\"rank\",\"min\":9e18}}", .{});
+    defer source.deinit();
+    var predicate = try graph_exec.PreparedPatternFilter.initValue(a, source.value);
+    defer predicate.deinit();
+    try std.testing.expect(try predicate.matchesStored(a, "wide", "{\"rank\":9223372036854775808}"));
+    var standard = try std.json.parseFromSlice(std.json.Value, a, "{\"range\":{\"rank\":{\"gte\":9223372036854775808}}}", .{});
+    defer standard.deinit();
+    var compile_arena = std.heap.ArenaAllocator.init(a);
+    defer compile_arena.deinit();
+    const lowered = try patternFilterValueToSearchQuery(compile_arena.allocator(), standard.value, .{}, schema);
+    try std.testing.expectEqual(@as(u64, 9223372036854775808), lowered.numeric_range.exact_bounds.?.min.?.u64_val);
+    var precise = try graph_exec.PreparedPatternFilter.initValue(a, standard.value);
+    defer precise.deinit();
+    try std.testing.expect(try precise.matchesStored(a, "wide", "{\"rank\":9223372036854775808}"));
+    try std.testing.expect(!try precise.matchesStored(a, "lower", "{\"rank\":9223372036854775807}"));
+    const exact_decimal_json = "{\"range\":{\"rank\":{\"gte\":9007199254740992.5}}}";
+    const decimal_query = try graph_exec.parsePatternJsonLeaky(compile_arena.allocator(), exact_decimal_json);
+    const decimal_lowered = try patternFilterValueToSearchQuery(compile_arena.allocator(), decimal_query, .{}, schema);
+    try std.testing.expect(decimal_lowered.numeric_range.exact_bounds == null);
+    var exact_decimal = try graph_exec.PreparedPatternFilter.init(a, exact_decimal_json);
+    defer exact_decimal.deinit();
+    try std.testing.expect(!try exact_decimal.matchesStored(a, "lower", "{\"rank\":9007199254740992}"));
+    try std.testing.expect(try exact_decimal.matchesStored(a, "equal", "{\"rank\":9007199254740992.5}"));
+    try std.testing.expect(try exact_decimal.matchesStored(a, "higher", "{\"rank\":9007199254740993}"));
+    var above_zero = try graph_exec.PreparedPatternFilter.init(a, "{\"range\":{\"rank\":{\"gt\":0}}}");
+    defer above_zero.deinit();
+    try std.testing.expect(try above_zero.matchesStored(a, "tiny", "{\"rank\":1e-325}"));
+    try std.testing.expect(try above_zero.matchesStored(a, "tiny", "{\"rank\":1e-9223372036854775809}"));
+    const huge_range = try graph_exec.parsePatternJsonLeaky(compile_arena.allocator(), "{\"range\":{\"rank\":{\"gte\":1e400}}}");
+    const huge_lowered = try patternFilterValueToSearchQuery(compile_arena.allocator(), huge_range, .{}, schema);
+    try std.testing.expect(huge_lowered.numeric_range.stored_standard_range != null);
+    try std.testing.expectError(error.UnsupportedQueryRequest, search_mod.searchQueryToFilterArena(compile_arena.allocator(), huge_lowered));
+    var wide_exponent = try graph_exec.PreparedPatternFilter.init(a, "{\"range\":{\"rank\":{\"gte\":1e10000000000000000000000000000000000000000}}}");
+    defer wide_exponent.deinit();
+    try std.testing.expect(try wide_exponent.matchesStored(a, "equal", "{\"rank\":10e9999999999999999999999999999999999999999}"));
+    try std.testing.expect(!try wide_exponent.matchesStored(a, "lower", "{\"rank\":9e9999999999999999999999999999999999999999}"));
+    var fractional_json = try std.json.parseFromSlice(std.json.Value, a, "{\"range\":{\"rank\":{\"gt\":9.5}}}", .{});
+    defer fractional_json.deinit();
+    var fractional = try graph_exec.PreparedPatternFilter.initValue(a, fractional_json.value);
+    defer fractional.deinit();
+    try std.testing.expect(try fractional.matchesStored(a, "wide", "{\"rank\":9223372036854775808}"));
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var frontier: std.AutoHashMapUnmanaged(doc_set.DocOrdinal, []const u8) = .empty;
+    defer frontier.deinit(a);
+    try frontier.put(a, 1, "wide");
+    try frontier.put(a, 2, "absent");
+    var domain = roaring.RoaringBitmap.init(a);
+    defer domain.deinit();
+    try domain.add(1);
+    var input: IndexedPredicateEvaluator.FrontierProbeInput = .{};
+    defer input.deinit(a);
+    var gates: IndexedPredicateEvaluator.AppliedGates = .empty;
+    const evaluator: IndexedPredicateEvaluator = .{
+        .snapshot = snapshot,
+        .analysis = .{},
+        .schema = schema,
+        .executor = .{
+            .ctx = null,
+            .text_index_entry = struct {
+                fn unused(_: ?*anyopaque, _: ?[]const u8) anyerror!?*index_manager_mod.IndexManager.TextIndex {
+                    return null;
+                }
+            }.unused,
+        },
+        .control = .{},
+        .alloc = a,
+        .scratch = scratch.allocator(),
+        .cache_prefix = "",
+        .frontier = frontier,
+        .probe_input = &input,
+        .applied_gates = &gates,
+    };
+    var low_budget = WorkBudget.initWithLimits(.{ .max_retained_state_bytes = 1 });
+    var bounded = evaluator;
+    bounded.budget = &low_budget;
+    var scoped = try bounded.executeIndexedClause(.{ .term = .{ .field = "body", .term = "beacon" } }, &domain, "/first-miss");
+    defer scoped.deinit();
+    try std.testing.expect(input.attempted);
+    try std.testing.expectEqual(@as(usize, 1), input.covered.?.cardinality());
+    try std.testing.expectEqual(@as(usize, 1), scoped.cardinality());
+    try std.testing.expect(scoped.contains(1));
+
+    const primary_universe: search_mod.SearchQuery = .{ .bool_query = .{ .must = &.{
+        .{ .match_all = {} },
+        .{ .bool_query = .{ .should = &.{
+            .{ .match = .{ .field = "body", .text = "rare", .analyzer = &analysis_mod.default_analyzer } },
+            .{ .numeric_range = .{ .field = "unmapped", .min = 0 } },
+        } } },
+    } } };
+    try std.testing.expect((try evaluator.necessaryScope(primary_universe)) == null);
+
+    const nested: search_mod.SearchQuery = .{ .bool_query = .{ .must = &.{
+        .{ .match_all = {} },
+        .{ .bool_query = .{ .must = &.{
+            .{ .match = .{ .field = "body", .text = "rare", .analyzer = &analysis_mod.default_analyzer } },
+            .{ .numeric_range = .{ .field = "unmapped", .min = 0 } },
+        } } },
+    } } };
+    var gated = try evaluator.initialScope(nested);
+    defer gated.deinit();
+    try std.testing.expectEqual(@as(usize, 1), gated.cardinality());
+    try std.testing.expect(gated.contains(1));
+    const misses = snapshot.graph_predicates.misses;
+    try std.testing.expectError(error.UnsupportedQueryRequest, evaluator.execute(nested, &gated, ""));
+    try std.testing.expectEqual(misses, snapshot.graph_predicates.misses);
+
+    var plans: IndexedPredicateEvaluator.Thresholds = .empty;
+    defer evaluator.releaseThresholds(&plans);
+    var threshold_evaluator = evaluator;
+    threshold_evaluator.thresholds = &plans;
+    const partial: search_mod.SearchQuery = .{ .bool_query = .{
+        .min_should = 2,
+        .should = &.{
+            .{ .match = .{ .field = "body", .text = "rare", .analyzer = &analysis_mod.default_analyzer } },
+            .{ .match = .{ .field = "body", .text = "beacon", .analyzer = &analysis_mod.default_analyzer } },
+            .{ .numeric_range = .{ .field = "unmapped", .min = 0 } },
+        },
+    } };
+    var threshold_scope = try threshold_evaluator.initialScope(partial);
+    defer threshold_scope.deinit();
+    try std.testing.expectEqual(@as(usize, 2), threshold_scope.cardinality());
+    threshold_scope.andWith(&domain);
+    const misses_before_threshold = snapshot.graph_predicates.misses;
+    var threshold_matches = try threshold_evaluator.execute(partial, &threshold_scope, "");
+    defer threshold_matches.deinit();
+    try std.testing.expect(threshold_matches.contains(1));
+    try std.testing.expectEqual(misses_before_threshold, snapshot.graph_predicates.misses);
+
+    const rounded = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "rounded", .value = "{\"body\":\"beacon\",\"rank\":18446744073709551617}" },
+    }, .{}, schema)).?;
+    defer a.free(rounded);
+    var rounded_writer = try index_mod.IndexWriter.init(a);
+    defer rounded_writer.deinit();
+    try rounded_writer.addSegment(rounded);
+    try std.testing.expectEqual(segment_mod.NumericRangeCoverage.projected, (try rounded_writer.snapshot().segments[0].reader.numericRangeCoverage("rank")).?);
+    try std.testing.expect(try fractional.matchesStored(a, "rounded", "{\"rank\":18446744073709551617}"));
+    try std.testing.expect(try fractional.matchesStored(a, "extreme", "{\"rank\":1e9223372036854775808}"));
+    try std.testing.expect(!try fractional.matchesStored(a, "extreme", "{\"rank\":-1e9223372036854775808}"));
+
+    const historical = (try mapper_mod.buildTextSegmentFromDocuments(a, &.{
+        .{ .key = "historical", .value = "{\"body\":\"beacon\"}" },
+    }, .{}, schema)).?;
+    defer a.free(historical);
+    try writer.addSegment(historical);
+    try frontier.put(a, 3, "historical");
+    try domain.add(3);
+    var mixed_input: IndexedPredicateEvaluator.FrontierProbeInput = .{};
+    defer mixed_input.deinit(a);
+    bounded.snapshot = writer.snapshot();
+    bounded.budget = null;
+    bounded.frontier = frontier;
+    bounded.probe_input = &mixed_input;
+    var mixed = (try bounded.probeFrontier(.{ .term = .{ .field = "body", .term = "beacon" } }, &domain)).?;
+    defer mixed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), mixed.cardinality());
+    try std.testing.expect(mixed.contains(1) and mixed.contains(3));
+    var mixed_range = (try bounded.probeFrontier(query, &domain)).?;
+    defer mixed_range.deinit();
+    try std.testing.expectEqual(@as(usize, 1), mixed_range.cardinality());
+    try std.testing.expect(mixed_range.contains(1));
+    var phrase_and_wildcard = (try bounded.probeFrontier(.{ .bool_query = .{ .must = &.{
+        .{ .term_phrase = .{ .field = "body", .terms = &.{ "beacon", "rare" } } },
+        .{ .wildcard = .{ .field = "body", .pattern = "bea*" } },
+    } } }, &domain)).?;
+    defer phrase_and_wildcard.deinit();
+    try std.testing.expectEqual(@as(usize, 1), phrase_and_wildcard.cardinality());
+    try std.testing.expect(phrase_and_wildcard.contains(1));
+
+    try std.testing.expectEqual(@as(usize, 2), mixed_input.covered.?.cardinality());
+    try std.testing.expect(mixed_input.scanned_legacy.?.contains(1));
+    try domain.add(2);
+    var later = (try bounded.probeFrontier(.{ .term_phrase = .{ .field = "body", .terms = &.{ "beacon", "relay" } } }, &domain)).?;
+    defer later.deinit();
+    try std.testing.expectEqual(@as(usize, 1), later.cardinality());
+    try std.testing.expect(later.contains(2));
+    try std.testing.expectEqual(@as(usize, 3), mixed_input.covered.?.cardinality());
+
+    const allocation_check = struct {
+        fn run(allocator: Allocator, seg: *const index_mod.SegmentEntry) !void {
+            var scope = roaring.RoaringBitmap.init(allocator);
+            defer scope.deinit();
+            try scope.add(0);
+            try scope.add(1);
+            const phrase_filter: query_mod.Filter = .{ .multi_phrase = .{
+                .field = "body",
+                .term_alternatives = &.{ &.{"beacon"}, &.{"relay"} },
+            } };
+            var rows = try phrase_filter.executeWithinScope(allocator, seg, 0, &scope, .{});
+            defer rows.deinit();
+            try std.testing.expect(rows.contains(1));
+        }
+    };
+    var test_lease = try bounded.snapshot.leaseSegment(0);
+    defer test_lease.deinit();
+    try std.testing.checkAllAllocationFailures(a, allocation_check.run, .{test_lease.entry});
+
+    var scoped_docs = roaring.RoaringBitmap.init(a);
+    defer scoped_docs.deinit();
+    try scoped_docs.add(0);
+    try scoped_docs.add(1);
+    const typed_filters = [_]query_mod.Filter{
+        .{ .bool_field = .{ .field = "active", .value = true } },
+        .{ .date_range = .{ .field = "created", .start_ns = 1_704_067_200_000_000_000 } },
+    };
+    for (typed_filters) |filter| {
+        var scanned = try filter.execute(a, test_lease.entry);
+        defer scanned.deinit();
+        var probed = try filter.executeWithinScope(a, test_lease.entry, 0, &scoped_docs, .{});
+        defer probed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), scanned.cardinality());
+        try std.testing.expectEqual(scanned.cardinality(), probed.cardinality());
+        try std.testing.expect(probed.contains(0));
+    }
+
+    test_lease.deinit();
+    try std.testing.expect(try writer.deleteById("wide"));
+    var live_frontier = try writer.snapshot().graphFrontierDocNumsAlloc(a, frontier, .{});
+    defer live_frontier.deinit();
+    try std.testing.expect(!live_frontier.bitmap.contains(0));
+    try std.testing.expect(live_frontier.bitmap.contains(1));
+
+    try std.testing.expect(try writer.deleteById("absent"));
+    try std.testing.expectEqual(@as(u32, 1), writer.snapshot().filterPhysicalDocCount());
+    var remaining = try writer.snapshot().executeFilterBitmap(a, .{ .match_all = {} });
+    defer remaining.deinit();
+    try std.testing.expectEqual(@as(usize, 1), remaining.cardinality());
+    try std.testing.expect(remaining.contains(2));
+}
+
+test "optional numeric range cold and warm measurement" {
+    if (getenv("ANTFLY_BENCH_OPTIONAL_NUMERIC_RANGE") == null) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const field_count = 32;
+    const row_count = 16_384;
+    const wide_field_count = 1024;
+    var fields: [wide_field_count]runtime_schema_mod.ExactField = undefined;
+    for (&fields, 0..) |*field, i| {
+        const name = try std.fmt.allocPrint(scratch, "field_{d:0>4}", .{i});
+        field.* = .{ .field = name, .source_field = name, .mapping = .{ .field_type = .numeric, .doc_values = true } };
+    }
+    const schema: runtime_schema_mod.TableSchema = .{
+        .default_type = "doc",
+        .exact_fields = fields[0..field_count],
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+    };
+    const docs = try scratch.alloc(mapper_mod.MapperDoc, row_count);
+    for (docs, 0..) |*doc, i| {
+        doc.* = .{
+            .key = try std.fmt.allocPrint(scratch, "row:{d}", .{i}),
+            .value = try std.fmt.allocPrint(scratch, "{{\"{s}\":6}}", .{fields[i % field_count].field}),
+        };
+    }
+    const build_start = platform_time.monotonicNs();
+    const segment = (try mapper_mod.buildTextSegmentFromDocuments(a, docs, .{}, schema)).?;
+    const build_ns = platform_time.monotonicNs() - build_start;
+    defer a.free(segment);
+    var wide_schema = schema;
+    wide_schema.exact_fields = &fields;
+    const wide_start = platform_time.monotonicNs();
+    const wide_segment = (try mapper_mod.buildTextSegmentFromDocuments(a, docs, .{}, wide_schema)).?;
+    const wide_build_ns = platform_time.monotonicNs() - wide_start;
+    a.free(wide_segment);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(segment);
+    const snapshot = writer.snapshot();
+    const query: search_mod.SearchQuery = .{ .numeric_range = .{ .field = fields[0].field, .min = 6, .max = 6, .inclusive_max = true } };
+    const filter = try search_mod.searchQueryToFilterArena(scratch, query);
+    var planning: [11]u64 = undefined;
+    var filtering: [11]u64 = undefined;
+    for (&planning, &filtering) |*plan_ns, *filter_ns| {
+        const start = platform_time.monotonicNs();
+        const native = try searchQueryCanUseSnapshot(snapshot, query, .{}, schema, false);
+        const planned = platform_time.monotonicNs();
+        const matches = try snapshot.executeFilter(a, filter);
+        const finished = platform_time.monotonicNs();
+        defer a.free(matches);
+        try std.testing.expect(native);
+        try std.testing.expectEqual(@as(usize, row_count / field_count), matches.len);
+        plan_ns.* = planned - start;
+        filter_ns.* = finished - planned;
+    }
+    const cold_planning_ns = planning[0];
+    const cold_filtering_ns = filtering[0];
+    std.mem.sort(u64, planning[1..], {}, std.sort.asc(u64));
+    std.mem.sort(u64, filtering[1..], {}, std.sort.asc(u64));
+    std.debug.print("optional numeric range rows={d} fields={d} build_ns={d} wide_fields={d} wide_build_ns={d} cold_planning_ns={d} cold_filtering_ns={d} warm_median_planning_ns={d} warm_median_filtering_ns={d}\n", .{ row_count, field_count, build_ns, wide_field_count, wide_build_ns, cold_planning_ns, cold_filtering_ns, (planning[5] + planning[6]) / 2, (filtering[5] + filtering[6]) / 2 });
 }

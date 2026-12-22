@@ -140,6 +140,14 @@ func TestCorpusResumeTruncatesUncommittedTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Model a preparation resumed much later without a timing-dependent sleep.
+	// Both committed and replayed rows must retain the saved generation time.
+	cfg := testCorpusConfig(t, state)
+	expected = bytes.ReplaceAll(expected, []byte(fmt.Sprintf("\"indexed_at\":%d", cfg.IndexedAt)), []byte("\"indexed_at\":1700000000"))
+	cfg.IndexedAt = 1700000000
+	if err := atomicCorpusJSON(filepath.Join(state, "sources.json"), cfg); err != nil {
+		t.Fatal(err)
+	}
 	inventory, _ := os.ReadFile(filepath.Join(state, "inventory.ndjson"))
 	lines := bytes.SplitAfter(expected, []byte("\n"))
 	firstOffset := len(lines[0]) + len(lines[1])
@@ -162,7 +170,7 @@ func TestCorpusResumeTruncatesUncommittedTail(t *testing.T) {
 func TestCorpusAudioZIPRangeAndSourceSecurity(t *testing.T) {
 	dir := t.TempDir()
 	archive := createTestZip(t, map[string][]byte{"nested/EFTA00000001.wav": []byte("RIFFaudio"), "EFTA00000002.mp4": []byte("video"), "__MACOSX/._noise.pdf": []byte("noise")})
-	cfg := corpusConfig{Key: "test-key", Sources: []corpusSource{{Dataset: "ds11", Path: archive, Zip: true}}}
+	cfg := corpusConfig{Profile: "transcription", Key: "test-key", Sources: []corpusSource{{Dataset: "ds11", Path: archive, Zip: true}}}
 	inventory := filepath.Join(dir, "inventory")
 	if err := discoverCorpus(cfg, inventory); err != nil {
 		t.Fatal(err)
@@ -225,7 +233,7 @@ func TestCorpusExternalSort(t *testing.T) {
 		writeCorpusFixture(t, filepath.Join(source, fmt.Sprintf("EFTA%08d.wav", i)), []byte("audio"))
 	}
 	output := filepath.Join(dir, "out")
-	if err := discoverCorpus(corpusConfig{Sources: []corpusSource{{Dataset: "ds9", Path: source}}}, output); err != nil {
+	if err := discoverCorpus(corpusConfig{Profile: "transcription", Sources: []corpusSource{{Dataset: "ds9", Path: source}}}, output); err != nil {
 		t.Fatal(err)
 	}
 	file, _ := os.Open(output)
@@ -259,7 +267,7 @@ func TestCorpusLoadResumeAfterFailedBatch(t *testing.T) {
 	for i := 1; i <= 2; i++ {
 		writeCorpusFixture(t, filepath.Join(source, fmt.Sprintf("EFTA%08d.wav", i)), []byte("audio"))
 	}
-	if err := corpusPrepareCmd([]string{"--state", state, "--source", "ds9=" + source}); err != nil {
+	if err := corpusPrepareCmd([]string{"--profile", "transcription", "--state", state, "--source", "ds9=" + source}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(state, "records.ndjson"))
@@ -272,7 +280,7 @@ func TestCorpusLoadResumeAfterFailedBatch(t *testing.T) {
 	if err = atomicCorpusJSON(filepath.Join(state, "publication.json"), map[string]any{"sha256": fmt.Sprintf("%x", sha256.Sum256(data)), "records": 2}); err != nil {
 		t.Fatal(err)
 	}
-	indexConfig, err := corpusIndexes(DefaultEmbeddingModel, DefaultAutographModel, DefaultInferenceURL, "", false, false)
+	indexConfig, err := corpusIndexes(DefaultEmbeddingModel, DefaultAutographModel, DefaultInferenceURL, "", false, false, corpusIndexOptions{Profile: "transcription"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +340,7 @@ func TestCorpusLoadResumeAfterFailedBatch(t *testing.T) {
 		io.WriteString(w, `{}`)
 	}))
 	defer server.Close()
-	args := []string{"--state", state, "--url", server.URL, "--batch-size", "1", "--semantic=false"}
+	args := []string{"--state", state, "--url", server.URL, "--inference-url", DefaultInferenceURL, "--batch-size", "1", "--semantic=false"}
 	if err := corpusLoadCmd(append(append([]string{}, args...), "--create-table", "--create-only")); err != nil || !created {
 		t.Fatalf("public table creation contract failed: %v", err)
 	}
@@ -434,7 +442,7 @@ func TestCorpusExtractorModelUsesRegisteredIdentifier(t *testing.T) {
 		if err = json.Unmarshal(raw, &graph); err != nil {
 			t.Fatal(err)
 		}
-		producer := graph["artifact"].(map[string]any)["producer_json"].(map[string]any)
+		producer := graph["artifact"].(map[string]any)["producer"].(map[string]any)
 		if got := producer["config"].(map[string]any)["model"]; got != model {
 			t.Fatalf("model=%v want=%s", got, model)
 		}
@@ -848,4 +856,29 @@ func createTestZip(t *testing.T, files map[string][]byte) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestCorpusReaderBudgetUsesExecutionPolicy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reader.json")
+	if err := os.WriteFile(path, []byte(`{"provider":"antfly","model":"lightonai/LightOnOCR-3-4B:revision","max_tokens":8192}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	indexes, err := corpusIndexes(DefaultEmbeddingModel, DefaultAutographModel, DefaultInferenceURL, path, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asset := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)[0].(map[string]any)
+	if got := asset["execution"].(map[string]any)["max_output_tokens_per_item"]; got != uint32(8192) {
+		t.Fatalf("budget = %v", got)
+	}
+	before := corpusDescription(indexes, 25)
+	asset["execution"].(map[string]any)["max_output_tokens_per_item"] = uint32(16384)
+	if corpusDescription(indexes, 25) != before {
+		t.Fatal("execution-only change invalidated resume identity")
+	}
+	producer := asset["producer"].(map[string]any)
+	reader := producer["config"].(map[string]any)["ocr"].(map[string]any)["reader"].(map[string]any)
+	if _, ok := reader["max_tokens"]; ok {
+		t.Fatal("execution budget leaked into recipe")
+	}
 }

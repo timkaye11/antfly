@@ -451,7 +451,7 @@ fn adjudicationProducer(handle: *h.Handle) !@import("../storage/db/enrichment/as
     if (database.enrichment_runtime) |runtime| if (runtime.config.asset_producer) |producer| return producer;
     handle.query_producer_mutex.lockUncancelable(io);
     defer handle.query_producer_mutex.unlock(io);
-    if (handle.query_producer == null) handle.query_producer = try @import("../asset_producer_runtime.zig").Runtime.createOwned(handle.alloc, io, .{ .antfly_provider = handle.liteAntflyProvider() });
+    if (handle.query_producer == null) handle.query_producer = try @import("../asset_producer_runtime.zig").Runtime.createOwned(handle.alloc, io, .{ .antfly_provider = handle.liteAntflyProvider(), .inference_connections = @import("db.zig").inferenceConnections(handle) });
     return handle.query_producer.?.producer();
 }
 
@@ -536,7 +536,7 @@ pub fn upsertBatch(ptr: *anyopaque, allocator: std.mem.Allocator, entries: []con
     // Publish the canonical merge and decision under the owner/path fence.
     if (handle.maintenance_publication) |publication| return publication.publishPromotions(allocator, entries);
     const admission = if (handle.owned_lite_backend) |backend|
-        if (backend.native_docstore) |store| store.writer_admission else null
+        if (backend.native_docstore) |store| store.writerAdmission() else null
     else
         null;
     // A detached promoter must retain the database fence across the entire
@@ -609,11 +609,12 @@ pub fn runUntilIdle(handle: *h.Handle) !void {
 }
 
 fn drainDatabase(root: *h.Handle, database: *h.db_mod.DB) !void {
-    var arena = std.heap.ArenaAllocator.init(root.alloc);
-    defer arena.deinit();
     // Manual maintenance uses the same one-projection-per-turn pull as the
-    // native owner loop. A drain is explicitly allowed to repeat these turns.
+    // native owner loop. Each turn owns only its temporary inputs; retaining
+    // them across the whole drain scales memory with every historical page.
     for (0..4096) |_| {
+        var arena = std.heap.ArenaAllocator.init(root.alloc);
+        defer arena.deinit();
         if (!try @import("resolver_authority.zig").pullProjection(root, database, arena.allocator())) break;
     } else return error.RunUntilIdleDidNotConverge;
     if (root.lite_connection_context) |connection|
@@ -663,13 +664,15 @@ fn candidateScan(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, prefix
 fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, query: callbacks.CandidateSource.NearestQuery, ctx: *anyopaque, consume: callbacks.CandidateSource.Consume) anyerror!void {
     const handle: *h.Handle = @ptrCast(@alignCast(ptr));
     const db = try tables.get(handle, name);
-    var result = try db.search(a, .{ .index_name = query.index_name, .query = .{ .dense_knn = .{ .vector = query.embedding, .k = @intCast(query.k) } }, .limit = @intCast(query.k), .include_stored = true, .fields = query.fields, .include_all_fields = query.fields.len == 0 });
+    var result = try db.search(a, .{ .index_name = query.index_name, .filter_prefix = query.key_prefix, .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .dense_knn = .{ .vector = query.embedding, .k = @intCast(query.k) } }, .limit = @intCast(query.k), .include_stored = true, .fields = query.fields, .include_all_fields = query.fields.len == 0 });
     defer result.deinit();
     if (query.vector_fields.len == 0) {
         for (result.hits) |hit| if (hit.stored_data) |json| try consume(ctx, hit.id, json);
         return;
     }
-    const dense = db.core.index_manager.denseIndex(query.index_name) orelse return error.IndexNotFound;
+    // Lexical-only hits need the same generated scorer vectors as ANN hits.
+    const vector_index = if (query.lexical) |l| l.vector_index else query.index_name;
+    const dense = db.core.index_manager.denseIndex(vector_index) orelse return error.IndexNotFound;
     var txn = try dense.index.beginReadTxn();
     defer txn.abort();
     const scratch = try a.alloc(f32, query.embedding.len);
@@ -678,7 +681,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
         // Generated vectors live in the index, not in the primary JSON.
         // Scorer-selected candidate fields receive the canonical vector that
         // ANN used, including after a reopen.
-        const vector_id = try db.core.index_manager.lookupDenseVectorId(db.core.store, query.index_name, hit.id) orelse {
+        const vector_id = try db.core.index_manager.lookupDenseVectorId(db.core.store, vector_index, hit.id) orelse {
             // A candidate may disappear between ANN and hydration. Keep the
             // remaining candidates and let missing-value scoring handle it.
             try consume(ctx, hit.id, json);
@@ -693,7 +696,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
         };
         const hydrated = try hydrateCandidate(a, json, query.vector_fields, vector);
         defer if (hydrated) |bytes| a.free(bytes);
-        const revision = if (query.cache_vectors) (try candidateRevisions(ptr, a, name, query.index_name, "")).candidates else null;
+        const revision = if (query.cache_vectors) (try candidateRevisions(ptr, a, name, vector_index, "")).candidates else null;
         if (revision) |epoch| {
             var parsed = try std.json.parseFromSlice(std.json.Value, a, hydrated orelse json, .{});
             defer parsed.deinit();
@@ -702,7 +705,7 @@ fn candidateNearest(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, que
             var refs: std.ArrayList(@import("antfly_resolver").VectorReference) = .empty;
             for (query.vector_fields) |field| if (parsed.value.object.get(field)) |value| {
                 if (value != .array) continue;
-                try refs.append(arena, .{ .field = field, .table = name, .index_name = query.index_name, .key = hit.id, .vector_id = if (original.object.contains(field)) null else vector_id, .index_revision = epoch, .dimensions = value.array.items.len });
+                try refs.append(arena, .{ .field = field, .table = name, .index_name = vector_index, .key = hit.id, .vector_id = if (original.object.contains(field)) null else vector_id, .index_revision = epoch, .dimensions = value.array.items.len });
             };
             const wire = try std.json.Stringify.valueAlloc(arena, refs.items, .{});
             try parsed.value.object.put(arena, "_resolution_vector_refs", try std.json.parseFromSliceLeaky(std.json.Value, arena, wire, .{}));
@@ -788,8 +791,8 @@ test "capi Lite promotion retains writer admission across coordinator and partic
     };
     var admission: Admission = .{ .handle = handle };
     const store = handle.owned_lite_backend.?.native_docstore.?;
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     try handle.db.entity_sink.?.upsertBatch(a, &.{.{ .table = "entities", .key = "person/ada", .doc_json = "{\"canonical_name\":\"Ada\",\"aliases\":[\"Ada\"]}" }});
     try std.testing.expectEqual(@as(usize, 0), admission.depth);
     try std.testing.expectEqual(@as(usize, 1), admission.acquisitions);
@@ -937,7 +940,7 @@ test "capi Lite promotion graph metrics flow through shared concepts in both dir
     const body =
         \\{"graph_metric":{"index":"knowledge","metric":"ppr","metric_freshness":"fresh","seed_nodes":["concept/shared"],"direction":"both","top_k":3}}
     ;
-    try std.testing.expect(api.requestLooksLikePublicQueryJson(body));
+    try std.testing.expect(try api.requestLooksLikePublicQueryJson(std.testing.allocator, body));
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_search_json(handle_id, .fromSlice(body), &response));
     try std.testing.expect(std.mem.indexOf(u8, response.ptr.?[0..response.len], "claim:a") != null);
     api.antfly_buffer_free(&response);
@@ -1054,6 +1057,14 @@ test {
     _ = @import("../storage/db/graph_endpoint_resolutions.zig");
 }
 
+/// Rewrites every threshold spelled `from` in a typed scorer (its condition
+/// strings and decision cutoffs alike) to `to`.
+fn replaceScorerThresholds(a: std.mem.Allocator, scorer: *std.json.Value, from: []const u8, to: []const u8) !void {
+    const encoded = try std.json.Stringify.valueAlloc(a, scorer.*, .{});
+    const replaced = try std.mem.replaceOwned(u8, a, encoded, from, to);
+    scorer.* = try std.json.parseFromSliceLeaky(std.json.Value, a, replaced, .{ .allocate = .alloc_always });
+}
+
 test "capi Lite promotion resolves ANN and explicit aliases through stored entity tables" {
     const api = @import("db.zig");
     const a = std.testing.allocator;
@@ -1091,7 +1102,7 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     try entities.addEnrichment(.{ .name = "entity_names", .kind = .embedding, .field = "canonical_name", .vector_space = "names", .expected_dims = 3 });
     try entities.reconfigureEnrichmentRuntime(.{ .enable_without_producers = true, .dense_embedder = .{ .ptr = &embed_context, .dense_embed_fn = Embedder.embed, .cache_revision_fn = Embedder.revision } });
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ slug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":1,"name_embedding":"mention_names","name_embedding_dims":3,"scorer_json":"{\"comparisons\":[{\"name\":\"embedding\",\"left\":\"name_embedding\",\"right\":\"canonical_embedding\",\"levels\":[{\"when\":\"cosine > 0.9\",\"weight\":8.0},{\"else\":true,\"weight\":-6.0}]}],\"combine\":{\"bias\":-3.0},\"decision\":{\"match\":0.9}}","config_generation":1}]}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ slug _entity.text }}","candidate_search":"ann","candidate_ann_index":"names","candidate_limit":1,"name_embedding":"mention_names","name_embedding_dims":3,"config_generation":1,"scorer":{"comparisons":[{"name":"embedding","left":"name_embedding","right":"canonical_embedding","levels":[{"when":"cosine > 0.9","weight":8.0},{"else":true,"weight":-6.0}]}],"combine":{"bias":-3.0},"decision":{"match":0.9}}}]}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(config)));
     const fake_embedder: @import("../storage/db/enrichment/embedder.zig").DenseEmbedder = .{ .ptr = &embed_context, .dense_embed_fn = Embedder.embed, .cache_revision_fn = Embedder.revision };
@@ -1216,10 +1227,8 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     var updated = try std.json.parseFromSlice(std.json.Value, a, config, .{});
     defer updated.deinit();
     try updated.value.object.put(a, "name", .{ .string = "knowledge_updated" });
-    const scorer_value = updated.value.object.get("resolvers").?.array.items[0].object.getPtr("scorer_json").?;
-    const scorer = try std.mem.replaceOwned(u8, a, scorer_value.string, "0.9", "0.8");
-    defer a.free(scorer);
-    scorer_value.* = .{ .string = scorer };
+    const scorer_value = updated.value.object.getPtr("resolvers").?.array.items[0].object.getPtr("scorer").?;
+    try replaceScorerThresholds(updated.arena.allocator(), scorer_value, "0.9", "0.8");
     const new_config = try std.json.Stringify.valueAlloc(a, updated.value, .{});
     defer a.free(new_config);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(new_config)));
@@ -1300,9 +1309,7 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     reopened_entities.setResolutionEmbedder(fake_embedder);
     const before_reopen_replay = embed_context.mention_calls;
     try updated.value.object.put(a, "name", .{ .string = "knowledge_restored" });
-    const restored_scorer = try std.mem.replaceOwned(u8, a, scorer, "0.8", "0.7");
-    defer a.free(restored_scorer);
-    scorer_value.* = .{ .string = restored_scorer };
+    try replaceScorerThresholds(updated.arena.allocator(), scorer_value, "0.8", "0.7");
     const restored_config = try std.json.Stringify.valueAlloc(a, updated.value, .{});
     defer a.free(restored_config);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(reopened_id, .fromSlice(restored_config)));
@@ -1336,7 +1343,11 @@ test "capi Lite models_dir loads a real extractor for graph enrichment" {
         defer a.free(original);
         const destination = try std.fmt.allocPrint(a, "{s}/{s}", .{ link, file });
         defer a.free(destination);
-        try std.Io.Dir.cwd().hardLink(original, .cwd(), destination, std.testing.io, .{});
+        const cwd = std.Io.Dir.cwd();
+        cwd.hardLink(original, cwd, destination, std.testing.io, .{}) catch |err| switch (err) {
+            error.CrossDevice => try cwd.copyFile(original, cwd, destination, std.testing.io, .{}),
+            else => return err,
+        };
     }
     const path = try std.fmt.allocPrintSentinel(a, "{s}/graph.aflite", .{tmp.path()}, 0);
     defer a.free(path);
@@ -1356,7 +1367,7 @@ test "capi Lite models_dir loads a real extractor for graph enrichment" {
     defer api.antfly_db_close(id);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("entities"), .fromSlice("{}")));
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer_json":{"type":"extractor","config":{"provider":"antfly","model":"explicit-base","schema":{"entities":["company","person","product","location"]}}}},"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}],"edge_types":[{"name":"mentions"}],"metrics":{"ppr":{"kind":"pagerank","enabled":true}}}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer":{"type":"extractor","config":{"provider":"antfly","model":"explicit-base","schema":{"entities":["company","person","product","location"]}}}},"resolvers":[{"name":"concepts","table":"entities","source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}],"edge_types":[{"name":"mentions"}],"metrics":{"ppr":{"kind":"pagerank","enabled":true}}}
     ;
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(config)));
     try std.testing.expectEqual(h.capi.ErrorCode.ok, tables.antfly_db_create_table_json(id, .fromSlice("queries"), .fromSlice("{}")));
@@ -1908,7 +1919,7 @@ fn testNativeTextQueryConcurrentCommit(change_config: bool, adjudication_mode: b
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_create_with_options(path, &options, &writer));
     defer api.antfly_db_close(writer);
     const config =
-        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer_json":{"type":"extractor","config":{"provider":"antfly","model":"test-extractor","schema":{"entities":["company"]}}}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"default","promote":false,"source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}]}
+        \\{"name":"knowledge","type":"graph","source":{"artifact":"kg","format":"extraction_graph","mention_edge_type":"mentions"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"body"},"content_type":"application/json","producer":{"type":"extractor","config":{"provider":"antfly","model":"test-extractor","schema":{"entities":["company"]}}}},"edge_types":[{"name":"mentions"}],"resolvers":[{"name":"concepts","table":"default","promote":false,"source_artifact":"kg","resolution_artifact":"resolved","key_template":"concept/{{ uslug _entity.text }}","config_generation":1}]}
     ;
     const admitted_config = if (adjudication_mode) blk: {
         var arena = std.heap.ArenaAllocator.init(a);

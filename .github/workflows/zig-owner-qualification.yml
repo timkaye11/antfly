@@ -138,6 +138,10 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Prepare verified Zig source dependencies
         uses: ./.ci-dependency-policy/.github/actions/prepare-zig-dependencies
+      - name: Check shared descriptor accounting without libc
+        if: runner.os == 'Linux'
+        working-directory: zig
+        run: zig build storage-fd-admission-link-test -Dtarget=x86_64-linux-none -Dlink-libc=false -Doptimize=debug
       - name: Negative guard and transport receipt tests
         run: |
           python3 -m unittest discover -s zig/tools -p 'test_check_image_owner*.py'
@@ -160,7 +164,7 @@ jobs:
     name: Native owner equivalence / Linux x86_64
     needs: [admission, changes]
     if: needs.changes.outputs.owners == 'true'
-    runs-on: arc-antfly-heavy-runtime
+    runs-on: arc-antfly-heavy
     permissions:
       contents: read
       checks: read
@@ -182,6 +186,22 @@ jobs:
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
           use-cache: false
+      - name: Place compiler caches on the build runner volume
+        run: |
+          set -euo pipefail
+          test -d /mnt/cache
+          cache_root=/mnt/cache/operation-owners
+          mkdir -p "$cache_root/zig-cache" "$cache_root/zig-out"
+          # Keep every tool's worktree-relative cache/output path intact.
+          # The runtime-only runner's 10 GiB writable layer cannot hold these.
+          ln -s "$cache_root/zig-cache" zig/.zig-cache
+          ln -s "$cache_root/zig-out" zig/zig-out
+          # setup-zig overwrites the job cache environment. Restore this policy
+          # after that action, including for scripts that inherit these values.
+          {
+            echo "ZIG_LOCAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache"
+            echo "ZIG_GLOBAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache/global"
+          } >> "$GITHUB_ENV"
       - name: Verify the actual ARC native memory profile
         working-directory: zig
         run: |
@@ -200,7 +220,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Prepare verified Zig source dependencies
         uses: ./.ci-dependency-policy/.github/actions/prepare-zig-dependencies
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: ${{ steps.toolchain.outputs.go_version }}
           cache: false
@@ -258,7 +278,7 @@ jobs:
     name: Native media cache matrix / Linux x86_64
     needs: [admission, changes]
     if: needs.changes.outputs.owners == 'true' && (github.event_name == 'schedule' || inputs.cache_matrices)
-    runs-on: arc-antfly-heavy-runtime
+    runs-on: arc-antfly-heavy
     permissions:
       contents: read
       checks: read
@@ -280,6 +300,22 @@ jobs:
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
           use-cache: false
+      - name: Place compiler caches on the build runner volume
+        run: |
+          set -euo pipefail
+          test -d /mnt/cache
+          cache_root=/mnt/cache/operation-owners
+          mkdir -p "$cache_root/zig-cache" "$cache_root/zig-out"
+          # Keep every tool's worktree-relative cache/output path intact.
+          # The runtime-only runner's 10 GiB writable layer cannot hold these.
+          ln -s "$cache_root/zig-cache" zig/.zig-cache
+          ln -s "$cache_root/zig-out" zig/zig-out
+          # setup-zig overwrites the job cache environment. Restore this policy
+          # after that action, including for scripts that inherit these values.
+          {
+            echo "ZIG_LOCAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache"
+            echo "ZIG_GLOBAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache/global"
+          } >> "$GITHUB_ENV"
       - name: Verify the actual ARC native memory profile
         working-directory: zig
         run: |
@@ -315,18 +351,22 @@ jobs:
   linux-production-ownership:
     needs: [admission, changes]
     if: needs.changes.outputs.owners == 'true'
-    name: Production archive ownership / native Linux x86_64
-    # Reuse the established 24 GiB pod/20 GiB compiler profile. Hosted Linux
-    # cannot admit the existing 20 GiB storage reservation; never override it.
-    runs-on: arc-antfly-heavy-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: ${{ fromJSON((github.event_name == 'schedule' || inputs.cache_matrices) && '["archive","sessions","capture","publication"]' || '["archive"]') }}
+    name: ${{ matrix.profile == 'archive' && 'Production archive ownership' || format('Read session cache / {0}', matrix.profile) }} / native Linux x86_64
+    # The unstripped shared-lake API determines the serial archive budget.
+    runs-on: arc-antfly-heavy
     permissions:
       contents: read
       checks: read
       pull-requests: read
       id-token: write
-    timeout-minutes: 150
+    timeout-minutes: ${{ matrix.profile == 'archive' && 150 || 240 }}
     env:
-      ANTFLY_ZIG_MAX_RSS: '21474836480'
+      ANTFLY_ZIG_MAX_RSS: '20401094656'
+      OWNER_PROFILE: ${{ matrix.profile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -340,6 +380,22 @@ jobs:
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
           use-cache: false
+      - name: Place compiler caches on the build runner volume
+        run: |
+          set -euo pipefail
+          test -d /mnt/cache
+          cache_root="/mnt/cache/operation-owners/$OWNER_PROFILE"
+          mkdir -p "$cache_root/zig-cache" "$cache_root/zig-out"
+          # Keep every tool's worktree-relative cache/output path intact.
+          # The runtime-only runner's 10 GiB writable layer cannot hold these.
+          ln -s "$cache_root/zig-cache" zig/.zig-cache
+          ln -s "$cache_root/zig-out" zig/zig-out
+          # setup-zig overwrites the job cache environment. Restore this policy
+          # after that action, including for scripts that inherit these values.
+          {
+            echo "ZIG_LOCAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache"
+            echo "ZIG_GLOBAL_CACHE_DIR=$GITHUB_WORKSPACE/zig/.zig-cache/global"
+          } >> "$GITHUB_ENV"
       - name: Verify the actual ARC native memory profile
         working-directory: zig
         run: |
@@ -359,6 +415,7 @@ jobs:
       - name: Prepare verified Zig source dependencies
         uses: ./.ci-dependency-policy/.github/actions/prepare-zig-dependencies
       - name: Build and guard actual unstripped production archives
+        if: matrix.profile == 'archive'
         working-directory: zig
         run: |
           set -euo pipefail
@@ -368,19 +425,28 @@ jobs:
           python3 tools/run_bounded_zig_build.py -- build antfly runtime-archives capi capi-smoke opaque-read-session-test -Dshared-image-operations=true -Dshared-lake-execution=true -Doptimize=debug -Dstrip=false -Dcpu=baseline -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee ../.benchmark-results/production-owners/build.log
           python3 tools/check_owner_archive_symbols.py --report ../.benchmark-results/production-owners/symbols.json
       - name: Production lake owner/client/contract cache matrix
-        if: github.event_name == 'schedule' || inputs.cache_matrices
+        if: matrix.profile == 'archive' && (github.event_name == 'schedule' || inputs.cache_matrices)
         working-directory: zig
         run: |
           python3 tools/check_lake_execution_cache.py --report ../.benchmark-results/production-owners/lake-cache.json --timeout 1800
           python3 tools/check_public_mutation_cache.py --report ../.benchmark-results/production-owners/public-mutation-cache.json
-          python3 tools/check_read_session_owner_cache.py --report ../.benchmark-results/production-owners/read-session-cache.json
-          python3 tools/check_read_session_owner_cache.py --profile capture --report ../.benchmark-results/production-owners/statement-capture-cache.json
-          python3 tools/check_read_session_owner_cache.py --profile publication --strip --report ../.benchmark-results/production-owners/publication-lease-cache.json
+      - name: Verify read session cache ownership
+        if: matrix.profile != 'archive'
+        working-directory: zig
+        run: |
+          set -euo pipefail
+          flags=()
+          case "$OWNER_PROFILE" in
+            sessions) report=read-session-cache ;;
+            capture) report=statement-capture-cache ;;
+            publication) report=publication-lease-cache; flags+=(--strip) ;;
+          esac
+          python3 tools/check_read_session_owner_cache.py --profile "$OWNER_PROFILE" "${flags[@]}" --report "../.benchmark-results/production-owners/$report.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           retention-days: 14
-          name: production-operation-owners-linux-x86_64
+          name: ${{ matrix.profile == 'archive' && 'production-operation-owners-linux-x86_64' || format('production-operation-owners-linux-x86_64-{0}', matrix.profile) }}
           path: .benchmark-results/production-owners/
 
   macos-production-cache:

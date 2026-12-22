@@ -20,8 +20,13 @@ pub const physical_db = @import("antfly_local_sources").storage_db_db;
 pub const selected_db = @import("antfly_local_sources").storage_db_mod;
 pub const table_reads = @import("api/table_reads.zig");
 pub const table_writes = @import("api/table_writes.zig");
+/// The storage owner's C ABI, for implementation tests of physical owners.
+pub const server_owner = @import("capi/server_owner.zig");
 pub const local_query = @import("antfly_local_sources").storage_local_query;
 pub const local_write = @import("antfly_local_sources").storage_local_write;
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+pub const storage_engine = @import("antfly_local_sources").storage_engine;
+pub const storage_test_provider = if (@import("builtin").is_test) @import("capi/server_owner.zig") else struct {};

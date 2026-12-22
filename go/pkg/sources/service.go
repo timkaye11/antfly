@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/antflydb/antfly/go/pkg/sources/management"
 	"github.com/gofrs/flock"
 	"io"
 	"log/slog"
@@ -40,6 +41,9 @@ import (
 // Service is a single-operator source companion. Deploy one per credential trust
 // boundary. It reuses Runner and exposes scoped media capabilities to Antfly.
 type Service struct {
+	hybridView                HybridView
+	liveTargets               func(context.Context) ([]SearchTarget, error)
+	knowledgeAudience         string
 	ctx                       context.Context
 	stop                      context.CancelFunc
 	clients                   providerClients
@@ -59,9 +63,18 @@ type Service struct {
 	fetchSlots                chan struct{}
 }
 
+// HybridView returns a live view and a stable identity mapping for a
+// published stream. A nil mapping leaves the stream indexed only.
+type HybridView func(context.Context, management.RankedSource) (SearchTarget, func(string, management.RankedHit) string, error)
+
 type ServiceOptions struct {
-	Profile  Profile
-	StateDir string
+	HybridView HybridView
+	// LiveTargets supplies authorized request-bound providers for this single-admin runtime.
+	LiveTargets func(context.Context) ([]SearchTarget, error)
+	// KnowledgeAudience enables only deployments isolated to one audience across all native data and APIs.
+	KnowledgeAudience string
+	Profile           Profile
+	StateDir          string
 	// PublicURL is a stable address reachable by Antfly, including after restart.
 	PublicURL  string
 	AdminToken string
@@ -94,7 +107,7 @@ func NewService(o ServiceOptions) (*Service, error) {
 	if err := ValidateEndpoint(o.PublicURL); err != nil {
 		return nil, err
 	}
-	s := &Service{profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
+	s := &Service{hybridView: o.HybridView, liveTargets: o.LiveTargets, knowledgeAudience: o.KnowledgeAudience, profile: cloneProfile(o.Profile), directory: o.StateDir, baseURL: strings.TrimRight(o.PublicURL, "/"), token: o.AdminToken, mediaKey: bytes.Clone(o.MediaKey), factory: o.Factory, fetchSlots: make(chan struct{}, 4)}
 	s.ctx, s.stop = context.WithCancel(context.Background())
 	if s.factory == nil {
 		s.factory = CredentialFactory(s.resolveSecret)
@@ -190,7 +203,7 @@ func (s *Service) validateProfile(p Profile) error {
 			p.Connections[source.Connection] = Connection{}
 		}
 	}
-	r := Runner{Profile: p, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), MediaReference: s.pinMedia}
+	r := Runner{KnowledgeAudience: s.knowledgeAudience, Profile: p, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), MediaReference: s.pinMedia}
 	if err := r.validate(); err != nil {
 		return err
 	}
@@ -230,6 +243,7 @@ func serviceDecode(w http.ResponseWriter, r *http.Request, value any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
+	d.UseNumber()
 	if err := d.Decode(value); err != nil {
 		return err
 	}
@@ -252,7 +266,7 @@ func validConnectionName(name string) bool {
 func cloneProfile(p Profile) Profile {
 	b, _ := json.Marshal(p)
 	var out Profile
-	_ = json.Unmarshal(b, &out)
+	_ = decodeJSONExact(b, &out)
 	return out
 }
 
@@ -295,7 +309,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var candidate Source
 			if json.Unmarshal(raw, &candidate) == nil && canonicalID(candidate.ID) {
 				var state runState
-				err := loadJSON(filepath.Join(s.runnerPath(), candidate.ID+".json"), &state, 256<<20)
+				err := loadRootJSON(s.runnerPath(), candidate.ID+".json", &state, 256<<20)
 				if err != nil && !errors.Is(err, os.ErrNotExist) {
 					serviceError(w, 500, "state_read_failed")
 					return
@@ -635,6 +649,9 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				existing := next.Sources[index]
+				if source.Knowledge == nil {
+					source.Knowledge = existing.Knowledge
+				}
 				if source.Processing == nil {
 					source.Processing = existing.Processing
 				}
@@ -699,7 +716,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				var state runState
-				if err := loadJSON(filepath.Join(s.runnerPath(), id+".json"), &state, 256<<20); err != nil {
+				if err := loadRootJSON(s.runnerPath(), id+".json", &state, 256<<20); err != nil {
 					if errors.Is(err, os.ErrNotExist) {
 						serviceError(w, 404, "source_not_found")
 					} else {
@@ -860,7 +877,7 @@ func (s *Service) run(ctx context.Context, profile Profile, restart, purgeOnly b
 		}
 		return ref, err
 	}
-	runner := Runner{SourceID: sourceID, mediaReferenceAuthorizes: true, Profile: profile, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), Factory: s.providerConnector, Restart: restart, MediaReference: resolver, MediaInventory: s.publishMediaAuthority}
+	runner := Runner{KnowledgeAudience: s.knowledgeAudience, SourceID: sourceID, mediaReferenceAuthorizes: true, Profile: profile, StateDir: s.runnerPath(), CatalogPath: filepath.Join(s.runnerPath(), "catalog.json"), Factory: s.providerConnector, Restart: restart, MediaReference: resolver, MediaInventory: s.publishMediaAuthority}
 	purged := []string{}
 	err := runner.withStateLock(ctx, func() error {
 		before, err := s.readPurges()
@@ -926,7 +943,7 @@ func (s *Service) run(ctx context.Context, profile Profile, restart, purgeOnly b
 	if err != nil {
 		s.job.State, s.job.Code = "failed", "sync_failed"
 		s.job.Failure = describeSyncFailure(err)
-		slog.Error("source sync failed", "job_id", s.job.ID, "source_id", s.job.Failure.SourceID, "phase", s.job.Failure.Phase, "code", s.job.Failure.Code, "retryable", s.job.Failure.Retryable)
+		slog.Error("source sync failed", "job_id", s.job.ID, "source_id", s.job.Failure.SourceID, "phase", s.job.Failure.Phase, "code", s.job.Failure.Code, "retryable", s.job.Failure.Retryable, "restart_required", s.job.Failure.RestartRequired)
 		if errors.Is(err, context.Canceled) {
 			s.job.State, s.job.Code = "cancelled", "cancelled"
 		}

@@ -15,14 +15,99 @@
 
 """Resolver curation admission, owner progress, and namespace routes over HTTP."""
 
+import time
 from urllib.parse import quote
 from uuid import uuid4
 
 import pytest
-
+import requests
 
 # Server ownership is dynamic/direct, outside static fixture inference.
 pytestmark = pytest.mark.e2e_resource("antfly_process")
+
+
+def _entity_progress(api, table, key):
+    """Observe each consumer through the bounded, revision-fenced public API."""
+    initial_path = f"/tables/{table}/entities/{quote(key, safe='')}/progress?limit=1"
+    path = initial_path
+    deadline = time.monotonic() + 10.0
+    results = []
+    seen = set()
+    while True:
+        try:
+            page = api.get(path)
+        except requests.HTTPError as error:
+            response = error.response
+            if response is None or response.status_code != 409:
+                raise
+            try:
+                detail = response.json()
+            except ValueError:
+                raise error
+            remaining = deadline - time.monotonic()
+            if (
+                not isinstance(detail, dict)
+                or detail.get("error") != "CatalogGenerationChanged"
+                or detail.get("retryable") is not True
+                or remaining <= 0
+            ):
+                raise
+            # A changed revision invalidates the entire paginated snapshot.
+            # Never combine earlier pages with the next generation's results.
+            results.clear()
+            seen.clear()
+            path = initial_path
+            time.sleep(min(0.05, remaining))
+            if time.monotonic() >= deadline:
+                raise
+            continue
+        assert len(page["results"]) <= 1, page
+        for row in page["results"]:
+            identity = (row["source_table"], row["resolver"], row["key_template"])
+            assert identity not in seen, page
+            seen.add(identity)
+            results.append(row)
+        cursor = page.get("next_cursor")
+        assert page["complete"] == (cursor is None), page
+        if cursor is None:
+            return results
+        path = path.partition("&cursor=")[0] + "&cursor=" + quote(cursor, safe="")
+
+
+def test_entity_progress_discards_partial_snapshot_on_catalog_change(monkeypatch):
+    before = {"source_table": "notes", "resolver": "concepts", "key_template": "a"}
+    after = {**before, "applied": True}
+    neighbor = {**after, "key_template": "b"}
+    response = requests.Response()
+    response.status_code = 409
+    response._content = b'{"error":"CatalogGenerationChanged","retryable":true}'
+    conflict = requests.HTTPError(response=response)
+    pages = iter(
+        [
+            {"results": [before], "next_cursor": "old", "complete": False},
+            conflict,
+            {"results": [after], "next_cursor": "new", "complete": False},
+            {"results": [neighbor], "complete": True},
+        ]
+    )
+
+    class Api:
+        def __init__(self):
+            self.paths = []
+
+        def get(self, path):
+            self.paths.append(path)
+            page = next(pages)
+            if isinstance(page, Exception):
+                raise page
+            return page
+
+    api = Api()
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    assert _entity_progress(api, "entities", "concept/a") == [after, neighbor]
+    assert api.paths[0] == api.paths[2]
+    assert api.paths[1] == api.paths[0] + "&cursor=old"
+    assert api.paths[3] == api.paths[0] + "&cursor=new"
 
 
 def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
@@ -88,8 +173,13 @@ def test_entity_curation_namespace_wait_and_resolver_routes(stateful_api):
     # Destination-owned policy is metadata, never an index or public config.
     assert "_resolver_namespaces" not in str(api.get_table(destination))
     assert "_resolver_namespaces" not in str(api.get(f"/tables/{destination}/indexes"))
-    assert len(merged["results"]) == 2
-    assert all(row["accepted"] and row["revision"] == 1 for row in merged["results"])
+    # Admission reports namespaces once; source observations are paginated.
+    assert merged["results"] == [], merged
+    assert len(merged["namespaces"]) == 1, merged
+    assert merged["namespaces"][0]["revision"] == 1, merged
+    progress = _entity_progress(api, destination, "concept/alpha")
+    assert len(progress) == 2, progress
+    assert all(row["applied"] and row["revision"] == 1 for row in progress), progress
     mention = {"text": "Alpha", "label": "concept"}
     for source in sources:
         rendered = api.post(f"/tables/{source}/resolvers/concepts:render", mention)
@@ -438,9 +528,15 @@ def test_entity_merge_adopts_matching_local_policy(request, monkeypatch, raft, p
     entity = f"/tables/{destination}/entities/{quote('concept/a', safe='')}:merge"
     merged = api.post(entity, {"into": "concept/b", "wait": wait})
     assert merged["changed"] and merged["applied"], merged
-    assert all(row["accepted"] for row in merged["results"]), merged
-    revision = merged["results"][0]["revision"]
+    assert merged["results"] == [], merged
+    assert len(merged["namespaces"]) == 1, merged
+    revision = merged["namespaces"][0]["revision"]
     assert revision == (1 if policy == "inline" else 2), merged
+    progress = _entity_progress(api, destination, "concept/a")
+    assert len(progress) == 2, progress
+    assert all(row["applied"] and row["revision"] == revision for row in progress), (
+        progress
+    )
     for source_name in (first, second):
         rendered = api.post(
             f"/tables/{source_name}/resolvers/concepts:render",
@@ -559,7 +655,7 @@ def test_runtime_entity_curation_preserves_future_promotion(
     )
 
     # Table qualification is accepted by server and embedded traversal. A bare
-    # incoming key on a resolver graph must not silently select the source table.
+    # incoming key always names the source table, even for a foreign resolver.
     def traversal(start, deduplicate=True):
         return api._request(
             "POST",
@@ -584,13 +680,12 @@ def test_runtime_entity_curation_preserves_future_promotion(
     seed = "concept/canonical" if action == "merge" else "concept/healthy_0"
     for start in ({"keys": [seed]}, {"identities": [{"key": seed}]}):
         bare = traversal(start)
-        assert bare.status_code == 422, bare.text
-        assert bare.json()["reason"] == "qualified_start_identity_required", bare.text
+        assert bare.ok, bare.text
+        assert not bare.json()["responses"][0]["graph_results"]["incoming"]["nodes"]
     qualified = {"identities": [{"table": destination, "key": seed}]}
     # A valid incoming query must not be blamed for a later query's rejection
     # when the error crosses an independently compiled archive.
     for invalid_params, reason in (
-        ({"start": {"keys": [seed]}}, "qualified_start_identity_required"),
         (
             {"start": qualified, "deduplicate_nodes": False},
             "deduplicate_nodes_must_be_true",
@@ -632,16 +727,32 @@ def test_runtime_entity_curation_preserves_future_promotion(
 
     expected_nodes = {"note-0", "note-1"} if action == "merge" else {"note-0"}
 
+    last_graph = None
+
     def graph_published():
+        nonlocal last_graph
         # Entity promotion and graph publication are independent consumers.
         # A write-level acknowledgement plus promoted rows does not fence graph
         # visibility, particularly with independently applied Raft publications.
         reached = traversal(qualified)
         assert reached.ok, reached.text
-        nodes = reached.json()["responses"][0]["graph_results"]["incoming"]["nodes"]
+        last_graph = reached.json()
+        nodes = last_graph["responses"][0]["graph_results"]["incoming"]["nodes"]
+        for node in nodes:
+            assert node["path"][0]["table"] == destination
         return nodes if {node["key"] for node in nodes} == expected_nodes else None
 
-    assert wait_until(graph_published, timeout_s=30), api.debug_logs()[-16000:]
+    assert wait_until(graph_published, timeout_s=30), (
+        json.dumps(
+            {
+                "last_query": last_graph,
+                "index": api.get(f"/tables/{source}/indexes/knowledge"),
+            },
+            sort_keys=True,
+        )
+        + "\n"
+        + api.debug_logs()[-16000:]
+    )
     multiple_seeds = {"identities": list(qualified["identities"])}
     expected_paths = [(seed, "note-0")]
     if action == "merge":
@@ -689,8 +800,114 @@ def test_runtime_entity_curation_preserves_future_promotion(
 
     def graph_complete():
         status = api.get(f"/tables/{source}/indexes/knowledge")["status"]
-        return status["readiness"]["complete"]
+        return status["milestones"]["complete"]["reached"]
 
     assert wait_until(graph_complete, timeout_s=30), api.get(
         f"/tables/{source}/indexes/knowledge"
     )
+
+
+def test_retired_resolver_requires_explicit_namespace_migration(stateful_api):
+    api = stateful_api
+    suffix = uuid4().hex[:8]
+    destination = f"namespace_entities_{suffix}"
+    source = f"namespace_docs_{suffix}"
+    api.create_table(destination)
+    resolver = {
+        "name": "entities",
+        "table": destination,
+        "source_artifact": "kg",
+        "resolution_artifact": "resolved",
+        "key_template": "entity/{{ slug _entity.text }}",
+    }
+    graph = {
+        "type": "graph",
+        "artifact": {
+            "name": "kg",
+            "kind": "asset",
+            "source": {"type": "field", "value": "kg"},
+            "content_type": "application/json",
+        },
+        "source": {
+            "artifact": "kg",
+            "format": "extraction_relation",
+            "path": "$.relations[*]",
+            "mention_edge_type": "mentions",
+        },
+        "edge_types": [{"name": "mentions"}, {"name": "uses"}],
+        "resolvers": [resolver],
+    }
+    api.create_table(source, indexes={"knowledge": graph})
+    path = f"/tables/{source}/indexes/knowledge"
+    extraction = {
+        "entities": [
+            {"label": "company", "text": "Juniper", "score": 0.9},
+            {"label": "product", "text": "Ledger", "score": 0.9},
+        ],
+        "relations": [
+            {
+                "type": "uses",
+                "source": {"entity_index": 0},
+                "target": {"entity_index": 1},
+                "score": 0.9,
+            }
+        ],
+    }
+    api.post(f"/tables/{source}/batch", {"inserts": {"note": {"kg": extraction}}})
+
+    def wait_for_graph(prefix):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            status = api.get(path)["status"]
+            if status["total_edges"] == 3 and not status["rebuilding"]:
+                traversal = {
+                    "index": "knowledge",
+                    "traverse": {
+                        "start": {"keys": ["note"]},
+                        "direction": "out",
+                        "max_depth": 1,
+                    },
+                }
+                result = api.post(
+                    f"/tables/{source}/query",
+                    {"limit": 0, "graph_queries": {"n": traversal}},
+                )
+                nodes = result["responses"][0]["graph_results"]["n"]["nodes"]
+                if prefix + "/juniper" in {node["key"] for node in nodes}:
+                    return
+            time.sleep(0.25)
+        pytest.fail(f"Graph did not converge for {prefix}: {status}")
+
+    wait_for_graph("entity")
+    api._request("DELETE", path).raise_for_status()
+    resolver["key_template"] = "{{ lower _entity.label }}/{{ slug _entity.text }}"
+    conflict = api._request("POST", path, graph)
+    assert conflict.status_code == 409, conflict.text
+    assert conflict.json()["error"] == "resolver_namespace_conflict"
+    assert {"name": "entities"} in conflict.json()["resolvers"]
+    assert ":namespace" in conflict.json()["message"]
+    migration = api.post(
+        f"/tables/{source}/resolvers/entities:namespace",
+        {
+            "table": destination,
+            "key_template": resolver["key_template"],
+            "reset_merges": True,
+        },
+    )
+    assert migration["changed"]
+    assert api._request("POST", path, graph).status_code == 201
+    wait_for_graph("company")
+
+    artifact = f"/tables/{source}/documents/note/artifacts/resolved"
+    records = api.get(artifact)["resolution"]["entities"]
+    assert {item["doc_ref"]["key"] for item in records} == {
+        "company/juniper",
+        "product/ledger",
+    }
+    assert all("decision" in item and "confidence" in item for item in records)
+    raw = api.get(artifact + "?detail=raw")
+    assert raw["resolution"]["entities"] == records
+    response = api._request(
+        "POST", f"/tables/{source}/artifacts/resolved/reprocess", {"limit": 10}
+    )
+    assert response.status_code == 202, response.text

@@ -11,6 +11,7 @@ from ..models.dense_index_algorithm import DenseIndexAlgorithm
 from ..models.derived_coverage_policy import DerivedCoveragePolicy
 from ..models.distance_metric import DistanceMetric
 from ..models.index_publication_policy import IndexPublicationPolicy
+from ..models.lake_bulk_build_algorithm import LakeBulkBuildAlgorithm
 from ..models.quantization_refine import QuantizationRefine
 from ..types import UNSET, Unset
 
@@ -56,20 +57,18 @@ class CreateEmbeddingsIndexRequest:
             writer, not proof of the generating model.
         sparse (bool | Unset): When true, creates a sparse (SPLADE) inverted index. When false (default), creates a
             dense HBC vector index. Default: False.
+        lake_bulk_build (LakeBulkBuildAlgorithm | Unset): Offline clustering algorithm for fresh native Parquet lake HBC
+            indexes.
+        lake_bulk_build_max_input_bytes (int | Unset): Total vector and identity bytes admitted for a fresh offline lake
+            build, with a server default of 512 MiB. Requires lake_bulk_build. Raise this limit for larger corpora. Live
+            builder allocations remain capped at 256 MiB. Generation output is capped at twice this input allowance.
         dimension (int | Unset): Vector dimension for dense indexes. Required for external dense indexes. Can be omitted
             for managed dense indexes when an embedder is configured (auto-detected via probe). Ignored for sparse indexes.
         field (str | Unset): Field to extract embeddings from (managed indexes only; not allowed when external=true)
         sources (list[ArtifactIndexSource] | Unset): Embedding artifact streams indexed together. Each artifact record
             is an independent vector member identified by (artifact name, source key). All sources must use the same dense
-            vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or
-            source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless
-            deployments.
-        embedding_name (str | Unset): Released v0.2 single-source alternative request form. Mutually exclusive with
-            sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving
-            these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-        source_artifact_name (str | Unset): Deprecated v0.2 descriptive field. When supplied for compatibility,
-            embedding_name is required and this value must exactly match the source_artifact_name on the authoritative
-            embedding enrichment. New clients should declare the relationship only on that enrichment.
+            vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires
+            index_capabilities.artifact_sources=true and is rejected by serverless deployments.
         template (str | Unset): Handlebars template for generating prompts (managed indexes only; not allowed when
             external=true). See https://handlebarsjs.com/guide/ for more information. Example: Hello, {{#if (eq Name
             "John")}}Johnathan{{else}}{{Name}}{{/if}}! You are {{Age}} years old..
@@ -85,7 +84,8 @@ class CreateEmbeddingsIndexRequest:
         mem_only (bool | Unset): Whether to use in-memory only storage (dense only)
         quantization_bits (int | Unset): RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index
             is created.
-            HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore
+            HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to
+            rescore
             candidates, which improves recall and reduces exact reranking at the cost of index size
             (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation
             of vectors.
@@ -121,11 +121,11 @@ class CreateEmbeddingsIndexRequest:
     external: bool | Unset = False
     external_vector_space: str | Unset = UNSET
     sparse: bool | Unset = False
+    lake_bulk_build: LakeBulkBuildAlgorithm | Unset = UNSET
+    lake_bulk_build_max_input_bytes: int | Unset = UNSET
     dimension: int | Unset = UNSET
     field: str | Unset = UNSET
     sources: list[ArtifactIndexSource] | Unset = UNSET
-    embedding_name: str | Unset = UNSET
-    source_artifact_name: str | Unset = UNSET
     template: str | Unset = UNSET
     distance_metric: DistanceMetric | Unset = UNSET
     algorithm: DenseIndexAlgorithm | Unset = UNSET
@@ -189,6 +189,12 @@ class CreateEmbeddingsIndexRequest:
 
         sparse = self.sparse
 
+        lake_bulk_build: str | Unset = UNSET
+        if not isinstance(self.lake_bulk_build, Unset):
+            lake_bulk_build = self.lake_bulk_build.value
+
+        lake_bulk_build_max_input_bytes = self.lake_bulk_build_max_input_bytes
+
         dimension = self.dimension
 
         field = self.field
@@ -199,10 +205,6 @@ class CreateEmbeddingsIndexRequest:
             for sources_item_data in self.sources:
                 sources_item = sources_item_data.to_dict()
                 sources.append(sources_item)
-
-        embedding_name = self.embedding_name
-
-        source_artifact_name = self.source_artifact_name
 
         template = self.template
 
@@ -285,16 +287,16 @@ class CreateEmbeddingsIndexRequest:
             field_dict["external_vector_space"] = external_vector_space
         if sparse is not UNSET:
             field_dict["sparse"] = sparse
+        if lake_bulk_build is not UNSET:
+            field_dict["lake_bulk_build"] = lake_bulk_build
+        if lake_bulk_build_max_input_bytes is not UNSET:
+            field_dict["lake_bulk_build_max_input_bytes"] = lake_bulk_build_max_input_bytes
         if dimension is not UNSET:
             field_dict["dimension"] = dimension
         if field is not UNSET:
             field_dict["field"] = field
         if sources is not UNSET:
             field_dict["sources"] = sources
-        if embedding_name is not UNSET:
-            field_dict["embedding_name"] = embedding_name
-        if source_artifact_name is not UNSET:
-            field_dict["source_artifact_name"] = source_artifact_name
         if template is not UNSET:
             field_dict["template"] = template
         if distance_metric is not UNSET:
@@ -377,6 +379,15 @@ class CreateEmbeddingsIndexRequest:
 
         sparse = d.pop("sparse", UNSET)
 
+        _lake_bulk_build = d.pop("lake_bulk_build", UNSET)
+        lake_bulk_build: LakeBulkBuildAlgorithm | Unset
+        if isinstance(_lake_bulk_build, Unset):
+            lake_bulk_build = UNSET
+        else:
+            lake_bulk_build = LakeBulkBuildAlgorithm(_lake_bulk_build)
+
+        lake_bulk_build_max_input_bytes = d.pop("lake_bulk_build_max_input_bytes", UNSET)
+
         dimension = d.pop("dimension", UNSET)
 
         field = d.pop("field", UNSET)
@@ -389,10 +400,6 @@ class CreateEmbeddingsIndexRequest:
                 sources_item = ArtifactIndexSource.from_dict(sources_item_data)
 
                 sources.append(sources_item)
-
-        embedding_name = d.pop("embedding_name", UNSET)
-
-        source_artifact_name = d.pop("source_artifact_name", UNSET)
 
         template = d.pop("template", UNSET)
 
@@ -546,11 +553,11 @@ class CreateEmbeddingsIndexRequest:
             external=external,
             external_vector_space=external_vector_space,
             sparse=sparse,
+            lake_bulk_build=lake_bulk_build,
+            lake_bulk_build_max_input_bytes=lake_bulk_build_max_input_bytes,
             dimension=dimension,
             field=field,
             sources=sources,
-            embedding_name=embedding_name,
-            source_artifact_name=source_artifact_name,
             template=template,
             distance_metric=distance_metric,
             algorithm=algorithm,

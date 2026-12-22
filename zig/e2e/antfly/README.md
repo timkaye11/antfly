@@ -17,6 +17,12 @@ Use product-area names for test files. Do not use migration labels like `*_parit
   - serverless admin authentication and concurrent writers across two processes
   - opt-in real S3/GCS conditional publication; see [secret-store qualification](../../SECRETS.md#secret-store-qualification) for commands and CI setup
 
+- `test_context_sources.py`
+  - cross-table context sources between multi-shard tables through the artifact enrichment endpoint
+  - consumed-field changes, membership joins and deletions rebuild the dependent artifact across tables and Raft groups
+  - unrelated source rows do not rebuild unaffected dependents
+  - admission rejects unknown source tables and cross-table generated-input cycles
+
 - `test_aggregations.py`
   - exact terms and stats over 11,000 synthetic documents
   - read-only control followed by three trials with ten readers and two concurrent writers inserting documents without the aggregated field
@@ -145,6 +151,28 @@ tests and two distributed-recovery shards. Any test depending transitively on
 `three_by_three_backup_cluster` enters one recovery shard automatically. The
 partition is exhaustive and disjoint; the aggregate E2E gate requires every lane
 to pass. Local/default and full-suite runs remain unsharded.
+
+The distributed backup and restore round trip also has a QuePaxa qualification
+case. From the Zig directory, run it with a current Antfly binary.
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 uv run --project e2e/antfly pytest \
+  'e2e/antfly/test_backup_restore.py::test_three_by_three_cluster_backup_restore_through_metadata_public_api[quepaxa]'
+```
+
+The same three-by-three fixture can launch dedicated server executables and
+use the focused CLI to enroll store roots. For example, from the Zig directory:
+
+```bash
+ANTFLY_E2E_QUEPAXA=1 \
+  ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
+  ANTFLY_E2E_DATA_BIN=zig-out/bin/antfly-data \
+  ANTFLY_CLI_BIN=zig-out/bin/antfly-cli \
+  uv run --project e2e/antfly pytest \
+    e2e/antfly/test_backup_restore.py -k automatically_splits_oversized_shard
+```
+
+Roles without overrides use the executable selected by `ANTFLY_BIN`.
 
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory

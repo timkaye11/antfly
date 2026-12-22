@@ -47,11 +47,20 @@ type (
 	ReadRequirements            = oapi.ReadRequirements
 	ReadRequirementsVisibility  = oapi.ReadRequirementsVisibility
 	SQLRequest                  = oapi.SQLRequest
+	SQLNotification             = oapi.SQLNotification
+	SQLNotificationPage         = oapi.SQLNotificationPage
+	SQLNotificationPollRequest  = oapi.SQLNotificationPollRequest
 	SQLPrepareRequest           = oapi.SQLPrepareRequest
 	SQLPreparedExecutionRequest = oapi.SQLPreparedExecutionRequest
 	SQLPreparedResponse         = oapi.SQLPreparedResponse
 	SQLParameterDescriptor      = oapi.SQLParameterDescriptor
 	SQLResponse                 = oapi.SQLResponse
+	SQLDDLReceipt               = oapi.SQLDDLReceipt
+	SQLCatalogOperationReceipt  = oapi.SQLCatalogOperationReceipt
+	SQLCatalogOperationState    = oapi.SQLCatalogOperationState
+	SQLCatalogOperationKind     = oapi.SQLCatalogOperationKind
+	SQLCatalogObjectKind        = oapi.SQLCatalogObjectKind
+	SQLCatalogRecoveryRequest   = oapi.SQLCatalogRecoveryRequest
 	SQLColumn                   = oapi.SQLColumn
 	SQLNumericModifier          = oapi.SQLNumericModifier
 	SQLColumnType               = oapi.SQLColumnType
@@ -120,6 +129,17 @@ type (
 	CreatedGraphIndexType                 = oapi.CreatedGraphIndexType
 	CreatedAlgebraicIndexType             = oapi.CreatedAlgebraicIndexType
 	IndexStatus                           = oapi.IndexStatus
+	IndexPublicationToken                 = oapi.IndexPublicationToken
+	IndexPublicationStatus                = oapi.IndexPublicationStatus
+	IndexPublicationStatusIndexType       = oapi.IndexPublicationStatusIndexType
+	IndexPublicationState                 = oapi.IndexPublicationState
+	IndexPublicationPhase                 = oapi.IndexPublicationPhase
+	IndexPublicationFailure               = oapi.IndexPublicationFailure
+	SchemaValidationToken                 = oapi.SchemaValidationToken
+	SchemaValidationStatus                = oapi.SchemaValidationStatus
+	SchemaValidationState                 = oapi.SchemaValidationState
+	SchemaValidationPhase                 = oapi.SchemaValidationPhase
+	SchemaValidationFailure               = oapi.SchemaValidationFailure
 	IndexMaintenanceRequest               = oapi.IndexMaintenanceRequest
 	IndexMaintenanceResponse              = oapi.IndexMaintenanceResponse
 	IndexMaintenanceOwnerProof            = oapi.IndexMaintenanceOwnerProof
@@ -137,7 +157,11 @@ type (
 	DocumentArtifactReprocessJobPhase        = oapi.DocumentArtifactReprocessJobPhase
 	DocumentArtifactReprocessJobStartRequest = oapi.DocumentArtifactReprocessJobStartRequest
 	DocumentArtifactReprocessResponse        = oapi.DocumentArtifactReprocessResponse
+	DocumentArtifactReprocessRetry           = oapi.DocumentArtifactReprocessRetry
 	DocumentArtifactReprocessShardCursor     = oapi.DocumentArtifactReprocessShardCursor
+	DocumentArtifactReprocessStatus          = oapi.DocumentArtifactReprocessStatus
+	DocumentArtifactReprocessWorker          = oapi.DocumentArtifactReprocessWorker
+	DocumentArtifactRetryBacklog             = oapi.DocumentArtifactRetryBacklog
 	DocumentArtifactTableReprocessRequest    = oapi.DocumentArtifactTableReprocessRequest
 	DocumentArtifactTableReprocessResponse   = oapi.DocumentArtifactTableReprocessResponse
 	TableArtifactEnrichmentList              = oapi.TableArtifactEnrichmentList
@@ -241,6 +265,7 @@ type (
 	FailedOperation       = oapi.FailedOperation
 	KeyRange              = oapi.KeyRange
 	SyncLevel             = oapi.SyncLevel
+	CommitRequires        = oapi.CommitRequires
 
 	// Transform types for MongoDB-style atomic updates
 	Transform       = oapi.Transform
@@ -390,6 +415,7 @@ type (
 	GraphIndexStatsIndexType              = oapi.GraphIndexStatsIndexType
 	GraphArtifactSourceConfig             = oapi.GraphArtifactSourceConfig
 	GraphArtifactSourceConfigFormat       = oapi.GraphArtifactSourceConfigFormat
+	EnrichmentProducerConfig              = oapi.EnrichmentProducerConfig
 	GraphArtifactProducerConfig           = oapi.GraphArtifactProducerConfig
 	GraphArtifactProducerConfigKind       = oapi.GraphArtifactProducerConfigKind
 	GraphArtifactProducerSourceConfig     = oapi.GraphArtifactProducerSourceConfig
@@ -441,27 +467,28 @@ type (
 	EdgesResponse                 = oapi.EdgesResponse
 
 	// Graph query types
-	GraphQuery                                  = oapi.GraphQuery
-	LegacyGraphQuery                            = oapi.LegacyGraphQuery
-	LegacyGraphNodeSelector                     = oapi.LegacyGraphNodeSelector
-	LegacyGraphDocumentQuery                    = oapi.LegacyGraphDocumentQuery
-	GraphQueryType                              = oapi.GraphQueryType
-	GraphQueryParams                            = oapi.GraphQueryParams
-	PatternStep                                 = oapi.PatternStep
-	PatternEdgeStep                             = oapi.PatternEdgeStep
-	PatternMatch                                = oapi.PatternMatch
-	GraphResult                                 = oapi.GraphResult
-	GraphBindingsResult                         = oapi.GraphBindingsResult
-	GraphBindingsResultKind                     = oapi.GraphBindingsResultKind
-	GraphAggregatesResult                       = oapi.GraphAggregatesResult
-	GraphAggregatesResultKind                   = oapi.GraphAggregatesResultKind
-	GraphNodesResult                            = oapi.GraphNodesResult
-	GraphNodesResultKind                        = oapi.GraphNodesResultKind
-	GraphPathResult                             = oapi.GraphPathResult
-	GraphPathsResult                            = oapi.GraphPathsResult
-	GraphPathsResultKind                        = oapi.GraphPathsResultKind
-	LegacyGraphSearchResult                     = oapi.LegacyGraphSearchResult
-	LegacyGraphSearchResultKind                 = oapi.LegacyGraphSearchResultKind
+	GraphQuery = oapi.GraphQuery
+
+	// Stage-shaped query types
+	QueryRetriever       = oapi.QueryRetriever
+	TextRetriever        = oapi.TextRetriever
+	SemanticRetriever    = oapi.SemanticRetriever
+	QueryFusion          = oapi.QueryFusion
+	QueryRerankStage     = oapi.QueryRerankStage
+	QueryEvaluationStage = oapi.QueryEvaluationStage
+	QueryExecution       = oapi.QueryExecution
+
+	GraphResult               = oapi.GraphResult
+	GraphBindingsResult       = oapi.GraphBindingsResult
+	GraphBindingsResultKind   = oapi.GraphBindingsResultKind
+	GraphAggregatesResult     = oapi.GraphAggregatesResult
+	GraphAggregatesResultKind = oapi.GraphAggregatesResultKind
+	GraphNodesResult          = oapi.GraphNodesResult
+	GraphNodesResultKind      = oapi.GraphNodesResultKind
+	GraphPathResult           = oapi.GraphPathResult
+	GraphPathsResult          = oapi.GraphPathsResult
+	GraphPathsResultKind      = oapi.GraphPathsResultKind
+
 	GraphResultStats                            = oapi.GraphResultStats
 	GraphExactResultStats                       = oapi.GraphExactResultStats
 	GraphNodeSelector                           = oapi.GraphNodeSelector
@@ -512,17 +539,26 @@ type (
 	GraphRelationshipPropertyPredicateValueType = oapi.GraphRelationshipPropertyPredicateValueType
 	GraphEdgeWeightRange                        = oapi.GraphEdgeWeightRange
 	GraphPathObjective                          = oapi.GraphPathObjective
+)
 
-	// Graph traversal types
-	TraverseResponse = oapi.TraverseResponse
-
-	// Path types
-	Path               = oapi.Path
-	PathEdge           = oapi.PathEdge
-	PathFindRequest    = oapi.PathFindRequest
-	PathFindResult     = oapi.PathFindResult
-	PathFindWeightMode = oapi.PathFindWeightMode
-	PathWeightMode     = oapi.PathWeightMode
+const (
+	IndexPublicationStateAdmissionUnknown   = oapi.IndexPublicationStateAdmissionUnknown
+	IndexPublicationStatePending            = oapi.IndexPublicationStatePending
+	IndexPublicationStatePublished          = oapi.IndexPublicationStatePublished
+	IndexPublicationStateFailed             = oapi.IndexPublicationStateFailed
+	IndexPublicationStateCanceled           = oapi.IndexPublicationStateCanceled
+	IndexPublicationPhaseFencing            = oapi.IndexPublicationPhaseFencing
+	IndexPublicationPhaseReserving          = oapi.IndexPublicationPhaseReserving
+	IndexPublicationPhaseBuilding           = oapi.IndexPublicationPhaseBuilding
+	IndexPublicationPhaseInstalling         = oapi.IndexPublicationPhaseInstalling
+	IndexPublicationPhaseReleasing          = oapi.IndexPublicationPhaseReleasing
+	IndexPublicationPhasePublished          = oapi.IndexPublicationPhasePublished
+	IndexPublicationPhaseCanceling          = oapi.IndexPublicationPhaseCanceling
+	IndexPublicationPhaseCancelReleasing    = oapi.IndexPublicationPhaseCancelReleasing
+	IndexPublicationPhaseCanceled           = oapi.IndexPublicationPhaseCanceled
+	IndexPublicationFailureDuplicateKey     = oapi.IndexPublicationFailureDuplicateKey
+	IndexPublicationFailureInvalidCandidate = oapi.IndexPublicationFailureInvalidCandidate
+	IndexPublicationFailureRequested        = oapi.IndexPublicationFailureRequested
 )
 
 type CreatedGraphArtifactProducerConfig = oapi.CreatedGraphArtifactProducerConfig
@@ -693,9 +729,9 @@ const (
 	GraphAggregatesResultKindAggregates = oapi.GraphAggregatesResultKindAggregates
 	GraphNodesResultKindNodes           = oapi.GraphNodesResultKindNodes
 	GraphPathsResultKindPaths           = oapi.GraphPathsResultKindPaths
-	LegacyGraphSearchResultKindLegacy   = oapi.LegacyGraphSearchResultKindLegacy
-	GraphPathEdgeDirectionIn            = oapi.GraphPathEdgeDirectionIn
-	GraphPathEdgeDirectionOut           = oapi.GraphPathEdgeDirectionOut
+
+	GraphPathEdgeDirectionIn  = oapi.GraphPathEdgeDirectionIn
+	GraphPathEdgeDirectionOut = oapi.GraphPathEdgeDirectionOut
 
 	HierarchyArtifactKindAsset           = oapi.HierarchyArtifactKindAsset
 	HierarchyArtifactKindChunk           = oapi.HierarchyArtifactKindChunk
@@ -844,6 +880,9 @@ const (
 
 	// LinearMergePageStatus values
 	LinearMergePageStatusSuccess = oapi.LinearMergePageStatusSuccess
+
+	CommitRequiresNone              = oapi.CommitRequiresNone
+	CommitRequiresDirectEnrichments = oapi.CommitRequiresDirectEnrichments
 
 	// SyncLevel values
 	SyncLevelPropose     = oapi.SyncLevelPropose
@@ -1004,9 +1043,6 @@ const (
 	TransformOpTypeMax         = oapi.TransformOpTypeMAX
 	TransformOpTypeAddToSet    = oapi.TransformOpTypeADDTOSET
 
-	// SyncLevelEmbeddings is a compatibility alias for waiting on all managed index writes.
-	SyncLevelEmbeddings = oapi.SyncLevelFullIndex
-
 	// EdgeDirection values
 	EdgeDirectionBoth = oapi.EdgeDirectionBoth
 	EdgeDirectionIn   = oapi.EdgeDirectionIn
@@ -1026,23 +1062,6 @@ const (
 	GraphArtifactNodeMappingConfigModelDocument       = oapi.GraphArtifactNodeMappingConfigModelDocument
 	GraphArtifactNodeMappingConfigModelExternal       = oapi.GraphArtifactNodeMappingConfigModelExternal
 	GraphBoundedTraversalConfigLawProvenanceSemiring  = oapi.GraphBoundedTraversalConfigLawProvenanceSemiring
-
-	// GraphQueryType values
-	GraphQueryTypeKShortestPaths = oapi.GraphQueryTypeKShortestPaths
-	GraphQueryTypeNeighbors      = oapi.GraphQueryTypeNeighbors
-	GraphQueryTypePattern        = oapi.GraphQueryTypePattern
-	GraphQueryTypeShortestPath   = oapi.GraphQueryTypeShortestPath
-	GraphQueryTypeTraverse       = oapi.GraphQueryTypeTraverse
-
-	// PathFindWeightMode values
-	PathFindWeightModeMaxWeight = oapi.PathFindWeightModeMaxWeight
-	PathFindWeightModeMinHops   = oapi.PathFindWeightModeMinHops
-	PathFindWeightModeMinWeight = oapi.PathFindWeightModeMinWeight
-
-	// PathWeightMode values
-	PathWeightModeMaxWeight = oapi.PathWeightModeMaxWeight
-	PathWeightModeMinHops   = oapi.PathWeightModeMinHops
-	PathWeightModeMinWeight = oapi.PathWeightModeMinWeight
 
 	// GraphPathObjective values
 	GraphPathObjectiveMinHops          = oapi.GraphPathObjectiveMinHops

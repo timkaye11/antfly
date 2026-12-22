@@ -28,14 +28,14 @@ const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
 
 fn traceMetalEncoderPrepare(comptime format: []const u8, args: anytype) void {
-    if (platform.env.getenvBool("TERMITE_METAL_TRACE_NOMIC_BERT_PREPARE")) {
+    if (platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_PREPARE")) {
         std.debug.print("nomic_bert_prepare: " ++ format ++ "\n", args);
     }
 }
 
 fn traceMetalEncoderTimingEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return platform.env.getenvBool("TERMITE_METAL_TRACE_NOMIC_BERT_TIMING");
+    return platform.env.getenvBool("ANTFLY_METAL_TRACE_NOMIC_BERT_TIMING");
 }
 
 fn monotonicNowNs() u128 {
@@ -57,7 +57,7 @@ fn traceMetalEncoderPhase(phase: []const u8, started_at: u128) u128 {
 
 fn metalEncoderFrameEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_ENCODER_FRAME");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_ENCODER_FRAME");
 }
 
 // MPSMatrix is faster than the scalar reduction kernels for NomicBERT's F32
@@ -65,7 +65,7 @@ fn metalEncoderFrameEnabled() bool {
 // hatch for platforms where the crossover differs.
 fn preferF32MpsLinear() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_F32_MPS");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_F32_MPS");
 }
 
 // The backend-owned layer executor is an orchestration optimization only: it
@@ -74,12 +74,12 @@ fn preferF32MpsLinear() bool {
 // the portable composition on a new Metal driver.
 fn metalEncoderLayerExecutorEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_LAYER_EXECUTOR");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_LAYER_EXECUTOR");
 }
 
 fn metalPoolNormalizeEnabled() bool {
     if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("TERMITE_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
+    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
 }
 
 fn isOptimizedV15Geometry(config: Config) bool {
@@ -189,7 +189,7 @@ fn jsonF32(value: std.json.Value) ?f32 {
     };
 }
 
-fn validateInputs(
+pub fn validateInputs(
     config: Config,
     input_ids: []const i64,
     attention_mask: []const i64,
@@ -286,13 +286,11 @@ fn forwardCTImpl(
     const resident_slots = try preplanMetalEncoder(cb, allocator, config);
     if (embedding_normalize != null and !resident_slots) return null;
     phase_started_at = traceMetalEncoderPhase("preplan", phase_started_at);
-    var frame_active = false;
-    if (resident_slots and cb.kind() == .metal and metalEncoderFrameEnabled() and !cb.decoderRuntimeHasActiveFrame()) {
-        frame_active = try cb.decoderRuntimeBeginFrame();
-    }
-    if (embedding_normalize != null and !frame_active) return null;
+    const Submission = @import("../execution/submission.zig").Scope;
+    var frame = try Submission.beginIfNeeded(cb, resident_slots and cb.kind() == .metal and metalEncoderFrameEnabled());
+    errdefer frame.deinit();
+    if (embedding_normalize != null and !frame.owns) return null;
     phase_started_at = traceMetalEncoderPhase("begin_frame", phase_started_at);
-    errdefer if (frame_active) cb.decoderRuntimeCancelFrame() catch {};
     var hidden = try embeddings(cb, allocator, config, input_ids, token_type_ids, total);
     phase_started_at = traceMetalEncoderPhase("embeddings", phase_started_at);
     errdefer cb.free(hidden);
@@ -301,13 +299,12 @@ fn forwardCTImpl(
         const next = try encoderLayer(cb, config, hidden, attention_mask, batch, seq_len, layer, resident_slots);
         cb.free(hidden);
         hidden = next;
-        if (cb.execution_control != null and frame_active and
+        if (cb.execution_control != null and frame.owns and
             (layer + 1) % 2 == 0 and layer + 1 < config.num_hidden_layers)
         {
-            try cb.decoderRuntimeSubmitAndWaitFrame();
-            frame_active = false;
+            try frame.finish();
             try cb.checkExecutionControl();
-            frame_active = try cb.decoderRuntimeBeginFrame();
+            frame = try Submission.begin(cb);
         }
     }
     phase_started_at = traceMetalEncoderPhase("layers", phase_started_at);
@@ -326,10 +323,7 @@ fn forwardCTImpl(
         phase_started_at = traceMetalEncoderPhase("pool_normalize", phase_started_at);
     }
 
-    if (frame_active) {
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        frame_active = false;
-    }
+    try frame.finish();
     try cb.checkExecutionControl();
     _ = traceMetalEncoderPhase("submit_wait", phase_started_at);
     return hidden;

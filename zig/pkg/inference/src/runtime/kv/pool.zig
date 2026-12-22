@@ -15,6 +15,8 @@
 
 const std = @import("std");
 const block = @import("block.zig");
+const os = @import("builtin").os.tag;
+const supports_mapped_host_blocks = os == .linux or os == .macos;
 const turboquant = @import("turboquant.zig");
 
 pub const BackendKind = enum {
@@ -211,6 +213,9 @@ pub const KvPoolConfig = struct {
     value_values_per_token: ?u32 = null,
     sliding_window_size: ?u32 = null,
     store_cpu_bytes: bool = true,
+    /// GPU requests can reserve large zero-filled host fallback pages without
+    /// touching their contents until a host read or write actually needs them.
+    demand_paged_host_blocks: bool = false,
 
     pub fn defaultValuesPerToken(self: KvPoolConfig) usize {
         return @as(usize, self.num_kv_heads) * @as(usize, self.head_dim);
@@ -231,6 +236,11 @@ pub const KvPoolConfig = struct {
 
     pub fn hasSymmetricValueWidth(self: KvPoolConfig) bool {
         return self.keyValuesPerToken() == self.valueValuesPerToken();
+    }
+
+    /// A bounded pool retains the entire prefix until an append exceeds its window.
+    pub fn retainsFullPrefix(self: *const KvPoolConfig, token_count: usize) bool {
+        return token_count <= (self.sliding_window_size orelse return true);
     }
 
     pub fn usesDefaultValueWidths(self: KvPoolConfig) bool {
@@ -267,6 +277,7 @@ pub const KvPoolConfig = struct {
             self.key_values_per_token == other.key_values_per_token and
             self.value_values_per_token == other.value_values_per_token and
             self.store_cpu_bytes == other.store_cpu_bytes and
+            self.demand_paged_host_blocks == other.demand_paged_host_blocks and
             self.sliding_window_size == other.sliding_window_size;
     }
 };
@@ -276,7 +287,15 @@ pub const KvBlockStorage = struct {
     k_data: []align(4) u8,
     v_data: []align(4) u8,
 
+    mapping: ?[]align(std.heap.page_size_min) u8 = null,
+
     pub fn deinit(self: *KvBlockStorage, allocator: std.mem.Allocator) void {
+        if (supports_mapped_host_blocks) {
+            if (self.mapping) |bytes| {
+                std.posix.munmap(bytes);
+                return;
+            }
+        }
         allocator.free(self.k_data);
         allocator.free(self.v_data);
     }
@@ -292,7 +311,6 @@ pub const KvPool = struct {
     config: KvPoolConfig,
     free_list: std.ArrayListUnmanaged(block.KvBlockId) = .empty,
     blocks: std.ArrayListUnmanaged(KvBlockStorage) = .empty,
-    next_block_id: block.KvBlockId = 0,
     /// Soft cap on the total number of blocks the pool may hold. When set, the
     /// scheduler-side step admission consults `availableBlocks` to gate
     /// admission of additional pending work; the pool itself does not refuse
@@ -360,38 +378,49 @@ pub const KvPool = struct {
             return id;
         }
 
-        const id = self.next_block_id;
-        self.next_block_id += 1;
+        const id = std.math.cast(block.KvBlockId, self.blocks.items.len) orelse return error.KvBlockLimitExceeded;
+        if (id == block.invalid_block_id) return error.KvBlockLimitExceeded;
+        // Reserve every retirement slot before publishing a new block. Valid
+        // release paths can now return storage without allocating or failing.
+        try self.free_list.ensureTotalCapacity(allocator, try std.math.add(usize, self.blocks.items.len, 1));
+        try self.blocks.ensureUnusedCapacity(allocator, 1);
 
-        var k_data: []align(4) u8 = &.{};
-        errdefer if (k_data.len != 0) allocator.free(k_data);
-        var v_data: []align(4) u8 = &.{};
-        errdefer if (v_data.len != 0) allocator.free(v_data);
+        var entry = KvBlockStorage{
+            .meta = .{ .pool_id = self.pool_id, .block_id = id, .token_capacity = self.config.page_size_tokens },
+            .k_data = &.{},
+            .v_data = &.{},
+        };
+        errdefer entry.deinit(allocator);
         if (self.config.store_cpu_bytes) {
-            const key_bytes_per_block = self.bytesPerKeyBlock();
-            const value_bytes_per_block = self.bytesPerValueBlock();
-            if (key_bytes_per_block == 0 or value_bytes_per_block == 0) return error.UnsupportedKvHeadDim;
-            k_data = try allocator.alignedAlloc(u8, .@"4", key_bytes_per_block);
-            v_data = try allocator.alignedAlloc(u8, .@"4", value_bytes_per_block);
-            @memset(k_data, 0);
-            @memset(v_data, 0);
+            const k_bytes = self.bytesPerKeyBlock();
+            const v_bytes = self.bytesPerValueBlock();
+            if (k_bytes == 0 or v_bytes == 0) return error.UnsupportedKvHeadDim;
+            if (supports_mapped_host_blocks and self.config.demand_paged_host_blocks and k_bytes >= 1024 * 1024 and k_bytes % 4 == 0) {
+                const len = try std.math.add(usize, k_bytes, v_bytes);
+                entry.mapping = std.posix.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch null;
+            }
+            if (entry.mapping) |bytes| {
+                entry.k_data = bytes[0..k_bytes];
+                entry.v_data = @alignCast(bytes[k_bytes..]);
+            } else {
+                entry.k_data = try allocator.alignedAlloc(u8, .@"4", k_bytes);
+                entry.v_data = try allocator.alignedAlloc(u8, .@"4", v_bytes);
+                @memset(entry.k_data, 0);
+                @memset(entry.v_data, 0);
+            }
         }
 
         // Lazily allocate scratch buffers for dequantization on first block acquire.
         if (self.config.dtype != .f32 and self.read_scratch_k == null) {
-            self.read_scratch_k = try allocator.alloc(f32, self.keyValuesPerToken());
-            self.read_scratch_v = try allocator.alloc(f32, self.valueValuesPerToken());
+            const scratch_k = try allocator.alloc(f32, self.keyValuesPerToken());
+            errdefer allocator.free(scratch_k);
+            const scratch_v = try allocator.alloc(f32, self.valueValuesPerToken());
+            // Publish the pair together, after both allocations succeeded.
+            self.read_scratch_k = scratch_k;
+            self.read_scratch_v = scratch_v;
         }
 
-        try self.blocks.append(allocator, .{
-            .meta = .{
-                .pool_id = self.pool_id,
-                .block_id = id,
-                .token_capacity = self.config.page_size_tokens,
-            },
-            .k_data = k_data,
-            .v_data = v_data,
-        });
+        self.blocks.appendAssumeCapacity(entry);
         return id;
     }
 
@@ -400,11 +429,12 @@ pub const KvPool = struct {
         for (self.blocks.items) |*entry| entry.meta.pool_id = pool_id;
     }
 
-    pub fn release(self: *KvPool, allocator: std.mem.Allocator, id: block.KvBlockId) !void {
+    pub fn release(self: *KvPool, _: std.mem.Allocator, id: block.KvBlockId) !void {
         const entry = self.storageMut(id) orelse return error.InvalidBlockId;
+        if (entry.meta.refcount == 0) return error.InvalidBlockRefcount;
         entry.meta.refcount = 0;
         entry.meta.tokens_written = 0;
-        try self.free_list.append(allocator, id);
+        self.free_list.appendAssumeCapacity(id);
     }
 
     pub fn retain(self: *KvPool, id: block.KvBlockId) !void {
@@ -412,13 +442,13 @@ pub const KvPool = struct {
         entry.meta.refcount += 1;
     }
 
-    pub fn releaseRef(self: *KvPool, allocator: std.mem.Allocator, id: block.KvBlockId) !bool {
+    pub fn releaseRef(self: *KvPool, _: std.mem.Allocator, id: block.KvBlockId) !bool {
         const entry = self.storageMut(id) orelse return error.InvalidBlockId;
         if (entry.meta.refcount == 0) return error.InvalidBlockRefcount;
         entry.meta.refcount -= 1;
         if (entry.meta.refcount > 0) return false;
         entry.meta.tokens_written = 0;
-        try self.free_list.append(allocator, id);
+        self.free_list.appendAssumeCapacity(id);
         return true;
     }
 
@@ -555,9 +585,15 @@ pub const KvPool = struct {
     }
 
     pub fn readEncodedToken(self: *const KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize) !EncodedTokenRow {
+        return self.readEncodedTokens(id, layer_index, token_offset, 1);
+    }
+
+    /// Contiguous immutable rows in one layer of one host page. Readers can
+    /// widen F16 directly without sharing the pool's mutable decode scratch.
+    pub fn readEncodedTokens(self: *const KvPool, id: block.KvBlockId, layer_index: usize, token_offset: usize, count: usize) !EncodedTokenRow {
         const entry = self.storage(id) orelse return error.InvalidBlockId;
         if (layer_index >= self.config.num_layers_packed) return error.InvalidLayerIndex;
-        if (token_offset >= self.config.page_size_tokens) return error.InvalidTokenOffset;
+        if (token_offset >= self.config.page_size_tokens or count == 0 or count > self.config.page_size_tokens - token_offset) return error.InvalidTokenOffset;
         if (!self.config.store_cpu_bytes) return error.KvBytesUnavailable;
 
         const key_byte_start = self.keyTokenByteOffset(layer_index, token_offset);
@@ -565,8 +601,8 @@ pub const KvPool = struct {
         const key_row_bytes = self.bytesPerKeyTokenRow();
         const value_row_bytes = self.bytesPerValueTokenRow();
         return .{
-            .k_bytes = entry.k_data[key_byte_start..][0..key_row_bytes],
-            .v_bytes = entry.v_data[value_byte_start..][0..value_row_bytes],
+            .k_bytes = entry.k_data[key_byte_start..][0 .. count * key_row_bytes],
+            .v_bytes = entry.v_data[value_byte_start..][0 .. count * value_row_bytes],
         };
     }
 
@@ -735,7 +771,10 @@ fn f32ToFp8E4M3(val: f32) u8 {
     return @as(u8, sign) << 7;
 }
 
-fn fp8E4M3ToF32(bits: u8) f32 {
+/// Public so other E4M3-encoded host data (the Qwen4 NVFP4 checkpoint's PLE
+/// n-gram table, decoded in `architectures/qwen4_ops.zig`) can share this
+/// exact bit decode instead of a second copy.
+pub fn fp8E4M3ToF32(bits: u8) f32 {
     const sign: u32 = @as(u32, (bits >> 7) & 1);
     const exp4: u32 = @as(u32, (bits >> 3) & 0xF);
     const mant3: u32 = @as(u32, bits & 0x7);
@@ -962,6 +1001,14 @@ fn dequantizeInt4GroupToF32(src: []const u8, dst: []f32) void {
         }
         dst_off += remaining;
     }
+}
+
+/// Native image readers expose only the formats with a serving path.
+pub fn parseReaderKvDType(name: []const u8) !KvDType {
+    return switch (parseKvDType(name) orelse return error.InvalidReadCacheDType) {
+        .f16, .polar4, .turbo3 => |dtype| dtype,
+        else => error.InvalidReadCacheDType,
+    };
 }
 
 /// Parse a KV dtype name from a user-provided string.
@@ -1371,4 +1418,94 @@ test "checked token-pair sizes match runtime layouts and reject overflow" {
             KvDType.f32.bytesForTokenPairChecked(std.math.maxInt(u32), std.math.maxInt(u32)),
         );
     }
+}
+
+test "KV cold acquire retries every allocation failure with contiguous valid storage and scratch pairs" {
+    const a = std.testing.allocator;
+    var reached_success = false;
+    var failures: usize = 0;
+    for (0..32) |failure_index| {
+        var failure = std.testing.FailingAllocator.init(a, .{ .fail_index = failure_index });
+        const allocator = failure.allocator();
+        var storage = KvPool.init(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 2 });
+        defer storage.deinit(allocator);
+        const id = storage.acquire(allocator) catch |err| recover: {
+            if (err != error.OutOfMemory) return err;
+            failures += 1;
+            try std.testing.expectEqual(@as(usize, 0), storage.blocks.items.len);
+            try std.testing.expect((storage.read_scratch_k == null) == (storage.read_scratch_v == null));
+            failure.fail_index = std.math.maxInt(usize);
+            break :recover try storage.acquire(allocator);
+        };
+        try std.testing.expectEqual(@as(block.KvBlockId, 0), id);
+        const record = storage.storage(id) orelse return error.MissingRetriedKvBlock;
+        try std.testing.expectEqual(id, record.meta.block_id);
+        try std.testing.expect(storage.read_scratch_k != null and storage.read_scratch_v != null);
+        try storage.writeToken(id, 0, 0, &.{ 1, 2 }, &.{ 3, 4 });
+        const row = try storage.readToken(id, 0, 0);
+        try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, row.k);
+        try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, row.v);
+        try std.testing.expect(try storage.releaseRef(allocator, id));
+        try std.testing.expectEqual(id, try storage.acquire(allocator));
+        try storage.release(allocator, id);
+        if (!failure.has_induced_failure) {
+            reached_success = true;
+            break;
+        }
+    }
+    try std.testing.expect(reached_success and failures != 0);
+}
+
+test "KV grown pool shared references and retirement reuse allocate nothing" {
+    const a = std.testing.allocator;
+    var storage = KvPool.init(.{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 2 });
+    defer storage.deinit(a);
+    var ids: [17]block.KvBlockId = undefined;
+    for (&ids) |*id| id.* = try storage.acquire(a);
+    try std.testing.expect(storage.free_list.capacity >= storage.blocks.items.len);
+    var failure = std.testing.FailingAllocator.init(a, .{ .fail_index = 0, .resize_fail_index = 0 });
+    for (ids) |id| {
+        try storage.retain(id);
+        try std.testing.expect(!try storage.releaseRef(failure.allocator(), id));
+        try std.testing.expect(try storage.releaseRef(failure.allocator(), id));
+        try std.testing.expectError(error.InvalidBlockRefcount, storage.releaseRef(failure.allocator(), id));
+    }
+    try std.testing.expect(!failure.has_induced_failure);
+    try std.testing.expectEqual(ids.len, storage.free_list.items.len);
+    for (0..ids.len) |_| {
+        const id = try storage.acquire(failure.allocator());
+        try std.testing.expect(storage.storage(id) != null);
+    }
+    try std.testing.expect(!failure.has_induced_failure);
+}
+
+test "demand paged CUDA host blocks retain writable zeroed fallback storage" {
+    if (!supports_mapped_host_blocks) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var pool = KvPool.init(.{
+        .backend = .cuda,
+        .dtype = .f16,
+        .page_size_tokens = 16,
+        .num_layers_packed = 128,
+        .num_kv_heads = 1,
+        .head_dim = 256,
+        .demand_paged_host_blocks = true,
+    });
+    defer pool.deinit(allocator);
+    const id = try pool.acquire(allocator);
+    try std.testing.expect(pool.storage(id).?.mapping != null);
+    const empty = try pool.readEncodedToken(id, 127, 15);
+    try std.testing.expect(std.mem.allEqual(u8, empty.k_bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, empty.v_bytes, 0));
+    const keys: [256]f32 = @splat(3.5);
+    const values: [256]f32 = @splat(-2.25);
+    try pool.writeToken(id, 127, 15, &keys, &values);
+    const written = try pool.readToken(id, 127, 15);
+    try std.testing.expectEqualSlices(f32, &keys, written.k);
+    try std.testing.expectEqualSlices(f32, &values, written.v);
+    try pool.release(allocator, id);
+    try std.testing.expectEqual(id, try pool.acquire(allocator));
+    const cleared = try pool.readEncodedToken(id, 127, 15);
+    try std.testing.expect(std.mem.allEqual(u8, cleared.k_bytes, 0));
+    try std.testing.expect(std.mem.allEqual(u8, cleared.v_bytes, 0));
 }

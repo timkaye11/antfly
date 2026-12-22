@@ -52,6 +52,7 @@ pub const CreatedObjectShape = enum {
     graph_context,
     graph_algebraic_planning,
     graph_bounded_traversal,
+    graph_ttl,
     graph_metrics,
     graph_metric,
     graph_metric_filter,
@@ -74,11 +75,13 @@ pub const CreatedObjectShape = enum {
     chunker_outputs,
     chunker_output_targets,
     chunker_output_target,
+    chunker_diarization,
     chunker_output_windows,
     chunker_output_window,
     index_execution,
     execution_policy,
     enrichment_neighbor_context,
+    enrichment_seed_mapping,
     relational_keys,
     relational_key,
     relational_predicates,
@@ -129,7 +132,7 @@ pub fn isAllowedConfigField(kind: Kind, field: []const u8) bool {
             std.mem.eql(u8, field, "chunk_size") or
             std.mem.eql(u8, field, "execution") or
             std.mem.eql(u8, field, "sources"),
-        .graph => std.mem.eql(u8, field, "summarizer") or
+        .graph => std.mem.eql(u8, field, "ttl") or std.mem.eql(u8, field, "summarizer") or
             std.mem.eql(u8, field, "metrics") or
             std.mem.eql(u8, field, "template") or
             std.mem.eql(u8, field, "edge_types") or
@@ -180,6 +183,7 @@ pub fn isAllowedCreatedProviderField(field: []const u8) bool {
 }
 
 pub fn createdObjectShapeForRootField(kind: Kind, field: []const u8) CreatedObjectShape {
+    if (kind == .graph and std.mem.eql(u8, field, "ttl")) return .graph_ttl;
     if (kind == .algebraic and std.mem.eql(u8, field, "aggregates")) return .algebraic_aggregates;
     if (kind == .relational and std.mem.eql(u8, field, "keys")) return .relational_keys;
     if (kind == .relational and std.mem.eql(u8, field, "where")) return .relational_predicates;
@@ -288,9 +292,11 @@ fn createdObjectHasRequiredFields(shape: CreatedObjectShape, object: std.json.Ob
         .relational_key, .relational_expression, .relational_expression_args => &.{},
         .relational_predicate => &.{ "column", "op" },
         .relational_keys, .relational_predicates => &.{},
+        .graph_ttl => &.{"duration"},
         .graph_metrics, .graph_metric, .graph_metric_filter => &.{},
         .enrichment_neighbor_context => &.{"graph_index"},
-        .unrestricted, .enrichments, .artifact_sources, .full_text_sources, .graph_sources, .edge_types, .graph_resolvers, .graph_scorer_comparisons, .graph_scorer_levels, .graph_scorer_combine, .graph_scorer_decision, .graph_nodes, .graph_edge, .graph_context, .graph_algebraic_planning, .chunker_text, .chunker_audio, .chunker_policy, .index_execution, .execution_policy => &.{},
+        .enrichment_seed_mapping => &.{"field"},
+        .unrestricted, .enrichments, .artifact_sources, .full_text_sources, .graph_sources, .edge_types, .graph_resolvers, .graph_scorer_comparisons, .graph_scorer_levels, .graph_scorer_combine, .graph_scorer_decision, .graph_nodes, .graph_edge, .graph_context, .graph_algebraic_planning, .chunker_text, .chunker_audio, .chunker_policy, .chunker_diarization, .index_execution, .execution_policy => &.{},
     };
     for (required_fields) |field| {
         const value = object.get(field) orelse return false;
@@ -309,6 +315,8 @@ pub fn createdObjectShapeForChild(parent: CreatedObjectShape, field: []const u8)
             .execution_policy
         else if (std.mem.eql(u8, field, "neighbor_context"))
             .enrichment_neighbor_context
+        else if (std.mem.eql(u8, field, "seed"))
+            .enrichment_seed_mapping
         else if (std.mem.eql(u8, field, "chunker"))
             .chunker
         else
@@ -326,7 +334,7 @@ pub fn createdObjectShapeForChild(parent: CreatedObjectShape, field: []const u8)
         else
             .unrestricted,
         .chunker_outputs => if (std.mem.eql(u8, field, "targets")) .chunker_output_targets else .unrestricted,
-        .chunker_output_target => if (std.mem.eql(u8, field, "skip_windows")) .chunker_output_windows else .unrestricted,
+        .chunker_output_target => if (std.mem.eql(u8, field, "skip_windows")) .chunker_output_windows else if (std.mem.eql(u8, field, "diarization")) .chunker_diarization else .unrestricted,
         .index_execution => if (isAllowedIndexExecutionField(field)) .execution_policy else .unrestricted,
         .graph_artifact => if (std.mem.eql(u8, field, "source"))
             .graph_artifact_producer_source
@@ -365,6 +373,7 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .relational_key => std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "expression") or std.mem.eql(u8, field, "result_type") or std.mem.eql(u8, field, "direction") or std.mem.eql(u8, field, "nulls") or std.mem.eql(u8, field, "collation"),
         .relational_expression => std.mem.eql(u8, field, "op") or std.mem.eql(u8, field, "type") or std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "value") or std.mem.eql(u8, field, "args") or std.mem.eql(u8, field, "collation"),
         .relational_predicate => std.mem.eql(u8, field, "column") or std.mem.eql(u8, field, "op") or std.mem.eql(u8, field, "value") or std.mem.eql(u8, field, "collation"),
+        .graph_ttl => std.mem.eql(u8, field, "duration"),
         .graph_metrics => field.len > 0 and std.mem.indexOfScalar(u8, field, 0) == null,
         .graph_metric => std.mem.eql(u8, field, "enabled") or std.mem.eql(u8, field, "kind") or
             std.mem.eql(u8, field, "refresh") or std.mem.eql(u8, field, "damping") or
@@ -400,7 +409,12 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .chunker_outputs => std.mem.eql(u8, field, "boundary_model") or std.mem.eql(u8, field, "targets"),
         .chunker_output_targets, .chunker_output_windows => false,
         .chunker_output_target => blk: {
-            inline for (.{ "name", "kind", "model", "execute", "skip_windows", "required", "model_identity", "task_type", "dimensions", "language", "diarize", "top_k" }) |allowed|
+            inline for (.{ "name", "kind", "model", "execute", "skip_windows", "required", "model_identity", "task_type", "dimensions", "language", "diarization", "top_k" }) |allowed|
+                if (std.mem.eql(u8, field, allowed)) break :blk true;
+            break :blk false;
+        },
+        .chunker_diarization => blk: {
+            inline for (.{ "model", "model_identity", "max_speakers" }) |allowed|
                 if (std.mem.eql(u8, field, allowed)) break :blk true;
             break :blk false;
         },
@@ -408,6 +422,7 @@ pub fn isAllowedCreatedObjectField(shape: CreatedObjectShape, field: []const u8)
         .index_execution => isAllowedIndexExecutionField(field),
         .execution_policy => isAllowedExecutionPolicyField(field),
         .enrichment_neighbor_context => isAllowedEnrichmentNeighborContextField(field),
+        .enrichment_seed_mapping => isAllowedEnrichmentSeedMappingField(field),
     };
 }
 
@@ -458,7 +473,7 @@ pub fn rootFieldValueMatches(kind: Kind, field: []const u8, value: std.json.Valu
             value == .array
         else if (std.mem.eql(u8, field, "summarizer") or
             std.mem.eql(u8, field, "source") or
-            std.mem.eql(u8, field, "metrics") or
+            std.mem.eql(u8, field, "metrics") or std.mem.eql(u8, field, "ttl") or
             std.mem.eql(u8, field, "artifact") or
             std.mem.eql(u8, field, "algebraic_planning"))
             value == .object
@@ -507,6 +522,7 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
             if (std.mem.eql(u8, field, "nulls")) break :blk std.mem.eql(u8, value.string, "default") or std.mem.eql(u8, value.string, "first") or std.mem.eql(u8, value.string, "last");
             break :blk true;
         },
+        .graph_ttl => isNonEmptyString(value),
         .graph_metrics => value == .object,
         .graph_metric => graphMetricFieldValueMatches(field, value),
         .graph_metric_filter => if (std.mem.eql(u8, field, "types"))
@@ -536,15 +552,17 @@ pub fn createdFieldValueMatches(shape: CreatedObjectShape, field: []const u8, va
         .chunker => chunkerFieldValueMatches(field, value),
         .chunker_text => if (std.mem.eql(u8, field, "separator")) isString(value) else isInteger(value),
         .chunker_audio => isInteger(value),
-        .chunker_policy => if (std.mem.eql(u8, field, "audio_speaker_turns")) isBool(value) else isInteger(value),
+        .chunker_policy => if (std.mem.eql(u8, field, "audio_speaker_turns") or std.mem.eql(u8, field, "video_shot_cuts")) isBool(value) else isInteger(value),
         .chunker_outputs => if (std.mem.eql(u8, field, "targets")) createdValueMatchesShape(.chunker_output_targets, value) else isNonEmptyString(value),
         .chunker_output_targets, .chunker_output_windows => false,
         .chunker_output_target => chunkOutputTargetFieldValueMatches(field, value),
+        .chunker_diarization => chunkDiarizationFieldValueMatches(field, value),
         .chunker_output_window => unsignedIntegerMatches(value, if (std.mem.eql(u8, field, "ordinal")) std.math.maxInt(u64) else std.math.maxInt(u32)),
         .chunker_embedding => if (std.mem.eql(u8, field, "dimensions")) isInteger(value) else if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "allow_partial")) isBool(value) else isString(value),
         .index_execution => value == .object,
         .execution_policy => isInteger(value),
         .enrichment_neighbor_context => enrichmentNeighborContextFieldValueMatches(field, value),
+        .enrichment_seed_mapping => enrichmentSeedMappingFieldValueMatches(field, value),
     };
 }
 
@@ -557,6 +575,21 @@ fn enrichmentNeighborContextFieldValueMatches(field: []const u8, value: std.json
                 std.mem.eql(u8, value.string, "in") or
                 std.mem.eql(u8, value.string, "both"));
     if (std.mem.eql(u8, field, "limit")) return value == .integer and value.integer >= 1 and value.integer <= 64;
+    return false;
+}
+
+/// `EnrichmentSeedMapping`: `artifact_seeds.canonicalMappingAlloc` owns which
+/// formats fit which enrichment kind.
+fn enrichmentSeedMappingFieldValueMatches(field: []const u8, value: std.json.Value) bool {
+    if (std.mem.eql(u8, field, "field")) return isNonEmptyString(value);
+    const allowed: []const []const u8 = if (std.mem.eql(u8, field, "format"))
+        &.{ "auto", "text", "json", "vector", "chunk_vectors", "chunks" }
+    else if (std.mem.eql(u8, field, "on_missing"))
+        &.{ "generate", "fail", "pending" }
+    else
+        return false;
+    if (value != .string) return false;
+    for (allowed) |name| if (std.mem.eql(u8, value.string, name)) return true;
     return false;
 }
 
@@ -610,6 +643,7 @@ fn enrichmentFieldValueMatches(field: []const u8, value: std.json.Value) bool {
     if (std.mem.eql(u8, field, "execution") or
         std.mem.eql(u8, field, "transcriber") or
         std.mem.eql(u8, field, "neighbor_context") or
+        std.mem.eql(u8, field, "seed") or
         std.mem.eql(u8, field, "chunker")) return value == .object;
     if (std.mem.eql(u8, field, "vector_space")) return isNonEmptyString(value);
     return isString(value);
@@ -710,12 +744,20 @@ fn unsignedIntegerMatches(value: std.json.Value, max: u64) bool {
 
 fn chunkOutputTargetFieldValueMatches(field: []const u8, value: std.json.Value) bool {
     if (std.mem.eql(u8, field, "kind")) return isString(value) and
-        (std.mem.eql(u8, value.string, "embedding") or std.mem.eql(u8, value.string, "transcribe") or std.mem.eql(u8, value.string, "classify"));
+        (std.mem.eql(u8, value.string, "embedding") or std.mem.eql(u8, value.string, "transcribe") or std.mem.eql(u8, value.string, "classify") or std.mem.eql(u8, value.string, "diarize"));
     if (std.mem.eql(u8, field, "name") or std.mem.eql(u8, field, "model")) return isNonEmptyString(value);
-    if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "required") or std.mem.eql(u8, field, "diarize")) return isBool(value);
+    if (std.mem.eql(u8, field, "execute") or std.mem.eql(u8, field, "required")) return isBool(value);
     if (std.mem.eql(u8, field, "dimensions") or std.mem.eql(u8, field, "top_k")) return isInteger(value);
     if (std.mem.eql(u8, field, "skip_windows")) return createdValueMatchesShape(.chunker_output_windows, value);
+    if (std.mem.eql(u8, field, "diarization")) return createdValueMatchesShape(.chunker_diarization, value);
     return isString(value);
+}
+
+fn chunkDiarizationFieldValueMatches(field: []const u8, value: std.json.Value) bool {
+    if (std.mem.eql(u8, field, "model")) return isString(value);
+    if (std.mem.eql(u8, field, "model_identity")) return isNonEmptyString(value);
+    if (std.mem.eql(u8, field, "max_speakers")) return isInteger(value) and value.integer >= 1 and value.integer <= 8;
+    return false;
 }
 
 fn chunkerFieldValueMatches(field: []const u8, value: std.json.Value) bool {
@@ -789,7 +831,7 @@ pub fn isAllowedChunkEmbeddingField(field: []const u8) bool {
 }
 
 pub fn isAllowedMediaChunkPolicyField(field: []const u8) bool {
-    inline for (.{ "max_text_bytes", "target_tokens", "overlap_tokens", "window_ns", "overlap_ns", "step_ns", "video_hold", "max_frames", "tile_width", "tile_height", "tile_overlap", "audio_speaker_turns", "audio_pause_ns", "audio_pause_search_ns", "audio_silence_milli" }) |allowed|
+    inline for (.{ "max_text_bytes", "target_tokens", "overlap_tokens", "window_ns", "overlap_ns", "step_ns", "video_hold", "max_frames", "tile_width", "tile_height", "tile_overlap", "audio_speaker_turns", "video_shot_cuts", "audio_pause_ns", "audio_pause_search_ns", "audio_silence_milli" }) |allowed|
         if (std.mem.eql(u8, field, allowed)) return true;
     return false;
 }
@@ -797,6 +839,7 @@ pub fn isAllowedMediaChunkPolicyField(field: []const u8) bool {
 pub fn isAllowedChunkerTextField(field: []const u8) bool {
     return std.mem.eql(u8, field, "target_tokens") or
         std.mem.eql(u8, field, "overlap_tokens") or
+        std.mem.eql(u8, field, "min_chars") or
         std.mem.eql(u8, field, "separator");
 }
 
@@ -870,6 +913,7 @@ pub fn isAllowedGraphResolverField(field: []const u8) bool {
         std.mem.eql(u8, field, "scorer") or
         std.mem.eql(u8, field, "scorer_json") or
         std.mem.eql(u8, field, "candidate_search") or
+        std.mem.eql(u8, field, "candidate_key_prefix") or
         std.mem.eql(u8, field, "candidate_ann_index") or
         std.mem.eql(u8, field, "candidate_limit") or
         std.mem.eql(u8, field, "name_embedding") or
@@ -900,7 +944,14 @@ pub fn isAllowedCreatedEnrichmentField(field: []const u8) bool {
         std.mem.eql(u8, field, "full_text_index") or
         std.mem.eql(u8, field, "content_type") or
         std.mem.eql(u8, field, "neighbor_context") or
+        std.mem.eql(u8, field, "seed") or
         std.mem.eql(u8, field, "execution");
+}
+
+pub fn isAllowedEnrichmentSeedMappingField(field: []const u8) bool {
+    return std.mem.eql(u8, field, "field") or
+        std.mem.eql(u8, field, "format") or
+        std.mem.eql(u8, field, "on_missing");
 }
 
 pub fn isAllowedEnrichmentNeighborContextField(field: []const u8) bool {
@@ -925,7 +976,10 @@ pub fn isAllowedIndexExecutionField(field: []const u8) bool {
 }
 
 pub fn isAllowedExecutionPolicyField(field: []const u8) bool {
-    return std.mem.eql(u8, field, "batch_items") or
+    return std.mem.eql(u8, field, "max_output_tokens_per_item") or
+        std.mem.eql(u8, field, "max_encoded_bytes_per_attachment") or
+        std.mem.eql(u8, field, "max_ocr_recovery_regions") or
+        std.mem.eql(u8, field, "batch_items") or
         std.mem.eql(u8, field, "batch_bytes") or
         std.mem.eql(u8, field, "max_document_pages");
 }

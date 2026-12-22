@@ -49,43 +49,7 @@ pub const sha256_artifact_id_prefix = "sha256:";
 /// may reuse pages belonging to older attempts. Attempt identities must never
 /// be reused after loss of publication authority. Scoped object names are also
 /// the durable inventory: late uploads remain discoverable after a failed build.
-pub const UploadScope = struct {
-    domain: [32]u8,
-    attempt: [16]u8,
-
-    pub fn validate(self: UploadScope) !void {
-        if (std.mem.allEqual(u8, &self.domain, 0) or self.fencingToken() == 0 or std.mem.allEqual(u8, self.attempt[8..16], 0))
-            return error.InvalidArtifactUploadScope;
-    }
-
-    pub fn fencingToken(self: UploadScope) u64 {
-        return std.mem.readInt(u64, self.attempt[0..8], .big);
-    }
-
-    pub fn forPublication(domain: [32]u8, token: u64, io: std.Io) !UploadScope {
-        var scope = UploadScope{ .domain = domain, .attempt = undefined };
-        std.mem.writeInt(u64, scope.attempt[0..8], token, .big);
-        while (true) {
-            io.random(scope.attempt[8..16]);
-            if (!std.mem.allEqual(u8, scope.attempt[8..16], 0)) break;
-        }
-        try scope.validate();
-        return scope;
-    }
-
-    pub fn artifactId(self: UploadScope, checksum: []const u8) ![175]u8 {
-        try self.validate();
-        try validateSha256Checksum(checksum);
-        var id: [175]u8 = undefined;
-        @memcpy(id[0..7], "sha256:");
-        @memcpy(id[7..71], checksum);
-        @memcpy(id[71..78], ":graph:");
-        @memcpy(id[78..142], &std.fmt.bytesToHex(&self.domain, .lower));
-        id[142] = ':';
-        @memcpy(id[143..175], &std.fmt.bytesToHex(&self.attempt, .lower));
-        return id;
-    }
-};
+pub const UploadScope = @import("antfly_local_sources").storage_artifact_identity.UploadScope;
 
 pub fn uploadScopeFromArtifactId(id: []const u8) !?UploadScope {
     if ((id.len != 71 and id.len != 175) or !std.mem.startsWith(u8, id, "sha256:")) return error.InvalidArtifactId;
@@ -252,6 +216,36 @@ pub const ExecutionIo = struct {
         self.pending = null;
     }
 };
+/// Stack-owned publication scheduling. Borrow an inherited capability unchanged;
+/// otherwise acquire CPU admission without waiting before installing one. The
+/// scheduler's CPU budget already excludes its I/O reserve. Busy, disabled and
+/// undersized schedulers retain required-inline progress, including nested owners.
+pub const PublicationIo = struct {
+    const Execution = @import("antfly_local_sources").sql_parallel_scheduler.Execution;
+    slot: ?*?*const IoPhase = null,
+    execution: Execution = undefined,
+    phase: ExecutionIo = undefined,
+    pub fn install(self: *PublicationIo, slot: *?*const IoPhase, io: std.Io, scheduler: *@import("antfly_local_sources").sql_parallel_scheduler.Scheduler, checkpoint: @FieldType(Execution, "checkpoint")) void {
+        self.* = .{};
+        const bytes = 8 * 1024 * 1024;
+        if (slot.* != null or scheduler.max_workers == 0 or scheduler.max_io_workers == 0 or scheduler.cpuWorkspaceBudget(bytes) < bytes) return;
+        self.execution = .{ .scheduler = scheduler, .bytes = bytes, .checkpoint = checkpoint };
+        if (!self.execution.tryEnter()) return;
+        self.phase = .{ .execution = &self.execution, .io = io };
+        self.slot = slot;
+        slot.* = self.phase.capability();
+    }
+    pub fn deinit(self: *PublicationIo) void {
+        if (self.slot) |slot| {
+            // Upload helpers join every child before returning, including errors.
+            std.debug.assert(self.phase.pending == null);
+            slot.* = null;
+            self.execution.pause();
+            self.slot = null;
+        }
+    }
+};
+
 pub const IoGuard = struct {
     phase: ?*const IoPhase = null,
     pub fn abort(self: *IoGuard) void {
@@ -271,7 +265,7 @@ pub const IoGuard = struct {
     }
 };
 pub const ArtifactStore = struct {
-    /// Opt-in facts v4 body packs. Other profiles continue writing v3 facts.
+    /// Store document bodies together in immutable packs.
     pack_document_bodies: bool = false,
     inline_point_bodies: bool = false,
     canonical_point_bodies: bool = false,
@@ -296,6 +290,10 @@ pub const ArtifactStore = struct {
     }
 
     pub const VTable = struct {
+        /// Optional hints must not turn an unused representation's missing
+        /// bytes into mandatory derived-state recovery. Adapters opt in; all
+        /// unrecognized authorization/provider wrappers remain intact.
+        optional_read_view: ?*const fn (*anyopaque) ArtifactStore = null,
         object_store: ?*const fn (*anyopaque) *@import("object_store.zig").ObjectStore = null,
         retention_witness: ?*const fn (*anyopaque, UploadScope, CancellationToken) anyerror!?RetentionWitness = null,
         retained_closure: ?*const fn (*anyopaque, []const u8, CancellationToken) anyerror!bool = null,
@@ -325,8 +323,25 @@ pub const ArtifactStore = struct {
         visit_scoped_uploads: ?*const fn (*anyopaque, [32]u8, ScopedUploadVisitor, CancellationToken) anyerror!void = null,
         reclaim_retired_scoped_inventory: ?*const fn (*anyopaque, [32]u8, u64, u64, CancellationToken) anyerror!void = null,
         cleanup_retired_scoped_temporaries: ?*const fn (*anyopaque, [32]u8, u64, u64, CancellationToken) anyerror!void = null,
+        /// Durable monotonic barrier: all scoped puts through this token have
+        /// drained and every later put at/below it fails, across owner reopen.
+        retire_scoped_uploads: ?*const fn (*anyopaque, [32]u8, u64, CancellationToken) anyerror!void = null,
+        /// Prove the scope is fenced and all payload/inventory bytes are gone.
+        /// An exhausted enumerator alone does not establish this condition.
+        scoped_uploads_reclaimed: ?*const fn (*anyopaque, UploadScope, CancellationToken) anyerror!bool = null,
     };
 
+    /// Borrowed hint-only view. The backend owner must outlive it. Preserve
+    /// caller scope, allocator and I/O admission; only opted-in recovery
+    /// decorators change. Required reads keep their original recovery policy.
+    pub fn optionalReadView(self: ArtifactStore) ArtifactStore {
+        const callback = self.vtable.optional_read_view orelse return self;
+        const target = callback(self.ptr);
+        var result = self;
+        result.ptr = target.ptr;
+        result.vtable = target.vtable;
+        return result;
+    }
     pub fn providerStore(self: ArtifactStore) ?*@import("object_store.zig").ObjectStore {
         return if (self.vtable.object_store) |call| call(self.ptr) else null;
     }
@@ -457,6 +472,23 @@ pub const ArtifactStore = struct {
         if (metadata.byte_len != contents.len or !std.mem.eql(u8, &expected, metadata.artifact_id)) return error.ArtifactIntegrityMismatch;
         try cancellation.check();
         return metadata;
+    }
+
+    pub fn scopedUploadsReclaimed(self: *ArtifactStore, scope: UploadScope, cancellation: CancellationToken) !bool {
+        try scope.validate();
+        try cancellation.check();
+        const verify = self.vtable.scoped_uploads_reclaimed orelse return error.ArtifactUploadRetirementUnsupported;
+        const result = try verify(self.ptr, scope, cancellation);
+        try cancellation.check();
+        return result;
+    }
+
+    pub fn retireScopedUploads(self: *ArtifactStore, domain: [32]u8, through: u64, cancellation: CancellationToken) !void {
+        if (std.mem.allEqual(u8, &domain, 0) or through == 0) return error.InvalidArtifactUploadScope;
+        try cancellation.check();
+        const retire = self.vtable.retire_scoped_uploads orelse return error.ArtifactUploadRetirementUnsupported;
+        try retire(self.ptr, domain, through, cancellation);
+        try cancellation.check();
     }
 
     pub fn visitScopedUploads(self: *ArtifactStore, domain: [32]u8, visitor: ScopedUploadVisitor, cancellation: CancellationToken) !void {
@@ -1038,4 +1070,66 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
+}
+
+test "external lake execution publication IO preserves inline progress and releases admission" {
+    const Scheduler = @import("antfly_local_sources").sql_parallel_scheduler.Scheduler;
+    for ([_]usize{ 0, 4, 8, 12, 16, 64 }) |mib| {
+        var scheduler: Scheduler = .{ .max_workers = 1, .max_io_workers = 2, .max_bytes = mib * 1024 * 1024 };
+        var slot: ?*const IoPhase = null;
+        var owner: PublicationIo = .{};
+        owner.install(&slot, std.testing.io, &scheduler, null);
+        try std.testing.expectEqual(mib >= 16, slot != null);
+        if (slot) |phase| {
+            // An upload wave yields CPU admission, then restores it on failure.
+            try phase.begin(phase.ptr, 2);
+            try std.testing.expectEqual(@as(usize, 2), scheduler.io_workers);
+            var guard: IoGuard = .{ .phase = phase };
+            try std.testing.expectEqual(error.AccessDenied, guard.failed(error.AccessDenied));
+            try std.testing.expectEqual(@as(usize, 0), scheduler.io_workers);
+            try std.testing.expectEqual(@as(usize, 1), scheduler.workers);
+            var nested: PublicationIo = .{};
+            nested.install(&slot, std.testing.io, &scheduler, null);
+            nested.deinit();
+            try std.testing.expect(slot == phase);
+        }
+        owner.deinit();
+        try std.testing.expect(slot == null);
+        try std.testing.expectEqual(@as(usize, 0), scheduler.workers);
+        try std.testing.expectEqual(@as(usize, 0), scheduler.bytes);
+    }
+    var scheduler: Scheduler = .{ .max_workers = 1, .max_io_workers = 1 };
+    var occupying: @import("antfly_local_sources").sql_parallel_scheduler.Execution = .{ .scheduler = &scheduler, .bytes = 1 };
+    try std.testing.expect(occupying.tryEnter());
+    var slot: ?*const IoPhase = null;
+    var busy: PublicationIo = .{};
+    busy.install(&slot, std.testing.io, &scheduler, null);
+    busy.deinit();
+    try std.testing.expect(slot == null);
+    occupying.pause();
+    const Check = struct {
+        canceled: bool = false,
+        fn call(raw: *anyopaque) !void {
+            if (@as(*@This(), @ptrCast(@alignCast(raw))).canceled) return error.Cancelled;
+        }
+    };
+    var check: Check = .{};
+    var owner: PublicationIo = .{};
+    owner.install(&slot, std.testing.io, &scheduler, .{ .ptr = &check, .check = Check.call });
+    try slot.?.begin(slot.?.ptr, 1);
+    check.canceled = true;
+    try std.testing.expectError(error.Cancelled, slot.?.finish(slot.?.ptr));
+    owner.deinit();
+    try std.testing.expect(slot == null);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.workers);
+    try std.testing.expectEqual(@as(usize, 0), scheduler.bytes);
+    scheduler.max_io_workers = 0;
+    owner.install(&slot, std.testing.io, &scheduler, null);
+    owner.deinit();
+    try std.testing.expect(slot == null);
+    scheduler.max_io_workers = 1;
+    scheduler.max_workers = 0;
+    owner.install(&slot, std.testing.io, &scheduler, null);
+    owner.deinit();
+    try std.testing.expect(slot == null);
 }

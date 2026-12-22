@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -227,12 +228,13 @@ READER_MODELS = [
     ),
 ]
 
+# The local diarizer. Its repository also ships a NeMo-named GGUF, so the
+# transformers checkpoint is pulled explicitly.
 SPEAKER_MODEL = ModelSpec(
-    name="speaker-embedding",
-    repo="csukuangfj/speaker-embedding-models",
-    task="transcribers",
-    variant="3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-    extra_files=("3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",),
+    name="nemotron-3-diarization",
+    repo="nvidia/Nemotron-3-Diarization",
+    task="classifiers",
+    variant="safetensors",
 )
 
 TRANSCRIBER_MODELS = [
@@ -317,7 +319,8 @@ TASK_NAME_BY_DIR = {
     "extractors": "extract",
 }
 
-LISTING_BOOTSTRAP = {
+DEFAULT_E2E_MODELS = {
+    "generators": GENERATOR_MODELS[0],
     "embedders": EMBEDDER_MODELS[0],
     "rerankers": RERANKER_MODELS[0],
     "classifiers": CLASSIFIER_MODELS[0],
@@ -336,7 +339,6 @@ GENERATOR_ENV_VARS = (
 READER_ENV_VARS = (
     "ANTFLY_INFERENCE_FLORENCE_MODEL",
     "ANTFLY_INFERENCE_TROCR_MODEL",
-    "ANTFLY_INFERENCE_DONUT_MODEL",
     "ANTFLY_INFERENCE_MULTISTAGE_READER_MODEL",
     "ANTFLY_INFERENCE_PADDLEOCR_MODEL",
     "ANTFLY_INFERENCE_SURYA_READER_MODEL",
@@ -432,7 +434,43 @@ def inference_command() -> list[str]:
     )
 
 
-def _model_path(spec: ModelSpec) -> Path:
+_INSTALL_NAME_PLAIN = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-+=,@"
+)
+_MAX_INSTALL_NAME_LEN = 160
+
+
+def install_name(variant: str) -> str:
+    """Mirror install_layout.installNameAlloc: the installation directory name
+    for a variant inside its repository container."""
+    if variant == "auto":
+        return "default"
+    raw = variant.encode()
+    stem = variant.split(".", 1)[0].lower()
+    escape_first = (
+        variant.lower() == "default"
+        or stem in {"con", "aux", "nul", "prn"}
+        or (len(stem) == 4 and stem[:3] in {"com", "lpt"} and stem[3] in "123456789")
+    )
+    out: list[str] = []
+    for index, byte in enumerate(raw):
+        char = chr(byte)
+        plain = char in _INSTALL_NAME_PLAIN or (char == "." and index > 0)
+        if (escape_first and index == 0) or (
+            char == "." and raw[index:].lower() in (b".onnx", b".gguf", b".")
+        ):
+            plain = False
+        out.append(char if plain else f"%{byte:02X}")
+    name = "".join(out) or "%00"
+    if len(name) > _MAX_INSTALL_NAME_LEN:
+        name = name[:_MAX_INSTALL_NAME_LEN]
+        while "%" in name[-2:]:
+            name = name[:-1]
+        name += "~" + hashlib.sha256(raw).hexdigest()[:16]
+    return name
+
+
+def _legacy_model_path(spec: ModelSpec) -> Path:
     legacy_path = models_dir() / spec.repo
     if spec.variant == "auto":
         return legacy_path
@@ -440,7 +478,35 @@ def _model_path(spec: ModelSpec) -> Path:
     return legacy_path.with_name(f"{legacy_path.name}--antfly-{variant_hash}")
 
 
-def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
+def _container_installs(repo: Path) -> list[Path]:
+    markers = (
+        MANAGED_DOWNLOAD_COMPLETE,
+        MANAGED_DOWNLOAD_PLAN,
+        MANAGED_DOWNLOAD_IN_PROGRESS,
+    )
+    if not repo.is_dir() or any((repo / marker).exists() for marker in markers):
+        return []
+    return sorted(
+        child
+        for child in repo.iterdir()
+        if not child.name.startswith(".")
+        and child.is_dir()
+        and any((child / marker).exists() for marker in markers)
+    )
+
+
+def _model_paths(spec: ModelSpec) -> tuple[Path, ...]:
+    repo = models_dir() / spec.repo
+    current = repo / install_name(spec.variant)
+    alternate = current.with_name(
+        current.name + "~" + hashlib.sha256(spec.variant.encode()).hexdigest()[:16]
+    )
+    return tuple(dict.fromkeys((current, alternate, _legacy_model_path(spec), repo)))
+
+
+def _validated_managed_artifacts(
+    path: Path, spec: ModelSpec | None = None
+) -> tuple[str, ...] | None:
     """Return validated receipt paths, or None for an unmanaged directory.
 
     An empty tuple means a receipt exists but is invalid. Keeping that distinct
@@ -467,6 +533,14 @@ def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
         2,
     }:
         return ()
+    source = completion.get("source")
+    if spec is not None and source is not None:
+        if (
+            not isinstance(source, dict)
+            or f"{source.get('owner')}/{source.get('name')}" != spec.repo
+            or source.get("variant") != spec.variant
+        ):
+            return ()
     if (
         not isinstance(artifacts, list)
         or not artifacts
@@ -515,8 +589,8 @@ def _validated_managed_artifacts(path: Path) -> tuple[str, ...] | None:
     return tuple(artifact_paths) if has_supported_payload else ()
 
 
-def _probe_model_dir(path: Path) -> LocalModel | None:
-    if not path.is_dir():
+def _probe_model_dir(path: Path, spec: ModelSpec | None = None) -> LocalModel | None:
+    if not path.is_dir() or _container_installs(path):
         return None
 
     if (path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
@@ -524,7 +598,7 @@ def _probe_model_dir(path: Path) -> LocalModel | None:
     ).exists():
         return None
 
-    managed_artifacts = _validated_managed_artifacts(path)
+    managed_artifacts = _validated_managed_artifacts(path, spec)
     if managed_artifacts is not None:
         if not managed_artifacts:
             return None
@@ -539,7 +613,10 @@ def _probe_model_dir(path: Path) -> LocalModel | None:
     # interrupted file that is visibly in progress.
     artifacts: list[str] = []
     for candidate in path.rglob("*"):
-        if not candidate.is_file():
+        if (
+            any(part.startswith(".") for part in candidate.relative_to(path).parts)
+            or not candidate.is_file()
+        ):
             continue
         if candidate.name.endswith(".part"):
             return None
@@ -624,11 +701,12 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
 
     root = models_dir()
     legacy_path = root / name
-    candidates: list[Path] = [legacy_path]
-    # Explicit variants are installed beside the legacy path so multiple
-    # formats/quantizations can coexist. Bare names retain compatibility by
-    # selecting a completed variant deterministically when no legacy install
-    # exists; callers that know the variant use `_model_path` instead.
+    # Installations live in the repository container: the default selection
+    # first, then other variants deterministically. Pre-container installs
+    # (`<repo>` and `<repo>--antfly-<hash>`) remain until the next pull
+    # migrates them; callers that know the variant use `_model_paths` instead.
+    installs = _container_installs(legacy_path)
+    candidates = [legacy_path / "default", *installs] if installs else [legacy_path]
     try:
         candidates.extend(
             sorted(legacy_path.parent.glob(f"{legacy_path.name}--antfly-*"))
@@ -646,19 +724,22 @@ def _find_local_model(name: str, task_hint: str | None = None) -> LocalModel | N
     return None
 
 
+def _models_for_spec(spec: ModelSpec):
+    for candidate in _model_paths(spec):
+        if model := _probe_model_dir(candidate, spec):
+            yield model
+
+
 def _find_local_model_for_spec(spec: ModelSpec) -> LocalModel | None:
     """Resolve the exact variant first, then its pre-variant legacy location."""
-
-    expected = _model_path(spec)
-    candidates = [expected]
-    legacy = models_dir() / spec.repo
-    if legacy != expected:
-        candidates.append(legacy)
-    for candidate in candidates:
-        model = _probe_model_dir(candidate)
-        if model is not None and _model_satisfies_spec(model, spec):
-            return model
-    return None
+    return next(
+        (
+            model
+            for model in _models_for_spec(spec)
+            if _model_satisfies_spec(model, spec)
+        ),
+        None,
+    )
 
 
 def find_local_model_path(name: str, task_hint: str | None = None) -> Path | None:
@@ -703,24 +784,22 @@ def ensure_model(spec: ModelSpec) -> Path:
     print(f"Downloading {spec.pull_ref}")
     subprocess.run(command, cwd=REPO_ROOT, check=True)
 
-    resolved = _probe_model_dir(_model_path(spec))
-    legacy = models_dir() / spec.repo
-    if resolved is None and legacy != _model_path(spec):
-        resolved = _probe_model_dir(legacy)
+    resolved = None
+    for resolved in _models_for_spec(spec):
+        if _model_satisfies_spec(resolved, spec):
+            return resolved.path
     if resolved is None:
         raise RuntimeError(
             f"antfly inference pull finished but could not locate {spec.request_name} in {models_dir()}"
         )
-    if not _model_satisfies_spec(resolved, spec):
-        requirement = (
-            f"projector {spec.projector}"
-            if spec.projector is not None
-            else "required artifacts"
-        )
-        raise RuntimeError(
-            f"antfly inference pull finished but {spec.request_name} is missing {requirement}"
-        )
-    return resolved.path
+    requirement = (
+        f"projector {spec.projector}"
+        if spec.projector is not None
+        else "required artifacts"
+    )
+    raise RuntimeError(
+        f"antfly inference pull finished but {spec.request_name} is missing {requirement}"
+    )
 
 
 def ensure_model_by_name(name: str, task_hint: str | None = None) -> Path | None:
@@ -764,13 +843,44 @@ def listed_model_name(available_models: set[str], request_name: str) -> str | No
     return variants[0] if variants else None
 
 
-def _listed_name_for_model_path(
-    root: Path, model_path: Path, available_models: set[str]
-) -> str | None:
-    relative = model_path.relative_to(root)
-    parts = list(relative.parts)
+def _request_name_for_model_path(root: Path, model_path: Path) -> str | None:
+    parts = list(model_path.relative_to(root).parts)
+    if any(part.startswith(".") for part in parts):
+        return None
+    if (model_path / MANAGED_DOWNLOAD_IN_PROGRESS).exists() or (
+        model_path / MANAGED_DOWNLOAD_PLAN
+    ).exists():
+        return None
+    receipt = model_path / MANAGED_DOWNLOAD_COMPLETE
+    if receipt.exists():
+        try:
+            with receipt.open("rb") as stream:
+                data = stream.read(MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES + 1)
+            if len(data) > MAX_MANAGED_DOWNLOAD_RECEIPT_BYTES:
+                return None
+            completion = json.loads(data)
+            source = completion.get("source")
+            if source:
+                repo = f"{source['owner']}/{source['name']}"
+                variant = source["variant"]
+                if variant == "auto":
+                    return repo
+                if variant.startswith("auto@"):
+                    return repo + variant[4:]
+                if variant.startswith("@"):
+                    return repo + variant
+                return f"{repo}:{variant}"
+        except (OSError, AttributeError, ValueError, KeyError, TypeError):
+            return None
+    if not parts:
+        return None
+    if len(parts) == 3:
+        if parts[0] in TASK_NAME_BY_DIR:
+            parts.pop(0)
+        else:
+            parts.pop()
     parts[-1] = parts[-1].split("--antfly-", 1)[0]
-    return listed_model_name(available_models, PurePosixPath(*parts).as_posix())
+    return PurePosixPath(*parts).as_posix()
 
 
 def default_generator_model_name(
@@ -845,11 +955,12 @@ def find_tool_model_name(available_generators: set[str] | None = None) -> str | 
                 seen.add(model_path)
                 if detect_tool_call_format(model_path) is None:
                     continue
+                request_name = _request_name_for_model_path(root, model_path)
+                if request_name is None:
+                    continue
                 if available_generators is None:
-                    return model_path.relative_to(root).as_posix()
-                if model_name := _listed_name_for_model_path(
-                    root, model_path, available_generators
-                ):
+                    return request_name
+                if model_name := listed_model_name(available_generators, request_name):
                     return model_name
 
     if available_generators is not None:
@@ -919,11 +1030,12 @@ def find_multimodal_generator_model_name(
             if not detect_multimodal_generator(model_path):
                 continue
 
+            request_name = _request_name_for_model_path(root, model_path)
+            if request_name is None:
+                continue
             if available_generators is None:
-                return model_path.relative_to(root).as_posix()
-            if model_name := _listed_name_for_model_path(
-                root, model_path, available_generators
-            ):
+                return request_name
+            if model_name := listed_model_name(available_generators, request_name):
                 return model_name
 
     if available_generators is not None:
@@ -981,14 +1093,12 @@ def maybe_pull_missing_model(path: str, payload: dict | None, response) -> bool:
         return False
     body = payload if isinstance(payload, dict) else {}
     options = body.get("audio_options") or {}
-    diarization = bool(
-        (
-            path == "/ai/v1/read"
-            and isinstance(options, dict)
-            and options.get("diarization")
-        )
-        or (path == "/ai/v1/dictate" and body.get("diarization"))
-    )
+    # Diarization is requested by an options object (present means on).
+    diarization = (
+        path == "/ai/v1/read"
+        and isinstance(options, dict)
+        and options.get("diarization") is not None
+    ) or (path == "/ai/v1/dictate" and body.get("diarization") is not None)
     missing_speaker = False
     if diarization and response.status_code == 422:
         try:
@@ -1046,34 +1156,108 @@ def _env_model_specs() -> list[ModelSpec]:
     return specs
 
 
-def bootstrap_models_for_listing(listing: dict) -> bool:
+def prefetch_test_models(
+    items: list[tuple[str, str | None]],
+    *,
+    required_model_groups: tuple[tuple[str, ...], ...] = (),
+) -> None:
+    """Provision only the selected tests' default families, before server start.
+
+    Catalog discovery must never pull weights. Explicit requests retain their
+    single-model missing-model retry, including optional secondary models.
+    """
     if not inference_download_enabled():
-        return False
-
-    env_specs = _env_model_specs()
-    explicit_keys = {(spec.task, spec.request_name.lower()) for spec in env_specs}
-    planned: list[ModelSpec] = []
-    for category, spec in LISTING_BOOTSTRAP.items():
-        if listing.get(category):
+        return
+    families = {
+        "test_chat.py": {"generators"},
+        "test_generate.py": {"generators"},
+        "test_openai_compat.py": {"generators"},
+        "test_classify.py": {"classifiers"},
+        "test_extract.py": {"extractors"},
+        "test_embed.py": {"embedders"},
+        "test_rerank.py": {"rerankers"},
+        "test_read.py": {"readers"},
+        "test_dictate.py": {"transcribers"},
+        "test_transcribe.py": {"transcribers"},
+        "test_transcription_sessions.py": {"transcribers"},
+    }
+    tasks: set[str] = set()
+    for file, affinity in items:
+        if affinity == "generator":
+            tasks.add("generators")
+        elif affinity == "reader":
+            tasks.add("readers")
+        elif affinity == "eviction":
+            # Scheduling affinity is independent of model dependencies.
+            # The compound test declares its concrete pair with inference_models.
             continue
-        planned.append(spec)
+        else:
+            tasks.update(families.get(file, ()))
+    env_specs = _env_model_specs()
+    explicit = [spec for spec in env_specs if spec.task in tasks]
+    explicit_keys = {(spec.task, spec.request_name.lower()) for spec in env_specs}
+    planned = [
+        spec
+        for task, spec in DEFAULT_E2E_MODELS.items()
+        if task in tasks
+        and not (
+            task == "generators"
+            and os.environ.get("ANTFLY_INFERENCE_DEFAULT_GENERATOR_MODEL", "").strip()
+        )
+    ]
+    planned.extend(explicit)
 
-    planned.extend(env_specs)
+    def download_allowed(spec: ModelSpec) -> bool:
+        key = (spec.task, spec.request_name.lower())
+        return (
+            not spec.large
+            or key in explicit_keys
+            or run_large_model_tests()
+            or (spec.repo == "antflydb/clipclap" and run_clipclap_contract_tests())
+        )
 
-    changed = False
+    # Resolve every declaration before doing I/O. Dependencies belong to a test,
+    # not to its scheduling affinity: an unavailable gated prerequisite must
+    # defer the entire optional group instead of downloading unused siblings.
+    groups: list[list[ModelSpec]] = []
+    for names in required_model_groups:
+        group = []
+        for name in names:
+            spec = CURATED_BY_NAME.get(name.strip().lower())
+            if spec is None:
+                raise ValueError(f"Unknown required E2E model: {name}")
+            group.append(spec)
+        groups.append(group)
+    for group in groups:
+        if all(download_allowed(spec) or model_available(spec) for spec in group):
+            planned.extend(group)
     seen: set[tuple[str, str]] = set()
     for spec in planned:
         key = (spec.task, spec.request_name.lower())
         if key in seen:
             continue
         seen.add(key)
-        if spec.large and key not in explicit_keys and not run_large_model_tests():
+        if not download_allowed(spec):
             continue
-        if model_available(spec):
-            continue
+        started = time.monotonic()
         ensure_model(spec)
-        changed = True
-    return changed
+        seconds = time.monotonic() - started
+        print(f"E2E model provisioned: {spec.request_name} ({seconds:.3f}s)")
+        if report_dir := os.environ.get("ANTFLY_INFERENCE_REPORT_DIR"):
+            destination = Path(report_dir)
+            destination.mkdir(parents=True, exist_ok=True)
+            with (destination / "model-provisioning.jsonl").open("a") as output:
+                output.write(
+                    json.dumps(
+                        {
+                            "model": spec.request_name,
+                            "task": spec.task,
+                            "phase": "provision",
+                            "seconds": seconds,
+                        }
+                    )
+                    + "\n"
+                )
 
 
 def prefetch_curated_models() -> None:

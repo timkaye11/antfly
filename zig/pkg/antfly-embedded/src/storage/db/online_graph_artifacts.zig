@@ -55,11 +55,12 @@ pub const Plan = struct {
     bindings: std.StringHashMapUnmanaged(Binding),
 
     pub fn init(alloc: Allocator, source: catalogs.Catalogs, source_binding: catalogs.Binding, receiver: catalogs.Catalogs, receiver_binding: catalogs.Binding) !Plan {
-        if (!source_binding.compatible(receiver_binding) or
+        if (!source_binding.valid() or !receiver_binding.valid() or source_binding.effect_protocol != receiver_binding.effect_protocol or
             !std.mem.eql(u8, &source.digest(), &source_binding.digest) or
             !std.mem.eql(u8, &receiver.digest(), &receiver_binding.digest) or
-            !std.mem.eql(u8, &try source.semanticDigest(alloc), &source_binding.semantic_digest) or
-            !std.mem.eql(u8, &try receiver.semanticDigest(alloc), &receiver_binding.semantic_digest)) return error.ArtifactCatalogDrift;
+            !(try source.matchesSemanticDigest(alloc, source_binding.semantic_digest)) or
+            !(try receiver.matchesSemanticDigest(alloc, receiver_binding.semantic_digest)) or
+            !std.meta.eql(try source.semanticDigest(alloc), try receiver.semanticDigest(alloc))) return error.ArtifactCatalogDrift;
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         const owned = arena.allocator();
@@ -105,7 +106,7 @@ fn edgeGeneration(raw: []const u8) !u64 {
     const header = try codec.decodeHeader(raw);
     if (header.kind != .graph_edge or header.version != codec.graph_edge_codec_version or
         !header.flags.has_graph_generation or header.flags.portable_unbound_graph_generation or
-        header.flags._reserved != 0 or header.payload_len < 36) return error.InvalidGraphTransfer;
+        header.flags.seeded or header.payload_len < 36) return error.InvalidGraphTransfer;
     const payload = raw[codec.header_len..];
     const generation = std.mem.readInt(u64, payload[0..8], .little);
     if (generation == 0 or std.mem.readInt(u32, payload[32..36], .little) != payload.len - 36)
@@ -376,11 +377,11 @@ test "online graph transfer requires explicit source effect protocol for values 
     try pages.validateArtifactEffect(source, edge, raw);
     try pages.validateArtifactEffect(source, edge, null);
     try std.testing.expectError(error.InvalidMergePage, pages.validateArtifactEffect(source, catalogs.ordered_key, "foreign authority"));
-    for ([_]u16{ 16, 17 }) |protocol| {
+    for ([_]u16{ 16, 17, 18 }) |protocol| {
         source.artifact_catalog.?.effect_protocol = protocol;
         try pages.validateArtifactEffect(source, edge, raw);
         try pages.validateArtifactEffect(source, edge, null);
     }
-    source.artifact_catalog.?.effect_protocol = 18;
+    source.artifact_catalog.?.effect_protocol = std.math.maxInt(u16);
     try std.testing.expectError(error.InvalidMergePage, pages.validateArtifactEffect(source, edge, raw));
 }

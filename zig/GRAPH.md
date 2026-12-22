@@ -26,6 +26,33 @@ recovery: primary-store durability, replay journal, enrichment state hashes,
 managed-index applied sequence, and reverse-index rebuild from owned outgoing
 edges.
 
+## Acyclic multi-parent relationships
+
+Set `topology` to `dag` on an edge type to allow multiple parents while
+rejecting cycles. For example, the following index puts every `broader`
+relationship in one constraint domain across the table's shards.
+
+```json
+{
+  "type": "graph",
+  "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}]
+}
+```
+
+Activation scans the existing graph before reporting the index queryable.
+A cycle in an explicit or field-derived batch rejects the whole batch with
+HTTP 409 and code `graph_cycle`. An atomic batch can remove old parents and
+add new ones in the same request. Validation considers the resulting graph.
+Each constrained edge type is independent.
+
+A generated candidate can fail after its source row commits. Inspect the
+graph producer at `GET /tables/{table}/documents/{key}/artifacts/{producer}`.
+A rejected first output is missing. A rejected replacement leaves the last
+accepted output stale. A later valid replacement can repair the output.
+Validation limits and transient ownership changes yield retryable failures.
+Runtime admission, recovery, and benchmarks are described in the
+[DAG constraint design](DAG_CONSTRAINTS.md).
+
 ## Relationship deletion durability
 
 Primary graph relationship artifacts are the durable authority for graph replay,
@@ -177,9 +204,11 @@ index; equal keys in other tables cannot match it. Returned paths retain the
 seed table, including paths that finish in the query table. Entirely local paths
 keep the compact representation without an additional table array.
 
-Server incoming queries on cross-table resolver graphs require explicit start
-identities; bare keys return `qualified_start_identity_required` rather than a
-misleading empty result. Distributed traversal requires `deduplicate_nodes=true`;
+Bare keys select the queried table for incoming, outgoing and bidirectional
+traversals. To follow incoming edges from a foreign resolver target, use
+`start.identities` with the target's logical `table` and `key`.
+
+Distributed traversal requires `deduplicate_nodes=true`;
 an unsupported false value reports `deduplicate_nodes_must_be_true`, including
 for incoming queries. Use separate queries per seed with `include_paths=true`
 when separate seed provenance is required.
@@ -446,7 +475,7 @@ The shorthand shape should reuse Antfly's public enrichment config fields:
       "value": "body"
     },
     "content_type": "application/json",
-    "producer_json": {
+    "producer": {
       "type": "extractor",
       "config": {
         "provider": "antfly",
@@ -759,7 +788,7 @@ This historical shorthand illustrates the dependency chain; use
       "value": "body"
     },
     "content_type": "application/json",
-    "producer_json": {
+    "producer": {
       "type": "extractor",
       "config": {
         "provider": "antfly",

@@ -16,6 +16,49 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 
+test "external lake Cypher execution reads immutable native document and graph cuts with privacy-bound statistics" {
+    const a = std.testing.allocator;
+    var directory = try local.common_test_directory.TestDirectory.init("native-stats-privacy");
+    defer directory.cleanup();
+    var db = try local.storage_db_db.DB.open(a, directory.path(), .{});
+    defer db.close();
+    const contract = local.api_local_query_contract;
+    const version = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_][]const u8{
+        "\"query_request\":{\"query\":{\"match_all\":{}}}",
+        "\"fields\":[]",
+        "\"background_fields\":[]",
+    }) |mode| {
+        const unbound = try std.fmt.allocPrint(a, "{{{s}}}", .{mode});
+        defer a.free(unbound);
+        var parsed_unbound = try contract.parseTextStatsRequest(a, "docs", unbound);
+        defer parsed_unbound.deinit(a);
+        for ([_][]const u8{ "none", version }) |expected| {
+            const body = try std.fmt.allocPrint(a, "{{\"_privacy_policy_version\":\"{s}\",{s}}}", .{ expected, mode });
+            defer a.free(body);
+            var parsed = try contract.parseTextStatsRequest(a, "docs", body);
+            defer parsed.deinit(a);
+            const bound = switch (parsed) {
+                .query_request => |request| request.req.privacy_policy_version,
+                .explicit_fields => |request| request.privacy_policy_version,
+                .background_fields => |request| request.privacy_policy_version,
+            };
+            try std.testing.expectEqual(@as([64]u8, @splat(if (std.mem.eql(u8, expected, "none")) 0 else 'a')), bound.?);
+            if (std.mem.eql(u8, expected, "none")) {
+                const response = try local.storage_local_query.executeStorageKernelTextStats(a, &db, "docs", body);
+                defer a.free(response);
+            } else try std.testing.expectError(error.IndexRebuilding, local.storage_local_query.executeStorageKernelTextStats(a, &db, "docs", body));
+        }
+        for ([_][]const u8{ "\"bad\"", "7", "\"gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg\"" }) |invalid| {
+            const body = try std.fmt.allocPrint(a, "{{\"_privacy_policy_version\":{s},{s}}}", .{ invalid, mode });
+            defer a.free(body);
+            try std.testing.expectError(error.InvalidQueryRequest, contract.parseTextStatsRequest(a, "docs", body));
+        }
+    }
+    const conflict = "{\"_privacy_policy_version\":\"none\",\"query_request\":{\"query\":{\"match_all\":{}},\"_privacy_policy_version\":\"" ++ version ++ "\"}}";
+    try std.testing.expectError(error.InvalidQueryRequest, contract.parseTextStatsRequest(a, "docs", conflict));
+}
+
 test "external lake composed native cut preserves primary and vector generations across writes and restart" {
     try verifyNativeCut(false);
     try verifyNativeCut(true);
@@ -215,9 +258,25 @@ test "external lake native cursor capability fences recipe incarnation scope and
     try std.testing.expectEqual(@as(u16, 3), descriptor.version);
     try std.testing.expectEqual(@as(usize, 64), descriptor.cover[0].generation_id.?.len);
     try std.testing.expectEqual(@as(usize, 1), descriptor.cover.len);
-    const legacy = try retained.save(a, &store, @splat(1), std.testing.io, table, 100, .none);
-    defer a.free(legacy);
-    try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), legacy, table, 101, .none));
+    try std.testing.expectError(error.CatalogGenerationChanged, retained.saveWithCover(a, &store, @splat(1), std.testing.io, table, 100, 1000, &.{}, .none));
+    const envelopes = @import("lake_generation_envelope.zig");
+    const original = try envelopes.decode(arena.allocator(), retained.prefix, token, 4 * 1024 * 1024);
+    const stores = @import("../serverless/artifacts/store.zig");
+    const scope = (try stores.uploadScopeFromArtifactId(original.id)).?;
+    for ([_]u16{ 1, 2, 3 }) |version| {
+        var retired = descriptor;
+        retired.version = version;
+        retired.cover = switch (version) {
+            1 => &.{},
+            2 => descriptor.cover,
+            else => &cover, // A v3 descriptor needs per-range generation IDs.
+        };
+        const bytes = try std.json.Stringify.valueAlloc(arena.allocator(), retired, .{});
+        var meta = try store.putScoped(scope, bytes, .none);
+        defer meta.deinit(store.allocator);
+        const invalid = try envelopes.encode(arena.allocator(), retained.prefix, meta);
+        try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), invalid, table, 101, .none));
+    }
     try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(2), token, table, 101, .none));
     try std.testing.expectError(error.CatalogGenerationChanged, retained.load(arena.allocator(), &store, @splat(1), token, table, @import("lake_retained_cut.zig").ttl_ms + 100, .none));
     table.table_id = 8;
@@ -434,7 +493,7 @@ test "external lake Cypher execution reads immutable native document and graph c
         }
         defer materialized.deinit();
         // An unrelated owner capability must never authorize mutable capture.
-        var wrong_owner: DB.StatementReadFence = .{ .source = &snapshot, .primary = undefined, .replay = undefined };
+        var wrong_owner: DB.StatementReadFence = .{ .owner = &snapshot, .primary = undefined, .replay = undefined };
         var invalid_capture: DB.CypherBackend = .{ .tables = &.{.{ .name = "docs", .db = &db, .capture_fence = &wrong_owner }}, .authority = authority, .ttl_now_ns = @import("antfly_platform").time.realtimeNs() };
         try std.testing.expectError(error.CypherSnapshotRequired, cypher.snapshot.Materialized.create(a, invalid_capture.backend(), graph, .{}));
         const read_input: local.storage_statement_read_fence.GraphInput = .{ .durable = durable, .indexes = if (durable) null else &.{"links"}, .catalog_json = catalog_json, .table = "docs", .table_id = 7, .cut_id = @splat('d'), .expires_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms + 60_000, .ttl_now_ns = @import("antfly_platform").time.realtimeNs() };
@@ -902,7 +961,9 @@ test "external lake Cypher execution hides pending privacy records in native poi
         defer a.free(visible);
         defer if (visible[0]) |*row| row.deinit(a);
         try std.testing.expect(visible[0] != null);
-        try std.testing.expectEqualStrings("private source", visible[0].?.json.object.get("body").?.string);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, visible[0].?.json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("private source", parsed.value.object.get("body").?.string);
     }
     // Install only the catalog guard. There is deliberately no published
     // privacy artifact, so every point projection must hide this primary row.
@@ -929,4 +990,22 @@ test "external lake Cypher execution hides pending privacy records in native poi
         try std.testing.expect(hidden[0] == null);
     }
     try std.testing.expectError(error.IndexRebuilding, db.getCypherPinnedDocuments(a, &cut, &.{"one"}, .{ .privacy_policy_version = @as([64]u8, @splat('a')), .fields = &.{}, .include_all_fields = false }));
+}
+
+test "external lake Cypher execution reads immutable native document and graph cuts preserve relational vector receipt validation" {
+    const a = std.testing.allocator;
+    var directory = try local.common_test_directory.TestDirectory.init("relational-external-vector-receipts");
+    defer directory.cleanup();
+    var db = try local.storage_db_db.DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtime_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"metadata":{"type":"object"},"revision":{"type":"string"},"embedding":{"type":"array","items":{"type":"number"}}},"additionalProperties":false}}}}
+    );
+    try db.addIndex(.{ .name = "external_v1", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"l2_squared\",\"external\":true,\"external_vector_space\":\"recipe-v1\"}" });
+    // Relational ingress accepts schema fields; external vector envelopes are
+    // tested by the document-mode contract. A receipt without an authored
+    // vector must still be rejected before the parsed relational root expires.
+    try db.batch(.{ .writes = &.{.{ .key = "matched", .value = "{\"revision\":\"r1\",\"metadata\":{}}" }} });
+    try std.testing.expectError(error.InvalidEmbedding, db.batch(.{ .writes = &.{.{ .key = "matched", .value = "{\"revision\":\"r2\",\"metadata\":{\"embedding_spaces\":{\"external_v1\":\"recipe-v1\"}}}" }} }));
+    try db.batch(.{ .writes = &.{.{ .key = "matched", .value = "{\"revision\":\"r2\",\"metadata\":{}}" }} });
 }

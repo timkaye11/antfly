@@ -107,6 +107,25 @@ pub const Job = struct {
 };
 
 test "relational index system source publication job survives polling deadlines reuses receipts and joins on close" {
+    const Fixture = struct {
+        // Direct fixtures lack the Raft driver, which retries an entry while
+        // background maintenance holds the owner apply lock. Mirror that retry.
+        fn applyCommittedEntry(db: anytype, request: @import("types.zig").BatchRequest, entry: @import("types.zig").OrderedApplyReceipt) !void {
+            const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+            const clock = @import("antfly_platform").time;
+            const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+            while (true) {
+                return adapter.applyOrdered(db, request, entry) catch |err| switch (err) {
+                    error.RaftApplyWriterUnavailable => {
+                        if (clock.monotonicNs() >= deadline) return err;
+                        try std.testing.io.sleep(.fromMilliseconds(2), .awake);
+                        continue;
+                    },
+                    else => return err,
+                };
+            }
+        }
+    };
     const alloc = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -123,7 +142,7 @@ test "relational index system source publication job survives polling deadlines 
         try db.batch(.{ .writes = &.{.{ .key = "a", .value = "{\"original\":true}" }} });
         const identity = try db.relationalTopologyIdentity();
         scope = .{ .fence = .{ .admission_epoch = identity.next_epoch, .transition_id = 7, .attempt = 1, .owner_group_id = 2, .peer_group_id = 3, .role = .merge_source, .namespace = identity.namespace, .catalog_digest = identity.catalog_digest }, .receiver_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .consumer_epoch = 1, .copy_attempt = .{ .donor_term = 1, .sequence = 1 } };
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 1 });
+        try Fixture.applyCommittedEntry(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 1 });
         var gate: Gate = .{};
         db.local_execution.source_publication.test_gate = &gate;
         try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
@@ -148,10 +167,29 @@ test "relational index system source publication job survives polling deadlines 
         // another exporter or recapturing the live primary.
         try std.testing.expect(certificate.eql((try db.local_execution.source_publication.poll(db, scope, .none)).?));
         try std.testing.expect(db.local_execution.source_publication.future == null);
+        try Fixture.applyCommittedEntry(db, .{ .online_source = .{ .publish_certificate = .{ .scope = scope, .certificate = certificate } } }, .{ .term = 1, .index = 2 });
+        const root = try pin.pathAlloc(alloc, path, scope);
+        defer alloc.free(root);
+        const receipt = try std.fmt.allocPrint(alloc, "{s}/source.certificate", .{root});
+        defer alloc.free(receipt);
+        const artifact = try std.fmt.allocPrint(alloc, "{s}/source.afb2", .{root});
+        defer alloc.free(artifact);
+        try std.Io.Dir.cwd().deleteFile(io, receipt);
+        try std.Io.Dir.cwd().deleteFile(io, artifact);
+        // A follower can apply publication before ever exporting its local
+        // seal. Recover under the same supervised lifetime, not the RPC's.
+        var recovery_gate: Gate = .{};
+        db.local_execution.source_publication.test_gate = &recovery_gate;
+        try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
+        try recovery_gate.entered.wait(io);
+        try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
+        recovery_gate.proceed.set(io);
+        try db.local_execution.source_publication.completed.wait(io);
+        try std.testing.expect(certificate.eql((try db.local_execution.source_publication.poll(db, scope, .none)).?));
         scope.consumer_epoch = 2;
         scope.fence.transition_id = 8;
         scope.copy_attempt.sequence = 2;
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 2 });
+        try Fixture.applyCommittedEntry(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 3 });
         var gate: Gate = .{};
         db.local_execution.source_publication.test_gate = &gate;
         try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
@@ -167,12 +205,12 @@ test "relational index system source publication job survives polling deadlines 
         try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
         try db.local_execution.source_publication.completed.wait(io);
         const retried = (try db.local_execution.source_publication.poll(db, scope, .none)).?;
-        try std.testing.expectEqual(@as(u64, 2), retried.cut.applied_index);
+        try std.testing.expectEqual(@as(u64, 3), retried.cut.applied_index);
         const old_scope = scope;
         scope.consumer_epoch = 3;
         scope.fence.transition_id = 9;
         scope.copy_attempt.sequence = 3;
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 3 });
+        try Fixture.applyCommittedEntry(&db, .{ .online_source = .{ .admit = .{ .scope = scope } } }, .{ .term = 1, .index = 4 });
         var gate: Gate = .{};
         db.local_execution.source_publication.test_gate = &gate;
         try std.testing.expect(try db.local_execution.source_publication.poll(db, scope, .none) == null);
@@ -182,7 +220,7 @@ test "relational index system source publication job survives polling deadlines 
         // Replicated release signals only the matching exporter. It returns
         // without opening its gate or joining the job; the worker observes
         // the cancellation independently and relinquishes its pin resources.
-        try @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter.applyOrdered(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 4 });
+        try Fixture.applyCommittedEntry(&db, .{ .online_source = .{ .release = scope } }, .{ .term = 1, .index = 5 });
         try std.testing.expect(db.local_execution.source_publication.canceled.load(.acquire));
         try db.local_execution.source_publication.completed.wait(io);
         try std.testing.expectEqual(error.Canceled, db.local_execution.source_publication.failure.?);

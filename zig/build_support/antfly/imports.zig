@@ -54,6 +54,7 @@ pub const AntflyRootImports = struct {
     inference_engine: *std.Build.Module,
     shared_inference_core: bool = false,
     darwin_release_memory: bool = false,
+    linux_cpu_debug_archives: bool = false,
     darwin_shared_storage_sdk27: bool = false,
     darwin_cross_release_memory: bool = false,
     sanitize_thread: bool = false,
@@ -74,6 +75,7 @@ pub const AntflyRootImports = struct {
     // HTTP schema serving is opt-in at the owning compilation roots.
     embedded_openapi: *std.Build.Module,
     raft_engine: *std.Build.Module,
+    quepaxa: *std.Build.Module,
     public_openapi: *std.Build.Module,
     public_server_openapi: *std.Build.Module,
     client_openapi: *std.Build.Module,
@@ -108,6 +110,7 @@ pub const AntflyRootImports = struct {
     reranking_openapi: *std.Build.Module,
     extraction_openapi: *std.Build.Module,
     transcribing: *std.Build.Module,
+    documents: *std.Build.Module,
     reader_config: *std.Build.Module,
     readers: *std.Build.Module,
     extracting: *std.Build.Module,
@@ -120,6 +123,7 @@ pub const AntflyRootImports = struct {
     vector: *std.Build.Module,
     vectorindex: *std.Build.Module,
     hash: *std.Build.Module,
+    compress: *std.Build.Module,
     matcher: *std.Build.Module,
     resolver: *std.Build.Module,
     casbin: *std.Build.Module,
@@ -138,6 +142,8 @@ pub const AntflyRootImports = struct {
     inference_hf_tokenizer: *std.Build.Module,
     inference_fixed_tokenizer_data: *std.Build.Module,
     inference_chunker: *std.Build.Module,
+    inference_audio: *std.Build.Module,
+    media: *std.Build.Module,
     image: *std.Build.Module,
     font: *std.Build.Module,
     pdf: *std.Build.Module,
@@ -155,6 +161,7 @@ pub const AntflyRootImports = struct {
 
     const import_table = [_]struct { name: []const u8, field: []const u8 }{
         .{ .name = "raft_engine", .field = "raft_engine" },
+        .{ .name = "quepaxa", .field = "quepaxa" },
         .{ .name = "antfly_public_openapi", .field = "public_openapi" },
         .{ .name = "antfly_public_server_openapi", .field = "public_server_openapi" },
         .{ .name = "antfly_client_openapi", .field = "client_openapi" },
@@ -189,6 +196,7 @@ pub const AntflyRootImports = struct {
         .{ .name = "antfly_reranking_openapi", .field = "reranking_openapi" },
         .{ .name = "antfly_extraction_openapi", .field = "extraction_openapi" },
         .{ .name = "antfly_transcribing", .field = "transcribing" },
+        .{ .name = "antfly_documents", .field = "documents" },
         .{ .name = "antfly_reader_config", .field = "reader_config" },
         .{ .name = "antfly_readers", .field = "readers" },
         .{ .name = "antfly_extracting", .field = "extracting" },
@@ -201,6 +209,7 @@ pub const AntflyRootImports = struct {
         .{ .name = "antfly_vector", .field = "vector" },
         .{ .name = "antfly_vectorindex", .field = "vectorindex" },
         .{ .name = "antfly_hash", .field = "hash" },
+        .{ .name = "antfly_compress", .field = "compress" },
         .{ .name = "antfly_matcher", .field = "matcher" },
         .{ .name = "antfly_resolver", .field = "resolver" },
         .{ .name = "antfly_casbin", .field = "casbin" },
@@ -219,6 +228,8 @@ pub const AntflyRootImports = struct {
         .{ .name = "inference_hf_tokenizer", .field = "inference_hf_tokenizer" },
         .{ .name = "inference_fixed_tokenizer_data", .field = "inference_fixed_tokenizer_data" },
         .{ .name = "inference_chunker", .field = "inference_chunker" },
+        .{ .name = "inference_audio", .field = "inference_audio" },
+        .{ .name = "antfly_media", .field = "media" },
         .{ .name = "antfly_image", .field = "image" },
         .{ .name = "antfly_font", .field = "font" },
         .{ .name = "antfly_pdf", .field = "pdf" },
@@ -327,7 +338,10 @@ pub const AntflyRootImports = struct {
     // keep owner-specific dependencies in their constructors below.
     fn configureDatabase(self: @This(), mod: *std.Build.Module, link_libc: bool) void {
         self.configureBase(mod, link_libc);
+        // Document extraction carries cancellation through this shared contract.
+        mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
         self.addImport(mod, "chunking_api_openapi");
+        self.addImport(mod, "documents");
         inline for (.{
             "bloom",            "chunking",           "common_openapi",    "credentials",
             "embeddings",       "embeddings_openapi", "extracting",        "generating",
@@ -338,7 +352,7 @@ pub const AntflyRootImports = struct {
             "query_openapi",    "reader_config",      "readers",           "regex",
             "reranking",        "scraping",           "source_reference",  "synthesizing",
             "transcribing",     "vector",             "fst",               "schema_openapi",
-            "sql_regex",        "resolver",
+            "sql_regex",        "resolver",           "compress",
         }) |field| self.addImport(mod, field);
     }
 
@@ -349,6 +363,8 @@ pub const AntflyRootImports = struct {
         "scraping_openapi",         "vectorindex",
     };
     const api_imports = .{
+        "inference_audio",
+        "media",
         "inference_api",
         "extraction_openapi",
         "exa_api",
@@ -426,8 +442,10 @@ pub const AntflyRootImports = struct {
         mod.addImport("antfly_cancellation", self.cancellation);
         mod.addImport("antfly_template_content", implementation.template_content);
         mod.addImport("antfly_runtime_fs", self.runtime_fs);
+        // Extraction clients carry the caller's request deadline/cancellation.
+        mod.addImport("antfly_inference_execution_context", implementation.inference_execution_context);
         mod.link_libc = link_libc;
-        inline for (.{ "image", "font", "pdf", "json", "scraping", "scraping_openapi", "reader_config", "chunking", "hash", "httpx", "structlog" }) |field| implementation.addImport(mod, field);
+        inline for (.{ "image", "font", "pdf", "json", "scraping", "scraping_openapi", "reader_config", "documents", "chunking", "hash", "httpx", "structlog" }) |field| implementation.addImport(mod, field);
         if (self.pdf_implementation) |raw_pdf| mod.addImport("antfly_pdf", raw_pdf);
         if (self.pdf_native_contract) |contract| mod.addImport("pdf_native_contract", contract);
         if (self.image_native_contract) |contract| mod.addImport("image_native_contract", contract);
@@ -450,6 +468,8 @@ pub const AntflyRootImports = struct {
         mod.addImport("lake_execution_options", self.lake_provider_options);
         mod.addImport("antfly_provision_contract", self.provision_contract);
         inline for (object_runtime_imports) |field| self.addImport(mod, field);
+        // Named enrichment asset producers (#1791) parse extraction schemas.
+        self.addImport(mod, "extraction_openapi");
         addSnowballModule(b, mod);
     }
 
@@ -525,6 +545,11 @@ pub const AntflyRootImports = struct {
                 self.filesystem_capacity_source_file,
                 self.platform_target,
             );
+            // The platform module already provides the anchor on Linux even
+            // when it was configured without libc.
+            if (self.platform_target.result.os.tag != .linux) {
+                platform_build.addNativeFdCacheSource(mod, self.filesystem_capacity_source_file, self.platform_target);
+            }
         }
         mod.link_libc = link_libc;
     }

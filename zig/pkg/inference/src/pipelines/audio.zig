@@ -31,6 +31,7 @@ pub const DecodeOptions = generic.DecodeOptions;
 pub const EncodedClip = generic.EncodedClip;
 pub const decodeWav = generic.decodeWav;
 pub const detectFormat = generic.detectFormat;
+pub const mimeForBytes = generic.mimeForBytes;
 pub const detectFormatFromMime = generic.detectFormatFromMime;
 pub const detectFormatFromFilename = generic.detectFormatFromFilename;
 pub const decode = generic.decode;
@@ -44,6 +45,7 @@ pub const canDecodeWithOptions = generic.canDecodeWithOptions;
 pub const downmixToMono = generic.downmixToMono;
 pub const resample = generic.resample;
 pub const copyOrResample = generic.copyOrResample;
+pub const copyOrResampleParts = generic.copyOrResampleParts;
 pub const logMelSpectrogramWithConfig = generic.logMelSpectrogramWithConfig;
 
 /// Only exact decoded zero establishes silence; quiet nonzero samples must
@@ -145,7 +147,7 @@ pub fn whisperMelFromPcmSecondsMels(
     const prepared = try copyOrResample(allocator, window, sample_rate, WHISPER_SAMPLE_RATE);
     defer allocator.free(prepared);
     const bounded = prepared[0..@min(prepared.len, @as(usize, seconds) * WHISPER_SAMPLE_RATE)];
-    if (blas_available and !platform.env.getenvBool("TERMITE_WHISPER_DISABLE_BLAS_MEL")) {
+    if (blas_available and !platform.env.getenvBool("ANTFLY_WHISPER_DISABLE_BLAS_MEL")) {
         return whisperLogMelBlas(allocator, bounded, seconds, n_mels);
     }
     var config = WHISPER_CONFIG;

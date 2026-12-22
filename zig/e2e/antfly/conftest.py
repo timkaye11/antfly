@@ -215,6 +215,26 @@ def internal_service_headers() -> dict[str, str]:
     return {"X-Antfly-Trusted-Principal": f"{signing_input}.{encoded_signature}"}
 
 
+def setting_authority_header(body: bytes, purpose: str) -> dict[str, str]:
+    expires = int(time.time()) + 60
+    key = hmac.digest(
+        os.environ["ANTFLY_SETTING_AUTHORITY_SECRET"].encode(),
+        b"antfly/sql-setting-authority/key/v1",
+        "sha256",
+    )
+    payload = (
+        b"sql-setting-catalog-v1"
+        + os.environ["ANTFLY_SETTING_AUTHORITY_ISSUER"].encode()
+        + b"\0"
+        + purpose.encode()
+        + expires.to_bytes(8, "little", signed=True)
+        + hashlib.sha256(body).digest()
+    )
+    return {
+        "X-Antfly-Setting-Grant": f"v1:{expires}:{hmac.digest(key, payload, 'sha256').hex()}"
+    }
+
+
 def resolve_binary_path(binary: str) -> str:
     return str(Path(binary).expanduser().resolve())
 
@@ -343,6 +363,7 @@ def wait_for_server(
     allow_unauthorized: bool = False,
     processes: list[tuple[str, subprocess.Popen[Any]]] | None = None,
     listener_ready: Callable[[], bool] | None = None,
+    required_successes: int = 2,
 ) -> bool:
     deadline = time.monotonic() + timeout
     consecutive_successes = 0
@@ -359,11 +380,11 @@ def wait_for_server(
                 return False
             if resp.ok:
                 consecutive_successes += 1
-                if consecutive_successes >= 2:
+                if consecutive_successes >= required_successes:
                     return True
             elif allow_unauthorized and resp.status_code == 401:
                 consecutive_successes += 1
-                if consecutive_successes >= 2:
+                if consecutive_successes >= required_successes:
                     return True
             else:
                 consecutive_successes = 0
@@ -516,9 +537,22 @@ class IndexReadinessProtocolError(AssertionError):
 
 
 def _canonical_index_readiness(status: dict[str, Any]) -> dict[str, Any] | None:
-    if "readiness" not in status:
+    if "readiness_state" in status:
+        milestones = status.get("milestones")
+        if not isinstance(milestones, dict):
+            raise IndexReadinessProtocolError("status.milestones must be an object")
+        readiness = {**status, "state": status["readiness_state"]}
+        for field in ("queryable", "complete"):
+            milestone = milestones.get(field)
+            if not isinstance(milestone, dict):
+                raise IndexReadinessProtocolError(
+                    f"status.milestones.{field} must be an object"
+                )
+            readiness[field] = milestone.get("reached")
+    elif "readiness" in status:
+        readiness = status["readiness"]
+    else:
         return None
-    readiness = status["readiness"]
     if not isinstance(readiness, dict):
         raise IndexReadinessProtocolError(
             "status.readiness must be an object when present, "
@@ -575,7 +609,6 @@ def ready_index_status(
     # Current status owns readiness through milestone-specific facts. Once the
     # requested milestone is reached, background work belonging only to a
     # later milestone must not be reinterpreted as a blocker by this client.
-    # Absence of `milestones` identifies the released v0.2.0 fallback below.
     if isinstance(status.get("milestones"), dict):
         milestone = status["milestones"].get(until)
         readiness = _canonical_index_readiness(status)
@@ -594,29 +627,23 @@ def ready_index_status(
             return None
         return status
 
-    # v0.2.0 has no milestone contract. Its only safe interpretation is the
-    # historical fully-settled state for either requested milestone.
+    # Released v0.3.x lake and serverless observations may lack milestones.
     readiness = _canonical_index_readiness(status)
-    if readiness is not None:
-        if readiness.get("state") != "ready":
-            return None
-        if (
-            readiness.get("queryable") is not True
-            or readiness.get("complete") is not True
-        ):
-            return None
-        published_revision = readiness.get("published_revision")
-        target_revision = readiness.get("target_revision")
-        # Revision receipts are optional for immutable serverless artifacts
-        # that do not expose a replay domain. When a receipt is present, the
-        # parser above guarantees a complete integer pair and readiness must
-        # still fail closed until the published revision reaches its target.
-        if published_revision is not None and published_revision < target_revision:
-            return None
+    if readiness is None:
+        return None
+    if readiness.get("state") != "ready":
+        return None
+    if readiness.get("queryable") is not True or readiness.get("complete") is not True:
+        return None
+    published_revision = readiness.get("published_revision")
+    target_revision = readiness.get("target_revision")
+    # Revision receipts are optional for immutable serverless artifacts
+    # that do not expose a replay domain. When a receipt is present, the
+    # parser above guarantees a complete integer pair and readiness must
+    # still fail closed until the published revision reaches its target.
+    if published_revision is not None and published_revision < target_revision:
+        return None
     if "backfill_state" in status and status.get("backfill_state") != "ready":
-        # v0.2.0 exposes this field without canonical readiness. Current
-        # serverless artifacts can expose both, so neither signal may weaken
-        # the other when milestones are absent.
         return None
     if status.get("materialization_blocked", False):
         return None
@@ -845,12 +872,23 @@ def _log_contains_since(path: Path, offset: int, message: str) -> bool:
 
 
 def _read_log_tail(path: Path, *, limit: int = 200000) -> str:
-    if not path.exists():
+    if limit <= 0:
         return ""
-    data = path.read_text(errors="replace")
-    if len(data) <= limit:
-        return data
-    return data[-limit:]
+    # Four bytes cover any UTF-8 character, including a normalized CRLF.
+    # Bound the read even if the child keeps appending after the seek.
+    window = 4 * limit
+    try:
+        with path.open("rb") as log:
+            end = log.seek(0, os.SEEK_END)
+            log.seek(max(0, end - window))
+            data = log.read(min(end, window))
+    except FileNotFoundError:
+        return ""
+    return (
+        data.decode("utf-8", errors="replace")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")[-limit:]
+    )
 
 
 def _e2e_backup_connections() -> dict:
@@ -898,7 +936,7 @@ def _e2e_backup_connections() -> dict:
 
 
 def _write_remote_content_e2e_config(
-    root: Path, *, pgwire_port: int | None = None
+    root: Path, *, pgwire_port: int | None = None, pgwire_options: dict | None = None
 ) -> Path:
     config_path = root / "antfly-e2e.json"
     config_path.write_text(
@@ -909,6 +947,7 @@ def _write_remote_content_e2e_config(
                 **(
                     {
                         "pgwire": {
+                            **(pgwire_options or {}),
                             "enabled": True,
                             "bind_host": "127.0.0.1",
                             "bind_port": pgwire_port,
@@ -936,7 +975,15 @@ def _write_remote_content_e2e_config(
 
 
 class AntflyServer:
-    def __init__(self, binary: str, host: str, port: int):
+    def __init__(
+        self,
+        binary: str,
+        host: str,
+        port: int,
+        *,
+        config_path: Path | None = None,
+        sql_worker: bool = False,
+    ):
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
             setup.callback(self.port_reservations.close)
@@ -948,19 +995,20 @@ class AntflyServer:
             self.log_path = root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             env = os.environ.copy()
-            env.update(
-                {
-                    "ANTFLY_SERVERLESS_ARTIFACTS_URI": f"file://{root / 'artifacts'}",
-                    "ANTFLY_SERVERLESS_MANIFESTS_URI": f"file://{root / 'manifests'}",
-                    "ANTFLY_SERVERLESS_WAL_URI": f"file://{root / 'wal'}",
-                    "ANTFLY_SERVERLESS_PROGRESS_URI": f"file://{root / 'progress'}",
-                    "ANTFLY_SERVERLESS_CATALOG_URI": f"file://{root / 'catalog'}",
-                    "ANTFLY_SERVERLESS_QUERY_CACHE_DIR": str(root / "cache"),
-                }
-            )
+            if sql_worker:
+                env["ANTFLY_SQL_QUERY_WORKERS"] = json.dumps([self.url])
+            env["ANTFLY_SERVERLESS_QUERY_CACHE_DIR"] = str(root / "cache")
             command = _serverless_combined_command(
                 binary, host=host, port=port, root=root
             )
+            for lane in ("artifacts", "manifests", "wal", "progress", "catalog"):
+                key = f"ANTFLY_SERVERLESS_{lane.upper()}_URI"
+                if config_path is None:
+                    env[key] = (root / lane).as_uri()
+                else:
+                    env.pop(key, None)
+            if config_path is not None:
+                command.extend(["--config", str(config_path)])
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
         try:
@@ -978,8 +1026,8 @@ class AntflyServer:
             self.stop()
             raise
         if not wait_for_server(self.url, processes=[("server", self.proc)]):
-            self.stop()
             out = _read_log_tail(self.log_path)
+            self.stop()
             raise RuntimeError(f"Server failed to start at {self.url}\n{out}")
 
     def debug_logs(self) -> str:
@@ -1264,6 +1312,7 @@ class StatefulAntflyServer:
         *,
         auth_enabled: bool = False,
         data_config: dict | None = None,
+        metadata_config: dict | None = None,
     ):
         self.binary = binary
         self.host = host
@@ -1283,8 +1332,22 @@ class StatefulAntflyServer:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            self.metadata_config_path = None
+            if metadata_config is not None:
+                self.metadata_config_path = self.root / "metadata-config.json"
+                self.metadata_config_path.write_text(
+                    json.dumps(metadata_config), encoding="utf-8"
+                )
+            self.pgwire_port = None
             self.data_config_path = None
             if data_config is not None:
+                listener = data_config.get("pgwire", {})
+                if listener.get("enabled") and listener.get("bind_port") == 0:
+                    self.pgwire_port = self.port_reservations.reserve()
+                    data_config = {
+                        **data_config,
+                        "pgwire": {**listener, "bind_port": self.pgwire_port},
+                    }
                 self.data_config_path = self.root / "data-config.json"
                 self.data_config_path.write_text(
                     json.dumps(data_config), encoding="utf-8"
@@ -1301,6 +1364,9 @@ class StatefulAntflyServer:
                 self.metadata_admin_port,
                 self.data_raft_port,
             ) = self.port_reservations.reserve_many(3)
+            self.data_ports = (self.port, self.data_raft_port)
+            if self.pgwire_port is not None:
+                self.data_ports += (self.pgwire_port,)
             self.metadata_admin_url = f"http://{host}:{self.metadata_admin_port}"
             setup.pop_all()
 
@@ -1325,6 +1391,8 @@ class StatefulAntflyServer:
             admin_port=self.metadata_admin_port,
             root=self.root,
         )
+        if self.metadata_config_path is not None:
+            metadata_command.extend(["--config", str(self.metadata_config_path)])
         self.metadata_proc = self.port_reservations.handoff_to(
             (self.metadata_port, self.metadata_admin_port),
             lambda: subprocess.Popen(
@@ -1358,7 +1426,7 @@ class StatefulAntflyServer:
         if self.data_config_path is not None:
             data_command.extend(["--config", str(self.data_config_path)])
         self.data_proc = self.port_reservations.handoff_to(
-            (self.port, self.data_raft_port),
+            self.data_ports,
             lambda: subprocess.Popen(
                 data_command,
                 env=(
@@ -1394,27 +1462,27 @@ class StatefulAntflyServer:
             )
 
     def debug_logs(self) -> str:
-        self.metadata_log_file.flush()
-        self.data_log_file.flush()
+        for log in (self.metadata_log_file, self.data_log_file):
+            if not log.closed:
+                log.flush()
         metadata_out = _read_log_tail(self.metadata_log_path)
         data_out = _read_log_tail(self.data_log_path)
         return f"[metadata]\n{metadata_out}\n[data]\n{data_out}"
 
-    def _stop_processes(self) -> None:
-        if self.data_proc is not None and self.data_proc.poll() is None:
-            self.data_proc.send_signal(signal.SIGTERM)
+    def _stop_processes(self, *, crash: bool = False) -> None:
+        for proc in (self.data_proc, self.metadata_proc):
+            if proc is None or proc.poll() is not None:
+                continue
+            if crash:
+                proc.kill()
+                proc.wait(timeout=10)
+                continue
+            proc.send_signal(signal.SIGTERM)
             try:
-                self.data_proc.wait(timeout=10)
+                proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
-                self.data_proc.kill()
-                self.data_proc.wait()
-        if self.metadata_proc is not None and self.metadata_proc.poll() is None:
-            self.metadata_proc.send_signal(signal.SIGTERM)
-            try:
-                self.metadata_proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.metadata_proc.kill()
-                self.metadata_proc.wait()
+                proc.kill()
+                proc.wait()
         self.data_proc = None
         self.metadata_proc = None
 
@@ -1426,13 +1494,12 @@ class StatefulAntflyServer:
         self.data_log_file = self.data_log_path.open("a")
         self._start_processes(truncate_logs=False)
 
-    def pause(self) -> None:
-        self._stop_processes()
+    def pause(self, *, crash: bool = False) -> None:
+        self._stop_processes(crash=crash)
         self.port_reservations.ensure_reserved(
             self.metadata_port,
             self.metadata_admin_port,
-            self.port,
-            self.data_raft_port,
+            *self.data_ports,
         )
 
     def resume(self) -> None:
@@ -1476,23 +1543,34 @@ class StandaloneAntflyServer:
         port: int,
         *,
         pgwire: bool = False,
+        pgwire_options: dict | None = None,
         metrics: bool = False,
         api_root: str | None = None,
         config_path: Path | None = None,
         storage_engine: str | None = None,
         inference_host_budget_mb: int | None = None,
+        on_first_ready: Callable[["StandaloneAntflyServer"], None] | None = None,
+        on_process_started: Callable[[subprocess.Popen], None] | None = None,
+        on_startup_failed: Callable[["StandaloneAntflyServer"], None] | None = None,
     ):
         self.binary = resolve_binary_path(binary)
         self.host = host
         self.config_path = config_path
         self.storage_engine = storage_engine
         self.inference_host_budget_mb = inference_host_budget_mb
+        self.on_first_ready = on_first_ready
+        self.on_process_started = on_process_started
+        self.on_startup_failed = on_startup_failed
         with ExitStack() as setup:
             self.port_reservations = LoopbackPortReservations(host)
             setup.callback(self.port_reservations.close)
             port = self.port_reservations.reserve_requested(port)
             self.port = port
-            self.pgwire_port = self.port_reservations.reserve() if pgwire else None
+            self.pgwire_port = (
+                self.port_reservations.reserve()
+                if pgwire or pgwire_options is not None
+                else None
+            )
             self.health_port = self.port_reservations.reserve() if metrics else None
             self.health_url = f"http://{host}:{self.health_port}" if metrics else None
             self.url = f"http://{host}:{port}"
@@ -1504,20 +1582,43 @@ class StandaloneAntflyServer:
             )
             setup.callback(self.tempdir.cleanup)
             self.root = Path(self.tempdir.name)
+            if pgwire_options is not None:
+                if config_path is not None:
+                    raise ValueError(
+                        "pgwire_options and config_path both supply the listener configuration"
+                    )
+                self.config_path = _write_remote_content_e2e_config(
+                    self.root,
+                    pgwire_port=self.pgwire_port,
+                    pgwire_options=pgwire_options,
+                )
             require_standalone_storage_headroom(self.root)
             self.replica_root = self.root / "replicas"
             self.log_path = self.root / "server.log"
             self.log_file = setup.enter_context(self.log_path.open("w"))
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
-        try:
-            self._start_process(truncate_logs=False)
-        except BaseException:
-            if not self.log_file.closed:
-                self.stop()
-            raise
+        self._start_process(truncate_logs=False)
 
     def _start_process(self, *, truncate_logs: bool) -> None:
+        try:
+            self._launch_process(truncate_logs=truncate_logs)
+        except BaseException as primary:
+            # Capture diagnostics while the root and log still exist, including
+            # failures during recovery and in the process observer itself.
+            observer = getattr(self, "on_startup_failed", None)
+            if observer is not None:
+                try:
+                    observer(self)
+                except BaseException as exc:
+                    primary.add_note(f"Startup diagnostic capture failed: {exc!r}")
+            try:
+                self.stop(test_failed=True)
+            except BaseException as exc:
+                primary.add_note(f"Startup cleanup also failed: {exc!r}")
+            raise
+
+    def _launch_process(self, *, truncate_logs: bool) -> None:
         if truncate_logs:
             self.log_file = self.log_path.open("w")
         log_start = self.log_path.stat().st_size
@@ -1561,21 +1662,34 @@ class StandaloneAntflyServer:
                 cwd=self.root,
             ),
         )
+        if self.on_process_started is not None:
+            self.on_process_started(self.proc)
         if not wait_for_server(
             self.api_url,
             allow_unauthorized=self.pgwire_port is not None,
             processes=[("server", self.proc)],
-            listener_ready=lambda: _log_contains_since(
+            required_successes=1 if self.on_first_ready else 2,
+            listener_ready=None
+            if self.on_first_ready
+            else lambda: _log_contains_since(
                 self.log_path,
                 log_start,
                 f"standalone public api listening on {self.url}",
             ),
         ):
             out = _read_log_tail(self.log_path)
-            self.stop()
             raise RuntimeError(
                 f"Standalone API server failed to start at {self.api_url}\n{out}"
             )
+        if self.on_first_ready:
+            try:
+                self.on_first_ready(self)
+            except Exception as exc:
+                exc.add_note(
+                    f"First-ready probe failed (server exit code {self.proc.poll()!r}).\n"
+                    + _bounded_failure_log_tail(self.debug_logs())
+                )
+                raise
         self.metadata_admin_url = self._poll_metadata_admin_url()
 
     def _poll_metadata_admin_url(self) -> str:
@@ -1597,14 +1711,18 @@ class StandaloneAntflyServer:
         self.log_file.flush()
         return _read_log_tail(self.log_path)
 
-    def _stop_process(self) -> None:
+    def _stop_process(self, *, crash: bool = False) -> None:
         if self.proc and self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
+            if crash:
                 self.proc.kill()
                 self.proc.wait()
+            else:
+                self.proc.send_signal(signal.SIGTERM)
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait()
         self.proc = None
 
     def restart(self) -> None:
@@ -1613,8 +1731,12 @@ class StandaloneAntflyServer:
         self.log_file = self.log_path.open("a")
         self._start_process(truncate_logs=False)
 
-    def pause(self) -> None:
-        self._stop_process()
+    def pause(self, *, crash: bool = False) -> None:
+        """Stop and reserve endpoints; crash skips graceful worker draining."""
+        if crash:
+            self._stop_process(crash=True)
+        else:
+            self._stop_process()
         self.port_reservations.ensure_reserved(self.port)
         if self.pgwire_port is not None:
             self.port_reservations.ensure_reserved(self.pgwire_port)
@@ -1655,10 +1777,10 @@ class InferenceRerankerServer:
                 content_length = int(self.headers.get("Content-Length", "0"))
                 raw = self.rfile.read(content_length)
                 payload = json.loads(raw.decode("utf-8") or "{}")
-                prompts = payload.get("prompts", [])
+                documents = payload.get("documents", payload.get("prompts", []))
                 scores: list[float] = []
-                for prompt in prompts:
-                    text = str(prompt).lower()
+                for document in documents:
+                    text = str(document).lower()
                     if "beta" in text:
                         scores.append(0.95)
                     elif "alpha" in text or "search engine architecture" in text:
@@ -1771,9 +1893,18 @@ class PdfOcrE2EServer:
         self._form_pdf = (
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
+        self.truncate_reads = False
+        self.composed_reader_envelope = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
+        self.recovery_model: str | None = None
+        self.generator_model: str | None = None
+        self.generator_calls = []
+        self.generator_text = "FOOTER"
+        self.generator_finish_reason = "stop"
+        self.recovery_crop_text: str | None = None
+        self.truncating_widths: set[int] = set()
         self._requests: list[dict[str, Any]] = []
 
         outer = self
@@ -1781,45 +1912,64 @@ class PdfOcrE2EServer:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
                 if self.path.startswith(f"{INFERENCE_PUBLIC_API_ROOT}/models?"):
-                    body = json.dumps(
-                        {
-                            "readers": {
-                                "antflydb/Florence-2-base": {
-                                    "inputs": ["text", "image"],
-                                    "inference_capabilities": {
-                                        "version": 4,
-                                        "task": "read",
-                                        "input_modalities": ["text", "image"],
-                                        "accepted_mime_types": [
-                                            "image/png",
-                                            "image/jpeg",
-                                        ],
-                                        "input_granularity": "page",
-                                        "output": "read_result",
-                                        "result_cardinality": "one_per_item",
-                                        "prompt_policy": "explicit",
-                                        "borrowed_attachments": False,
-                                        "task_limits": {
-                                            "max_text_bytes_per_item": 65536,
-                                            "max_input_tokens_per_item": 4096,
-                                            "max_output_tokens_per_item": 4096,
-                                            "max_candidates_per_request": None,
-                                            "max_schema_bytes": None,
-                                        },
-                                        "batch": {
-                                            "mode": "native",
-                                            "preferred_items": 8,
-                                            "max_items": 8,
-                                            "max_encoded_media_bytes": 67108864,
-                                            "max_decoded_pixels": 32000000,
-                                            "max_media_parts_per_item": 1,
-                                            "per_item_failures": False,
-                                        },
+                    catalog = {
+                        "readers": {
+                            (
+                                "antflydb/Florence-2-base@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                                if outer.recovery_crop_text is not None
+                                else "antflydb/Florence-2-base"
+                            ): {
+                                "inputs": ["text", "image"],
+                                "inference_capabilities": {
+                                    "version": 4,
+                                    "task": "read",
+                                    "input_modalities": ["text", "image"],
+                                    "accepted_mime_types": [
+                                        "image/png",
+                                        "image/jpeg",
+                                    ],
+                                    "input_granularity": "page",
+                                    "output": "read_result",
+                                    "result_cardinality": "one_per_item",
+                                    "prompt_policy": "explicit",
+                                    "borrowed_attachments": False,
+                                    "task_limits": {
+                                        "max_text_bytes_per_item": 65536,
+                                        "max_input_tokens_per_item": 4096,
+                                        "max_output_tokens_per_item": 4096,
+                                        "max_candidates_per_request": None,
+                                        "max_schema_bytes": None,
                                     },
-                                }
+                                    "batch": {
+                                        "mode": "native",
+                                        "preferred_items": 8,
+                                        "max_items": 8,
+                                        "max_encoded_media_bytes": 67108864,
+                                        "max_decoded_pixels": 32000000,
+                                        "max_media_parts_per_item": 1,
+                                        "per_item_failures": False,
+                                    },
+                                },
                             }
                         }
-                    ).encode("utf-8")
+                    }
+                    if outer.generator_model:
+                        reader = next(iter(catalog["readers"].values()))
+                        catalog["generators"] = {
+                            outer.generator_model: {
+                                "inputs": reader["inputs"],
+                                "inference_capabilities": {
+                                    **reader["inference_capabilities"],
+                                    "task": "generate",
+                                    "output": "generated_text",
+                                    "accepted_mime_types": ["text/plain", "image/png"],
+                                },
+                            }
+                        }
+                    if outer.recovery_model:
+                        readers = catalog["readers"]
+                        readers[outer.recovery_model] = next(iter(readers.values()))
+                    body = json.dumps(catalog).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(body)))
@@ -1840,6 +1990,42 @@ class PdfOcrE2EServer:
                 self.wfile.write(pdf)
 
             def do_POST(self) -> None:  # noqa: N802
+                if self.path == f"{INFERENCE_PUBLIC_API_ROOT}/generate/batch":
+                    payload = json.loads(
+                        self.rfile.read(int(self.headers["Content-Length"]))
+                    )
+                    results = []
+                    for index, item in enumerate(payload["requests"]):
+                        with outer._lock:
+                            text = outer.generator_text
+                            if isinstance(text, list):
+                                text = text[len(outer.generator_calls) % len(text)]
+                            reason = outer.generator_finish_reason
+                            if isinstance(reason, list):
+                                reason = reason[
+                                    len(outer.generator_calls) % len(reason)
+                                ]
+                            outer.generator_calls.append(item["body"])
+                        results.append(
+                            {
+                                "index": index,
+                                "response": {
+                                    "choices": [
+                                        {
+                                            "finish_reason": reason,
+                                            "message": {"content": text},
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    reply = json.dumps({"data": results}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
                 if self.path != f"{INFERENCE_PUBLIC_API_ROOT}/read":
                     self.send_error(404)
                     return
@@ -1852,6 +2038,7 @@ class PdfOcrE2EServer:
                 data: list[dict[str, object]] = []
                 request_images: list[dict[str, object]] = []
                 for index, image in enumerate(images):
+                    status = "complete"
                     url = (
                         str(image.get("url", ""))
                         if isinstance(image, dict)
@@ -1889,7 +2076,17 @@ class PdfOcrE2EServer:
                                 "page": page_number,
                             }
                         )
-                        if page_number == 0:
+                        if outer.recovery_crop_text is not None and height < 120:
+                            request_images[-1]["crop"] = True
+                            text = outer.recovery_crop_text
+                        elif outer.recovery_crop_text is not None and (
+                            width in outer.truncating_widths
+                            if outer.truncating_widths
+                            else page_number == 1
+                        ):
+                            status = "truncated"
+                            text = "partial"
+                        elif page_number == 0:
                             text = (
                                 "OfficeQA scanned table transcription.\n"
                                 "Office | Quarter | Revenue\nSeattle | Q1 | $410\nBoston | Q1 | $275\n"
@@ -1930,14 +2127,38 @@ class PdfOcrE2EServer:
                     else:
                         self.send_error(400, "Reader input was not inline image media")
                         return
-                    data.append({"object": "read_result", "index": index, "text": text})
+                    data.append(
+                        {
+                            "object": "read_result",
+                            "index": index,
+                            "text": text,
+                            "status": status,
+                        }
+                    )
 
                 with outer._lock:
-                    outer._requests.append({"prompt": prompt, "images": request_images})
+                    outer._requests.append(
+                        {
+                            "model": payload.get("model"),
+                            "prompt": prompt,
+                            "images": request_images,
+                        }
+                    )
+                if outer.truncate_reads:
+                    for item in data:
+                        item.update(status="truncated", finish_reason="length")
+                document = {}
+                if outer.composed_reader_envelope:
+                    for item in data:
+                        item.update(source_id=f"image-{item.pop('index')}", number=1)
+                        del item["object"]
+                    data.reverse()
+                    document = {"document": {"page_count": len(data)}}
                 body = json.dumps(
                     {
                         "object": "list",
                         "data": data,
+                        **document,
                         "model": payload.get("model", "e2e-reader"),
                         "usage": {
                             "prompt_tokens": 1,
@@ -2655,11 +2876,22 @@ class InferenceEmbeddingServer:
         with self._transient_embedding_lock:
             return self._transient_embedding_requests
 
+    @property
+    def embedding_delay_blocked(self) -> bool:
+        """The explicit gate still owns an admitted corpus request."""
+        return (
+            self.response_delay_s is None
+            and self._delay_enabled.is_set()
+            and self._embedding_request_active.is_set()
+            and not self._delay_released.is_set()
+        )
+
     def release_delay(self) -> None:
         self._delay_enabled.clear()
         self._delay_released.set()
 
     def stop(self) -> None:
+        self.release_delay()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=5)
@@ -2675,10 +2907,15 @@ def _models_dir() -> Path:
 
 
 def _embeddinggemma2_model_dir() -> Path:
-    # Match registry.modelInstallDirAlloc: explicit variants have separate installs.
+    # Match registry.modelInstallDirAlloc: <models>/<owner>/<name>/<install>,
+    # falling back to the pre-container `<repo>--antfly-<hash>` location.
     repo, variant = EMBEDDINGGEMMA2_MODEL.split(":", 1)
+    current = _models_dir() / repo / variant.replace("/", "%2F")
+    if current.exists():
+        return current
     suffix = hashlib.sha256(variant.encode()).hexdigest()[:16]
-    return _models_dir() / f"{repo}--antfly-{suffix}"
+    legacy = _models_dir() / f"{repo}--antfly-{suffix}"
+    return legacy if legacy.exists() else current
 
 
 def _embeddinggemma2_available(model_dir: Path) -> bool:

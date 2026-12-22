@@ -17,6 +17,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const common_config = @import("antfly_local_sources").common_config;
+const common_secrets = @import("antfly_local_sources").common_secrets;
 const preload_model_spec = @import("../common/preload_model_spec.zig");
 const process_memory_budget = @import("antfly_local_sources").common_process_memory_budget;
 const runtime_lifecycle = @import("../common/runtime_lifecycle.zig");
@@ -220,6 +221,19 @@ pub fn runFromIterator(
     const io = init.io;
 
     const command = args.next() orelse "run";
+    if (std.mem.startsWith(u8, command, "--") and
+        !std.mem.eql(u8, command, "--help"))
+    {
+        if (std.mem.eql(u8, command, "--output")) {
+            const format = std.meta.stringToEnum(engine.ModelListFormat, args.next() orelse "") orelse {
+                std.debug.print("inference list: --output requires auto, table, json, or compact\n", .{});
+                return error.CliDiagnosticReported;
+            };
+            if (std.mem.eql(u8, args.next() orelse "", "list")) return try listModels(alloc, io, args, format);
+        }
+        std.debug.print("inference: supported global option is --output auto|table|json|compact before inference list\n", .{});
+        return error.CliDiagnosticReported;
+    }
 
     if (std.mem.eql(u8, command, "_worker")) {
         return if (engine.enabled) engine.runCommand(.worker, init, &.{}, "") else @import("antfly_inference_host").worker_module.runChild(alloc, io);
@@ -294,9 +308,13 @@ pub fn runFromIterator(
     } else if (std.mem.eql(u8, command, "smoke")) {
         return try (if (engine.enabled) engine.runCommand(.smoke, init, try collectArgs(alloc, args), "") else inference.native_smoke.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "list")) {
-        return try listModels(alloc, io, args);
+        return try listModels(alloc, io, args, .auto);
     } else if (std.mem.eql(u8, command, "pull")) {
         return try pullModel(alloc, io, args);
+    } else if (std.mem.eql(u8, command, "rm") or std.mem.eql(u8, command, "remove")) {
+        return try removeModels(alloc, io, args);
+    } else if (std.mem.eql(u8, command, "prune")) {
+        return try pruneModels(alloc, io, args);
     } else if (std.mem.eql(u8, command, "convert")) {
         return try (if (engine.enabled) engine.runCommand(.convert, init, try collectArgs(alloc, args), "") else inference.tabular.cli.convertMain(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "--help") or std.mem.eql(u8, command, "-h") or std.mem.eql(u8, command, "help")) {
@@ -342,7 +360,17 @@ fn resolveRunMaxConcurrentRequests(cli: ?u32, cfg: ?*const common_config.Config)
 }
 
 // Standalone serving uses the same resources and inference sections as the DB.
+fn isNamedGeneratedExtractor(value: std.json.Value) bool {
+    if (value != .object) return false;
+    const method = value.object.get("method") orelse return false;
+    return method == .string and std.mem.eql(u8, method.string, "generated");
+}
+
 fn parseRunConfig(alloc: std.mem.Allocator, raw: []const u8) !common_config.Config {
+    return parseRunConfigWithSecrets(alloc, raw, null);
+}
+
+fn parseRunConfigWithSecrets(alloc: std.mem.Allocator, raw: []const u8, store: ?*common_secrets.FileStore) !common_config.Config {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
@@ -350,6 +378,20 @@ fn parseRunConfig(alloc: std.mem.Allocator, raw: []const u8) !common_config.Conf
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidConfig;
     var root = &parsed.value.object;
+    // The common runtime bindings are a separate configuration contract.
+    // Named generated extractors are owned by the inference listener.
+    if (root.getPtr("extractors")) |extractors| {
+        if (extractors.* == .object) {
+            var index: usize = 0;
+            while (index < extractors.object.count()) {
+                if (isNamedGeneratedExtractor(extractors.object.values()[index])) {
+                    _ = extractors.object.swapRemove(extractors.object.keys()[index]);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
     var model_config = if (root.get("inference")) |value| switch (value) {
         .object => value.object,
         else => return error.InvalidConfig,
@@ -364,7 +406,7 @@ fn parseRunConfig(alloc: std.mem.Allocator, raw: []const u8) !common_config.Conf
         try root.put(scratch, "inference", .{ .object = model_config });
     }
     const normalized = try std.json.Stringify.valueAlloc(scratch, parsed.value, .{});
-    var config = try common_config.Config.parseFromSlice(alloc, normalized);
+    var config = try common_config.Config.parseFromSliceWithSecrets(alloc, normalized, store);
     errdefer config.deinit();
     if (preload_value) |entry| {
         var preload_object = std.json.ObjectMap{};
@@ -526,6 +568,8 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
     var config_path: ?[]const u8 = null;
     var max_concurrent_requests_override: ?u32 = null;
     var max_work_units_override: ?u32 = null;
+    var http_max_connections = (inference.server.NodeConfig{}).http_max_connections;
+    var http_max_request_tasks = (inference.server.NodeConfig{}).http_max_request_tasks;
     var process_memory_budget_mb_override: ?usize = null;
     var budget_overrides_mb = BudgetOverridesMb{};
     var kernel_jit_mode_override: ?inference.graph.kernel_jit.Mode = null;
@@ -565,9 +609,11 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
             );
         } else if (std.mem.eql(u8, arg, "--max-work-units")) {
             max_work_units_override = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
-        } else if (std.mem.eql(u8, arg, "--process-memory-budget-mb") or
-            std.mem.eql(u8, arg, "--inference-process-memory-budget-mb"))
-        {
+        } else if (std.mem.eql(u8, arg, "--http-max-connections")) {
+            http_max_connections = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
+        } else if (std.mem.eql(u8, arg, "--http-max-request-tasks")) {
+            http_max_request_tasks = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
+        } else if (std.mem.eql(u8, arg, "--process-memory-budget-mb")) {
             process_memory_budget_mb_override = try parseBudgetMbArg(args);
         } else if (std.mem.eql(u8, arg, "--host-budget-mb")) {
             budget_overrides_mb.host_budget_mb = try parseBudgetMbArg(args);
@@ -606,10 +652,43 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
         }
     }
 
+    var extractor_arena = std.heap.ArenaAllocator.init(alloc);
+    defer extractor_arena.deinit();
+    const extractor_alloc = extractor_arena.allocator();
+    var generated_extractors: std.ArrayList(inference.server.NamedGeneratedExtractor) = .empty;
+    var secret_store: ?common_secrets.FileStore = null;
+    defer if (secret_store) |*store| store.deinit();
     var loaded_config: ?common_config.Config = if (config_path) |path| blk: {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(16 * 1024 * 1024));
         defer alloc.free(raw);
-        break :blk parseRunConfig(alloc, raw) catch |err| {
+        const tree = try std.json.parseFromSliceLeaky(std.json.Value, extractor_alloc, raw, .{ .allocate = .alloc_always });
+        if (tree == .object) if (tree.object.get("secrets")) |value| {
+            var settings = try common_secrets.parseConfig(alloc, value);
+            defer settings.deinit();
+            secret_store = try common_secrets.FileStore.initConfiguredWithIo(alloc, io, settings.value);
+        };
+        const store = if (secret_store) |*value| value else null;
+        if (tree == .object) if (tree.object.get("extractors")) |entries| {
+            if (entries != .object) return error.InvalidConfig;
+            for (entries.object.keys(), entries.object.values()) |name, value| {
+                if (!isNamedGeneratedExtractor(value)) continue;
+                // Resolve the explicit endpoint before the shared parser normalizes
+                // url/api_url and hosted registration checks the scheme.
+                var resolved = value;
+                if (resolved.object.getPtr("generator")) |generator| {
+                    if (inference.server.NamedGeneratedExtractor.explicitEndpointField(generator.*)) |name_of_field| {
+                        const field = generator.object.getPtr(name_of_field).?;
+                        if (field.* == .string and common_secrets.parseSecretReference(field.string) != null)
+                            field.string = try common_secrets.resolveReferenceOwned(extractor_alloc, store, field.string);
+                    }
+                }
+                var entry = try inference.server.NamedGeneratedExtractor.parse(extractor_alloc, name, resolved);
+                if (entry.config.generator.api_key) |key|
+                    entry.config.generator.api_key = try common_secrets.resolveReferenceOwned(extractor_alloc, store, key);
+                try generated_extractors.append(extractor_alloc, entry);
+            }
+        };
+        break :blk parseRunConfigWithSecrets(alloc, raw, store) catch |err| {
             platform.inference_settings.diagnoseInvalidConfig(alloc, raw);
             return err;
         };
@@ -671,20 +750,30 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
 
     const audio_readers = if (loaded_config) |*config| try config.transcribers.hostedReaders(alloc) else &.{};
     defer alloc.free(audio_readers);
+    const image_readers = if (loaded_config) |*config|
+        try inference.server.NamedImageReader.collect(alloc, config.readers.configs)
+    else
+        &.{};
+    defer alloc.free(image_readers);
     var node = try InferenceNode.init(alloc, .{
         .audio_readers = audio_readers,
+        .image_readers = image_readers,
+        .generated_extractors = generated_extractors.items,
         .models_dir = models_dir,
         .ml_dir = ml_dir,
         .max_loaded_models = model_settings.max_loaded_models,
         .max_concurrent_requests = max_concurrent_requests,
+        .http_max_connections = http_max_connections,
+        .http_max_request_tasks = http_max_request_tasks,
         .generation_budget_overrides = resource_policy.inference.memory.limits(inference.server.BudgetOverrides),
         .cooperative_execution = inference.server.CooperativeExecutionConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.cooperative_execution else .{}),
         .memorilla = if (loaded_config) |cfg| cfg.inference.memorilla else .{},
         .generation_batching = inference.server.GenerationBatchingConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.generation_batching else .{}),
         .max_work_units = resource_policy.inference.admission.workCapacity(),
         .request_limits = resource_policy.inference.request_limits,
+        .content_security = if (loaded_config) |cfg| cfg.inference.content_security else null,
+        .s3_credentials = if (loaded_config) |cfg| cfg.inference.s3_credentials else null,
         .http_max_body_bytes = try inference.server.httpBodyLimitBytesFromMib(if (loaded_config) |cfg| cfg.inference.http_max_body_mb else 10),
-        .pool_size = if (loaded_config) |cfg| cfg.inference.pool_size else 2,
         .process_memory_limit_bytes = process_memory_resolution.limit_bytes,
         .process_memory_limit_provenance = inferenceProcessMemoryLimitProvenance(
             process_memory_resolution.effective_source,
@@ -846,23 +935,18 @@ pub fn spawnServerProcess(
     };
 }
 
-pub fn listModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
-    const configured_models_dir = try parseListModelsDir(args);
+fn listModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator, format: engine.ModelListFormat) !void {
+    const configured_models_dir = parseListModelsDir(args) catch {
+        std.debug.print("usage: antfly inference list [--models-dir <dir>]\n", .{});
+        return error.CliDiagnosticReported;
+    };
     const models_dir: []const u8 = configured_models_dir orelse defaultModelsDir(alloc);
 
     var reg = if (engine.enabled) try ModelRegistry.init(alloc, models_dir) else ModelRegistry.init(alloc, models_dir);
     defer reg.deinit();
 
-    if (comptime engine.enabled) return reg.list(io);
-
-    const models = try reg.discover(io);
-    defer alloc.free(models);
-
-    for (models) |m| {
-        if (m.load_error) |err| {
-            std.debug.print("{s:<12} {s}  unusable: {s}\n", .{ @tagName(m.kind), m.name, @errorName(err) });
-        } else std.debug.print("{s:<12} {s}\n", .{ @tagName(m.kind), m.name });
-    }
+    if (comptime engine.enabled) return reg.list(io, format);
+    return try engine.writeModelList(alloc, io, &reg, format);
 }
 
 fn parseListModelsDir(args: *std.process.Args.Iterator) !?[]const u8 {
@@ -878,6 +962,93 @@ fn parseListModelsDir(args: *std.process.Args.Iterator) !?[]const u8 {
         models_dir = arg;
     }
     return models_dir;
+}
+
+fn formatBytes(buf: []u8, bytes: u64) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+    var value: f64 = @floatFromInt(bytes);
+    var unit: usize = 0;
+    while (value >= 1024 and unit + 1 < units.len) : (unit += 1) value /= 1024;
+    return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ value, units[unit] }) catch "?";
+}
+
+const MaintenanceArgs = struct {
+    models_dir: ?[]const u8 = null,
+    dry_run: bool = false,
+    refs: std.ArrayListUnmanaged([]const u8) = .empty,
+};
+
+fn parseMaintenanceArgs(alloc: std.mem.Allocator, args: *std.process.Args.Iterator, allow_refs: bool) !MaintenanceArgs {
+    var parsed: MaintenanceArgs = .{};
+    errdefer parsed.refs.deinit(alloc);
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--models-dir")) {
+            parsed.models_dir = args.next() orelse return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            parsed.dry_run = true;
+        } else if (isHelpArg(arg) or std.mem.startsWith(u8, arg, "-") or !allow_refs) {
+            return error.InvalidArguments;
+        } else try parsed.refs.append(alloc, arg);
+    }
+    return parsed;
+}
+
+/// `antfly inference rm`: remove installations created by `pull`. Each
+/// reference names exactly one installation; the auto and explicit-variant
+/// installations of a repository are removed separately.
+fn removeModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    const usage = "usage: antfly inference rm [--models-dir <dir>] <owner/name[:variant][@revision]>...\n";
+    var parsed = parseMaintenanceArgs(alloc, args, true) catch {
+        std.debug.print("{s}", .{usage});
+        return error.CliDiagnosticReported;
+    };
+    defer parsed.refs.deinit(alloc);
+    if (parsed.refs.items.len == 0 or parsed.dry_run) {
+        std.debug.print("{s}", .{usage});
+        return error.CliDiagnosticReported;
+    }
+    const models_dir = parsed.models_dir orelse defaultModelsDir(alloc);
+    var failed = false;
+    for (parsed.refs.items) |ref_str| {
+        const ref = inference.registry.ModelRef.parse(ref_str) catch {
+            std.debug.print("rm: {s}: expected owner/name[:variant][@revision]\n", .{ref_str});
+            failed = true;
+            continue;
+        };
+        var removed = inference.registry.model_store.removeRef(alloc, io, models_dir, ref) catch |err| switch (err) {
+            error.ModelNotInstalled => {
+                std.debug.print("rm: {s}: not installed in {s}\n", .{ ref_str, models_dir });
+                failed = true;
+                continue;
+            },
+            else => return err,
+        };
+        defer removed.deinit(alloc);
+        var buf: [32]u8 = undefined;
+        std.debug.print("removed {s} ({s})\n", .{ ref_str, formatBytes(&buf, removed.bytes) });
+    }
+    if (failed) return error.CliDiagnosticReported;
+}
+
+/// `antfly inference prune`: garbage-collect the models directory.
+fn pruneModels(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    var parsed = parseMaintenanceArgs(alloc, args, false) catch {
+        std.debug.print("usage: antfly inference prune [--models-dir <dir>] [--dry-run]\n", .{});
+        return error.CliDiagnosticReported;
+    };
+    defer parsed.refs.deinit(alloc);
+    const models_dir = parsed.models_dir orelse defaultModelsDir(alloc);
+    const report = try inference.registry.model_store.prune(alloc, io, models_dir, parsed.dry_run);
+    var a: [32]u8 = undefined;
+    var b: [32]u8 = undefined;
+    var c: [32]u8 = undefined;
+    var d: [32]u8 = undefined;
+    const verb = if (parsed.dry_run) "would remove" else "removed";
+    std.debug.print("{s} {d} unreferenced shared blob(s) ({s})\n", .{ verb, report.blobs.blobs_removed, formatBytes(&a, report.blobs.bytes_removed) });
+    std.debug.print("{s} {d} abandoned partial pull(s) ({s})\n", .{ verb, report.staging_removed, formatBytes(&b, report.staging_bytes) });
+    std.debug.print("{s} {d} removal leftover(s) ({s})\n", .{ verb, report.tombstones_removed, formatBytes(&c, report.tombstone_bytes) });
+    if (report.staging_in_use > 0) std.debug.print("skipped {d} partial pull(s) still in progress\n", .{report.staging_in_use});
+    std.debug.print("{s} up to {s} in {s}\n", .{ if (parsed.dry_run) "reclaimable:" else "reclaimed", formatBytes(&d, report.reclaimableBytes()), models_dir });
 }
 
 fn pullModel(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
@@ -1113,6 +1284,7 @@ fn parseHostPort(base_uri: []const u8) !struct { host: []const u8, port: u16 } {
 fn printUsage() void {
     std.debug.print(
         \\usage: antfly inference <command> [options]
+        \\       antfly --output auto|table|json|compact inference list [--models-dir <dir>]
         \\
         \\Commands:
         \\  run         Start the inference server (default)
@@ -1140,6 +1312,8 @@ fn printUsage() void {
         \\  smoke       Run a model smoke test
         \\  list        List available models
         \\  pull        Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
+        \\  rm          Remove a downloaded model installation (owner/name[:variant][@revision])
+        \\  prune       Reclaim disk: unreferenced shared blobs, abandoned partial pulls, removal leftovers
         \\  convert     Convert a native ML model (XGBoost/LightGBM/ONNX) to the antfly tabular IR
         \\
         \\Run options:
@@ -1152,8 +1326,9 @@ fn printUsage() void {
         \\  --config <path>     Load resources and inference model settings (CLI flags override config)
         \\  --max-concurrent-requests <n> Override resources.inference.admission.max_concurrent_requests; 0 disables it
         \\  --max-work-units <n> Override weighted inference work/media capacity independently
+        \\  --http-max-connections <n> Concurrent HTTP connections (default: 64)
+        \\  --http-max-request-tasks <n> Concurrent HTTP handlers (default: 64)
         \\  --process-memory-budget-mb <n> Whole-process host-memory envelope; 0 selects cgroup/host detection
-        \\  --inference-process-memory-budget-mb <n> Compatibility alias for --process-memory-budget-mb
         \\  --host-budget-mb <n>      Native generation host budget override
         \\  --backend-budget-mb <n>   Native generation backend budget override
         \\  --combined-budget-mb <n>  Native generation combined budget override

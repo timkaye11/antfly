@@ -37,6 +37,7 @@ pub const InvocationContext = struct {
     expected_model_revision: ?[32]u8 = null,
     document_checkpoints: ?@import("antfly_readers").document_rpc.Factory = null,
     progress: ?request_context.ProgressSink = null,
+    retry_after_ms: ?*?u64 = null,
 
     pub fn check(self: InvocationContext) !void {
         try self.cancellation.check();
@@ -65,6 +66,116 @@ pub fn supportsScalarTextProjection(kind: ProducerType, content_type: []const u8
         .copy, .generator, .extractor, .decision, .reader, .transcriber => true,
         else => false,
     };
+}
+
+/// A borrowed routing decision. Classification retains neither payload strings
+/// nor JSON values; only the scanner's nesting stack requires scratch memory.
+pub const ExtractionDocumentInput = union(enum) {
+    documents_json: []const u8,
+    locator: struct { url: []const u8, mime: []const u8 },
+
+    /// Materialize only after invocation admission, when document execution
+    /// actually needs the descriptor. URI bytes remain borrowed until encoding.
+    pub fn materialize(self: @This(), a: Allocator) !std.json.Value {
+        switch (self) {
+            .documents_json => |raw| return std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false }),
+            .locator => |source| {
+                var object: std.json.Value = .{ .object = .empty };
+                try object.object.put(a, "id", .{ .string = "source" });
+                try object.object.put(a, "url", .{ .string = source.url });
+                try object.object.put(a, "media_type", .{ .string = source.mime });
+                var documents: std.json.Value = .{ .array = .init(a) };
+                try documents.array.append(object);
+                return documents;
+            },
+        }
+    }
+};
+
+pub fn extractionDocumentInput(a: Allocator, request: Request) !?ExtractionDocumentInput {
+    const input = std.mem.trim(u8, request.source_text, " \t\r\n");
+    const raw = std.mem.trim(u8, request.source_parts_json orelse input, " \t\r\n");
+    if (std.mem.startsWith(u8, raw, "{")) {
+        const documents = scanExtractionDocuments(a, raw) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null, // Ordinary text may start with a literal '{'.
+        };
+        if (documents) |value| return .{ .documents_json = value };
+    }
+    if (documentSourceMediaType(input, request.content_type)) |mime|
+        return .{ .locator = .{ .url = input, .mime = mime } };
+    return null;
+}
+
+fn scanExtractionDocuments(a: Allocator, raw: []const u8) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(a, raw);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return error.SyntaxError;
+    var documents: ?[]const u8 = null;
+    while (try scanner.peekNextTokenType() != .object_end) {
+        const selected = try nextExtractionDocumentKey(&scanner);
+        const kind = try scanner.peekNextTokenType();
+        switch (kind) {
+            .object_end, .array_end, .end_of_document => return error.SyntaxError,
+            else => {},
+        }
+        const start = scanner.cursor;
+        try scanner.skipValue();
+        if (selected) {
+            if (documents != null) return error.SyntaxError;
+            documents = raw[start..scanner.cursor];
+        }
+    }
+    _ = try scanner.next();
+    if (try scanner.next() != .end_of_document) return error.SyntaxError;
+    return documents;
+}
+
+// Compare decoded key fragments without allocating even for huge or escaped
+// unknown keys. The scanner still validates every discarded value's syntax.
+fn nextExtractionDocumentKey(scanner: *std.json.Scanner) !bool {
+    const name = "documents";
+    var matched = true;
+    var length: usize = 0;
+    while (true) {
+        const token = try scanner.next();
+        var escaped: [4]u8 = undefined;
+        const bytes: []const u8 = switch (token) {
+            .string, .partial_string => |value| value,
+            .partial_string_escaped_1 => |value| blk: {
+                @memcpy(escaped[0..1], &value);
+                break :blk escaped[0..1];
+            },
+            .partial_string_escaped_2 => |value| blk: {
+                @memcpy(escaped[0..2], &value);
+                break :blk escaped[0..2];
+            },
+            .partial_string_escaped_3 => |value| blk: {
+                @memcpy(escaped[0..3], &value);
+                break :blk escaped[0..3];
+            },
+            .partial_string_escaped_4 => |value| blk: {
+                @memcpy(escaped[0..4], &value);
+                break :blk escaped[0..4];
+            },
+            else => return error.SyntaxError,
+        };
+        if (matched) {
+            if (bytes.len > name.len - length or !std.mem.eql(u8, bytes, name[length..][0..bytes.len])) {
+                matched = false;
+            } else length += bytes.len;
+        }
+        if (token == .string) return matched and length == name.len;
+    }
+}
+
+pub fn documentSourceMediaType(url: []const u8, supplied: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, supplied, "application/pdf") or std.mem.eql(u8, supplied, "application/vnd.openxmlformats-officedocument.presentationml.presentation")) return supplied;
+    if (std.mem.indexOf(u8, url, "://") == null and !std.ascii.startsWithIgnoreCase(url, "data:")) return null;
+    const path = url[0 .. std.mem.indexOfAny(u8, url, "?#") orelse url.len];
+    if (std.ascii.endsWithIgnoreCase(path, ".pdf") or std.ascii.startsWithIgnoreCase(url, "data:application/pdf;")) return "application/pdf";
+    if (std.ascii.endsWithIgnoreCase(path, ".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    return null;
 }
 
 pub const ProducerType = enum {
@@ -147,6 +258,8 @@ pub const Request = struct {
     /// Only producers that generated the inline media themselves may set this
     /// value. User-authored fields and URLs remain untrusted by default.
     inline_media_trusted: bool = false,
+    /// Recovery must distinguish a complete transcription from a capped prefix.
+    require_complete_generation: bool = false,
     /// Stable source fingerprint for opt-in producer/inference profiling.
     source_fingerprint: ?[]const u8 = null,
     /// Stable per-item identity used when compatible requests from different
@@ -157,7 +270,34 @@ pub const Request = struct {
     /// cannot consume binary media directly adapt this to their wire format at
     /// the final transport boundary.
     media: []const EncodedMedia = &.{},
+    max_encoded_bytes_per_attachment: ?usize = null,
 };
+
+pub fn immutableAntflyModel(model: ?[]const u8) bool {
+    const raw = model orelse return false;
+    const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
+    const separator = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
+    const revision = name[separator + 1 ..];
+    if (revision.len != 40 and revision.len != 64) return false;
+    for (revision) |c| if (!std.ascii.isHex(c)) return false;
+    // Only registry references enforce the revision at model selection. A
+    // mutable directory or friendly alias named "model@<sha>" is not a pin.
+    const reference = name[0..separator];
+    const slash = std.mem.indexOfScalar(u8, reference, '/') orelse return false;
+    const owner = reference[0..slash];
+    const rest = reference[slash + 1 ..];
+    const model_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
+    for ([_][]const u8{ owner, rest[0..model_end] }) |component| {
+        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
+        for (component) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
+    }
+    if (model_end < rest.len) {
+        const variant = rest[model_end + 1 ..];
+        if (variant.len == 0) return false;
+        for (variant) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return false;
+    }
+    return true;
+}
 
 pub const EncodedMedia = struct {
     bytes: []const u8,
@@ -260,6 +400,9 @@ pub const Producer = struct {
     invocation_context: InvocationContext = .{},
 
     pub const VTable = struct {
+        /// All entry points enforce Request.require_complete_generation against
+        /// provider completion metadata or return an error.
+        verifies_generation_completion: bool = false,
         produce: *const fn (ptr: *anyopaque, alloc: Allocator, request: Request) anyerror![]u8,
         produce_with_context: ?*const fn (ptr: *anyopaque, alloc: Allocator, request: Request, context: InvocationContext) anyerror![]u8 = null,
         produce_batch: ?*const fn (ptr: *anyopaque, alloc: Allocator, requests: []const Request) anyerror![][]u8 = null,
@@ -581,6 +724,9 @@ pub const Producer = struct {
         requests: []const Request,
     ) !?inference_work.InvocationMemoryPlan {
         if (requests.len == 0) return null;
+        if (!self.vtable.verifies_generation_completion) for (requests) |request| {
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
+        };
         if (self.vtable.invocation_memory_for_requests == null and
             self.vtable.invocation_memory_for_requests_with_context == null)
         {
@@ -588,7 +734,12 @@ pub const Producer = struct {
                 return error.InferenceInvocationMemoryUnavailable;
             return null;
         }
-        return try self.resolveInvocationMemoryForRequests(alloc, requests);
+        var plan = try self.resolveInvocationMemoryForRequests(alloc, requests);
+        if (self.invocation_context.max_response_bytes) |limit| {
+            plan.max_result_bytes = @min(plan.max_result_bytes, limit);
+            plan.max_result_bytes_per_item = @min(plan.max_result_bytes_per_item, limit);
+        }
+        return plan;
     }
 
     /// Describes how the request set will execute. This preserves the important
@@ -826,6 +977,19 @@ test "asset producer parses document extraction config" {
     defer cfg.deinit(alloc);
     try std.testing.expectEqual(ProducerType.document_extraction, cfg.type);
     try std.testing.expect(std.mem.indexOf(u8, cfg.config_json, "\"routes\"") != null);
+}
+
+test "page repair rejects text-only generation callbacks before dispatch" {
+    const Stub = struct {
+        fn produce(_: *anyopaque, _: Allocator, _: Request) ![]u8 {
+            unreachable;
+        }
+    };
+    var context: u8 = 0;
+    const producer = Producer{ .ptr = &context, .vtable = &.{ .produce = Stub.produce } };
+    const req = Request{ .producer_type = .generator, .config_json = "{}", .source_text = "", .require_complete_generation = true };
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produce(std.testing.allocator, req));
+    try std.testing.expectError(error.UnsupportedInferenceFeature, producer.produceBatchReported(std.testing.allocator, &.{req}));
 }
 
 test "asset producer media invocation memory fails closed without route contract" {

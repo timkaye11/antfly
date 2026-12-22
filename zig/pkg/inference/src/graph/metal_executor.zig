@@ -16,7 +16,7 @@
 const build_options = @import("build_options");
 const std = @import("std");
 const platform = @import("antfly_platform");
-const a4b_feature_flags = @import("../util/a4b_feature_flags.zig");
+const resident_experts = @import("../util/resident_experts.zig");
 const backends = @import("../backends/backends.zig");
 const decoder_bitnet_runtime = @import("../backends/decoder_bitnet_runtime.zig");
 const decoder_gated_runtime = @import("../backends/decoder_gated_runtime.zig");
@@ -26,14 +26,16 @@ const metal_runtime = @import("../backends/metal_runtime.zig");
 const cache_mod = @import("cache.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
-const generation = @import("../pipelines/generation.zig");
+const decode_state = @import("../execution/decode_state_runtime.zig");
 const debug_timing = @import("../debug_timing.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
 const runtime = @import("../runtime/root.zig");
 const contracts = @import("backend_contracts.zig");
-const model_runtime = @import("model_runtime.zig");
+const model_runtime = @import("../execution/model_runtime.zig");
+const decoder_storage = @import("../execution/decoder_storage.zig");
+const session_decoder = @import("../execution/session_decoder.zig");
 const quant_matmul = @import("quant_matmul.zig");
 
 const c_std = std.c;
@@ -947,7 +949,7 @@ fn monotonicNowNs() u64 {
 /// Metal-owned input/override path that was previously only reachable from
 /// `generation.zig`.
 fn disablePagedKvDebug() bool {
-    const value = c_std.getenv("TERMITE_DISABLE_PAGED_KV") orelse return false;
+    const value = c_std.getenv("ANTFLY_DISABLE_PAGED_KV") orelse return false;
     const slice = std.mem.span(value);
     return std.mem.eql(u8, slice, "1") or
         std.ascii.eqlIgnoreCase(slice, "true") or
@@ -955,28 +957,14 @@ fn disablePagedKvDebug() bool {
         std.ascii.eqlIgnoreCase(slice, "on");
 }
 
-const ExecutorContext = struct {
-    allocator: std.mem.Allocator,
-    session: backends.Session,
-    gpt_config: gpt_mod.Config,
-    kv_dtype: ?runtime.kv.pool.KvDType = null,
-    shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache,
-};
-
 const DecoderRuntimeSpanState = struct {
     kv_tokens: usize,
     kv_position_offset: usize,
 };
 
-fn executorUsesLazyDeviceKvReserve(config: gpt_mod.Config) bool {
-    if (config.family != .gemma or !config.hasPle()) return false;
-    const mixed_width = config.hasGlobalAttentionLayers() and
-        (config.maxKvHeads() != config.effectiveKVHeads() or
-            config.maxHeadDim() != config.headDim());
-    return mixed_width or config.num_kv_shared_layers > 0;
-}
+const executorUsesLazyDeviceKvReserve = decoder_storage.lazyDeviceReservation;
 
-fn executorContractKvCacheView(kv_view: generation.KvView) contracts.KvCacheView {
+fn executorContractKvCacheView(kv_view: decode_state.KvView) contracts.KvCacheView {
     return .{
         .sequence_id = kv_view.sequence_id,
         .pool_id = kv_view.pool_id,
@@ -990,7 +978,7 @@ fn executorContractKvCacheView(kv_view: generation.KvView) contracts.KvCacheView
     };
 }
 
-fn executorDecodeKvCacheView(kv_view: generation.KvView) gpt_arch.DecodeContext.KvCacheView {
+fn executorDecodeKvCacheView(kv_view: decode_state.KvView) gpt_arch.DecodeContext.KvCacheView {
     return .{
         .sequence_id = kv_view.sequence_id,
         .pool_id = kv_view.pool_id,
@@ -1012,7 +1000,7 @@ const ExecutorKvMetadataLayer = struct {
     total_token_count: usize = 0,
     position_offset: usize = 0,
     tail_tokens: u16 = 0,
-    kv_view: ?generation.KvView = null,
+    kv_view: ?decode_state.KvView = null,
     compacted: bool = false,
     max_inflight_tokens: usize = 0,
     allow_swa_ring: bool = false,
@@ -1198,7 +1186,7 @@ const ExecutorKvMetadataLayer = struct {
         return droppable_blocks * page_size;
     }
 
-    fn notePrefill(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, token_count: usize) !generation.KvMutationResult {
+    fn notePrefill(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, token_count: usize) !decode_state.KvMutationResult {
         const before_view = self.kv_view;
         const before_sequence_id = self.sequence_id;
         self.total_token_count = token_count;
@@ -1220,7 +1208,7 @@ const ExecutorKvMetadataLayer = struct {
         };
     }
 
-    fn appendPrefillChunk(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, token_count: usize) !generation.KvMutationResult {
+    fn appendPrefillChunk(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, token_count: usize) !decode_state.KvMutationResult {
         const before_view = self.kv_view;
         const before_sequence_id = self.sequence_id;
         self.total_token_count += token_count;
@@ -1242,7 +1230,7 @@ const ExecutorKvMetadataLayer = struct {
         };
     }
 
-    fn appendGeneratedTokens(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, count: usize) !generation.KvMutationResult {
+    fn appendGeneratedTokens(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, count: usize) !decode_state.KvMutationResult {
         const before_view = self.kv_view;
         const before_sequence_id = self.sequence_id;
         self.total_token_count += count;
@@ -1267,7 +1255,7 @@ const ExecutorKvMetadataLayer = struct {
         };
     }
 
-    fn truncateTokens(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, count: usize) !generation.KvMutationResult {
+    fn truncateTokens(self: *ExecutorKvMetadataLayer, storage: *runtime.kv.storage_runtime.KvStorageRuntime, count: usize) !decode_state.KvMutationResult {
         const before_view = self.kv_view;
         const before_sequence_id = self.sequence_id;
         if (count > self.total_token_count) return error.TruncateBeyondStart;
@@ -1340,17 +1328,28 @@ fn submitSampledPipelineToken(cb: *const ops.ComputeBackend, token: i64, vocab_s
     // Frame A has completed, but B still depends on its device token. An
     // invalid draw (including the nucleus UINT32_MAX sentinel) must cancel B
     // rather than submit it with an invalid embedding index.
-    errdefer decoder_gated_runtime.pipelinedCancelPending(cb);
+    errdefer decoder_gated_runtime.pipelinedCancelPending(cb) catch platform.inference_process_supervisor.restartWorker();
     if (token < 0 or @as(u64, @intCast(token)) >= vocab_size) return error.InvalidModelOutput;
     if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(cb, .submit_pending)) == null) {
         return error.ResidentSamplingFrameFailed;
     }
 }
 
+/// A completed A token may make encoded, unsubmitted B unnecessary. The
+/// actual backend must acknowledge cancelling B before its owner flags move.
+fn cancelStoppedPipelineToken(cb: *const ops.ComputeBackend, token: i64, vocab_size: usize, continuation: ?model_runtime.DecodeContinuation) !bool {
+    const policy = continuation orelse return false;
+    if (!policy.stops(token)) return false;
+    if (token < 0 or @as(u64, @intCast(token)) >= vocab_size) return error.InvalidModelOutput;
+    try decoder_gated_runtime.pipelinedCancelPending(cb);
+    return true;
+}
+
 const RuntimeContext = struct {
+    references: std.atomic.Value(usize) = .init(1),
     allocator: std.mem.Allocator,
     cb: ops.ComputeBackend,
-    gpt_config: gpt_mod.Config,
+    definition: *session_decoder.Definition,
     use_decoder_runtime_executor: bool,
     kv_storage: runtime.kv.storage_runtime.KvStorageRuntime,
     pool_id: runtime.kv.block.KvPoolId,
@@ -1358,7 +1357,7 @@ const RuntimeContext = struct {
     shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache,
     kv_metadata: ExecutorKvMetadataLayer,
     mirrored_token_count: usize,
-    mirrored_kv_view: ?generation.KvView,
+    mirrored_kv_view: ?decode_state.KvView,
     mirrored_kv_compacted: bool,
     pipelined_decode_armed: bool = false,
     pipelined_decode_mode: ?PipelinedDecodeMode = null,
@@ -1369,39 +1368,28 @@ const RuntimeContext = struct {
     greedy_device_token_tensor: ?ops.CT,
     greedy_device_token_id: ?i64,
 
-    fn init(
-        allocator: std.mem.Allocator,
-        session: backends.Session,
-        gpt_config: gpt_mod.Config,
-        kv_dtype_override: ?runtime.kv.pool.KvDType,
-        shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache,
-    ) !*RuntimeContext {
+    fn init(allocator: std.mem.Allocator, source: *session_decoder.Definition) !*RuntimeContext {
+        const definition = try source.acquireForRuntime(allocator);
+        errdefer definition.release();
+        const session = definition.session;
+        const gpt_config = definition.configuration.value;
+        const kv_dtype_override = definition.kv_dtype;
+        const shared_moe_cache = definition.shared_moe_cache;
         // The runtime outlives the request that creates it and is cached on
         // the loaded model, so it must not hold the per-request Metal lease.
-        const cb = try session_factory.getComputeBackendBorrowingSharedProvider(session, allocator);
+        const cb = try session.acquireComputeBackend(allocator, .{ .borrow_shared_provider = true });
         errdefer {
             var cb_mut = cb;
             cb_mut.deinit();
         }
 
-        const session_backend = session.backend();
         const kv_dtype = kv_dtype_override orelse session_factory.recommendedKvDTypeForSession(session, .metal);
-        const needs_cpu_kv_bridge = switch (session_backend) {
-            .metal => false,
-            else => false,
-        };
-        const sliding_window_size = executorKvSlidingWindowSize(gpt_config);
-
-        var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, .{
-            .backend = .metal,
-            .dtype = kv_dtype,
-            .page_size_tokens = 16,
-            .num_layers_packed = @intCast(gpt_config.num_hidden_layers),
-            .num_kv_heads = gpt_config.maxKvHeads(),
-            .head_dim = gpt_config.maxHeadDim(),
-            .sliding_window_size = sliding_window_size,
-            .store_cpu_bytes = needs_cpu_kv_bridge,
-        });
+        var kv_storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(allocator, decoder_storage.poolPlan(
+            .metal,
+            kv_dtype,
+            &gpt_config,
+            .{ .layer_layout = .architectural, .host_mirrors = false },
+        ));
         errdefer kv_storage.deinit();
         // Phase 6 wiring: ask the Metal compute backend to install its device
         // write hook if the KV dtype matches the fast path. When unsupported
@@ -1415,7 +1403,7 @@ const RuntimeContext = struct {
         ctx.* = .{
             .allocator = allocator,
             .cb = cb,
-            .gpt_config = gpt_config,
+            .definition = definition,
             .use_decoder_runtime_executor = session.backend() == .metal,
             .kv_storage = kv_storage,
             .pool_id = pool_id,
@@ -1437,23 +1425,36 @@ const RuntimeContext = struct {
         self.moe_runtime.deinit();
         self.moe_runtime = runtime.moe.runtime.MoeRuntime.init(self.allocator, self.shared_moe_cache);
         try self.kv_metadata.reset(&self.kv_storage);
+        // A successful real KV reset supersedes any cancelled successor's
+        // metadata-only append. Failed resets retain its uncertain custody.
+        self.pipelined_kv_advanced_for = null;
         self.mirrored_token_count = 0;
         self.mirrored_kv_view = null;
         self.mirrored_kv_compacted = false;
     }
 
     pub fn deinit(self: *RuntimeContext) void {
+        self.deinitWithCleanup(.{ .outside_execution = true });
+    }
+    pub fn deinitWithCleanup(self: *RuntimeContext, current: @import("../execution/cleanup_context.zig").Context) void {
+        const previous = self.references.fetchSub(1, .acq_rel);
+        std.debug.assert(previous != 0);
+        if (previous != 1) return;
+        var cleanup = self.definition.beginCleanup();
+        defer cleanup.deinit();
         // Sampled and greedy pipelining intentionally leave the next frame
         // submitted after returning a token. The runtime borrows the shared
         // Metal provider, so its ComputeBackend teardown does not own or drain
         // that frame. Complete it before releasing KV storage and ending the
         // borrowed request that the in-flight command buffer depends on.
         self.drainPipelinedDecode();
-        self.clearGreedyDeviceToken();
+        self.clearGreedyDeviceTokenWithCleanup(current);
         self.moe_runtime.deinit();
         self.kv_metadata.deinit(&self.kv_storage);
-        self.kv_storage.deinit();
+        self.kv_storage.deinitWithBoundary(current.boundary);
         self.cb.deinit();
+        cleanup.deinit();
+        self.definition.releaseWithCleanup(current);
         self.allocator.destroy(self);
     }
 
@@ -1468,8 +1469,11 @@ const RuntimeContext = struct {
     }
 
     fn clearGreedyDeviceToken(self: *RuntimeContext) void {
+        self.clearGreedyDeviceTokenWithCleanup(.{});
+    }
+    fn clearGreedyDeviceTokenWithCleanup(self: *RuntimeContext, current: @import("../execution/cleanup_context.zig").Context) void {
         if (self.greedy_device_token_tensor) |token| {
-            self.cb.free(token);
+            self.cb.freeWithCleanup(token, current);
         }
         self.greedy_device_token_tensor = null;
         self.greedy_device_token_id = null;
@@ -1525,7 +1529,7 @@ const RuntimeContext = struct {
         const maybe_result = gpt_arch.forwardGreedyLastTokenFromTokenTensor(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             input_token,
             1,
             seq_len,
@@ -1546,7 +1550,7 @@ const RuntimeContext = struct {
         return token_id;
     }
 
-    fn applyKvMutationResult(self: *RuntimeContext, result: generation.KvMutationResult) !void {
+    fn applyKvMutationResult(self: *RuntimeContext, result: decode_state.KvMutationResult) !void {
         _ = result;
         self.mirrored_token_count = self.kv_metadata.total_token_count;
         self.mirrored_kv_view = self.kv_metadata.kv_view;
@@ -1554,11 +1558,11 @@ const RuntimeContext = struct {
     }
 
     fn decoderRuntimeConfiguredLayerCount(self: *const RuntimeContext) usize {
-        return self.gpt_config.num_hidden_layers;
+        return self.definition.configuration.value.num_hidden_layers;
     }
 
     fn decoderRuntimeExecutorEnabled(self: *const RuntimeContext) bool {
-        return self.use_decoder_runtime_executor and !envFlag("TERMITE_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
+        return self.use_decoder_runtime_executor and !envFlag("ANTFLY_METAL_DISABLE_DECODER_RUNTIME_EXECUTOR");
     }
 
     fn notePrefill(self: *RuntimeContext, token_count: usize) !void {
@@ -1713,18 +1717,18 @@ const RuntimeContext = struct {
         return self.kv_metadata.total_token_count;
     }
 
-    fn kvView(self: *const RuntimeContext) ?generation.KvView {
+    fn kvView(self: *const RuntimeContext) ?decode_state.KvView {
         return self.kv_metadata.kv_view;
     }
 
-    fn kvCacheView(_: *const RuntimeContext, kv_view: generation.KvView) contracts.KvCacheView {
+    fn kvCacheView(_: *const RuntimeContext, kv_view: decode_state.KvView) contracts.KvCacheView {
         return executorContractKvCacheView(kv_view);
     }
 
     fn configureKvPolicy(self: *RuntimeContext, max_inflight_tokens: usize, allow_swa_ring: bool) !void {
         try self.kv_metadata.configureKvPolicy(
             max_inflight_tokens,
-            allow_swa_ring and self.gpt_config.supportsSplitSwaGlobalKvRing(),
+            allow_swa_ring and self.definition.configuration.value.supportsSplitSwaGlobalKvRing(),
         );
     }
 
@@ -1732,7 +1736,7 @@ const RuntimeContext = struct {
         if (self.currentTokenCount() != position) return error.InvalidDecodePosition;
     }
 
-    fn syncDecoderRuntimeStateForView(self: *RuntimeContext, kv_view: generation.KvView) !void {
+    fn syncDecoderRuntimeStateForView(self: *RuntimeContext, kv_view: decode_state.KvView) !void {
         const prior = self.raw_span_state orelse return;
         const prior_end = prior.kv_position_offset + prior.kv_tokens;
         const current_end = kv_view.position_offset + kv_view.token_count;
@@ -1742,7 +1746,7 @@ const RuntimeContext = struct {
         }
     }
 
-    fn noteDecoderRuntimeState(self: *RuntimeContext, kv_view: generation.KvView) void {
+    fn noteDecoderRuntimeState(self: *RuntimeContext, kv_view: decode_state.KvView) void {
         self.raw_span_state = .{
             .kv_tokens = kv_view.token_count,
             .kv_position_offset = kv_view.position_offset,
@@ -1812,10 +1816,21 @@ const RuntimeContext = struct {
         return self.makeDecodeContext(seq_len, query_seq_len, attention_mode);
     }
 
-    fn beginDecodeStep(self: *RuntimeContext, position: usize, attention_mode: cache_mod.AttentionMode) !struct {
+    const DecodeStep = struct {
         seq_len: usize,
         decode_context: gpt_arch.DecodeContext,
-    } {
+    };
+
+    fn beginGreedyDecodeStep(self: *RuntimeContext, position: usize, mode: cache_mod.AttentionMode) !DecodeStep {
+        if (self.pipelined_kv_advanced_for) |advanced| {
+            if (advanced != position or self.currentTokenCount() != position + 1) return error.InvalidDecodePosition;
+            self.pipelined_kv_advanced_for = null;
+            return .{ .seq_len = position + 1, .decode_context = self.makeDecodeContext(position + 1, 1, mode) };
+        }
+        return self.beginDecodeStep(position, mode);
+    }
+
+    fn beginDecodeStep(self: *RuntimeContext, position: usize, attention_mode: cache_mod.AttentionMode) !DecodeStep {
         try self.validateDecodePosition(position);
         const seq_len = try self.appendGeneratedToken();
         return .{
@@ -1841,7 +1856,7 @@ const RuntimeContext = struct {
         const prepare_started_at = monotonicNowNs();
         const prepare = try self.cb.decoderRuntimePrepareOrReuseFamily(
             self.allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             kv_view.token_count,
             configured_layer_count,
         );
@@ -1880,7 +1895,7 @@ const RuntimeContext = struct {
         const output = if (try metal_runtime.forwardLastLogitsTensorFamily(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             configured_layer_count,
             token_id,
             seq_len,
@@ -1888,7 +1903,7 @@ const RuntimeContext = struct {
         )) |logits| model_runtime.ModelOutput{
             .device_logits = logits,
             .device_logits_backend = self.cb,
-            .final_logit_softcap = self.gpt_config.final_logit_softcapping,
+            .final_logit_softcap = self.definition.configuration.value.final_logit_softcapping,
         } else null;
         if (output != null) {
             self.noteDecoderRuntimeStateFromCurrentView();
@@ -1897,12 +1912,29 @@ const RuntimeContext = struct {
     }
 
     fn drainPipelinedDecode(self: *RuntimeContext) void {
+        self.drainPipelinedDecodeChecked() catch platform.inference_process_supervisor.restartWorker();
+    }
+
+    fn drainPipelinedDecodeChecked(self: *RuntimeContext) !void {
         if (!self.pipelined_decode_armed) return;
-        _ = metal_runtime.decoderRuntimePipelinedAwaitToken(&self.cb) catch null;
+        _ = (try metal_runtime.decoderRuntimePipelinedAwaitToken(&self.cb)) orelse return error.PendingDecodeAwaitDeclined;
         self.pipelined_decode_armed = false;
         self.pipelined_decode_mode = null;
         self.pipelined_sampling = null;
         self.pipelined_kv_advanced_for = null;
+    }
+
+    /// The submitted current frame still completes normally. A known final
+    /// output needs no successor KV append, encoding, submission or later wait.
+    fn awaitLastPipelinedToken(self: *RuntimeContext) !i64 {
+        const token = (try metal_runtime.decoderRuntimePipelinedAwaitToken(&self.cb)) orelse return error.PendingDecodeAwaitDeclined;
+        self.pipelined_decode_armed = false;
+        self.pipelined_decode_mode = null;
+        self.pipelined_sampling = null;
+        self.pipelined_kv_advanced_for = null;
+        self.noteDecoderRuntimeStateFromCurrentView();
+        if (token < 0 or @as(u64, @intCast(token)) >= self.definition.configuration.value.vocab_size) return error.InvalidModelOutput;
+        return token;
     }
 
     fn decodeGreedyPipelined(
@@ -1911,7 +1943,7 @@ const RuntimeContext = struct {
         request: model_runtime.DecodeRequest,
     ) !?i64 {
         if (request.attention_mode != .paged_decode) return null;
-        if (self.gpt_config.family != .gemma) return null;
+        if (self.definition.configuration.value.family != .gemma) return null;
         const configured_layer_count = self.decoderRuntimeConfiguredLayerCount();
         if (self.pipelined_decode_armed and self.pipelined_decode_mode != .greedy) {
             return error.PipelinedDecodeModeChanged;
@@ -1920,54 +1952,38 @@ const RuntimeContext = struct {
             self.drainPipelinedDecode();
         }
         if (!self.pipelined_decode_armed) {
-            var arm_seq_len: usize = 0;
-            var arm_context: gpt_arch.DecodeContext = undefined;
-            if (self.pipelined_kv_advanced_for) |advanced_position| {
-                if (advanced_position != request.position) return null;
-                self.pipelined_kv_advanced_for = null;
-                arm_seq_len = request.position + 1;
-                arm_context = self.makeDecodeContext(arm_seq_len, 1, request.attention_mode);
-            } else {
-                const step = try self.beginDecodeStep(request.position, request.attention_mode);
-                arm_seq_len = step.seq_len;
-                arm_context = step.decode_context;
-            }
-            if (!(try self.ensureDecoderRuntimePrepared())) {
-                // KV already advanced; run the synchronous forward on this state.
-                return try metal_runtime.forwardGreedyTokenFamily(
-                    &self.cb,
-                    allocator,
-                    self.gpt_config,
-                    configured_layer_count,
-                    request.token_id,
-                    arm_seq_len,
-                    &arm_context,
-                );
-            }
-            const armed = metal_runtime.forwardGreedyTokenPipelinedArmFamily(
+            const step = try self.beginGreedyDecodeStep(request.position, request.attention_mode);
+            const armed = try self.ensureDecoderRuntimePrepared() and try metal_runtime.forwardGreedyTokenPipelinedArmFamily(
                 &self.cb,
                 allocator,
-                self.gpt_config,
+                self.definition.configuration.value,
                 configured_layer_count,
                 request.token_id,
-                arm_seq_len,
-                &arm_context,
-            ) catch false;
+                step.seq_len,
+                &step.decode_context,
+            );
             if (!armed) {
-                return try metal_runtime.forwardGreedyTokenFamily(
+                const token = try metal_runtime.forwardGreedyTokenFamily(
                     &self.cb,
                     allocator,
-                    self.gpt_config,
+                    self.definition.configuration.value,
                     configured_layer_count,
                     request.token_id,
-                    arm_seq_len,
-                    &arm_context,
+                    step.seq_len,
+                    &step.decode_context,
                 );
+                // The general greedy path still owns this step if both fast
+                // paths decline. It must consume the existing KV append once.
+                if (token == null) self.pipelined_kv_advanced_for = request.position;
+                return token;
             }
             self.pipelined_decode_armed = true;
             self.pipelined_decode_mode = .greedy;
             self.pipelined_sampling = null;
             self.pipelined_next_position = request.position;
+        }
+        if (request.continuation) |policy| {
+            if (policy.isLast()) return try self.awaitLastPipelinedToken();
         }
         // Pending frame produces the token at position request.position + 1.
         // Speculatively advance KV bookkeeping and encode the next frame with
@@ -1986,22 +2002,26 @@ const RuntimeContext = struct {
         if (try metal_runtime.forwardGreedyTokenPipelinedStepFamily(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             configured_layer_count,
             next_step.seq_len,
             &next_step.decode_context,
         )) |token| {
+            self.pipelined_decode_armed = false;
+            self.pipelined_decode_mode = null;
+            self.pipelined_sampling = null;
+            errdefer decoder_gated_runtime.pipelinedCancelPending(&self.cb) catch platform.inference_process_supervisor.restartWorker();
             if (token < 0) return error.InvalidModelOutput;
-            if (metal_runtime.decoderRuntimePipelinedSubmitPending(&self.cb)) {
+            if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
+                // Same metadata-only speculative append as the existing
+                // cancel path; B never executes or claims written KV rows.
+                self.pipelined_kv_advanced_for = request.position + 1;
+            } else if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(&self.cb, .submit_pending)) != null) {
                 self.pipelined_decode_armed = true;
                 self.pipelined_decode_mode = .greedy;
-                self.pipelined_sampling = null;
                 self.pipelined_next_position = request.position + 1;
             } else {
-                metal_runtime.decoderRuntimePipelinedCancelPending(&self.cb);
-                self.pipelined_decode_armed = false;
-                self.pipelined_decode_mode = null;
-                self.pipelined_sampling = null;
+                try decoder_gated_runtime.pipelinedCancelPending(&self.cb);
                 self.pipelined_kv_advanced_for = request.position + 1;
             }
             self.noteDecoderRuntimeStateFromCurrentView();
@@ -2027,7 +2047,7 @@ const RuntimeContext = struct {
             if (self.pipelined_decode_armed) return error.PipelinedSamplingContractChanged;
             return null;
         }
-        if (self.gpt_config.family != .gemma) {
+        if (self.definition.configuration.value.family != .gemma) {
             if (self.pipelined_decode_armed) return error.PipelinedSamplingContractChanged;
             return null;
         }
@@ -2044,7 +2064,7 @@ const RuntimeContext = struct {
                 return error.PipelinedSamplingContractChanged;
             }
             if (!decoder_gated_runtime.residentSampledTokenPipelineContinuationSupported(
-                self.gpt_config,
+                self.definition.configuration.value,
                 configured_layer_count,
                 request.sampling,
             )) return error.PipelinedSamplingContractChanged;
@@ -2060,7 +2080,7 @@ const RuntimeContext = struct {
             const armed = try decoder_gated_runtime.forwardSampledTokenPipelinedArm(
                 &self.cb,
                 allocator,
-                self.gpt_config,
+                self.definition.configuration.value,
                 configured_layer_count,
                 request.decode.token_id,
                 arm_step.seq_len,
@@ -2076,6 +2096,9 @@ const RuntimeContext = struct {
         }
         errdefer self.drainPipelinedDecode();
 
+        if (request.decode.continuation) |policy| {
+            if (policy.isLast()) return try self.awaitLastPipelinedToken();
+        }
         // Encode B while submitted A executes, then wait/read A before B is
         // submitted. The single sampler scratch set is therefore never used
         // by two executing command buffers at once.
@@ -2083,14 +2106,25 @@ const RuntimeContext = struct {
         const token = (try decoder_gated_runtime.forwardSampledTokenPipelinedStep(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             configured_layer_count,
             next_step.seq_len,
             &next_step.decode_context,
             request.sampling,
             request.token_history,
         )) orelse return error.ResidentSamplingFrameFailed;
-        try submitSampledPipelineToken(&self.cb, token, self.gpt_config.vocab_size);
+        self.pipelined_decode_armed = false;
+        self.pipelined_decode_mode = null;
+        self.pipelined_sampling = null;
+        if (cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.decode.continuation) catch |err| {
+            try decoder_gated_runtime.pipelinedCancelPending(&self.cb);
+            return err;
+        }) {
+            self.pipelined_kv_advanced_for = request.decode.position + 1;
+            self.noteDecoderRuntimeStateFromCurrentView();
+            return token;
+        }
+        try submitSampledPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size);
         self.pipelined_decode_armed = true;
         self.pipelined_decode_mode = .sampled_nucleus;
         self.pipelined_sampling = request.sampling;
@@ -2111,7 +2145,7 @@ const RuntimeContext = struct {
         const token = try metal_runtime.forwardGreedyTokenFamily(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             configured_layer_count,
             token_id,
             seq_len,
@@ -2137,7 +2171,7 @@ const RuntimeContext = struct {
         const token = try metal_runtime.forwardSampledTokenFamily(
             &self.cb,
             allocator,
-            self.gpt_config,
+            self.definition.configuration.value,
             configured_layer_count,
             token_id,
             seq_len,
@@ -2156,8 +2190,24 @@ fn executorKvSlidingWindowSize(config: gpt_mod.Config) ?u32 {
     return config.kvPoolSlidingWindowSize(false);
 }
 
+fn acceptsOperationBackend(table: *const model_runtime.ModelRuntime.VTable) bool {
+    return table == &runtime_vtable;
+}
+pub fn setGroupedFlashPrefill(model: *const model_runtime.ModelRuntime, enabled: bool) bool {
+    if (!acceptsOperationBackend(model.vtable)) return false;
+    return @import("../ops/metal_compute.zig").MetalCompute.setGroupedFlashPrefill(operationBackend(model.ptr), enabled);
+}
+
+fn operationBackend(raw: *anyopaque) *const ops.ComputeBackend {
+    const self: *RuntimeContext = @ptrCast(@alignCast(raw));
+    return &self.cb;
+}
+const runtime_cleanup_services = model_runtime.ModelRuntime.ColdCleanupServices{ .accepts = acceptsOperationBackend, .deinit = runtimeDeinitWithCleanup, .finish_request = runtimeFinishRequestWithCleanup };
 const runtime_vtable = model_runtime.ModelRuntime.VTable{
+    .operation_backend = operationBackend,
+    .accepts_operation_backend = acceptsOperationBackend,
     .capabilities = runtimeCapabilities,
+    .supports_forward_request = runtimeSupportsForwardRequest,
     .prepare = runtimePrepare,
     .prefill = runtimePrefill,
     .decode = runtimeDecode,
@@ -2165,15 +2215,12 @@ const runtime_vtable = model_runtime.ModelRuntime.VTable{
     .supports_sample_decode_request = runtimeSupportsSampleDecodeRequest,
     .decode_greedy = runtimeDecodeGreedy,
     .deinit = runtimeDeinit,
+    .cold_cleanup_services = &runtime_cleanup_services,
+    .retain_output_owner = runtimeRetainOutputOwner,
     .reset = runtimeReset,
     .debug_timing_stats = runtimeDebugTimingStats,
     .reset_debug_timing_stats = runtimeResetDebugTimingStats,
     .print_debug_timing = runtimePrintDebugTiming,
-};
-
-const executor_vtable = model_runtime.ModelExecutor.VTable{
-    .create_runtime = createRuntime,
-    .deinit = executorDeinit,
 };
 
 fn envFlag(name: [:0]const u8) bool {
@@ -2185,47 +2232,72 @@ fn envFlag(name: [:0]const u8) bool {
 fn pipelinedDecodeFrameEnabledForFlags(
     enable_requested: bool,
     disable_requested: bool,
-    a4b_high_memory_requested: bool,
+    resident_experts_requested: bool,
     qualified_a4b: bool,
     prepared_a4b: bool,
 ) bool {
     if (disable_requested) return false;
     if (!qualified_a4b) return enable_requested;
-    return prepared_a4b and (enable_requested or a4b_high_memory_requested);
+    return prepared_a4b and (enable_requested or resident_experts_requested);
 }
 
 fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
     const qualified_a4b = gemma4_runtime.isQualifiedA4bArchitecture(gpt_config);
     if (!qualified_a4b) return metal_runtime.pipelinedDecodeFrameEnabled();
     return pipelinedDecodeFrameEnabledForFlags(
-        platform.env.getenvBool("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        platform.env.getenvBool("TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-        a4b_feature_flags.highMemoryFastPathEnabled(),
+        platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
+        platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
+        resident_experts.fastPathFor(gpt_config.resident_experts),
         qualified_a4b,
         qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
 }
 
 fn decoderRuntimePrefillAfterPrepareRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_DIRECT_AFTER_PREPARE");
+    return envFlag("ANTFLY_METAL_PREFILL_DIRECT_AFTER_PREPARE");
 }
 
 fn decoderRuntimePrefillTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREFILL_TRACE");
+    return envFlag("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn decoderRuntimePrepareTraceRequested() bool {
-    return envFlag("TERMITE_METAL_PREPARE_TRACE");
+    return envFlag("ANTFLY_METAL_PREPARE_TRACE");
 }
 
 fn disableDeviceKvReserveRequested() bool {
-    return envFlag("TERMITE_METAL_DISABLE_DEVICE_KV_RESERVE");
+    return envFlag("ANTFLY_METAL_DISABLE_DEVICE_KV_RESERVE");
 }
 
 pub fn supportsSession(session: backends.Session) bool {
     const gpt_config = session_factory.getGptConfig(session) orelse return false;
     if (!session.backend().usesGpuHostedSession()) return false;
     return metal_runtime.supportsDecoderRuntimeConfig(gpt_config);
+}
+
+/// The live executor's Metal decode is tuned for these families. Others
+/// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
+/// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
+/// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
+/// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
+/// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
+/// the pipeline (153 on its planned step), with the same 256 tokens.
+/// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
+/// `=0` for none.
+pub fn servesFamily(family: gpt_mod.ModelFamily) bool {
+    if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    return switch (family) {
+        .gemma, .qwen3_vl, .deepseek_v4 => true,
+        else => false,
+    };
+}
+
+/// Whether a session decodes through the live executor: one it supports, of
+/// a family it is tuned for. The CLI and the server choose the same way.
+pub fn liveExecutorServes(session: backends.Session) bool {
+    const gpt_config = session_factory.getGptConfig(session) orelse return false;
+    return supportsSession(session) and servesFamily(gpt_config.family);
 }
 
 fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -2238,8 +2310,8 @@ fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Con
 
 fn a4bMappedLayer0PrewarmEnabled(gpt_config: gpt_mod.Config) bool {
     return gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
-        gemma4_runtime.getenvBool("TERMITE_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
+        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
 }
 
 fn prewarmA4bMappedLayer0(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -2279,6 +2351,10 @@ pub fn prewarmSharedDecoderRuntime(
     session: backends.Session,
     gpt_config: gpt_mod.Config,
 ) !bool {
+    // The standalone CLI already constructed the shared provider at load
+    // time. Prepared A4B installs its slots after multi-row prefill.
+    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and
+        !a4bMappedLayer0PrewarmEnabled(gpt_config)) return false;
     return prewarmSharedDecoderRuntimeWithControl(allocator, session, gpt_config, null);
 }
 
@@ -2343,43 +2419,32 @@ pub fn createModelExecutor(
     shared_moe_cache: ?*runtime.moe.shared.SharedExpertCache,
 ) !model_runtime.ModelExecutor {
     if (!supportsSession(session)) return error.UnsupportedCompileBackend;
-    const ctx = try allocator.create(ExecutorContext);
-    ctx.* = .{
-        .allocator = allocator,
-        .session = session,
-        .gpt_config = gpt_config,
-        .kv_dtype = kv_dtype,
-        .shared_moe_cache = shared_moe_cache,
+    return session_decoder.createExecutor(allocator, session, &gpt_config, kv_dtype, shared_moe_cache, createRuntime);
+}
+
+fn createRuntime(definition: *session_decoder.Definition, allocator: std.mem.Allocator) !model_runtime.ModelRuntime {
+    return .{ .ptr = try RuntimeContext.init(allocator, definition), .vtable = &runtime_vtable };
+}
+
+fn runtimeSupportsForwardRequest(raw: *anyopaque, request: model_runtime.ForwardRequest, _: model_runtime.ForwardOperation) bool {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(raw));
+    if (request == .prefill) if (request.prefill.prepared_rows) |rows| {
+        const config = runtime_ctx.definition.configuration.value;
+        if (!@import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(config, runtime_ctx.kv_storage.storage.config.dtype) or request.prefill.force_host_logits) return false;
+        rows.validateFor(&runtime_ctx.cb, request.prefill.query_seq_len, config.hidden_size, request.prefill.backend_operation) catch return false;
     };
-    return .{ .ptr = ctx, .vtable = &executor_vtable };
-}
-
-fn createRuntime(ctx: *anyopaque, allocator: std.mem.Allocator) !model_runtime.ModelRuntime {
-    const exec_ctx: *ExecutorContext = @ptrCast(@alignCast(ctx));
-    const runtime_ctx = try RuntimeContext.init(
-        allocator,
-        exec_ctx.session,
-        exec_ctx.gpt_config,
-        exec_ctx.kv_dtype,
-        exec_ctx.shared_moe_cache,
-    );
-    return .{ .ptr = runtime_ctx, .vtable = &runtime_vtable };
-}
-
-fn executorDeinit(ctx: *anyopaque) void {
-    const exec_ctx: *ExecutorContext = @ptrCast(@alignCast(ctx));
-    exec_ctx.allocator.destroy(exec_ctx);
+    return true;
 }
 
 fn runtimeCapabilities(ctx: *anyopaque) model_runtime.RuntimeCapabilities {
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
-    _ = runtime_ctx;
     // Decode context assembly and hot-path token bookkeeping are executor-owned
     // now, but KV mutation/storage still depends on the host-backed block
     // manager and paged cache metadata. Keep this at runtime_owned_host_cache
     // until that metadata and mutation policy move fully behind the backend.
     return .{
         .supports_decode = true,
+        .supports_prepared_rows = @import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(runtime_ctx.definition.configuration.value, runtime_ctx.kv_storage.storage.config.dtype),
         .supports_sample_decode = true,
         .supports_greedy_decode = true,
         .state_ownership = .runtime_owned_host_cache,
@@ -2405,17 +2470,17 @@ fn runtimePrepare(
     // Qualified A4B currently executes through the graph fallback, not the
     // prepared dense-family decoder. Treat its explicitly requested bounded
     // page warmup as a complete prepare operation before probing that family.
-    if (a4bMappedLayer0PrewarmEnabled(runtime_ctx.gpt_config)) {
-        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.gpt_config);
+    if (a4bMappedLayer0PrewarmEnabled(runtime_ctx.definition.configuration.value)) {
+        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.definition.configuration.value);
         return true;
     }
-    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.gpt_config)) return false;
+    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.definition.configuration.value)) return false;
 
     const configured_layer_count = runtime_ctx.decoderRuntimeConfiguredLayerCount();
     const prepare_started_at = monotonicNowNs();
     const prepare = try runtime_ctx.cb.decoderRuntimePrepareOrReuseFamily(
         allocator,
-        runtime_ctx.gpt_config,
+        runtime_ctx.definition.configuration.value,
         request.kv_tokens_hint,
         configured_layer_count,
     );
@@ -2427,21 +2492,29 @@ fn runtimePrepare(
         timing_stats.runtime_prepare_family_nanos += @intCast(monotonicNowNs() - prepare_started_at);
     }
     if (prepare.prepared) {
-        prewarmEmbeddingWeight(&runtime_ctx.cb, runtime_ctx.gpt_config) catch {};
-        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.gpt_config);
+        prewarmEmbeddingWeight(&runtime_ctx.cb, runtime_ctx.definition.configuration.value) catch {};
+        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.definition.configuration.value);
         _ = decoder_gated_runtime.preplanPrefillFrame(
             &runtime_ctx.cb,
             allocator,
-            runtime_ctx.gpt_config,
+            runtime_ctx.definition.configuration.value,
             configured_layer_count,
             request.kv_tokens_hint,
         ) catch false;
         _ = decoder_gated_runtime.prewarmPleTokenEmbedding(
             &runtime_ctx.cb,
-            runtime_ctx.gpt_config,
+            runtime_ctx.definition.configuration.value,
         ) catch false;
     }
     return prepare.prepared;
+}
+
+fn runtimeFinishRequestWithCleanup(ctx: *anyopaque, _: @import("../execution/cleanup_context.zig").Context) !void {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    // Finish the same submitted speculative frame before the request's Engine
+    // quiesces the shared provider. Only a successful real await clears armed
+    // state; a missing/failed frame remains an ownership error.
+    try runtime_ctx.drainPipelinedDecodeChecked();
 }
 
 fn runtimeReset(ctx: *anyopaque) !void {
@@ -2473,9 +2546,57 @@ fn runtimePrintDebugTiming(ctx: *anyopaque) void {
     printRuntimeDebugTimingStats(runtimeDebugTimingStats(ctx), true);
 }
 
-fn runtimeDeinit(ctx: *anyopaque) void {
+fn runtimeRetainOutputOwner(ctx: *anyopaque) model_runtime.OutputOwner {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    const previous = runtime_ctx.references.fetchAdd(1, .monotonic);
+    std.debug.assert(previous != 0);
+    return .{ .ptr = ctx, .release = runtimeReleaseOutputOwner, .begin_cleanup = runtimeBeginOutputCleanup, .cleanup_services = &runtime_output_cleanup_services };
+}
+
+fn acceptsRuntimeOutputCleanup(owner: *const model_runtime.OutputOwner) bool {
+    return owner.release == runtimeReleaseOutputOwner and owner.begin_cleanup == runtimeBeginOutputCleanup;
+}
+fn runtimeReleaseOutputOwnerWithCleanup(ctx: *anyopaque, current: @import("../execution/cleanup_context.zig").Context) void {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    runtime_ctx.deinitWithCleanup(current);
+}
+const runtime_output_cleanup_services = model_runtime.OutputOwner.CleanupServices{ .accepts = acceptsRuntimeOutputCleanup, .release = runtimeReleaseOutputOwnerWithCleanup };
+
+fn runtimeBeginOutputCleanup(ctx: *anyopaque) @import("../backends/session.zig").Session.CloseScope {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    return runtime_ctx.definition.beginCleanup();
+}
+
+fn runtimeReleaseOutputOwner(ctx: *anyopaque) void {
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
     runtime_ctx.deinit();
+}
+
+fn runtimeDeinit(ctx: *anyopaque) void {
+    runtimeDeinitWithCleanup(ctx, .{});
+}
+fn runtimeDeinitWithCleanup(ctx: *anyopaque, current: @import("../execution/cleanup_context.zig").Context) void {
+    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    var cleanup = runtime_ctx.definition.beginCleanup();
+    defer cleanup.deinit();
+    // Stop speculative work when cache ownership retires, even if published
+    // outputs keep the backend and its prepared tail slots alive.
+    runtime_ctx.drainPipelinedDecode();
+    cleanup.deinit();
+    runtime_ctx.deinitWithCleanup(current);
+}
+
+fn recordPrefillFamilyTiming(cb: *const ops.ComputeBackend, started_at: u64, before: ops.DirectFamilyTimingSnapshot, include_frame: bool) void {
+    const delta = cb.directFamilyTimingSnapshot().delta(before);
+    timing_stats.prefill_direct_family_nanos += @intCast(monotonicNowNs() - started_at);
+    timing_stats.prefill_direct_family_project_nanos += delta.project_nanos;
+    timing_stats.prefill_direct_family_span_prep_nanos += delta.span_prep_nanos;
+    timing_stats.prefill_direct_family_quant_attn_nanos += delta.quant_attn_nanos;
+    timing_stats.prefill_direct_family_block_apply_nanos += delta.block_apply_nanos;
+    if (include_frame) {
+        timing_stats.prefill_direct_family_frame_wait_nanos += delta.frame_wait_nanos;
+        timing_stats.prefill_direct_family_frame_gpu_nanos += delta.frame_gpu_nanos;
+    }
 }
 
 fn runtimePrefill(
@@ -2489,19 +2610,58 @@ fn runtimePrefill(
     if (request.input_ids.len == 0 or request.query_seq_len == 0) return error.EmptyPrompt;
     if (request.input_ids.len != request.query_seq_len) return error.UnsupportedShape;
     if (request.query_seq_len > request.seq_len) return error.UnsupportedShape;
+    if (request.prepared_rows) |rows| {
+        if (!@import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(runtime_ctx.definition.configuration.value, runtime_ctx.kv_storage.storage.config.dtype) or request.force_host_logits) return error.UnsupportedPreparedRows;
+        try rows.validateFor(&runtime_ctx.cb, request.query_seq_len, runtime_ctx.definition.configuration.value.hidden_size, request.backend_operation);
+    }
     try runtime_ctx.configureKvPolicy(request.max_inflight_tokens, request.allow_swa_ring);
 
     timing_stats.prefill_calls += 1;
     const prepare_started_at = monotonicNowNs();
-    const decode_context = try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
+    // A one-token continuation already has a resident donor prefix. Appending
+    // it as another multi-row prefill invalidates that span before attention
+    // reads it. Advance the same paged state as a normal cached decode.
+    const config_for_prefill = runtime_ctx.definition.configuration.value;
+    const cached_singleton = request.query_seq_len == 1 and request.seq_len > 1 and
+        request.attention_mode == .paged_prefill and request.prepared_rows == null and !request.kv_only and
+        !request.force_host_logits and runtime_ctx.currentTokenCount() != 0 and
+        (config_for_prefill.isGemma4E2bDenseLayout() or config_for_prefill.sharedKvPrefillDonorLayers() != null);
+    const decode_context = if (cached_singleton)
+        (try runtime_ctx.beginDecodeStep(request.seq_len - 1, .paged_decode)).decode_context
+    else
+        try runtime_ctx.preparePrefill(request.seq_len, request.query_seq_len, request.attention_mode);
     try request.check();
     timing_stats.prefill_prepare_nanos += @intCast(monotonicNowNs() - prepare_started_at);
+    const decoder_config = runtime_ctx.definition.configuration.value;
+    const reserve_prompt_backing = request.kv_backing_capacity_hint > request.seq_len and
+        request.seq_len == request.query_seq_len and !request.allow_swa_ring and
+        request.attention_mode == .paged_prefill and request.prepared_rows == null and
+        request.kv_only and !request.force_host_logits and resident_experts.resident_decode_request and
+        gemma4_runtime.isQualifiedA4bArchitecture(decoder_config);
+    const metal_kv_storage = @import("../backends/metal_kv_storage.zig").MetalKvStorage;
+    if (reserve_prompt_backing)
+        metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, request.kv_backing_capacity_hint);
+    defer if (reserve_prompt_backing)
+        metal_kv_storage.setPrefillBackingCapacity(&runtime_ctx.kv_storage, 0);
+    if (request.prepared_rows) |rows| {
+        if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
+            const cb = &runtime_ctx.cb;
+            // The embedding forward consumes its input. Keep the caller's
+            // resident slice alive through its existing cleanup boundary.
+            const owned = try cb.sliceRows2D(allocator, rows.tensor, 0, rows.rows, rows.width);
+            const hidden = try gpt_arch.forwardPrefillHiddenFromEmbeddingsWithLayer0Overrides(cb, allocator, decoder_config, owned, .{}, 1, request.seq_len, &decode_context, null);
+            defer cb.free(hidden.hidden);
+            runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+            if (request.kv_only) return .{};
+            return .{ .logits = (try gpt_arch.projectPrefillHead(cb, allocator, decoder_config, hidden, .last_logits)).last_logits };
+        }
+    }
     // The qualified A4B fast path owns qLen=1 decode only. Let canonical
     // prefill establish its dynamic packed-weight slots first, then install
     // the fixed decode plan on the first generated token. Preparing in the
     // opposite order leaves too little shared slot-directory capacity for
     // the canonical multi-row MoE prefill.
-    const defer_a4b_decode_prepare = gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.gpt_config);
+    const defer_a4b_decode_prepare = gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.definition.configuration.value);
     const decoder_runtime_ready = if (request.force_host_logits)
         false
     else if (defer_a4b_decode_prepare)
@@ -2515,7 +2675,7 @@ fn runtimePrefill(
     if (decoderRuntimePrefillTraceRequested()) {
         std.debug.print("prefill-trace: runtimePrefill qlen={d} seq={d} ready={}\n", .{ request.query_seq_len, request.seq_len, decoder_runtime_ready });
     }
-    if (decoder_runtime_ready and request.query_seq_len == 1) {
+    if (decoder_runtime_ready and request.query_seq_len == 1 and request.prepared_rows == null) {
         try request.check();
         const token_id = request.input_ids[request.input_ids.len - 1];
         const direct_started_at = monotonicNowNs();
@@ -2533,25 +2693,60 @@ fn runtimePrefill(
         const configured_layer_count = runtime_ctx.decoderRuntimeConfiguredLayerCount();
         const timing_before = runtime_ctx.cb.directFamilyTimingSnapshot();
         const direct_started_at = monotonicNowNs();
-        if (try metal_runtime.forwardPrefillLastPreparedTailFamily(
+        const config = runtime_ctx.definition.configuration.value;
+        if (request.prepared_rows == null and request.kv_only) {
+            if (try decoder_gated_runtime.tryMetalSharedKvPrefill(
+                &runtime_ctx.cb,
+                allocator,
+                config,
+                configured_layer_count,
+                request.input_ids,
+                request.seq_len,
+                &decode_context,
+                .kv_only,
+            ) != null) {
+                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
+                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+                return .{};
+            }
+        }
+        if (request.prepared_rows) |rows| {
+            if (request.kv_only) {
+                var hidden_rows = (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(&runtime_ctx.cb, allocator, config, configured_layer_count, rows.tensor, request.input_ids, request.seq_len, &decode_context, if (request.query_seq_len > 1 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true)) .kv_only else .all)) orelse return error.PreparedRowsExecutionUnavailable;
+                hidden_rows.deinit(&runtime_ctx.cb);
+                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
+                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+                return .{};
+            }
+        }
+        if (request.prepared_rows == null and request.kv_only and !request.force_host_logits and !request.prefer_greedy_token and
+            request.query_seq_len > 1 and config.sharedKvPrefillDonorLayers() != null and
+            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true))
+        {
+            if (try decoder_gated_runtime.forwardFinalHiddenRowsKvOnly(&runtime_ctx.cb, allocator, config, configured_layer_count, request.input_ids, request.seq_len, &decode_context)) |owned| {
+                var rows = owned;
+                rows.deinit(&runtime_ctx.cb);
+                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
+                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+                return .{};
+            }
+        }
+        const prepared_tail = try metal_runtime.forwardPrefillLastPreparedTailFamily(
             &runtime_ctx.cb,
             allocator,
-            runtime_ctx.gpt_config,
+            config,
             configured_layer_count,
             request.input_ids,
             request.seq_len,
             &decode_context,
-            request.prefer_greedy_token,
-        )) |tail| {
-            const timing_after = runtime_ctx.cb.directFamilyTimingSnapshot();
-            const delta = timing_after.delta(timing_before);
-            timing_stats.prefill_direct_family_nanos += @intCast(monotonicNowNs() - direct_started_at);
-            timing_stats.prefill_direct_family_project_nanos += delta.project_nanos;
-            timing_stats.prefill_direct_family_span_prep_nanos += delta.span_prep_nanos;
-            timing_stats.prefill_direct_family_quant_attn_nanos += delta.quant_attn_nanos;
-            timing_stats.prefill_direct_family_block_apply_nanos += delta.block_apply_nanos;
-            timing_stats.prefill_direct_family_frame_wait_nanos += delta.frame_wait_nanos;
-            timing_stats.prefill_direct_family_frame_gpu_nanos += delta.frame_gpu_nanos;
+            .{
+                .prefer_greedy_token = request.prefer_greedy_token,
+                .prefer_shared_kv_last_row = !request.kv_only,
+                .input_embeddings = if (request.prepared_rows) |rows| rows.tensor else null,
+            },
+        );
+        if (prepared_tail) |tail| {
+            recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
             runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
             return .{ .prepared_tail = .{
                 .final_hidden = tail.final_hidden,
@@ -2562,21 +2757,24 @@ fn runtimePrefill(
                 .hidden_size = tail.hidden_size,
                 .vocab_size = tail.vocab_size,
                 .eps = tail.norm_eps,
-                .final_logit_softcap = runtime_ctx.gpt_config.final_logit_softcapping,
+                .final_logit_softcap = runtime_ctx.definition.configuration.value.final_logit_softcapping,
                 .use_transformed_lm_head = decoder_tail_runtime.repackQualityRawLogitsEnabled(),
                 .greedy_token_id = tail.greedy_token_id,
             } };
         }
-        const timing_after = runtime_ctx.cb.directFamilyTimingSnapshot();
-        const delta = timing_after.delta(timing_before);
-        timing_stats.prefill_direct_family_nanos += @intCast(monotonicNowNs() - direct_started_at);
-        timing_stats.prefill_direct_family_project_nanos += delta.project_nanos;
-        timing_stats.prefill_direct_family_span_prep_nanos += delta.span_prep_nanos;
-        timing_stats.prefill_direct_family_quant_attn_nanos += delta.quant_attn_nanos;
-        timing_stats.prefill_direct_family_block_apply_nanos += delta.block_apply_nanos;
+        recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, false);
     }
+    if (request.prepared_rows != null) return error.PreparedRowsExecutionUnavailable;
     try request.check();
     const fallback_started_at = monotonicNowNs();
+    defer timing_stats.prefill_fallback_logits_nanos += @intCast(monotonicNowNs() - fallback_started_at);
+    if (request.kv_only and !request.force_host_logits and request.query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(decoder_config)) {
+        // Intermediate prompt chunks populate the paged KV cache. Their hidden
+        // rows never contribute a vocabulary projection to the caller.
+        if (decoderRuntimePrefillTraceRequested()) std.debug.print("prefill-trace: A4B KV-only rows={d} position={d}\n", .{ request.query_seq_len, request.seq_len });
+        try gpt_arch.forwardHiddenOnly(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context);
+        return .{};
+    }
     const logits = try forwardLastLogits(
         runtime_ctx,
         allocator,
@@ -2585,7 +2783,6 @@ fn runtimePrefill(
         request.query_seq_len,
         &decode_context,
     );
-    timing_stats.prefill_fallback_logits_nanos += @intCast(monotonicNowNs() - fallback_started_at);
     return .{
         .logits = logits,
     };
@@ -2622,7 +2819,8 @@ fn runtimeDecodeSample(
 ) !model_runtime.SampledDecodeOutput {
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
     try request.decode.check();
-    if (request.sampling.isPureGreedy()) {
+    const suppressed = runtime_ctx.definition.configuration.value.suppressTokenIds();
+    if (request.sampling.isPureGreedy() and suppressed.len == 0) {
         const greedy = try runtimeDecodeGreedy(ctx, allocator, request.decode);
         return .{ .token_id = greedy.token_id };
     }
@@ -2631,7 +2829,7 @@ fn runtimeDecodeSample(
     timing_stats.decode_sample_calls += 1;
     runtime_ctx.clearGreedyDeviceToken();
     if (committed_direct and
-        (runtime_ctx.pipelined_decode_armed or pipelinedDecodeFrameEnabled(runtime_ctx.gpt_config)))
+        (runtime_ctx.pipelined_decode_armed or pipelinedDecodeFrameEnabled(runtime_ctx.definition.configuration.value)))
     {
         const pipelined_started_at = monotonicNowNs();
         if (try runtime_ctx.decodeSamplePipelined(allocator, request)) |token_id| {
@@ -2650,7 +2848,7 @@ fn runtimeDecodeSample(
         const token_id = (try decoder_gated_runtime.forwardResidentSampledToken(
             &runtime_ctx.cb,
             allocator,
-            runtime_ctx.gpt_config,
+            runtime_ctx.definition.configuration.value,
             configured_layer_count,
             request.decode.token_id,
             step.seq_len,
@@ -2662,7 +2860,7 @@ fn runtimeDecodeSample(
         timing_stats.decode_sample_direct_nanos += @intCast(monotonicNowNs() - direct_started_at);
         return .{ .token_id = token_id };
     }
-    if (runtime_ctx.decoderRuntimeExecutorEnabled()) {
+    if (suppressed.len == 0 and runtime_ctx.decoderRuntimeExecutorEnabled()) {
         const direct_started_at = monotonicNowNs();
         if (try runtime_ctx.forwardDecoderRuntimeSampledToken(
             allocator,
@@ -2696,14 +2894,14 @@ fn runtimeDecodeSample(
         };
     }
     timing_stats.decode_sample_fallback_nanos += @intCast(monotonicNowNs() - fallback_started_at);
-    defer output.deinit(allocator);
-    if (output.final_logit_softcap <= 0.0) {
+    defer output.deinitWithCleanup(allocator, .{ .boundary = request.decode.cleanup_epoch, .operation = request.decode.backend_operation });
+    if (suppressed.len == 0 and output.final_logit_softcap <= 0.0) {
         if (output.device_logits) |device_logits| {
             const backend = output.device_logits_backend orelse return error.InvalidModelOutput;
             if (try backend.sampleLastRow(&.{
                 .tensor = device_logits,
                 .rows = 1,
-                .dim = runtime_ctx.gpt_config.vocab_size,
+                .dim = runtime_ctx.definition.configuration.value.vocab_size,
                 .temperature = request.sampling.temperature,
                 .top_k = @intCast(@max(request.sampling.top_k, 0)),
                 .top_p = request.sampling.top_p,
@@ -2717,14 +2915,10 @@ fn runtimeDecodeSample(
             }
         }
     }
-    return .{
-        .token_id = @intCast(model_runtime.sampleTokenFromLogits(
-            allocator,
-            try output.hostLogits(allocator),
-            request.sampling,
-            request.token_history,
-        )),
-    };
+    const logits = try output.takeHostLogitsWithCleanup(allocator, .{ .boundary = request.decode.cleanup_epoch, .operation = request.decode.backend_operation });
+    defer allocator.free(logits);
+    const token = try model_runtime.sampleTokenFromLogitsSuppressInPlace(allocator, logits, request.sampling, request.token_history, suppressed);
+    return .{ .token_id = @intCast(token) };
 }
 
 fn runtimeSupportsSampleDecodeRequest(
@@ -2738,10 +2932,10 @@ fn runtimeSupportsSampleDecodeRequest(
     if (runtime_ctx.pipelined_decode_armed) return true;
     if (request.decode.attention_mode != .paged_decode) return false;
     if (!runtime_ctx.decoderRuntimeExecutorEnabled()) return false;
-    return switch (runtime_ctx.gpt_config.family) {
+    return switch (runtime_ctx.definition.configuration.value.family) {
         .llama, .mistral, .qwen2, .gemma => decoder_gated_runtime.residentSampledTokenSupported(
             &runtime_ctx.cb,
-            runtime_ctx.gpt_config,
+            runtime_ctx.definition.configuration.value,
             runtime_ctx.decoderRuntimeConfiguredLayerCount(),
             request.sampling,
             request.token_history,
@@ -2758,7 +2952,7 @@ fn runtimeDecodeGreedy(
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
     try request.check();
     timing_stats.decode_greedy_calls += 1;
-    if (pipelinedDecodeFrameEnabled(runtime_ctx.gpt_config)) {
+    if (pipelinedDecodeFrameEnabled(runtime_ctx.definition.configuration.value)) {
         const pipelined_started_at = monotonicNowNs();
         if (try runtime_ctx.decodeGreedyPipelined(allocator, request)) |token_id| {
             timing_stats.decode_greedy_direct_nanos += @intCast(monotonicNowNs() - pipelined_started_at);
@@ -2766,7 +2960,7 @@ fn runtimeDecodeGreedy(
         }
     }
     const begin_started_at = monotonicNowNs();
-    const step = try runtime_ctx.beginDecodeStep(request.position, request.attention_mode);
+    const step = try runtime_ctx.beginGreedyDecodeStep(request.position, request.attention_mode);
     try request.check();
     timing_stats.decode_begin_step_nanos += @intCast(monotonicNowNs() - begin_started_at);
 
@@ -2784,16 +2978,26 @@ fn runtimeDecodeGreedy(
     }
     if (try runtime_ctx.forwardDecoderRuntimeLastLogits(allocator, request.token_id, step.seq_len, &step.decode_context)) |output| {
         var owned_output = output;
-        defer owned_output.deinit(allocator);
+        defer owned_output.deinitWithCleanup(allocator, .{ .boundary = request.cleanup_epoch, .operation = request.backend_operation });
+        const model = &runtime_ctx.definition.configuration.value;
+        if (model.isGemma4E2bDenseLayout() and model.suppressTokenIds().len != 0) {
+            const token = try owned_output.greedyTokenSuppressWithCleanup(allocator, model.vocab_size, model.suppressTokenIds(), .{
+                .boundary = request.cleanup_epoch,
+                .operation = request.backend_operation,
+            });
+            try runtime_ctx.seedGreedyDeviceToken(token);
+            timing_stats.decode_greedy_direct_nanos += @intCast(monotonicNowNs() - direct_started_at);
+            return .{ .token_id = token };
+        }
         if (owned_output.device_logits) |device_logits| {
             const backend = owned_output.device_logits_backend orelse return error.InvalidModelOutput;
-            if (try backend.argmaxLastRow(device_logits, 1, runtime_ctx.gpt_config.vocab_size)) |token_id| {
+            if (try backend.argmaxLastRow(device_logits, 1, runtime_ctx.definition.configuration.value.vocab_size)) |token_id| {
                 try runtime_ctx.seedGreedyDeviceToken(@intCast(token_id));
                 timing_stats.decode_greedy_direct_nanos += @intCast(monotonicNowNs() - direct_started_at);
                 return .{ .token_id = @intCast(token_id) };
             }
         }
-        const logits = try owned_output.hostLogits(allocator);
+        const logits = try owned_output.hostLogitsWithCleanup(allocator, .{ .boundary = request.cleanup_epoch, .operation = request.backend_operation });
         var best_idx: usize = 0;
         for (logits[1..], 1..) |value, idx| {
             if (value > logits[best_idx]) best_idx = idx;
@@ -2809,7 +3013,7 @@ fn runtimeDecodeGreedy(
     const token_id = try gpt_arch.forwardGreedyLastToken(
         &runtime_ctx.cb,
         allocator,
-        runtime_ctx.gpt_config,
+        runtime_ctx.definition.configuration.value,
         input_ids[0..],
         1,
         step.seq_len,
@@ -2830,19 +3034,40 @@ fn forwardLastLogits(
     query_seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
 ) ![]f32 {
+    const config = runtime_ctx.definition.configuration.value;
+    // A4B prefill needs all hidden rows for KV, but only the last vocabulary row.
+    if (query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config)) {
+        return gpt_arch.forwardLastLogitsFromTokens(&runtime_ctx.cb, allocator, config, input_ids, 1, seq_len, decode_context, "metal.a4b.last_logits");
+    }
     const logits = try gpt_arch.forward(
         &runtime_ctx.cb,
         allocator,
-        runtime_ctx.gpt_config,
+        runtime_ctx.definition.configuration.value,
         input_ids,
         1,
         seq_len,
         decode_context,
     );
     defer allocator.free(logits);
-    const vocab_size: usize = @intCast(runtime_ctx.gpt_config.vocab_size);
+    const vocab_size: usize = @intCast(runtime_ctx.definition.configuration.value.vocab_size);
     const last_pos_offset = (query_seq_len - 1) * vocab_size;
     return allocator.dupe(f32, logits[last_pos_offset..][0..vocab_size]);
+}
+
+test "greedy fallback consumes one KV append from a declined pipelined step" {
+    var context: RuntimeContext = undefined;
+    context.kv_metadata = ExecutorKvMetadataLayer.init(std.testing.allocator, 0, false);
+    context.kv_metadata.total_token_count = 871;
+    context.raw_span_state = null;
+    context.pipelined_kv_advanced_for = 870;
+
+    try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(869, .paged_decode));
+    try std.testing.expectEqual(@as(?usize, 870), context.pipelined_kv_advanced_for);
+    const step = try context.beginGreedyDecodeStep(870, .paged_decode);
+    try std.testing.expectEqual(@as(usize, 871), step.seq_len);
+    try std.testing.expectEqual(@as(usize, 871), context.currentTokenCount());
+    try std.testing.expect(context.pipelined_kv_advanced_for == null);
+    try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(870, .paged_decode));
 }
 
 test "metal executor preserves mixed Gemma global KV history" {
@@ -2953,10 +3178,6 @@ test "metal executor only enables split KV policy for mixed local and global Gem
     try std.testing.expect(!config.supportsSplitSwaGlobalKvRing());
 }
 
-test "metal executor pipelined decode frames delegate to the shared policy" {
-    try std.testing.expect(metal_runtime.pipelinedDecodeFrameEnabledForFlags(false, false, true));
-}
-
 test "metal executor keeps speculative decode frames opt in" {
     try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(false, false, false, true, true));
     try std.testing.expect(pipelinedDecodeFrameEnabledForFlags(true, false, false, false, false));
@@ -3013,7 +3234,7 @@ test "sampled pipeline cancels invalid draws before submitting the next frame" {
     var probe = Probe{};
     // The control path touches only this callback, never a tensor operation.
     var vtable: ops.ComputeBackend.VTable = undefined;
-    vtable.decoderRuntimeDecode = Probe.decode;
+    vtable.regions.decoder.decode = Probe.decode;
     const cb = ops.ComputeBackend{ .ptr = &probe, .vtable = &vtable };
     const vocab_size: usize = 262144;
     for ([_]i64{ -1, vocab_size, std.math.maxInt(u32) }) |invalid| {
@@ -3031,4 +3252,435 @@ test "sampled pipeline cancels invalid draws before submitting the next frame" {
     try std.testing.expectError(error.InjectedSubmitFailure, submitSampledPipelineToken(&cb, 7, vocab_size));
     try std.testing.expectEqual(@as(usize, 3), probe.submits);
     try std.testing.expectEqual(@as(usize, 5), probe.cancels);
+}
+
+test "resident Metal model output retains its actual backend across runtime eviction" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_UNIFIED_DECODER_FIXTURE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try session_factory.createMetalSession(a, path);
+    defer session.close();
+    session_factory.attachIo(session, std.testing.io);
+    // Initialize the shared provider before the independent runtime acquires
+    // its own numerical-operation scope.
+    {
+        var initial_backend = try session_factory.getComputeBackend(session, a);
+        defer initial_backend.deinit();
+    }
+    const config = session_factory.getGptConfig(session).?;
+    const Probe = struct {
+        fn prefill(ctx: *anyopaque, _: std.mem.Allocator, _: model_runtime.PrefillRequest) !model_runtime.ModelOutput {
+            const owner: *RuntimeContext = @ptrCast(@alignCast(ctx));
+            const tensor = try owner.cb.ensureDeviceResidentOwned(try owner.cb.fromFloat32Shape(&.{ 3, 5 }, &.{ 1, 2 }));
+            return .{ .device_logits = tensor, .device_logits_backend = owner.cb };
+        }
+        fn prepared(ctx: *anyopaque, _: std.mem.Allocator, _: model_runtime.PrefillRequest) !model_runtime.ModelOutput {
+            const owner: *RuntimeContext = @ptrCast(@alignCast(ctx));
+            const input = try owner.cb.ensureDeviceResidentOwned(try owner.cb.fromFloat32Shape(&.{ 3, 5 }, &.{ 1, 2 }));
+            defer owner.cb.free(input);
+            const metal = @import("../ops/metal_compute.zig").MetalCompute;
+            const pair = (try metal.reserveHiddenStatePair(&owner.cb, 1, 2)).?;
+            defer owner.cb.free(pair.front);
+            defer owner.cb.free(pair.back);
+            try std.testing.expect(try metal.copyTensorInto(&owner.cb, input, pair.front));
+            const published = try owner.cb.snapshotRows2D(std.testing.allocator, pair.front, 0, 1, 2);
+            return .{ .prepared_tail = .{ .final_hidden = published, .backend = owner.cb, .norm = .rms, .norm_slot = 0, .lm_head_slot = 0, .hidden_size = 2, .vocab_size = 2, .eps = 1e-6 } };
+        }
+    };
+    for ([_]bool{ false, true }) |prepared| {
+        const caller_prefix = try a.dupe(u8, "ephemeral.");
+        var caller_config = config;
+        caller_config.weight_prefix = caller_prefix;
+        var executor = createModelExecutor(a, session, caller_config, null, null) catch |err| {
+            a.free(caller_prefix);
+            return err;
+        };
+        var executor_live = true;
+        defer if (executor_live) executor.deinit();
+        @memset(caller_prefix, 'x');
+        a.free(caller_prefix);
+        const created = try executor.createRuntime(a);
+        const context: *RuntimeContext = @ptrCast(@alignCast(created.ptr));
+        executor.deinit();
+        executor_live = false;
+        // Exercise output ownership with an actual device tensor independently of
+        // whether this deliberately small checkpoint qualifies for a fused decoder.
+        var callbacks = runtime_vtable;
+        callbacks.prefill = if (prepared) Probe.prepared else Probe.prefill;
+        var runtime_instance = model_runtime.ModelRuntime{ .ptr = context, .vtable = &callbacks };
+        var runtime_live = true;
+        defer if (runtime_live) runtime_instance.deinit();
+        try std.testing.expectEqualStrings("ephemeral.", context.definition.configuration.value.weight_prefix);
+        if (prepared) {
+            const norm = try context.cb.fromFloat32Shape(&.{ 1, 1 }, &.{2});
+            defer context.cb.free(norm);
+            const weights = try context.cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+            defer context.cb.free(weights);
+            const bias = try context.cb.fromFloat32Shape(&.{ 0, 0 }, &.{2});
+            defer context.cb.free(bias);
+            try std.testing.expect(try context.cb.decoderRuntimePrepareRmsNorm(&.{ .slot = 0, .weight = norm, .hidden_size = 2 }));
+            try std.testing.expect(try context.cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = weights, .bias = bias, .in_dim = 2, .out_dim = 2 }));
+        }
+        const transfer_audit = @import("../execution/transfer_audit.zig");
+        var audit = transfer_audit.Audit{ .forbid_device_host_access = true };
+        try transfer_audit.begin(&audit);
+        var auditing = true;
+        defer if (auditing) transfer_audit.end();
+        var output = try runtime_instance.prefill(a, .{ .input_ids = &.{1}, .seq_len = 1, .query_seq_len = 1, .attention_mode = .paged_prefill });
+        defer output.deinit(a);
+        try std.testing.expect(output.owner != null);
+        try std.testing.expectEqual(@as(usize, 2), context.references.load(.acquire));
+        if (prepared) {
+            const metal = @import("../ops/metal_compute.zig").MetalCompute;
+            const pair = (try metal.reserveHiddenStatePair(&context.cb, 1, 2)).?;
+            defer context.cb.free(pair.front);
+            defer context.cb.free(pair.back);
+            const replacement = try context.cb.ensureDeviceResidentOwned(try context.cb.fromFloat32Shape(&.{ 99, 101 }, &.{ 1, 2 }));
+            defer context.cb.free(replacement);
+            try std.testing.expect(try metal.copyTensorInto(&context.cb, replacement, pair.front));
+        }
+        runtime_instance.deinit();
+        runtime_live = false;
+        try std.testing.expectEqual(@as(usize, 1), context.references.load(.acquire));
+        try std.testing.expectEqual(@as(u64, 0), audit.download_calls);
+        transfer_audit.end();
+        auditing = false;
+        const actual = try output.hostLogits(a);
+        if (prepared) {
+            const inv = 1 / @sqrt(@as(f32, 17) + 1e-6);
+            try std.testing.expectApproxEqAbs(@as(f32, 3) * inv, actual[0], 1e-6);
+            try std.testing.expectApproxEqAbs(@as(f32, 5) * inv, actual[1], 1e-6);
+        } else try std.testing.expectEqualSlices(f32, &.{ 3, 5 }, actual);
+        try std.testing.expect(output.owner == null);
+    }
+}
+
+test "resident Metal decoder releases host mirrors across prompts and runtime eviction" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_UNIFIED_DECODER_FIXTURE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try session_factory.createMetalSession(a, path);
+    defer session.close();
+    session_factory.attachIo(session, std.testing.io);
+    // Initialize the shared provider before the independent runtime acquires
+    // its own numerical-operation scope.
+    {
+        var initial_backend = try session_factory.getComputeBackend(session, a);
+        defer initial_backend.deinit();
+    }
+    const config = session_factory.getGptConfig(session).?;
+    var executor = try createModelExecutor(a, session, config, null, null);
+    defer executor.deinit();
+    var instance = try executor.createRuntime(a);
+    var live = true;
+    defer if (live) instance.deinit();
+    _ = try instance.prepare(a, .{ .kv_tokens_hint = 12 });
+    var baseline: ?u64 = null;
+    for (0..12) |iteration| {
+        if (iteration != 0 and iteration % 4 == 0) {
+            instance.deinit();
+            live = false;
+            instance = try executor.createRuntime(a);
+            live = true;
+            _ = try instance.prepare(a, .{ .kv_tokens_hint = 12 });
+        }
+        try instance.reset();
+        {
+            var output = try instance.prefill(a, .{ .input_ids = &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, .seq_len = 8, .query_seq_len = 8, .attention_mode = .paged_prefill });
+            defer output.deinit(a);
+            _ = try output.hostLogits(a);
+        }
+        for (0..4) |step| {
+            var output = try instance.decode(a, .{ .token_id = @intCast(11 + step), .position = 8 + step });
+            defer output.deinit(a);
+            _ = try output.hostLogits(a);
+        }
+        const mirrors = @import("../backends/metal_tensor.zig").memoryStatsSnapshot().host_mirror_live_bytes;
+        if (baseline) |expected| try std.testing.expectEqual(expected, mirrors) else baseline = mirrors;
+    }
+}
+
+test "metal executor armed await failure preserves pending ownership before any physical retirement" {
+    const Probe = struct {
+        fail: bool = true,
+        decline: bool = false,
+        calls: usize = 0,
+        fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.await_only, request.phase);
+            if (self.fail) return error.InjectedArmedAwaitFailure;
+            if (self.decline) return false;
+            request.output_token_ids[0] = 7;
+            return true;
+        }
+    };
+    var probe = Probe{};
+    // The real armed teardown route only touches its decode control callback.
+    // No GPU work exists in this bounded fault fixture, and no tensor/backend
+    // destructor is called until its uncertain ownership has been asserted.
+    var table: ops.ComputeBackend.VTable = undefined;
+    table.regions.decoder.decode = Probe.decode;
+    var context: RuntimeContext = undefined;
+    context.cb = .{ .ptr = &probe, .vtable = &table };
+    context.pipelined_decode_armed = true;
+    context.pipelined_decode_mode = .greedy;
+    context.pipelined_sampling = null;
+    context.pipelined_kv_advanced_for = 7;
+    try std.testing.expectError(error.InjectedArmedAwaitFailure, context.drainPipelinedDecodeChecked());
+    try std.testing.expect(context.pipelined_decode_armed);
+    try std.testing.expectEqual(PipelinedDecodeMode.greedy, context.pipelined_decode_mode.?);
+    try std.testing.expectEqual(@as(?usize, 7), context.pipelined_kv_advanced_for);
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    probe.fail = false;
+    probe.decline = true;
+    try std.testing.expectError(error.PendingDecodeAwaitDeclined, context.drainPipelinedDecodeChecked());
+    try std.testing.expect(context.pipelined_decode_armed);
+    probe.decline = false;
+    try context.drainPipelinedDecodeChecked();
+    try std.testing.expect(!context.pipelined_decode_armed);
+    try std.testing.expect(context.pipelined_decode_mode == null);
+    try std.testing.expect(context.pipelined_kv_advanced_for == null);
+}
+
+test "resident Metal maintained decoder reset preserves exact logits beyond transient handle slot pressure" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_UNIFIED_DECODER_FIXTURE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try session_factory.createMetalSession(a, path);
+    defer session.close();
+    session_factory.attachIo(session, std.testing.io);
+    // Initialize the shared provider before the independent runtime acquires
+    // its own numerical-operation scope.
+    {
+        var initial_backend = try session_factory.getComputeBackend(session, a);
+        defer initial_backend.deinit();
+    }
+    const config = session_factory.getGptConfig(session).?;
+    if (config.vocab_size <= 16 or config.max_position_embeddings < 20) return error.InvalidDecoderFixture;
+    var executor = try createModelExecutor(a, session, config, null, null);
+    defer executor.deinit();
+    var instance = try executor.createRuntime(a);
+    defer instance.deinit();
+    _ = try instance.prepare(a, .{ .kv_tokens_hint = 20 });
+    const prompt = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    var reference = std.ArrayListUnmanaged(f32).empty;
+    defer reference.deinit(a);
+    for (0..32) |iteration| {
+        try instance.reset();
+        var values = std.ArrayListUnmanaged(f32).empty;
+        defer values.deinit(a);
+        {
+            var output = try instance.prefill(a, .{ .input_ids = &prompt, .seq_len = prompt.len, .query_seq_len = prompt.len, .attention_mode = .paged_prefill });
+            defer output.deinit(a);
+            const logits = try output.hostLogits(a);
+            try std.testing.expectEqual(config.vocab_size, logits.len);
+            try values.appendSlice(a, logits);
+        }
+        for (0..4) |step| {
+            var output = try instance.decode(a, .{ .token_id = @intCast(11 + step), .position = prompt.len + step });
+            defer output.deinit(a);
+            const logits = try output.hostLogits(a);
+            try std.testing.expectEqual(config.vocab_size, logits.len);
+            try values.appendSlice(a, logits);
+        }
+        if (iteration == 0) try reference.appendSlice(a, values.items) else if (!std.mem.eql(f32, reference.items, values.items)) {
+            const physical: *RuntimeContext = @ptrCast(@alignCast(instance.ptr));
+            const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(physical.cb.ptr));
+            for (reference.items, values.items, 0..) |before, after, index| if (before != after) {
+                std.debug.print("metal_reset_mismatch iteration={d} phase={d} index={d} reference={d} actual={d} linear_slots={d} rms_slots={d} layer_slots={d}\n", .{ iteration, index / config.vocab_size, index % config.vocab_size, before, after, compute.dynamic_linear_slots.count(), compute.dynamic_rms_norm_slots.count(), compute.dynamic_layer_norm_slots.count() });
+                break;
+            };
+            return error.DecoderResetOutputChanged;
+        }
+    }
+}
+
+test "retiring cached Metal runtime preserves a newer request actual empty frame" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_UNIFIED_DECODER_FIXTURE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try session_factory.createMetalSession(a, path);
+    defer session.close();
+    session_factory.attachIo(session, std.testing.io);
+    {
+        const warm = try session_factory.getComputeBackend(session, a);
+        warm.deinit();
+    }
+    const config = session_factory.getGptConfig(session).?;
+    var executor = try createModelExecutor(a, session, config, null, null);
+    defer executor.deinit();
+    var cached = try executor.createRuntime(a);
+    var cached_live = true;
+    defer if (cached_live) cached.deinit();
+    const context: *RuntimeContext = @ptrCast(@alignCast(cached.ptr));
+    const newer = try session_factory.getComputeBackend(session, a);
+    defer newer.deinit();
+    try std.testing.expectEqual(.metal, newer.kind());
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const newer_compute: *metal = @ptrCast(@alignCast(newer.ptr));
+    const cached_compute: *metal = @ptrCast(@alignCast(context.cb.ptr));
+    const frame_runtime = newer_compute.provider_impl.raw_decode_runtime orelse return error.ExpectedActualMetalProvider;
+    try std.testing.expect(frame_runtime == cached_compute.provider_impl.raw_decode_runtime.?);
+    try metal_runtime.beginFrame(frame_runtime);
+    defer if (metal_runtime.hasActiveFrame(frame_runtime)) metal_runtime.cancelFrame(frame_runtime) catch unreachable;
+    try std.testing.expect(metal_runtime.hasActiveFrame(frame_runtime));
+    // No GPU work is submitted. The baseline failure is bounded: old cached
+    // private teardown must not cancel a distinct owner's actual active frame.
+    cached.deinit();
+    cached_live = false;
+    try std.testing.expect(metal_runtime.hasActiveFrame(frame_runtime));
+}
+
+test "cached Metal pipelined runtime settles each real request before Engine epoch retirement" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_UNIFIED_DECODER_FIXTURE") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try session_factory.createMetalSession(a, path);
+    defer session.close();
+    session_factory.attachIo(session, std.testing.io);
+    const config = session_factory.getGptConfig(session).?;
+    if (config.family != .gemma or !pipelinedDecodeFrameEnabled(config) or !metal_runtime.supportsDecoderRuntimeConfig(config)) return error.SkipZigTest;
+    {
+        const warm = try session_factory.getComputeBackend(session, a);
+        warm.deinit();
+    }
+    var executor = try createModelExecutor(a, session, config, null, null);
+    defer executor.deinit();
+    var instance = try executor.createRuntime(a);
+    defer instance.deinit();
+    const physical: *RuntimeContext = @ptrCast(@alignCast(instance.ptr));
+    const compute: *@import("../ops/metal_compute.zig").MetalCompute = @ptrCast(@alignCast(physical.cb.ptr));
+    const raw = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedActualMetalProvider;
+    const prompt = [_]i64{ 1, 2, 3, 4 };
+    var first_token: ?i64 = null;
+    for (0..4) |mode| {
+        // Both requests have independent real cleanup epochs and owning Engine
+        // scopes. The cached runtime and its KV survive between these scopes.
+        var cleanup = try @import("../execution/cleanup_owner.zig").Owner.beginResident(session);
+        defer cleanup.finishAfterUnlock();
+        var backend = try session_factory.getComputeBackend(session, a);
+        const current: @import("../execution/cleanup_context.zig").Context = .{ .boundary = cleanup.epoch(), .operation = backend.operationToken() };
+        defer {
+            const closer = backend.retainCleanupFinish();
+            backend.deinitWithCleanup(current);
+            if (closer) |pin| pin.releaseLocalWithBoundary(current.boundary) catch platform.inference_process_supervisor.restartWorker();
+        }
+        try std.testing.expect(try cleanup.bindBackend(&backend));
+        try std.testing.expect(try cleanup.retainThroughBackend(&backend));
+        // On every later assertion/allocation failure, pending numerical work
+        // still retires through this same current owner before Engine cleanup.
+        defer instance.finishRequestWithCleanup(current) catch |err| {
+            std.debug.print("Metal fixture cleanup failed in mode {d}: {s}\n", .{ mode, @errorName(err) });
+            platform.inference_process_supervisor.restartWorker();
+        };
+        errdefer std.debug.print("Metal fixture mode {d} failed before cleanup\n", .{mode});
+
+        try instance.resetWithCleanup(current);
+        try std.testing.expect(physical.pipelined_kv_advanced_for == null);
+        _ = try instance.prepare(a, .{ .kv_tokens_hint = 16, .cleanup_epoch = current.boundary, .backend_operation = current.operation });
+        const seed = blk: {
+            var prefill = try instance.prefill(a, .{ .input_ids = &prompt, .seq_len = prompt.len, .query_seq_len = prompt.len, .attention_mode = .paged_prefill, .cleanup_epoch = current.boundary, .backend_operation = current.operation });
+            defer prefill.deinitWithCleanup(a, current);
+            break :blk try prefill.greedyTokenWithCleanup(a, config.vocab_size, current);
+        };
+        // Preserve the old null-policy caller, then run the exact same model
+        // with a known final output and an explicit stop on its observed token.
+        const stop = [_]i32{if (first_token) |value| std.math.cast(i32, value) orelse return error.InvalidModelOutput else -1};
+        const continuation: ?model_runtime.DecodeContinuation = switch (mode) {
+            0, 3 => null,
+            1 => .{ .remaining_tokens = 1 },
+            else => .{ .remaining_tokens = 2, .extra_stop_tokens = &stop },
+        };
+        var output = try instance.decodeGreedy(a, .{ .token_id = seed, .position = prompt.len, .cleanup_epoch = current.boundary, .backend_operation = current.operation, .continuation = continuation });
+        defer output.deinitWithCleanup(current);
+        if (first_token) |expected| try std.testing.expectEqual(expected, output.token_id) else first_token = output.token_id;
+        if (mode == 0 or mode == 3) {
+            // Including the request AFTER EOS/reset, an old caller submits its speculative successor;
+            // the request finish hook must drain that actual command buffer.
+            try std.testing.expect(physical.pipelined_decode_armed);
+            try std.testing.expect(metal_runtime.hasSubmittedFrame(raw));
+        } else {
+            // Known-last encodes no B. EOS encodes B while A executes but
+            // cancels it before submission, preserving the old append marker.
+            try std.testing.expect(!physical.pipelined_decode_armed);
+            try std.testing.expect(!metal_runtime.hasSubmittedFrame(raw));
+            try std.testing.expect(!metal_runtime.hasActiveFrame(raw));
+            try std.testing.expectEqual(if (mode == 1) @as(?usize, null) else prompt.len + 1, physical.pipelined_kv_advanced_for);
+        }
+        try instance.finishRequestWithCleanup(current);
+        try std.testing.expect(!physical.pipelined_decode_armed);
+        try std.testing.expect(!metal_runtime.hasSubmittedFrame(raw));
+        try std.testing.expect(!metal_runtime.hasActiveFrame(raw));
+    }
+}
+
+test "terminal pipeline cancels only an actual accepted stop before submit" {
+    const Probe = struct {
+        cancels: usize = 0,
+        submits: usize = 0,
+        decline: bool = false,
+        fail: bool = false,
+        fn decode(raw: *anyopaque, request: *const ops.DecoderRuntimeDecodeRequest) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (request.phase == .cancel_pending) {
+                self.cancels += 1;
+                if (self.fail) return error.InjectedCancelFailure;
+                return !self.decline;
+            }
+            if (request.phase == .submit_pending) {
+                self.submits += 1;
+                return true;
+            }
+            return error.UnexpectedDecodePhase;
+        }
+    };
+    var probe = Probe{};
+    // This protocol test exercises only the control callback. A complete table
+    // avoids undefined required fields; it confers no canonical backend proof.
+    var table = @import("../ops/native_compute.zig").vtable_impl;
+    table.regions.decoder.decode = Probe.decode;
+    const cb = ops.ComputeBackend{ .ptr = &probe, .vtable = &table };
+    const extra = [_]i32{ 9, -1 };
+    const policy = model_runtime.DecodeContinuation{ .remaining_tokens = 2, .primary_stop_token = 2, .extra_stop_tokens = &extra };
+    try std.testing.expect(!try cancelStoppedPipelineToken(&cb, 2, 32, null));
+    try std.testing.expect(!try cancelStoppedPipelineToken(&cb, 7, 32, policy));
+    try std.testing.expectEqual(@as(usize, 0), probe.cancels);
+    try std.testing.expect(try cancelStoppedPipelineToken(&cb, 2, 32, policy));
+    try std.testing.expect(try cancelStoppedPipelineToken(&cb, 9, 32, policy));
+    try std.testing.expectEqual(@as(usize, 2), probe.cancels);
+    try std.testing.expectEqual(@as(usize, 0), probe.submits);
+    probe.decline = true;
+    try std.testing.expectError(error.PendingDecodeCancelDeclined, cancelStoppedPipelineToken(&cb, 2, 32, policy));
+    probe.fail = true;
+    try std.testing.expectError(error.InjectedCancelFailure, cancelStoppedPipelineToken(&cb, 9, 32, policy));
+    try std.testing.expectEqual(@as(usize, 0), probe.submits);
+    try std.testing.expectError(error.InvalidModelOutput, cancelStoppedPipelineToken(&cb, 9, 8, policy));
+    try std.testing.expectEqual(@as(usize, 4), probe.cancels);
+}
+
+test "actual Metal greedy arm rejects an already submitted frame without disturbing it" {
+    const Fixture = struct {
+        fn populate(_: *@import("../ops/native_compute.zig").WeightStore) !void {}
+        fn check(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+            const compute: *Metal = @ptrCast(@alignCast(cb.ptr));
+            const raw = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedActualMetalProvider;
+            try std.testing.expect(cb.decoderRuntimeSetPipelinedFrames(true));
+            defer _ = cb.decoderRuntimeSetPipelinedFrames(false);
+            try metal_runtime.beginFrame(raw);
+            errdefer if (metal_runtime.hasActiveFrame(raw)) metal_runtime.cancelFrame(raw) catch {};
+            try metal_runtime.submitFrame(raw);
+            defer metal_runtime.waitFrame(raw) catch unreachable;
+            try std.testing.expectError(error.FrameAlreadyActive, decoder_gated_runtime.decoderRuntimePipelinedControl(&cb, .submit_only));
+            try std.testing.expect(metal_runtime.hasSubmittedFrame(raw));
+            try std.testing.expect(!metal_runtime.hasActiveFrame(raw));
+            try metal_runtime.beginFrame(raw);
+            defer if (metal_runtime.hasActiveFrame(raw)) metal_runtime.cancelFrame(raw) catch unreachable;
+            try std.testing.expectError(error.FrameAlreadyActive, decoder_gated_runtime.decoderRuntimePipelinedControl(&cb, .submit_pending));
+            try std.testing.expect(metal_runtime.hasSubmittedFrame(raw));
+            try std.testing.expect(metal_runtime.hasActiveFrame(raw));
+        }
+    };
+    try @import("../ops/media_residency_test.zig").onMetal(Fixture.populate, Fixture.check);
 }

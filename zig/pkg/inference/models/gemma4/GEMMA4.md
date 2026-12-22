@@ -3,6 +3,134 @@
 This note tracks Antfly inference's Gemma 4 generation support, especially Google's
 Gemma 4 Multi-Token Prediction (MTP) assistant models.
 
+## Qualified E4B CUDA profile on NVIDIA L4
+
+For Gemma 4 E4B QAT Q4_0 with F16 KV, source the opt-in profile in a fresh
+process environment before starting inference:
+
+```sh
+source zig/pkg/inference/scripts/gemma4/gemma4_e4b_qat_l4_qualified.env
+```
+
+This profile enables the qualified projector, resident audio, and SM89 small
+decode paths. It differs from the earlier HTTP profile in the same directory.
+The historical L4 qualification at `5a7d9f7e29` used an 8192-token context,
+greedy decoding, and eight text, image, audio, and video cases. All cases
+passed first-step logit gates against unmodified Transformers (cosine >= 0.9999, relative L2 <= 0.02, identical
+argmax), and all 585 reference decisions through EOS or the output budget
+matched. The individual timings and source identity are in the
+[L4 qualification receipt](https://github.com/antflydb/antfly/blob/830aebdd9b/zig/lib/pjrt/tools/gemma4-l4-speed-qualification.json).
+
+NVDEC and portable decoding share MP4 frame selection. Both take the first
+presented picture at or after each one-second target, uniformly cap targets
+at 32, and emit a repeated selection once. MP4 edit bounds apply before
+sampling, and prompt timestamps are relative to the content start. A picture
+starting exactly at the edit supplies the zero-time target. Otherwise
+the latest picture still on screen supplies it. HEVC pictures with a cleared
+`pic_output_flag` remain decode dependencies and never enter sampling.
+When an AV1 sample contains multiple coded frames, NVDEC receives them
+individually. The first visible output at the selected timestamp supplies the frame.
+
+On CUDA devices with compute capability 8.0 or newer, 16×16 video patches
+with zero mean and unit standard deviation use the same bicubic RGB8 resize
+for NVDEC and portable decoding. Set `ANTFLY_INFERENCE_CUDA_GEMMA4_VIDEO_BICUBIC=0`
+to select bilinear video resizing on both routes. The image resize setting
+applies to still images. The CUDA resize writes one matrix row per patch,
+with channel-major pixels for the GGUF projector.
+
+The L4 serving profile uses the original nearest-even activation rounding.
+Losslessly converted BF16 weights take one F16 product, native F16 weights
+take two products, and remaining BF16 weights use the configured term count.
+The final addition uses F32. A nonfinite result is recomputed directly from
+the original F32 activations and the stored weights. For inner dimensions of at least
+128, a warp reads contiguous coefficients and reduces their products in
+parallel. If its F32 partial sums overflow, it repeats that dot product in F64.
+Shorter dots retain the original sequential F32 accumulation order.
+
+The offline GB10 residual candidate retains native BF16 weights. A
+single CUDA kernel splits each F32 activation into two or three BF16 terms
+toward zero, preserving a finite leading term through the maximum F32 value.
+cuBLASLt multiplies each term and accumulates the products in F32. If the
+scratch allocation exceeds the device budget, the tiled kernel consumes F32
+activations directly. Native F16 weights use that tiled path as well.
+Outside residual mode, lossless F16 conversion can reuse the existing BF16
+weight allocation.
+
+At that L4 checkpoint, three rotated comparison rounds put the seven text,
+image, and audio cases within 1.9% of llama.cpp median latency. Video was
+15.4% faster. Image and 1-second
+audio remained 1.3% and 1.9% slower. The native core measurement excludes HTTP
+and cold loading, and does not replace the published Circus protocol. After
+priming all modalities, GPU memory peaked at about 15.0 GiB native versus
+6.6 GiB for llama.cpp.
+
+## GB10 projector qualification
+
+For the offline E4B compact projector on SM121, use the L4 base settings
+and select three BF16 activation terms. Run these commands from the repository root.
+
+```sh
+source zig/pkg/inference/scripts/gemma4/gemma4_e4b_qat_l4_qualified.env
+export ANTFLY_INFERENCE_CUDA_GEMMA4_PROJECTOR_RESIDUAL_TERMS=3
+```
+
+The `bench-gemma4-core-build` runner constructs structured media prompts and
+captures the vocabulary row consumed by the sampler. With the automatic GB10
+decoder at `0b94bdff50`, two terms gave a video cosine of 0.999895 against
+FP32 Transformers. Three terms raised it to 0.999903 and passed all eight
+first-step gates. Across three fixed-budget repetitions, each case produced
+the same tokens. The compact projector matched 581 of 585 teacher-forced CPU
+decisions through EOS or budget. Short text differed at token 206, page summary
+at token 102, and video at tokens 55 and 61. Image matched all 64 decisions.
+Median image and video latency on the shared GB10 was 2.72 s and 2.79 s,
+respectively. [GB10 native-plan qualification receipt](../../scripts/gemma4/qualification/e4b-qat-gb10-projector-native-plan-20261121.json)
+
+At `0275381f84`, all eight first-step logit rows were byte-identical to
+`0b94bdff50`, and all 24 timed runs matched its prompt counts and output
+tokens. On the shared GB10, three warm runs gave median image and video
+latencies of 1.22 s and 1.26 s. The one-second audio case took 1.09 s
+against 1.06 s in the earlier run. [GB10 checkpoint receipt](../../scripts/gemma4/qualification/e4b-qat-gb10-projector-0275381f84.json)
+
+At the earlier `94ae2691eb` checkpoint, the compact projector matched 578 of
+585 CPU decisions through EOS or the output budget. The original
+GB10 route matched 579. Both routes missed the same four text and two video
+decisions. The compact route also missed image token 17, with a reference
+logit gap of 0.00595. Three BF16 terms made the same choice. GB10 serving
+retains its original projector. On the shared GB10, three warm repeats put
+median image latency at 3.73 s (baseline 7.29 s) and video at 4.22 s
+(baseline 7.65 s). Audio latency improved by 1.4–5.6% across the three clip
+lengths. Text medians ranged from 0.04% to 1.2% above baseline.
+
+To reproduce the suite, use `gemma4_inputs.make_fixtures` with
+`gemma4_cases.json` and run `gemma4_cpu.py` from the recorded oracle revision.
+For first-step comparisons, set one output token and a `logits_path` per case.
+For timing, restore the original output budgets and remove the logit paths.
+Use the model's complete multimodal config for the independent reference and
+pass the timed result to `--native-tokens` with `--all-native-steps`.
+The [GB10 receipt](../../scripts/gemma4/qualification/e4b-qat-gb10-projector-20261121.json)
+records the software, input hashes, per-case gates, and timing samples.
+
+## Offline qualification tools
+
+The native `bench-gemma4-core-build` target supports offline generation and
+first-step logit capture. The small decode kernels also have a standalone
+bitwise regression checker (requires Python, NumPy, the `gguf` package, and
+an idle CUDA device):
+
+```sh
+python zig/pkg/inference/scripts/gemma4/qualify_small_decode.py \
+  --gguf /path/to/gemma-4-E4B_q4_0-it.gguf \
+  --baseline-cubin /path/to/pre-change.cubin \
+  --candidate-cubin zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels_sm89.cubin \
+  --out /path/to/new-result.json
+```
+
+The checker compares 72 outputs across four kernels using identical prepared
+Q8 inputs; it does not replace the Transformers model gates. The baseline
+module must export the existing FFN/PLE kernels. The candidate may also be the
+checked-in fatbin. The tiny NV12/RGB fixtures under `src/testdata/video` retain
+the independent PyAV reference used by the CUDA video regression test.
+
 ## Current Status
 
 Antfly inference supports Gemma 4 as a native decoder family through the shared GPT
@@ -46,23 +174,23 @@ current model-level token-parity and runtime evidence is checked in:
   correction/bonus materialization and target-activation reuse.
 - `ANTFLY_GEMMA4_MTP_ACCEPT_BONUS=1` enables Metal bonus-token acceptance;
   CUDA and native retain their inherited default.
-- `TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME=1` enables the prepared
+- `ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME=1` enables the prepared
   verify-tail LM-head/argmax frame.
-- `TERMITE_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME=1` enables direct
+- `ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME=1` enables direct
   donated-KV slot attention on the draft frame. The inherited
-  `TERMITE_METAL_DISABLE_DONATED_SLOT_ATTENTION=1` remains the master rollback.
-- `TERMITE_METAL_ENABLE_Q6_K_R2_REDUCE=1` and
-  `TERMITE_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE=1` enable the small-row MTP
+  `ANTFLY_METAL_DISABLE_DONATED_SLOT_ATTENTION=1` remains the master rollback.
+- `ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE=1` and
+  `ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE=1` enable the small-row MTP
   verify kernels. Their corresponding `DISABLE_` variables override opt-ins.
-- `TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH=1` enables the
+- `ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH=1` enables the
   rows-2-to-8 shared-read gate/up kernel; its `DISABLE_` variable overrides it.
 - `ANTFLY_GEMMA4_MTP_ENABLE_METAL_PREFILL_HIDDEN_CAPTURE=1` enables the
   prepared-tail prefill/hidden-state handoff; its `DISABLE_` variable overrides
   it.
 
 The hand-written Metal chunked flash-prefill path is enabled with
-`TERMITE_METAL_ENABLE_PREFILL_SG_ATTENTION=1`; its contiguous direct K/V load
-requires `TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD=1`. Both passed the E4B
+`ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION=1`; its contiguous direct K/V load
+requires `ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD=1`. Both passed the E4B
 long-prompt token gate, but remain opt-in because the Metal runtime switch is
 process-wide rather than scoped to the loaded model. Their matching `DISABLE_`
 variables remain rollback overrides.
@@ -70,29 +198,29 @@ variables remain rollback overrides.
 The baseline M4 Metal path also has three independently reversible policies:
 
 - Sliding-window attention clamps the generated flash kernel's K/V scan to the
-  live window by default. `TERMITE_METAL_DISABLE_SWA_SCAN_CLAMP=1` restores the
+  live window by default. `ANTFLY_METAL_DISABLE_SWA_SCAN_CLAMP=1` restores the
   full logical-history scan. The choice is captured once when each Metal
   runtime is created, so concurrent model runtimes cannot race on policy state.
 - Prepared single-token decode frames use retained-reference command buffers
-  on qualified Apple M4 devices. `TERMITE_METAL_DISABLE_FAST_PREPARED_FRAME=1`
+  on qualified Apple M4 devices. `ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1`
   restores the diagnostic-safe command-buffer path, and
-  `TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces that path whenever
+  `ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1` forces that path whenever
   profiling or debugging requires it.
 - Q4_0 row-one matvec dispatch selects a device/shape-qualified threadgroup
-  portfolio. `TERMITE_METAL_Q4_0_MMV_VARIANT=auto|legacy|nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4`
+  portfolio. `ANTFLY_METAL_Q4_0_MMV_VARIANT=auto|legacy|nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4`
   provides deterministic qualification overrides, while
-  `TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO=1` is the master rollback to the
+  `ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO=1` is the master rollback to the
   legacy selector.
 
 Singleton intermediate Gemma 4 prefill chunks use the planned Metal frame by
-default. `TERMITE_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME=1` restores
+default. `ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME=1` restores
 the scheduled mixed-context path for diagnosis. Final logits and MTP hidden
 capture never use the planned intermediate-chunk frame.
 
 The typed KV policy stores Gemma 4 sliding-attention layers in a fixed Metal
 ring while global-attention layers retain full KV history. The ring is disabled
 for prompt-cache requests, cache compaction, and non-paged attention;
-`TERMITE_METAL_DISABLE_SPLIT_SWA_KV_RING=1` is the master rollback while the
+`ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING=1` is the master rollback while the
 long-context rollout gate remains experimental.
 
 The drafter must use the same tokenizer vocabulary and special token ids as the
@@ -100,24 +228,24 @@ target. Speculative decoding is currently native text-only generation; it is not
 enabled for multimodal prompts or the ONNX direct path.
 
 The Metal pipelined decode frame and the Q4_0 pair-activation gate/up fusion
-are both default-on for M4-qualified devices (`TERMITE_METAL_DISABLE_PIPELINED_DECODE_FRAME=1`
-and `TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION=1` are their rollbacks).
+are both default-on for M4-qualified devices (`ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1`
+and `ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION=1` are their rollbacks).
 The Metal decode split-GQA attention floor (below which every layer falls back
 to the serial `paged_1x` kernel) is a per-model, topology-qualified default
-read once at decode-runtime creation from `TERMITE_METAL_DECODE_GQA_SPLIT_MIN_KV`
+read once at decode-runtime creation from `ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV`
 (an invalid or zero override falls back to the model default; the full
-rollback is `TERMITE_METAL_DISABLE_DECODE_GQA_SPLIT`): Gemma4 E2B (8 query
+rollback is `ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT`): Gemma4 E2B (8 query
 heads / 1 KV head) defaults to 192 tokens because lower floors change the
 generated stream; Gemma4 E4B (8 query heads / 2 KV heads) defaults to 32
 tokens; qualified A4B geometries default to 32 tokens with the model-specific
-`TERMITE_METAL_DISABLE_A4B_DECODE_GQA_SPLIT` rollback.
+`ANTFLY_METAL_DISABLE_A4B_DECODE_GQA_SPLIT` rollback.
 
 On Apple M4-family devices, E2B local flash prefill, aligned Q4_0
 projections, fused Q4_0 gate/up, and resident nucleus sampling are also
 default-on; their eligibility rules and rollbacks are in
 [METAL.md, M4 Serving Defaults](../../METAL.md#m4-serving-defaults).
 
-`TERMITE_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k` remains an explicit diagnostic
+`ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_k` remains an explicit diagnostic
 opt-in, not a default: a pinned live-logit quality campaign keeps failing the
 99% top-1-agreement gate despite a real ~3-5% decode win, so it is not
 promoted. Repacking the LM head to Q4_0 specifically is refuted outright — a
@@ -564,7 +692,7 @@ path.
   the same campaign, and the watchdog protocol
   (`scripts/perf_watchdog_experiment.sh`, one experiment per boot, ≥300 s soak)
   for barrier/concurrency changes.
-- Never use `TERMITE_METAL_TRACE_FRAME_LIFECYCLE` for absolute short-frame
+- Never use `ANTFLY_METAL_TRACE_FRAME_LIFECYCLE` for absolute short-frame
   numbers, only for span structure: per-frame stderr lands on the critical
   path and distorted short-context runs badly (48.5 vs 84.6 tok/s median)
   ([history](../../../../../docs/design/inference/history/gemma4/metal-perf-plan.md)).
@@ -610,14 +738,14 @@ Ranked; each item needs the gates above and a rollback env.
 1. **Boundary-cost calibration and byte census** (next bounded experiment):
    sweep `metal_q4_0_linear` over ops-per-frame for serial and concurrent
    encoders, capture one production E2B frame in Instruments
-   (`TERMITE_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1`), and settle
+   (`ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS=1`), and settle
    streamed bytes/token from the GGUF tensor table. The result chooses between
    items 2 and 3.
 2. **A3 Q4_0 scales-plane/interleave relayout**: bit-exact replay spike first
    (promotion floor ≥1.15× kernel-level), then production MMV/pair kernels on
    a per-slot layout tag with staging-time repack.
 3. **Concurrent planned dispatch with hazard-aware reorder**
-   (`TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH`): conservative
+   (`ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH`): conservative
    range-tracked barriers first, then consume the DAG `wave_index` to merge
    independent spans; watchdog-class.
 4. **Dispatch-count fusion** (re-priced after item 3): Q4_0 fused-QKV epilogue
@@ -627,7 +755,7 @@ Ranked; each item needs the gates above and a rollback env.
    fallback.
 6. Longer-horizon levers from the original plan that remain open (already
    shipped: Q8_0 staging of `per_layer_model_proj` with
-   `TERMITE_METAL_DISABLE_PLE_MODEL_PROJ_Q8` rollback, render/tokenize once per
+   `ANTFLY_METAL_DISABLE_PLE_MODEL_PROJ_Q8` rollback, render/tokenize once per
    request, single JSON body parse, one-write SSE frames, and split-GQA
    below-floor telemetry):
    - Make layer-spec cache misses loud: `fillLayerSpecsCached`

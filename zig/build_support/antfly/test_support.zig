@@ -16,6 +16,22 @@
 const std = @import("std");
 const build_test_filters = @import("../../build_test_filters.zig");
 
+/// Reuse the owning test graph for semantic checks. No consumer requests the
+/// check artifact's emitted binary, so Zig checks types without generating it.
+/// This is separate from the runtime gate and never counts as test execution.
+pub fn addTestCheckStep(b: *std.Build, tests: *std.Build.Step.Compile, name: []const u8, description: []const u8) void {
+    const check = b.addTest(.{
+        .name = b.fmt("{s}-check", .{tests.name}),
+        .root_module = tests.root_module,
+        .filters = tests.filters,
+        .test_runner = tests.test_runner,
+        .use_llvm = tests.use_llvm,
+        .use_lld = tests.use_lld,
+    });
+    for (tests.step.dependencies.items) |dependency| check.step.dependOn(dependency);
+    b.step(name, description).dependOn(&check.step);
+}
+
 /// Keep test diagnostics without holding Zig's global terminal lock for the
 /// lifetime of the child. Explicit side effects preserve execution on every
 /// invocation even though stdout is retained as a captured output file.
@@ -57,7 +73,6 @@ fn configureSimpleTestRunsRecursive(step: *std.Build.Step, visited: *std.AutoHas
 pub const Imports = struct {
     runtime: @import("imports.zig").AntflyRootImports,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
 
     /// Consumer tests compile only the control-side dependency profile. The
     /// final executable receives provider archives from root composition.
@@ -73,10 +88,8 @@ pub const Imports = struct {
         @import("../embedded/snowball.zig").addSnowballModule(b, module);
     }
 
-    /// Tests and simulation tools explicitly own VOPR and LMDB dependencies.
-    pub fn configure(self: Imports, b: *std.Build, module: *std.Build.Module, include_lmdb_c: bool, link_libc: bool) void {
+    pub fn configure(self: Imports, b: *std.Build, module: *std.Build.Module, link_libc: bool) void {
         self.runtime.configure(b, module, link_libc);
-        @import("../embedded/storage.zig").configureLmdb(b, module, self.lmdb_engine, include_lmdb_c);
         module.addImport("vopr", self.vopr);
     }
 };
@@ -244,6 +257,13 @@ pub fn addRuntimeSkipTestFilters(run: *std.Build.Step.Run, filters: []const []co
     }
 }
 
+pub const hot_standby_protocol_test_filter = "replication.hot_standby.";
+
+pub const hot_standby_test_filters = [_][]const u8{
+    "storage.hot_standby",
+    hot_standby_protocol_test_filter,
+};
+
 pub fn configureUnitStorageTestRun(
     b: *std.Build,
     run: *std.Build.Step.Run,
@@ -257,10 +277,13 @@ pub fn configureUnitStorageTestRun(
     addRuntimeTestFilters(b, run, runtime_filters);
     if (allow_empty_filter) run.addArg("--allow-empty-test-filter");
     addRuntimeSkipTestFilters(run, unit_skip_filters);
-    for (root_skip_filters) |filter| {
-        // `storage.hot_standby` keeps the HA suite out of broad root-module test runs.
-        // Applying it to the dedicated shard would select zero tests.
-        if (is_ha_shard and std.mem.eql(u8, filter, "storage.hot_standby")) continue;
+    root_skip: for (root_skip_filters) |filter| {
+        // The HA shard owns both the protocol and its storage adapters.
+        if (is_ha_shard) {
+            for (hot_standby_test_filters) |ha_filter| {
+                if (std.mem.eql(u8, filter, ha_filter)) continue :root_skip;
+            }
+        }
         run.addArgs(&.{ "--skip-test-filter", filter });
     }
     addRuntimeSkipTestFilters(run, extra_skip_filters);
@@ -374,7 +397,7 @@ pub fn addOwnerTestRuns(b: *std.Build, owner: *std.Build.Step, shards: []const O
         audit.addArg("--inventory");
         audit.addFileArg2(inventory.captureStdErr(.{}), .{ .make_absolute = true });
         const run = addCuratedTestRunArtifact(b, shard.artifact, shard.filters);
-        run.addArg("--allow-empty-test-filter");
+        run.addArgs(&.{ "--allow-empty-test-filter", "--allow-empty-owner" });
         addRuntimeSkipTestFilters(run, skips);
         addRuntimeSkipTestFilters(run, shard.skip_filters);
         run.step.dependOn(previous);

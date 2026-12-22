@@ -3,6 +3,7 @@
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
+from typing import Any
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -337,7 +338,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         client = AntflyClient(base_url="http://localhost:8080")
 
-        with pytest.raises(ValueError, match=r"invalid index 'semantic'.*embedding_name"):
+        with pytest.raises(ValueError, match=r"invalid index 'semantic'.*use sources"):
             client.create_table(
                 name="test_table",
                 indexes={
@@ -458,7 +459,7 @@ class TestAntflyClient:
         mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
         client = AntflyClient(base_url="http://localhost:8080")
 
-        with pytest.raises(ValueError, match="requires a non-empty embedding_name"):
+        with pytest.raises(ValueError, match="use sources on the index"):
             client.indexes.create(
                 "docs",
                 "vectors",
@@ -594,11 +595,44 @@ class TestAntflyClient:
             },
         )
 
-    def test_query_rejects_ambiguous_aggregation_aliases(self) -> None:
-        client = AntflyClient(base_url="http://localhost:8080")
+    @patch("antfly.client.Client")
+    def test_query_forwards_document_hierarchy(self, mock_client_class: MagicMock) -> None:
+        mock_httpx = MagicMock()
+        configure_response(mock_httpx, 200, {"responses": []})
+        mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
+        hierarchy = {"children": {"parent": {"level": "source", "id": "stock"}, "level": "unit"}}
+        AntflyClient(base_url="http://localhost:8080").query("files", hierarchy=hierarchy)
+        mock_httpx.stream.assert_called_once_with("POST", "/db/v1/tables/files/query", json={"hierarchy": hierarchy})
 
-        with pytest.raises(AntflyException, match="either aggregations or facets"):
-            client.query(table="docs", aggregations={"a": {}}, facets={"b": {}})
+    @patch("antfly.client.Client")
+    def test_query_terms_aggregation(self, mock_client_class: MagicMock) -> None:
+        mock_httpx = MagicMock()
+        configure_response(
+            mock_httpx,
+            200,
+            {
+                "responses": [
+                    {
+                        "took": 1,
+                        "status": 200,
+                        "aggregations": {
+                            "authors": {"type": "terms", "buckets": [{"key": "john.doe", "doc_count": 2}]}
+                        },
+                    }
+                ]
+            },
+        )
+        mock_client_class.return_value.get_httpx_client.return_value = mock_httpx
+        aggregations = {"authors": {"type": "terms", "field": "author", "size": 10}}
+        result = AntflyClient(base_url="http://localhost:8080").query("docs", aggregations=aggregations)
+        mock_httpx.stream.assert_called_once_with(
+            "POST", "/db/v1/tables/docs/query", json={"aggregations": aggregations}
+        )
+        assert not isinstance(result.responses, Unset)
+        assert not isinstance(result.responses[0].aggregations, Unset)
+        buckets = result.responses[0].aggregations["authors"].buckets
+        assert not isinstance(buckets, Unset)
+        assert [(bucket.key, bucket.doc_count) for bucket in buckets] == [("john.doe", 2)]
 
     @patch("antfly.client.Client")
     def test_query_serializes_typed_graph_operations(self, mock_client_class: MagicMock) -> None:
@@ -944,6 +978,16 @@ class TestAntflyClient:
                 },
             )
 
+    @pytest.mark.parametrize("ref", ["$hits", "$fused", "$retrievers.text", "$graph.people"])
+    def test_stage_graph_selector_serializes(self, ref: str) -> None:
+        from antfly.client import _serialize_graph_queries
+
+        start = {"result_ref": ref}
+        if ref == "$graph.people":
+            start["binding"] = "person"
+        graph = {"walk": {"index": "social", "traverse": {"start": start}}}
+        assert _serialize_graph_queries(graph) == graph
+
     @pytest.mark.parametrize(
         ("start", "error"),
         [
@@ -1038,6 +1082,7 @@ class TestAntflyClient:
         def handler(request):
             body = json.loads(request.content)
             assert body["sync_level"] == "full_index"
+            assert body["commit_requires"] == "none"
             assert body["transforms"][0]["upsert"] is True
             return httpx.Response(
                 201,
@@ -1052,6 +1097,7 @@ class TestAntflyClient:
         result = client.batch(
             "users",
             sync_level="full_index",
+            commit_requires="none",
             transforms=[{"key": "u", "upsert": True, "operations": [{"op": "$set", "path": "$.name", "value": "Ada"}]}],
         )
         assert result.to_dict()["status"] == "committed_repair_required"
@@ -1112,3 +1158,21 @@ class TestAntflyClient:
         with pytest.raises(AntflyException, match=f"exceeded {limit} bytes"):
             client._request("GET", "/db/v1/test")
         assert stream.closed
+
+
+@pytest.mark.parametrize("requirement", [None, "none", "direct_enrichments"])
+def test_transaction_models_preserve_commit_requirement_defaults(requirement):
+    from antfly.client_generated.models.multi_batch_request import MultiBatchRequest
+    from antfly.client_generated.models.transaction_commit_request import TransactionCommitRequest
+
+    for model in (MultiBatchRequest, TransactionCommitRequest):
+        body: dict[str, Any] = {"tables": {"docs": {"inserts": {"a": {}}}, "audit": {"commit_requires": "none"}}}
+        if model is TransactionCommitRequest:
+            body["read_set"] = []
+        if requirement is not None:
+            body["commit_requires"] = requirement
+        encoded = model.from_dict(body).to_dict()
+        assert ("commit_requires" in encoded) is (requirement is not None)
+        if requirement is not None:
+            assert encoded["commit_requires"] == requirement
+        assert encoded["tables"]["audit"]["commit_requires"] == "none"

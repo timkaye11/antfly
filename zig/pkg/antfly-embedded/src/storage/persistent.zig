@@ -41,12 +41,14 @@ const platform_sync = @import("antfly_platform").sync;
 const projection_seal = @import("projection_seal.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const wal_trace = @import("write_amplification_trace.zig");
 const Allocator = std.mem.Allocator;
 const backend_adapter = @import("backend_adapter.zig");
 const backend_erased = @import("backend_erased.zig");
 const backend_types = @import("backend_types.zig");
 const native_artifact_sink = @import("native_artifact_sink.zig");
 const mem_backend = @import("mem_backend.zig");
+const native_catalog_backend = @import("native_catalog_backend.zig");
 const lsm_backend = @import("lsm_backend/mod.zig");
 const storage_io = lsm_backend.storage_io;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
@@ -58,18 +60,13 @@ const CommitStats = wal_mod.CommitStats;
 const storage_sim = @import("sim_runtime.zig");
 const sim_fixture = @import("sim_fixture.zig");
 const persistent_sim_fixture = @import("persistent_sim_fixture.zig");
-const zig_lmdb = if (builtin.is_test) @import("lmdb_engine") else struct {
-    pub const storage_sim_soak = false;
-    pub const is_zig_backend = false;
-    pub const sim = struct {};
-};
 const index_mod = @import("../index.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const segment_mod = @import("../segment.zig");
 const inverted_mod = @import("../section/inverted.zig");
 const introducer_mod = @import("../introducer.zig");
 const roaring = @import("../encoding/roaring.zig");
-const storage_sim_soak = zig_lmdb.storage_sim_soak;
+const storage_sim_soak = builtin.is_test and @hasDecl(build_options, "storage_sim_soak") and build_options.storage_sim_soak;
 
 var bench_persistent_publish_cache: std.atomic.Value(u8) = .init(0);
 
@@ -127,11 +124,26 @@ pub const PersistentIndexOptions = struct {
     wal_clock: storage_sim.Clock = storage_sim.real_clock,
     wal_commit_scheduler: storage_sim.CompletionScheduler = storage_sim.real_completion_scheduler,
     model_wal_commit_backend_completions: bool = false,
+    /// Required when `main_backend == .native_catalog`. See
+    /// `native_catalog_backend.Sink`.
+    main_native_catalog_sink: ?NativeCatalogSink = null,
+    /// A real host directory for bounded staging spill when this index has
+    /// no `SegmentFileStore` (always true for `.native_catalog`, which
+    /// publishes segments inline through the catalog sink instead of
+    /// file-backed artifacts). Borrowed: the caller (Lite's `Handle`) must
+    /// outlive this index. See `privateScratchDirectory`.
+    scratch_dir: ?[]const u8 = null,
 
     pub fn resolvedWalBackend(self: PersistentIndexOptions) wal_mod.StorageBackend {
         return self.wal_backend orelse switch (self.main_backend) {
             .lsm_memory, .mem => .lsm_memory,
             .lsm => .lsm,
+            // A `.native_catalog` publication (segment + metadata) is
+            // already one atomic native transaction (see
+            // `native_catalog_backend.zig`'s commit-through-sink design),
+            // so there is no intermediate state for a separate recovery WAL
+            // to protect. An in-memory WAL costs nothing and is never read.
+            .native_catalog => .lsm_memory,
         };
     }
 };
@@ -209,7 +221,16 @@ pub const MainBackend = enum {
     mem,
     lsm_memory,
     lsm,
+    /// Lite-only: the main backend (segment ranges, active segment set,
+    /// generation metadata) is a view onto native `.aflite` index-catalog
+    /// records (see `native_catalog_backend.zig`), committed as one native
+    /// transaction per `MainTxn.commit()`, instead of an embedded LSM
+    /// instance stored through a virtual filesystem. Requires
+    /// `PersistentIndexOptions.main_native_catalog_sink`.
+    native_catalog,
 };
+
+pub const NativeCatalogSink = native_catalog_backend.Sink;
 
 pub const PersistentIndexStats = struct {
     wal: wal_mod.WalStats,
@@ -599,6 +620,8 @@ const RetiredSegmentFileDeleter = struct {
             return;
         };
         defer self.allocator.free(path);
+        const wal_trace_scope = wal_trace.scope(.artifact_cleanup);
+        defer wal_trace_scope.end();
         self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
             error.FileNotFound => {},
             else => {
@@ -891,6 +914,16 @@ pub const PreparedMergeSegment = struct {
 const meta_committed_lsn = "committed_lsn";
 const meta_rebuild_cursor = "rebuild_snapshot_cursor";
 const meta_next_seg_id = "next_seg_id";
+/// Segment ids a native catalog index reserves at the tip per commit.
+const segment_id_reservation_block: u64 = 64;
+/// A rebuild's version allocator: its cut and next document number
+/// (`reserveRebuildVersions`). Cleared when the index is reset.
+const meta_rebuild_versions = "rebuild_versions";
+/// `text_storage_format_versions` once every copy carries a version and the
+/// doc map and dead set decide liveness (see `DocVersion`). A native catalog
+/// index without it is rebuilt (`needs_version_rebuild`).
+const meta_text_storage_format = "text_storage_format";
+const text_storage_format_versions: u32 = 2;
 const meta_active_segments = "active_segments";
 const meta_active_segment_prefix = "active_segment:";
 const meta_retired_segment_prefix = "retired_segment:";
@@ -945,6 +978,16 @@ const MainKeyspace = enum {
     segments,
     meta,
     deletions,
+    /// Each key's current version (see `DocVersion`); read only at the tip,
+    /// never mirrored (`native_catalog_backend.tip_namespace`).
+    docmap,
+    /// A commit's `native_catalog_backend.Resolver`; never stored.
+    resolve,
+    /// Superseded and deleted versions (see `DeadVersions`).
+    dead,
+    /// Level-0 segments: one per inline write, keyed by its first version
+    /// (`l0SegmentId`), folded away by merges.
+    l0,
 };
 
 fn mapRuntimeNamespace(namespace: backend_types.Namespace) !MainKeyspace {
@@ -952,6 +995,10 @@ fn mapRuntimeNamespace(namespace: backend_types.Namespace) !MainKeyspace {
     if (std.mem.eql(u8, namespace.name.?, "segments")) return .segments;
     if (std.mem.eql(u8, namespace.name.?, "meta")) return .meta;
     if (std.mem.eql(u8, namespace.name.?, "deletions")) return .deletions;
+    if (std.mem.eql(u8, namespace.name.?, dead_namespace)) return .dead;
+    if (std.mem.eql(u8, namespace.name.?, l0_namespace)) return .l0;
+    if (std.mem.eql(u8, namespace.name.?, native_catalog_backend.tip_namespace)) return .docmap;
+    if (std.mem.eql(u8, namespace.name.?, native_catalog_backend.resolve_namespace)) return .resolve;
     return error.InvalidNamespace;
 }
 
@@ -960,12 +1007,17 @@ fn runtimeNamespace(keyspace: MainKeyspace) backend_types.Namespace {
         .segments => .{ .name = "segments" },
         .meta => .{ .name = "meta" },
         .deletions => .{ .name = "deletions" },
+        .dead => .{ .name = dead_namespace },
+        .l0 => .{ .name = l0_namespace },
+        .docmap => .{ .name = native_catalog_backend.tip_namespace },
+        .resolve => .{ .name = native_catalog_backend.resolve_namespace },
     };
 }
 
 const MainStoreOwner = union(enum) {
     mem: *mem_backend.Backend,
     lsm: lsm_backend.BackendHandle,
+    native_catalog: *native_catalog_backend.Backend,
 
     fn close(self: *MainStoreOwner, alloc: Allocator) void {
         switch (self.*) {
@@ -974,6 +1026,10 @@ const MainStoreOwner = union(enum) {
                 alloc.destroy(backend);
             },
             .lsm => |*handle| handle.close(),
+            .native_catalog => |backend| {
+                backend.close();
+                alloc.destroy(backend);
+            },
         }
         self.* = undefined;
     }
@@ -985,83 +1041,91 @@ const MainStoreOwner = union(enum) {
                 alloc.destroy(backend);
             },
             .lsm => |*handle| handle.abandonAfterCrash(),
+            .native_catalog => |backend| {
+                // Every `.native_catalog` commit is already durable before
+                // this backend's in-memory mirror is published (see
+                // `native_catalog_backend.zig`'s `NamespaceTxn.commit`), so
+                // there is nothing to roll back here beyond an ordinary close.
+                backend.close();
+                alloc.destroy(backend);
+            },
         }
         self.* = undefined;
     }
 
     fn sync(self: *MainStoreOwner, force: bool) !void {
         switch (self.*) {
-            .mem => {},
+            .mem, .native_catalog => {},
             .lsm => |*handle| try handle.backend.sync(force),
         }
     }
 
     fn lsmMaintenanceScore(self: *const MainStoreOwner) u64 {
         return switch (self.*) {
-            .mem => 0,
+            .mem, .native_catalog => 0,
             .lsm => |handle| handle.backend.maintenanceScore(),
         };
     }
 
     fn snapshotLsmMaintenanceStats(self: *const MainStoreOwner) ?lsm_backend.Backend.MaintenanceStats {
         return switch (self.*) {
-            .mem => null,
+            .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.snapshotMaintenanceStats(),
         };
     }
 
     fn snapshotLsmWriteStats(self: *const MainStoreOwner) ?lsm_backend.Backend.WriteStats {
         return switch (self.*) {
-            .mem => null,
+            .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.snapshotWriteStats(),
         };
     }
 
     fn snapshotLsmOpenStats(self: *const MainStoreOwner) ?lsm_backend.Backend.OpenStats {
         return switch (self.*) {
-            .mem => null,
+            .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.snapshotOpenStats(),
         };
     }
 
     fn checkpointLsmWalAfterDurableBoundary(self: *MainStoreOwner) !void {
         switch (self.*) {
-            .mem => {},
+            .mem, .native_catalog => {},
             .lsm => |handle| try handle.backend.checkpointWalAfterDurableBoundary(),
         }
     }
 
     fn pinNativeCheckpoint(self: *MainStoreOwner) !lsm_backend.Backend.NativeCheckpoint {
         return switch (self.*) {
-            .mem => error.Unsupported,
+            .mem, .native_catalog => error.Unsupported,
             .lsm => |*handle| try handle.backend.pinNativeCheckpoint(),
         };
     }
 
     fn snapshotLsmNativeStorageStats(self: *const MainStoreOwner) ?lsm_backend.NativeStorageStats {
         return switch (self.*) {
-            .mem => null,
+            .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.snapshotNativeStorageStats(),
         };
     }
 
     fn runLsmMaintenanceStep(self: *MainStoreOwner) !bool {
         return switch (self.*) {
-            .mem => false,
+            .mem, .native_catalog => false,
             .lsm => |*handle| try handle.backend.runMaintenanceStep(),
         };
     }
 
-    fn runLsmMaintenanceStepBestEffort(self: *MainStoreOwner) !bool {
+    fn runLsmMaintenanceStepBestEffort(self: *MainStoreOwner, due_only: bool) !bool {
         return switch (self.*) {
-            .mem => false,
-            .lsm => |*handle| try handle.backend.runMaintenanceStepBestEffort(),
+            .mem, .native_catalog => false,
+            .lsm => |*handle| try handle.backend.runReadyMaintenanceStepBestEffort(due_only),
         };
     }
 
     fn commitStatsSnapshot(self: *MainStoreOwner) ?CommitStats {
         return switch (self.*) {
-            .mem, .lsm => null,
+            .mem, .lsm, .native_catalog => null,
         };
     }
 };
@@ -1082,6 +1146,9 @@ pub const PersistentIndex = struct {
     main_store: backend_erased.NamespaceStore,
     main_store_owner: MainStoreOwner,
     segment_files: ?SegmentFileStore,
+    /// Set only when `segment_files == null` (the `.native_catalog` case).
+    /// See `PersistentIndexOptions.scratch_dir` and `privateScratchDirectory`.
+    scratch_dir: ?[]const u8 = null,
     retired_segment_file_deleter: ?*RetiredSegmentFileDeleter = null,
     retirement_reconcile_pending: bool = false,
     active_rebuild_page: ?*RebuildPage = null,
@@ -1092,6 +1159,27 @@ pub const PersistentIndex = struct {
     main_map_size: usize,
     wal_map_size: usize,
     read_only: bool = false,
+    /// Every copy carries a version, and the doc map and dead set decide
+    /// liveness (`text_storage_format_versions`). See
+    /// docs/design/lite-performance/lite-full-text-storage.md.
+    versioned: bool = false,
+    /// A native catalog index from an older format: its owner resets and
+    /// rebuilds it from the primary rows.
+    needs_version_rebuild: bool = false,
+    /// Inline publications prepared and not yet installed or aborted. Their
+    /// commits may already be durable, so a refresh from the tip could load
+    /// a level-0 record their install would then add again (or after
+    /// another process merged it away): `refreshFromTip` refuses meanwhile.
+    inline_in_flight: std.atomic.Value(u32) = .init(0),
+    /// Level-0 publications prepared and not yet installed or aborted: a
+    /// death arriving for one of their versions is parked until it lands.
+    inline_segments_pending: std.atomic.Value(u32) = .init(0),
+    /// Where each version of a loaded segment sits, for installing newly dead
+    /// versions in memory (`installDeadVersions`).
+    version_locations: VersionLocations = .{},
+    /// Segment ids this process reserved at the tip and has not used yet
+    /// (`reserveSegmentIdRange`); guarded by the writer mutex.
+    reserved_segment_ids: struct { next: u64 = 0, end: u64 = 0 } = .{},
 
     /// A private candidate publishes all segments produced by one source page
     /// together with its cursor. Until commit they are unreachable orphan files
@@ -1132,18 +1220,25 @@ pub const PersistentIndex = struct {
             defer if (publication) |*prepared| prepared.abort();
             var txn = try index.beginWriteMainTxn();
             errdefer txn.abort();
+            var resolution = VersionResolution.init(index);
+            defer resolution.deinit();
             for (self.segments.items) |segment| {
                 var range = try extractSegmentDataKeyRange(index.alloc, segment.data);
                 defer range.deinit(index.alloc);
                 const key = std.mem.toBytes(std.mem.nativeToBig(u64, segment.id));
                 if (index.segment_files == null) try txn.put(.segments, &key, segment.data.bytes());
+                if (index.resolvesAtTip()) try resolution.addSegment(segment.data.bytes(), null);
                 try index.saveSegmentRange(&txn, segment.id, range);
                 try index.updateActiveSegments(&txn, segment.id, .add);
             }
-            try saveNextSegmentId(&txn, index.writer.next_segment_id);
+            var counter_floor: SegmentCounterFloor = .{ .floor = 0 };
+            defer counter_floor.deinit();
+            try index.saveSegmentCounterFloor(&txn, &counter_floor, index.writer.next_segment_id);
             try txn.put(.meta, meta_rebuild_cursor, self.cursor);
+            if (index.resolvesAtTip()) try resolution.stage(&txn);
             try txn.commit();
             if (publication) |*prepared| prepared.publish();
+            resolution.install();
             self.segments.clearRetainingCapacity(); // ownership moved to writer
             index.active_rebuild_page = null;
             self.active = false;
@@ -1176,7 +1271,7 @@ pub const PersistentIndex = struct {
 
     pub fn privateScratchDirectory(self: *const PersistentIndex, fallback: []const u8) ?[]const u8 {
         if (self.segment_files) |store| return store.storage.privateScratchDirectory(fallback);
-        return fallback;
+        return self.scratch_dir orelse fallback;
     }
 
     pub fn supportsFileBackedSegmentArtifacts(self: *const PersistentIndex) bool {
@@ -1225,11 +1320,35 @@ pub const PersistentIndex = struct {
 
         pub fn commit(self: *MainTxn) !void {
             if (self.write) |*txn| {
+                // `scopeDefault`, not `scope`: this is the generic/shared
+                // fallback tag for every non-inline full-text/dense/sparse/
+                // graph publication's own commit. A caller that already
+                // pushed a more specific tag before reaching here (e.g.
+                // `db.zig`'s `.text_merge_drain` around
+                // `drainScheduledTextMerges`) must keep its own
+                // attribution instead of having it shadowed by this push --
+                // see `write_amplification_trace.zig`'s `scopeDefault` doc
+                // comment and its own regression test.
+                const wal_trace_scope = wal_trace.scopeDefault(.main_txn_commit);
+                defer wal_trace_scope.end();
                 try txn.commit();
                 self.write = null;
                 return;
             }
             return error.ReadOnly;
+        }
+
+        /// Marks this (still-open) write transaction as a background/
+        /// ride-along publication ahead of `commit()`: safe only for work
+        /// a caller can afford to redo after a crash (segment merge,
+        /// retirement cleanup, async-consumer catch-up), never for a
+        /// publication a caller is waiting on to be durably acknowledged.
+        /// A no-op on backends with no such distinction (`.lsm`/`.mem`
+        /// always commit durably); real on `.native_catalog` (see
+        /// `native_catalog_backend.zig`'s `NamespaceTxn.setDurable`). This
+        /// is the helper WS2's `Store.stageRideAlong` is meant to replace.
+        pub fn setDurable(self: *MainTxn, durable: bool) void {
+            if (self.write) |*txn| txn.setDurableHint(durable);
         }
 
         pub fn get(self: *MainTxn, keyspace: MainKeyspace, key: []const u8) ![]const u8 {
@@ -1253,6 +1372,13 @@ pub const PersistentIndex = struct {
                 return;
             }
             return error.ReadOnly;
+        }
+
+        /// Stages `resolver`, which the caller keeps alive until the commit
+        /// returns. Native catalog backends only.
+        fn stageResolver(self: *MainTxn, resolver: *native_catalog_backend.Resolver) !void {
+            const bytes = native_catalog_backend.resolution(resolver);
+            try self.put(.resolve, "resolver", &bytes);
         }
 
         pub fn openCursor(self: *MainTxn, keyspace: MainKeyspace) !backend_erased.Cursor {
@@ -1357,6 +1483,8 @@ pub const PersistentIndex = struct {
     /// The owner must serialize this with its per-index replay/apply lane.
     pub fn publishProjectionSeal(self: *PersistentIndex, seal: projection_seal.Seal) !void {
         if (self.read_only) return error.ReadOnly;
+        const wal_trace_scope = wal_trace.scope(.status_snapshot);
+        defer wal_trace_scope.end();
         _ = try seal.encode();
         var next = seal;
         self.lockStorage();
@@ -1385,6 +1513,54 @@ pub const PersistentIndex = struct {
         try txn.put(.meta, projection_seal.metadata_key, &try next.encode());
         try txn.commit();
         try self.main_store_owner.sync(true);
+    }
+
+    /// WS4 phase 2: one merged, encoded seal record ready for an externally
+    /// owned native transaction. `mutation()`'s returned `Mutation` borrows
+    /// `self.encoded`; keep this value alive until that mutation has been
+    /// handed to `commit_participant.View.putIndexCatalog`.
+    pub const SealPublication = struct {
+        encoded: projection_seal.Seal.Encoded,
+
+        pub fn mutation(self: *const SealPublication) native_catalog_backend.Mutation {
+            return .{ .namespace = "meta", .key = projection_seal.metadata_key, .value = &self.encoded };
+        }
+    };
+
+    /// A Txn-free variant of `publishProjectionSeal`'s "read the previous
+    /// seal, merge baseline/applied_sequence" step, for a `.native_catalog`
+    /// index. Returns the merged, encoded seal as one more mutation for the
+    /// caller to fold into an externally-owned native transaction, or
+    /// `null` if the merge is identical to what is already durable
+    /// (nothing to write -- mirrors `publishProjectionSeal`'s
+    /// `already_covered` early return). Does not commit, sync, or install
+    /// anything: `loadProjectionSeal` always reads through the main store,
+    /// so once the returned mutation is durable there is nothing further
+    /// to install, unlike `installInlineSegmentPublication`'s in-memory
+    /// writer snapshot.
+    ///
+    /// Caller must serialize this with any other seal publication for the
+    /// same index (the same per-index apply lane `publishProjectionSeal`'s
+    /// own doc comment requires) -- this reads the previous seal without
+    /// taking `lockStorage`, so a concurrent writer could otherwise race
+    /// the merge.
+    pub fn prepareInlineProjectionSealMutation(self: *PersistentIndex, seal: projection_seal.Seal) !?SealPublication {
+        if (self.read_only) return error.ReadOnly;
+        if (self.main_backend != .native_catalog) return error.NotNativeCatalogBackend;
+        var next = seal;
+        var read = try self.beginReadMainTxn();
+        defer read.abort();
+        const previous = read.get(.meta, projection_seal.metadata_key) catch |err| if (err == error.NotFound) null else return err;
+        if (previous) |raw| {
+            const old = try projection_seal.Seal.decode(raw);
+            if (!old.sameIdentity(seal)) return error.ProjectionSealIdentityChanged;
+            // Incremental replay preserves the completed baseline of this
+            // physical generation. Reset/removal deletes the entire seal.
+            if (next.baseline == null) next.baseline = old.baseline;
+            next.applied_sequence = @max(next.applied_sequence, old.applied_sequence);
+            if (std.meta.eql(old, next)) return null;
+        }
+        return .{ .encoded = try next.encode() };
     }
 
     /// Physical segments, including fully-deleted segments, are projection
@@ -1432,7 +1608,34 @@ pub const PersistentIndex = struct {
                     .owner = .{ .lsm = handle },
                 };
             },
+            .native_catalog => {
+                const sink = opts.main_native_catalog_sink orelse return error.MissingNativeCatalogSink;
+                const backend = try alloc.create(native_catalog_backend.Backend);
+                errdefer alloc.destroy(backend);
+                backend.* = try native_catalog_backend.Backend.init(alloc, .{
+                    .sink = sink,
+                    .scope = index_path,
+                    .backend = .{ .read_only = opts.read_only },
+                });
+                errdefer backend.close();
+
+                var store = try backend.runtimeNamespaceStore(alloc);
+                errdefer store.deinit();
+                return .{
+                    .store = store,
+                    .owner = .{ .native_catalog = backend },
+                };
+            },
         }
+    }
+
+    /// Deletes every record a `.native_catalog` main store keeps for the
+    /// index at `path`: `open` scopes that store under `{path}/index`, and its
+    /// WAL stays in memory.
+    pub fn deleteNativeCatalogStorage(alloc: Allocator, sink: NativeCatalogSink, path: []const u8) !void {
+        const scope = try std.fmt.allocPrint(alloc, "{s}/index", .{path});
+        defer alloc.free(scope);
+        try native_catalog_backend.deleteAllForScope(alloc, sink, scope);
     }
 
     /// Open or create a persistent index. Recovers existing state + replays WAL.
@@ -1466,7 +1669,14 @@ pub const PersistentIndex = struct {
         defer alloc.free(wal_path);
 
         var segment_files: ?SegmentFileStore = null;
-        if (builtin.os.tag != .freestanding or opts.main_lsm_storage != null) {
+        // `.native_catalog` publishes small segments inline, as index-catalog
+        // records in the same native transaction as their metadata (see
+        // `indexSegmentOwned`'s `segment_files == null` branch and
+        // `native_catalog_backend.zig`); it never needs a file-backed
+        // SegmentFileStore or the artifact leases that come with one. Large
+        // segments falling back to bounded unlinked staging is follow-up
+        // work (see the design doc's WS4 §3.3 "Artifacts" note).
+        if (opts.main_backend != .native_catalog and (builtin.os.tag != .freestanding or opts.main_lsm_storage != null)) {
             var segments_buf: [512]u8 = undefined;
             const segments_path = std.fmt.bufPrint(&segments_buf, "{s}/segments", .{path_span}) catch return error.PathTooLong;
             segment_files = try SegmentFileStore.open(
@@ -1481,6 +1691,7 @@ pub const PersistentIndex = struct {
         errdefer if (segment_files) |*store| store.close();
 
         // Open WAL
+        var restart_trace = @import("benchmark_device_io.zig").RestartTrace.begin();
         var wal = try wal_mod.WAL.open(wal_path.ptr, .{
             .map_size = opts.wal_map_size,
             .no_sync = opts.wal_no_sync,
@@ -1498,6 +1709,7 @@ pub const PersistentIndex = struct {
         errdefer wal.close();
 
         // Open main backing store
+        if (restart_trace) |*trace| trace.mark("text_wal_open");
         var opened_main = try openMainStore(alloc, index_path_span, opts);
         errdefer {
             opened_main.store.deinit();
@@ -1511,6 +1723,7 @@ pub const PersistentIndex = struct {
             try setup_txn.commit();
         }
 
+        if (restart_trace) |*trace| trace.mark("text_main_open");
         var writer = try index_mod.IndexWriter.init(alloc);
         errdefer writer.deinit();
         var stale_active_ids = std.ArrayListUnmanaged(u64).empty;
@@ -1518,6 +1731,7 @@ pub const PersistentIndex = struct {
 
         // Recovery: load existing segments from metadata plus immutable files.
         var committed_lsn: u64 = 0;
+        var versioned = false;
         {
             var read_txn = try MainTxn.open(&opened_main.store, true);
             defer read_txn.abort();
@@ -1531,15 +1745,25 @@ pub const PersistentIndex = struct {
                 if (lb.len >= 8) committed_lsn = std.mem.readInt(u64, lb[0..8], .little);
             }
 
+            if (restart_trace) |*trace| trace.mark("text_begin_read");
             const active_ids = try loadActiveSegmentIdsFromTxn(&read_txn, alloc);
             defer alloc.free(active_ids);
+            if (opts.main_backend == .native_catalog) {
+                const format = read_txn.get(.meta, meta_text_storage_format) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                versioned = if (format) |bytes| bytes.len == 4 and std.mem.readInt(u32, bytes[0..4], .little) == text_storage_format_versions else false;
+            }
+            var dead_versions: ?DeadVersions = if (versioned) try DeadVersions.load(alloc, &read_txn) else null;
+            defer if (dead_versions) |*dead| dead.deinit();
             for (active_ids) |seg_id| {
                 const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
                 const seg_bytes = read_txn.get(.segments, &seg_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
-                var segment_data: ?index_mod.SegmentData = if (seg_bytes) |bytes| blk: {
+                const segment_data: index_mod.SegmentData = if (seg_bytes) |bytes| blk: {
                     break :blk if (segment_files) |*store|
                         try store.publishExisting(seg_id, bytes)
                     else
@@ -1550,7 +1774,7 @@ pub const PersistentIndex = struct {
                     if (comptime builtin.os.tag != .freestanding) {
                         if (store.storage_owner != null) {
                             break :blk index_mod.SegmentData.fromMapped(store.mapFile(segment_path) catch |err| switch (err) {
-                                error.FileNotFound => {
+                                error.FileNotFound, error.EmptySegment => {
                                     try stale_active_ids.append(alloc, seg_id);
                                     continue;
                                 },
@@ -1560,7 +1784,7 @@ pub const PersistentIndex = struct {
                     }
                     if (store.storage.vtable.open_leased_immutable_source != null) {
                         const source = store.storage.openLeasedImmutableSource(alloc, segment_path) catch |err| switch (err) {
-                            error.FileNotFound => {
+                            error.FileNotFound, error.EmptySegment => {
                                 try stale_active_ids.append(alloc, seg_id);
                                 continue;
                             },
@@ -1568,15 +1792,20 @@ pub const PersistentIndex = struct {
                         };
                         break :blk index_mod.SegmentData.fromNative(source);
                     }
-                    if (store.storage.vtable.map_immutable_artifact != null) {
-                        const artifact = store.storage.mapImmutableArtifact(alloc, segment_path) catch |err| switch (err) {
-                            error.FileNotFound => {
+                    if (store.storage.vtable.map_fresh_immutable_artifact != null or store.storage.vtable.map_immutable_artifact != null) {
+                        // The active ID has no content fingerprint to
+                        // distinguish an old, valid inode from its replacement.
+                        const artifact = (if (store.storage.vtable.map_fresh_immutable_artifact != null)
+                            store.storage.mapFreshImmutableArtifact(alloc, segment_path, .preserve_cached)
+                        else
+                            store.storage.mapImmutableArtifact(alloc, segment_path)) catch |err| switch (err) {
+                            error.FileNotFound, error.EmptySegment => {
                                 try stale_active_ids.append(alloc, seg_id);
                                 continue;
                             },
                             // Read-only filesystems still support the existing
                             // heap-backed reader when no private view is possible.
-                            error.MappedArtifactUnavailable => null,
+                            error.MappedArtifactUnavailable, error.MappedArtifactUnsupported => null,
                             else => return err,
                         };
                         if (artifact) |view| break :blk index_mod.SegmentData.fromMappedArtifact(view);
@@ -1593,29 +1822,51 @@ pub const PersistentIndex = struct {
                     try stale_active_ids.append(alloc, seg_id);
                     continue;
                 };
-                segment_data.?.madviseAccessPattern();
-                errdefer if (segment_data) |*data| data.deinit(alloc);
-                writer.addSegmentWithIdData(seg_id, segment_data.?) catch |err| {
+                segment_data.madviseAccessPattern();
+                writer.addSegmentWithIdData(seg_id, segment_data) catch |err| {
                     if (isStaleActiveSegmentDataError(err)) {
-                        segment_data.?.deinit(alloc);
-                        segment_data = null;
                         try stale_active_ids.append(alloc, seg_id);
                         continue;
                     }
                     return err;
                 };
-                segment_data = null;
 
+                if (dead_versions) |*dead| {
+                    const segments = writer.snapshot().segments;
+                    if (try derivedDeletionBitmap(alloc, segments[segments.len - 1].reader.encoded(), dead)) |bitmap| writer.setDeletionBitmap(seg_id, bitmap);
+                    continue;
+                }
                 const deletion_bytes = read_txn.get(.deletions, &seg_key) catch |err| switch (err) {
                     error.NotFound => null,
                     else => return err,
                 };
                 if (deletion_bytes) |bytes| {
-                    var bitmap = try roaring.RoaringBitmap.fromBytes(alloc, bytes);
+                    const segments = writer.snapshot().segments;
+                    const doc_count = segments[segments.len - 1].reader.doc_count;
+                    var bitmap = try roaring.RoaringBitmap.fromPersistedDeletionBytes(alloc, bytes, doc_count);
                     if (!bitmap.isEmpty()) {
                         writer.setDeletionBitmap(seg_id, bitmap);
                     } else {
                         bitmap.deinit();
+                    }
+                }
+            }
+
+            // Level-0 segments: one record each, live until a merge folds it.
+            if (dead_versions) |*dead| {
+                var cursor = read_txn.openCursor(.l0) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                if (cursor) |*c| {
+                    defer c.close();
+                    var entry = try c.first();
+                    while (entry) |item| : (entry = try c.next()) {
+                        if (item.key.len != 8) return error.InvalidLevel0Segment;
+                        const seg_id = l0SegmentId(std.mem.readInt(u64, item.key[0..8], .big));
+                        try writer.addSegmentWithIdData(seg_id, index_mod.SegmentData.fromOwnedHeap(try alloc.dupe(u8, item.value)));
+                        const segments = writer.snapshot().segments;
+                        if (try derivedDeletionBitmap(alloc, segments[segments.len - 1].reader.encoded(), dead)) |bitmap| writer.setDeletionBitmap(seg_id, bitmap);
                     }
                 }
             }
@@ -1634,6 +1885,7 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (restart_trace) |*trace| trace.mark("text_segments");
         // Replay WAL entries after committed_lsn
         const wal_entries = try wal.iterateFrom(alloc, committed_lsn + 1);
         defer {
@@ -1649,6 +1901,7 @@ pub const PersistentIndex = struct {
             .main_store = opened_main.store,
             .main_store_owner = opened_main.owner,
             .segment_files = segment_files,
+            .scratch_dir = if (segment_files == null) opts.scratch_dir else null,
             .wal = wal,
             .committed_lsn = committed_lsn,
             .main_backend = opts.main_backend,
@@ -1656,6 +1909,7 @@ pub const PersistentIndex = struct {
             .main_map_size = opts.main_map_size,
             .wal_map_size = opts.wal_map_size,
             .read_only = opts.read_only,
+            .versioned = versioned,
         };
 
         // Replay each WAL entry
@@ -1675,6 +1929,7 @@ pub const PersistentIndex = struct {
         if (!opts.read_only) {
             try pi.pruneActiveSegmentsMissingRangesOrDataLocked(path_span);
         }
+        if (pi.keepsDocMap()) try pi.ensureVersionedFormatLocked();
 
         if (pi.segment_files) |*store| {
             pi.retired_segment_file_deleter = try RetiredSegmentFileDeleter.init(alloc, store);
@@ -1682,6 +1937,7 @@ pub const PersistentIndex = struct {
             if (!opts.read_only) pi.reconcileRetiredSegmentFilesLocked();
         }
 
+        if (restart_trace) |*trace| trace.mark("text_replay");
         return pi;
     }
 
@@ -1695,6 +1951,7 @@ pub const PersistentIndex = struct {
 
     pub fn close(self: *PersistentIndex) void {
         self.lockStorage();
+        self.version_locations.deinit(self.alloc);
         self.writer.deinit();
         self.flushCompletedRetirementMarkersLocked();
         if (self.retired_segment_file_deleter) |deleter| {
@@ -1721,6 +1978,7 @@ pub const PersistentIndex = struct {
             std.debug.assert(deleter.isDisarmed());
             deleter.disarm();
         }
+        self.version_locations.deinit(self.alloc);
         self.writer.deinit();
         self.wal.abandonAfterCrash();
         self.main_store.deinit();
@@ -1895,7 +2153,9 @@ pub const PersistentIndex = struct {
             try self.deleteSegmentRange(&txn, seg_id);
             try self.updateActiveSegments(&txn, seg_id, .remove);
         }
-        try saveNextSegmentId(&txn, replacement_writer.next_segment_id);
+        var counter_floor: SegmentCounterFloor = .{ .floor = 0 };
+        defer counter_floor.deinit();
+        try self.saveSegmentCounterFloor(&txn, &counter_floor, replacement_writer.next_segment_id);
         txn.delete(.meta, meta_rebuild_cursor) catch |err| switch (err) {
             error.NotFound => {},
             else => return err,
@@ -1904,7 +2164,32 @@ pub const PersistentIndex = struct {
             error.NotFound => {},
             else => return err,
         };
+        // A rebuild starts the version history over: no earlier current or
+        // dead version may outrank or hide the rebuild's own copies.
+        var tip_entries: []native_catalog_backend.Entry = &.{};
+        defer if (tip_entries.len != 0) native_catalog_backend.Backend.freeEntries(self.alloc, tip_entries);
+        if (self.keepsDocMap()) {
+            switch (self.main_store_owner) {
+                .native_catalog => |backend| tip_entries = try backend.loadTipEntriesAlloc(self.alloc),
+                else => {},
+            }
+            for (tip_entries) |entry| try txn.delete(.docmap, entry.key);
+            try deleteAllInKeyspace(self.alloc, &txn, .l0);
+            try deleteAllInKeyspace(self.alloc, &txn, .dead);
+            txn.delete(.meta, meta_rebuild_versions) catch |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            };
+            var format: [4]u8 = undefined;
+            std.mem.writeInt(u32, &format, text_storage_format_versions, .little);
+            try txn.put(.meta, meta_text_storage_format, &format);
+        }
         try txn.commit();
+        if (self.keepsDocMap()) {
+            self.versioned = true;
+            self.needs_version_rebuild = false;
+        }
+        self.version_locations.clear(self.alloc);
 
         // The catalog transaction is the logical reset commit. Retaining the
         // committed WAL watermark makes every pre-reset record ineligible for
@@ -1919,6 +2204,661 @@ pub const PersistentIndex = struct {
         if (self.retired_segment_file_deleter) |deleter| {
             for (active_ids) |seg_id| RetiredSegmentFileDeleter.delete(deleter, seg_id);
         }
+    }
+
+    /// Apply the changed records from a peer publication, including the
+    /// segment additions and retirements made by a merge.
+    pub fn refreshChangedFromTip(self: *PersistentIndex, changed: []const native_catalog_backend.Mutation) !void {
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const delta = try alloc.dupe(native_catalog_backend.Mutation, changed);
+        const values = try alloc.alloc(?[]const u8, delta.len);
+        try backend.loadCommittedValues(alloc, delta, values);
+        for (delta, values) |*key, value| {
+            key.is_delete = value == null;
+            key.value = value orelse "";
+        }
+        return self.refreshPeerDelta(delta) catch |err| switch (err) {
+            error.UnsupportedRefresh => self.refreshFromTip(),
+            else => err,
+        };
+    }
+
+    /// Refused while inline writes of this process are between commit and
+    /// install: a peer may have retired or merged what they will publish.
+    pub fn refreshPeerDelta(self: *PersistentIndex, changed: []const native_catalog_backend.Mutation) !void {
+        defer self.settleVersionLocations();
+        // Built outside `lockStorage`; a publication landing meanwhile (a
+        // merge) makes it stale, and it is built again.
+        for (0..4) |_| {
+            var prepared = (try self.preparePeerDelta(changed)) orelse return;
+            defer prepared.deinit(self.alloc);
+            if (try self.installPeerDelta(&prepared)) return;
+        }
+        return error.UnsupportedRefresh;
+    }
+
+    /// Finishes queued version routing, one bounded step per routing-lock
+    /// hold. Run without this index's apply guard.
+    pub fn settleVersionLocations(self: *PersistentIndex) void {
+        self.version_locations.settle(self.alloc);
+    }
+
+    /// A peer delta read and built without this index's locks: the
+    /// replacement snapshot against a pinned writer snapshot, the new
+    /// segments with their deletions, each kept segment's deletions with
+    /// its newly dead versions added, and the mirror with the delta
+    /// applied. `installPeerDelta` validates and publishes them together.
+    pub const PreparedPeerDelta = struct {
+        arena: std.heap.ArenaAllocator,
+        keys: []native_catalog_backend.Mutation,
+        /// The writer snapshot it was built against, retained.
+        base: *index_mod.IndexSnapshot,
+        /// The mirror's epoch before anything was read from it.
+        mirror_epoch: u64,
+        removed: []u64 = &.{},
+        additions: std.ArrayListUnmanaged(index_mod.ReplacementSegmentData) = .empty,
+        replacement: ?index_mod.IndexWriter.PreparedSegmentReplacement = null,
+        /// Kept segments' full deletion bitmaps, at their positions in the
+        /// published snapshot, with the deletion count each was built from.
+        kept: std.ArrayListUnmanaged(index_mod.KeptDeletion) = .empty,
+        deletion_counts: std.ArrayListUnmanaged(u32) = .empty,
+        mirror: ?native_catalog_backend.Backend.PreparedMirror = null,
+        /// Version columns decoded here, private until installed into the
+        /// shared lookup (`version_locations`) with the snapshot they
+        /// belong to.
+        columns: std.ArrayListUnmanaged(DecodedColumn) = .empty,
+
+        pub const DecodedColumn = struct { seg_id: u64, index: ?*VersionLocations.SegmentVersions };
+
+        pub fn deinit(self: *PreparedPeerDelta, alloc: Allocator) void {
+            if (self.replacement) |*prepared| prepared.abort();
+            for (self.additions.items) |*entry| {
+                if (entry.prepared_reader) |*reader| reader.deinit();
+                if (entry.deleted_owned) |*bitmap| bitmap.deinit();
+                entry.data.deinit(alloc);
+            }
+            self.additions.deinit(alloc);
+            for (self.kept.items) |*item| item.deinit();
+            self.kept.deinit(alloc);
+            self.deletion_counts.deinit(alloc);
+            if (self.mirror) |*mirror| mirror.deinit();
+            for (self.columns.items) |column| if (column.index) |index| index.destroy(alloc);
+            self.columns.deinit(alloc);
+            self.base.release();
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    /// Null when the delta changes nothing this index serves.
+    pub fn preparePeerDelta(self: *PersistentIndex, changed: []const native_catalog_backend.Mutation) !?PreparedPeerDelta {
+        if (!self.versioned or self.inline_in_flight.load(.acquire) != 0 or
+            self.inline_segments_pending.load(.acquire) != 0) return error.UnsupportedRefresh;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        var keys = std.ArrayListUnmanaged(native_catalog_backend.Mutation).empty;
+        defer keys.deinit(self.alloc);
+        for (changed) |key| {
+            const namespace = key.namespace orelse return error.UnsupportedRefresh;
+            if (std.mem.eql(u8, namespace, native_catalog_backend.tip_namespace)) continue;
+            if (!std.mem.eql(u8, namespace, dead_namespace) and
+                !std.mem.eql(u8, namespace, l0_namespace) and
+                !std.mem.eql(u8, namespace, runtimeNamespace(.deletions).name.?) and
+                !std.mem.eql(u8, namespace, runtimeNamespace(.segments).name.?) and
+                !std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?))
+                return error.UnsupportedRefresh;
+            if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.eql(u8, key.key, meta_text_storage_format)) {
+                if (key.is_delete or key.value.len != 4 or std.mem.readInt(u32, key.value[0..4], .little) != text_storage_format_versions)
+                    return error.UnsupportedRefresh;
+            }
+            // Versioned segments derive liveness from the dead set. Merge
+            // and reset still emit tombstones for legacy deletion bitmaps.
+            if (!key.is_delete and std.mem.eql(u8, namespace, runtimeNamespace(.deletions).name.?))
+                return error.UnsupportedRefresh;
+            try keys.append(self.alloc, key);
+        }
+        if (keys.items.len == 0) return null;
+
+        const mirror_epoch = backend.state_epoch.load(.acquire);
+        var prepared: PreparedPeerDelta = .{
+            .arena = std.heap.ArenaAllocator.init(self.alloc),
+            .keys = &.{},
+            .base = self.writer.acquireSnapshot(),
+            .mirror_epoch = mirror_epoch,
+        };
+        errdefer prepared.deinit(self.alloc);
+        const alloc = prepared.arena.allocator();
+        prepared.keys = try alloc.dupe(native_catalog_backend.Mutation, keys.items);
+        const base = prepared.base;
+
+        var read = try self.beginReadMainTxn();
+        defer read.abort();
+        var changed_dead = std.AutoHashMapUnmanaged(u32, ?[]const u8).empty;
+        var dead_tip: DeadVersions = .{ .alloc = alloc };
+        defer dead_tip.deinit();
+        var newly_dead = std.ArrayListUnmanaged(u64).empty;
+        for (prepared.keys) |key| {
+            if (!std.mem.eql(u8, key.namespace.?, dead_namespace)) continue;
+            if (key.key.len != 4) return error.InvalidDeadVersions;
+            const bucket = std.mem.readInt(u32, key.key[0..4], .big);
+            try changed_dead.put(alloc, bucket, if (key.is_delete) null else key.value);
+            if (key.is_delete) continue;
+            const high = @as(u64, bucket) << 32;
+            const previous = read.get(.dead, key.key) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            var before = if (previous) |bytes| try roaring.RoaringBitmap.fromBytes(alloc, bytes) else roaring.RoaringBitmap.init(alloc);
+            defer before.deinit();
+            var after = try roaring.RoaringBitmap.fromBytes(alloc, key.value);
+            defer after.deinit();
+            after.andNotWith(&before);
+            var it = after.iterator();
+            while (it.next()) |low| try newly_dead.append(alloc, high | low);
+        }
+
+        var regular_segment_bytes = std.AutoHashMapUnmanaged(u64, []const u8).empty;
+        for (prepared.keys) |key| {
+            if (key.is_delete or !std.mem.eql(u8, key.namespace.?, runtimeNamespace(.segments).name.?)) continue;
+            if (key.key.len != 8) return error.InvalidSegmentCounter;
+            const id = std.mem.readInt(u64, key.key[0..8], .big);
+            try regular_segment_bytes.put(alloc, id, key.value);
+        }
+        var removed = std.ArrayListUnmanaged(u64).empty;
+        for (prepared.keys) |key| {
+            const namespace = key.namespace.?;
+            const segment_id = if (std.mem.eql(u8, namespace, l0_namespace)) id: {
+                if (key.key.len != 8) return error.InvalidLevel0Segment;
+                break :id l0SegmentId(std.mem.readInt(u64, key.key[0..8], .big));
+            } else if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.startsWith(u8, key.key, meta_active_segment_prefix)) id: {
+                const encoded = key.key[meta_active_segment_prefix.len..];
+                if (encoded.len != 8) return error.InvalidSegmentCounter;
+                break :id std.mem.readInt(u64, encoded[0..8], .big);
+            } else continue;
+            const exists = (try base.segmentIndex(segment_id)) != null;
+            if (key.is_delete) {
+                if (exists) try removed.append(alloc, segment_id);
+                continue;
+            }
+            if (exists) continue;
+            const bytes = if (isL0SegmentId(segment_id)) key.value else regular_segment_bytes.get(segment_id) orelse return error.UnsupportedRefresh;
+            try prepared.additions.ensureUnusedCapacity(self.alloc, 1);
+            var data = index_mod.SegmentData.fromOwnedHeap(try self.alloc.dupe(u8, bytes));
+            errdefer data.deinit(self.alloc);
+            var reader = try data.initReader(self.writer.alloc);
+            errdefer reader.deinit();
+            const versions = try reader.docVersionsAlloc(alloc);
+            const bitmap = try self.peerDeletionBitmap(&read, &dead_tip, &changed_dead, reader.doc_count, versions);
+            prepared.additions.appendAssumeCapacity(.{ .id = segment_id, .data = data, .prepared_reader = reader, .deleted_owned = bitmap });
+        }
+        prepared.removed = removed.items;
+        if (newly_dead.items.len != 0) {
+            try self.prepareKeptDeletions(&prepared, newly_dead.items);
+        }
+        if (removed.items.len != 0 or prepared.additions.items.len != 0 or prepared.kept.items.len != 0)
+            prepared.replacement = try self.writer.prepareSegmentsAgainst(base, self.alloc, prepared.removed, prepared.additions.items, prepared.kept.items);
+        prepared.mirror = try backend.prepareExternalMirror(prepared.keys);
+        return prepared;
+    }
+
+    /// Each kept segment's deletions with `versions` that live in it added,
+    /// positioned for the snapshot the delta publishes. Versions are found
+    /// through the shared lookup where it is current and otherwise in
+    /// columns decoded here, which stay private to the delta until it
+    /// installs: a stale preparation leaves the lookup as it was.
+    fn prepareKeptDeletions(self: *PersistentIndex, prepared: *PreparedPeerDelta, versions: []const u64) !void {
+        const alloc = prepared.arena.allocator();
+        const base = prepared.base;
+        var removed = std.AutoHashMapUnmanaged(u64, void).empty;
+        for (prepared.removed) |id| try removed.put(alloc, id, {});
+        const locations = &self.version_locations;
+        var by_segment = std.AutoArrayHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)).empty;
+        var missing = std.AutoHashMapUnmanaged(u64, void).empty;
+        var unindexed = std.ArrayListUnmanaged(u64).empty;
+        {
+            @import("antfly_platform").sync.lockYielding(&locations.mutex);
+            defer locations.mutex.unlock();
+            locations.advanceLocked(self.alloc);
+            for (versions) |version| {
+                if (try locations.lookupLocked(base, version, &removed)) |location| {
+                    const slot = try by_segment.getOrPut(alloc, location.seg_id);
+                    if (!slot.found_existing) slot.value_ptr.* = .empty;
+                    try slot.value_ptr.append(alloc, location.local_id);
+                    continue;
+                }
+                try missing.put(alloc, version, {});
+            }
+            if (missing.count() != 0) for (base.segments) |*segment| {
+                if (locations.segments.contains(segment.id) or removed.contains(segment.id)) continue;
+                try unindexed.append(alloc, segment.id);
+            };
+        }
+        // Built here, outside every lock; attached only once the delta
+        // publishes (`installVersionColumns`).
+        for (unindexed.items) |seg_id| {
+            const position = (try base.segmentIndex(seg_id)).?;
+            try prepared.columns.ensureUnusedCapacity(self.alloc, 1);
+            const index = try VersionLocations.SegmentVersions.build(self.alloc, &base.segments[position], true);
+            prepared.columns.appendAssumeCapacity(.{ .seg_id = seg_id, .index = index });
+            // This column was just decoded. Joining its rows against the
+            // missing set visits each decoded row once across all segments.
+            for (index.column, 0..) |version, local| {
+                if (version == 0 or !missing.contains(version)) continue;
+                const slot = try by_segment.getOrPut(alloc, seg_id);
+                if (!slot.found_existing) slot.value_ptr.* = .empty;
+                try slot.value_ptr.append(alloc, @intCast(local));
+            }
+        }
+        for (base.segments) |*segment| {
+            if (removed.contains(segment.id)) continue;
+            const locals = by_segment.get(segment.id) orelse continue;
+            try prepared.kept.ensureUnusedCapacity(self.alloc, 1);
+            try prepared.deletion_counts.ensureUnusedCapacity(self.alloc, 1);
+            const state = try segment.cloneDeletedState(self.writer.alloc);
+            var bitmap = state.bitmap orelse roaring.RoaringBitmap.init(self.writer.alloc);
+            errdefer bitmap.deinit();
+            for (locals.items) |local| try bitmap.add(local);
+            prepared.kept.appendAssumeCapacity(.{ .id = segment.id, .bitmap = bitmap });
+            prepared.deletion_counts.appendAssumeCapacity(state.count);
+        }
+    }
+
+    /// Publishes a prepared delta if nothing reached the index since it was
+    /// prepared; false when stale. The caller holds this index's apply
+    /// guard, which its writers and inline stagings take. Only validation,
+    /// and swaps run here: kept segments' new tombstones are part of the
+    /// published snapshot, so no reader sees the new copies without them.
+    ///
+    /// Routing work it queues (a table grow, rerouting) is left for
+    /// `settleVersionLocations`, which the caller runs after releasing the
+    /// apply guard: lookups use the old table and pending segments until
+    /// then, and the work can be proportional to every routed version.
+    pub fn installPeerDelta(self: *PersistentIndex, prepared: *PreparedPeerDelta) !bool {
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        self.lockStorage();
+        defer self.unlockStorage();
+        // An inline write staged since preparation may still be waiting to
+        // install, and depends on the decision stamps this would clear.
+        if (self.inline_in_flight.load(.acquire) != 0 or self.inline_segments_pending.load(.acquire) != 0) return error.UnsupportedRefresh;
+        if (backend.state_epoch.load(.acquire) != prepared.mirror_epoch) return false;
+        if (@atomicLoad(*index_mod.IndexSnapshot, &self.writer.current, .acquire) != prepared.base) return false;
+        for (prepared.kept.items, prepared.deletion_counts.items) |item, count| {
+            const index = (try prepared.base.segmentIndex(item.id)) orelse return false;
+            if (prepared.base.segments[index].shared.deleted_count.load(.acquire) != count) return false;
+        }
+        if (prepared.replacement) |*replacement| {
+            const published = replacement.publishIfCurrent();
+            prepared.replacement = null;
+            if (!published) return false;
+            // Published: the writer owns the data, readers and deletions.
+            prepared.additions.clearRetainingCapacity();
+        }
+        if (prepared.mirror) |*mirror| {
+            // The epoch was checked above under the same guard.
+            if (!mirror.publishIfEpoch(prepared.mirror_epoch)) backend.invalidateMirror();
+        }
+        backend.forgetDecisions();
+        self.installVersionColumns(prepared);
+        for (prepared.keys) |key| {
+            if (key.is_delete or !std.mem.eql(u8, key.namespace.?, runtimeNamespace(.meta).name.?) or !std.mem.eql(u8, key.key, meta_next_seg_id)) continue;
+            self.writer.next_segment_id = @max(self.writer.next_segment_id, try decodeNextSegmentId(key.value));
+        }
+        return true;
+    }
+
+    /// After a delta published: the lookup detaches the segments the delta
+    /// retired, by id from its own list, and attaches the indexes it built
+    /// for segments still served. Each is O(1); their versions are routed
+    /// in and out in bounded steps (`VersionLocations.advanceLocked`),
+    /// which `installPeerDelta` settles once it holds no lock.
+    fn installVersionColumns(self: *PersistentIndex, prepared: *PreparedPeerDelta) void {
+        const locations = &self.version_locations;
+        @import("antfly_platform").sync.lockYielding(&locations.mutex);
+        defer locations.mutex.unlock();
+        for (prepared.removed) |seg_id| locations.detachLocked(self.alloc, seg_id);
+        const snap = @atomicLoad(*index_mod.IndexSnapshot, &self.writer.current, .acquire);
+        for (prepared.columns.items) |*column| {
+            const index = column.index orelse continue;
+            const served = (snap.segmentIndex(column.seg_id) catch null) != null;
+            if (!served or locations.segments.contains(column.seg_id)) continue;
+            locations.attachLocked(self.alloc, index) catch continue;
+            column.index = null;
+        }
+        locations.advanceLocked(self.alloc);
+    }
+
+    fn peerDeletionBitmap(
+        self: *PersistentIndex,
+        read: *MainTxn,
+        dead: *DeadVersions,
+        changed: *const std.AutoHashMapUnmanaged(u32, ?[]const u8),
+        count: u32,
+        versions: ?[]const u64,
+    ) !?roaring.RoaringBitmap {
+        var bitmap = roaring.RoaringBitmap.init(self.alloc);
+        errdefer bitmap.deinit();
+        for (0..count) |local| {
+            const version = if (versions) |column| column[local] else 0;
+            if (version == 0) {
+                try bitmap.add(@intCast(local));
+                continue;
+            }
+            const high: u32 = @intCast(version >> 32);
+            const slot = try dead.sets.getOrPut(dead.alloc, high);
+            if (!slot.found_existing) {
+                errdefer _ = dead.sets.remove(high);
+                const prior = if (changed.get(high)) |value| value else read.get(.dead, &deadKey(high)) catch |err| switch (err) {
+                    error.NotFound => null,
+                    else => return err,
+                };
+                slot.value_ptr.* = if (prior) |value| try roaring.RoaringBitmap.fromBytes(dead.alloc, value) else roaring.RoaringBitmap.init(dead.alloc);
+            }
+            if (slot.value_ptr.contains(@truncate(version))) try bitmap.add(@intCast(local));
+        }
+        if (bitmap.isEmpty()) {
+            bitmap.deinit();
+            return null;
+        }
+        return bitmap;
+    }
+
+    /// Brings this process's view up to the index as committed, after
+    /// another process committed under its scope: reloads the
+    /// native-catalog mirror, publishes the segments and level-0 records
+    /// now active (dropping those another process merged away) and derives
+    /// every segment's deletions from the dead set. Memory only; the
+    /// version rule already decided everything at those commits' tips.
+    pub fn refreshFromTip(self: *PersistentIndex) !void {
+        if (!self.versioned) return error.UnsupportedRefresh;
+        if (self.inline_in_flight.load(.acquire) != 0) return error.UnsupportedRefresh;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        self.lockStorage();
+        defer self.unlockStorage();
+        try backend.reloadMirror();
+        var txn = try self.beginReadMainTxn();
+        defer txn.abort();
+        var plan = try self.planTipRefresh(&txn);
+        defer plan.deinit(self.alloc);
+        _ = try self.applyTipRefresh(&plan);
+    }
+
+    /// A refresh from the records other writers changed since the mirror
+    /// last synced, read at one cut and built without this index's locks.
+    pub const PreparedChangeRefresh = struct {
+        changes: native_catalog_backend.Backend.SyncedChanges,
+        /// Null when nothing this index serves changed.
+        delta: ?PreparedPeerDelta,
+        /// The changes are ones only a refresh from the tip can apply.
+        needs_tip: bool = false,
+
+        pub fn deinit(self: *PreparedChangeRefresh, alloc: Allocator) void {
+            if (self.delta) |*delta| delta.deinit(alloc);
+            self.changes.deinit();
+            self.* = undefined;
+        }
+    };
+
+    /// The records other writers committed to this index since its mirror
+    /// last synced, read and built into a publication without any lock of
+    /// this index: a refresh sized by the change. Null when the history is
+    /// incomplete or this index keeps none, so only a refresh from the tip
+    /// can bring it current.
+    pub fn prepareRefreshFromChanges(self: *PersistentIndex) !?PreparedChangeRefresh {
+        if (!self.versioned or self.inline_in_flight.load(.acquire) != 0) return null;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return null,
+        };
+        var changes = (try backend.changesSinceSync(self.alloc)) orelse return null;
+        errdefer changes.deinit();
+        var delta = self.preparePeerDelta(changes.mutations) catch |err| switch (err) {
+            error.UnsupportedRefresh => return .{ .changes = changes, .delta = null, .needs_tip = true },
+            else => return err,
+        };
+        // Checked against the epoch from before the cut was read.
+        if (delta) |*prepared| prepared.mirror_epoch = changes.mirror_epoch;
+        return .{ .changes = changes, .delta = delta };
+    }
+
+    pub const ChangeRefreshOutcome = enum { installed, stale, needs_tip };
+
+    /// Publishes a prepared change refresh if nothing reached the index
+    /// since it was read. The caller holds the index's apply lock, as for
+    /// `installPreparedRefreshFromTip`; only validation and the swap run
+    /// under it.
+    /// Like `installPeerDelta`, routing work is left for the caller's
+    /// `settleVersionLocations`.
+    pub fn installRefreshFromChanges(self: *PersistentIndex, prepared: *PreparedChangeRefresh) !ChangeRefreshOutcome {
+        if (prepared.needs_tip) return .needs_tip;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return .needs_tip,
+        };
+        if (backend.state_epoch.load(.acquire) != prepared.changes.mirror_epoch) return .stale;
+        if (prepared.delta) |*delta| {
+            if (!(self.installPeerDelta(delta) catch |err| switch (err) {
+                // An inline write staged meanwhile; retried once it lands.
+                error.UnsupportedRefresh => return .stale,
+                else => return err,
+            })) return .stale;
+        } else if (self.inline_in_flight.load(.acquire) != 0 or self.inline_segments_pending.load(.acquire) != 0) return .stale;
+        backend.noteSyncedThrough(prepared.changes.through);
+        return .installed;
+    }
+
+    /// A refresh from the tip read and planned without any of this index's
+    /// locks (`prepareRefreshFromTip`), for `installPreparedRefreshFromTip`
+    /// to publish in a short critical section.
+    pub const PreparedTipRefresh = struct {
+        view: *native_catalog_backend.Backend,
+        view_store: backend_erased.NamespaceStore,
+        /// The live mirror's epoch when the view was taken.
+        mirror_epoch: u64,
+        plan: TipRefreshPlan,
+
+        pub fn deinit(self: *PreparedTipRefresh, alloc: Allocator) void {
+            self.plan.deinit(alloc);
+            self.view_store.deinit();
+            native_catalog_backend.Backend.closeTipView(alloc, self.view);
+            self.* = undefined;
+        }
+    };
+
+    /// Reads the file's tip into a private view and plans the refresh from
+    /// it: the long part (loading the scope, reading new segments and
+    /// deriving their deletions) holds no lock of this index. The caller
+    /// keeps the index alive.
+    pub fn prepareRefreshFromTip(self: *PersistentIndex) !PreparedTipRefresh {
+        if (!self.versioned) return error.UnsupportedRefresh;
+        if (self.inline_in_flight.load(.acquire) != 0) return error.UnsupportedRefresh;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        // Taken before the view: anything published after it shows.
+        const mirror_epoch = backend.state_epoch.load(.acquire);
+        const view = try backend.openTipView(self.alloc);
+        errdefer native_catalog_backend.Backend.closeTipView(self.alloc, view);
+        var view_store = try view.runtimeNamespaceStore(self.alloc);
+        errdefer view_store.deinit();
+        var txn = try MainTxn.open(&view_store, true);
+        defer txn.abort();
+        var plan = try self.planTipRefresh(&txn);
+        errdefer plan.deinit(self.alloc);
+        if (plan.removed.items.len != 0 or plan.added.items.len != 0 or plan.retained.items.len != 0)
+            plan.replacement = try self.writer.prepareSegmentsAgainst(plan.snapshot, self.alloc, plan.removed.items, plan.added.items, plan.retained.items);
+        return .{ .view = view, .view_store = view_store, .mirror_epoch = mirror_epoch, .plan = plan };
+    }
+
+    /// Publishes a prepared refresh if nothing reached this index since it
+    /// was prepared: the live mirror and the writer's snapshot are the ones
+    /// it was planned against. False when stale; prepare again. The caller
+    /// holds the index's apply lock, which excludes this index's appliers.
+    pub fn installPreparedRefreshFromTip(self: *PersistentIndex, prepared: *PreparedTipRefresh) !bool {
+        if (self.inline_in_flight.load(.acquire) != 0) return error.UnsupportedRefresh;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => return error.UnsupportedRefresh,
+        };
+        self.lockStorage();
+        defer self.unlockStorage();
+        {
+            const current = self.writer.acquireSnapshot();
+            defer current.release();
+            if (current != prepared.plan.snapshot) return false;
+        }
+        if (!backend.adoptTipView(prepared.view, prepared.mirror_epoch)) return false;
+        // Writers publish under `lockStorage`, held here, so the snapshot
+        // checked above is still current and this publishes.
+        return try self.applyTipRefresh(&prepared.plan);
+    }
+
+    /// What a refresh from the tip changes in the writer, planned against
+    /// one writer snapshot from one read of the tip. Everything index-sized
+    /// is done here, outside the writer lock: new segments' readers and
+    /// deletions, and the retained segments' changed tombstones, so one
+    /// snapshot publishes membership and liveness together.
+    pub const TipRefreshPlan = struct {
+        snapshot: *index_mod.IndexSnapshot,
+        removed: std.ArrayListUnmanaged(u64) = .empty,
+        added: std.ArrayListUnmanaged(index_mod.ReplacementSegmentData) = .empty,
+        /// New tombstones of segments already loaded, only where they
+        /// changed; published in the same snapshot as `added`.
+        retained: std.ArrayListUnmanaged(index_mod.KeptDeletion) = .empty,
+        next_segment_id: ?u64 = null,
+        /// The replacement snapshot, with its segment metadata and field
+        /// statistics, built against `snapshot` without the writer lock
+        /// (`prepareRefreshFromTip`). Null for a refresh applied in place.
+        replacement: ?index_mod.IndexWriter.PreparedSegmentReplacement = null,
+
+        pub fn deinit(self: *TipRefreshPlan, alloc: Allocator) void {
+            if (self.replacement) |*prepared| prepared.abort();
+            for (self.added.items) |*replacement| {
+                if (replacement.prepared_reader) |*reader| reader.deinit();
+                if (replacement.deleted_owned) |*bitmap| bitmap.deinit();
+                replacement.data.deinit(alloc);
+            }
+            self.added.deinit(alloc);
+            for (self.retained.items) |*item| item.deinit();
+            self.retained.deinit(alloc);
+            self.removed.deinit(alloc);
+            self.snapshot.release();
+            self.* = undefined;
+        }
+    };
+
+    fn planTipRefresh(self: *PersistentIndex, txn: *MainTxn) !TipRefreshPlan {
+        var plan: TipRefreshPlan = .{ .snapshot = self.writer.acquireSnapshot() };
+        errdefer plan.deinit(self.alloc);
+        var tip = std.AutoHashMapUnmanaged(u64, void).empty;
+        defer tip.deinit(self.alloc);
+        const active_ids = try self.loadActiveSegmentIds(txn, self.alloc);
+        defer self.alloc.free(active_ids);
+        for (active_ids) |seg_id| try tip.put(self.alloc, seg_id, {});
+        {
+            var cursor = txn.openCursor(.l0) catch |err| switch (err) {
+                error.NotFound => null,
+                else => return err,
+            };
+            if (cursor) |*c| {
+                defer c.close();
+                var entry = try c.first();
+                while (entry) |item| : (entry = try c.next()) {
+                    if (item.key.len != 8) return error.InvalidLevel0Segment;
+                    try tip.put(self.alloc, l0SegmentId(std.mem.readInt(u64, item.key[0..8], .big)), {});
+                }
+            }
+        }
+        var present = std.AutoHashMapUnmanaged(u64, void).empty;
+        defer present.deinit(self.alloc);
+        var dead = try DeadVersions.load(self.alloc, txn);
+        defer dead.deinit();
+        for (plan.snapshot.segments) |*segment| {
+            try present.put(self.alloc, segment.id, {});
+            if (!tip.contains(segment.id)) {
+                try plan.removed.append(self.alloc, segment.id);
+                continue;
+            }
+            // Reserved first: the bitmap is owned by nothing until it is in
+            // the plan.
+            try plan.retained.ensureUnusedCapacity(self.alloc, 1);
+            var derived = try derivedDeletionBitmap(self.writer.alloc, segment.reader.encoded(), &dead);
+            // Owned here until the plan takes it below.
+            var derived_owned = true;
+            errdefer if (derived_owned) if (derived) |*bitmap| bitmap.deinit();
+            var current = try segment.cloneDeletedState(self.writer.alloc);
+            defer if (current.bitmap) |*bitmap| bitmap.deinit();
+            // Unchanged tombstones keep the segment's own cell and caches.
+            const unchanged = if (derived) |*next| (if (current.bitmap) |*now| next.eql(now) else next.isEmpty()) else current.count == 0;
+            if (unchanged) {
+                if (derived) |*next| next.deinit();
+                derived_owned = false;
+                continue;
+            }
+            plan.retained.appendAssumeCapacity(.{ .id = segment.id, .bitmap = derived orelse roaring.RoaringBitmap.init(self.writer.alloc) });
+            derived_owned = false;
+        }
+        // Segments new here are published with their deletions and readers.
+        var tip_it = tip.keyIterator();
+        while (tip_it.next()) |seg_id| {
+            if (present.contains(seg_id.*)) continue;
+            try plan.added.ensureUnusedCapacity(self.alloc, 1);
+            const bytes = self.readSegmentBytesAlloc(txn, self.alloc, seg_id.*) catch |err| switch (err) {
+                error.NotFound => continue,
+                else => return err,
+            };
+            var data = index_mod.SegmentData.fromOwnedHeap(bytes);
+            errdefer data.deinit(self.alloc);
+            var reader = try data.initReader(self.writer.alloc);
+            errdefer reader.deinit();
+            const deleted = try derivedDeletionBitmap(self.writer.alloc, &reader, &dead);
+            plan.added.appendAssumeCapacity(.{ .id = seg_id.*, .data = data, .prepared_reader = reader, .deleted_owned = deleted });
+        }
+        const next_seg_id_bytes = txn.get(.meta, meta_next_seg_id) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (next_seg_id_bytes) |bytes| if (bytes.len >= @sizeOf(u64)) {
+            plan.next_segment_id = std.mem.readInt(u64, bytes[0..@sizeOf(u64)], .little);
+        };
+        return plan;
+    }
+
+    /// Under `lockStorage`: one publication, then one pass over the
+    /// retained segments' prepared deletions.
+    fn applyTipRefresh(self: *PersistentIndex, plan: *TipRefreshPlan) !bool {
+        if (plan.replacement) |*prepared| {
+            if (!prepared.publishIfCurrent()) {
+                plan.replacement = null;
+                return false;
+            }
+            plan.replacement = null;
+            // Published: the writer owns the data, readers and deletions.
+            plan.added.clearRetainingCapacity();
+        } else if (plan.removed.items.len != 0 or plan.added.items.len != 0 or plan.retained.items.len != 0) {
+            var prepared = try self.writer.prepareSegmentsManyDataWithKept(plan.removed.items, plan.added.items, plan.retained.items);
+            defer prepared.abort();
+            prepared.publish();
+            // Published: the writer owns the data, readers and deletions.
+            plan.added.clearRetainingCapacity();
+        }
+        if (plan.next_segment_id) |next| self.writer.next_segment_id = @max(self.writer.next_segment_id, next);
+        self.version_locations.clear(self.alloc);
+        return true;
     }
 
     pub fn sync(self: *PersistentIndex, force: bool) !void {
@@ -1940,21 +2880,30 @@ pub const PersistentIndex = struct {
 
     pub fn lsmMaintenanceDebtHint(self: *const PersistentIndex) u64 {
         return switch (self.main_store_owner) {
-            .mem => 0,
+            .mem, .native_catalog => 0,
             .lsm => |handle| handle.backend.maintenanceDebtHint(),
         };
     }
 
     pub fn nextLsmMaintenanceWakeDelayNsBestEffort(self: *const PersistentIndex) ?u64 {
         return switch (self.main_store_owner) {
-            .mem => null,
+            .mem, .native_catalog => null,
             .lsm => |handle| handle.backend.nextMaintenanceWakeDelayNsBestEffort(),
+        };
+    }
+
+    pub fn readyLsmMaintenanceScoreBestEffort(self: *PersistentIndex, due_only: bool) u64 {
+        if (!self.storage_mu.tryLock()) return 0;
+        defer self.unlockStorage();
+        return switch (self.main_store_owner) {
+            .mem, .native_catalog => 0,
+            .lsm => |handle| handle.backend.readyMaintenanceScoreBestEffort(due_only),
         };
     }
 
     pub fn refreshLsmMaintenanceDebtHint(self: *PersistentIndex) void {
         switch (self.main_store_owner) {
-            .mem => {},
+            .mem, .native_catalog => {},
             .lsm => |handle| handle.backend.refreshMaintenanceDebtHint(),
         }
     }
@@ -2076,6 +3025,8 @@ pub const PersistentIndex = struct {
     /// The caller keeps mutation admission fenced only for this bounded
     /// manifest/run-reference operation; materialization happens later.
     pub fn pinNativeCheckpoints(self: *PersistentIndex) !NativeCheckpoints {
+        const wal_trace_scope = wal_trace.scope(.artifact_pin);
+        defer wal_trace_scope.end();
         self.lockStorage();
         defer self.unlockStorage();
         const segments = if (self.segment_files != null)
@@ -2099,16 +3050,246 @@ pub const PersistentIndex = struct {
         return try self.main_store_owner.runLsmMaintenanceStep();
     }
 
-    pub fn runLsmMaintenanceStepBestEffort(self: *PersistentIndex) !bool {
-        self.lockStorage();
+    pub fn runLsmMaintenanceStepBestEffort(self: *PersistentIndex, due_only: bool) !bool {
+        if (!self.storage_mu.tryLock()) return false;
         defer self.unlockStorage();
-        return try self.main_store_owner.runLsmMaintenanceStepBestEffort();
+        return try self.main_store_owner.runLsmMaintenanceStepBestEffort(due_only);
     }
 
     /// Index a pre-built segment (WAL-protected, durable after return).
     pub fn indexSegment(self: *PersistentIndex, segment_bytes: []const u8) !void {
         const owned = try self.alloc.dupe(u8, segment_bytes);
         try self.indexSegmentOwned(owned);
+    }
+
+    /// WS4 phase 2: this index's own catalog scope string -- the same
+    /// value `openMainStore` passed as `native_catalog_backend.Options.
+    /// scope` -- when `main_backend == .native_catalog`, else `null`. A
+    /// caller building `commit_participant.IndexCatalogMutation`s for this
+    /// index's segment/range/active-set records must scope them exactly
+    /// the same way `native_catalog_sink.zig`'s `Sink.submit` does, or
+    /// they will not be found by this index's own reads.
+    /// Reads a batch of version-map keys at one committed catalog cut.
+    pub fn loadVersionsAtTip(self: *PersistentIndex, alloc: Allocator, keys: []const []const u8, versions: []?u64) !void {
+        std.debug.assert(keys.len == versions.len);
+        @memset(versions, null);
+        if (!self.versioned or !self.resolvesAtTip()) return;
+        const backend = switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            .mem, .lsm => return,
+        };
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const lookups = try scratch.alloc(native_catalog_backend.Mutation, keys.len);
+        for (keys, lookups) |key, *lookup| lookup.* = .{ .namespace = native_catalog_backend.tip_namespace, .key = key };
+        const values = try scratch.alloc(?[]const u8, keys.len);
+        try backend.loadCommittedValues(scratch, lookups, values);
+        for (values, versions) |value, *version| if (value) |bytes| {
+            version.* = try DocVersion.decode(bytes);
+        };
+    }
+
+    pub fn nativeCatalogScope(self: *const PersistentIndex) ?[]const u8 {
+        return switch (self.main_store_owner) {
+            .native_catalog => |backend| backend.scope,
+            .mem, .lsm => null,
+        };
+    }
+
+    /// WS4 phase 2: syncs this index's `.native_catalog` backend's own
+    /// in-memory read mirror with mutations an external transaction
+    /// already committed durably (see `native_catalog_backend.zig`'s
+    /// `Backend.applyExternallyCommittedMutations`, which this forwards
+    /// to) -- the step a caller using `commit_participant.View.
+    /// putIndexCatalog` instead of this index's own `MainTxn` must run
+    /// after that commit succeeds, so this index's own reads (segment
+    /// ranges, the active set, the seal) see it. A no-op, not an error,
+    /// on every other backend.
+    pub fn applyExternallyCommittedMutationsIfNativeCatalog(self: *PersistentIndex, mutations: []const native_catalog_backend.Mutation) !void {
+        switch (self.main_store_owner) {
+            .native_catalog => |backend| try backend.applyExternallyCommittedMutations(mutations),
+            .mem, .lsm => {},
+        }
+    }
+
+    /// A small ("inline") segment publication prepared for a
+    /// `.native_catalog` index, built OUTSIDE any lock and without
+    /// committing anything: `prepareInlineSegmentPublication` below
+    /// reserves a segment id, computes the key range, and stages every
+    /// mutation `persistSegment`/`updateActiveSegments` would otherwise
+    /// write through its own `MainTxn` -- as a plain, backend-agnostic
+    /// `native_catalog_backend.Mutation` list a caller folds into an
+    /// externally-owned native transaction via `commit_participant.View.
+    /// putIndexCatalog`, instead of this index opening and committing its
+    /// own. Exactly one of `installInlineSegmentPublication` (the
+    /// mutations committed durably) or `abort` (they did not) must run
+    /// exactly once for every value this returns.
+    /// One inline write's level-0 segment: a single record keyed by its
+    /// first version, so it needs no segment id, range, active marker or
+    /// counter, and nothing in it depends on another writer. The in-memory
+    /// snapshot entry is prepared only at install, so no writer lock is held
+    /// across the commit.
+    pub const InlineSegmentPublication = struct {
+        seg_id: u64,
+        l0_key: [8]u8,
+        segment_bytes: []u8,
+        /// Parsed once at prepare and handed to the snapshot at install.
+        reader: ?segment_mod.SegmentReader,
+        /// Every copy the segment publishes (keys in `copies_arena`), decided
+        /// at the commit's tip by the caller's resolver.
+        copies_arena: std.heap.ArenaAllocator,
+        copies: []const VersionedChange,
+        index: *PersistentIndex,
+
+        /// Valid only while `self` stays at this address.
+        pub fn mutations(self: *const InlineSegmentPublication) [1]native_catalog_backend.Mutation {
+            return .{.{ .namespace = l0_namespace, .key = &self.l0_key, .value = self.segment_bytes }};
+        }
+
+        /// Discards a publication whose mutations were never committed.
+        pub fn abort(self: *InlineSegmentPublication, alloc: Allocator) void {
+            if (self.reader) |*reader| reader.deinit();
+            alloc.free(self.segment_bytes);
+            self.copies_arena.deinit();
+            self.index.finishPendingSegment();
+            self.* = undefined;
+        }
+    };
+
+    /// Builds `segment_bytes`'s level-0 publication. Takes ownership of
+    /// `segment_bytes` on success (freed by `abort`, or transferred into the
+    /// writer snapshot by `installInlineSegmentPublication`).
+    pub fn prepareInlineSegmentPublication(self: *PersistentIndex, segment_bytes: []u8) !InlineSegmentPublication {
+        if (self.read_only) return error.ReadOnly;
+        if (self.main_backend != .native_catalog) return error.NotNativeCatalogBackend;
+        if (!self.versioned) return error.InlineTextPublicationUnsupported;
+        std.debug.assert(self.segment_files == null);
+        var copies_arena = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer copies_arena.deinit();
+        var reader = try segment_mod.SegmentReader.init(self.alloc, segment_bytes);
+        errdefer reader.deinit();
+        const copies = try readerCopiesAlloc(copies_arena.allocator(), &reader);
+        if (copies.len == 0) return error.InlineTextPublicationUnsupported;
+        var first = copies[0].version;
+        for (copies) |copy| first = @min(first, copy.version);
+        const seg_id = l0SegmentId(first);
+        _ = self.inline_segments_pending.fetchAdd(1, .acq_rel);
+        if (self.nativeCatalogBackend()) |backend| backend.beginPendingDecision();
+        return .{
+            .seg_id = seg_id,
+            .l0_key = l0Key(seg_id),
+            .segment_bytes = segment_bytes,
+            .reader = reader,
+            .copies_arena = copies_arena,
+            .copies = copies,
+            .index = self,
+        };
+    }
+
+    /// The committed counter value for a publication of `count` segments
+    /// starting at `first`.
+    pub fn nextSegmentIdValue(first: u64, count: u64) [8]u8 {
+        return std.mem.toBytes(std.mem.nativeToLittle(u64, first + count));
+    }
+
+    pub fn decodeNextSegmentId(bytes: []const u8) !u64 {
+        if (bytes.len != 8) return error.InvalidSegmentCounter;
+        return std.mem.littleToNative(u64, std.mem.bytesToValue(u64, bytes[0..8]));
+    }
+
+    pub const next_segment_id_key = meta_next_seg_id;
+
+    /// Inline writes of this process are between commit and install, so
+    /// `refreshFromTip` refuses until they land or are dropped.
+    pub fn inlinePublicationsPending(self: *const PersistentIndex) bool {
+        return self.inline_in_flight.load(.acquire) != 0 or self.inline_segments_pending.load(.acquire) != 0;
+    }
+
+    /// Whether `refreshFromTip` can ever succeed for this index.
+    pub fn refreshesFromTip(self: *const PersistentIndex) bool {
+        return self.versioned and self.main_store_owner == .native_catalog;
+    }
+
+    /// Applies committed tombstones to this process's loaded copy of
+    /// `seg_id` (a segment it has not loaded is refreshed from the file).
+    pub fn applyCommittedDeletes(self: *PersistentIndex, seg_id: u64, local_ids: []const u32) void {
+        self.writer.applyCommittedDeletes(seg_id, local_ids) catch |err| {
+            std.log.err("full-text committed deletes could not be applied in memory seg={d} err={s}", .{ seg_id, @errorName(err) });
+        };
+    }
+
+    /// Forces this index's in-memory mirror to reload from the file.
+    /// The last pending level-0 publication landed or was dropped: no older
+    /// install can arrive, so recorded decision stamps are no longer needed.
+    fn finishPendingSegment(self: *PersistentIndex) void {
+        _ = self.inline_segments_pending.fetchSub(1, .acq_rel);
+        if (self.nativeCatalogBackend()) |backend| backend.finishPendingDecision();
+    }
+
+    fn nativeCatalogBackend(self: *PersistentIndex) ?*native_catalog_backend.Backend {
+        return switch (self.main_store_owner) {
+            .native_catalog => |backend| backend,
+            else => null,
+        };
+    }
+
+    fn invalidateNativeCatalogMirror(self: *PersistentIndex) void {
+        switch (self.main_store_owner) {
+            .native_catalog => |backend| backend.invalidateMirror(),
+            else => {},
+        }
+    }
+
+    /// Publishes a committed level-0 segment. Its copies are deleted when
+    /// they were dead at their own commit (`resolution`) or a later commit
+    /// killed them before this install (`VersionLocations.parked`): installs
+    /// can run out of commit order, and nothing here reads the tip.
+    pub fn installInlineSegmentPublication(self: *PersistentIndex, publication: *InlineSegmentPublication, resolution: ?*const VersionResolution) !void {
+        var deleted = self.inlineDeletionBitmap(publication.copies, resolution) catch |err| {
+            publication.abort(self.alloc);
+            self.invalidateNativeCatalogMirror();
+            return err;
+        };
+        defer if (deleted) |*bitmap| bitmap.deinit();
+        var replacement = [_]index_mod.ReplacementSegmentData{.{
+            .id = publication.seg_id,
+            .data = index_mod.SegmentData.fromOwnedHeap(publication.segment_bytes),
+            .deleted = if (deleted) |*bitmap| bitmap else null,
+            .prepared_reader = publication.reader,
+        }};
+        publication.copies_arena.deinit();
+        publication.* = undefined;
+        defer self.finishPendingSegment();
+        var prepared = self.writer.prepareSegmentsManyData(&.{}, &replacement) catch |err| {
+            if (replacement[0].prepared_reader) |*reader| reader.deinit();
+            replacement[0].data.deinit(self.alloc);
+            self.invalidateNativeCatalogMirror();
+            return err;
+        };
+        prepared.publish();
+    }
+
+    fn inlineDeletionBitmap(self: *PersistentIndex, copies: []const VersionedChange, resolution: ?*const VersionResolution) !?roaring.RoaringBitmap {
+        var bitmap = roaring.RoaringBitmap.init(self.alloc);
+        errdefer bitmap.deinit();
+        // One set of the commit's deaths, so a batch that overwrites many
+        // documents (a copy and a death each) costs their sum, not product.
+        var dead_at_commit: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer dead_at_commit.deinit(self.alloc);
+        if (resolution) |r| try r.collectDeadAtCommit(self.alloc, &dead_at_commit);
+        const locations = &self.version_locations;
+        @import("antfly_platform").sync.lockYielding(&locations.mutex);
+        defer locations.mutex.unlock();
+        for (copies, 0..) |copy, local| {
+            const parked = locations.parked.remove(copy.version);
+            if (parked or dead_at_commit.contains(copy.version)) try bitmap.add(@intCast(local));
+        }
+        if (bitmap.isEmpty()) {
+            bitmap.deinit();
+            return null;
+        }
+        return bitmap;
     }
 
     /// Like indexSegment(), but takes ownership of segment_bytes.
@@ -2120,7 +3301,7 @@ pub const PersistentIndex = struct {
         defer if (owned) |buf| self.alloc.free(buf);
 
         if (self.active_rebuild_page) |page| {
-            const id = self.reserveSegmentId();
+            const id = try self.reserveSegmentId();
             var data = if (self.segment_files != null)
                 try self.materializeSegmentData(id, owned.?)
             else blk: {
@@ -2156,23 +3337,32 @@ pub const PersistentIndex = struct {
         // recover from metadata alone and orphan pre-commit files are harmless.
         const lsn = if (uses_segment_wal) blk: {
             const wal_append_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
+            const wal_trace_scope = wal_trace.scope(.lsm_wal);
+            defer wal_trace_scope.end();
             const appended_lsn = try self.wal.append(owned.?);
+            wal_trace.recordCommit();
             if (profile_enabled) wal_append_ns = platform_time.monotonicNs() - wal_append_start_ns;
             break :blk appended_lsn;
         } else self.committed_lsn;
 
-        // 2. Allocate segment ID under writer lock to prevent races
+        // 2. Allocate the segment ID: at the tip for a native catalog index,
+        // where another process may be publishing to it too.
         const reserve_id_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-        self.writer.lockMutex();
-        const seg_id = self.writer.next_segment_id;
-        self.writer.next_segment_id += 1;
-        self.writer.mu.unlock();
+        const seg_id = if (self.keepsDocMap()) try self.reserveSegmentId() else blk: {
+            self.writer.lockMutex();
+            defer self.writer.mu.unlock();
+            const id = self.writer.next_segment_id;
+            self.writer.next_segment_id += 1;
+            break :blk id;
+        };
         if (profile_enabled) reserve_id_ns = platform_time.monotonicNs() - reserve_id_start_ns;
 
         // 3. Publish immutable file-backed segment bytes before metadata becomes visible.
         var segment_data: ?index_mod.SegmentData = null;
         if (self.segment_files != null) {
             const materialize_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
+            const wal_trace_scope = wal_trace.scope(.artifact_stage);
+            defer wal_trace_scope.end();
             segment_data = try self.materializeSegmentData(seg_id, owned.?);
             segment_data.?.madviseAccessPattern();
             if (profile_enabled) materialize_ns = platform_time.monotonicNs() - materialize_start_ns;
@@ -2194,16 +3384,23 @@ pub const PersistentIndex = struct {
         }};
         var writer_publication = try self.writer.prepareSegmentsManyData(&.{}, &replacement);
         defer writer_publication.abort();
+        var resolution = VersionResolution.init(self);
+        defer resolution.deinit();
 
         // 4. Persist metadata.
         const persist_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-        try self.persistSegment(seg_id, owned orelse segment_data.?.bytes(), lsn);
+        {
+            const wal_trace_scope = wal_trace.scope(.artifact_link);
+            defer wal_trace_scope.end();
+            try self.persistSegment(seg_id, owned orelse segment_data.?.bytes(), lsn, &resolution);
+        }
         if (profile_enabled) persist_ns = platform_time.monotonicNs() - persist_start_ns;
 
         // 5. Every fallible snapshot allocation was staged before catalog
         // commit. Publication is now infallible and transfers segment_data.
         const writer_publish_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
         writer_publication.publish();
+        resolution.install();
         segment_data = null;
         rollback_segment = false;
         if (profile_enabled) writer_publish_ns = platform_time.monotonicNs() - writer_publish_start_ns;
@@ -2211,6 +3408,8 @@ pub const PersistentIndex = struct {
         // 6. Truncate WAL
         if (uses_segment_wal) {
             const wal_truncate_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
+            const wal_trace_scope = wal_trace.scope(.replay_retirement);
+            defer wal_trace_scope.end();
             try self.wal.truncate(lsn);
             if (profile_enabled) wal_truncate_ns = platform_time.monotonicNs() - wal_truncate_start_ns;
         }
@@ -2275,7 +3474,7 @@ pub const PersistentIndex = struct {
         var writer_publish_ns: u64 = 0;
 
         const reserve_id_start_ns = if (profile_enabled) platform_time.monotonicNs() else 0;
-        const seg_id = self.reserveSegmentId();
+        const seg_id = try self.reserveSegmentId();
         if (profile_enabled) reserve_id_ns = platform_time.monotonicNs() - reserve_id_start_ns;
         var rollback_segment = true;
         errdefer if (rollback_segment) self.deleteSegmentFile(seg_id);
@@ -2558,7 +3757,47 @@ pub const PersistentIndex = struct {
                 .class = classifySegmentRange(range.min_doc_key, range.max_doc_key, split_key),
             };
         }
+        // Level-0 segments have no range record: read it from their bytes.
+        const level0 = try self.level0SegmentRangesAlloc(alloc);
+        defer {
+            for (level0) |*range| range.deinit(alloc);
+            alloc.free(level0);
+        }
+        if (level0.len == 0) return plan;
+        const with_level0 = try alloc.realloc(plan, plan.len + level0.len);
+        plan = with_level0;
+        for (level0, plan[ranges.len..]) |range, *entry| entry.* = .{
+            .seg_id = range.seg_id,
+            .min_doc_key = try alloc.dupe(u8, range.min_doc_key),
+            .max_doc_key = try alloc.dupe(u8, range.max_doc_key),
+            .class = classifySegmentRange(range.min_doc_key, range.max_doc_key, split_key),
+        };
         return plan;
+    }
+
+    /// Each level-0 segment's key range, from its bytes.
+    fn level0SegmentRangesAlloc(self: *PersistentIndex, alloc: Allocator) ![]SegmentKeyRange {
+        var ranges = std.ArrayListUnmanaged(SegmentKeyRange).empty;
+        errdefer {
+            for (ranges.items) |*range| range.deinit(alloc);
+            ranges.deinit(alloc);
+        }
+        if (!self.keepsDocMap()) return try ranges.toOwnedSlice(alloc);
+        var txn = try self.beginReadMainTxn();
+        defer txn.abort();
+        var cursor = txn.openCursor(.l0) catch |err| switch (err) {
+            error.NotFound => return try ranges.toOwnedSlice(alloc),
+            else => return err,
+        };
+        defer cursor.close();
+        var entry = try cursor.first();
+        while (entry) |item| : (entry = try cursor.next()) {
+            if (item.key.len != 8) return error.InvalidLevel0Segment;
+            var range = try extractSegmentKeyRange(alloc, item.value);
+            range.seg_id = l0SegmentId(std.mem.readInt(u64, item.key[0..8], .big));
+            try ranges.append(alloc, range);
+        }
+        return try ranges.toOwnedSlice(alloc);
     }
 
     pub fn handoffRightOnlySegmentsToChild(self: *PersistentIndex, dest: *PersistentIndex, split_key: []const u8) !usize {
@@ -2620,6 +3859,12 @@ pub const PersistentIndex = struct {
             for (doc_keys.items) |key| alloc.free(key);
             doc_keys.deinit(alloc);
         }
+        // A versioned source keeps no per-segment tombstones: they derive
+        // from its dead set.
+        var source_dead: ?DeadVersions = if (self.versioned) try DeadVersions.load(alloc, &source_txn) else null;
+        defer if (source_dead) |*dead| dead.deinit();
+        var resolution = VersionResolution.init(dest);
+        defer resolution.deinit();
         for (plan) |entry| {
             if (entry.class != .right_only) continue;
 
@@ -2627,30 +3872,49 @@ pub const PersistentIndex = struct {
             defer alloc.free(seg_bytes);
 
             const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, entry.seg_id));
-            const deletion_bytes = source_txn.get(.deletions, &seg_key) catch |err| switch (err) {
+            const deletion_bytes = if (source_dead != null) null else source_txn.get(.deletions, &seg_key) catch |err| switch (err) {
                 error.NotFound => null,
                 else => return err,
             };
-
-            if (collect_doc_keys) {
+            if (source_dead) |*dead| if (!existing_dest.contains(entry.seg_id)) {
                 var reader = try segment_mod.SegmentReader.init(alloc, seg_bytes);
                 defer reader.deinit();
-                for (0..reader.doc_count) |doc_idx| {
+                replacement_deleted[replacements_initialized] = try derivedDeletionBitmap(alloc, &reader, dead);
+            };
+
+            const already_copied = existing_dest.contains(entry.seg_id);
+            const doc_count = if (collect_doc_keys or (!already_copied and deletion_bytes != null)) count: {
+                var reader = try segment_mod.SegmentReader.init(alloc, seg_bytes);
+                defer reader.deinit();
+                if (collect_doc_keys) for (0..reader.doc_count) |doc_idx| {
                     const stored = (try reader.storedDoc(@intCast(doc_idx))) orelse continue;
                     try doc_keys.append(alloc, try alloc.dupe(u8, stored.id));
-                }
-            }
+                };
+                break :count reader.doc_count;
+            } else null;
 
-            if (existing_dest.contains(entry.seg_id)) continue;
+            if (already_copied) continue;
 
             if (deletion_bytes) |bytes| {
-                var bitmap = try roaring.RoaringBitmap.fromBytes(alloc, bytes);
+                const decoded = try roaring.RoaringBitmap.fromPersistedDeletionBytesWithLayout(alloc, bytes, doc_count.?);
+                var bitmap = decoded.bitmap;
+                defer bitmap.deinit();
+                if (dest.resolvesAtTip()) {
+                    if (!bitmap.isEmpty()) {
+                        replacement_deleted[replacements_initialized] = bitmap;
+                        bitmap = roaring.RoaringBitmap.init(alloc);
+                    }
+                } else if (decoded.legacy) {
+                    const canonical = try bitmap.toBytes(alloc);
+                    defer alloc.free(canonical);
+                    try dest_txn.put(.deletions, &seg_key, canonical);
+                } else {
+                    try dest_txn.put(.deletions, &seg_key, bytes);
+                }
                 if (!bitmap.isEmpty()) {
                     replacement_deleted[replacements_initialized] = bitmap;
-                } else {
-                    bitmap.deinit();
+                    bitmap = roaring.RoaringBitmap.init(alloc);
                 }
-                try dest_txn.put(.deletions, &seg_key, bytes);
             }
 
             replacements[replacements_initialized] = .{
@@ -2660,13 +3924,25 @@ pub const PersistentIndex = struct {
             };
             replacements_initialized += 1;
 
-            if (dest.segment_files == null) try dest_txn.put(.segments, &seg_key, seg_bytes);
-            try dest.saveSegmentRange(&dest_txn, entry.seg_id, .{
-                .seg_id = entry.seg_id,
-                .min_doc_key = entry.min_doc_key,
-                .max_doc_key = entry.max_doc_key,
-            });
-            try dest.updateActiveSegments(&dest_txn, entry.seg_id, .add);
+            if (isL0SegmentId(entry.seg_id)) {
+                const l0_key = l0Key(entry.seg_id);
+                try dest_txn.put(.l0, &l0_key, seg_bytes);
+            } else if (dest.segment_files == null) try dest_txn.put(.segments, &seg_key, seg_bytes);
+            if (dest.resolvesAtTip()) {
+                try resolution.addSegment(seg_bytes, if (replacement_deleted[replacements_initialized - 1]) |*bitmap| bitmap else null);
+            } else if (replacement_deleted[replacements_initialized - 1]) |*bitmap| if (source_dead != null) {
+                const bytes = try bitmap.toBytes(alloc);
+                defer alloc.free(bytes);
+                try dest_txn.put(.deletions, &seg_key, bytes);
+            };
+            if (!isL0SegmentId(entry.seg_id)) {
+                try dest.saveSegmentRange(&dest_txn, entry.seg_id, .{
+                    .seg_id = entry.seg_id,
+                    .min_doc_key = entry.min_doc_key,
+                    .max_doc_key = entry.max_doc_key,
+                });
+                try dest.updateActiveSegments(&dest_txn, entry.seg_id, .add);
+            }
             existing_dest.putAssumeCapacity(entry.seg_id, {});
             copied += 1;
         }
@@ -2681,9 +3957,11 @@ pub const PersistentIndex = struct {
             for (owned_doc_keys) |key| alloc.free(key);
             alloc.free(owned_doc_keys);
         }
+        if (dest.resolvesAtTip() and resolution.changes.items.len + resolution.extra_dead.items.len != 0) try resolution.stage(&dest_txn);
         try dest_txn.commit();
         if (writer_publication) |*publication| publication.publish();
         writer_published = true;
+        resolution.install();
 
         return .{
             .transferred_segments = copied,
@@ -2699,6 +3977,17 @@ pub const PersistentIndex = struct {
         const segment_bytes = try self.readSegmentBytesAlloc(&txn, alloc, seg_id);
         errdefer alloc.free(segment_bytes);
 
+        // A versioned index keeps no per-segment tombstones: they derive
+        // from the dead set.
+        if (self.versioned) {
+            var dead = try DeadVersions.load(alloc, &txn);
+            defer dead.deinit();
+            var reader = try segment_mod.SegmentReader.init(alloc, segment_bytes);
+            defer reader.deinit();
+            var derived = (try derivedDeletionBitmap(alloc, &reader, &dead)) orelse return .{ .seg_id = seg_id, .segment_bytes = segment_bytes, .deletion_bitmap_bytes = null };
+            defer derived.deinit();
+            return .{ .seg_id = seg_id, .segment_bytes = segment_bytes, .deletion_bitmap_bytes = try derived.toBytes(alloc) };
+        }
         const deletion_bitmap_bytes = txn.get(.deletions, &seg_key) catch |err| switch (err) {
             error.NotFound => null,
             else => return err,
@@ -2729,6 +4018,71 @@ pub const PersistentIndex = struct {
         index_mod.IndexWriter.freeDeleteInfos(self.alloc, delete_infos);
     }
 
+    /// WS4 phase 2: `deleteByIdsTracked`'s own in-memory lookup
+    /// (`writer.deleteAllByIdsTracked`), split from its commit. Common case
+    /// for a batch of brand-new document keys: no matching postings exist
+    /// anywhere yet, so `delete_infos.len == 0` and there is nothing to
+    /// write at all -- the caller's inline fast path can proceed with no
+    /// `.deletions` mutation. When postings DO exist (an update or delete
+    /// of a previously-indexed document), `mutationsAlloc` builds the same
+    /// per-segment bitmap mutations `deleteByIdsTracked`'s own commit loop
+    /// would have written, for the caller to fold into an externally-owned
+    /// native transaction. Exactly one of `installInlineDeleteByIdsTracked`
+    /// (mutations committed durably) or `abortInlineDeleteByIdsTracked`
+    /// (they did not, or the caller fell back to another path) must run
+    /// exactly once -- mirrors `deleteByIdsTracked`'s own persisted/
+    /// rollback split.
+    pub const PreparedDeleteByIds = struct {
+        delete_infos: []index_mod.IndexWriter.DeleteInfo,
+        seg_keys: [][8]u8,
+
+        pub fn isEmpty(self: *const PreparedDeleteByIds) bool {
+            return self.delete_infos.len == 0;
+        }
+
+        pub fn mutationsAlloc(self: *const PreparedDeleteByIds, alloc: Allocator) ![]native_catalog_backend.Mutation {
+            const out = try alloc.alloc(native_catalog_backend.Mutation, self.delete_infos.len);
+            for (self.delete_infos, self.seg_keys, out) |info, *seg_key, *mutation| {
+                mutation.* = .{ .namespace = "deletions", .key = seg_key, .value = info.bitmap_bytes };
+            }
+            return out;
+        }
+    };
+
+    pub fn prepareInlineDeleteByIdsTracked(self: *PersistentIndex, alloc: Allocator, doc_ids: []const []const u8) !PreparedDeleteByIds {
+        if (self.main_backend != .native_catalog) return error.NotNativeCatalogBackend;
+        if (doc_ids.len == 0) return .{ .delete_infos = &.{}, .seg_keys = &.{} };
+        self.lockStorage();
+        defer self.unlockStorage();
+        const delete_infos = try self.writer.deleteAllByIdsTracked(self.alloc, doc_ids);
+        errdefer index_mod.IndexWriter.freeDeleteInfos(self.alloc, delete_infos);
+        if (delete_infos.len == 0) return .{ .delete_infos = delete_infos, .seg_keys = &.{} };
+        const seg_keys = try alloc.alloc([8]u8, delete_infos.len);
+        for (delete_infos, seg_keys) |info, *seg_key| seg_key.* = std.mem.toBytes(std.mem.nativeToBig(u64, info.seg_id));
+        return .{ .delete_infos = delete_infos, .seg_keys = seg_keys };
+    }
+
+    /// Runs only after `prepared`'s mutations are already durable in an
+    /// externally-owned transaction's commit: the in-memory writer
+    /// tracking state was already updated synchronously by
+    /// `deleteAllByIdsTracked` inside `prepareInlineDeleteByIdsTracked`, so
+    /// there is nothing left to "install" -- just release the bookkeeping.
+    pub fn installInlineDeleteByIdsTracked(self: *PersistentIndex, alloc: Allocator, prepared: *PreparedDeleteByIds) void {
+        if (prepared.seg_keys.len > 0) alloc.free(prepared.seg_keys);
+        index_mod.IndexWriter.freeDeleteInfos(self.alloc, prepared.delete_infos);
+        prepared.* = undefined;
+    }
+
+    /// The mutations were never committed (or the caller fell back to
+    /// another path before reaching a commit at all): undo the in-memory
+    /// writer tracking change `deleteAllByIdsTracked` already made.
+    pub fn abortInlineDeleteByIdsTracked(self: *PersistentIndex, alloc: Allocator, prepared: *PreparedDeleteByIds) void {
+        self.writer.rollbackDeleteInfos(prepared.delete_infos);
+        if (prepared.seg_keys.len > 0) alloc.free(prepared.seg_keys);
+        index_mod.IndexWriter.freeDeleteInfos(self.alloc, prepared.delete_infos);
+        prepared.* = undefined;
+    }
+
     /// Tombstone a batch and return the exact newly-deleted local document IDs
     /// after their bitmap transaction commits. Merge publication uses this
     /// committed delta directly, avoiding a scan of historical tombstones.
@@ -2736,6 +4090,8 @@ pub const PersistentIndex = struct {
     /// `freeDeleteInfos` on this index.
     pub fn deleteByIdsTracked(self: *PersistentIndex, doc_ids: []const []const u8) ![]index_mod.IndexWriter.DeleteInfo {
         if (doc_ids.len == 0) return try self.alloc.alloc(index_mod.IndexWriter.DeleteInfo, 0);
+        // A versioned delete carries its version: `deleteVersioned`.
+        if (self.resolvesAtTip()) return error.MissingDocVersion;
         self.lockStorage();
         defer self.unlockStorage();
 
@@ -2757,12 +4113,37 @@ pub const PersistentIndex = struct {
         return delete_infos;
     }
 
+    /// A versioned index's deletes: `keys[i]` deleted by the write at
+    /// `versions[i]` (`DocVersion.of`), or of whatever is current when
+    /// `versions` is empty, decided at the commit's tip, last writer wins,
+    /// and applied in memory once durable.
+    pub fn deleteVersioned(self: *PersistentIndex, keys: []const []const u8, versions: []const u64) !void {
+        if (versions.len != 0 and keys.len != versions.len) return error.InvalidDocVersion;
+        if (keys.len == 0) return;
+        if (!self.resolvesAtTip()) return error.NotVersioned;
+        self.lockStorage();
+        defer self.unlockStorage();
+        var resolution = VersionResolution.init(self);
+        defer resolution.deinit();
+        for (keys, 0..) |key, i| {
+            if (versions.len == 0) {
+                const a = resolution.arena.allocator();
+                try resolution.changes.append(a, .{ .key = try a.dupe(u8, key), .version = DocVersion.current_deletion });
+            } else try resolution.addDelete(key, versions[i]);
+        }
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        try resolution.stage(&txn);
+        try txn.commit();
+        resolution.install();
+    }
+
     /// Atomically replace old segments with a newly merged segment.
     pub fn replaceSegments(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []const u8) !void {
         self.lockStorage();
         defer self.unlockStorage();
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         _ = try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, false);
     }
 
@@ -2771,7 +4152,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         defer self.unlockStorage();
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         _ = try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, false);
     }
 
@@ -2783,7 +4164,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         defer self.unlockStorage();
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         return try self.replaceSegmentsWithReservedId(old_seg_ids, new_seg_id, segment_bytes, true);
     }
 
@@ -2797,7 +4178,7 @@ pub const PersistentIndex = struct {
         self.lockStorage();
         defer self.unlockStorage();
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         return try self.replaceSegmentsWithReservedIdOwned(old_seg_ids, new_seg_id, segment_bytes, true);
     }
 
@@ -2824,16 +4205,65 @@ pub const PersistentIndex = struct {
         );
     }
 
+    pub const TestMergeCommit = struct {
+        fail: bool = false,
+        entered: std.Io.Event = .unset,
+        resume_commit: std.Io.Event = .unset,
+    };
+    pub threadlocal var test_merge_commit: if (builtin.is_test) ?*TestMergeCommit else void = if (builtin.is_test) null else {};
+
+    fn pauseMergeCommitForTest() !void {
+        if (builtin.is_test) {
+            if (test_merge_commit) |pause| {
+                if (pause.fail) return error.PersistentDescriptorAdmissionExhausted;
+                pause.entered.set(std.testing.io);
+                pause.resume_commit.waitUncancelable(std.testing.io);
+            }
+        }
+    }
+
     /// Heap-backed merge publication with caller-budgeted transient staging.
     /// `scratch_alloc` owns the consumed input list and its segment buffers as
     /// well as arrays and serialized tombstones that die before return. The
     /// durable segment copy and published snapshot use the persistent allocator.
+    // Passed explicitly across storage calls so a yielding transaction
+    // cannot charge a different task on the same worker.
+    pub const MergePublicationProfile = struct {
+        last_ns: u64,
+        validation_ns: u64 = 0,
+        storage_wait_ns: u64 = 0,
+        materialize_ns: u64 = 0,
+        txn_open_validate_ns: u64 = 0,
+        prepare_writer_ns: u64 = 0,
+        metadata_ns: u64 = 0,
+        commit_ns: u64 = 0,
+        swap_ns: u64 = 0,
+        rejoin_ns: u64 = 0,
+
+        fn mark(self: *@This(), field: *u64) void {
+            const now = platform_time.monotonicNs();
+            field.* = now -| self.last_ns;
+            self.last_ns = now;
+        }
+    };
+
     pub fn replaceSegmentsIfActiveManyOwnedWithDeletesAndScratch(
         self: *PersistentIndex,
         scratch_alloc: Allocator,
         old_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+    ) !bool {
+        return self.replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, segment_bytes_list, replacement_deleted, null);
+    }
+
+    pub fn replaceSegmentsIfActiveManyOwnedWithDeletesAndScratchProfiled(
+        self: *PersistentIndex,
+        scratch_alloc: Allocator,
+        old_seg_ids: []const u64,
+        segment_bytes_list: [][]u8,
+        replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
     ) !bool {
         if (old_seg_ids.len == 0) {
             freeOwnedSegmentList(scratch_alloc, segment_bytes_list);
@@ -2848,7 +4278,9 @@ pub const PersistentIndex = struct {
                 return error.InvalidDeletionSnapshot;
             }
         }
+        if (profile) |t| t.mark(&t.validation_ns);
         self.lockStorage();
+        if (profile) |t| t.mark(&t.storage_wait_ns);
         defer self.unlockStorage();
 
         const new_seg_ids = self.reserveSegmentIds(scratch_alloc, segment_bytes_list.len) catch |err| {
@@ -2862,6 +4294,7 @@ pub const PersistentIndex = struct {
             new_seg_ids,
             segment_bytes_list,
             replacement_deleted,
+            profile,
             true,
         );
     }
@@ -2936,7 +4369,7 @@ pub const PersistentIndex = struct {
             null;
         defer if (publication_admission) |*admission| admission.deinit();
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         errdefer self.deleteSegmentFile(new_seg_id);
 
         var inputs = try work_alloc.alloc(segment_mod.MergeInput, segment_indices.len);
@@ -2956,7 +4389,7 @@ pub const PersistentIndex = struct {
             const seg = &snap.segments[seg_idx];
             if (deleted_docs == null) owned_deleted_docs[i] = try seg.cloneDeleted(work_alloc);
             inputs[i] = .{
-                .reader = &seg.reader,
+                .reader = seg.reader.encoded(),
                 .deleted = if (deleted_docs) |frozen| frozen[i] else owned_deleted_docs[i],
             };
         }
@@ -3049,6 +4482,17 @@ pub const PersistentIndex = struct {
         prepared_segments: []PreparedMergeSegment,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
     ) !bool {
+        return self.replaceSegmentsIfActiveManyPreparedWithDeletesAndScratchProfiled(scratch_alloc, old_seg_ids, prepared_segments, replacement_deleted, null);
+    }
+
+    pub fn replaceSegmentsIfActiveManyPreparedWithDeletesAndScratchProfiled(
+        self: *PersistentIndex,
+        scratch_alloc: Allocator,
+        old_seg_ids: []const u64,
+        prepared_segments: []PreparedMergeSegment,
+        replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
+    ) !bool {
         if (old_seg_ids.len == 0) {
             self.discardPreparedMergeSegments(prepared_segments);
             return false;
@@ -3063,7 +4507,9 @@ pub const PersistentIndex = struct {
             }
         }
 
+        if (profile) |t| t.mark(&t.validation_ns);
         self.lockStorage();
+        if (profile) |t| t.mark(&t.storage_wait_ns);
         defer self.unlockStorage();
 
         const staging_alloc = prepared_segments[0].staging_alloc;
@@ -3096,19 +4542,31 @@ pub const PersistentIndex = struct {
             };
         }
 
+        if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
+        // Same as `replaceSegmentsWithReservedIdOwned`: the pre-merge
+        // segments stay active until this commits, so a lost merge is
+        // redone after a crash and never needs its own durable sync.
+        txn.setDurable(false);
+        var resolution: ?MergeResolution = if (self.resolvesAtTip()) .init(self, old_seg_ids) else null;
+        defer if (resolution) |*r| r.deinit();
+        if (resolution) |*r| try r.stage(&txn);
 
-        const active_ids = try self.loadActiveSegmentIds(&txn, scratch_alloc);
-        defer scratch_alloc.free(active_ids);
-        for (old_seg_ids) |old_id| {
-            if (!containsSegmentId(active_ids, old_id)) {
-                txn.abort();
-                return false;
+        if (resolution == null) {
+            const active_ids = try self.loadActiveSegmentIds(&txn, scratch_alloc);
+            defer scratch_alloc.free(active_ids);
+            for (old_seg_ids) |old_id| {
+                if (!try inputSegmentActive(&txn, active_ids, old_id)) {
+                    txn.abort();
+                    return false;
+                }
             }
         }
 
+        if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
+        if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
         for (old_seg_ids) |old_id| {
@@ -3128,6 +4586,10 @@ pub const PersistentIndex = struct {
         for (prepared_segments, 0..) |*segment, i| {
             try self.saveSegmentRangeWithAllocator(scratch_alloc, &txn, segment.id, segment.key_range);
             try self.updateActiveSegments(&txn, segment.id, .add);
+            if (resolution) |*r| {
+                try r.addData(segment.id, segment.data);
+                continue;
+            }
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -3139,9 +4601,14 @@ pub const PersistentIndex = struct {
                 }
             }
         }
+        if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
+        if (profile) |t| t.mark(&t.commit_ns);
         writer_publication.publish();
+        if (resolution) |*r| r.install();
+        if (profile) |t| t.mark(&t.swap_ns);
         published_to_writer = true;
         return true;
     }
@@ -3173,27 +4640,20 @@ pub const PersistentIndex = struct {
         const active_ids = try self.loadActiveSegmentIds(&txn, self.alloc);
         defer self.alloc.free(active_ids);
         for (old_seg_ids) |old_id| {
-            if (!containsSegmentId(active_ids, old_id)) return false;
+            if (!try inputSegmentActive(&txn, active_ids, old_id)) return false;
         }
         return true;
     }
 
-    fn reserveSegmentId(self: *PersistentIndex) u64 {
-        self.writer.lockMutex();
-        const seg_id = self.writer.next_segment_id;
-        self.writer.next_segment_id += 1;
-        self.writer.mu.unlock();
-        return seg_id;
+    fn reserveSegmentId(self: *PersistentIndex) !u64 {
+        return try self.reserveSegmentIdRange(1);
     }
 
     fn reserveSegmentIds(self: *PersistentIndex, alloc: Allocator, count: usize) ![]u64 {
         const seg_ids = try alloc.alloc(u64, count);
-        self.writer.lockMutex();
-        defer self.writer.mu.unlock();
-        for (seg_ids, 0..) |*seg_id, i| {
-            seg_id.* = self.writer.next_segment_id + i;
-        }
-        self.writer.next_segment_id += count;
+        errdefer alloc.free(seg_ids);
+        const first = try self.reserveSegmentIdRange(count);
+        for (seg_ids, 0..) |*seg_id, i| seg_id.* = first + i;
         return seg_ids;
     }
 
@@ -3207,6 +4667,10 @@ pub const PersistentIndex = struct {
     }
 
     fn readSegmentBytesAlloc(self: *PersistentIndex, txn: *MainTxn, alloc: Allocator, seg_id: u64) ![]u8 {
+        if (isL0SegmentId(seg_id)) {
+            const key = l0Key(seg_id);
+            return try alloc.dupe(u8, try txn.get(.l0, &key));
+        }
         const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
         if (txn.get(.segments, &seg_key)) |segment_bytes| {
             return try alloc.dupe(u8, segment_bytes);
@@ -3258,6 +4722,13 @@ pub const PersistentIndex = struct {
 
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
+        // Self-healing repair of a stale catalog reference (open/replay
+        // recovery, or a missing range/data discovery during a read), never
+        // a synchronous client ack: safe to redo from the same discovery on
+        // the next open or read, so this rides along on the next real
+        // durable boundary instead of its own sync. See MainTxn.setDurable
+        // and replaceSegmentsWithReservedIdOwned's identical comment.
+        txn.setDurable(false);
 
         for (stale_seg_ids) |seg_id| {
             const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
@@ -3296,12 +4767,17 @@ pub const PersistentIndex = struct {
 
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
+        // Merge/compaction: safe to redo after a crash (the pre-merge
+        // segments stay active until this commits), so this never needs its
+        // own durable sync -- it rides along on the next real durable
+        // boundary. See MainTxn.setDurable.
+        txn.setDurable(false);
 
         if (require_active) {
             const active_ids = try self.loadActiveSegmentIds(&txn, self.alloc);
             defer self.alloc.free(active_ids);
             for (old_seg_ids) |old_id| {
-                if (!containsSegmentId(active_ids, old_id)) {
+                if (!try inputSegmentActive(&txn, active_ids, old_id)) {
                     txn.abort();
                     if (segment_data) |*data| data.deinit(self.alloc);
                     self.deleteSegmentFile(new_seg_id);
@@ -3317,6 +4793,9 @@ pub const PersistentIndex = struct {
         var writer_publication = try self.writer.prepareSegmentsManyData(old_seg_ids, &replacement);
         defer writer_publication.abort();
 
+        var resolution: ?MergeResolution = if (self.resolvesAtTip()) .init(self, old_seg_ids) else null;
+        defer if (resolution) |*r| r.deinit();
+        if (resolution) |*r| try r.stage(&txn);
         const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, new_seg_id));
         if (self.segment_files == null) try txn.put(.segments, &new_seg_key, owned);
 
@@ -3336,9 +4815,12 @@ pub const PersistentIndex = struct {
 
         try self.saveSegmentRange(&txn, new_seg_id, key_range);
         try self.updateActiveSegments(&txn, new_seg_id, .add);
+        // After the inputs' tombstone records are removed above.
+        if (resolution) |*r| try r.addBytes(new_seg_id, owned);
         try txn.commit();
 
         writer_publication.publish();
+        if (resolution) |*r| r.install();
         segment_data = null;
         return true;
     }
@@ -3346,7 +4828,7 @@ pub const PersistentIndex = struct {
     fn replaceSegmentsCatalogOnlyForTest(self: *PersistentIndex, old_seg_ids: []const u64, segment_bytes: []const u8) !void {
         if (!builtin.is_test) return error.Unsupported;
 
-        const new_seg_id = self.reserveSegmentId();
+        const new_seg_id = try self.reserveSegmentId();
         var key_range = try extractSegmentKeyRange(self.alloc, segment_bytes);
         defer key_range.deinit(self.alloc);
 
@@ -3391,6 +4873,7 @@ pub const PersistentIndex = struct {
         new_seg_ids: []const u64,
         segment_bytes_list: [][]u8,
         replacement_deleted: ?[]const ?roaring.RoaringBitmap,
+        profile: ?*MergePublicationProfile,
         require_active: bool,
     ) !bool {
         std.debug.assert(new_seg_ids.len == segment_bytes_list.len);
@@ -3435,26 +4918,44 @@ pub const PersistentIndex = struct {
             replacements_initialized += 1;
         }
 
+        if (profile) |t| t.mark(&t.materialize_ns);
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
+        // Multi-segment merge/compaction publication: the same "safe to
+        // redo after a crash" reasoning as the single-segment
+        // replaceSegmentsWithReservedIdOwned above (the pre-merge segments
+        // stay active until this commits), so this never needs its own
+        // durable sync either. See MainTxn.setDurable.
+        txn.setDurable(false);
+        var resolution: ?MergeResolution = if (self.resolvesAtTip()) .init(self, old_seg_ids) else null;
+        defer if (resolution) |*r| r.deinit();
+        if (resolution) |*r| try r.stage(&txn);
 
-        if (require_active) {
+        // A resolving merge checks its inputs at the tip; this process's
+        // mirror may not hold another process's level-0 records or markers.
+        if (require_active and resolution == null) {
             const active_ids = try self.loadActiveSegmentIds(&txn, scratch_alloc);
             defer scratch_alloc.free(active_ids);
             for (old_seg_ids) |old_id| {
-                if (!containsSegmentId(active_ids, old_id)) {
+                if (!try inputSegmentActive(&txn, active_ids, old_id)) {
                     txn.abort();
                     return false;
                 }
             }
         }
 
+        if (profile) |t| t.mark(&t.txn_open_validate_ns);
         var writer_publication = try self.writer.prepareSegmentsManyDataWithScratch(scratch_alloc, old_seg_ids, replacements);
+        if (profile) |t| t.mark(&t.prepare_writer_ns);
         defer writer_publication.abort();
 
         for (segment_bytes_list, 0..) |segment_bytes, i| {
             const new_seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, new_seg_ids[i]));
             if (self.segment_files == null) try txn.put(.segments, &new_seg_key, segment_bytes);
+            if (resolution) |*r| {
+                try r.addBytes(new_seg_ids[i], segment_bytes);
+                continue;
+            }
             if (replacement_deleted) |deleted| {
                 if (deleted[i]) |*bitmap| {
                     if (!bitmap.isEmpty()) {
@@ -3484,9 +4985,14 @@ pub const PersistentIndex = struct {
             try self.saveSegmentRangeWithAllocator(scratch_alloc, &txn, key_range.seg_id, key_range);
             try self.updateActiveSegments(&txn, key_range.seg_id, .add);
         }
+        if (profile) |t| t.mark(&t.metadata_ns);
+        if (builtin.is_test) try pauseMergeCommitForTest();
         try txn.commit();
 
+        if (profile) |t| t.mark(&t.commit_ns);
         writer_publication.publish();
+        if (resolution) |*r| r.install();
+        if (profile) |t| t.mark(&t.swap_ns);
         published_to_writer = true;
         return true;
     }
@@ -3503,6 +5009,13 @@ pub const PersistentIndex = struct {
 
         var txn = try self.beginWriteMainTxn();
         errdefer txn.abort();
+        // Background structural removal (a merge that produced no surviving
+        // segment, or a split with no remainder) -- the same "safe to redo
+        // after a crash" ride-along as replaceSegmentsWithReservedIdOwned's
+        // merge publication: the old segments simply stay active until this
+        // commits, so a lost attempt just means removal is retried on the
+        // next pass. See MainTxn.setDurable.
+        txn.setDurable(false);
         var writer_publication = try self.writer.prepareSegmentsManyData(old_seg_ids, &.{});
         defer writer_publication.abort();
         // Unlike compaction replacement, structural removal is not a proof
@@ -3526,12 +5039,409 @@ pub const PersistentIndex = struct {
             try self.deleteSegmentRange(&txn, old_id);
         }
 
-        try saveNextSegmentId(&txn, self.writer.next_segment_id);
+        var counter_floor: SegmentCounterFloor = .{ .floor = 0 };
+        defer counter_floor.deinit();
+        try self.saveSegmentCounterFloor(&txn, &counter_floor, self.writer.next_segment_id);
         try txn.commit();
         writer_publication.publish();
     }
 
-    fn persistSegment(self: *PersistentIndex, seg_id: u64, segment_bytes: []const u8, lsn: u64) !void {
+    /// Whether this index's merges decide their doc map entries and
+    /// tombstones at the commit's tip (`MergeResolution`): a native catalog
+    /// index whose doc map is complete.
+    fn resolvesAtTip(self: *const PersistentIndex) bool {
+        return self.keepsDocMap() and self.versioned;
+    }
+
+    /// `meta/next_seg_id` at a resolver's tip, or 0 when unset.
+    fn tipSegmentCounter(tip: native_catalog_backend.TipReader, a: Allocator) !u64 {
+        const bytes = (try tip.get(a, runtimeNamespace(.meta).name, meta_next_seg_id)) orelse return 0;
+        return try decodeNextSegmentId(bytes);
+    }
+
+    /// Raises `meta/next_seg_id` at the commit's tip to at least `floor`,
+    /// then past `count` more ids it reserves (`first` once resolved). It
+    /// never lowers a value another process advanced, so ids are never
+    /// handed out twice.
+    const SegmentCounterFloor = struct {
+        floor: u64,
+        count: u64 = 0,
+        first: u64 = 0,
+        resolver: ?native_catalog_backend.Resolver = null,
+
+        fn stage(self: *SegmentCounterFloor, alloc: Allocator, txn: *MainTxn, epoch_backend: ?*native_catalog_backend.Backend) !void {
+            self.resolver = .init(alloc, self, resolve);
+            self.resolver.?.stamp_backend = epoch_backend;
+            try txn.stageResolver(&self.resolver.?);
+        }
+
+        fn deinit(self: *SegmentCounterFloor) void {
+            if (self.resolver) |*resolver| resolver.deinit();
+            self.resolver = null;
+        }
+
+        fn resolve(ptr: *anyopaque, tip: native_catalog_backend.TipReader, resolver: *native_catalog_backend.Resolver) anyerror!void {
+            const self: *SegmentCounterFloor = @ptrCast(@alignCast(ptr));
+            const current = try tipSegmentCounter(tip, resolver.arena.allocator());
+            self.first = @max(current, self.floor);
+            const next = self.first + self.count;
+            if (next != current) try resolver.put(runtimeNamespace(.meta).name, meta_next_seg_id, &nextSegmentIdValue(next, 0));
+        }
+    };
+
+    /// Raises the segment counter to at least `value`: at the tip for a
+    /// native catalog index, blind otherwise. `floor` lives until commit.
+    fn saveSegmentCounterFloor(self: *PersistentIndex, txn: *MainTxn, floor: *SegmentCounterFloor, value: u64) !void {
+        if (!self.keepsDocMap()) return saveNextSegmentId(txn, value);
+        floor.* = .{ .floor = value };
+        try floor.stage(self.alloc, txn, self.nativeCatalogBackend());
+    }
+
+    /// `count` consecutive segment ids, the first returned. A native catalog
+    /// index reserves them at the tip in their own commit, so a process
+    /// whose counter is behind another's never reuses an id.
+    fn reserveSegmentIdRange(self: *PersistentIndex, count: u64) !u64 {
+        self.writer.lockMutex();
+        const memory_next = self.writer.next_segment_id;
+        if (!self.keepsDocMap()) {
+            self.writer.next_segment_id += count;
+            self.writer.mu.unlock();
+            return memory_next;
+        }
+        // Ids already reserved at the tip by this process: no commit.
+        if (self.reserved_segment_ids.end - self.reserved_segment_ids.next >= count) {
+            const first = self.reserved_segment_ids.next;
+            self.reserved_segment_ids.next += count;
+            self.writer.mu.unlock();
+            return first;
+        }
+        self.writer.mu.unlock();
+        // Reserve a block, so a process publishing many segments (merges,
+        // replay) pays one commit per block, not per segment. Unused ids
+        // are only gaps.
+        const block = @max(count, segment_id_reservation_block);
+        var reservation: SegmentCounterFloor = .{ .floor = memory_next, .count = block };
+        defer reservation.deinit();
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        // Lost with a crash only together with every publication using it.
+        txn.setDurable(false);
+        try reservation.stage(self.alloc, &txn, self.nativeCatalogBackend());
+        try txn.commit();
+        self.writer.lockMutex();
+        defer self.writer.mu.unlock();
+        self.writer.next_segment_id = @max(self.writer.next_segment_id, reservation.first + block);
+        self.reserved_segment_ids = .{ .next = reservation.first + count, .end = reservation.first + block };
+        return reservation.first;
+    }
+
+    /// A background publication's version decisions (a replay or rebuild
+    /// segment, a copied segment, replayed deletes), made at its commit's tip
+    /// (`resolveVersionsAlloc`). The newly dead versions are installed in
+    /// memory once the commit is durable and the publication's segments are
+    /// in the writer snapshot.
+    pub const VersionResolution = struct {
+        index: *PersistentIndex,
+        arena: std.heap.ArenaAllocator,
+        changes: std.ArrayListUnmanaged(VersionedChange) = .empty,
+        extra_dead: std.ArrayListUnmanaged(u64) = .empty,
+        newly_dead: std.ArrayListUnmanaged(u64) = .empty,
+        routing_queued: bool = false,
+        result_arena: std.heap.ArenaAllocator,
+        resolver: ?native_catalog_backend.Resolver = null,
+
+        pub fn init(index: *PersistentIndex) VersionResolution {
+            return .{ .index = index, .arena = .init(index.alloc), .result_arena = .init(index.alloc) };
+        }
+
+        pub fn deinit(self: *VersionResolution) void {
+            if (self.resolver) |*resolver| resolver.deinit();
+            self.result_arena.deinit();
+            self.arena.deinit();
+        }
+
+        /// Every copy `segment_bytes` publishes, and those its `deleted`
+        /// bitmap tombstones (dead already).
+        pub fn addSegment(self: *VersionResolution, segment_bytes: []const u8, deleted: ?*const roaring.RoaringBitmap) !void {
+            const a = self.arena.allocator();
+            const copies = try segmentCopiesAlloc(a, segment_bytes);
+            for (copies, 0..) |copy, local| {
+                if (deleted) |bitmap| if (bitmap.contains(@intCast(local))) {
+                    try self.extra_dead.append(a, copy.version);
+                    continue;
+                };
+                try self.changes.append(a, copy);
+            }
+        }
+
+        pub fn addDelete(self: *VersionResolution, key: []const u8, version: u64) !void {
+            const a = self.arena.allocator();
+            try self.changes.append(a, .{ .key = try a.dupe(u8, key), .version = DocVersion.deletion(version) });
+        }
+
+        pub fn stage(self: *VersionResolution, txn: *MainTxn) !void {
+            self.resolver = .init(self.index.alloc, self, resolve);
+            self.resolver.?.stamp_backend = self.index.nativeCatalogBackend();
+            try txn.stageResolver(&self.resolver.?);
+        }
+
+        /// The resolver, for a caller that stages it into a transaction of
+        /// its own (an inline write, through `commit_participant.View`).
+        pub fn resolverForStaging(self: *VersionResolution) *native_catalog_backend.Resolver {
+            if (self.resolver == null) {
+                self.resolver = .init(self.index.alloc, self, resolve);
+                self.resolver.?.stamp_backend = self.index.nativeCatalogBackend();
+            }
+            return &self.resolver.?;
+        }
+
+        /// Committed: the decided values and `extra` (the publication's own
+        /// records) go to the mirror, except keys a later committed decision
+        /// set since (installs can run out of commit order).
+        pub fn applyToMirror(self: *const VersionResolution, extra: []const native_catalog_backend.Mutation) !void {
+            const backend = self.index.nativeCatalogBackend() orelse return error.NotNativeCatalogBackend;
+            const resolver = if (self.resolver) |*r| r else return backend.applyDecided(extra, 0);
+            try backend.applyDecided(extra, resolver.stamp);
+            try backend.applyDecided(resolver.outputs.items, resolver.stamp);
+        }
+
+        /// The versions of this resolution's own copies that were dead at its
+        /// commit (born behind a newer copy), as a set.
+        pub fn collectDeadAtCommit(self: *const VersionResolution, allocator: std.mem.Allocator, out: *std.AutoHashMapUnmanaged(u64, void)) !void {
+            try out.ensureUnusedCapacity(allocator, @intCast(self.newly_dead.items.len + self.extra_dead.items.len));
+            for (self.newly_dead.items) |version| out.putAssumeCapacity(version, {});
+            for (self.extra_dead.items) |version| out.putAssumeCapacity(version, {});
+        }
+
+        /// Copies a caller already holds (an inline segment's).
+        pub fn addCopies(self: *VersionResolution, copies: []const VersionedChange) !void {
+            try self.changes.appendSlice(self.arena.allocator(), copies);
+        }
+
+        /// What the resolver decided once the commit ran, for the mirror.
+        pub fn decidedMutations(self: *const VersionResolution) []const native_catalog_backend.Mutation {
+            const resolver = self.resolver orelse return &.{};
+            return resolver.outputs.items;
+        }
+
+        fn resolve(ptr: *anyopaque, tip: native_catalog_backend.TipReader, resolver: *native_catalog_backend.Resolver) anyerror!void {
+            const self: *VersionResolution = @ptrCast(@alignCast(ptr));
+            _ = self.result_arena.reset(.retain_capacity);
+            self.newly_dead = .empty;
+            var dead = std.ArrayListUnmanaged(u64).empty;
+            try resolveVersionsAlloc(resolver.arena.allocator(), tip, self.changes.items, self.extra_dead.items, &resolver.outputs, &dead);
+            try self.newly_dead.appendSlice(self.result_arena.allocator(), dead.items);
+        }
+
+        pub fn install(self: *VersionResolution) void {
+            self.index.installDeadVersions(self.newly_dead.items);
+        }
+
+        /// The group completion never decodes old segments under the apply
+        /// guard. A miss that needs a column is prepared by the ticket waiter.
+        pub fn needsVersionColumns(self: *VersionResolution) !bool {
+            if (self.newly_dead.items.len == 0) return false;
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            const locations = &self.index.version_locations;
+            @import("antfly_platform").sync.lockYielding(&locations.mutex);
+            defer locations.mutex.unlock();
+            for (self.newly_dead.items) |version| {
+                if (try locations.lookupLocked(snap, version, &.empty) != null) continue;
+                for (snap.segments) |*segment| if (!locations.segments.contains(segment.id)) return true;
+                break;
+            }
+            return false;
+        }
+
+        pub fn prepareVersionColumns(self: *VersionResolution) !void {
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            const locations = &self.index.version_locations;
+            var ids = std.ArrayListUnmanaged(u64).empty;
+            defer ids.deinit(self.index.alloc);
+            {
+                @import("antfly_platform").sync.lockYielding(&locations.mutex);
+                defer locations.mutex.unlock();
+                for (snap.segments) |*segment| {
+                    if (!locations.segments.contains(segment.id)) try ids.append(self.index.alloc, segment.id);
+                }
+            }
+            try self.index.installMissingVersionColumns(snap, ids.items);
+            self.index.settleVersionLocations();
+        }
+
+        pub fn installChecked(self: *VersionResolution) !void {
+            if (self.newly_dead.items.len == 0) return;
+            try self.index.installDeadVersionsOrError(self.newly_dead.items, &self.routing_queued);
+        }
+    };
+
+    /// Versions for the next `count` documents a rebuild indexes, at the
+    /// rebuild's cut (the replay sequence its rows are read at; the first
+    /// reservation after a reset fixes it): `DocVersion.ofRebuild(cut, first +
+    /// i)`. Reserved at the tip in a commit of their own, so a resumed rebuild
+    /// never reissues one.
+    pub fn reserveRebuildVersions(self: *PersistentIndex, cut: u64, count: u64) !struct { cut: u64, first: u64 } {
+        const Reservation = struct {
+            cut: u64,
+            count: u64,
+            first: u64 = 0,
+            fn resolve(ptr: *anyopaque, tip: native_catalog_backend.TipReader, resolver: *native_catalog_backend.Resolver) anyerror!void {
+                const r: *@This() = @ptrCast(@alignCast(ptr));
+                const meta = runtimeNamespace(.meta).name;
+                if (try tip.get(resolver.arena.allocator(), meta, meta_rebuild_versions)) |bytes| {
+                    if (bytes.len != 16) return error.InvalidRebuildVersions;
+                    r.cut = std.mem.readInt(u64, bytes[0..8], .little);
+                    r.first = std.mem.readInt(u64, bytes[8..16], .little);
+                } else r.first = 0;
+                var value: [16]u8 = undefined;
+                std.mem.writeInt(u64, value[0..8], r.cut, .little);
+                std.mem.writeInt(u64, value[8..16], r.first + r.count, .little);
+                try resolver.put(meta, meta_rebuild_versions, &value);
+            }
+        };
+        var reservation: Reservation = .{ .cut = cut, .count = count };
+        var resolver = native_catalog_backend.Resolver.init(self.alloc, &reservation, Reservation.resolve);
+        defer resolver.deinit();
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        txn.setDurable(false);
+        try txn.stageResolver(&resolver);
+        try txn.commit();
+        return .{ .cut = reservation.cut, .first = reservation.first };
+    }
+
+    /// A merge's publication decided at the commit's tip. Versions do not
+    /// move, so a merge writes nothing per document: at the tip it refuses
+    /// when an input is no longer active (another process merged it away),
+    /// removes from the dead set the versions it dropped (no other segment
+    /// can hold them: a version belongs to one copy), and raises the segment
+    /// counter past its outputs. Once durable, each output's deletion bitmap
+    /// is derived from the committed dead set, so a copy that died while the
+    /// merge built is dead in the output too.
+    const MergeResolution = struct {
+        index: *PersistentIndex,
+        old_seg_ids: []const u64,
+        arena: std.heap.ArenaAllocator,
+        output_ids: std.ArrayListUnmanaged(u64) = .empty,
+        output_versions: std.AutoHashMapUnmanaged(u64, void) = .empty,
+        dropped: std.ArrayListUnmanaged(u64) = .empty,
+        dropped_collected: bool = false,
+        resolver: ?native_catalog_backend.Resolver = null,
+
+        fn init(index: *PersistentIndex, old_seg_ids: []const u64) MergeResolution {
+            return .{ .index = index, .old_seg_ids = old_seg_ids, .arena = .init(index.alloc) };
+        }
+
+        fn deinit(self: *MergeResolution) void {
+            if (self.resolver) |*resolver| resolver.deinit();
+            self.arena.deinit();
+        }
+
+        /// Stages the resolver; it must be the commit's first mutation, so
+        /// it reads the inputs' active markers before the commit removes
+        /// them. Outputs are added after, before the commit.
+        fn stage(self: *MergeResolution, txn: *MainTxn) !void {
+            self.resolver = .init(self.index.alloc, self, resolve);
+            self.resolver.?.stamp_backend = self.index.nativeCatalogBackend();
+            try txn.stageResolver(&self.resolver.?);
+        }
+
+        fn addBytes(self: *MergeResolution, seg_id: u64, segment_bytes: []const u8) !void {
+            var reader = try segment_mod.SegmentReader.init(self.arena.allocator(), segment_bytes);
+            defer reader.deinit();
+            try self.addReader(seg_id, &reader);
+        }
+
+        fn addData(self: *MergeResolution, seg_id: u64, data: index_mod.SegmentData) !void {
+            var reader = try data.initReader(self.arena.allocator());
+            defer reader.deinit();
+            try self.addReader(seg_id, &reader);
+        }
+
+        fn addReader(self: *MergeResolution, seg_id: u64, reader: *const segment_mod.SegmentReader) !void {
+            const a = self.arena.allocator();
+            try self.output_ids.append(a, seg_id);
+            const versions = (try reader.docVersionsAlloc(a)) orelse return;
+            for (versions) |version| if (version != 0) try self.output_versions.put(a, version, {});
+        }
+
+        /// The inputs' versions the outputs do not carry.
+        fn collectDropped(self: *MergeResolution) !void {
+            const a = self.arena.allocator();
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            for (snap.segments) |*segment| {
+                if (std.mem.indexOfScalar(u64, self.old_seg_ids, segment.id) == null) continue;
+                const versions = (try segment.reader.docVersionsAlloc(a)) orelse continue;
+                for (versions) |version| {
+                    if (version == 0 or self.output_versions.contains(version)) continue;
+                    try self.dropped.append(a, version);
+                }
+            }
+        }
+
+        fn resolve(ptr: *anyopaque, tip: native_catalog_backend.TipReader, resolver: *native_catalog_backend.Resolver) anyerror!void {
+            const self: *MergeResolution = @ptrCast(@alignCast(ptr));
+            if (!self.dropped_collected) {
+                try self.collectDropped();
+                self.dropped_collected = true;
+            }
+            const a = resolver.arena.allocator();
+            const meta = runtimeNamespace(.meta).name;
+            for (self.old_seg_ids) |old_id| {
+                if (isL0SegmentId(old_id)) {
+                    const key = l0Key(old_id);
+                    if (try tip.get(a, l0_namespace, &key) == null) return error.IndexScopeChanged;
+                    continue;
+                }
+                const marker = activeSegmentMetaKey(old_id);
+                if (try tip.get(a, meta, &marker) == null) return error.IndexScopeChanged;
+            }
+            try stageDeadVersionsAlloc(a, tip, self.dropped.items, .remove, &resolver.outputs);
+            var counter_floor: u64 = 0;
+            for (self.output_ids.items) |seg_id| counter_floor = @max(counter_floor, seg_id + 1);
+            const current = try tipSegmentCounter(tip, a);
+            if (counter_floor > current) try resolver.put(meta, meta_next_seg_id, &nextSegmentIdValue(counter_floor, 0));
+        }
+
+        fn install(self: *MergeResolution) void {
+            self.installOrError() catch |err| {
+                std.log.err("full-text merge output deletions could not be derived err={s}", .{@errorName(err)});
+            };
+        }
+
+        fn installOrError(self: *MergeResolution) !void {
+            const alloc = self.index.alloc;
+            var txn = try self.index.beginReadMainTxn();
+            defer txn.abort();
+            var dead = try DeadVersions.load(alloc, &txn);
+            defer dead.deinit();
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            for (snap.segments) |*segment| {
+                if (std.mem.indexOfScalar(u64, self.output_ids.items, segment.id) == null) continue;
+                var bitmap = (try derivedDeletionBitmap(alloc, segment.reader.encoded(), &dead)) orelse continue;
+                defer bitmap.deinit();
+                var locals = std.ArrayListUnmanaged(u32).empty;
+                defer locals.deinit(alloc);
+                var it = bitmap.iterator();
+                while (it.next()) |local| try locals.append(alloc, local);
+                try self.index.writer.applyCommittedDeletes(segment.id, locals.items);
+            }
+        }
+    };
+
+    /// Whether this index keeps a doc map (see `DocVersion`).
+    pub fn keepsDocMap(self: *const PersistentIndex) bool {
+        return self.main_backend == .native_catalog;
+    }
+
+    /// Commits `seg_id`. For a versioned index, `resolution` (required) has
+    /// the segment's copies decided at the tip; the caller installs it once
+    /// the segment is in the writer snapshot.
+    fn persistSegment(self: *PersistentIndex, seg_id: u64, segment_bytes: []const u8, lsn: u64, resolution: ?*VersionResolution) !void {
         var key_range = try extractSegmentKeyRange(self.alloc, segment_bytes);
         defer key_range.deinit(self.alloc);
 
@@ -3540,6 +5450,11 @@ pub const PersistentIndex = struct {
 
         const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
         if (self.segment_files == null) try txn.put(.segments, &seg_key, segment_bytes);
+        if (self.resolvesAtTip()) {
+            const r = resolution orelse return error.MissingDocVersion;
+            try r.addSegment(segment_bytes, null);
+            try r.stage(&txn);
+        }
 
         try self.saveSegmentRange(&txn, seg_id, key_range);
 
@@ -3555,6 +5470,16 @@ pub const PersistentIndex = struct {
     }
 
     fn updateActiveSegments(self: *PersistentIndex, txn: *MainTxn, seg_id: u64, op: enum { add, remove }) !void {
+        if (isL0SegmentId(seg_id)) {
+            // A level-0 segment is its one record: retiring it deletes it.
+            std.debug.assert(op == .remove);
+            const key = l0Key(seg_id);
+            txn.delete(.l0, &key) catch |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            };
+            return;
+        }
         try self.clearCompletedRetirementMarkersInTxn(txn);
         const marker_key = activeSegmentMetaKey(seg_id);
         switch (op) {
@@ -3574,6 +5499,501 @@ pub const PersistentIndex = struct {
             error.NotFound => {},
             else => return err,
         };
+    }
+
+    /// A native catalog index opened writable without the versioned format:
+    /// an empty one is stamped now; one with segments is flagged for its
+    /// owner to reset and rebuild from the primary rows. A read-only open
+    /// keeps the older format's stored deletion bitmaps.
+    fn ensureVersionedFormatLocked(self: *PersistentIndex) !void {
+        if (self.versioned or self.read_only) return;
+        if (self.writer.snapshot().segments.len != 0) {
+            self.needs_version_rebuild = true;
+            return;
+        }
+        var tip_entries: []native_catalog_backend.Entry = &.{};
+        defer if (tip_entries.len != 0) native_catalog_backend.Backend.freeEntries(self.alloc, tip_entries);
+        switch (self.main_store_owner) {
+            .native_catalog => |backend| tip_entries = try backend.loadTipEntriesAlloc(self.alloc),
+            else => {},
+        }
+        var txn = try self.beginWriteMainTxn();
+        errdefer txn.abort();
+        for (tip_entries) |entry| try txn.delete(.docmap, entry.key);
+        try deleteAllInKeyspace(self.alloc, &txn, .dead);
+        var format: [4]u8 = undefined;
+        std.mem.writeInt(u32, &format, text_storage_format_versions, .little);
+        try txn.put(.meta, meta_text_storage_format, &format);
+        try txn.commit();
+        self.versioned = true;
+    }
+
+    fn deleteAllInKeyspace(alloc: Allocator, txn: *MainTxn, keyspace: MainKeyspace) !void {
+        var keys = std.ArrayListUnmanaged([]u8).empty;
+        defer {
+            for (keys.items) |key| alloc.free(key);
+            keys.deinit(alloc);
+        }
+        {
+            var cursor = txn.openCursor(keyspace) catch |err| switch (err) {
+                error.NotFound => return,
+                else => return err,
+            };
+            defer cursor.close();
+            var entry = try cursor.first();
+            while (entry) |item| : (entry = try cursor.next()) try keys.append(alloc, try alloc.dupe(u8, item.key));
+        }
+        for (keys.items) |key| try txn.delete(keyspace, key);
+    }
+
+    /// Where each version of the loaded segments sits. Filled lazily from
+    /// the writer snapshot's version columns, so no publication path needs
+    /// to maintain it; an entry naming a segment no longer in the snapshot
+    /// is stale (a merge moved or dropped the copy) and is looked up again.
+    pub const VersionLocations = struct {
+        mutex: std.atomic.Mutex = .unlocked,
+        /// Where each routed version sits: one probe per death.
+        route: RouteMap = .{},
+        /// Attached segments, by id. One attached by a refresh joins `route`
+        /// in bounded steps (`pending`, looked up through its own index until
+        /// then), and a detached one leaves it the same way (`retiring`), so
+        /// attaching or detaching costs the same whatever the segment's
+        /// size, and no lock holder walks more than `step_budget` versions.
+        /// Each queue removes a segment in O(1), wherever it is.
+        segments: std.AutoHashMapUnmanaged(u64, *SegmentVersions) = .empty,
+        pending: std.DoublyLinkedList = .{},
+        /// Column entries `pending` has yet to route.
+        pending_versions: usize = 0,
+        routed: std.DoublyLinkedList = .{},
+        /// Routed segments moving into a replacement table, while the
+        /// table it replaced still answers for them.
+        rerouting: std.DoublyLinkedList = .{},
+        retiring: std.DoublyLinkedList = .{},
+        /// Versions a committed death named before their level-0 segment was
+        /// installed (a later commit's install ran first). The segment's
+        /// install takes them.
+        parked: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+        const Location = struct { seg_id: u64, local_id: u32 };
+        const step_budget = 4096;
+
+        /// `version` → location, in tables no lock holder grows: one that
+        /// runs out of room, or fills with tombstones, is replaced by a
+        /// table allocated outside the lock (`grow`), and the routed
+        /// segments move over in bounded steps while the old one answers
+        /// for them.
+        pub const RouteMap = struct {
+            const Map = std.AutoHashMapUnmanaged(u64, Location);
+            live: Map = .empty,
+            /// Removals from `live`: tombstones, which lengthen its misses.
+            live_removed: usize = 0,
+            old: Map = .empty,
+            /// Capacity the next table needs; 0 while none is wanted.
+            wanted: usize = 0,
+            /// Bumped by every swap: see `SegmentVersions.table`.
+            generation: u32 = 0,
+
+            fn get(self: *const RouteMap, version: u64) ?Location {
+                return self.live.get(version) orelse self.old.get(version);
+            }
+
+            /// Removes `version`'s route if it names `seg_id`.
+            fn removeIf(self: *RouteMap, version: u64, seg_id: u64) void {
+                if (self.live.get(version)) |location| if (location.seg_id == seg_id) {
+                    _ = self.live.remove(version);
+                    self.live_removed += 1;
+                };
+                if (self.old.get(version)) |location| if (location.seg_id == seg_id) {
+                    _ = self.old.remove(version);
+                };
+            }
+
+            fn deinit(self: *RouteMap, alloc: Allocator) void {
+                self.live.deinit(alloc);
+                self.old.deinit(alloc);
+                self.* = .{};
+            }
+        };
+
+        pub const SegmentVersions = struct {
+            seg_id: u64,
+            /// Local order: routes it in, and later out.
+            column: []u64,
+            /// Until routed: lookups for a pending segment.
+            by_version: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+            node: std.DoublyLinkedList.Node = .{},
+            queue: Queue = .pending,
+            /// The route table generation its entries belong to. A routed
+            /// segment from an older generation is rerouting, and a pending
+            /// one restarts, so a swap retags nothing.
+            table: u32 = 0,
+            /// Column entries its queue has walked: rerouting walks down
+            /// from a routed segment's end, so a whole table's segments
+            /// start rerouting in O(1).
+            cursor: usize = 0,
+
+            const Queue = enum { pending, routed, retiring };
+
+            /// Decodes the column; `indexed` also builds the lookup a
+            /// pending segment answers through. Needs no lock.
+            fn build(alloc: Allocator, segment: *const index_mod.SegmentEntry, indexed: bool) !*SegmentVersions {
+                const column = (try segment.reader.docVersionsAlloc(alloc)) orelse try alloc.alloc(u64, 0);
+                const index = alloc.create(SegmentVersions) catch |err| {
+                    alloc.free(column);
+                    return err;
+                };
+                // The index owns the column from here.
+                index.* = .{ .seg_id = segment.id, .column = column };
+                errdefer index.destroy(alloc);
+                if (indexed) {
+                    try index.by_version.ensureTotalCapacity(alloc, @intCast(column.len));
+                    for (column, 0..) |version, local| {
+                        if (version != 0) index.by_version.putAssumeCapacity(version, @intCast(local));
+                    }
+                }
+                return index;
+            }
+
+            fn of(node: *std.DoublyLinkedList.Node) *SegmentVersions {
+                return @alignCast(@fieldParentPtr("node", node));
+            }
+
+            fn destroy(self: *SegmentVersions, alloc: Allocator) void {
+                self.by_version.deinit(alloc);
+                alloc.free(self.column);
+                alloc.destroy(self);
+            }
+        };
+
+        /// Where `version` sits among `snap`'s segments other than
+        /// `excluded`. A merge carries versions into its output, so a route
+        /// may name a retired input; the output is then pending or routed.
+        /// A miss probes each pending segment, which `settle` keeps few.
+        fn lookupLocked(self: *const VersionLocations, snap: *const index_mod.IndexSnapshot, version: u64, excluded: *const std.AutoHashMapUnmanaged(u64, void)) !?Location {
+            if (self.route.get(version)) |location| {
+                if ((try snap.segmentIndex(location.seg_id)) != null and !excluded.contains(location.seg_id)) return location;
+            }
+            var node = self.pending.first;
+            while (node) |n| : (node = n.next) {
+                const index = SegmentVersions.of(n);
+                const local = index.by_version.get(version) orelse continue;
+                if ((try snap.segmentIndex(index.seg_id)) != null and !excluded.contains(index.seg_id)) return .{ .seg_id = index.seg_id, .local_id = local };
+            }
+            return null;
+        }
+
+        /// O(1): routing follows in `advanceLocked`, and `index` must carry
+        /// its pending lookup (`build` with `indexed`). On error the caller
+        /// still owns `index`.
+        fn attachLocked(self: *VersionLocations, alloc: Allocator, index: *SegmentVersions) !void {
+            const slot = try self.segments.getOrPut(alloc, index.seg_id);
+            if (slot.found_existing) return error.InvalidSegment;
+            slot.value_ptr.* = index;
+            index.queue = .pending;
+            index.table = self.route.generation;
+            index.cursor = 0;
+            self.pending.append(&index.node);
+            self.pending_versions += index.column.len;
+        }
+
+        /// O(1): unrouting follows in `advanceLocked`.
+        fn detachLocked(self: *VersionLocations, alloc: Allocator, seg_id: u64) void {
+            const index = (self.segments.fetchRemove(seg_id) orelse return).value;
+            switch (index.queue) {
+                .pending => {
+                    self.pending.remove(&index.node);
+                    self.pending_versions -= index.column.len - index.cursor;
+                },
+                .routed => if (index.table == self.route.generation) self.routed.remove(&index.node) else self.rerouting.remove(&index.node),
+                .retiring => unreachable,
+            }
+            index.by_version.clearAndFree(alloc);
+            index.queue = .retiring;
+            index.cursor = 0;
+            self.retiring.append(&index.node);
+        }
+
+        /// At most `step_budget` column entries of routing and unrouting.
+        /// Retirement gets half before routing starts and whatever routing
+        /// leaves; a segment finishing costs one entry, so empty columns
+        /// are bounded too. Never allocates a route table: routing that
+        /// needs one waits for `grow`.
+        fn advanceLocked(self: *VersionLocations, alloc: Allocator) void {
+            var budget: usize = step_budget;
+            budget -= self.retireLocked(alloc, step_budget / 2);
+            budget -= self.rerouteLocked(alloc, budget);
+            budget -= self.routeLocked(alloc, budget);
+            _ = self.retireLocked(alloc, budget);
+        }
+
+        fn retireLocked(self: *VersionLocations, alloc: Allocator, budget: usize) usize {
+            var left = budget;
+            while (left != 0) {
+                const index = SegmentVersions.of(self.retiring.first orelse break);
+                const end = @min(index.column.len, index.cursor + left);
+                left -= end - index.cursor;
+                while (index.cursor < end) : (index.cursor += 1) self.route.removeIf(index.column[index.cursor], index.seg_id);
+                if (index.cursor != index.column.len) break;
+                self.retiring.remove(&index.node);
+                index.destroy(alloc);
+                if (left != 0) left -= 1;
+            }
+            return budget - left;
+        }
+
+        /// Moves routed segments into the table that replaced theirs,
+        /// keeping each entry the old table holds for the segment. Room
+        /// was reserved for all of them when the table was swapped in.
+        fn rerouteLocked(self: *VersionLocations, alloc: Allocator, budget: usize) usize {
+            var left = budget;
+            while (left != 0) {
+                const index = SegmentVersions.of(self.rerouting.first orelse break);
+                const start = index.cursor - @min(index.cursor, left);
+                left -= index.cursor - start;
+                while (index.cursor > start) {
+                    index.cursor -= 1;
+                    const version = index.column[index.cursor];
+                    const location = self.route.old.get(version) orelse continue;
+                    if (location.seg_id != index.seg_id or self.route.live.available == 0) continue;
+                    self.route.live.putAssumeCapacity(version, location);
+                }
+                if (index.cursor != 0) break;
+                self.rerouting.remove(&index.node);
+                index.table = self.route.generation;
+                index.cursor = index.column.len;
+                self.routed.append(&index.node);
+                if (left != 0) left -= 1;
+            }
+            if (self.rerouting.first == null and self.route.old.capacity() != 0) {
+                self.route.old.deinit(alloc);
+                self.route.old = .empty;
+            }
+            return budget - left;
+        }
+
+        fn routeLocked(self: *VersionLocations, alloc: Allocator, budget: usize) usize {
+            // Waits for rerouting, so the old table frees first and the
+            // new one keeps the room reserved for it.
+            if (self.route.old.capacity() != 0) return 0;
+            var left = budget;
+            while (left != 0) {
+                const index = SegmentVersions.of(self.pending.first orelse break);
+                // Its routed part was in a replaced table: restart.
+                if (index.table != self.route.generation) {
+                    self.pending_versions += index.cursor;
+                    index.cursor = 0;
+                    index.table = self.route.generation;
+                }
+                const room: usize = self.route.live.available;
+                const end = @min(index.column.len, index.cursor + @min(left, room));
+                left -= end - index.cursor;
+                self.pending_versions -= end - index.cursor;
+                while (index.cursor < end) : (index.cursor += 1) {
+                    const version = index.column[index.cursor];
+                    if (version != 0) self.route.live.putAssumeCapacity(version, .{ .seg_id = index.seg_id, .local_id = @intCast(index.cursor) });
+                }
+                if (index.cursor != index.column.len) {
+                    if (self.route.live.available == 0) self.wantTableLocked();
+                    break;
+                }
+                index.by_version.clearAndFree(alloc);
+                self.pending.remove(&index.node);
+                index.queue = .routed;
+                self.routed.append(&index.node);
+                if (left != 0) left -= 1;
+            }
+            // Tombstones lengthen every miss: rebuild once they dominate.
+            if (self.route.live_removed > self.route.live.capacity() / 2) self.wantTableLocked();
+            return budget - left;
+        }
+
+        fn wantTableLocked(self: *VersionLocations) void {
+            self.route.wanted = 2 * (self.route.live.count() + self.pending_versions) + step_budget;
+        }
+
+        /// Swaps in `table`, allocated outside the lock, in O(1): routed
+        /// segments reroute into it in bounded steps, and pending ones
+        /// restart when next routed, since their routed part sits in the
+        /// table being replaced. The generation marks both.
+        fn swapTableLocked(self: *VersionLocations, table: *RouteMap.Map) void {
+            std.debug.assert(self.route.old.capacity() == 0 and self.rerouting.first == null);
+            self.route.old = self.route.live;
+            self.route.live = table.*;
+            table.* = .empty;
+            self.route.live_removed = 0;
+            self.route.wanted = 0;
+            self.rerouting = self.routed;
+            self.routed = .{};
+            self.route.generation +%= 1;
+        }
+
+        /// Routes and unroutes everything queued, one bounded step per lock
+        /// hold, allocating any table the route asks for between holds.
+        /// For a caller holding no lock, after attaching or detaching.
+        fn settle(self: *VersionLocations, alloc: Allocator) void {
+            while (true) {
+                const wanted = wanted: {
+                    @import("antfly_platform").sync.lockYielding(&self.mutex);
+                    defer self.mutex.unlock();
+                    self.advanceLocked(alloc);
+                    if (self.route.wanted == 0 and self.pending.first == null and self.rerouting.first == null and self.retiring.first == null) return;
+                    break :wanted self.route.wanted;
+                };
+                if (wanted != 0) self.grow(alloc, wanted) catch return;
+            }
+        }
+
+        /// Allocates a route table of `capacity` outside the lock and swaps
+        /// it in if one is still wanted.
+        fn grow(self: *VersionLocations, alloc: Allocator, capacity: usize) !void {
+            var table: RouteMap.Map = .empty;
+            defer table.deinit(alloc);
+            try table.ensureTotalCapacity(alloc, std.math.cast(RouteMap.Map.Size, capacity) orelse return error.OutOfMemory);
+            @import("antfly_platform").sync.lockYielding(&self.mutex);
+            defer self.mutex.unlock();
+            if (self.route.wanted == 0 or self.route.old.capacity() != 0) return;
+            // Rerouting needs a slot for every route: grown since asking.
+            if (table.available < self.route.live.count()) return self.wantTableLocked();
+            self.swapTableLocked(&table);
+        }
+
+        /// Drops everything; lookups rebuild on demand.
+        fn resetLocked(self: *VersionLocations, alloc: Allocator) void {
+            self.destroyAll(alloc);
+            self.route.deinit(alloc);
+            self.segments.clearAndFree(alloc);
+            self.pending = .{};
+            self.pending_versions = 0;
+            self.routed = .{};
+            self.rerouting = .{};
+            self.retiring = .{};
+        }
+
+        fn clear(self: *VersionLocations, alloc: Allocator) void {
+            @import("antfly_platform").sync.lockYielding(&self.mutex);
+            defer self.mutex.unlock();
+            self.resetLocked(alloc);
+            self.parked.clearAndFree(alloc);
+        }
+
+        fn deinit(self: *VersionLocations, alloc: Allocator) void {
+            self.resetLocked(alloc);
+            self.segments.deinit(alloc);
+            self.parked.deinit(alloc);
+        }
+
+        fn destroyAll(self: *VersionLocations, alloc: Allocator) void {
+            var it = self.segments.valueIterator();
+            while (it.next()) |index| index.*.destroy(alloc);
+            while (self.retiring.popFirst()) |node| SegmentVersions.of(node).destroy(alloc);
+        }
+    };
+
+    /// Marks each of `versions` deleted in the loaded segment holding it.
+    /// Call only once the commit that made them dead is durable. A version
+    /// in no loaded segment (another process's, or already merged away) is
+    /// skipped: its segment derives the bit when loaded.
+    pub fn installDeadVersions(self: *PersistentIndex, versions: []const u64) void {
+        if (versions.len == 0) return;
+        var routing_queued = false;
+        defer if (routing_queued) self.settleVersionLocations();
+        self.installDeadVersionsOrError(versions, &routing_queued) catch |err| {
+            std.log.err("full-text dead versions could not be applied in memory err={s}", .{@errorName(err)});
+        };
+    }
+
+    fn installDeadVersionsOrError(self: *PersistentIndex, versions: []const u64, routing_queued: *bool) !void {
+        const locations = &self.version_locations;
+        const snap = self.writer.acquireSnapshot();
+        defer snap.release();
+        // Parked deaths outlive only the publications they wait for.
+        const pending = self.inline_segments_pending.load(.acquire) != 0;
+        var missed = std.ArrayListUnmanaged(u64).empty;
+        defer missed.deinit(self.alloc);
+        var unindexed = std.ArrayListUnmanaged(u64).empty;
+        defer unindexed.deinit(self.alloc);
+        {
+            @import("antfly_platform").sync.lockYielding(&locations.mutex);
+            defer locations.mutex.unlock();
+            locations.advanceLocked(self.alloc);
+            if (!pending and locations.parked.count() != 0) locations.parked.clearRetainingCapacity();
+            for (versions) |version| {
+                // A dead version keeps its route: marking it again changes
+                // nothing.
+                const found = (try locations.lookupLocked(snap, version, &.empty)) orelse {
+                    try missed.append(self.alloc, version);
+                    continue;
+                };
+                try self.writer.applyCommittedDeletes(found.seg_id, &.{found.local_id});
+            }
+            if (missed.items.len == 0) return;
+            for (snap.segments) |*segment| {
+                if (!locations.segments.contains(segment.id)) try unindexed.append(self.alloc, segment.id);
+            }
+        }
+        if (unindexed.items.len != 0) {
+            routing_queued.* = true;
+            try self.installMissingVersionColumns(snap, unindexed.items);
+        }
+        @import("antfly_platform").sync.lockYielding(&locations.mutex);
+        defer locations.mutex.unlock();
+        for (missed.items) |version| {
+            const found = (try locations.lookupLocked(snap, version, &.empty)) orelse {
+                if (pending) try locations.parked.put(self.alloc, version, {});
+                continue;
+            };
+            try self.writer.applyCommittedDeletes(found.seg_id, &.{found.local_id});
+        }
+    }
+
+    fn installMissingVersionColumns(self: *PersistentIndex, snap: *const index_mod.IndexSnapshot, ids: []const u64) !void {
+        var built = try self.buildVersionLocations(snap, ids);
+        defer {
+            for (built.items) |index| if (index) |owned| owned.destroy(self.alloc);
+            built.deinit(self.alloc);
+        }
+        @import("antfly_platform").sync.lockYielding(&self.version_locations.mutex);
+        defer self.version_locations.mutex.unlock();
+        try self.attachVersionLocationsLocked(snap, built.items);
+    }
+
+    /// Decodes each of `seg_ids` in `snap`, with the lookup a pending
+    /// segment answers through. Holds no lock: this is segment-sized work.
+    fn buildVersionLocations(self: *PersistentIndex, snap: *const index_mod.IndexSnapshot, seg_ids: []const u64) !std.ArrayListUnmanaged(?*VersionLocations.SegmentVersions) {
+        var built = std.ArrayListUnmanaged(?*VersionLocations.SegmentVersions).empty;
+        errdefer {
+            for (built.items) |index| if (index) |owned| owned.destroy(self.alloc);
+            built.deinit(self.alloc);
+        }
+        try built.ensureTotalCapacity(self.alloc, seg_ids.len);
+        for (seg_ids) |seg_id| {
+            const position = (try snap.segmentIndex(seg_id)) orelse continue;
+            built.appendAssumeCapacity(try VersionLocations.SegmentVersions.build(self.alloc, &snap.segments[position], true));
+        }
+        return built;
+    }
+
+    /// Detaches every segment the current snapshot no longer serves and
+    /// attaches each of `built` not attached since it was decoded, taking
+    /// it out of the list. O(segments): versions move in bounded steps.
+    fn attachVersionLocationsLocked(self: *PersistentIndex, source: *const index_mod.IndexSnapshot, built: []?*VersionLocations.SegmentVersions) !void {
+        const locations = &self.version_locations;
+        const current = self.writer.acquireSnapshot();
+        defer current.release();
+        var retired = std.ArrayListUnmanaged(u64).empty;
+        defer retired.deinit(self.alloc);
+        var indexed_it = locations.segments.keyIterator();
+        while (indexed_it.next()) |seg_id| if ((try current.segmentIndex(seg_id.*)) == null) try retired.append(self.alloc, seg_id.*);
+        for (retired.items) |seg_id| locations.detachLocked(self.alloc, seg_id);
+        for (built) |*slot| {
+            const index = slot.* orelse continue;
+            if (locations.segments.contains(index.seg_id)) continue;
+            const live = (try current.segmentIndex(index.seg_id)) orelse continue;
+            const captured = (try source.segmentIndex(index.seg_id)) orelse continue;
+            if (current.segments[live].physicalShared() != source.segments[captured].physicalShared()) continue;
+            try locations.attachLocked(self.alloc, index);
+            slot.* = null;
+        }
     }
 
     fn saveNextSegmentId(txn: *MainTxn, next_segment_id: u64) !void {
@@ -3597,8 +6017,11 @@ pub const PersistentIndex = struct {
         }};
         var writer_publication = try self.writer.prepareSegmentsManyData(&.{}, &replacement);
         defer writer_publication.abort();
-        try self.persistSegment(seg_id, segment_bytes, lsn);
+        var resolution = VersionResolution.init(self);
+        defer resolution.deinit();
+        try self.persistSegment(seg_id, segment_bytes, lsn, &resolution);
         writer_publication.publish();
+        resolution.install();
         segment_data = null;
         rollback_segment = false;
         try self.wal.truncate(lsn);
@@ -3738,6 +6161,18 @@ pub const PersistentIndex = struct {
     }
 };
 
+/// A merge input is still current: an active segment, or a level-0 record
+/// that is still there.
+fn inputSegmentActive(txn: *PersistentIndex.MainTxn, active_ids: []const u64, seg_id: u64) !bool {
+    if (!isL0SegmentId(seg_id)) return containsSegmentId(active_ids, seg_id);
+    const key = l0Key(seg_id);
+    _ = txn.get(.l0, &key) catch |err| switch (err) {
+        error.NotFound => return false,
+        else => return err,
+    };
+    return true;
+}
+
 fn loadActiveSegmentIdsFromTxn(txn: *PersistentIndex.MainTxn, alloc: Allocator) ![]u64 {
     return try loadSegmentIdsForMetaPrefix(txn, alloc, meta_active_segment_prefix);
 }
@@ -3765,6 +6200,273 @@ fn loadSegmentIdsForMetaPrefix(txn: *PersistentIndex.MainTxn, alloc: Allocator, 
     return try seg_ids.toOwnedSlice(alloc);
 }
 
+/// A document copy's version (docs/design/lite-performance/lite-full-text-storage.md):
+/// `sequence << 24 | position`, where `sequence` is the replay sequence of
+/// the write it indexes and `position` tells the write's copies apart. A doc
+/// map value with `delete_flag` set records a delete at that version.
+pub const DocVersion = struct {
+    pub const delete_flag: u64 = @as(u64, 1) << 63;
+    pub const position_bits = 24;
+    pub const max_position: u64 = (@as(u64, 1) << position_bits) - 1;
+    pub const max_sequence: u64 = (@as(u64, 1) << (63 - position_bits)) - 1;
+
+    pub fn sequenceOf(value: u64) u39 {
+        return @intCast(order(value) >> position_bits);
+    }
+
+    pub fn positionOf(value: u64) u24 {
+        return @truncate(value);
+    }
+
+    pub fn of(sequence: u64, position: u64) !u64 {
+        if (sequence == 0 or sequence > max_sequence or position > max_position) return error.InvalidDocVersion;
+        return (sequence << position_bits) | position;
+    }
+
+    /// The version a rebuild gives the `n`th document it indexes, reading
+    /// rows at replay sequence `cut`: older than every write after the cut,
+    /// unique across the whole rebuild.
+    pub fn ofRebuild(cut: u64, n: u64) !u64 {
+        const back = n >> position_bits;
+        const sequence = @max(cut, 1);
+        if (back >= sequence) return error.InvalidDocVersion;
+        return try of(sequence - back, n & max_position);
+    }
+
+    pub fn deletion(version: u64) u64 {
+        return version | delete_flag;
+    }
+
+    /// A delete with no write version of its own: whatever version is
+    /// current for the key when the delete commits.
+    pub const current_deletion: u64 = delete_flag;
+
+    pub fn isDeletion(value: u64) bool {
+        return value & delete_flag != 0;
+    }
+
+    /// Orders values by when their write happened.
+    pub fn order(value: u64) u64 {
+        return value & ~delete_flag;
+    }
+
+    pub fn coversReplayCopy(current: u64, copy: u64) bool {
+        const stored = order(current);
+        if (!isDeletion(current)) return sequenceOf(stored) >= sequenceOf(copy);
+        return stored >= copy;
+    }
+
+    pub fn encode(value: u64) [8]u8 {
+        var out: [8]u8 = undefined;
+        std.mem.writeInt(u64, &out, value, .big);
+        return out;
+    }
+
+    pub fn decode(bytes: []const u8) !u64 {
+        if (bytes.len != 8) return error.InvalidDocVersion;
+        return std.mem.readInt(u64, bytes[0..8], .big);
+    }
+};
+
+/// One copy published, or one delete, for `key` at `version` (a delete
+/// carries `DocVersion.deletion`).
+pub const VersionedChange = struct {
+    key: []const u8,
+    version: u64,
+};
+
+pub const dead_namespace = "dead";
+pub const l0_namespace = "l0";
+const l0_id_flag: u64 = @as(u64, 1) << 63;
+
+/// The writer-snapshot id of the level-0 segment whose first version is
+/// `first_version`: never a real segment id (those stay below 2^63).
+pub fn l0SegmentId(first_version: u64) u64 {
+    return l0_id_flag | first_version;
+}
+
+pub fn isL0SegmentId(seg_id: u64) bool {
+    return seg_id & l0_id_flag != 0;
+}
+
+pub fn l0Key(seg_id: u64) [8]u8 {
+    var key: [8]u8 = undefined;
+    std.mem.writeInt(u64, &key, seg_id & ~l0_id_flag, .big);
+    return key;
+}
+
+fn deadKey(high: u32) [4]u8 {
+    var key: [4]u8 = undefined;
+    std.mem.writeInt(u32, &key, high, .big);
+    return key;
+}
+
+/// Decides `changes` against each key's current version at `tip`, last
+/// writer wins by version, and appends the doc map and dead set mutations to
+/// `out` (memory from `a`). `extra_dead` are versions the caller already
+/// knows dead (a copied segment's tombstoned copies). The superseded current version, or a copy older
+/// than the current one (born dead), is added to the dead set and to
+/// `newly_dead`, for the caller to install once the commit is durable.
+/// Republishing a version that is already current changes nothing.
+pub fn resolveVersionsAlloc(
+    a: Allocator,
+    tip: native_catalog_backend.TipReader,
+    changes: []const VersionedChange,
+    extra_dead: []const u64,
+    out: *std.ArrayListUnmanaged(native_catalog_backend.Mutation),
+    newly_dead: *std.ArrayListUnmanaged(u64),
+) !void {
+    const docmap = native_catalog_backend.tip_namespace;
+    var current = std.StringArrayHashMapUnmanaged(u64).empty;
+    var dirty = std.StringArrayHashMapUnmanaged(void).empty;
+    const dead_start = newly_dead.items.len;
+    for (changes) |change| {
+        const existing: ?u64 = current.get(change.key) orelse if (try tip.get(a, docmap, change.key)) |bytes| try DocVersion.decode(bytes) else null;
+        // A delete of whatever is current (`DocVersion.current_deletion`):
+        // its marker takes the current version's place.
+        if (change.version == DocVersion.current_deletion) {
+            const value = existing orelse continue;
+            if (DocVersion.isDeletion(value)) continue;
+            try newly_dead.append(a, value);
+            try current.put(a, change.key, DocVersion.deletion(value));
+            try dirty.put(a, change.key, {});
+            continue;
+        }
+        if (existing) |value| {
+            if (value == change.version) continue;
+            if (DocVersion.order(change.version) <= DocVersion.order(value)) {
+                if (!DocVersion.isDeletion(change.version)) try newly_dead.append(a, change.version);
+                try current.put(a, change.key, value);
+                continue;
+            }
+            if (!DocVersion.isDeletion(value)) try newly_dead.append(a, value);
+        }
+        try current.put(a, change.key, change.version);
+        try dirty.put(a, change.key, {});
+    }
+    for (dirty.keys()) |key| {
+        const value = try a.dupe(u8, &DocVersion.encode(current.get(key).?));
+        try out.append(a, .{ .namespace = docmap, .key = key, .value = value });
+    }
+    try newly_dead.appendSlice(a, extra_dead);
+    try stageDeadVersionsAlloc(a, tip, newly_dead.items[dead_start..], .add, out);
+}
+
+/// Adds `versions` to, or removes them from, the dead set records at `tip`.
+pub fn stageDeadVersionsAlloc(
+    a: Allocator,
+    tip: native_catalog_backend.TipReader,
+    versions: []const u64,
+    op: enum { add, remove },
+    out: *std.ArrayListUnmanaged(native_catalog_backend.Mutation),
+) !void {
+    if (versions.len == 0) return;
+    const sorted = try a.dupe(u64, versions);
+    std.mem.sort(u64, sorted, {}, std.sort.asc(u64));
+    var i: usize = 0;
+    while (i < sorted.len) {
+        const high: u32 = @intCast(sorted[i] >> 32);
+        const key = try a.dupe(u8, &deadKey(high));
+        var bitmap = if (try tip.get(a, dead_namespace, key)) |bytes|
+            try roaring.RoaringBitmap.fromBytes(a, bytes)
+        else
+            roaring.RoaringBitmap.init(a);
+        while (i < sorted.len and sorted[i] >> 32 == high) : (i += 1) {
+            const low: u32 = @truncate(sorted[i]);
+            switch (op) {
+                .add => try bitmap.add(low),
+                .remove => try bitmap.remove(low),
+            }
+        }
+        if (bitmap.isEmpty()) {
+            try out.append(a, .{ .namespace = dead_namespace, .key = key, .is_delete = true });
+        } else {
+            try out.append(a, .{ .namespace = dead_namespace, .key = key, .value = try bitmap.toBytes(a) });
+        }
+    }
+}
+
+/// The dead set as committed in `txn`'s view, for deriving deletion bitmaps.
+pub const DeadVersions = struct {
+    alloc: Allocator,
+    sets: std.AutoHashMapUnmanaged(u32, roaring.RoaringBitmap) = .empty,
+
+    pub fn load(alloc: Allocator, txn: *PersistentIndex.MainTxn) !DeadVersions {
+        var self: DeadVersions = .{ .alloc = alloc };
+        errdefer self.deinit();
+        var cursor = txn.openCursor(.dead) catch |err| switch (err) {
+            error.NotFound => return self,
+            else => return err,
+        };
+        defer cursor.close();
+        var entry = try cursor.first();
+        while (entry) |item| : (entry = try cursor.next()) {
+            if (item.key.len != 4) return error.InvalidDeadVersions;
+            const high = std.mem.readInt(u32, item.key[0..4], .big);
+            var bitmap = try roaring.RoaringBitmap.fromBytes(alloc, item.value);
+            errdefer bitmap.deinit();
+            try self.sets.put(alloc, high, bitmap);
+        }
+        return self;
+    }
+
+    pub fn contains(self: *const DeadVersions, version: u64) bool {
+        const set = self.sets.getPtr(@intCast(version >> 32)) orelse return false;
+        return set.contains(@truncate(version));
+    }
+
+    pub fn deinit(self: *DeadVersions) void {
+        var it = self.sets.valueIterator();
+        while (it.next()) |bitmap| bitmap.deinit();
+        self.sets.deinit(self.alloc);
+        self.* = undefined;
+    }
+};
+
+/// A versioned segment's deletion bitmap: every copy whose version is dead,
+/// or that has none. Null when nothing in it is deleted.
+pub fn derivedDeletionBitmap(alloc: Allocator, reader: *const segment_mod.SegmentReader, dead: *const DeadVersions) !?roaring.RoaringBitmap {
+    var bitmap = roaring.RoaringBitmap.init(alloc);
+    errdefer bitmap.deinit();
+    const versions = (try reader.docVersionsAlloc(alloc)) orelse {
+        var local: u32 = 0;
+        while (local < reader.doc_count) : (local += 1) try bitmap.add(local);
+        return if (bitmap.isEmpty()) blk: {
+            bitmap.deinit();
+            break :blk null;
+        } else bitmap;
+    };
+    defer alloc.free(versions);
+    for (versions, 0..) |version, local| {
+        if (version == 0 or dead.contains(version)) try bitmap.add(@intCast(local));
+    }
+    if (bitmap.isEmpty()) {
+        bitmap.deinit();
+        return null;
+    }
+    return bitmap;
+}
+
+/// Each published copy of a segment: its stored key and version.
+pub fn segmentCopiesAlloc(a: Allocator, segment_bytes: []const u8) ![]VersionedChange {
+    var reader = try segment_mod.SegmentReader.init(a, segment_bytes);
+    defer reader.deinit();
+    return try readerCopiesAlloc(a, &reader);
+}
+
+pub fn readerCopiesAlloc(a: Allocator, reader: *const segment_mod.SegmentReader) ![]VersionedChange {
+    const versions = (try reader.docVersionsAlloc(a)) orelse return error.MissingDocVersion;
+    var copies = try a.alloc(VersionedChange, versions.len);
+    var count: usize = 0;
+    for (versions, 0..) |version, local| {
+        if (version == 0) return error.MissingDocVersion;
+        const key = (try reader.storedIdAlloc(a, @intCast(local))) orelse return error.MissingDocVersion;
+        copies[count] = .{ .key = key, .version = version };
+        count += 1;
+    }
+    return copies[0..count];
+}
+
 fn segmentRangeMetaKey(seg_id: u64) [meta_segment_range_prefix.len + 8]u8 {
     var key: [meta_segment_range_prefix.len + 8]u8 = undefined;
     @memcpy(key[0..meta_segment_range_prefix.len], meta_segment_range_prefix);
@@ -3772,7 +6474,7 @@ fn segmentRangeMetaKey(seg_id: u64) [meta_segment_range_prefix.len + 8]u8 {
     return key;
 }
 
-fn activeSegmentMetaKey(seg_id: u64) [meta_active_segment_prefix.len + 8]u8 {
+pub fn activeSegmentMetaKey(seg_id: u64) [meta_active_segment_prefix.len + 8]u8 {
     var key: [meta_active_segment_prefix.len + 8]u8 = undefined;
     @memcpy(key[0..meta_active_segment_prefix.len], meta_active_segment_prefix);
     key[meta_active_segment_prefix.len..][0..8].* = std.mem.toBytes(std.mem.nativeToBig(u64, seg_id));
@@ -3941,10 +6643,26 @@ fn fileSizeFromFd(fd: std.posix.fd_t) !usize {
 
 const scorer_mod = @import("../search/scorer.zig");
 
+/// Test writes take increasing replay sequences: a segment built later is a
+/// newer write of its keys.
+var test_write_sequence: u64 = 0;
+
+fn nextTestWriteSequence() u64 {
+    test_write_sequence += 1;
+    return test_write_sequence;
+}
+
 fn buildSimpleSegment(alloc: Allocator, doc_id: []const u8, term: []const u8) ![]u8 {
+    return buildVersionedSegment(alloc, &.{.{ .doc_id = doc_id, .term = term, .version = try DocVersion.of(nextTestWriteSequence(), 0) }});
+}
+
+const TestDoc = struct { doc_id: []const u8, term: []const u8, version: u64 = 0 };
+
+/// Copies at given versions (a merge output carries its inputs' versions).
+fn buildVersionedSegment(alloc: Allocator, docs: []const TestDoc) ![]u8 {
     var inv_builder = inverted_mod.InvertedIndexBuilder.init(alloc, .{});
     defer inv_builder.deinit();
-    try inv_builder.addDocument(0, &.{.{ .term = term, .freq = 1, .norm = 10 }});
+    for (docs, 0..) |doc, i| try inv_builder.addDocument(@intCast(i), &.{.{ .term = doc.term, .freq = 1, .norm = 10 }});
     const inv_data = try inv_builder.build();
     defer alloc.free(inv_data);
 
@@ -3952,8 +6670,13 @@ fn buildSimpleSegment(alloc: Allocator, doc_id: []const u8, term: []const u8) ![
     defer seg_writer.deinit();
     const field_idx = try seg_writer.addField("body");
     try seg_writer.addSection(field_idx, .inverted_text, inv_data);
-    try seg_writer.addStoredDoc(doc_id, "{}");
-
+    const versions = try alloc.alloc(u64, docs.len);
+    defer alloc.free(versions);
+    for (docs, 0..) |doc, i| {
+        try seg_writer.addStoredDoc(doc.doc_id, "{}");
+        versions[i] = doc.version;
+    }
+    try seg_writer.addDocVersions(versions);
     return seg_writer.build();
 }
 
@@ -3967,23 +6690,13 @@ test "tracked empty deletion returns before touching index storage" {
     try std.testing.expectEqual(@as(usize, 0), delete_infos.len);
 }
 
+/// One new write of every doc (later docs newer).
 fn buildMultiDocSegment(alloc: Allocator, docs: []const struct { doc_id: []const u8, term: []const u8 }) ![]u8 {
-    var inv_builder = inverted_mod.InvertedIndexBuilder.init(alloc, .{});
-    defer inv_builder.deinit();
-    for (docs, 0..) |doc, i| {
-        try inv_builder.addDocument(@intCast(i), &.{.{ .term = doc.term, .freq = 1, .norm = 10 }});
-    }
-    const inv_data = try inv_builder.build();
-    defer alloc.free(inv_data);
-
-    var seg_writer = segment_mod.SegmentWriter.init(alloc);
-    defer seg_writer.deinit();
-    const field_idx = try seg_writer.addField("body");
-    try seg_writer.addSection(field_idx, .inverted_text, inv_data);
-    for (docs) |doc| {
-        try seg_writer.addStoredDoc(doc.doc_id, "{}");
-    }
-    return seg_writer.build();
+    const sequence = nextTestWriteSequence();
+    const versioned = try alloc.alloc(TestDoc, docs.len);
+    defer alloc.free(versioned);
+    for (docs, 0..) |doc, i| versioned[i] = .{ .doc_id = doc.doc_id, .term = doc.term, .version = try DocVersion.of(sequence, i) };
+    return buildVersionedSegment(alloc, versioned);
 }
 
 fn buildHighFrequencyKeywordSegmentRange(alloc: Allocator, start: usize, count: usize) ![]u8 {
@@ -4761,50 +7474,1035 @@ test "persistent merge replacement carries deletion bitmap across reopen" {
     }
 }
 
-test "persistent index open prunes stale active segment references" {
+/// An in-memory native catalog for tests: one scope, shared by every index
+/// opened on it, so a second index acts as another process.
+pub const InlinePublicationTestSink = struct {
+    entries: std.ArrayListUnmanaged(native_catalog_backend.Entry) = .empty,
+    allocator: Allocator,
+
+    full_loads: usize = 0,
+    /// A change history, like Lite's redo log: each record a commit
+    /// changed, with its sequence and the handle that wrote it (0: another
+    /// process). Kept only once a `Feed` sink is taken.
+    changes: std.ArrayListUnmanaged(struct { sequence: u64, origin: u32, namespace: ?[]u8, key: []u8 }) = .empty,
+    sequence: u64 = 0,
+    reclaimed_through: u64 = 0,
+    writing_origin: u32 = 0,
+    feeds: bool = false,
+
+    /// One writer's handle on a sink with a change history.
+    pub const Feed = struct {
+        sink: *InlinePublicationTestSink,
+        origin: u32,
+
+        pub fn catalogSink(self: *Feed) NativeCatalogSink {
+            self.sink.feeds = true;
+            return .{
+                .ptr = self,
+                .submit = feedSubmit,
+                .loadAllAlloc = feedLoadAll,
+                .loadOneAlloc = feedLoadOne,
+                .loadTipAlloc = feedLoadTip,
+                .resolves = true,
+                .committedSequence = feedCommitted,
+                .changesSince = feedChanges,
+            };
+        }
+
+        fn of(ptr: *anyopaque) *InlinePublicationTestSink {
+            const self: *Feed = @ptrCast(@alignCast(ptr));
+            return self.sink;
+        }
+
+        fn feedSubmit(ptr: *anyopaque, scope: []const u8, mutations: []const native_catalog_backend.Mutation, durable: bool) anyerror!void {
+            const self: *Feed = @ptrCast(@alignCast(ptr));
+            self.sink.writing_origin = self.origin;
+            defer self.sink.writing_origin = 0;
+            try resolvingSubmit(self.sink, scope, mutations, durable);
+        }
+
+        fn feedLoadAll(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]native_catalog_backend.Entry {
+            return loadAllAlloc(of(ptr), allocator, scope);
+        }
+
+        fn feedLoadOne(ptr: *anyopaque, allocator: Allocator, scope: []const u8, namespace: ?[]const u8, key: []const u8) anyerror!?[]u8 {
+            return loadOneAlloc(of(ptr), allocator, scope, namespace, key);
+        }
+
+        fn feedLoadTip(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]native_catalog_backend.Entry {
+            return loadTipAlloc(of(ptr), allocator, scope);
+        }
+
+        fn feedCommitted(ptr: *anyopaque) u64 {
+            return of(ptr).sequence;
+        }
+
+        /// Values are read as the keys are listed: one cut, as in Lite.
+        fn feedChanges(ptr: *anyopaque, allocator: Allocator, scope: []const u8, since: u64) anyerror!?native_catalog_backend.Changes {
+            const self: *Feed = @ptrCast(@alignCast(ptr));
+            const feed = self.sink;
+            if (feed.reclaimed_through > since) return null;
+            var out = std.ArrayListUnmanaged(native_catalog_backend.Mutation).empty;
+            for (feed.changes.items) |change| {
+                if (change.sequence <= since or change.origin == self.origin) continue;
+                const seen = for (out.items) |listed| {
+                    if (std.mem.eql(u8, listed.key, change.key) and std.meta.eql(listed.namespace == null, change.namespace == null) and
+                        (change.namespace == null or std.mem.eql(u8, listed.namespace.?, change.namespace.?))) break true;
+                } else false;
+                if (seen) continue;
+                const value = try loadOneAlloc(feed, allocator, scope, change.namespace, change.key);
+                try out.append(allocator, .{ .namespace = change.namespace, .key = change.key, .value = value orelse "", .is_delete = value == null });
+            }
+            return .{ .through = feed.sequence, .mutations = try out.toOwnedSlice(allocator) };
+        }
+    };
+
+    fn findIndex(self: *@This(), namespace: ?[]const u8, key: []const u8) ?usize {
+        for (self.entries.items, 0..) |e, i| {
+            const ns_match = (e.namespace == null and namespace == null) or
+                (e.namespace != null and namespace != null and std.mem.eql(u8, e.namespace.?, namespace.?));
+            if (ns_match and std.mem.eql(u8, e.key, key)) return i;
+        }
+        return null;
+    }
+
+    fn submit(ptr: *anyopaque, scope: []const u8, mutations: []const native_catalog_backend.Mutation, durable: bool) anyerror!void {
+        _ = scope;
+        _ = durable;
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        if (self.feeds and mutations.len != 0) {
+            self.sequence += 1;
+            for (mutations) |m| try self.changes.append(self.allocator, .{
+                .sequence = self.sequence,
+                .origin = self.writing_origin,
+                .namespace = if (m.namespace) |n| try self.allocator.dupe(u8, n) else null,
+                .key = try self.allocator.dupe(u8, m.key),
+            });
+        }
+        for (mutations) |m| {
+            if (m.is_delete) {
+                if (self.findIndex(m.namespace, m.key)) |i| {
+                    const removed = self.entries.swapRemove(i);
+                    if (removed.namespace) |n| self.allocator.free(n);
+                    self.allocator.free(removed.key);
+                    self.allocator.free(removed.value);
+                }
+                continue;
+            }
+            if (self.findIndex(m.namespace, m.key)) |i| {
+                self.allocator.free(self.entries.items[i].value);
+                self.entries.items[i].value = try self.allocator.dupe(u8, m.value);
+                continue;
+            }
+            try self.entries.append(self.allocator, .{
+                .namespace = if (m.namespace) |n| try self.allocator.dupe(u8, n) else null,
+                .key = try self.allocator.dupe(u8, m.key),
+                .value = try self.allocator.dupe(u8, m.value),
+            });
+        }
+    }
+
+    /// Caller-owned copies, as the `Sink.loadAllAlloc` contract says.
+    fn loadAllAlloc(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]native_catalog_backend.Entry {
+        _ = scope;
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.full_loads += 1;
+        const out = try allocator.alloc(native_catalog_backend.Entry, self.entries.items.len);
+        for (self.entries.items, out) |e, *copy| copy.* = .{
+            .namespace = if (e.namespace) |n| try allocator.dupe(u8, n) else null,
+            .key = try allocator.dupe(u8, e.key),
+            .value = try allocator.dupe(u8, e.value),
+        };
+        return out;
+    }
+
+    fn sink(self: *@This()) NativeCatalogSink {
+        return .{ .ptr = self, .submit = submit, .loadAllAlloc = loadAllAlloc };
+    }
+
+    /// Like Lite's sink: the doc map is read from the "file" (these entries),
+    /// never mirrored.
+    fn tipSink(self: *@This()) NativeCatalogSink {
+        return .{ .ptr = self, .submit = submit, .loadAllAlloc = loadAllAlloc, .loadOneAlloc = loadOneAlloc, .loadTipAlloc = loadTipAlloc };
+    }
+
+    fn loadOneAlloc(ptr: *anyopaque, allocator: Allocator, scope: []const u8, namespace: ?[]const u8, key: []const u8) anyerror!?[]u8 {
+        _ = scope;
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const i = self.findIndex(namespace, key) orelse return null;
+        return try allocator.dupe(u8, self.entries.items[i].value);
+    }
+
+    /// Like Lite's sink, and resolves each commit's resolvers against these
+    /// entries (the "file") as it applies them.
+    pub fn resolvingSink(self: *@This()) NativeCatalogSink {
+        return .{ .ptr = self, .submit = resolvingSubmit, .loadAllAlloc = loadAllAlloc, .loadOneAlloc = loadOneAlloc, .loadTipAlloc = loadTipAlloc, .resolves = true };
+    }
+
+    fn resolvingSubmit(ptr: *anyopaque, scope: []const u8, mutations: []const native_catalog_backend.Mutation, durable: bool) anyerror!void {
+        for (mutations) |m| {
+            if (native_catalog_backend.isResolution(m.namespace)) {
+                const resolver = try native_catalog_backend.resolverOf(m);
+                try resolver.run(.{ .ptr = ptr, .getFn = tipGet });
+                try submit(ptr, scope, resolver.outputs.items, durable);
+                continue;
+            }
+            try submit(ptr, scope, &.{m}, durable);
+        }
+    }
+
+    fn tipGet(ptr: *anyopaque, allocator: Allocator, namespace: ?[]const u8, key: []const u8) anyerror!?[]u8 {
+        return loadOneAlloc(ptr, allocator, "", namespace, key);
+    }
+
+    /// A commit by another process, straight to the "file".
+    pub fn foreignPut(self: *@This(), namespace: []const u8, key: []const u8, value: []const u8) !void {
+        try submit(self, "", &.{.{ .namespace = namespace, .key = key, .value = value }}, true);
+    }
+
+    fn foreignDelete(self: *@This(), namespace: []const u8, key: []const u8) !void {
+        try submit(self, "", &.{.{ .namespace = namespace, .key = key, .is_delete = true }}, true);
+    }
+
+    fn segmentCounter(self: *@This()) !u64 {
+        const i = self.findIndex("meta", meta_next_seg_id) orelse return 0;
+        return try PersistentIndex.decodeNextSegmentId(self.entries.items[i].value);
+    }
+
+    fn docVersion(self: *@This(), key: []const u8) !?u64 {
+        const i = self.findIndex(native_catalog_backend.tip_namespace, key) orelse return null;
+        return try DocVersion.decode(self.entries.items[i].value);
+    }
+
+    fn isDead(self: *@This(), version: u64) !bool {
+        const key = deadKey(@intCast(version >> 32));
+        const i = self.findIndex(dead_namespace, &key) orelse return false;
+        var bitmap = try roaring.RoaringBitmap.fromBytes(self.allocator, self.entries.items[i].value);
+        defer bitmap.deinit();
+        return bitmap.contains(@truncate(version));
+    }
+
+    fn loadTipAlloc(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]native_catalog_backend.Entry {
+        _ = scope;
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var out = std.ArrayListUnmanaged(native_catalog_backend.Entry).empty;
+        errdefer out.deinit(allocator);
+        for (self.entries.items) |e| {
+            const ns = e.namespace orelse continue;
+            if (!std.mem.eql(u8, ns, native_catalog_backend.tip_namespace)) continue;
+            try out.append(allocator, .{ .namespace = try allocator.dupe(u8, ns), .key = try allocator.dupe(u8, e.key), .value = try allocator.dupe(u8, e.value) });
+        }
+        return try out.toOwnedSlice(allocator);
+    }
+
+    pub fn deinit(self: *@This(), allocator: Allocator) void {
+        for (self.entries.items) |e| {
+            if (e.namespace) |n| allocator.free(n);
+            allocator.free(e.key);
+            allocator.free(e.value);
+        }
+        self.entries.deinit(allocator);
+        for (self.changes.items) |change| {
+            if (change.namespace) |n| allocator.free(n);
+            allocator.free(change.key);
+        }
+        self.changes.deinit(allocator);
+    }
+};
+
+fn openVersionedTestIndex(alloc: Allocator, test_sink: *InlinePublicationTestSink, path: anytype) !PersistentIndex {
+    const pi = try PersistentIndex.open(alloc, .{
+        .path = path,
+        .main_backend = .native_catalog,
+        .main_native_catalog_sink = test_sink.resolvingSink(),
+    });
+    try std.testing.expect(pi.versioned);
+    return pi;
+}
+
+// The doc map follows each key's current version through publication,
+// overwrite and delete; merges move no version, so they leave it alone.
+test "persistent index doc map names each key's current version" {
     const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    const v1 = (try test_sink.docVersion("doc:a")).?;
+
+    // An overwrite: the new copy is current, the old one dead.
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try pi.indexSegment(second);
+    const v2 = (try test_sink.docVersion("doc:a")).?;
+    try std.testing.expect(v2 > v1);
+    try std.testing.expect(try test_sink.isDead(v1));
+    try std.testing.expect(!try test_sink.isDead(v2));
+
+    const other = try buildSimpleSegment(alloc, "doc:b", "gamma");
+    defer alloc.free(other);
+    try pi.indexSegment(other);
+    const vb = (try test_sink.docVersion("doc:b")).?;
+
+    // A late copy older than the current version is born dead.
+    const late = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:b", .term = "stale", .version = vb - 1 }});
+    defer alloc.free(late);
+    try pi.indexSegment(late);
+    try std.testing.expectEqual(vb, (try test_sink.docVersion("doc:b")).?);
+    try std.testing.expect(try test_sink.isDead(vb - 1));
+
+    // A delete leaves a marker at its version and kills the current copy.
+    const delete_version = try DocVersion.of(nextTestWriteSequence(), 0);
+    try pi.deleteVersioned(&.{"doc:b"}, &.{delete_version});
+    try std.testing.expectEqual(DocVersion.deletion(delete_version), (try test_sink.docVersion("doc:b")).?);
+    try std.testing.expect(try test_sink.isDead(vb));
+
+    // Queries see exactly the current copies.
+    const snap = pi.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+
+    // The doc map stays out of the in-memory mirror.
+    var txn = try pi.beginReadMainTxn();
+    defer txn.abort();
+    var cursor = try txn.openCursor(.docmap);
+    defer cursor.close();
+    try std.testing.expect((try cursor.first()) == null);
+}
+
+// A replay of a record some process already applied must not publish a
+// second copy of a published version: a merge that drops one copy prunes the
+// version from the dead set, and the other copy is live again. The replay
+// path skips every copy whose version the tip already covers.
+test "persistent index reports versions the tip already covers" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try pi.indexSegment(second);
+    const v2 = (try test_sink.docVersion("doc:a")).?;
+
+    var versions: [2]?u64 = undefined;
+    try pi.loadVersionsAtTip(alloc, &.{ "doc:a", "doc:never" }, &versions);
+    try std.testing.expectEqual(@as(?u64, v2), versions[0]);
+    try std.testing.expectEqual(@as(?u64, null), versions[1]);
+
+    const delete_version = try DocVersion.of(nextTestWriteSequence(), 0);
+    try pi.deleteVersioned(&.{"doc:a"}, &.{delete_version});
+    try pi.loadVersionsAtTip(alloc, &.{ "doc:a", "doc:never" }, &versions);
+    try std.testing.expectEqual(DocVersion.order(delete_version), DocVersion.order(versions[0].?));
+    try std.testing.expectEqual(@as(?u64, null), versions[1]);
+}
+
+// A merge decides nothing per document: a write another process commits
+// after the merge read its inputs is kept (its old copy dead in the output,
+// through the dead set) instead of the merge being refused or resurrecting
+// the old version. The other process's counter is never lowered, and the
+// versions the merge dropped leave the dead set.
+test "persistent index merge keeps another process's rewrite and prunes what it dropped" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+    try std.testing.expect(pi.resolvesAtTip());
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    const second = try buildSimpleSegment(alloc, "doc:b", "beta");
+    defer alloc.free(second);
+    try pi.indexSegment(second);
+    const third = try buildSimpleSegment(alloc, "doc:c", "gamma");
+    defer alloc.free(third);
+    try pi.indexSegment(third);
+    const va = (try test_sink.docVersion("doc:a")).?;
+    const vb = (try test_sink.docVersion("doc:b")).?;
+    const vc = (try test_sink.docVersion("doc:c")).?;
+    // doc:c is deleted before the merge reads its inputs: the merge drops it.
+    try pi.deleteVersioned(&.{"doc:c"}, &.{try DocVersion.of(nextTestWriteSequence(), 0)});
+    try std.testing.expect(try test_sink.isDead(vc));
+
+    var ids = std.ArrayListUnmanaged(u64).empty;
+    defer ids.deinit(alloc);
+    {
+        const snap = pi.writer.acquireSnapshot();
+        defer snap.release();
+        for (snap.segments) |segment| try ids.append(alloc, segment.id);
+    }
+
+    // Another process rewrites doc:a (killing its version) and advances the
+    // counter; this process's memory knows neither.
+    const foreign = try DocVersion.of(nextTestWriteSequence(), 0);
+    try test_sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(foreign));
+    {
+        var key = deadKey(@intCast(va >> 32));
+        var bitmap = if (test_sink.findIndex(dead_namespace, &key)) |i| try roaring.RoaringBitmap.fromBytes(alloc, test_sink.entries.items[i].value) else roaring.RoaringBitmap.init(alloc);
+        defer bitmap.deinit();
+        try bitmap.add(@truncate(va));
+        const bytes = try bitmap.toBytes(alloc);
+        defer alloc.free(bytes);
+        try test_sink.foreignPut(dead_namespace, &key, bytes);
+    }
+    try test_sink.foreignPut("meta", meta_next_seg_id, &PersistentIndex.nextSegmentIdValue(901, 0));
+
+    const merged = try alloc.alloc([]u8, 1);
+    merged[0] = try buildVersionedSegment(alloc, &.{
+        .{ .doc_id = "doc:a", .term = "alpha", .version = va },
+        .{ .doc_id = "doc:b", .term = "beta", .version = vb },
+    });
+    try std.testing.expect(try pi.replaceSegmentsIfActiveManyOwnedWithDeletes(ids.items, merged, null));
+
+    // The doc map is untouched; the counter is not lowered.
+    try std.testing.expectEqual(foreign, (try test_sink.docVersion("doc:a")).?);
+    try std.testing.expectEqual(vb, (try test_sink.docVersion("doc:b")).?);
+    try std.testing.expect(try test_sink.segmentCounter() >= 901);
+    // doc:c's version left the dead set with the input that held it.
+    try std.testing.expect(!try test_sink.isDead(vc));
+    try std.testing.expect(try test_sink.isDead(va));
+
+    // The merged copy of doc:a is dead in memory too.
+    const snap = pi.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+    // A new id: from the block this process reserved at the tip, or above.
+    try std.testing.expect(std.mem.indexOfScalar(u64, ids.items, snap.segments[0].id) == null);
+    try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+}
+
+// An input another process already merged away refuses the merge at the tip.
+test "persistent index merge is refused when an input is no longer active at the tip" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    const second = try buildSimpleSegment(alloc, "doc:b", "beta");
+    defer alloc.free(second);
+    try pi.indexSegment(second);
+    const va = (try test_sink.docVersion("doc:a")).?;
+    const vb = (try test_sink.docVersion("doc:b")).?;
+    var ids: [2]u64 = undefined;
+    {
+        const snap = pi.writer.acquireSnapshot();
+        defer snap.release();
+        for (snap.segments, 0..) |segment, i| ids[i] = segment.id;
+    }
+    const marker = activeSegmentMetaKey(ids[0]);
+    try test_sink.foreignDelete("meta", &marker);
+
+    const merged = try alloc.alloc([]u8, 1);
+    merged[0] = try buildVersionedSegment(alloc, &.{
+        .{ .doc_id = "doc:a", .term = "alpha", .version = va },
+        .{ .doc_id = "doc:b", .term = "beta", .version = vb },
+    });
+    try std.testing.expectError(error.IndexScopeChanged, pi.replaceSegmentsIfActiveManyOwnedWithDeletes(&ids, merged, null));
+    try std.testing.expectEqual(va, (try test_sink.docVersion("doc:a")).?);
+    try std.testing.expectEqual(vb, (try test_sink.docVersion("doc:b")).?);
+}
+
+// Background counter writes raise the counter at the tip, never lower it.
+test "persistent index never lowers a segment counter another process advanced" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try pi.indexSegment(first);
+    var seg_id: u64 = 0;
+    {
+        const snap = pi.writer.acquireSnapshot();
+        defer snap.release();
+        seg_id = snap.segments[0].id;
+    }
+    try test_sink.foreignPut("meta", meta_next_seg_id, &PersistentIndex.nextSegmentIdValue(5000, 0));
+    try pi.removeSegments(&.{seg_id});
+    try std.testing.expectEqual(@as(u64, 5000), try test_sink.segmentCounter());
+}
+
+// An index from before versions is flagged for its owner to rebuild; once
+// reset, it is versioned and holds no version history.
+test "persistent index from an older format is rebuilt into the versioned format" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    {
+        var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+        defer pi.close();
+        const seg = try buildSimpleSegment(alloc, "doc:a", "alpha");
+        defer alloc.free(seg);
+        try pi.indexSegment(seg);
+    }
+    // Rewind the format marker, as an index written before versions has.
+    try test_sink.foreignDelete("meta", meta_text_storage_format);
+    var pi = try PersistentIndex.open(alloc, .{
+        .path = path,
+        .main_backend = .native_catalog,
+        .main_native_catalog_sink = test_sink.resolvingSink(),
+    });
+    defer pi.close();
+    try std.testing.expect(!pi.versioned and pi.needs_version_rebuild);
+    try pi.resetAllForRebuild();
+    try std.testing.expect(pi.versioned and !pi.needs_version_rebuild);
+    try std.testing.expect((try test_sink.docVersion("doc:a")) == null);
+    const snap = pi.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 0), snap.segments.len);
+}
+
+// A merge folds level-0 records like segments: it checks each at the tip,
+// deletes it, and publishes a real segment carrying the same versions.
+test "persistent index merge folds level-0 records into a segment" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer pi.close();
+
+    const level0 = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    var publication = try pi.prepareInlineSegmentPublication(level0);
+    const l0_id = publication.seg_id;
+    const va = publication.copies[0].version;
+    try test_sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(va));
+    const mutations = publication.mutations();
+    try InlinePublicationTestSink.submit(&test_sink, "", &mutations, true);
+    try pi.installInlineSegmentPublication(&publication, null);
+    const other = try buildSimpleSegment(alloc, "doc:b", "beta");
+    defer alloc.free(other);
+    try pi.indexSegment(other);
+    const vb = (try test_sink.docVersion("doc:b")).?;
+    var ids = std.ArrayListUnmanaged(u64).empty;
+    defer ids.deinit(alloc);
+    {
+        const snap = pi.writer.acquireSnapshot();
+        defer snap.release();
+        for (snap.segments) |segment| try ids.append(alloc, segment.id);
+    }
+    try std.testing.expect(std.mem.indexOfScalar(u64, ids.items, l0_id) != null);
+
+    const merged = try alloc.alloc([]u8, 1);
+    merged[0] = try buildVersionedSegment(alloc, &.{
+        .{ .doc_id = "doc:a", .term = "alpha", .version = va },
+        .{ .doc_id = "doc:b", .term = "beta", .version = vb },
+    });
+    try std.testing.expect(try pi.replaceSegmentsIfActiveManyOwnedWithDeletes(ids.items, merged, null));
+    const key = l0Key(l0_id);
+    try std.testing.expect(test_sink.findIndex(l0_namespace, &key) == null);
+    const snap = pi.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+    try std.testing.expect(!isL0SegmentId(snap.segments[0].id));
+    try std.testing.expectEqual(@as(u32, 2), snap.liveDocCount());
+}
+
+test "persistent index publishes an inline write as a level-0 record and reloads it" {
+    // An inline write's segment is one level-0 record keyed by its first
+    // version: no segment id, range or active marker. Install adds it to the
+    // writer snapshot; a reopen loads it from the file.
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
     var path_buf: [256]u8 = undefined;
     const path = persistTmpPath(&path_buf);
     defer cleanupPersistDir(path);
 
+    const seg = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    var seg_id: u64 = 0;
     {
-        var pi = try PersistentIndex.open(alloc, .{ .path = path });
+        var pi = try openVersionedTestIndex(alloc, &test_sink, path);
         defer pi.close();
-
-        const seg = try buildSimpleSegment(alloc, "doc:a", "alpha");
-        defer alloc.free(seg);
-        try pi.indexSegment(seg);
-
-        var txn = try pi.beginWriteMainTxn();
-        errdefer txn.abort();
-
-        const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 1)));
-        txn.delete(.segments, &seg_key) catch |err| switch (err) {
-            error.NotFound => {},
-            else => return err,
-        };
-        try pi.deleteSegmentRange(&txn, 1);
-        try txn.commit();
-        pi.deleteSegmentFile(1);
-    }
-
-    {
-        var pi = try PersistentIndex.open(alloc, .{ .path = path });
-        defer pi.close();
-
-        const ranges = try pi.activeSegmentRanges(alloc);
-        defer {
-            for (ranges) |*range| range.deinit(alloc);
-            alloc.free(ranges);
+        var publication = try pi.prepareInlineSegmentPublication(seg);
+        seg_id = publication.seg_id;
+        try std.testing.expect(isL0SegmentId(seg_id));
+        {
+            const snap = pi.writer.acquireSnapshot();
+            defer snap.release();
+            try std.testing.expectEqual(@as(usize, 0), snap.segments.len);
         }
-        try std.testing.expectEqual(@as(usize, 0), ranges.len);
-
+        try test_sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(publication.copies[0].version));
+        // Stands in for the write's own native transaction committing it.
+        const mutations = publication.mutations();
+        try InlinePublicationTestSink.submit(&test_sink, "", &mutations, true);
+        switch (pi.main_store_owner) {
+            .native_catalog => |backend| try backend.applyExternallyCommittedMutations(&mutations),
+            else => return error.TestUnexpectedResult,
+        }
+        try pi.installInlineSegmentPublication(&publication, null);
+        const snap = pi.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+        try std.testing.expectEqual(seg_id, snap.segments[0].id);
         var txn = try pi.beginReadMainTxn();
         defer txn.abort();
         const active_ids = try pi.loadActiveSegmentIds(&txn, alloc);
         defer alloc.free(active_ids);
         try std.testing.expectEqual(@as(usize, 0), active_ids.len);
     }
+    var reopened = try openVersionedTestIndex(alloc, &test_sink, path);
+    defer reopened.close();
+    const snap = reopened.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+    try std.testing.expectEqual(seg_id, snap.segments[0].id);
+    try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+    // A level-0 id never advances the segment counter.
+    try std.testing.expect(!isL0SegmentId(reopened.writer.next_segment_id));
+    // Reopening leaves version routing cold. Prepare the first overwrite
+    // outside publication, then install its death using the prepared route.
+    var death = PersistentIndex.VersionResolution.init(&reopened);
+    defer death.deinit();
+    try death.newly_dead.append(death.result_arena.allocator(), (try test_sink.docVersion("doc:a")).?);
+    try std.testing.expect(try death.needsVersionColumns());
+    try death.prepareVersionColumns();
+    try std.testing.expect(!try death.needsVersionColumns());
+    try death.installChecked();
+    try std.testing.expect(!death.routing_queued);
+    try std.testing.expectEqual(@as(u32, 0), snap.liveDocCount());
+}
+
+test "persistent index masks a late level-0 install and clears it on rebuild" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+
+    {
+        var pi = try openVersionedTestIndex(alloc, &sink, path);
+        defer pi.close();
+        const bytes = try buildSimpleSegment(alloc, "doc:a", "old");
+        var publication = pi.prepareInlineSegmentPublication(bytes) catch |err| {
+            alloc.free(bytes);
+            return err;
+        };
+        const version = publication.copies[0].version;
+        const mutations = publication.mutations();
+        try InlinePublicationTestSink.submit(&sink, "", &mutations, true);
+        try pi.applyExternallyCommittedMutationsIfNativeCatalog(&mutations);
+        try sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(DocVersion.deletion(version)));
+
+        pi.installDeadVersions(&.{version});
+        try pi.installInlineSegmentPublication(&publication, null);
+        {
+            const snapshot = pi.writer.acquireSnapshot();
+            defer snapshot.release();
+            try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
+            try std.testing.expectEqual(@as(u32, 0), snapshot.liveDocCount());
+        }
+        try pi.resetAllForRebuild();
+    }
+    var reopened = try openVersionedTestIndex(alloc, &sink, path);
+    defer reopened.close();
+    const snapshot = reopened.writer.acquireSnapshot();
+    defer snapshot.release();
+    try std.testing.expectEqual(@as(usize, 0), snapshot.segments.len);
+}
+
+// A bulk install's deletion bitmap: a copy is masked when it died at its own
+// commit (born behind a newer copy) or a later install parked its death, and
+// a parked death is consumed. One death set per install (not a scan of the
+// commit's deaths per copy) keeps a batch of overwrites linear.
+test "persistent index inline deletion bitmap masks commit-time and parked deaths in a bulk install" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &sink, path);
+    defer pi.close();
+
+    const count = 512;
+    var copies: [count]VersionedChange = undefined;
+    for (&copies, 0..) |*copy, i| copy.* = .{ .key = "doc", .version = try DocVersion.of(@intCast(i + 1), 0) };
+    var resolution = PersistentIndex.VersionResolution.init(&pi);
+    defer resolution.deinit();
+    const ra = resolution.result_arena.allocator();
+    // Every third copy died at its commit (resolver deaths and supplied
+    // ones), every fifth was killed first by a later install.
+    for (copies, 0..) |copy, i| {
+        if (i % 3 == 0) try (if (i % 2 == 0) &resolution.newly_dead else &resolution.extra_dead).append(ra, copy.version);
+    }
+    // A death of a version outside this install stays parked.
+    const foreign = try DocVersion.of(count + 10, 0);
+    {
+        const locations = &pi.version_locations;
+        @import("antfly_platform").sync.lockYielding(&locations.mutex);
+        defer locations.mutex.unlock();
+        for (copies, 0..) |copy, i| if (i % 5 == 0) try locations.parked.put(alloc, copy.version, {});
+        try locations.parked.put(alloc, foreign, {});
+    }
+    var bitmap = (try pi.inlineDeletionBitmap(&copies, &resolution)).?;
+    defer bitmap.deinit();
+    for (0..count) |i| try std.testing.expectEqual(i % 3 == 0 or i % 5 == 0, bitmap.contains(@intCast(i)));
+    const locations = &pi.version_locations;
+    try std.testing.expectEqual(@as(u32, 1), locations.parked.count());
+    try std.testing.expect(locations.parked.contains(foreign));
+
+    // Nothing dead and nothing parked for this install: no bitmap.
+    var clean = PersistentIndex.VersionResolution.init(&pi);
+    defer clean.deinit();
+    try std.testing.expect((try pi.inlineDeletionBitmap(copies[1..2], &clean)) == null);
+}
+
+// Installs can complete out of commit order. The mirror keeps each key's
+// latest committed decision, and decisions that never commit leave no trace.
+test "persistent index mirror keeps committed decisions in commit order" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &sink, path);
+    defer pi.close();
+
+    const first = try DocVersion.of(1, 0);
+    const second = try DocVersion.of(2, 0);
+    const key = deadKey(@intCast(first >> 32));
+    var bitmap = roaring.RoaringBitmap.init(alloc);
+    defer bitmap.deinit();
+    try bitmap.add(@truncate(first));
+    const older_value = try bitmap.toBytes(alloc);
+    defer alloc.free(older_value);
+    try bitmap.add(@truncate(second));
+    const newer_value = try bitmap.toBytes(alloc);
+    defer alloc.free(newer_value);
+    var empty = roaring.RoaringBitmap.init(alloc);
+    defer empty.deinit();
+    const empty_value = try empty.toBytes(alloc);
+    defer alloc.free(empty_value);
+
+    const Decision = struct {
+        key: []const u8,
+        value: []const u8,
+        fn resolve(ptr: *anyopaque, _: native_catalog_backend.TipReader, resolver: *native_catalog_backend.Resolver) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try resolver.put(dead_namespace, self.key, self.value);
+        }
+        fn noTip(_: *anyopaque, _: Allocator, _: ?[]const u8, _: []const u8) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    const backend = pi.nativeCatalogBackend().?;
+    const tip: native_catalog_backend.TipReader = .{ .ptr = undefined, .getFn = Decision.noTip };
+    const Check = struct {
+        fn deadSet(index: *PersistentIndex, a: Allocator) !DeadVersions {
+            var read = try index.beginReadMainTxn();
+            defer read.abort();
+            return try DeadVersions.load(a, &read);
+        }
+    };
+
+    // Two installs pending, as two inline writes' level-0 publications.
+    backend.beginPendingDecision();
+    backend.beginPendingDecision();
+    var older: Decision = .{ .key = &key, .value = older_value };
+    var newer: Decision = .{ .key = &key, .value = newer_value };
+    var wrong: Decision = .{ .key = &key, .value = empty_value };
+    var first_resolver = native_catalog_backend.Resolver.init(alloc, &older, Decision.resolve);
+    defer first_resolver.deinit();
+    first_resolver.stamp_backend = backend;
+    try first_resolver.run(tip);
+
+    // Newer decisions on the same key that are still tentative, or that
+    // fail, never stop an older committed install.
+    var tentative = native_catalog_backend.Resolver.init(alloc, &wrong, Decision.resolve);
+    defer tentative.deinit();
+    tentative.stamp_backend = backend;
+    try tentative.run(tip);
+    var failed = native_catalog_backend.Resolver.init(alloc, &wrong, Decision.resolve);
+    defer failed.deinit();
+    failed.stamp_backend = backend;
+    try failed.run(tip);
+    try failed.run(tip);
+
+    var second_resolver = native_catalog_backend.Resolver.init(alloc, &newer, Decision.resolve);
+    defer second_resolver.deinit();
+    second_resolver.stamp_backend = backend;
+    try second_resolver.run(tip);
+
+    // The newer committed decision installs first; the older one is kept out.
+    try backend.applyDecided(second_resolver.outputs.items, second_resolver.stamp);
+    backend.finishPendingDecision();
+    try backend.applyDecided(first_resolver.outputs.items, first_resolver.stamp);
+    backend.finishPendingDecision();
+    {
+        var dead = try Check.deadSet(&pi, alloc);
+        defer dead.deinit();
+        try std.testing.expect(dead.contains(first) and dead.contains(second));
+    }
+
+    // In commit order, with no install pending, each applies and nothing
+    // stays recorded.
+    var again = native_catalog_backend.Resolver.init(alloc, &older, Decision.resolve);
+    defer again.deinit();
+    again.stamp_backend = backend;
+    try again.run(tip);
+    try backend.applyDecided(again.outputs.items, again.stamp);
+    {
+        var dead = try Check.deadSet(&pi, alloc);
+        defer dead.deinit();
+        try std.testing.expect(dead.contains(first) and !dead.contains(second));
+    }
+    try std.testing.expectEqual(@as(u32, 0), backend.applied_stamps.count());
+}
+
+// A peer can retire or merge what a pending local publication will add:
+// the index refuses a peer delta until its own installs land.
+test "persistent index refuses a peer delta while a level-0 install is pending" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var pi = try openVersionedTestIndex(alloc, &sink, path);
+    defer pi.close();
+    const bytes = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    var publication = pi.prepareInlineSegmentPublication(bytes) catch |err| {
+        alloc.free(bytes);
+        return err;
+    };
+    const key = publication.l0_key;
+    try std.testing.expectError(error.UnsupportedRefresh, pi.refreshPeerDelta(&.{.{ .namespace = l0_namespace, .key = &key, .is_delete = true }}));
+    publication.abort(alloc);
+    try std.testing.expectEqual(@as(u32, 0), pi.inline_segments_pending.load(.acquire));
+}
+
+test "persistent index prepares a merged seal mutation without committing, and returns null once already covered" {
+    const alloc = std.testing.allocator;
+
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+
+    var pi = try PersistentIndex.open(alloc, .{
+        .path = path,
+        .main_backend = .native_catalog,
+        .main_native_catalog_sink = test_sink.sink(),
+    });
+    defer pi.close();
+
+    const first: projection_seal.Seal = .{ .root = 1, .namespace = @splat(1), .generation = 1, .config_hash = 1, .applied_sequence = 5 };
+    var publication = (try pi.prepareInlineProjectionSealMutation(first)) orelse return error.TestUnexpectedResult;
+    const mutation = publication.mutation();
+    try std.testing.expectEqualStrings(projection_seal.metadata_key, mutation.key);
+    try std.testing.expect((try projection_seal.Seal.decode(mutation.value)).applied_sequence == 5);
+    // Not committed yet: this index's own read must not see it.
+    try std.testing.expect((try pi.loadProjectionSeal(alloc)) == null);
+
+    switch (pi.main_store_owner) {
+        .native_catalog => |backend| try backend.applyExternallyCommittedMutations(&.{mutation}),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const loaded = (try pi.loadProjectionSeal(alloc)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 5), loaded.applied_sequence);
+
+    // A second publication with an older applied_sequence merges forward
+    // (never backward) and is reported as already covered.
+    const second: projection_seal.Seal = .{ .root = 1, .namespace = @splat(1), .generation = 1, .config_hash = 1, .applied_sequence = 3 };
+    try std.testing.expect((try pi.prepareInlineProjectionSealMutation(second)) == null);
+
+    // A different identity is refused.
+    const mismatched: projection_seal.Seal = .{ .root = 2, .namespace = @splat(1), .generation = 1, .config_hash = 1, .applied_sequence = 9 };
+    try std.testing.expectError(error.ProjectionSealIdentityChanged, pi.prepareInlineProjectionSealMutation(mismatched));
+}
+
+test "persistent index open prunes stale active segment references" {
+    const alloc = std.testing.allocator;
+    for ([_]enum { missing, empty_owned, empty_supplied }{ .missing, .empty_owned, .empty_supplied }) |fixture| {
+        var path_buf: [256]u8 = undefined;
+        const path = persistTmpPath(&path_buf);
+        defer cleanupPersistDir(path);
+
+        {
+            var pi = try PersistentIndex.open(alloc, .{ .path = path });
+            defer pi.close();
+
+            const seg = try buildSimpleSegment(alloc, "doc:a", "alpha");
+            defer alloc.free(seg);
+            try pi.indexSegment(seg);
+
+            var txn = try pi.beginWriteMainTxn();
+            errdefer txn.abort();
+
+            const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 1)));
+            txn.delete(.segments, &seg_key) catch |err| switch (err) {
+                error.NotFound => {},
+                else => return err,
+            };
+            try pi.deleteSegmentRange(&txn, 1);
+            try txn.commit();
+            if (fixture == .missing) {
+                pi.deleteSegmentFile(1);
+            } else {
+                const files = &pi.segment_files.?;
+                const segment_path = try files.pathAlloc(1);
+                defer alloc.free(segment_path);
+                try files.storage.writeFileAbsolute(segment_path, "");
+            }
+        }
+
+        {
+            var native = if (fixture == .empty_supplied) try storage_io.NativeStorage.init(alloc, .threaded) else null;
+            defer if (native) |*storage| storage.deinit();
+            var pi = try PersistentIndex.open(alloc, .{
+                .path = path,
+                .main_lsm_storage = if (native) |*storage| storage.storage() else null,
+            });
+            defer pi.close();
+            try std.testing.expectEqual(@as(usize, 0), pi.snapshot().segments.len);
+
+            const ranges = try pi.activeSegmentRanges(alloc);
+            defer {
+                for (ranges) |*range| range.deinit(alloc);
+                alloc.free(ranges);
+            }
+            try std.testing.expectEqual(@as(usize, 0), ranges.len);
+
+            var txn = try pi.beginReadMainTxn();
+            defer txn.abort();
+            const active_ids = try pi.loadActiveSegmentIds(&txn, alloc);
+            defer alloc.free(active_ids);
+            try std.testing.expectEqual(@as(usize, 0), active_ids.len);
+        }
+    }
+}
+
+test "persistent index writable open maps the current active segment pathname" {
+    if (builtin.os.tag != .linux and (builtin.os.tag != .macos or !builtin.link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+
+    const bytes = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(bytes);
+    {
+        var index = try PersistentIndex.open(alloc, .{ .path = path });
+        defer index.close();
+        try index.indexSegment(bytes);
+        try index.syncMain(true);
+    }
+
+    var reader_storage = try storage_io.NativeStorage.init(alloc, .threaded);
+    defer reader_storage.deinit();
+    var publisher_storage = try storage_io.NativeStorage.init(alloc, .threaded);
+    defer publisher_storage.deinit();
+    const segment_path = try std.fmt.allocPrint(alloc, "{s}/segments/1.seg", .{path});
+    defer alloc.free(segment_path);
+    const replacement_path = try std.fmt.allocPrint(alloc, "{s}.replacement", .{segment_path});
+    defer alloc.free(replacement_path);
+
+    const publisher = publisher_storage.storage();
+    try publisher.renameAbsolute(segment_path, replacement_path);
+    try publisher.writeFileAbsolute(segment_path, "stale");
+    const reader = reader_storage.storage();
+    _ = try reader.fileSize(segment_path);
+    try publisher.renameAbsolute(replacement_path, segment_path);
+    {
+        var stale = try reader.mapImmutableArtifact(alloc, segment_path);
+        defer stale.deinit();
+        try std.testing.expectEqualStrings("stale", stale.bytes);
+    }
+
+    var index = try PersistentIndex.open(alloc, .{ .path = path, .main_lsm_storage = reader });
+    defer index.close();
+    try std.testing.expectEqual(@as(usize, 1), index.snapshot().segments.len);
+    try std.testing.expectEqual(@as(usize, 1), try persistentSearchHitCount(alloc, index.snapshot(), "alpha"));
+    var txn = try index.beginReadMainTxn();
+    defer txn.abort();
+    const ids = try index.loadActiveSegmentIds(&txn, alloc);
+    defer alloc.free(ids);
+    try std.testing.expectEqualSlices(u64, &.{1}, ids);
+}
+
+test "persistent index open releases a rejected segment mapping exactly once" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const Fault = struct {
+        var closes: usize = 0;
+
+        fn map(_: *anyopaque, _: Allocator, path: []const u8, _: storage_io.Storage.FreshMappingCachePolicy) !@import("../segment_source.zig").MappedArtifact {
+            return .{ .bytes = try mapSegmentFile(path), .context = &closes, .release = close };
+        }
+
+        fn close(raw: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(raw));
+            count.* += 1;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    {
+        var index = try PersistentIndex.open(alloc, .{ .path = path });
+        defer index.close();
+        const bytes = try buildSimpleSegment(alloc, "doc:a", "alpha");
+        defer alloc.free(bytes);
+        try index.indexSegment(bytes);
+        try index.syncMain(true);
+    }
+
+    var native = try storage_io.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var storage = native.storage();
+    const segment_path = try std.fmt.allocPrint(alloc, "{s}/segments/1.seg", .{path});
+    defer alloc.free(segment_path);
+    try storage.writeFileAbsolute(segment_path, "corrupt segment");
+    var vtable = storage.vtable.*;
+    vtable.map_fresh_immutable_artifact = Fault.map;
+    storage.vtable = &vtable;
+    Fault.closes = 0;
+    var index = try PersistentIndex.open(alloc, .{ .path = path, .main_lsm_storage = storage, .read_only = true });
+    defer index.close();
+    try std.testing.expectEqual(@as(usize, 0), index.snapshot().segments.len);
+    try std.testing.expectEqual(@as(usize, 1), Fault.closes);
 }
 
 test "persistent index open keeps recovered segment ownership on later catalog error" {
@@ -4824,10 +8522,55 @@ test "persistent index open keeps recovered segment ownership on later catalog e
         var txn = try pi.beginWriteMainTxn();
         errdefer txn.abort();
         const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 1)));
-        try txn.put(.deletions, &seg_key, "\x01\x00");
+        try txn.put(.deletions, &seg_key, "\x01");
         try txn.commit();
     }
 
+    try std.testing.expectError(error.InvalidRoaringBitmap, PersistentIndex.open(alloc, .{ .path = path }));
+}
+
+test "persistent index reopens legacy low-cardinality dense deletion records" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+
+    {
+        var pi = try PersistentIndex.open(alloc, .{ .path = path });
+        defer pi.close();
+        const segment = try buildMultiDocSegment(alloc, &.{
+            .{ .doc_id = "doc:a", .term = "alpha" },
+            .{ .doc_id = "doc:b", .term = "beta" },
+        });
+        defer alloc.free(segment);
+        try pi.indexSegment(segment);
+        var legacy: [6 + 8192]u8 = @splat(0);
+        legacy[0] = 1;
+        legacy[6] = 2;
+
+        var txn = try pi.beginWriteMainTxn();
+        errdefer txn.abort();
+        const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 1)));
+        try txn.put(.deletions, &seg_key, &legacy);
+        try txn.commit();
+    }
+
+    {
+        var pi = try PersistentIndex.open(alloc, .{ .path = path });
+        defer pi.close();
+        const deleted = pi.snapshot().segments[0].shared.deleted.?;
+        try std.testing.expectEqual(@as(usize, 1), deleted.cardinality());
+        try std.testing.expect(!deleted.contains(0));
+        try std.testing.expect(deleted.contains(1));
+
+        // A canonical bitmap is still invalid for a two-document segment
+        // if its deletion ordinal points past the last document.
+        var txn = try pi.beginWriteMainTxn();
+        errdefer txn.abort();
+        const seg_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 1)));
+        try txn.put(.deletions, &seg_key, &.{ 1, 0, 0, 0, 0, 0, 2, 0 });
+        try txn.commit();
+    }
     try std.testing.expectError(error.InvalidRoaringBitmap, PersistentIndex.open(alloc, .{ .path = path }));
 }
 
@@ -4939,6 +8682,18 @@ test "persistent index hands off right-only segments to child index" {
     try src.indexSegment(right_seg);
     try std.testing.expect(try src.deleteById("doc:z"));
 
+    const right_key = std.mem.toBytes(std.mem.nativeToBig(u64, @as(u64, 2)));
+    {
+        // Simulate a deletion mask written before canonical serialization.
+        var legacy: [6 + 8192]u8 = @splat(0);
+        legacy[0] = 1;
+        legacy[6] = 2;
+        var txn = try src.beginWriteMainTxn();
+        errdefer txn.abort();
+        try txn.put(.deletions, &right_key, &legacy);
+        try txn.commit();
+    }
+
     const mixed_seg = try buildMultiDocSegment(alloc, &.{
         .{ .doc_id = "doc:f", .term = "foxtrot" },
         .{ .doc_id = "doc:t", .term = "tango" },
@@ -4967,6 +8722,16 @@ test "persistent index hands off right-only segments to child index" {
     try std.testing.expectEqual(@as(usize, 1), ranges.len);
     try std.testing.expectEqualStrings("doc:m", ranges[0].min_doc_key);
     try std.testing.expectEqualStrings("doc:z", ranges[0].max_doc_key);
+
+    {
+        var txn = try dest.beginReadMainTxn();
+        defer txn.abort();
+        const mask = try txn.get(.deletions, &right_key);
+        try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 1, 0 }, mask);
+        var bitmap = try roaring.RoaringBitmap.fromBytes(alloc, mask);
+        defer bitmap.deinit();
+        try std.testing.expect(bitmap.contains(1));
+    }
 
     const snap = dest.snapshot();
     try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
@@ -5610,16 +9375,6 @@ fn persistentReplayArtifactPath(buf: []u8, suffix: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}{x}-{d}-{s}.fixture", .{ base, random, nonce, suffix }) catch unreachable;
 }
 
-fn writePersistentReplayArtifactFile(path: []const u8, contents: []const u8) !void {
-    var file = try std.Io.Dir.createFileAbsolute(std.testing.io, path, .{});
-    defer file.close(std.testing.io);
-
-    var file_buf: [4096]u8 = undefined;
-    var writer = file.writer(std.testing.io, &file_buf);
-    try writer.interface.writeAll(contents);
-    try writer.end();
-}
-
 fn writePersistentReplayFixtureArtifact(
     alloc: Allocator,
     opts: PersistentIndexOptions,
@@ -5652,7 +9407,7 @@ fn writePersistentReplayFixtureArtifact(
     );
     defer alloc.free(normalized);
 
-    try writePersistentReplayArtifactFile(path, normalized);
+    try sim_fixture.writeArtifact(std.testing.io, .cwd(), path, normalized, false);
     return path;
 }
 
@@ -5684,7 +9439,7 @@ fn reportReducedPersistentSchedule(
         }
     };
 
-    const reduced = try zig_lmdb.sim.reduceFailingSequence(
+    const reduced = try sim_fixture.reduceFailingSequence(
         PersistentSimAction,
         alloc,
         actions,
@@ -6728,7 +10483,7 @@ test "lite persistent mapped fifty thousand sorted documents stream postings and
             try std.testing.expectEqual(@as(usize, 50_000), try persistentSearchHitCount(alloc, snapshot, "common"));
             var reads = segment_mod.TypedReadScope.init(alloc);
             defer reads.deinit();
-            const values = (try reads.get(&segment.reader, "rank")).?;
+            const values = (try reads.get(segment.reader.encoded(), "rank")).?;
             for ([_]u32{ 0, 1, 127, 128, 2048, 49_999 }) |doc| {
                 try std.testing.expectEqual(@as(u64, doc), (try values.getU64(doc)).?);
                 var key: [32]u8 = undefined;
@@ -6847,7 +10602,7 @@ test "lite persistent mapped initial streamed typed flush aborts and reopens ato
     open = false;
     index = try PersistentIndex.open(a, opts);
     open = true;
-    const reader = &index.snapshot().segments[0].reader;
+    const reader = index.snapshot().segments[0].reader.encoded();
     try std.testing.expectEqual(@as(u32, 2), reader.doc_count);
     var cursor = segment_mod.SegmentReader.StoredDocCursor.init(a);
     defer cursor.deinit();
@@ -6920,4 +10675,738 @@ test "empty lite persistent reopen preserves checkpoint" {
     defer reopened.close();
     try std.testing.expectEqualDeep(before, docs.file.activeCheckpoint());
     try std.testing.expectEqual(@as(u32, 0), reopened.snapshot().liveDocCount());
+}
+
+// Another process's publications, rewrites and merges reach this process's
+// snapshot through `refreshFromTip`, without reopening the index.
+test "persistent index refreshes another writer's segments, rewrites and merges from the tip" {
+    const alloc = std.testing.allocator;
+    var test_sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer test_sink.deinit(alloc);
+    var writer_buf: [256]u8 = undefined;
+    const writer_path = persistTmpPath(&writer_buf);
+    defer cleanupPersistDir(writer_path);
+    var reader_buf: [256]u8 = undefined;
+    const reader_path = persistTmpPath(&reader_buf);
+    defer cleanupPersistDir(reader_path);
+    var writer = try openVersionedTestIndex(alloc, &test_sink, writer_path);
+    defer writer.close();
+    var reader = try openVersionedTestIndex(alloc, &test_sink, reader_path);
+    defer reader.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try writer.indexSegment(first);
+    try reader.refreshFromTip();
+    {
+        const snap = reader.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+        try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+    }
+
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try writer.indexSegment(second);
+    const current = (try test_sink.docVersion("doc:a")).?;
+    try reader.refreshFromTip();
+    var ids = std.ArrayListUnmanaged(u64).empty;
+    defer ids.deinit(alloc);
+    {
+        const snap = reader.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 2), snap.segments.len);
+        // The rewrite made the first copy dead.
+        try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+        for (snap.segments) |segment| try ids.append(alloc, segment.id);
+    }
+
+    const merged = try alloc.alloc([]u8, 1);
+    merged[0] = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:a", .term = "beta", .version = current }});
+    try std.testing.expect(try writer.replaceSegmentsIfActiveManyOwnedWithDeletes(ids.items, merged, null));
+    try reader.refreshFromTip();
+    const snap = reader.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+    try std.testing.expect(std.mem.indexOfScalar(u64, ids.items, snap.segments[0].id) == null);
+    try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+}
+
+// A merge planned from a view a peer has since merged past is stale: its
+// input removal is refused, and the refresh it triggers
+// (`IndexManager.removeMergeInputs`, then `refreshFromTip`) leaves the next
+// plan the peer's output as its only input, never the retired inputs.
+// A refresh is read and planned without the index's locks, then installed
+// only if nothing reached the index meanwhile: a publication after the
+// preparation makes it stale, and a fresh preparation installs.
+test "persistent index installs a prepared tip refresh only while nothing moved" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var index = try openVersionedTestIndex(alloc, &sink, path);
+    defer index.close();
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}-peer", .{path}, 0);
+    defer cleanupPersistDir(peer_path.ptr);
+    var peer = try openVersionedTestIndex(alloc, &sink, peer_path);
+    defer peer.close();
+
+    const peer_segment = try buildSimpleSegment(alloc, "doc:peer", "peer");
+    defer alloc.free(peer_segment);
+    try peer.indexSegment(peer_segment);
+
+    var stale = try index.prepareRefreshFromTip();
+    defer stale.deinit(alloc);
+    // This index publishes after the preparation read the tip.
+    const own_segment = try buildSimpleSegment(alloc, "doc:own", "own");
+    defer alloc.free(own_segment);
+    try index.indexSegment(own_segment);
+    try std.testing.expect(!try index.installPreparedRefreshFromTip(&stale));
+
+    var fresh = try index.prepareRefreshFromTip();
+    defer fresh.deinit(alloc);
+    try std.testing.expect(try index.installPreparedRefreshFromTip(&fresh));
+    const snapshot = index.writer.acquireSnapshot();
+    defer snapshot.release();
+    try std.testing.expectEqual(@as(usize, 2), snapshot.segments.len);
+}
+
+// A refresh reads only the records other writers changed since the mirror
+// last synced: no full load, and work sized by the change. A publication
+// after the read makes it stale; history reclaimed past the sync point
+// leaves only the refresh from the tip.
+test "persistent index refreshes from changed records and falls back to the tip" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var own_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 1 };
+    var peer_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 2 };
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}-peer", .{path}, 0);
+    defer cleanupPersistDir(peer_path.ptr);
+    var index = try PersistentIndex.open(alloc, .{ .path = path, .main_backend = .native_catalog, .main_native_catalog_sink = own_feed.catalogSink() });
+    defer index.close();
+    var peer = try PersistentIndex.open(alloc, .{ .path = peer_path, .main_backend = .native_catalog, .main_native_catalog_sink = peer_feed.catalogSink() });
+    defer peer.close();
+    try std.testing.expect(index.versioned and peer.versioned);
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try peer.indexSegment(first);
+    const loads = sink.full_loads;
+    {
+        var changes = (try index.prepareRefreshFromChanges()).?;
+        defer changes.deinit(alloc);
+        try std.testing.expect(changes.changes.mutations.len != 0);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    }
+    {
+        const snap = index.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 1), snap.segments.len);
+        try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+    }
+
+    // A rewrite: the first copy becomes dead.
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try peer.indexSegment(second);
+    {
+        var changes = (try index.prepareRefreshFromChanges()).?;
+        defer changes.deinit(alloc);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    }
+    {
+        const snap = index.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 2), snap.segments.len);
+        try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+    }
+    // Nothing changed since: an empty refresh.
+    {
+        var changes = (try index.prepareRefreshFromChanges()).?;
+        defer changes.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), changes.changes.mutations.len);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    }
+    try std.testing.expectEqual(loads, sink.full_loads);
+
+    const third = try buildSimpleSegment(alloc, "doc:b", "gamma");
+    defer alloc.free(third);
+    try peer.indexSegment(third);
+    {
+        var stale = (try index.prepareRefreshFromChanges()).?;
+        defer stale.deinit(alloc);
+        const own = try buildSimpleSegment(alloc, "doc:own", "own");
+        defer alloc.free(own);
+        try index.indexSegment(own);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.stale, try index.installRefreshFromChanges(&stale));
+    }
+    // The history the mirror needs is gone: only the tip can refresh it.
+    sink.reclaimed_through = sink.sequence;
+    try std.testing.expect((try index.prepareRefreshFromChanges()) == null);
+    {
+        var prepared = try index.prepareRefreshFromTip();
+        defer prepared.deinit(alloc);
+        try std.testing.expect(try index.installPreparedRefreshFromTip(&prepared));
+    }
+    {
+        const snap = index.writer.acquireSnapshot();
+        defer snap.release();
+        try std.testing.expectEqual(@as(usize, 4), snap.segments.len);
+        try std.testing.expectEqual(@as(u32, 3), snap.liveDocCount());
+    }
+    // The full load synced the mirror: later changes refresh by record.
+    const fourth = try buildSimpleSegment(alloc, "doc:c", "delta");
+    defer alloc.free(fourth);
+    try peer.indexSegment(fourth);
+    var changes = (try index.prepareRefreshFromChanges()).?;
+    defer changes.deinit(alloc);
+    // The records of one publication, not the index's.
+    try std.testing.expect(changes.changes.mutations.len != 0 and changes.changes.mutations.len < sink.entries.items.len);
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    const snap = index.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 5), snap.segments.len);
+    try std.testing.expectEqual(@as(u32, 4), snap.liveDocCount());
+}
+
+// The change refresh's heavy work (reading the new segment, building the
+// replacement and its statistics, locating newly dead versions in kept
+// segments) is done before any lock of the index: it finishes with the
+// index's storage and writer locks held elsewhere, and the install that
+// follows takes them only to validate and swap.
+test "persistent index prepares a change refresh without its locks" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var own_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 1 };
+    var peer_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 2 };
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}-peer", .{path}, 0);
+    defer cleanupPersistDir(peer_path.ptr);
+    var index = try PersistentIndex.open(alloc, .{ .path = path, .main_backend = .native_catalog, .main_native_catalog_sink = own_feed.catalogSink() });
+    defer index.close();
+    var peer = try PersistentIndex.open(alloc, .{ .path = peer_path, .main_backend = .native_catalog, .main_native_catalog_sink = peer_feed.catalogSink() });
+    defer peer.close();
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try peer.indexSegment(first);
+    {
+        var changes = (try index.prepareRefreshFromChanges()).?;
+        defer changes.deinit(alloc);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    }
+    // A rewrite: a new segment, and the first copy, in a kept segment whose
+    // versions this index has not indexed, dies.
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try peer.indexSegment(second);
+    try std.testing.expectEqual(@as(usize, 0), index.version_locations.segments.count());
+
+    const Prepare = struct {
+        index: *PersistentIndex,
+        result: ?anyerror!?PersistentIndex.PreparedChangeRefresh = null,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.result = self.index.prepareRefreshFromChanges();
+            self.done.store(true, .release);
+        }
+    };
+    var prepare: Prepare = .{ .index = &index };
+    index.lockStorage();
+    index.writer.lockMutex();
+    var held = true;
+    defer if (held) {
+        index.writer.mu.unlock();
+        index.unlockStorage();
+    };
+    const thread = try std.Thread.spawn(.{}, Prepare.run, .{&prepare});
+    var waited_ms: usize = 0;
+    while (!prepare.done.load(.acquire) and waited_ms < 30_000) : (waited_ms += 5) std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    const finished = prepare.done.load(.acquire);
+    index.writer.mu.unlock();
+    index.unlockStorage();
+    held = false;
+    thread.join();
+    try std.testing.expect(finished);
+
+    var changes = (try prepare.result.?).?;
+    defer changes.deinit(alloc);
+    const delta = &changes.delta.?;
+    try std.testing.expect(delta.replacement != null);
+    // The kept segment's deletions and the mirror are built too, and the
+    // column decoded to find the dead version is still private.
+    try std.testing.expectEqual(@as(usize, 1), delta.kept.items.len);
+    try std.testing.expect(delta.mirror != null);
+    try std.testing.expectEqual(@as(usize, 1), delta.columns.items.len);
+    try std.testing.expectEqual(@as(usize, 0), index.version_locations.segments.count());
+    // A reader of the snapshot before the delta keeps its own tombstones:
+    // the delta publishes the kept segment's new ones with the new segment.
+    const before = index.writer.acquireSnapshot();
+    defer before.release();
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try index.installRefreshFromChanges(&changes));
+    try std.testing.expectEqual(@as(u32, 1), before.liveDocCount());
+    try std.testing.expectEqual(@as(usize, 1), before.segments.len);
+    const snap = index.writer.acquireSnapshot();
+    defer snap.release();
+    try std.testing.expectEqual(@as(usize, 2), snap.segments.len);
+    try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
+}
+
+fn openFeedTestPair(alloc: Allocator, sink: *InlinePublicationTestSink, own_feed: *InlinePublicationTestSink.Feed, peer_feed: *InlinePublicationTestSink.Feed, path: anytype, peer_path: anytype) !struct { PersistentIndex, PersistentIndex } {
+    _ = sink;
+    var index = try PersistentIndex.open(alloc, .{ .path = path, .main_backend = .native_catalog, .main_native_catalog_sink = own_feed.catalogSink() });
+    errdefer index.close();
+    const peer = try PersistentIndex.open(alloc, .{ .path = peer_path, .main_backend = .native_catalog, .main_native_catalog_sink = peer_feed.catalogSink() });
+    return .{ index, peer };
+}
+
+fn refreshFromChangesForTest(index: *PersistentIndex) !PersistentIndex.ChangeRefreshOutcome {
+    var changes = (try index.prepareRefreshFromChanges()).?;
+    defer changes.deinit(index.alloc);
+    return try index.installRefreshFromChanges(&changes);
+}
+
+// An inline write staged after a change refresh was prepared may still be
+// waiting to install when the refresh would publish: the refresh neither
+// publishes nor clears the decision stamps that write depends on, and its
+// cut stays uncovered until the write lands.
+// The version lookup keeps one route per version, so a death costs one probe
+// whatever the number of segments. A segment attached by a refresh is routed
+// in bounded steps, answering through its own index until then, and a
+// detached one leaves the routes the same way: no lock holder does more than
+// one step.
+fn versionLocationsTestSegment(alloc: Allocator, seg_id: u64, first: u64, count: usize) !*PersistentIndex.VersionLocations.SegmentVersions {
+    const column = try alloc.alloc(u64, count);
+    const index = alloc.create(PersistentIndex.VersionLocations.SegmentVersions) catch |err| {
+        alloc.free(column);
+        return err;
+    };
+    index.* = .{ .seg_id = seg_id, .column = column };
+    errdefer index.destroy(alloc);
+    for (index.column, 0..) |*version, i| version.* = first + i;
+    try index.by_version.ensureTotalCapacity(alloc, @intCast(count));
+    for (index.column, 0..) |version, i| index.by_version.putAssumeCapacity(version, @intCast(i));
+    return index;
+}
+
+fn attachVersionLocationsTestSegment(alloc: Allocator, locations: *PersistentIndex.VersionLocations, seg_id: u64, first: u64, count: usize) !void {
+    const index = try versionLocationsTestSegment(alloc, seg_id, first, count);
+    locations.attachLocked(alloc, index) catch |err| {
+        index.destroy(alloc);
+        return err;
+    };
+}
+
+test "persistent index version routes move in bounded steps" {
+    const alloc = std.testing.allocator;
+    const VersionLocations = PersistentIndex.VersionLocations;
+    const budget = VersionLocations.step_budget;
+    var locations: VersionLocations = .{};
+    defer locations.deinit(alloc);
+    const count = 10_000;
+    try attachVersionLocationsTestSegment(alloc, &locations, 7, 1000, count);
+
+    // No lock holder allocates a route table: routing waits for one, and
+    // the pending segment answers through its own index meanwhile.
+    locations.advanceLocked(alloc);
+    try std.testing.expectEqual(@as(u32, 0), locations.route.live.capacity());
+    try std.testing.expect(locations.route.wanted != 0);
+    try std.testing.expect(locations.route.get(1000) == null);
+    try std.testing.expectEqual(@as(u32, count - 1), locations.segments.get(7).?.by_version.get(1000 + count - 1).?);
+    try locations.grow(alloc, locations.route.wanted);
+    try std.testing.expectEqual(@as(usize, 0), locations.route.wanted);
+    const capacity = locations.route.live.capacity();
+    locations.advanceLocked(alloc);
+    try std.testing.expectEqual(@as(u32, budget), locations.route.live.count());
+    try std.testing.expectEqual(@as(u32, 0), locations.route.get(1000).?.local_id);
+    try std.testing.expect(locations.route.get(1000 + count - 1) == null);
+    while (locations.pending.first != null) locations.advanceLocked(alloc);
+    try std.testing.expectEqual(capacity, locations.route.live.capacity());
+    try std.testing.expectEqual(@as(u32, count), locations.route.live.count());
+    try std.testing.expectEqual(@as(usize, 0), locations.segments.get(7).?.by_version.count());
+
+    // A replacement table: routed segments move into it in bounded steps
+    // while the table it replaced answers for them.
+    var table: VersionLocations.RouteMap.Map = .empty;
+    defer table.deinit(alloc);
+    try table.ensureTotalCapacity(alloc, 4 * count);
+    locations.swapTableLocked(&table);
+    try std.testing.expectEqual(@as(u32, 0), locations.route.live.count());
+    try std.testing.expectEqual(@as(u32, count - 1), locations.route.get(1000 + count - 1).?.local_id);
+    locations.advanceLocked(alloc);
+    try std.testing.expectEqual(@as(u32, budget), locations.route.live.count());
+    while (locations.rerouting.first != null) locations.advanceLocked(alloc);
+    try std.testing.expectEqual(@as(u32, 0), locations.route.old.capacity());
+    try std.testing.expectEqual(@as(u32, count), locations.route.live.count());
+    try std.testing.expectEqual(@as(u32, 0), locations.route.get(1000).?.local_id);
+
+    // A swap retags no segment: a partly routed pending one restarts, and a
+    // rerouting one detached mid-way leaves the old generation's list.
+    {
+        try attachVersionLocationsTestSegment(alloc, &locations, 21, 600_000, 10);
+        try attachVersionLocationsTestSegment(alloc, &locations, 20, 500_000, count);
+        while (locations.segments.get(21).?.queue == .pending) locations.advanceLocked(alloc);
+        const partial = locations.segments.get(20).?;
+        try std.testing.expect(partial.queue == .pending and partial.cursor != 0);
+        var second: VersionLocations.RouteMap.Map = .empty;
+        defer second.deinit(alloc);
+        try second.ensureTotalCapacity(alloc, 8 * count);
+        const generation = locations.route.generation;
+        locations.swapTableLocked(&second);
+        try std.testing.expectEqual(generation +% 1, locations.route.generation);
+        try std.testing.expect(partial.cursor != 0 and partial.table == generation);
+        try std.testing.expectEqual(@as(u64, 21), VersionLocations.SegmentVersions.of(locations.rerouting.last.?).seg_id);
+        locations.detachLocked(alloc, 21);
+        try std.testing.expect(locations.rerouting.last == null or VersionLocations.SegmentVersions.of(locations.rerouting.last.?).seg_id != 21);
+        locations.settle(alloc);
+        try std.testing.expectEqual(locations.route.generation, partial.table);
+        try std.testing.expectEqual(@as(u32, count - 1), locations.route.get(500_000 + count - 1).?.local_id);
+        try std.testing.expect(locations.route.get(600_000) == null);
+        try std.testing.expectEqual(@as(u32, 0), locations.route.get(1000).?.local_id);
+        locations.detachLocked(alloc, 20);
+        locations.settle(alloc);
+    }
+
+    // Retirement keeps half of every step however much routing is queued.
+    try attachVersionLocationsTestSegment(alloc, &locations, 8, 100_000, count);
+    locations.detachLocked(alloc, 7);
+    try std.testing.expect(!locations.segments.contains(7));
+    locations.advanceLocked(alloc);
+    try std.testing.expectEqual(@as(usize, budget / 2), VersionLocations.SegmentVersions.of(locations.retiring.first.?).cursor);
+    try std.testing.expectEqual(@as(usize, budget / 2), VersionLocations.SegmentVersions.of(locations.pending.first.?).cursor);
+
+    // Detaching from the middle of a queue is O(1).
+    try attachVersionLocationsTestSegment(alloc, &locations, 9, 200_000, 10);
+    try attachVersionLocationsTestSegment(alloc, &locations, 10, 300_000, 10);
+    try attachVersionLocationsTestSegment(alloc, &locations, 11, 400_000, 10);
+    locations.detachLocked(alloc, 10);
+    try std.testing.expectEqual(@as(usize, 3), locations.pending.len());
+    try std.testing.expectEqual(@as(usize, 2), locations.retiring.len());
+    locations.settle(alloc);
+    try std.testing.expectEqual(@as(usize, 0), locations.pending.len());
+    try std.testing.expectEqual(@as(usize, 0), locations.retiring.len());
+    try std.testing.expectEqual(@as(u32, count + 20), locations.route.live.count());
+    try std.testing.expect(locations.route.get(1000) == null);
+    try std.testing.expect(locations.route.get(300_000) == null);
+    try std.testing.expectEqual(@as(u64, 11), locations.route.get(400_009).?.seg_id);
+}
+
+test "persistent index version routes rebuild a table full of tombstones" {
+    const alloc = std.testing.allocator;
+    var locations: PersistentIndex.VersionLocations = .{};
+    defer locations.deinit(alloc);
+    const count = 5_000;
+    var rebuilt = false;
+    for (0..12) |round| {
+        const seg_id: u64 = 100 + round;
+        try attachVersionLocationsTestSegment(alloc, &locations, seg_id, (round + 1) * 1_000_000, count);
+        locations.settle(alloc);
+        try std.testing.expectEqual(@as(u32, count), locations.route.live.count());
+        const before = locations.route.live_removed;
+        locations.detachLocked(alloc, seg_id);
+        locations.settle(alloc);
+        if (locations.route.live_removed < before + count) rebuilt = true;
+        // Churn never grows the table: misses stay short.
+        try std.testing.expect(locations.route.live_removed <= locations.route.live.capacity() / 2);
+        try std.testing.expect(locations.route.live.capacity() <= 8 * count);
+    }
+    try std.testing.expect(rebuilt);
+}
+
+fn buildVersionLocationsScenario(alloc: Allocator, segment: *const index_mod.SegmentEntry) !void {
+    const index = try PersistentIndex.VersionLocations.SegmentVersions.build(alloc, segment, true);
+    index.destroy(alloc);
+}
+
+test "persistent index version column decode survives every allocation failure" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var index = try PersistentIndex.open(alloc, .{ .path = path });
+    defer index.close();
+    const bytes = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(bytes);
+    try index.indexSegment(bytes);
+    const snap = index.writer.acquireSnapshot();
+    defer snap.release();
+    // The segment carries a version column, so every allocation is reached.
+    const column = (try snap.segments[0].reader.docVersionsAlloc(alloc)).?;
+    defer alloc.free(column);
+    try std.testing.expectEqual(@as(usize, 1), column.len);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, buildVersionLocationsScenario, .{&snap.segments[0]});
+}
+
+test "persistent index change refresh yields to an inline write staged after preparation" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var own_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 1 };
+    var peer_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 2 };
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}-peer", .{path}, 0);
+    defer cleanupPersistDir(peer_path.ptr);
+    var index, var peer = try openFeedTestPair(alloc, &sink, &own_feed, &peer_feed, path, peer_path);
+    defer index.close();
+    defer peer.close();
+    const backend = index.main_store_owner.native_catalog;
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try peer.indexSegment(first);
+    const synced = backend.synced_through.load(.acquire);
+    {
+        var changes = (try index.prepareRefreshFromChanges()).?;
+        defer changes.deinit(alloc);
+        // Staged under the apply guard and released before installing.
+        _ = index.inline_segments_pending.fetchAdd(1, .acq_rel);
+        defer _ = index.inline_segments_pending.fetchSub(1, .acq_rel);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.stale, try index.installRefreshFromChanges(&changes));
+        try std.testing.expectEqual(synced, backend.synced_through.load(.acquire));
+        try std.testing.expectEqual(@as(usize, 0), index.writer.snapshot().segments.len);
+    }
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try refreshFromChangesForTest(&index));
+    try std.testing.expect(backend.synced_through.load(.acquire) > synced);
+}
+
+// The shared version lookup changes only with a published delta: a stale
+// preparation leaves it as it was, a published one takes the columns it
+// decoded, and a later delta that retires those segments drops them.
+test "persistent index change refresh keeps decoded version columns private until it publishes" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var own_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 1 };
+    var peer_feed: InlinePublicationTestSink.Feed = .{ .sink = &sink, .origin = 2 };
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}-peer", .{path}, 0);
+    defer cleanupPersistDir(peer_path.ptr);
+    var index, var peer = try openFeedTestPair(alloc, &sink, &own_feed, &peer_feed, path, peer_path);
+    defer index.close();
+    defer peer.close();
+    const locations = &index.version_locations;
+
+    const first = try buildSimpleSegment(alloc, "doc:a", "alpha");
+    defer alloc.free(first);
+    try peer.indexSegment(first);
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try refreshFromChangesForTest(&index));
+    const kept_id = index.writer.snapshot().segments[0].id;
+
+    // A rewrite kills the copy in the kept, unindexed segment.
+    const second = try buildSimpleSegment(alloc, "doc:a", "beta");
+    defer alloc.free(second);
+    try peer.indexSegment(second);
+    {
+        var stale = (try index.prepareRefreshFromChanges()).?;
+        defer stale.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), stale.delta.?.columns.items.len);
+        const own = try buildSimpleSegment(alloc, "doc:own", "own");
+        defer alloc.free(own);
+        try index.indexSegment(own);
+        try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.stale, try index.installRefreshFromChanges(&stale));
+    }
+    try std.testing.expect(!locations.segments.contains(kept_id));
+
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try refreshFromChangesForTest(&index));
+    try std.testing.expect(locations.segments.contains(kept_id));
+    try std.testing.expectEqual(@as(u32, 2), index.writer.snapshot().liveDocCount());
+
+    // The peer merges everything into one segment: the kept segment
+    // retires, and its column leaves the lookup.
+    var ids = std.ArrayListUnmanaged(u64).empty;
+    defer ids.deinit(alloc);
+    for (peer.writer.snapshot().segments) |segment| try ids.append(alloc, segment.id);
+    const current = (try sink.docVersion("doc:a")).?;
+    const merged = try alloc.alloc([]u8, 1);
+    merged[0] = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:a", .term = "beta", .version = current }});
+    try std.testing.expect(try peer.replaceSegmentsIfActiveManyOwnedWithDeletes(ids.items, merged, null));
+    try std.testing.expectEqual(PersistentIndex.ChangeRefreshOutcome.installed, try refreshFromChangesForTest(&index));
+    try std.testing.expect(!locations.segments.contains(kept_id));
+}
+
+test "persistent index refreshed after a peer merge plans from the peer's output" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var index = try openVersionedTestIndex(alloc, &sink, path);
+    defer index.close();
+
+    const older = try DocVersion.of(1, 0);
+    const newer = try DocVersion.of(2, 0);
+    const old_key = l0Key(l0SegmentId(older));
+    const new_key = l0Key(l0SegmentId(newer));
+    const first = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:a", .term = "alpha", .version = older }});
+    defer alloc.free(first);
+    const second = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:b", .term = "beta", .version = newer }});
+    defer alloc.free(second);
+    try sink.foreignPut(l0_namespace, &old_key, first);
+    try sink.foreignPut(l0_namespace, &new_key, second);
+    try index.refreshChangedFromTip(&.{
+        .{ .namespace = l0_namespace, .key = &old_key },
+        .{ .namespace = l0_namespace, .key = &new_key },
+    });
+    const inputs = [_]u64{ l0SegmentId(older), l0SegmentId(newer) };
+    {
+        const snapshot = index.writer.acquireSnapshot();
+        defer snapshot.release();
+        try std.testing.expectEqual(@as(usize, 2), snapshot.segments.len);
+    }
+
+    // The peer merges both records into one segment.
+    const merged_id: u64 = 1;
+    const merged_key = std.mem.toBytes(std.mem.nativeToBig(u64, merged_id));
+    const active_key = activeSegmentMetaKey(merged_id);
+    try sink.foreignDelete(l0_namespace, &old_key);
+    try sink.foreignDelete(l0_namespace, &new_key);
+    try sink.foreignPut("segments", &merged_key, second);
+    try sink.foreignPut("meta", &active_key, "");
+    try sink.foreignPut("meta", meta_next_seg_id, &PersistentIndex.nextSegmentIdValue(merged_id, 1));
+
+    try index.refreshFromTip();
+    try std.testing.expect(!try index.removeSegmentsIfActive(&inputs));
+    const snapshot = index.writer.acquireSnapshot();
+    defer snapshot.release();
+    try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
+    try std.testing.expectEqual(merged_id, snapshot.segments[0].id);
+    for (snapshot.segments) |segment| for (inputs) |input| try std.testing.expect(segment.id != input);
+}
+
+test "persistent index applies peer level-0, merge and rebuild deltas" {
+    const alloc = std.testing.allocator;
+    var sink = InlinePublicationTestSink{ .allocator = alloc };
+    defer sink.deinit(alloc);
+    var path_buf: [256]u8 = undefined;
+    const path = persistTmpPath(&path_buf);
+    defer cleanupPersistDir(path);
+    var index = try openVersionedTestIndex(alloc, &sink, path);
+    defer index.close();
+
+    // Serving readers must follow the same incremental path.
+    index.read_only = true;
+    const initial_loads = sink.full_loads;
+
+    const older = try DocVersion.of(1, 0);
+    const newer = try DocVersion.of(2, 0);
+    const old_key = l0Key(l0SegmentId(older));
+    const new_key = l0Key(l0SegmentId(newer));
+    const first = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:a", .term = "alpha", .version = older }});
+    defer alloc.free(first);
+    const second = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:a", .term = "beta", .version = newer }});
+    defer alloc.free(second);
+
+    // The pinned cut contains this segment even though the live sink does
+    // not. Peer refresh must install the supplied value without rereading it.
+    try index.refreshPeerDelta(&.{.{ .namespace = l0_namespace, .key = &old_key, .value = first }});
+    {
+        const snapshot = index.writer.acquireSnapshot();
+        defer snapshot.release();
+        try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
+        try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+    }
+    try sink.foreignPut(l0_namespace, &old_key, first);
+    try sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(older));
+
+    var dead = roaring.RoaringBitmap.init(alloc);
+    defer dead.deinit();
+    try dead.add(@truncate(older));
+    const dead_bytes = try dead.toBytes(alloc);
+    defer alloc.free(dead_bytes);
+    const dead_key = deadKey(@intCast(older >> 32));
+    try sink.foreignPut(dead_namespace, &dead_key, dead_bytes);
+    try sink.foreignPut(l0_namespace, &new_key, second);
+    try sink.foreignPut(native_catalog_backend.tip_namespace, "doc:a", &DocVersion.encode(newer));
+    try index.refreshChangedFromTip(&.{
+        .{ .namespace = dead_namespace, .key = &dead_key },
+        .{ .namespace = l0_namespace, .key = &new_key },
+    });
+    {
+        const snapshot = index.writer.acquireSnapshot();
+        defer snapshot.release();
+        try std.testing.expectEqual(@as(usize, 2), snapshot.segments.len);
+        try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+    }
+
+    const merged_id: u64 = 1;
+    const merged_key = std.mem.toBytes(std.mem.nativeToBig(u64, merged_id));
+    const active_key = activeSegmentMetaKey(merged_id);
+    try sink.foreignDelete(l0_namespace, &old_key);
+    try sink.foreignDelete(l0_namespace, &new_key);
+    try sink.foreignDelete(dead_namespace, &dead_key);
+    try sink.foreignPut("segments", &merged_key, second);
+    try sink.foreignPut("meta", &active_key, "");
+    try sink.foreignPut("meta", meta_next_seg_id, &PersistentIndex.nextSegmentIdValue(merged_id, 1));
+    try index.refreshChangedFromTip(&.{
+        .{ .namespace = l0_namespace, .key = &old_key },
+        .{ .namespace = l0_namespace, .key = &new_key },
+        .{ .namespace = dead_namespace, .key = &dead_key },
+        .{ .namespace = "deletions", .key = &old_key },
+        .{ .namespace = "segments", .key = &merged_key },
+        .{ .namespace = "meta", .key = &active_key },
+    });
+    {
+        const snapshot = index.writer.acquireSnapshot();
+        defer snapshot.release();
+        try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
+        try std.testing.expectEqual(merged_id, snapshot.segments[0].id);
+        try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
+    }
+
+    try std.testing.expectEqual(initial_loads, sink.full_loads);
+
+    var peer_path_buf: [256]u8 = undefined;
+    const peer_path = persistTmpPath(&peer_path_buf);
+    defer cleanupPersistDir(peer_path);
+    var peer = try openVersionedTestIndex(alloc, &sink, peer_path);
+    defer peer.close();
+    try peer.resetAllForRebuild();
+    const rebuilt_copy = try buildVersionedSegment(alloc, &.{.{ .doc_id = "doc:b", .term = "rebuilt", .version = try DocVersion.of(3, 0) }});
+    defer alloc.free(rebuilt_copy);
+    try peer.indexSegment(rebuilt_copy);
+    const rebuilt = peer.writer.acquireSnapshot();
+    defer rebuilt.release();
+    try std.testing.expectEqual(@as(usize, 1), rebuilt.segments.len);
+    const rebuilt_id = rebuilt.segments[0].id;
+    try std.testing.expect(rebuilt_id != merged_id);
+    const loads_before_rebuild_delta = sink.full_loads;
+    const rebuilt_key = std.mem.toBytes(std.mem.nativeToBig(u64, rebuilt_id));
+    const rebuilt_active = activeSegmentMetaKey(rebuilt_id);
+    try index.refreshChangedFromTip(&.{
+        .{ .namespace = "segments", .key = &merged_key },
+        .{ .namespace = "meta", .key = &active_key },
+        .{ .namespace = "segments", .key = &rebuilt_key },
+        .{ .namespace = "meta", .key = &rebuilt_active },
+        .{ .namespace = "meta", .key = meta_text_storage_format },
+        .{ .namespace = "meta", .key = meta_next_seg_id },
+        .{ .namespace = native_catalog_backend.tip_namespace, .key = "doc:a" },
+        .{ .namespace = native_catalog_backend.tip_namespace, .key = "doc:b" },
+    });
+    try std.testing.expectEqual(loads_before_rebuild_delta, sink.full_loads);
+    const snapshot = index.writer.acquireSnapshot();
+    defer snapshot.release();
+    try std.testing.expectEqual(@as(usize, 1), snapshot.segments.len);
+    try std.testing.expectEqual(rebuilt_id, snapshot.segments[0].id);
+    try std.testing.expectEqual(@as(u32, 1), snapshot.liveDocCount());
 }

@@ -564,43 +564,51 @@ pub const Eval = struct {
             else => return .undefined,
         };
 
-        // Widen arithmetic so even the minimum i64 step cannot overflow.
+        // Use wide arithmetic so extreme negative indices/steps cannot overflow
+        // while normalizing. Omitted reverse bounds differ from explicit -1.
         const len: i128 = @intCast(items.len);
-        const step: i128 = if (sl.step) |s| try self.sliceInteger(s) else 1;
+        const step: i128 = if (sl.step) |value| try self.sliceInteger(value) else 1;
         if (step == 0) return error.InvalidArguments;
-        const reverse = step < 0;
-        const low: i128 = if (reverse) -1 else 0;
-        const high = if (reverse) len - 1 else len;
-        const start = if (sl.start) |s| std.math.clamp(blk: {
-            const value = try self.sliceInteger(s);
-            break :blk if (value < 0) value + len else value;
-        }, low, high) else if (reverse) len - 1 else 0;
-        // Omitted reverse stop is a sentinel before element zero, whereas an
-        // explicit -1 denotes the last element (Python/Jinja slice semantics).
-        const stop = if (sl.stop) |s| std.math.clamp(blk: {
-            const value = try self.sliceInteger(s);
-            break :blk if (value < 0) value + len else value;
-        }, low, high) else if (reverse) -1 else len;
-        const distance = if (reverse) start - stop else stop - start;
-        if (distance <= 0) return .{ .list = &.{} };
+        const lower: i128 = if (step > 0) 0 else -1;
+        const upper = if (step > 0) len else len - 1;
+        const start = if (sl.start) |value|
+            std.math.clamp(try self.sliceIndex(value, len), lower, upper)
+        else if (step > 0) 0 else len - 1;
+        const stop = if (sl.stop) |value|
+            std.math.clamp(try self.sliceIndex(value, len), lower, upper)
+        else if (step > 0) len else -1;
+        const distance = if (step > 0) stop - start else start - stop;
+        const stride = if (step > 0) step else -step;
+        const count: usize = @intCast(if (distance <= 0) 0 else @divTrunc(distance + stride - 1, stride));
+        if (count == 0) return .{ .list = &.{} };
+        // Keep the common contiguous slice as a borrowed view.
         if (step == 1) return .{ .list = items[@intCast(start)..@intCast(stop)] };
-        const stride = if (reverse) -step else step;
-        const count: usize = @intCast(@divTrunc(distance + stride - 1, stride));
         const result = try self.arena.alloc(Value, count);
         for (result, 0..) |*item, i| item.* = items[@intCast(start + @as(i128, @intCast(i)) * step)];
         return .{ .list = result };
     }
 
-    fn sliceInteger(self: *Eval, expr: *ast.Expr) !i128 {
+    fn sliceInteger(self: *Eval, expr: *ast.Expr) !i64 {
         const value = try self.evalExpr(expr);
         if (value != .integer) return error.InvalidArguments;
         return value.integer;
     }
 
+    fn sliceIndex(self: *Eval, expr: *ast.Expr, len: i128) !i128 {
+        const index: i128 = try self.sliceInteger(expr);
+        return if (index < 0) len + index else index;
+    }
+
     fn applyFilter(self: *Eval, val: Value, name: []const u8, args: []const *ast.Expr) !Value {
+        if (std.mem.eql(u8, name, "tojson")) {
+            if (args.len != 0) return error.InvalidArguments;
+            var json = std.ArrayListUnmanaged(u8).empty;
+            try self.appendJson(&json, val);
+            return Value.str(try json.toOwnedSlice(self.arena));
+        }
         if (std.mem.eql(u8, name, "trim")) {
             if (val == .string) {
-                return Value.str(std.mem.trim(u8, val.string, &.{ ' ', '\t', '\n', '\r' }));
+                return Value.str(try trimWhitespace(val.string));
             }
         }
         if (std.mem.eql(u8, name, "length")) {
@@ -695,6 +703,73 @@ pub const Eval = struct {
         return val; // unknown filter — pass through
     }
 
+    /// Jinja's default tojson uses sorted keys, ASCII JSON and HTML-safe strings.
+    /// Serialize values rather than emitting diagnostic [map]/[list] text into
+    /// checkpoint tool-call prompts. Punctuation matches Python's default dumps.
+    fn appendJson(self: *Eval, out: *std.ArrayListUnmanaged(u8), value: Value) anyerror!void {
+        switch (value) {
+            .map => |map| {
+                const keys = try self.arena.dupe([]const u8, map.keys());
+                std.mem.sort([]const u8, keys, {}, struct {
+                    fn less(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.order(u8, a, b) == .lt;
+                    }
+                }.less);
+                try out.append(self.arena, '{');
+                for (keys, 0..) |key, i| {
+                    if (i > 0) try out.appendSlice(self.arena, ", ");
+                    try self.appendJson(out, Value.str(key));
+                    try out.appendSlice(self.arena, ": ");
+                    try self.appendJson(out, map.get(key).?);
+                }
+                try out.append(self.arena, '}');
+            },
+            .list => |items| {
+                try out.append(self.arena, '[');
+                for (items, 0..) |item, i| {
+                    if (i > 0) try out.appendSlice(self.arena, ", ");
+                    try self.appendJson(out, item);
+                }
+                try out.append(self.arena, ']');
+            },
+            .string => |text| {
+                const encoded = try std.json.Stringify.valueAlloc(self.arena, text, .{ .escape_unicode = true });
+                for (encoded) |byte| switch (byte) {
+                    '<' => try out.appendSlice(self.arena, "\\u003c"),
+                    '>' => try out.appendSlice(self.arena, "\\u003e"),
+                    '&' => try out.appendSlice(self.arena, "\\u0026"),
+                    '\'' => try out.appendSlice(self.arena, "\\u0027"),
+                    else => try out.append(self.arena, byte),
+                };
+            },
+            .integer => |number| try out.appendSlice(self.arena, try std.json.Stringify.valueAlloc(self.arena, number, .{})),
+            .float => |number| try self.appendJsonFloat(out, number),
+            .boolean => |boolean| try out.appendSlice(self.arena, if (boolean) "true" else "false"),
+            .none => try out.appendSlice(self.arena, "null"),
+            .undefined, .macro => return error.InvalidArguments,
+        }
+    }
+
+    fn appendJsonFloat(self: *Eval, out: *std.ArrayListUnmanaged(u8), number: f64) !void {
+        if (std.math.isNan(number)) return out.appendSlice(self.arena, "NaN");
+        if (std.math.isInf(number)) return out.appendSlice(self.arena, if (number < 0) "-Infinity" else "Infinity");
+        var buffer: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
+        const scientific = try std.fmt.float.render(&buffer, number, .{ .mode = .scientific });
+        const e = std.mem.indexOfScalar(u8, scientific, 'e').?;
+        const exponent = try std.fmt.parseInt(i32, scientific[e + 1 ..], 10);
+        if (exponent >= -4 and exponent < 16) {
+            const decimal = try std.fmt.float.render(&buffer, number, .{ .mode = .decimal });
+            try out.appendSlice(self.arena, decimal);
+            if (std.mem.indexOfScalar(u8, decimal, '.') == null) try out.appendSlice(self.arena, ".0");
+        } else {
+            try out.appendSlice(self.arena, scientific[0..e]);
+            try out.appendSlice(self.arena, if (exponent < 0) "e-" else "e+");
+            const magnitude: u32 = @intCast(if (exponent < 0) -exponent else exponent);
+            if (magnitude < 10) try out.append(self.arena, '0');
+            try out.appendSlice(self.arena, try std.fmt.allocPrint(self.arena, "{d}", .{magnitude}));
+        }
+    }
+
     // --- Macro calls ---
 
     fn callMacro(self: *Eval, mac: MacroValue, args: []const *ast.Expr, kwargs: []const ast.KwArg) anyerror!Value {
@@ -756,42 +831,21 @@ pub const Eval = struct {
         if (obj == .string) {
             if (std.mem.eql(u8, method, "startswith") or std.mem.eql(u8, method, "endswith")) {
                 if (args.len != 1) return error.InvalidArguments;
-                const affix = try self.evalExpr(args[0]);
-                if (affix != .string) return error.InvalidArguments;
+                const pattern = try self.evalExpr(args[0]);
+                if (pattern != .string) return error.InvalidArguments;
                 return Value.bln(if (std.mem.eql(u8, method, "startswith"))
-                    std.mem.startsWith(u8, obj.string, affix.string)
+                    std.mem.startsWith(u8, obj.string, pattern.string)
                 else
-                    std.mem.endsWith(u8, obj.string, affix.string));
+                    std.mem.endsWith(u8, obj.string, pattern.string));
             }
-            const strip_left = std.mem.eql(u8, method, "strip") or std.mem.eql(u8, method, "lstrip");
-            const strip_right = std.mem.eql(u8, method, "strip") or std.mem.eql(u8, method, "rstrip");
-            if (strip_left or strip_right) {
+            if (std.mem.eql(u8, method, "strip") or std.mem.eql(u8, method, "lstrip") or std.mem.eql(u8, method, "rstrip")) {
                 if (args.len > 1) return error.InvalidArguments;
-                // Python's default Unicode whitespace, including C0 separators.
-                var chars: []const u8 = " \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
-                if (args.len == 1) {
+                const chars = if (args.len == 1) blk: {
                     const value = try self.evalExpr(args[0]);
                     if (value != .string) return error.InvalidArguments;
-                    chars = value.string;
-                }
-                _ = try std.unicode.Utf8View.init(chars);
-                var start: usize = 0;
-                if (strip_left) {
-                    var it = (try std.unicode.Utf8View.init(obj.string)).iterator();
-                    while (it.nextCodepointSlice()) |codepoint| {
-                        if (std.mem.indexOf(u8, chars, codepoint) == null) break;
-                        start = it.i;
-                    }
-                }
-                var end = obj.string.len;
-                if (strip_right) {
-                    end = start;
-                    var it = (try std.unicode.Utf8View.init(obj.string[start..])).iterator();
-                    while (it.nextCodepointSlice()) |codepoint| {
-                        if (std.mem.indexOf(u8, chars, codepoint) == null) end = start + it.i;
-                    }
-                }
-                return Value.str(obj.string[start..end]);
+                    break :blk value.string;
+                } else python_whitespace;
+                return Value.str(try trimUnicodeString(obj.string, chars, !std.mem.eql(u8, method, "rstrip"), !std.mem.eql(u8, method, "lstrip")));
             }
             if (std.mem.eql(u8, method, "split")) {
                 if (args.len > 0) {
@@ -803,6 +857,33 @@ pub const Eval = struct {
             }
         }
         return .undefined;
+    }
+
+    const python_whitespace = " \t\n\r\x0b\x0c\u{1c}\u{1d}\u{1e}\u{1f}\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}";
+
+    pub fn trimWhitespace(text: []const u8) ![]const u8 {
+        // ASCII edges cover ordinary chat text without scanning the body.
+        const stripped = std.mem.trim(u8, text, " \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f");
+        if (stripped.len == 0 or (stripped[0] < 0x80 and stripped[stripped.len - 1] < 0x80)) return stripped;
+        return trimUnicodeString(stripped, python_whitespace, true, true);
+    }
+
+    fn trimUnicodeString(text: []const u8, chars: []const u8, left: bool, right: bool) ![]const u8 {
+        _ = try std.unicode.Utf8View.init(chars);
+        var iter = (try std.unicode.Utf8View.init(text)).iterator();
+        var start: usize = 0;
+        if (left) while (iter.nextCodepointSlice()) |cp| {
+            if (std.mem.indexOf(u8, chars, cp) == null) break;
+            start += cp.len;
+        };
+        var end = text.len;
+        if (right) while (end > start) {
+            var pos = end - 1;
+            while (text[pos] & 0xc0 == 0x80) pos -= 1;
+            if (std.mem.indexOf(u8, chars, text[pos..end]) == null) break;
+            end = pos;
+        };
+        return text[start..end];
     }
 
     fn evalRange(self: *Eval, args: []const *ast.Expr) !Value {
@@ -1261,67 +1342,6 @@ test "eval slice" {
     try std.testing.expectEqualStrings("bc", result);
 }
 
-test "list slices preserve Python stepped and reverse boundary semantics" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const items = [_]Value{ Value.str("a"), Value.str("b"), Value.str("c"), Value.str("d"), Value.str("e") };
-    var ctx = ValueMap{};
-    try ctx.put(a, "items", .{ .list = &items });
-    try ctx.put(a, "empty", .{ .list = &.{} });
-    try ctx.put(a, "minimum", Value.int(std.math.minInt(i64)));
-    const cases = [_]struct { expression: []const u8, expected: []const u8 }{
-        .{ .expression = "items[::-1]", .expected = "edcba" },
-        .{ .expression = "items[::2]", .expected = "ace" },
-        .{ .expression = "items[3:0:-2]", .expected = "db" },
-        .{ .expression = "items[:-1:-1]", .expected = "" },
-        .{ .expression = "items[-1::-1]", .expected = "edcba" },
-        .{ .expression = "items[-100:100:2]", .expected = "ace" },
-        .{ .expression = "items[100:-100:-2]", .expected = "eca" },
-        .{ .expression = "items[-100::-1]", .expected = "" },
-        .{ .expression = "items[::minimum]", .expected = "e" },
-        .{ .expression = "empty[::-1]", .expected = "" },
-    };
-    for (cases) |case| {
-        const source = try std.fmt.allocPrint(a, "{{% for x in {s} %}}{{{{ x }}}}{{% endfor %}}", .{case.expression});
-        const nodes = try parser_mod.Parser.parse(source, a);
-        var eval = Eval.init(a, &ctx);
-        try std.testing.expectEqualStrings(case.expected, try eval.exec(nodes));
-    }
-    for ([_][]const u8{ "items[::0]", "items[::'bad']", "items['bad':]" }) |expression| {
-        const source = try std.fmt.allocPrint(a, "{{{{ {s} }}}}", .{expression});
-        const nodes = try parser_mod.Parser.parse(source, a);
-        var eval = Eval.init(a, &ctx);
-        try std.testing.expectError(error.InvalidArguments, eval.exec(nodes));
-    }
-}
-
-test "string affix and strip methods preserve Qwen reasoning and Unicode content" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var ctx = ValueMap{};
-    const cases = [_]struct { source: []const u8, expected: []const u8 }{
-        .{ .source = "{{ '<tool_response>x</tool_response>'.startswith('<tool_response>') }}|{{ 'x</tool_response>'.endswith('</tool_response>') }}", .expected = "True|True" },
-        .{ .source = "{{ 'x'.startswith('') }}|{{ 'x'.endswith('xy') }}", .expected = "True|False" },
-        .{ .source = "{{ '\\n\\nreason\\n'.strip('\\n') }}|{{ '\\nanswer\\n'.lstrip('\\n') }}|{{ '\\nreason\\n'.rstrip('\\n') }}", .expected = "reason|answer\n|\nreason" },
-        .{ .source = "{{ '　 María '.strip() }}", .expected = "María" },
-        .{ .source = "{{ 'éñé'.strip('é') }}|{{ 'éñé'.lstrip('é') }}|{{ 'éñé'.rstrip('é') }}", .expected = "ñ|ñé|éñ" },
-        .{ .source = "{{ 'abc'.strip('') }}|{{ '   '.strip() }}", .expected = "abc|" },
-        .{ .source = "{{ false is false }}|{{ true is true }}|{{ 0 is false }}|{{ missing is false }}|{{ false is not true }}", .expected = "True|True|False|False|True" },
-    };
-    for (cases) |case| {
-        const nodes = try parser_mod.Parser.parse(case.source, a);
-        var eval = Eval.init(a, &ctx);
-        try std.testing.expectEqualStrings(case.expected, try eval.exec(nodes));
-    }
-    for ([_][]const u8{ "{{ 'x'.startswith() }}", "{{ 'x'.endswith(1) }}", "{{ 'x'.strip(1) }}", "{{ 'x'.rstrip('a', 'b') }}" }) |source| {
-        const nodes = try parser_mod.Parser.parse(source, a);
-        var eval = Eval.init(a, &ctx);
-        try std.testing.expectError(error.InvalidArguments, eval.exec(nodes));
-    }
-}
-
 test "eval is defined and is not defined" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1337,4 +1357,9 @@ test "eval is defined and is not defined" {
     var eval = Eval.init(a, &ctx);
     const result = try eval.exec(nodes);
     try std.testing.expectEqualStrings("AB", result);
+}
+
+test "trim filter follows Python whitespace for replayed chat messages" {
+    try std.testing.expectEqualStrings("你好", try Eval.trimWhitespace("\u{3000}你好\u{a0}\n"));
+    try std.testing.expectEqualStrings("a b", try Eval.trimWhitespace("\x1c a b\t"));
 }

@@ -90,7 +90,6 @@ pub const AddEmbeddedOptions = struct {
     version: []const u8,
     server_integration_tests: bool = false,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     optimize: std.lang.Optimize,
     strip: bool,
     antfly_imports: AntflyRootImports,
@@ -213,8 +212,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     });
     // Server integration tests supply their own root. Independent tests and
     // the installed library own only local public C API sources.
-    const test_imports = @import("../antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr, .lmdb_engine = options.lmdb_engine };
-    test_imports.configure(b, capi_root_mod, false, link_libc);
+    const test_imports = @import("../antfly/test_support.zig").Imports{ .runtime = antfly_imports, .vopr = options.vopr };
+    test_imports.configure(b, capi_root_mod, link_libc);
     if (options.server_integration_tests) {
         const capi_usermgr_storage_mod = b.createModule(.{
             .root_source_file = b.path("pkg/antfly/src/usermgr/storage_imports.zig"),
@@ -273,11 +272,24 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     });
     native_inference_mod.sanitize_thread = antfly_imports.sanitize_thread;
     antfly_imports.configureInference(b, native_inference_mod, link_libc);
-    const native_inference = @import("shared_library.zig").addProviderArchive(
+    const shared_library = @import("shared_library.zig");
+    const inference_compile_rss = shared_library.inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
+    // Both release entry points emit identical inference and storage compiler commands on this profile.
+    // Darwin-to-Linux ARM64 Debug peaked at 13.02 GB.
+    const native_inference = shared_library.addProviderArchive(
         b,
         native_inference_mod,
         "antfly-inference-core",
-        @import("shared_library.zig").inferenceCompileMaxRss(target.result.os.tag, antfly_imports.shared_inference_core, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory),
+        if (b.graph.host.result.os.tag == .macos and target.result.os.tag == .linux and
+            target.result.cpu.arch == .aarch64 and optimize == .debug)
+            14 * 1024 * 1024 * 1024
+        else
+            shared_library.nativeInferenceCompileMaxRss(b.graph.host.result, target.result, .{
+                .optimize = optimize,
+                .inference_optimize = antfly_imports.inference_server.optimize orelse optimize,
+                .strip = strip,
+                .sanitize_thread = antfly_imports.sanitize_thread,
+            }, inference_compile_rss),
     );
     native_inference.link_function_sections = true;
     native_inference.link_data_sections = true;
@@ -299,14 +311,27 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     // shared storage engine. Link that owner independently of storage discovery.
     if (antfly_imports.image_native_contract != null or antfly_imports.pdf_native_contract != null)
         embedded_api_mod.linkLibrary(native_enrichment);
+    // Contract tests can render shared PDF templates directly from their
+    // local C API root. Its consumer must link the compute owner even when
+    // no embedded API facade (or installed shared library) is reachable.
+    if (antfly_imports.shared_pdf_templates)
+        capi_root_mod.linkLibrary(native_enrichment);
     const native_storage = if (antfly_imports.storage_boundary.shared_core) blk: {
         const owner_options = b.addOptions();
         owner_options.addOption(bool, "shared_storage_core", true);
         owner_options.addOption(bool, "storage_engine_owner", true);
         capi_mod.addOptions("storage_engine_options", owner_options);
-        const owner = @import("shared_library.zig").addProviderArchive(b, capi_mod, "antfly-storage-engine", @import("shared_library.zig").nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, @import("shared_library.zig").storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory)));
+        const storage_compile_rss = shared_library.storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
+        const stage_storage = options.server_integration_tests and antfly_imports.linux_cpu_debug_archives and !strip;
+        const archive_rss = if (stage_storage)
+            shared_library.linux_engine_archive_rss
+        else
+            shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss);
+        const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", archive_rss);
         owner.link_function_sections = true;
         owner.link_data_sections = true;
+        if (stage_storage)
+            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss);
         @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, &.{ native_inference, native_enrichment }) catch @panic("OOM"));
         break :blk owner;
     } else null;
@@ -327,6 +352,25 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     addMacosSdkPaths(b, libantfly_link_mod, target);
     const libantfly = @import("shared_library.zig").addWithStorageOwner(b, libantfly_link_mod, &.{ native_inference, native_enrichment }, native_storage);
     const install_libantfly = libantfly.install;
+    // `zig build lite-mp-bench`, then `zig-out/bin/lite-mp-bench --dir DIR`:
+    // the multi-writer Lite benchmark, linked against the same storage, inference
+    // and enrichment archives as libantfly, so only storage edits recompile.
+    if (native_storage) |storage_owner| {
+        const bench_mod = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/bench/lite_mp_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        antfly_imports.build_info.link(bench_mod);
+        addMacosSdkPaths(b, bench_mod, target);
+        bench_mod.linkLibrary(storage_owner);
+        bench_mod.linkLibrary(native_inference);
+        bench_mod.linkLibrary(native_enrichment);
+        const bench_exe = b.addExecutable(.{ .name = "lite-mp-bench", .root_module = bench_mod });
+        b.step("lite-mp-bench", "Build the multi-writer Lite C API benchmark (zig-out/bin/lite-mp-bench)").dependOn(&b.addInstallArtifact(bench_exe, .{}).step);
+    }
+
     b.addNamedLazyPath("libantfly", libantfly.binary);
     if (native_storage) |owner| {
         const client_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/public_capi_root.zig"), .target = target, .optimize = optimize });
@@ -366,7 +410,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         .optimize = optimize,
     });
     public_consumer_mod.addImport("antfly-embedded", antfly_embedded_pkg_mod);
-    const public_consumer_tests = b.addTest(.{ .root_module = public_consumer_mod });
+    const public_consumer_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = public_consumer_mod });
     b.step("embedded-package-test", "Exercise lake readers and SQL through the public Zig package")
         .dependOn(&b.addRunArtifact(public_consumer_tests).step);
     const package_boundary = @import("embedded_boundary.zig").add(b, antfly_embedded_pkg_mod);
@@ -527,8 +571,11 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     capi_package_test_step.dependOn(&run_cabi_packaging_tests.step);
 
     const capi_model_filters = [_][]const u8{"capi local model "};
+    const extractor_contract_filter = "capi Lite models_dir loads a real extractor";
     const capi_default_filters = [_][]const u8{
+        "lite write amplification",
         "capi lite standalone snapshots",
+        "capi Lite cross-table context sources",
         "issue1015",
         "capi SQL",
         "capi path gate",
@@ -543,12 +590,14 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi system write cursor",
         "capi lite exposes hosted and status-only profiles",
         "capi lite open options validate and configure ttl cleanup",
+        "capi managed inference connections",
         "capi directory restore coordinates with open handles and publishes atomically",
         "capi directory restore publishes with derived work drained",
         "capi handle ids are safe to use after close and across slot reuse",
         "capi handle registry retires a slot instead of wrapping its generation",
         "capi concurrent calls and closes on one handle never touch freed memory",
         "capi text and dense searches succeed while writes commit",
+        "capi search json computes aggregations over named relations",
         "capi execute graph queries honors identity read generation",
         "capi embedded graph catalog and query retain table identities across reopen",
         "capi fact relationships preserve identities and filter before ranking",
@@ -557,6 +606,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi fact edge cleanup releases the owned array exactly once",
         "capi search rejects stale identity generation before readable lease hook",
         "capi search json returns stamped identity generation",
+        "capi Lite binds an unnamed semantic index like the server",
         "packed dense response exposes public ids not doc ordinals",
         "dense response identity generation footer",
         "capi aggregate hits rejects stale identity generation before aggregation materialization",
@@ -578,6 +628,8 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi get edges json does not double free a non-empty edge slice",
         "capi native memory",
         "capi native short lived writers",
+        "capi native separate writer processes",
+        "queued sparse publication releases and resumes admission",
         "capi native marker sweep",
         "capi native unbounded writer admits reusable pool before a large request",
         "capi native allocator proof",
@@ -586,11 +638,17 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi native close bounds proof work",
         "capi native text queries",
         "capi native replacement wait",
+        "capi native full-text index dropped",
+        "capi native text merge drain waits",
+        "capi native full-text index drop interrupted",
+        "capi native full-text index recreated",
         "capi graph replacement retains indexed serving edges",
         "capi native resolver maintenance retries",
         "capi native idle maintenance",
+        "capi native idle redo fold",
+        "capi native refresh during a lane-pinned write does not mark that generation read-only",
         "SQL overlay native pages retain typed cells",
-        "capi Lite models_dir loads a real extractor",
+        extractor_contract_filter,
         "capi Lite promotion resolves ANN",
         "capi Lite promotion retains writer admission",
         "capi inline resolver ownership",
@@ -600,24 +658,43 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi resolver",
         "resolver import cross",
         "run until idle no-progress error maps to a dedicated stalled ABI code, not internal",
+        "DAG violations retain their identity",
         "capi lite merged indexes JSON discovers a standalone asset extractor and chunk enrichment with no owning index",
         "capi lite run until idle drains a standalone chunk enrichment with no owning index",
         "capi lite AddIndexJSON registers a graph config",
         "inline resolver replacement",
         "capi lite AddIndexJSON restores the enrichment catalog when admission rejects the index",
+        "batch wire",
     };
     const memory_capi_check = linked_tests.add(b, .{ .name = "memory-capi-check", .root_module = capi_root_mod, .filters = &.{"capi native memory"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("memory-capi-check", "Compile native memory C ABI persistence tests").dependOn(&memory_capi_check.object.step);
     const memory_capi_tests = linked_tests.add(b, .{ .root_module = capi_root_mod, .filters = &.{"capi native memory"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("memory-capi-test", "Verify native memory persistence through the public C ABI").dependOn(&capiTestRun(b, memory_capi_tests, &.{"capi native memory"}, false).step);
     const capi_compile_filters = capi_default_filters ++ capi_model_filters;
+    const capi_contract_name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract;
+    var capi_contract_gib: usize = switch (target.result.os.tag) {
+        .macos => if (optimize == .debug) 20 else 14,
+        else => 7,
+    };
+    const requested_capi_filters = selectTestFilters(b, &.{});
+    if (!options.server_integration_tests and b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
+    {
+        // Peak + 10% rounded up for the full contracts (19,463,667,712
+        // bytes) and the real extractor contract alone (16,858,439,680).
+        if (requested_capi_filters.len == 0) {
+            capi_contract_gib = 20;
+        } else if (requested_capi_filters.len == 1 and std.mem.eql(u8, requested_capi_filters[0], extractor_contract_filter)) {
+            capi_contract_gib = 18;
+        }
+    }
     const capi_tests = linked_tests.add(b, .{
-        .name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract,
+        .name = capi_contract_name,
         .root_module = capi_root_mod,
         // Keep this consumer's measured native floor separate from its
         // implementation partition; retain authored claims on other profiles.
-        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(@import("../../pkg/antfly/build/test_owner_names.zig").capi_contract, b.graph.host.result, target.result, optimize, @as(usize, if (target.result.os.tag == .macos) 14 else 7) * 1024 * 1024 * 1024),
-        .filters = selectTestFilters(b, &capi_compile_filters),
+        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(capi_contract_name, b.graph.host.result, target.result, optimize, capi_contract_gib * 1024 * 1024 * 1024),
+        .filters = if (requested_capi_filters.len == 0) &capi_compile_filters else requested_capi_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
@@ -641,11 +718,36 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     // it once through capi_default_filters.
     b.step("antfly-remote-content-owner-test", "Verify live remote-content policy snapshots across the storage owner boundary")
         .dependOn(&capiTestRun(b, capi_tests, &.{"storage owner remote content source"}, true).step);
+    // The on-demand harness steps run the report-only harnesses too, with
+    // real barriers so their wall-clock figures mean something. The unit
+    // gate runs only the gates, counting barriers without performing them.
+    const run_write_amplification = capiTestRun(b, capi_tests, &.{"lite write amplification"}, true);
+    run_write_amplification.setEnvironmentVariable("ANTFLY_LITE_WA_REPORTS", "1");
+    run_write_amplification.setEnvironmentVariable("ANTFLY_LITE_WA_REAL_SYNC", "1");
+    b.step("lite-write-amplification", "Run the Lite write-amplification counting harness and print its JSON report")
+        .dependOn(&run_write_amplification.step);
+    const run_write_amplification_cpu = capiTestRun(b, capi_tests, &.{"lite write amplification cpu"}, true);
+    run_write_amplification_cpu.setEnvironmentVariable("ANTFLY_LITE_WA_REPORTS", "1");
+    run_write_amplification_cpu.setEnvironmentVariable("ANTFLY_LITE_WA_REAL_SYNC", "1");
+    b.step("lite-write-amplification-cpu", "Run the Lite write-amplification CPU-cost harness (allocations/syscalls/CPU time per write) and print its JSON report")
+        .dependOn(&run_write_amplification_cpu.step);
     const run_capi_models = capiTestRun(b, capi_tests, &capi_model_filters, true);
     run_capi_models.addArg("--require-no-skips");
     b.step("capi-local-model-test", "Qualify embedded inference with installed embedding, reranking and generation models")
         .dependOn(&run_capi_models.step);
-    const maintenance_activity_tests = b.addTest(.{ .root_module = b.createModule(.{
+    if (options.server_integration_tests) {
+        const native_index_owner_tests = b.addTest(.{
+            .root_module = capi_root_mod,
+            .filters = &.{ "storage owner native index", "storage owner Raft index", "storage owner runtime status" },
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        const index_owner_run = addFilteredTestRunArtifact(b, native_index_owner_tests);
+        b.step("native-index-owner-capi-test", "Verify private native index controls and Raft owner observations through the C ABI")
+            .dependOn(&index_owner_run.step);
+        b.step("index-owner-capi-test", "Verify authority-specific index owner contracts through the C ABI")
+            .dependOn(&index_owner_run.step);
+    }
+    const maintenance_activity_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/capi/maintenance_activity.zig"),
         .target = target,
         .optimize = optimize,
@@ -691,11 +793,11 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
 
     // Resolver and scorer are owned by embedded storage. Run their pure tests
     // in embedded CI as well as the compatibility lib-* test targets.
-    const matcher_tests = b.addTest(.{ .root_module = antfly_imports.matcher });
+    const matcher_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.matcher });
     const run_matcher = b.addRunArtifact(matcher_tests);
     b.step("embedded-matcher-test", "Test the embedded entity matching scorer").dependOn(&run_matcher.step);
     capi_test_step.dependOn(&run_matcher.step);
-    const resolver_tests = b.addTest(.{ .root_module = antfly_imports.resolver });
+    const resolver_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.resolver });
     const run_resolver = b.addRunArtifact(resolver_tests);
     b.step("embedded-resolver-test", "Test the embedded resolver and Unicode helpers").dependOn(&run_resolver.step);
     capi_test_step.dependOn(&run_resolver.step);
@@ -705,7 +807,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         .optimize = optimize,
     });
     antfly_imports.configureEmbedded(b, resolution_test_mod, link_libc);
-    const resolution_tests = b.addTest(.{ .root_module = resolution_test_mod, .filters = &.{ "resolver curation", "resolver review", "resolver adjudication", "resolver backfill skips", "incremental resolution", "processRecordKeys", "reresolveAll", "embedding (cosine) scoring", "db ttl cleanup defers transaction guarded" } });
+    const resolution_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = resolution_test_mod, .filters = &.{ "resolver curation", "resolver review", "resolver adjudication", "resolver backfill skips", "incremental resolution", "processRecordKeys", "reresolveAll", "embedding (cosine) scoring", "db ttl cleanup defers transaction guarded" } });
     const run_resolution = b.addRunArtifact(resolution_tests);
     b.step("embedded-resolver-replay-test", "Test selective embedded resolver replay").dependOn(&run_resolution.step);
     capi_test_step.dependOn(&run_resolution.step);

@@ -116,6 +116,10 @@ pub const Cache = struct {
     }
 
     pub fn acquire(self: *Cache, io: std.Io, key: Key, diagnostic: *compiler.Diagnostic) !Lease {
+        return self.acquireControlled(io, key, diagnostic, null);
+    }
+
+    pub fn acquireControlled(self: *Cache, io: std.Io, key: Key, diagnostic: *compiler.Diagnostic, control: ?compiler.WorkControl) !Lease {
         diagnostic.* = .{};
         try io.checkCancel();
         // Reject before hashing arbitrary request bytes or touching cache state.
@@ -125,7 +129,8 @@ pub const Cache = struct {
         }
         if (key.principal.len > 4096 or key.database.len > 4096 or key.namespace.len > 4096)
             return error.SqlLimitExceeded;
-        const digest = hash(key);
+        const digest = try hash(key, control);
+        if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         var locked = true;
         defer if (locked) self.mutex.unlock(io);
@@ -134,7 +139,12 @@ pub const Cache = struct {
         while (true) {
             if (self.find(digest)) |entry| {
                 self.counters.hits +%= 1;
-                return self.lease(entry);
+                var result = self.lease(entry);
+                self.mutex.unlock(io);
+                locked = false;
+                errdefer result.release(io);
+                if (control) |c| try c.checkpoint(c.ptr);
+                return result;
             }
             if (self.counters.compiling >= self.config.max_concurrent_compiles) return self.busy();
             if (self.counters.entries + self.counters.compiling < self.config.max_entries and
@@ -168,7 +178,7 @@ pub const Cache = struct {
         const entry = try self.allocator.create(Entry);
         errdefer self.allocator.destroy(entry);
         entry.* = .{ .digest = digest, .budget = .{ .backing = self.allocator, .limit = self.config.max_compile_bytes } };
-        entry.compiled = compiler.compileDiagnostic(entry.budget.allocator(), key.statement, self.config.compiler_limits, diagnostic) catch |err| {
+        entry.compiled = compiler.compileDiagnosticControlled(entry.budget.allocator(), key.statement, self.config.compiler_limits, diagnostic, control) catch |err| {
             if (err == error.OutOfMemory and entry.budget.exhausted) {
                 diagnostic.message = "SQL compilation memory budget exceeded";
                 return error.SqlLimitExceeded;
@@ -177,6 +187,7 @@ pub const Cache = struct {
         };
         errdefer entry.compiled.deinit();
         try io.checkCancel();
+        if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         locked = true;
         if (self.find(digest)) |winner| {
@@ -260,13 +271,19 @@ pub const Cache = struct {
     }
 };
 
-fn hash(key: Key) Digest {
+fn hash(key: Key, control: ?compiler.WorkControl) !Digest {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     for ([_][]const u8{ "antfly.sql.compiled-plan.v1", key.principal, key.database, key.namespace, key.statement }) |field| {
         var length: [8]u8 = undefined;
         std.mem.writeInt(u64, &length, field.len, .little);
         hasher.update(&length);
-        hasher.update(field);
+        var rest = field;
+        if (control) |c| while (rest.len > 16 * 1024) {
+            hasher.update(rest[0 .. 16 * 1024]);
+            rest = rest[16 * 1024 ..];
+            try c.checkpoint(c.ptr);
+        };
+        hasher.update(rest);
     }
     return hasher.finalResult();
 }
@@ -297,6 +314,52 @@ test "SQL plan cache leases survive churn, scope partitions and idle LRU is boun
     try std.testing.expectEqual(@as(usize, 0), stats.leases);
 }
 
+test "SQL plan cache owns callable bodies after request storage and lexer scratch are released" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var cache = Cache.init(a, .{});
+    defer cache.deinit(io);
+    const cases = [_]struct { statement: []const u8, body: []const u8 }{
+        .{ .statement = "CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE sql AS $$SELECT 'owned'$$", .body = "SELECT 'owned'" },
+        .{ .statement = "CREATE FUNCTION quoted() RETURNS text LANGUAGE sql AS 'SELECT ''quoted Ω'''", .body = "SELECT 'quoted Ω'" },
+        .{ .statement = "CREATE PROCEDURE p() LANGUAGE plpgsql AS $$BEGIN RAISE NOTICE 'owned'; END$$", .body = "BEGIN RAISE NOTICE 'owned'; END" },
+    };
+    var diagnostic: compiler.Diagnostic = .{};
+    for (cases) |entry| {
+        const request = try a.dupe(u8, entry.statement);
+        defer a.free(request);
+        {
+            var lease = try cache.acquire(io, .{ .statement = request }, &diagnostic);
+            defer lease.release(io);
+            // HTTP releases request storage while immutable cached plans survive.
+            @memset(request, 'x');
+            try std.testing.expectEqualStrings(entry.body, lease.compiled().statement.catalog_ddl.routine.?.body orelse return error.TestUnexpectedResult);
+        }
+        var hit = try cache.acquire(io, .{ .statement = entry.statement }, &diagnostic);
+        defer hit.release(io);
+        try std.testing.expectEqualStrings(entry.body, hit.compiled().statement.catalog_ddl.routine.?.body orelse return error.TestUnexpectedResult);
+        var arena: std.heap.ArenaAllocator = .init(a);
+        defer arena.deinit();
+        const native = @import("antfly_local_sources").sql_catalog.routines;
+        const ddl = hit.compiled().statement.catalog_ddl;
+        const definition = try native.definition(arena.allocator(), ddl.routine.?, .auth_disabled);
+        try native.validateBody(arena.allocator(), .{ .kind = if (ddl.kind == .procedure) .procedure else .function, .id = 1, .generation = 1, .definition = definition });
+    }
+    try std.testing.expectEqual(@as(u64, cases.len), cache.stats(io).hits);
+}
+
+test "SQL plan cache callable body ownership releases partial allocations" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn check(a: std.mem.Allocator) !void {
+            var cache = Cache.init(a, .{});
+            defer cache.deinit(std.testing.io);
+            var diagnostic: compiler.Diagnostic = .{};
+            var lease = try cache.acquire(std.testing.io, .{ .statement = "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS 'SELECT ''owned'''" }, &diagnostic);
+            lease.release(std.testing.io);
+        }
+    }.check, .{});
+}
+
 test "SQL plan cache failures preserve diagnostics and reclaim all admission" {
     const io = std.testing.io;
     var cache = Cache.init(std.testing.allocator, .{ .max_compile_bytes = 128 });
@@ -307,10 +370,41 @@ test "SQL plan cache failures preserve diagnostics and reclaim all admission" {
     try std.testing.expectEqual(@as(usize, 0), cache.stats(io).compiling);
     var normal = Cache.init(std.testing.allocator, .{});
     defer normal.deinit(io);
-    try std.testing.expectError(error.UnsupportedSqlShape, normal.acquire(io, .{ .statement = "SELECT * FROM t FOR UPDATE" }, &diagnostic));
+    try std.testing.expectError(error.UnsupportedSqlShape, normal.acquire(io, .{ .statement = "SELECT id name extra FROM t" }, &diagnostic));
     try std.testing.expect(diagnostic.start > 0);
     try std.testing.expectEqual(@as(usize, 0), normal.stats(io).entries);
     try std.testing.expectEqual(@as(usize, 0), normal.stats(io).compiling);
+}
+
+test "SQL plan cache retains row-lock write admission across cache hits and allocation failures" {
+    const Fixture = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const io = std.testing.io;
+            var cache = Cache.init(a, .{});
+            defer cache.deinit(io);
+            const statements = [_][]const u8{
+                "SELECT * FROM t FOR UPDATE",
+                "SELECT * FROM t FOR NO KEY UPDATE NOWAIT",
+                "SELECT * FROM t FOR SHARE",
+                "SELECT * FROM t FOR KEY SHARE SKIP LOCKED",
+            };
+            var diagnostic: compiler.Diagnostic = .{};
+            for (statements) |statement| {
+                var original = try cache.acquire(io, .{ .statement = statement }, &diagnostic);
+                defer original.release(io);
+                var hit = try cache.acquire(io, .{ .statement = statement }, &diagnostic);
+                defer hit.release(io);
+                try std.testing.expect(original.compiled() == hit.compiled());
+                try std.testing.expect(hit.compiled().uses_row_locks);
+                try std.testing.expect(hit.compiled().requiresWriteAdmission());
+            }
+            try std.testing.expectEqual(@as(u64, statements.len), cache.stats(io).hits);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats(io).leases);
+            try std.testing.expectEqual(@as(usize, 0), cache.stats(io).compiling);
+        }
+    };
+    try Fixture.run(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "SQL plan cache bounds actual live allocation through byte-driven eviction" {

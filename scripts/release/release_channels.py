@@ -74,8 +74,11 @@ class ReleaseSpec:
     source_ref: str | None = None
     source_ref_head: str | None = None
     build_contract_schema: int = 1
+    build_profile: str | None = None
 
-    def document(self) -> dict[str, object]:
+    def document(
+        self, *, platforms: list[dict[str, str]] | None = None
+    ) -> dict[str, object]:
         document: dict[str, object] = {
             "schema_version": 4,
             "tag": self.tag,
@@ -105,6 +108,15 @@ class ReleaseSpec:
                     "source_ref": self.source_ref,
                     "source_ref_head": self.source_ref_head,
                 }
+            )
+        if self.build_profile is not None:
+            from release_profiles import platform_inventory
+
+            document["build_profile"] = self.build_profile
+            document["platforms"] = (
+                platform_inventory(self.build_profile)
+                if platforms is None
+                else platforms
             )
         return document
 
@@ -194,6 +206,7 @@ def build_release_spec(
     source_ref: str | None = None,
     source_ref_head: str | None = None,
     build_contract_schema: int = 1,
+    build_profile: str | None = None,
 ) -> ReleaseSpec:
     from validate_source_contract import runtime_products
 
@@ -216,9 +229,14 @@ def build_release_spec(
             raise SystemExit(f"invalid release source ref: {source_ref}")
         if not re.fullmatch(r"[0-9a-f]{40}", str(source_ref_head)):
             raise SystemExit(f"invalid release source ref head: {source_ref_head}")
-    channel_name, _ = resolve_channel(
+    channel_name, channel = resolve_channel(
         tag, requested_channel, policy, allow_legacy=allow_legacy
     )
+    from release_profiles import products_for_profile
+
+    products_for_profile(build_contract_schema, build_profile)
+    if build_profile == "prerelease" and channel["tag_kind"] != "prerelease":
+        raise SystemExit("prerelease build profile requires a prerelease channel")
     registry = registry_identity(tag, allow_legacy=allow_legacy)
     return ReleaseSpec(
         tag=tag,
@@ -232,6 +250,7 @@ def build_release_spec(
         source_ref=source_ref,
         source_ref_head=source_ref_head,
         build_contract_schema=build_contract_schema,
+        build_profile=build_profile,
     )
 
 
@@ -264,14 +283,49 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     if policy.get("schema_version") != 4:
         raise SystemExit(f"unsupported release-channel schema in {path}")
     channels = policy.get("channels")
-    if not isinstance(channels, dict) or set(channels) != CHANNEL_NAMES:
+    if not isinstance(channels, dict) or not CHANNEL_NAMES <= set(channels):
         raise SystemExit("release-channel policy must define stable, next, and nightly")
 
     destinations: set[tuple[str, str]] = set()
     journal_keys: set[str] = set()
     for name, channel in channels.items():
+        if not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+            raise SystemExit(f"invalid release channel name: {name}")
         if not isinstance(channel, dict) or REQUIRED_FIELDS - channel.keys():
             raise SystemExit(f"release channel {name} is missing required fields")
+        if name not in CHANNEL_NAMES:
+            line = channel.get("release_line")
+            if (
+                not isinstance(line, str)
+                or not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", line)
+                or channel["tag_kind"] not in {"stable", "prerelease"}
+                or channel["ordering"] != "semver"
+                or channel["retention"]
+                != (
+                    {"mode": "forever"}
+                    if channel["tag_kind"] == "stable"
+                    else channels["next"]["retention"]
+                )
+                or channel["github_release"]
+                != ("release" if channel["tag_kind"] == "stable" else "prerelease")
+                or channel["publish_homebrew"]
+                or channel["object_static_files"]
+            ):
+                raise SystemExit(
+                    f"release channel {name} has invalid maintenance policy"
+                )
+            if any(
+                other != name
+                and document.get("release_line") == line
+                and document.get("tag_kind") == channel["tag_kind"]
+                for other, document in channels.items()
+                if isinstance(document, dict)
+            ):
+                raise SystemExit(
+                    f"release line {line} has duplicate {channel['tag_kind']} maintenance channels"
+                )
+        elif "release_line" in channel:
+            raise SystemExit(f"global channel {name} cannot restrict a release line")
         if channel["tag_kind"] not in {"stable", "prerelease", "nightly"}:
             raise SystemExit(f"release channel {name} has invalid tag_kind")
         if channel["ordering"] not in {"semver", "sequence"}:
@@ -285,7 +339,7 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
             <= {"github-latest", "npm", "object-storage", "homebrew"}
         ):
             raise SystemExit(f"release channel {name} has invalid bootstrap_sources")
-        if channel["github_release"] not in {"latest", "prerelease", "none"}:
+        if channel["github_release"] not in {"latest", "release", "prerelease", "none"}:
             raise SystemExit(f"release channel {name} has invalid GitHub mode")
         expected_bootstrap_sources = {"object-storage"}
         if channel["publish_npm"]:
@@ -365,6 +419,7 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     if {
         name: (channel["tag_kind"], channel["ordering"])
         for name, channel in channels.items()
+        if name in CHANNEL_NAMES
     } != {
         "stable": ("stable", "semver"),
         "next": ("prerelease", "semver"),
@@ -421,7 +476,11 @@ def validate_observed_channel_tag(
     channel = policy["channels"].get(channel_name)
     if not isinstance(channel, dict):
         raise SystemExit(f"unknown release channel: {channel_name}")
-    _, prerelease = parse_version(tag)
+    core, prerelease = parse_version(tag)
+    if channel.get("release_line") not in (None, f"{core[0]}.{core[1]}"):
+        raise SystemExit(
+            f"release channel {channel_name} requires line {channel['release_line']}"
+        )
     if not CONTAINER_TAG_PATTERN.fullmatch(tag):
         raise SystemExit(
             f"release tag cannot be represented by the container registry: {tag}"
@@ -463,9 +522,15 @@ def resolve_channel(
     allow_legacy: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     policy = policy or load_policy()
-    _, prerelease = parse_version(tag)
+    core, prerelease = parse_version(tag)
     if requested == "auto":
         requested = "next" if prerelease is not None else "stable"
+        line = f"{core[0]}.{core[1]}"
+        kind = "stable" if prerelease is None else "prerelease"
+        for name, channel in policy["channels"].items():
+            if channel.get("release_line") == line and channel["tag_kind"] == kind:
+                requested = name
+                break
     validate_channel_tag(tag, requested, policy, allow_legacy=allow_legacy)
     return requested, dict(policy["channels"][requested])
 
@@ -486,6 +551,11 @@ def compare_channel_tags(
     return (left_sequence > right_sequence) - (left_sequence < right_sequence)
 
 
+def embedded_publication_enabled(channel: dict[str, Any]) -> bool:
+    """Retain and publish embedded inputs for every registry-enabled stable channel."""
+    return channel["tag_kind"] == "stable" and channel["publish_npm"]
+
+
 def github_outputs(
     channel_name: str,
     channel: dict[str, Any],
@@ -493,7 +563,10 @@ def github_outputs(
     *,
     allow_legacy: bool = False,
 ) -> dict[str, str]:
-    result = {"channel": channel_name}
+    result = {
+        "channel": channel_name,
+        "publish_embedded": str(embedded_publication_enabled(channel)).lower(),
+    }
     for key, value in channel.items():
         if isinstance(value, bool):
             result[key] = str(value).lower()
@@ -521,6 +594,7 @@ def main() -> int:
     parser.add_argument("--source-ref-head")
     parser.add_argument("--allow-legacy", action="store_true")
     parser.add_argument("--build-contract-schema", type=int, default=1)
+    parser.add_argument("--build-profile", choices=("full", "prerelease"))
     args = parser.parse_args()
 
     policy = load_policy()
@@ -547,6 +621,7 @@ def main() -> int:
             source_ref=args.source_ref,
             source_ref_head=args.source_ref_head,
             build_contract_schema=args.build_contract_schema,
+            build_profile=args.build_profile,
         )
         print(json.dumps(spec.document(), indent=2, sort_keys=True))
         return 0

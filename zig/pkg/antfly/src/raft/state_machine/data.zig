@@ -15,8 +15,8 @@
 
 const std = @import("std");
 const raft_engine = @import("raft_engine");
-const applied_sink_mod = @import("applied_sink.zig");
-const mod = @import("mod.zig");
+const applied_sink_mod = @import("../../replication/applied_sink.zig");
+const mod = @import("../../replication/application.zig");
 
 pub const DataStateMachine = struct {
     alloc: std.mem.Allocator,
@@ -61,6 +61,18 @@ pub const DataStateMachine = struct {
         read_states: []const raft_engine.core.ReadState,
     ) !void {
         const self: *DataStateMachine = @ptrCast(@alignCast(ptr));
+        if (self.delegate == null and (snapshot != null or committed_entries.len != 0)) {
+            if (self.snapshot_builder) |builder| if (builder.requiresApplyDelegate()) return error.StorageKernelOwnerUnavailable;
+        }
+        const RaftRequest = @import("../../replication/request_identity.zig").RaftRequest;
+        const apply_owned_projection = for (committed_entries) |entry| {
+            if (entry.entry_type == .normal and RaftRequest.isEnvelope(entry.data)) break true;
+        } else false;
+        const ordered_apply = if (apply_owned_projection)
+            (self.delegate orelse return error.StorageKernelOwnerUnavailable).vtable.apply_ready_with_projection orelse
+                return error.StorageKernelOwnerUnavailable
+        else
+            null;
         if (snapshot) |value| {
             if (self.snapshot_builder) |snapshot_builder| {
                 const installed = snapshot_builder.installSnapshot(
@@ -74,7 +86,7 @@ pub const DataStateMachine = struct {
                 }
             }
         }
-        if (committed_entries.len > 0) {
+        if (!apply_owned_projection and committed_entries.len > 0) {
             if (self.snapshot_builder) |snapshot_builder| {
                 const payload = try mod.encodeCommittedEntries(self.alloc, committed_entries);
                 defer self.alloc.free(payload);
@@ -86,7 +98,11 @@ pub const DataStateMachine = struct {
             }
         }
         if (self.delegate) |delegate| {
-            try delegate.applyReady(group_id, snapshot, committed_entries, read_states);
+            if (ordered_apply) |apply| {
+                try apply(delegate.ptr, group_id, snapshot, committed_entries, read_states);
+            } else {
+                try delegate.applyReady(group_id, snapshot, committed_entries, read_states);
+            }
         }
         const applied_index = if (committed_entries.len > 0)
             committed_entries[committed_entries.len - 1].index
@@ -98,9 +114,9 @@ pub const DataStateMachine = struct {
     }
 
     fn isApplyRetryable(_: *anyopaque, _: u64, err: anyerror) bool {
-        // Both durable projection admission and the document delegate normalize
-        // replay-safe capacity/owner contention to this boundary.
-        return err == error.RaftApplyWriterUnavailable;
+        // Prepared-owner admission may yield before the ordered adapter runs.
+        // Both that contract and normalized writer contention are replay-safe.
+        return err == error.RaftApplyWriterUnavailable or err == error.StorageOwnerAdmissionPending;
     }
 
     fn retireGroup(ptr: *anyopaque, group_id: raft_engine.core.types.GroupId) void {

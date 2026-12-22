@@ -48,6 +48,66 @@ func (e ErrorVersion) Valid() bool {
 	}
 }
 
+// Defines values for GraphTemporalBindingHistory.
+const (
+	CurrentState GraphTemporalBindingHistory = "current_state"
+)
+
+// Valid indicates whether the value is a known member of the GraphTemporalBindingHistory enum.
+func (e GraphTemporalBindingHistory) Valid() bool {
+	switch e {
+	case CurrentState:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GraphTemporalBindingMapping.
+const (
+	NativeIntervalsV1 GraphTemporalBindingMapping = "native_intervals_v1"
+)
+
+// Valid indicates whether the value is a known member of the GraphTemporalBindingMapping enum.
+func (e GraphTemporalBindingMapping) Valid() bool {
+	switch e {
+	case NativeIntervalsV1:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for KnowledgeDeclarationMode.
+const (
+	InstanceOneAudience KnowledgeDeclarationMode = "instance_one_audience"
+)
+
+// Valid indicates whether the value is a known member of the KnowledgeDeclarationMode enum.
+func (e KnowledgeDeclarationMode) Valid() bool {
+	switch e {
+	case InstanceOneAudience:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for KnowledgeDeclarationVersion.
+const (
+	KnowledgeDeclarationVersionN1 KnowledgeDeclarationVersion = 1
+)
+
+// Valid indicates whether the value is a known member of the KnowledgeDeclarationVersion enum.
+func (e KnowledgeDeclarationVersion) Valid() bool {
+	switch e {
+	case KnowledgeDeclarationVersionN1:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for ProcessingJobRequestAction.
 const (
 	Advance ProcessingJobRequestAction = "advance"
@@ -114,6 +174,27 @@ func (e ProcessingPresetMetric) Valid() bool {
 	case ProcessingPresetMetricInnerProduct:
 		return true
 	case ProcessingPresetMetricL2Squared:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ReconciliationStatusState.
+const (
+	ReconciliationStatusStateFailed  ReconciliationStatusState = "failed"
+	ReconciliationStatusStatePending ReconciliationStatusState = "pending"
+	ReconciliationStatusStateReady   ReconciliationStatusState = "ready"
+)
+
+// Valid indicates whether the value is a known member of the ReconciliationStatusState enum.
+func (e ReconciliationStatusState) Valid() bool {
+	switch e {
+	case ReconciliationStatusStateFailed:
+		return true
+	case ReconciliationStatusStatePending:
+		return true
+	case ReconciliationStatusStateReady:
 		return true
 	default:
 		return false
@@ -387,6 +468,39 @@ func (e VectorSpaceQueryModality) Valid() bool {
 	}
 }
 
+// Defines values for GetSourceParamsView.
+const (
+	Declaration GetSourceParamsView = "declaration"
+	Full        GetSourceParamsView = "full"
+)
+
+// Valid indicates whether the value is a known member of the GetSourceParamsView enum.
+func (e GetSourceParamsView) Valid() bool {
+	switch e {
+	case Declaration:
+		return true
+	case Full:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PutSourceParamsIfNoneMatch.
+const (
+	Asterisk PutSourceParamsIfNoneMatch = "*"
+)
+
+// Valid indicates whether the value is a known member of the PutSourceParamsIfNoneMatch enum.
+func (e PutSourceParamsIfNoneMatch) Valid() bool {
+	switch e {
+	case Asterisk:
+		return true
+	default:
+		return false
+	}
+}
+
 // ArtifactBinding defines model for ArtifactBinding.
 type ArtifactBinding struct {
 	Artifact      string `json:"artifact"`
@@ -400,23 +514,47 @@ type ArtifactBinding struct {
 
 // Capabilities defines model for Capabilities.
 type Capabilities struct {
-	ArtifactDiscovery bool                `json:"artifact_discovery,omitempty,omitzero"`
-	CancelRuns        bool                `json:"cancel_runs"`
-	ConfigurationUrl  string              `json:"configuration_url,omitempty,omitzero"`
-	ConfigureSources  bool                `json:"configure_sources,omitempty,omitzero"`
-	MediaProxy        bool                `json:"media_proxy,omitempty,omitzero"`
-	PerSourceRuns     bool                `json:"per_source_runs"`
-	ProcessingJobs    bool                `json:"processing_jobs,omitempty,omitzero"`
-	ProcessingPresets bool                `json:"processing_presets,omitempty,omitzero"`
-	PurgeSources      bool                `json:"purge_sources,omitempty,omitzero"`
-	Runtime           string              `json:"runtime"`
-	SearchVersions    []int               `json:"search_versions,omitempty,omitzero"`
-	SerializedRuns    bool                `json:"serialized_runs,omitempty,omitzero"`
-	Version           CapabilitiesVersion `json:"version"`
+	ArtifactDiscovery bool   `json:"artifact_discovery,omitempty,omitzero"`
+	CancelRuns        bool   `json:"cancel_runs"`
+	ConfigurationUrl  string `json:"configuration_url,omitempty,omitzero"`
+	ConfigureSources  bool   `json:"configure_sources,omitempty,omitzero"`
+	FederatedSearch   bool   `json:"federated_search,omitempty,omitzero"`
+
+	// KnowledgeAudience Runtime deployment boundary, absent when knowledge is disabled.
+	KnowledgeAudience string `json:"knowledge_audience,omitempty,omitzero"`
+	KnowledgeVersions []int  `json:"knowledge_versions,omitempty,omitzero"`
+	MediaProxy        bool   `json:"media_proxy,omitempty,omitzero"`
+	PerSourceRuns     bool   `json:"per_source_runs"`
+	ProcessingJobs    bool   `json:"processing_jobs,omitempty,omitzero"`
+	ProcessingPresets bool   `json:"processing_presets,omitempty,omitzero"`
+	PurgeSources      bool   `json:"purge_sources,omitempty,omitzero"`
+
+	// RevisionPreconditions PUT /sources/{source_id} honors If-Match declaration revisions and If-None-Match: * create-only writes.
+	RevisionPreconditions bool                `json:"revision_preconditions,omitempty,omitzero"`
+	Runtime               string              `json:"runtime"`
+	SearchVersions        []int               `json:"search_versions,omitempty,omitzero"`
+	SerializedRuns        bool                `json:"serialized_runs,omitempty,omitzero"`
+	Version               CapabilitiesVersion `json:"version"`
 }
 
 // CapabilitiesVersion defines model for Capabilities.Version.
 type CapabilitiesVersion int
+
+// EntityBinding defines model for EntityBinding.
+type EntityBinding struct {
+	// Index Native graph index owning the resolver.
+	Index         string `json:"index"`
+	LocationField string `json:"location_field,omitempty,omitzero"`
+	Name          string `json:"name"`
+
+	// Namespace Stable key prefix ending in /. Candidate enumeration/order is never part of identity.
+	Namespace          string `json:"namespace"`
+	ResolutionArtifact string `json:"resolution_artifact"`
+	Resolver           string `json:"resolver"`
+	SchemaUri          string `json:"schema_uri,omitempty,omitzero"`
+	SourceArtifact     string `json:"source_artifact"`
+	Table              string `json:"table"`
+}
 
 // Error defines model for Error.
 type Error struct {
@@ -436,6 +574,96 @@ type ExactRetrieval struct {
 type FullTextRetrieval struct {
 	Default bool   `json:"default,omitempty,omitzero"`
 	Index   string `json:"index"`
+}
+
+// GraphBinding defines model for GraphBinding.
+type GraphBinding struct {
+	Artifacts     []string             `json:"artifacts"`
+	Entities      []string             `json:"entities,omitempty,omitzero"`
+	Index         string               `json:"index"`
+	LocationField string               `json:"location_field,omitempty,omitzero"`
+	Name          string               `json:"name"`
+	SchemaUri     string               `json:"schema_uri,omitempty,omitzero"`
+	Temporal      GraphTemporalBinding `json:"temporal"`
+}
+
+// GraphTemporalBinding defines model for GraphTemporalBinding.
+type GraphTemporalBinding struct {
+	// History Filters retained current relationship metadata; no complete historical replay promise. Missing valid bounds are open; known_at requires created_at.
+	History GraphTemporalBindingHistory `json:"history"`
+	Mapping GraphTemporalBindingMapping `json:"mapping"`
+}
+
+// GraphTemporalBindingHistory Filters retained current relationship metadata; no complete historical replay promise. Missing valid bounds are open; known_at requires created_at.
+type GraphTemporalBindingHistory string
+
+// GraphTemporalBindingMapping defines model for GraphTemporalBinding.Mapping.
+type GraphTemporalBindingMapping string
+
+// InferenceChange defines model for InferenceChange.
+type InferenceChange struct {
+	Action             string   `json:"action"`
+	AllowLiveInference *bool    `json:"allow_live_inference,omitempty"`
+	ApiKeyRef          string   `json:"api_key_ref,omitempty,omitzero"`
+	Decider            string   `json:"decider,omitempty,omitzero"`
+	Generator          string   `json:"generator,omitempty,omitzero"`
+	Model              string   `json:"model,omitempty,omitzero"`
+	Name               string   `json:"name,omitempty,omitzero"`
+	Provider           string   `json:"provider,omitempty,omitzero"`
+	Threshold          *float64 `json:"threshold,omitempty"`
+	Value              string   `json:"value,omitempty,omitzero"`
+}
+
+// InferenceSettings defines model for InferenceSettings.
+type InferenceSettings struct {
+	AllowLiveInference *bool                  `json:"allow_live_inference,omitempty"`
+	Decider            string                 `json:"decider,omitempty,omitzero"`
+	Deciders           map[string]SourceModel `json:"deciders"`
+	Generator          string                 `json:"generator,omitempty,omitzero"`
+	Generators         map[string]SourceModel `json:"generators"`
+	Threshold          *float64               `json:"threshold,omitempty"`
+}
+
+// KnowledgeDeclaration defines model for KnowledgeDeclaration.
+type KnowledgeDeclaration struct {
+	// Audience Opaque runtime-controlled audience identity; all participating inputs, entities, curation and graph outputs must share this audience.
+	Audience string          `json:"audience"`
+	Entities []EntityBinding `json:"entities,omitempty,omitzero"`
+	Graphs   []GraphBinding  `json:"graphs,omitempty,omitzero"`
+
+	// Mode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+	Mode    KnowledgeDeclarationMode    `json:"mode"`
+	Version KnowledgeDeclarationVersion `json:"version"`
+}
+
+// KnowledgeDeclarationMode Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported.
+type KnowledgeDeclarationMode string
+
+// KnowledgeDeclarationVersion defines model for KnowledgeDeclaration.Version.
+type KnowledgeDeclarationVersion int
+
+// KnowledgeRequest defines model for KnowledgeRequest.
+type KnowledgeRequest struct {
+	Depth int `json:"depth,omitempty,omitzero"`
+
+	// Entity Optional entity binding from the selected graph. Derives the native start table; arbitrary table qualifiers are not accepted.
+	Entity          string   `json:"entity,omitempty,omitzero"`
+	Graph           string   `json:"graph"`
+	KnownAt         string   `json:"known_at,omitempty,omitzero"`
+	Limit           int      `json:"limit,omitempty,omitzero"`
+	RequireSnapshot bool     `json:"require_snapshot,omitempty,omitzero"`
+	Start           []string `json:"start"`
+	ValidAt         string   `json:"valid_at,omitempty,omitzero"`
+}
+
+// KnowledgeStatus defines model for KnowledgeStatus.
+type KnowledgeStatus struct {
+	Audience   string                 `json:"audience,omitempty,omitzero"`
+	Entities   []RepresentationStatus `json:"entities"`
+	Graphs     []RepresentationStatus `json:"graphs"`
+	Mode       string                 `json:"mode"`
+	ObservedAt int                    `json:"observed_at"`
+	Version    int                    `json:"version"`
 }
 
 // Mutation defines model for Mutation.
@@ -460,6 +688,9 @@ type Permissions struct {
 // ProcessingDeclaration defines model for ProcessingDeclaration.
 type ProcessingDeclaration struct {
 	Indexes []NativeIndexDeclaration `json:"indexes,omitempty,omitzero"`
+
+	// SubstringFields Table field paths requiring a substring representation for exact grep candidate selection. Affects physical search indexes independently of producer identity.
+	SubstringFields []string `json:"substring_fields,omitempty,omitzero"`
 }
 
 // ProcessingJobRequest defines model for ProcessingJobRequest.
@@ -481,6 +712,9 @@ type ProcessingPreset struct {
 	Metric         ProcessingPresetMetric `json:"metric,omitempty,omitzero"`
 	Name           string                 `json:"name"`
 	ProducerConfig map[string]interface{} `json:"producer_config,omitempty,omitzero"`
+
+	// SubstringIndex Request indexed substring candidates on the emitted text field. Adds index storage and build work.
+	SubstringIndex bool `json:"substring_index,omitempty,omitzero"`
 }
 
 // ProcessingPresetKind defines model for ProcessingPreset.Kind.
@@ -493,8 +727,85 @@ type ProcessingPresetMetric string
 type ProcessingPreview struct {
 	Artifact   ArtifactBinding       `json:"artifact"`
 	Processing ProcessingDeclaration `json:"processing"`
+	SchemaPlan *SubstringSchemaPlan  `json:"schema_plan,omitempty"`
 	Stream     SearchStream          `json:"stream"`
 }
+
+// RankedCatalog defines model for RankedCatalog.
+type RankedCatalog struct {
+	Data       []RankedSource `json:"data"`
+	NextCursor string         `json:"next_cursor,omitempty,omitzero"`
+	Revision   string         `json:"revision"`
+}
+
+// RankedHit defines model for RankedHit.
+type RankedHit struct {
+	ItemId      string   `json:"item_id"`
+	Probability *float64 `json:"probability,omitempty"`
+	Snippet     string   `json:"snippet,omitempty,omitzero"`
+	SourceId    string   `json:"source_id"`
+	Title       string   `json:"title"`
+	Uri         string   `json:"uri,omitempty,omitzero"`
+}
+
+// RankedOutcome defines model for RankedOutcome.
+type RankedOutcome struct {
+	Consistency string `json:"consistency,omitempty,omitzero"`
+	Method      string `json:"method,omitempty,omitzero"`
+	ObservedAt  int    `json:"observed_at"`
+	RetryAfter  int    `json:"retry_after,omitempty,omitzero"`
+	SourceId    string `json:"source_id"`
+	Status      string `json:"status"`
+	Truncated   bool   `json:"truncated,omitempty,omitzero"`
+}
+
+// RankedRequest defines model for RankedRequest.
+type RankedRequest struct {
+	AllowLive       bool              `json:"allow_live,omitempty,omitzero"`
+	Decider         string            `json:"decider,omitempty,omitzero"`
+	Filters         map[string]string `json:"filters,omitempty,omitzero"`
+	Generator       string            `json:"generator,omitempty,omitzero"`
+	Limit           int               `json:"limit,omitempty,omitzero"`
+	Method          string            `json:"method,omitempty,omitzero"`
+	RequireSnapshot bool              `json:"require_snapshot,omitempty,omitzero"`
+	Revision        string            `json:"revision"`
+	Sources         []string          `json:"sources"`
+
+	// Task Omit for ranked retrieval. ask filters evidence with decisions. answer also requests a cited generation.
+	Task      string   `json:"task,omitempty,omitzero"`
+	Text      string   `json:"text"`
+	Threshold *float64 `json:"threshold,omitempty"`
+}
+
+// RankedResponse defines model for RankedResponse.
+type RankedResponse struct {
+	Answer       string          `json:"answer,omitempty,omitzero"`
+	AnswerStatus string          `json:"answer_status,omitempty,omitzero"`
+	Hits         []RankedHit     `json:"hits"`
+	Outcomes     []RankedOutcome `json:"outcomes"`
+	Partial      bool            `json:"partial"`
+	Truncated    bool            `json:"truncated"`
+}
+
+// RankedSource defines model for RankedSource.
+type RankedSource struct {
+	Filters  []string `json:"filters,omitempty,omitzero"`
+	Id       string   `json:"id"`
+	LastSync int      `json:"last_sync,omitempty,omitzero"`
+	Methods  []string `json:"methods,omitempty,omitzero"`
+	Mode     string   `json:"mode"`
+	Name     string   `json:"name"`
+	Provider string   `json:"provider"`
+	Status   string   `json:"status"`
+}
+
+// ReconciliationStatus defines model for ReconciliationStatus.
+type ReconciliationStatus struct {
+	State ReconciliationStatusState `json:"state"`
+}
+
+// ReconciliationStatusState defines model for ReconciliationStatus.State.
+type ReconciliationStatusState string
 
 // RepresentationStatus defines model for RepresentationStatus.
 type RepresentationStatus struct {
@@ -522,8 +833,11 @@ type Run struct {
 	Id            string       `json:"id"`
 	Operation     RunOperation `json:"operation,omitempty,omitzero"`
 	Outcome       RunOutcome   `json:"outcome"`
-	SourceId      string       `json:"source_id"`
-	State         RunState     `json:"state"`
+
+	// RetryAt Earliest scheduled retry, as Unix seconds.
+	RetryAt  int64    `json:"retry_at,omitempty,omitzero"`
+	SourceId string   `json:"source_id"`
+	State    RunState `json:"state"`
 }
 
 // RunOperation defines model for Run.Operation.
@@ -607,16 +921,22 @@ type Source struct {
 	Connection           string                 `json:"connection"`
 	Id                   string                 `json:"id"`
 	Identity             SourceIdentity         `json:"identity,omitempty,omitzero"`
+	Knowledge            *KnowledgeDeclaration  `json:"knowledge,omitempty"`
+	KnowledgeStatus      *KnowledgeStatus       `json:"knowledge_status,omitempty"`
 	Name                 string                 `json:"name"`
 	PermissionTtlSeconds int                    `json:"permission_ttl_seconds,omitempty,omitzero"`
 	Permissions          Permissions            `json:"permissions"`
 	Processing           *ProcessingDeclaration `json:"processing,omitempty"`
 
 	// Publication Native acquisition is the default: text stays inline and binary originals are revision-pinned for native artifact producers.
-	Publication SourcePublication `json:"publication"`
+	Publication          SourcePublication     `json:"publication"`
+	ReconciliationStatus *ReconciliationStatus `json:"reconciliation_status,omitempty"`
 
 	// Rekeys Set only on a PUT response. True when the call makes the next sync re-key this source's existing rows. A new source, or one that already has a namespace, never re-keys.
-	Rekeys       bool          `json:"rekeys,omitempty,omitzero"`
+	Rekeys bool `json:"rekeys,omitempty,omitzero"`
+
+	// Revision Opaque declaration revision returned by GET and PUT. Covers declared fields only; run state and search status do not change it. Ignored when submitted.
+	Revision     string        `json:"revision,omitempty,omitzero"`
 	SearchStatus *SearchStatus `json:"search_status,omitempty"`
 
 	// SearchVersion Omitted/1 uses legacy text bindings. Version 2 enables SearchStream retrieval and artifact declarations.
@@ -639,14 +959,26 @@ type SourceIdentity struct {
 	Namespace string `json:"namespace,omitempty,omitzero"`
 }
 
+// SourceModel defines model for SourceModel.
+type SourceModel struct {
+	ApiKeyRef string `json:"api_key_ref,omitempty,omitzero"`
+	Model     string `json:"model"`
+	Provider  string `json:"provider"`
+}
+
 // SourcePage defines model for SourcePage.
 type SourcePage struct {
 	Data       []Source `json:"data"`
 	NextCursor string   `json:"next_cursor,omitempty,omitzero"`
 }
 
-// TextStream defines model for TextStream.
-type TextStream = SearchStream
+// SubstringSchemaPlan defines model for SubstringSchemaPlan.
+type SubstringSchemaPlan struct {
+	ChangedFields             []string               `json:"changed_fields"`
+	FullTextRebuildCandidates []string               `json:"full_text_rebuild_candidates,omitempty,omitzero"`
+	IfMatch                   string                 `json:"if_match,omitempty,omitzero"`
+	Schema                    map[string]interface{} `json:"schema,omitempty,omitzero"`
+}
 
 // VectorSpace defines model for VectorSpace.
 type VectorSpace struct {
@@ -670,6 +1002,12 @@ type VectorSpaceMetric string
 // VectorSpaceQueryModality defines model for VectorSpace.QueryModality.
 type VectorSpaceQueryModality string
 
+// RankedCatalogParams defines parameters for RankedCatalog.
+type RankedCatalogParams struct {
+	Limit  int    `form:"limit,omitempty" json:"limit,omitempty,omitzero"`
+	Cursor string `form:"cursor,omitempty" json:"cursor,omitempty,omitzero"`
+}
+
 // ListSourcesParams defines parameters for ListSources.
 type ListSourcesParams struct {
 	Limit  int    `form:"limit,omitempty" json:"limit,omitempty,omitzero"`
@@ -680,6 +1018,27 @@ type ListSourcesParams struct {
 type RemoveSourceParams struct {
 	Purge bool `form:"purge,omitempty" json:"purge,omitempty,omitzero"`
 }
+
+// GetSourceParams defines parameters for GetSource.
+type GetSourceParams struct {
+	// View declaration requests configuration, revision and reconciliation state without native readiness observations. Older runtimes may return full observations.
+	View GetSourceParamsView `form:"view,omitempty" json:"view,omitempty,omitzero"`
+}
+
+// GetSourceParamsView defines parameters for GetSource.
+type GetSourceParamsView string
+
+// PutSourceParams defines parameters for PutSource.
+type PutSourceParams struct {
+	// IfMatch Quoted declaration revision from a prior GET (strong tag only).
+	IfMatch string `json:"If-Match,omitempty,omitzero"`
+
+	// IfNoneMatch Use * to create the source only if it does not already exist.
+	IfNoneMatch PutSourceParamsIfNoneMatch `json:"If-None-Match,omitempty,omitzero"`
+}
+
+// PutSourceParamsIfNoneMatch defines parameters for PutSource.
+type PutSourceParamsIfNoneMatch string
 
 // ListSourceRunsParams defines parameters for ListSourceRuns.
 type ListSourceRunsParams struct {
@@ -692,8 +1051,17 @@ type StartSourceRunParams struct {
 	IdempotencyKey string `json:"Idempotency-Key"`
 }
 
+// PostSourceInferenceJSONRequestBody defines body for PostSourceInference for application/json ContentType.
+type PostSourceInferenceJSONRequestBody = InferenceChange
+
+// RankedSearchJSONRequestBody defines body for RankedSearch for application/json ContentType.
+type RankedSearchJSONRequestBody = RankedRequest
+
 // PutSourceJSONRequestBody defines body for PutSource for application/json ContentType.
 type PutSourceJSONRequestBody = Source
+
+// QuerySourceKnowledgeJSONRequestBody defines body for QuerySourceKnowledge for application/json ContentType.
+type QuerySourceKnowledgeJSONRequestBody = KnowledgeRequest
 
 // OperateProcessingJobJSONRequestBody defines body for OperateProcessingJob for application/json ContentType.
 type OperateProcessingJobJSONRequestBody = ProcessingJobRequest

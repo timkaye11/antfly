@@ -34,7 +34,7 @@ pub const Weights = struct {
             .lazy_weights = .empty,
             .allow_direct_quant = false,
             .prefer_f32_dense_tensors = true,
-            .allow_immutable_f32_weight_borrow = true,
+            .f32_weight_borrow = .immutable_model_values,
         };
         metal.initPrefetchQueue(store, a);
         return .{ .allocator = a, .store = store };

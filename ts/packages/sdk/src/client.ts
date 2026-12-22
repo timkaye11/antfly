@@ -1,3 +1,4 @@
+import { answerRetrieval } from "./answer-retrieval.js";
 import { AntflyHTTPError, AntflyResponseError } from "./errors.js";
 import { encodeGraphParameter } from "./graph-wire.js";
 import {
@@ -8,6 +9,7 @@ import {
   seriesQuery,
   seriesRead,
   seriesResults,
+  seriesTimestampNanoseconds,
 } from "./time-series.js";
 /**
  * Antfly SDK Client
@@ -39,6 +41,12 @@ import {
   type OrdinaryPaths,
 } from "./memory.js";
 import type { components, paths } from "./public-api.js";
+import { RequestAdmission } from "./request-admission.js";
+import {
+  sqlCatalogObjectKinds,
+  sqlCatalogOperationKinds,
+  sqlCatalogOperationStates,
+} from "./sql-catalog-contract.generated.js";
 import { parseSSEFrames } from "./sse.js";
 import type {
   AntflyAuth,
@@ -77,6 +85,7 @@ import type {
   GraphWriteStatus,
   IndexMaintenanceRequest,
   IndexMaintenanceResponse,
+  IndexPublicationStatus,
   IndexStatus,
   LinearMergeRequest,
   LinearMergeResult,
@@ -114,9 +123,13 @@ import type {
   RetrievalAgentStreamCallbacks,
   RunResearchJobOptions,
   ScanKeysRequest,
+  SchemaValidationStatus,
+  SQLCatalogOperationReceipt,
   SQLConnectionOpenRequest,
   SQLConnectionResponse,
   SQLDiagnostic,
+  SQLNotificationPage,
+  SQLNotificationPollRequest,
   SQLPreparedExecutionRequest,
   SQLPreparedResponse,
   SQLPrepareRequest,
@@ -134,6 +147,27 @@ import type {
 export interface RestoreOptions {
   /** Stable key used to safely retry creation of the same restore job. */
   idempotencyKey?: string;
+}
+
+function validSQLCatalogReceipt(value: unknown): value is SQLCatalogOperationReceipt {
+  if (typeof value !== "object" || value === null) return false;
+  const receipt = value as SQLCatalogOperationReceipt;
+  return (
+    sqlCatalogObjectKinds.includes(receipt.kind) &&
+    sqlCatalogOperationKinds.includes(receipt.operation) &&
+    sqlCatalogOperationStates.includes(receipt.state) &&
+    [receipt.database, receipt.namespace, receipt.name, receipt.recovery_token].every(
+      (field) => typeof field === "string" && field.length > 0
+    ) &&
+    new TextEncoder().encode(receipt.recovery_token).length <= 8192 &&
+    [receipt.object_id, receipt.generation, receipt.catalog_revision].every(
+      (field) =>
+        field === undefined ||
+        (typeof field === "string" &&
+          /^(0|[1-9][0-9]{0,19})$/.test(field) &&
+          BigInt(field) <= 18446744073709551615n)
+    )
+  );
 }
 
 export interface GraphDiagnostic {
@@ -158,7 +192,8 @@ export class GraphExecutionError extends Error {
 export class SQLExecutionError extends Error {
   constructor(
     public readonly status: number,
-    public readonly diagnostic: SQLDiagnostic
+    public readonly diagnostic: SQLDiagnostic,
+    public readonly catalogReceipt?: SQLCatalogOperationReceipt
   ) {
     super(`SQL execution failed (${diagnostic.code}): ${diagnostic.message}`);
     this.name = "SQLExecutionError";
@@ -229,6 +264,13 @@ export interface RestoreJobPage {
 export interface IndexOperations {
   list(tableName: string, scope?: { database: string; namespace: string }): Promise<IndexStatus[]>;
   get(tableName: string, indexName: string): Promise<IndexStatus>;
+  /** Observe a retained exact job without replaying DDL; published is not current query readiness. */
+  publication(
+    tableName: string,
+    indexName: string,
+    token: string,
+    options?: QueryExecutionOptions & { scope?: { database: string; namespace: string } }
+  ): Promise<IndexPublicationStatus>;
   create(tableName: string, indexName: string, config: CreateIndexRequest): Promise<CreatedIndex>;
   drop(tableName: string, indexName: string): Promise<true>;
   /** Resume the identical proof request after a partial/lost acknowledgement; proofs are never refreshed automatically. */
@@ -309,16 +351,6 @@ export class StorageResourceExhaustedError extends Error {
   ) {
     super(message);
     this.name = "StorageResourceExhaustedError";
-  }
-}
-
-/** @deprecated Catch QueryTemporarilyUnavailableError to handle every retryable query 503. */
-export class StorageReadTemporarilyUnavailableError extends QueryTemporarilyUnavailableError {
-  declare readonly code: "storage_read_temporarily_unavailable";
-
-  constructor(message: string, retryAfterSeconds: number | undefined) {
-    super(message, "storage_read_temporarily_unavailable", retryAfterSeconds);
-    this.name = "StorageReadTemporarilyUnavailableError";
   }
 }
 
@@ -464,16 +496,35 @@ function queryError(prefix: string, error: unknown, response: Response | undefin
     const retryAfter = Number.parseInt(response?.headers.get("Retry-After") ?? "", 10);
     const retryAfterSeconds =
       Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined;
-    if (code === "storage_read_temporarily_unavailable") {
-      return new StorageReadTemporarilyUnavailableError(message, retryAfterSeconds);
-    }
     return new QueryTemporarilyUnavailableError(
       message,
       code as QueryTemporarilyUnavailableCode,
       retryAfterSeconds
     );
   }
+  // A refusal keeps its HTTP status and body, so a caller can tell one from another.
+  if (response) return new AntflyHTTPError(message, response.status, error, response.headers);
   return new Error(message);
+}
+
+/**
+ * The error for a request the server refused, with its HTTP status, or
+ * undefined for a request it accepted. A refusal without a body is still one.
+ * The response headers give the error its retry delay and, for a mutation,
+ * whether it is unknown if the change was applied.
+ */
+function refusal(
+  prefix: string,
+  error: unknown,
+  response: Response | undefined
+): AntflyHTTPError | undefined {
+  if (!error && (!response || response.ok)) return undefined;
+  return new AntflyHTTPError(
+    `${prefix}: ${apiErrorMessage(error, `HTTP ${response?.status ?? "unknown"}`)}`,
+    response?.status ?? 0,
+    error,
+    response?.headers
+  );
 }
 
 function indexMutationError(prefix: string, error: unknown, response: Response | undefined): Error {
@@ -494,7 +545,7 @@ function indexMutationError(prefix: string, error: unknown, response: Response |
       Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : undefined
     );
   }
-  return new AntflyHTTPError(message, response?.status ?? 0, error);
+  return new AntflyHTTPError(message, response?.status ?? 0, error, response?.headers);
 }
 
 function normalizedWriteOptions(
@@ -647,7 +698,7 @@ function waitForSeriesStep<T>(
 /** Resolves after `ms`, or rejects immediately/on abort when `signal` fires. */
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
-    return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("aborted"));
+    return Promise.reject(signal.reason);
   }
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -656,7 +707,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
-      reject(signal?.reason instanceof Error ? signal.reason : new Error("aborted"));
+      reject(signal?.reason);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
   });
@@ -665,12 +716,71 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 /** A literal table name uses default.public; scoped names are explicit. */
 export type PrivacyTableTarget = string | components["schemas"]["CatalogTableTarget"];
 
+const diagnosticSourceID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function validDiagnosticSourceID(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.length === 36 &&
+    diagnosticSourceID.test(id) &&
+    id !== "00000000-0000-0000-0000-000000000000"
+  );
+}
+
+function validDiagnosticTime(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    seriesTimestampNanoseconds(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Current Cloud source diagnostics; advisory and never content authority. */
+export interface SourceDiagnostic {
+  source_id: string;
+  name: string;
+  provider: string;
+  status: {
+    state: string;
+    reason: string;
+    incident_cause?: string;
+    connection_owner?: string;
+    access_valid_until?: string;
+    observed_at: string;
+    syncing: boolean;
+    partial?: boolean;
+  };
+}
+
 export class AntflyClient {
   private client: Client<paths>;
   private memoryTransport?: Client<MemoryPaths>;
   private config: AntflyConfig;
+  private readonly admission: Pick<RequestAdmission, "prepare" | "fetch" | "wrapClient" | "close">;
 
   constructor(config: AntflyConfig) {
+    const owner = RequestAdmission.forClient(config.requestAdmission);
+    const transport = config.fetch;
+    // A custom fetch replaces the transport of every request, streamed or not.
+    // The admission owner may be shared, so the transport stays with this client.
+    this.admission = transport
+      ? {
+          prepare: (signal, build) => owner.prepare(signal, build, transport),
+          fetch: (input, init) => {
+            const signal =
+              init?.signal !== undefined
+                ? init.signal
+                : input instanceof Request
+                  ? input.signal
+                  : undefined;
+            return owner.prepare(signal ?? undefined, (send) => send(input, init), transport);
+          },
+          wrapClient: (client, decorate) => owner.wrapClient(client, decorate, transport),
+          close: () => owner.close(),
+        }
+      : owner;
     this.config = {
       ...config,
       baseUrl: normalizeBaseUrl(config.baseUrl),
@@ -678,9 +788,124 @@ export class AntflyClient {
     this.client = this.buildClient();
   }
 
+  private async readSourceDiagnosticJSON<T>(
+    table: string,
+    suffix: string,
+    options?: WriteOptions
+  ): Promise<T> {
+    if (!table || table === "." || table === "..") throw new Error("Invalid diagnostic table");
+    const path = `/db/v1/tables/${encodeURIComponent(table)}/source-status${suffix}`;
+    // A slow source or discovery page must not consume the next request's budget.
+    const controller = new AbortController();
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const abort = () => controller.abort(signal?.reason);
+    signal?.addEventListener("abort", abort, { once: true });
+    const timeout = setTimeout(
+      () => controller.abort(new DOMException("Source diagnostic timed out", "TimeoutError")),
+      5000
+    );
+    try {
+      const response = await this.admission.prepare(controller.signal ?? undefined, (send) =>
+        send(this.url(path), {
+          method: "GET",
+          headers: this.requestHeaders(),
+          credentials: "same-origin",
+          redirect: "error",
+          signal: controller.signal,
+        })
+      );
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        throw new AntflyHTTPError(
+          `Source diagnostic failed: ${response.status}`,
+          response.status,
+          undefined,
+          response.headers
+        );
+      }
+      const limit = Math.min(16 * 1024, normalizedWriteOptions(options).maxResponseBytes);
+      const { text, truncated } = await readLimitedResponseText(response, limit, controller.signal);
+      if (truncated) throw new Error("Source diagnostic exceeded the response limit");
+      return parseJSON<T>(text);
+    } finally {
+      clearTimeout(timeout);
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  /** Discover currently visible Microsoft sources, including withdrawn publications. */
+  async sourceDiagnosticIDs(table: string, options?: WriteOptions): Promise<string[]> {
+    const ids: string[] = [];
+    let after = "";
+    while (true) {
+      const page = await this.readSourceDiagnosticJSON<{
+        source_ids: string[];
+        next_after?: string;
+      }>(table, after ? `?after=${after}` : "", options);
+      if (!page || !Array.isArray(page.source_ids) || page.source_ids.length > 50)
+        throw new Error("Source discovery response is invalid");
+      let previous = after;
+      for (const id of page.source_ids) {
+        if (!validDiagnosticSourceID(id) || id <= previous)
+          throw new Error("Source discovery response is invalid");
+        previous = id;
+      }
+      ids.push(...page.source_ids);
+      if (page.next_after === undefined || page.next_after === "") return ids;
+      if (
+        typeof page.next_after !== "string" ||
+        page.source_ids.length !== 50 ||
+        page.next_after !== previous
+      )
+        throw new Error("Source discovery cursor is invalid");
+      after = page.next_after;
+    }
+  }
+
+  /** Read current Cloud diagnostics under the same table/source audience as search. */
+  async sourceDiagnostic(
+    table: string,
+    sourceId: string,
+    options?: WriteOptions
+  ): Promise<SourceDiagnostic> {
+    if (!validDiagnosticSourceID(sourceId)) throw new Error("Source diagnostic ID is invalid");
+    const data = await this.readSourceDiagnosticJSON<SourceDiagnostic>(
+      table,
+      `/${sourceId}`,
+      options
+    );
+    if (
+      !data ||
+      data.source_id !== sourceId ||
+      data.provider !== "microsoft_365" ||
+      typeof data.name !== "string" ||
+      !data.status ||
+      typeof data.status.state !== "string" ||
+      typeof data.status.reason !== "string" ||
+      !validDiagnosticTime(data.status.observed_at) ||
+      typeof data.status.syncing !== "boolean" ||
+      (data.status.partial !== undefined && typeof data.status.partial !== "boolean") ||
+      (data.status.connection_owner !== undefined &&
+        typeof data.status.connection_owner !== "string") ||
+      (data.status.incident_cause !== undefined &&
+        typeof data.status.incident_cause !== "string") ||
+      (data.status.access_valid_until !== undefined &&
+        !validDiagnosticTime(data.status.access_valid_until))
+    ) {
+      throw new Error("Source status response is invalid");
+    }
+    return data;
+  }
+
   /** Normalized endpoint used by this client, without credentials. */
   get baseUrl(): string {
     return this.config.baseUrl;
+  }
+
+  /** Close the admission owner, waking queued work. Active bodies retain their slots. */
+  close(): void {
+    this.admission.close();
   }
 
   /** Typed ordinary endpoints, including system catalog lifecycle routes. */
@@ -691,9 +916,12 @@ export class AntflyClient {
   /** Typed native memory endpoints with exact integers and the current auth configuration. */
   get memoryApi(): Client<MemoryPaths> {
     if (!this.memoryTransport) {
-      this.memoryTransport = createMemoryClient(
-        normalizeBaseUrl(this.config.baseUrl),
-        this.requestHeaders()
+      this.memoryTransport = this.admission.wrapClient(
+        createMemoryClient(
+          normalizeBaseUrl(this.config.baseUrl),
+          this.requestHeaders(),
+          this.admission.fetch
+        )
       );
     }
     return this.memoryTransport;
@@ -725,6 +953,7 @@ export class AntflyClient {
     const client = createClient<paths>({
       baseUrl: normalizeBaseUrl(this.config.baseUrl),
       headers,
+      fetch: this.admission.fetch,
       bodySerializer: (body) => {
         if (typeof body === "string") {
           return body;
@@ -744,7 +973,7 @@ export class AntflyClient {
           return new Request(request, { redirect: "error" });
       },
     });
-    return client;
+    return this.admission.wrapClient(client);
   }
 
   private requestHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -1187,24 +1416,26 @@ export class AntflyClient {
       typeof table === "string"
         ? `/tables/${encodeURIComponent(table)}`
         : `/databases/${encodeURIComponent(table.database ?? "default")}/namespaces/${encodeURIComponent(table.namespace ?? "public")}/tables/${encodeURIComponent(table.table)}`;
-    const response = await fetch(this.url(`/db/v1${tablePath}/privacy${suffix}`), {
-      method,
-      headers: this.requestHeaders(ifMatch === undefined ? undefined : { "If-Match": ifMatch }),
-      ...(body === undefined
-        ? {}
-        : {
-            body: encodeBoundedJSON(
-              body,
-              suffix === "/findings"
-                ? MAX_PRIVACY_FINDINGS_REQUEST_BYTES
-                : DEFAULT_WRITE_MAX_REQUEST_BYTES,
-              false
-            ),
-          }),
-      signal,
-      credentials: "same-origin",
-      redirect: "error",
-    });
+    const response = await this.admission.prepare(signal ?? undefined, (send) =>
+      send(this.url(`/db/v1${tablePath}/privacy${suffix}`), {
+        method,
+        headers: this.requestHeaders(ifMatch === undefined ? undefined : { "If-Match": ifMatch }),
+        ...(body === undefined
+          ? {}
+          : {
+              body: encodeBoundedJSON(
+                body,
+                suffix === "/findings"
+                  ? MAX_PRIVACY_FINDINGS_REQUEST_BYTES
+                  : DEFAULT_WRITE_MAX_REQUEST_BYTES,
+                false
+              ),
+            }),
+        signal,
+        credentials: "same-origin",
+        redirect: "error",
+      })
+    );
     const result = await readLimitedResponseText(
       response,
       response.ok
@@ -1244,14 +1475,16 @@ export class AntflyClient {
     body?: unknown,
     signal?: AbortSignal
   ): Promise<T> {
-    const response = await fetch(this.url(path), {
-      method,
-      headers: this.requestHeaders(),
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal,
-      credentials: "same-origin",
-      redirect: "error",
-    });
+    const response = await this.admission.prepare(signal ?? undefined, (send) =>
+      send(this.url(path), {
+        method,
+        headers: this.requestHeaders(),
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal,
+        credentials: "same-origin",
+        redirect: "error",
+      })
+    );
     const { text, truncated } = await readLimitedResponseText(
       response,
       response.ok ? 1024 * 1024 : MAX_ERROR_RESPONSE_BYTES
@@ -1273,7 +1506,7 @@ export class AntflyClient {
     return `${normalizeBaseUrl(this.config.baseUrl)}${path}`;
   }
 
-  private async postBoundedJSON<T>(
+  private async requestBoundedJSON<T>(
     path: string,
     body: unknown,
     options: WriteOptions | undefined,
@@ -1296,14 +1529,16 @@ export class AntflyClient {
       }
     }
 
-    const response = await fetch(this.url(path), {
-      method,
-      headers: this.requestHeaders(extraHeaders),
-      body: encodedBody,
-      signal: opts.signal,
-      ...(redirect ? { redirect } : {}),
-      ...(credentials ? { credentials } : {}),
-    });
+    const response = await this.admission.prepare(opts.signal ?? undefined, (send) =>
+      send(this.url(path), {
+        method,
+        headers: this.requestHeaders(extraHeaders),
+        body: encodedBody,
+        signal: opts.signal,
+        ...(redirect ? { redirect } : {}),
+        ...(credentials ? { credentials } : {}),
+      })
+    );
 
     if (!response.ok) {
       const { text, truncated } = await readLimitedResponseText(response, MAX_ERROR_RESPONSE_BYTES);
@@ -1380,10 +1615,12 @@ export class AntflyClient {
    */
   inference = {
     models: async (signal?: AbortSignal): Promise<InferenceGatewayCatalog> => {
-      const response = await fetch(this.url("/ai/v1/models"), {
-        headers: this.requestHeaders({ Accept: "application/json" }),
-        signal,
-      });
+      const response = await this.admission.prepare(signal ?? undefined, (send) =>
+        send(this.url("/ai/v1/models"), {
+          headers: this.requestHeaders({ Accept: "application/json" }),
+          signal,
+        })
+      );
       if (!response.ok) throw new Error(`Inference catalog failed (${response.status})`);
       const { text, truncated } = await readLimitedResponseText(response, 16 << 20);
       if (truncated) throw new Error("Inference catalog exceeded its size limit");
@@ -1394,12 +1631,14 @@ export class AntflyClient {
       body: Record<string, unknown>,
       signal?: AbortSignal
     ): Promise<Response> =>
-      fetch(this.url(operation === "predict" ? "/ml/v1/predict" : `/ai/v1/${operation}`), {
-        method: "POST",
-        headers: this.requestHeaders(),
-        body: JSON.stringify(body),
-        signal,
-      }),
+      this.admission.prepare(signal ?? undefined, (send) =>
+        send(this.url(operation === "predict" ? "/ml/v1/predict" : `/ai/v1/${operation}`), {
+          method: "POST",
+          headers: this.requestHeaders(),
+          body: JSON.stringify(body),
+          signal,
+        })
+      ),
   };
 
   connections = {
@@ -1441,7 +1680,7 @@ export class AntflyClient {
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {
       validateTableQueryRequest(request, tableName);
     }
-    validateGraphQueryIdentifiers(request.graph_queries);
+    validateGraphQueryIdentifiers(request.graph ?? request.graph_queries);
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {
       const { data, error, response } = await this.client.POST("/db/v1/tables/{tableName}/query", {
         params: { path: { tableName } },
@@ -1476,13 +1715,16 @@ export class AntflyClient {
         validateTableQueryRequest(request, tableName, index);
       }
     }
-    for (const request of requests) validateGraphQueryIdentifiers(request.graph_queries);
-    const ndjson = `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`;
+    for (const request of requests)
+      validateGraphQueryIdentifiers(request.graph ?? request.graph_queries);
+    const encodeBody = () => `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`;
 
     if (path === "/db/v1/tables/{tableName}/query" && tableName !== undefined) {
       const { data, error, response } = await this.client.POST("/db/v1/tables/{tableName}/query", {
         params: { path: { tableName } },
-        body: ndjson,
+        get body() {
+          return encodeBody();
+        },
         headers: {
           "Content-Type": "application/x-ndjson",
         },
@@ -1492,7 +1734,9 @@ export class AntflyClient {
       return data as QueryResponses;
     } else {
       const { data, error, response } = await this.client.POST("/db/v1/query", {
-        body: ndjson,
+        get body() {
+          return encodeBody();
+        },
         headers: {
           "Content-Type": "application/x-ndjson",
         },
@@ -1510,7 +1754,7 @@ export class AntflyClient {
     method: "POST" | "DELETE" | "GET" = "POST",
     extraHeaders?: Record<string, string>
   ): Promise<T | undefined> {
-    const { data } = await this.postBoundedJSON<T>(
+    const { data } = await this.requestBoundedJSON<T>(
       path,
       request,
       {
@@ -1528,6 +1772,27 @@ export class AntflyClient {
       true,
       (status, body) => {
         if (typeof body !== "object" || body === null) return undefined;
+        const receipt = (body as SQLResponse).catalog_receipt;
+        if (validSQLCatalogReceipt(receipt)) {
+          const diagnostic = receipt.diagnostic;
+          return new SQLExecutionError(
+            status,
+            {
+              ...(diagnostic &&
+              typeof diagnostic.code === "string" &&
+              diagnostic.code.length === 5 &&
+              typeof diagnostic.message === "string"
+                ? diagnostic
+                : {
+                    code: "40003",
+                    message:
+                      "SQL catalog outcome is unknown; observe the recovery token without replaying DDL",
+                  }),
+              retryable: false,
+            },
+            receipt
+          );
+        }
         const diagnostic = body as SQLDiagnostic;
         if (
           typeof diagnostic.code !== "string" ||
@@ -1563,6 +1828,29 @@ export class AntflyClient {
     return this.sqlResponse(await this.sqlRequest<SQLResponse>("/db/v1/sql", request, options));
   }
 
+  /** Observe a retained catalog outcome. Never resubmit uncertain DDL. */
+  async getSQLCatalogOperation(
+    recoveryToken: string,
+    options?: WriteOptions
+  ): Promise<SQLCatalogOperationReceipt> {
+    if (
+      typeof recoveryToken !== "string" ||
+      !recoveryToken.length ||
+      new TextEncoder().encode(recoveryToken).length > 8192
+    ) {
+      throw new Error("SQL recovery token must contain 1..8192 bytes");
+    }
+    const receipt = await this.sqlRequest<SQLCatalogOperationReceipt>(
+      "/db/v1/sql/operations/status",
+      { recovery_token: recoveryToken },
+      options
+    );
+    if (!validSQLCatalogReceipt(receipt) || receipt.recovery_token !== recoveryToken) {
+      throw new Error("Invalid SQL catalog receipt");
+    }
+    return receipt;
+  }
+
   /** Open a durable, principal-bound SQL connection on this API node. Keep its owner for routing. */
   async openSQLConnection(
     request: SQLConnectionOpenRequest = {},
@@ -1588,6 +1876,62 @@ export class AntflyClient {
     )
       throw new Error("Invalid SQL connection response");
     return data;
+  }
+
+  /** Receive committed LISTEN events. Retain the cursor and acknowledge only consumed pages. */
+  async pollSQLNotifications(
+    connectionId: string,
+    request: SQLNotificationPollRequest = {},
+    options?: WriteOptions
+  ): Promise<SQLNotificationPage> {
+    if (!/^[0-9a-f]{32}$/.test(connectionId))
+      throw new Error("SQL connection ID must be 32 lowercase hexadecimal characters");
+    if (
+      request.acknowledge !== undefined &&
+      (typeof request.acknowledge !== "string" || !/^[0-9a-f]{20}$/.test(request.acknowledge))
+    )
+      throw new Error("Invalid SQL notification acknowledgement cursor");
+    if (
+      request.limit !== undefined &&
+      (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 128)
+    )
+      throw new Error("SQL notification limit must be between 1 and 128");
+    const page = await this.sqlRequest<SQLNotificationPage>(
+      `/db/v1/sql/connections/${connectionId}/notifications`,
+      request,
+      { ...options, maxResponseBytes: Math.min(options?.maxResponseBytes ?? 1 << 20, 1 << 20) }
+    );
+    const encoder = new TextEncoder();
+    let bytes = 0;
+    if (
+      !page ||
+      !Array.isArray(page.notifications) ||
+      page.notifications.length > (request.limit ?? 128) ||
+      typeof page.pending !== "boolean" ||
+      (page.cursor !== undefined &&
+        (typeof page.cursor !== "string" || !/^[0-9a-f]{20}$/.test(page.cursor))) ||
+      (page.notifications.length > 0 && page.cursor === undefined)
+    )
+      throw new Error("Invalid SQL notification page");
+    for (const event of page.notifications) {
+      if (
+        !event ||
+        typeof event.channel !== "string" ||
+        typeof event.payload !== "string" ||
+        event.channel.includes("\0") ||
+        event.payload.includes("\0") ||
+        !Number.isInteger(event.sender_pid) ||
+        event.sender_pid <= 0 ||
+        event.sender_pid > 2147483647
+      )
+        throw new Error("Invalid SQL notification event");
+      const channelBytes = encoder.encode(event.channel).length;
+      const payloadBytes = encoder.encode(event.payload).length;
+      bytes += channelBytes + payloadBytes;
+      if (channelBytes < 1 || channelBytes > 63 || payloadBytes > 7999 || bytes > 65536)
+        throw new Error("SQL notification page exceeds delivery bounds");
+    }
+    return page;
   }
 
   /** Close an idle SQL connection on its owner. Unknown mutation outcomes are never replayed. */
@@ -1943,14 +2287,13 @@ export class AntflyClient {
     const signal = options?.signal
       ? AbortSignal.any([abortController.signal, options.signal])
       : abortController.signal;
-    const response = await fetch(
-      `${normalizeBaseUrl(this.config.baseUrl)}/db/v1/agents/retrieval`,
-      {
+    const response = await this.admission.prepare(signal ?? undefined, (send) =>
+      send(`${normalizeBaseUrl(this.config.baseUrl)}/db/v1/agents/retrieval`, {
         method: "POST",
         headers,
         body: JSON.stringify(request),
         signal,
-      }
+      })
     );
 
     if (!response.ok) {
@@ -2009,6 +2352,9 @@ export class AntflyClient {
               break;
             case "generation":
               callbacks.onGeneration?.(JSON.parse(frame.data));
+              break;
+            case "context_management":
+              callbacks.onContextManagement?.(JSON.parse(frame.data));
               break;
             case "step_started":
               callbacks.onStepStarted?.(JSON.parse(frame.data));
@@ -2157,12 +2503,14 @@ export class AntflyClient {
           once: true,
         });
     }
-    const response = await fetch(`${normalizeBaseUrl(this.config.baseUrl)}/db/v1/agents/research`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(request),
-      signal: abortController.signal,
-    });
+    const response = await this.admission.prepare(abortController.signal ?? undefined, (send) =>
+      send(`${normalizeBaseUrl(this.config.baseUrl)}/db/v1/agents/research`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(request),
+        signal: abortController.signal,
+      })
+    );
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -2210,6 +2558,9 @@ export class AntflyClient {
           switch (frame.event) {
             case "generation":
               callbacks.onGeneration?.(JSON.parse(frame.data));
+              break;
+            case "context_management":
+              callbacks.onContextManagement?.(JSON.parse(frame.data));
               break;
             case "step_started":
               callbacks.onStepStarted?.(JSON.parse(frame.data));
@@ -2329,9 +2680,13 @@ export class AntflyClient {
    * Start a durable research job. The job advances one bounded phase at a
    * time via advanceResearchJob and survives server restarts.
    */
-  async startResearchJob(request: ResearchJobStartRequest): Promise<ResearchJob> {
+  async startResearchJob(
+    request: ResearchJobStartRequest,
+    options?: Pick<RunResearchJobOptions, "signal">
+  ): Promise<ResearchJob> {
     const { data, error } = await this.client.POST("/db/v1/agents/research/jobs", {
       body: request,
+      signal: options?.signal,
     });
     if (error) {
       throw new Error(`Failed to start research job: ${apiErrorMessage(error)}`);
@@ -2341,9 +2696,13 @@ export class AntflyClient {
   }
 
   /** Get a durable research job's current state and latest checkpointed result. */
-  async getResearchJob(jobId: string): Promise<ResearchJob> {
+  async getResearchJob(
+    jobId: string,
+    options?: Pick<RunResearchJobOptions, "signal">
+  ): Promise<ResearchJob> {
     const { data, error } = await this.client.GET("/db/v1/agents/research/jobs/{jobId}", {
       params: { path: { jobId } },
+      signal: options?.signal,
     });
     if (error) {
       throw new Error(`Failed to get research job: ${apiErrorMessage(error)}`);
@@ -2359,13 +2718,15 @@ export class AntflyClient {
    */
   async advanceResearchJob(
     jobId: string,
-    request?: ResearchJobAdvanceRequest
+    request?: ResearchJobAdvanceRequest,
+    options?: Pick<RunResearchJobOptions, "signal">
   ): Promise<ResearchJob> {
     const { data, error, response } = await this.client.POST(
       "/db/v1/agents/research/jobs/{jobId}/advance",
       {
         params: { path: { jobId } },
         body: request,
+        signal: options?.signal,
       }
     );
     if (error) {
@@ -2411,22 +2772,19 @@ export class AntflyClient {
         ? undefined
         : { max_phases: options.maxPhasesPerAdvance };
 
-    let job = await this.startResearchJob({ request });
+    options?.signal?.throwIfAborted();
+    let job = await this.startResearchJob({ request }, options);
     options?.onJob?.(job);
 
     while (job.state === "queued" || job.state === "running") {
-      if (options?.signal?.aborted) {
-        throw options.signal.reason instanceof Error
-          ? options.signal.reason
-          : new Error("runResearchJob aborted");
-      }
+      options?.signal?.throwIfAborted();
       try {
-        job = await this.advanceResearchJob(job.job_id, advanceRequest);
+        job = await this.advanceResearchJob(job.job_id, advanceRequest, options);
       } catch (error) {
         if (error instanceof ResearchJobAdvanceConflictError) {
           const delayMs = (error.retryAfterSeconds ?? 1) * 1000;
           await sleep(delayMs, options?.signal);
-          job = await this.getResearchJob(job.job_id);
+          job = await this.getResearchJob(job.job_id, options);
           options?.onJob?.(job);
           continue;
         }
@@ -2460,24 +2818,21 @@ export class AntflyClient {
     // Build retrieval agent request with conversation history
     const request: RetrievalAgentRequest = {
       query: userMessage,
-      queries: [
-        {
-          table: config.table,
-          semantic_search: userMessage,
-          indexes: config.semanticIndexes,
-          limit: config.limit ?? 10,
-        },
-      ],
+      ...answerRetrieval(config.table, userMessage, {
+        ...config,
+        maxInternalIterations:
+          config.maxInternalIterations ?? (config.semanticIndexes?.length ? 5 : undefined),
+      }),
       generator: config.generator,
       messages: [...history, { role: "user", content: userMessage }],
-      max_internal_iterations: config.maxInternalIterations ?? 5,
       stream: !!callbacks,
       agent_knowledge: config.agentKnowledge,
     };
 
-    if (config.steps) {
-      request.steps = config.steps;
-    }
+    request.steps = config.steps ?? {
+      generation: config.systemPrompt ? { system_prompt: config.systemPrompt } : {},
+    };
+    const generationRequested = request.steps.generation !== undefined;
 
     if (callbacks) {
       // Streaming mode: accumulate answer and emit chat-specific callbacks
@@ -2510,12 +2865,19 @@ export class AntflyClient {
           // The terminal result also covers JSON fallback and streams without
           // generation deltas. Prefer its complete answer and conversation.
           answerText = data.generation ?? answerText;
+          if (generationRequested && data.status === "completed" && !answerText.trim()) {
+            const error = new Error("Retrieval completed without generating an answer.");
+            failMessages(error);
+            callbacks.onErrorDetail?.(error);
+            callbacks.onError?.(error.message);
+            return;
+          }
           const updatedMessages: ChatMessage[] = data.messages?.length
             ? data.messages
             : [
                 ...history,
                 { role: "user", content: userMessage },
-                { role: "assistant", content: answerText },
+                ...(answerText ? [{ role: "assistant" as const, content: answerText }] : []),
               ];
           settled = true;
           removeAbortListener();
@@ -2549,6 +2911,9 @@ export class AntflyClient {
 
     // Non-streaming mode
     const result = await this.retrievalAgent(request);
+    if (generationRequested && result.status === "completed" && !result.generation?.trim()) {
+      throw new Error("Retrieval completed without generating an answer.");
+    }
 
     // Use server-provided messages or build from response
     const updatedMessages: ChatMessage[] = result.messages?.length
@@ -2570,9 +2935,13 @@ export class AntflyClient {
    * @param request - Query builder request with intent and optional table/schema context
    * @returns Promise with QueryBuilderResult containing the generated query, explanation, and confidence
    */
-  async queryBuilderAgent(request: QueryBuilderRequest): Promise<QueryBuilderResult> {
+  async queryBuilderAgent(
+    request: QueryBuilderRequest,
+    options?: QueryExecutionOptions
+  ): Promise<QueryBuilderResult> {
     const { data, error, response } = await this.client.POST("/db/v1/agents/query-builder", {
       body: request,
+      ...(options?.signal ? { signal: options.signal } : {}),
     });
     if (error) throw queryError("Query builder agent failed", error, response);
     // biome-ignore lint/style/noNonNullAssertion: data is guaranteed defined after error check
@@ -2593,7 +2962,7 @@ export class AntflyClient {
     request: MultiBatchRequest,
     options?: WriteOptions
   ): Promise<MultiBatchResult> {
-    const { data } = await this.postBoundedJSON<MultiBatchResult>(
+    const { data } = await this.requestBoundedJSON<MultiBatchResult>(
       "/db/v1/batch",
       request,
       options,
@@ -2618,7 +2987,7 @@ export class AntflyClient {
     request: LinearMergeRequest,
     options?: WriteOptions
   ): Promise<LinearMergeResult> {
-    const { data } = await this.postBoundedJSON<LinearMergeResult>(
+    const { data } = await this.requestBoundedJSON<LinearMergeResult>(
       `/db/v1/tables/${encodeURIComponent(tableName)}/merge`,
       request,
       options,
@@ -2751,6 +3120,51 @@ export class AntflyClient {
   };
 
   tables = {
+    /** Observe an exact schema job without replaying DDL, including after a restart. */
+    schemaPublication: async (
+      tableName: string,
+      token: string,
+      options?: QueryExecutionOptions & { scope?: { database: string; namespace: string } }
+    ): Promise<SchemaValidationStatus> => {
+      if (token.length !== 182 || !/^[A-Za-z0-9_-]{182}$/.test(token))
+        throw new Error("Invalid schema validation token");
+      let prefix = "/db/v1";
+      if (options?.scope) {
+        prefix += `/databases/${encodeURIComponent(options.scope.database)}/namespaces/${encodeURIComponent(options.scope.namespace)}`;
+      }
+      const { data, status } = await this.requestBoundedJSON<SchemaValidationStatus>(
+        `${prefix}/tables/${encodeURIComponent(tableName)}/schema/publication`,
+        undefined,
+        { signal: options?.signal, maxResponseBytes: 16 * 1024 },
+        "Failed to observe schema validation",
+        "Encoding schema validation",
+        false,
+        undefined,
+        undefined,
+        "GET",
+        undefined,
+        { "X-Antfly-Schema-Validation-Token": token }
+      );
+      if (
+        status !== 200 ||
+        !data ||
+        data.schema_validation_token !== token ||
+        !["admission_unknown", "pending", "succeeded", "failed", "canceled"].includes(data.state) ||
+        !Number.isInteger(data.active_schema_version) ||
+        data.active_schema_version < 0 ||
+        data.active_schema_version > 0xffffffff ||
+        (data.state === "succeeded" &&
+          (data.phase !== "succeeded" ||
+            !Number.isInteger(data.owner_count) ||
+            (data.owner_count ?? 0) < 1 ||
+            (data.owner_count ?? 0) > 4096 ||
+            data.owner_count !== data.ready ||
+            data.owner_count !== data.installed ||
+            data.owner_count !== data.released))
+      )
+        throw new Error("Schema validation response identity or completion mismatch");
+      return data;
+    },
     /**
      * List all tables
      */
@@ -2758,9 +3172,11 @@ export class AntflyClient {
       const { data, error, response } = await this.client.GET("/db/v1/tables", {
         params: params ? { query: params } : undefined,
       });
-      if (error || data === undefined || (response && !response.ok)) {
+      const refused = refusal("Failed to list tables", error, response);
+      if (refused) throw refused;
+      if (data === undefined) {
         throw new Error(
-          `Failed to list tables: ${error?.error ?? `HTTP ${response?.status ?? "unknown"} without table data`}`
+          `Failed to list tables: HTTP ${response?.status ?? "unknown"} without table data`
         );
       }
       return data;
@@ -2827,7 +3243,8 @@ export class AntflyClient {
       const { data, error, response } = await this.client.DELETE("/db/v1/tables/{tableName}", {
         params: { path: { tableName } },
       });
-      if (error) throw new Error(`Failed to drop table: ${error.error}`);
+      const refused = refusal("Failed to drop table", error, response);
+      if (refused) throw refused;
       if (response.status === 202) {
         if (!data) throw new Error("Failed to drop table: unexpected empty pending response");
         return data as CommittedMutationOutcome;
@@ -2841,11 +3258,12 @@ export class AntflyClient {
       config: TableSchema,
       options?: SchemaMutationOptions
     ): Promise<Table | CommittedMutationOutcome | RestoreJob> => {
-      const { data, error } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
+      const { data, error, response } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
         ...schemaMutationParams(tableName, options),
         body: config,
       });
-      if (error) throw new Error(`Failed to replace table schema: ${error.error}`);
+      const refused = refusal("Failed to replace table schema", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Failed to replace table schema: unexpected empty response");
       return data;
     },
@@ -2862,21 +3280,6 @@ export class AntflyClient {
       });
       if (error) throw new Error(`Failed to patch table schema: ${error.error}`);
       if (!data) throw new Error("Failed to patch table schema: unexpected empty response");
-      return data;
-    },
-
-    /** @deprecated Use replaceSchema for explicit full-replacement semantics. */
-    updateSchema: async (
-      tableName: string,
-      config: TableSchema,
-      options?: SchemaMutationOptions
-    ): Promise<Table | CommittedMutationOutcome | RestoreJob> => {
-      const { data, error } = await this.client.PUT("/db/v1/tables/{tableName}/schema", {
-        ...schemaMutationParams(tableName, options),
-        body: config,
-      });
-      if (error) throw new Error(`Failed to replace table schema: ${error.error}`);
-      if (!data) throw new Error("Failed to replace table schema: unexpected empty response");
       return data;
     },
 
@@ -2913,7 +3316,7 @@ export class AntflyClient {
       request: BatchRequest,
       options?: WriteOptions
     ): Promise<BatchResult> => {
-      const { data } = await this.postBoundedJSON<BatchResult>(
+      const { data } = await this.requestBoundedJSON<BatchResult>(
         `/db/v1/tables/${encodeURIComponent(tableName)}/batch`,
         request,
         options,
@@ -2935,14 +3338,13 @@ export class AntflyClient {
         request: RelationalRowQueryRequest,
         signal?: AbortSignal
       ): Promise<string> => {
-        const response = await fetch(
-          this.url(`/db/v1/tables/${encodeURIComponent(tableName)}/rows/query`),
-          {
+        const response = await this.admission.prepare(signal ?? undefined, (send) =>
+          send(this.url(`/db/v1/tables/${encodeURIComponent(tableName)}/rows/query`), {
             method: "POST",
             headers: this.requestHeaders(),
             body: encodeBoundedJSON(request, DEFAULT_WRITE_MAX_REQUEST_BYTES, true),
             signal,
-          }
+          })
         );
         const { text, truncated } = await readLimitedResponseText(
           response,
@@ -2963,7 +3365,7 @@ export class AntflyClient {
         request: RelationalRowMutationRequest,
         options?: WriteOptions
       ): Promise<BatchResult> => {
-        const { data } = await this.postBoundedJSON<BatchResult>(
+        const { data } = await this.requestBoundedJSON<BatchResult>(
           `/db/v1/tables/${encodeURIComponent(tableName)}/rows/mutate`,
           request,
           options,
@@ -2983,7 +3385,7 @@ export class AntflyClient {
         request: RelationalConstraintRetirementRequest,
         options?: WriteOptions
       ): Promise<RelationalConstraintRetryResponse> => {
-        const { data: result } = await this.postBoundedJSON<RelationalConstraintRetryResponse>(
+        const { data: result } = await this.requestBoundedJSON<RelationalConstraintRetryResponse>(
           `/db/v1/tables/${encodeURIComponent(tableName)}/constraints/retire`,
           request,
           options,
@@ -3001,7 +3403,7 @@ export class AntflyClient {
         request: RelationalRowMutationRequest,
         options?: WriteOptions
       ): Promise<BatchResult> => {
-        const { data: result } = await this.postBoundedJSON<BatchResult>(
+        const { data: result } = await this.requestBoundedJSON<BatchResult>(
           `/db/v1/tables/${encodeURIComponent(tableName)}/constraints/repair`,
           request,
           options,
@@ -3018,7 +3420,7 @@ export class AntflyClient {
         request: RelationalConstraintRetryRequest,
         options?: WriteOptions
       ): Promise<RelationalConstraintRetryResponse> => {
-        const { data: result } = await this.postBoundedJSON<RelationalConstraintRetryResponse>(
+        const { data: result } = await this.requestBoundedJSON<RelationalConstraintRetryResponse>(
           `/db/v1/tables/${encodeURIComponent(tableName)}/constraints/retry`,
           request,
           options,
@@ -3108,16 +3510,20 @@ export class AntflyClient {
        * List table-level generated artifact enrichment definitions.
        */
       listEnrichments: async (
-        tableName: string
+        tableName: string,
+        options?: QueryExecutionOptions
       ): Promise<TableArtifactEnrichmentList | undefined> => {
-        const { data, error } = await this.client.GET("/db/v1/tables/{tableName}/artifacts", {
-          params: {
-            path: { tableName },
-          },
-        });
-        if (error) {
-          throw new Error(`Failed to list artifact enrichments: ${apiErrorMessage(error)}`);
-        }
+        const { data, error, response } = await this.client.GET(
+          "/db/v1/tables/{tableName}/artifacts",
+          {
+            params: {
+              path: { tableName },
+            },
+            ...(options?.signal ? { signal: options.signal } : {}),
+          }
+        );
+        const refused = refusal("Failed to list artifact enrichments", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3129,7 +3535,7 @@ export class AntflyClient {
         artifactName: string,
         config: EnrichmentConfig
       ): Promise<unknown> => {
-        const { data, error } = await this.client.PUT(
+        const { data, error, response } = await this.client.PUT(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
           {
             params: {
@@ -3138,9 +3544,8 @@ export class AntflyClient {
             body: config,
           }
         );
-        if (error) {
-          throw new Error(`Failed to put artifact enrichment: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to put artifact enrichment", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3148,7 +3553,7 @@ export class AntflyClient {
        * Delete a table-level generated artifact enrichment.
        */
       deleteEnrichment: async (tableName: string, artifactName: string): Promise<unknown> => {
-        const { data, error } = await this.client.DELETE(
+        const { data, error, response } = await this.client.DELETE(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment",
           {
             params: {
@@ -3156,9 +3561,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to delete artifact enrichment: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to delete artifact enrichment", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3168,20 +3572,21 @@ export class AntflyClient {
       list: async (
         tableName: string,
         key: string,
-        detail: "summary" | "raw" = "summary"
+        detail: "summary" | "raw" = "summary",
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactManifestList | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts",
           {
             params: {
               path: { tableName, key },
               query: { detail },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
-        if (error) {
-          throw new Error(`Failed to list document artifacts: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to list document artifacts", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3192,20 +3597,21 @@ export class AntflyClient {
         tableName: string,
         key: string,
         artifactName: string,
-        detail: "summary" | "raw" = "raw"
+        detail: "summary" | "raw" = "raw",
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactManifest | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}",
           {
             params: {
               path: { tableName, key, artifactName },
               query: { detail },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
-        if (error) {
-          throw new Error(`Failed to get document artifact: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to get document artifact", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3217,7 +3623,7 @@ export class AntflyClient {
         key: string,
         artifactName: string
       ): Promise<DocumentArtifactReprocessResponse | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess",
           {
             params: {
@@ -3225,9 +3631,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to reprocess document artifact: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to reprocess document artifact", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3239,7 +3644,7 @@ export class AntflyClient {
         artifactName: string,
         request: DocumentArtifactTableReprocessRequest = {}
       ): Promise<DocumentArtifactTableReprocessResponse | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess",
           {
             params: {
@@ -3248,9 +3653,8 @@ export class AntflyClient {
             body: request,
           }
         );
-        if (error) {
-          throw new Error(`Failed to reprocess table artifact range: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to reprocess table artifact range", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3262,7 +3666,7 @@ export class AntflyClient {
         artifactName: string,
         request: DocumentArtifactReprocessJobStartRequest = {}
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs",
           {
             params: {
@@ -3271,28 +3675,28 @@ export class AntflyClient {
             body: request,
           }
         );
-        if (error) {
-          throw new Error(`Failed to start artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to start artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
       getReprocessJob: async (
         tableName: string,
         artifactName: string,
-        jobId: string
+        jobId: string,
+        options?: QueryExecutionOptions
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.GET(
+        const { data, error, response } = await this.client.GET(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}",
           {
             params: {
               path: { tableName, artifactName, jobId },
             },
+            ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
-        if (error) {
-          throw new Error(`Failed to load artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to load artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3301,7 +3705,7 @@ export class AntflyClient {
         artifactName: string,
         jobId: string
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance",
           {
             params: {
@@ -3309,9 +3713,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to advance artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to advance artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
 
@@ -3320,7 +3723,7 @@ export class AntflyClient {
         artifactName: string,
         jobId: string
       ): Promise<DocumentArtifactReprocessJob | undefined> => {
-        const { data, error } = await this.client.POST(
+        const { data, error, response } = await this.client.POST(
           "/db/v1/tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/cancel",
           {
             params: {
@@ -3328,9 +3731,8 @@ export class AntflyClient {
             },
           }
         );
-        if (error) {
-          throw new Error(`Failed to cancel artifact reprocess job: ${apiErrorMessage(error)}`);
-        }
+        const refused = refusal("Failed to cancel artifact reprocess job", error, response);
+        if (refused) throw refused;
         return data;
       },
     },
@@ -3338,18 +3740,22 @@ export class AntflyClient {
     /**
      * Scan keys in a table within a key range
      * Returns documents as an async iterable, streaming results as NDJSON.
+     * An optional signal cancels queue admission and pending response reads.
      * @param tableName - Name of the table
      * @param request - Scan request with optional key range, field projection, and filtering
      * @returns AsyncGenerator yielding documents with their keys
      */
     scan: (
       tableName: string,
-      request?: ScanKeysRequest
+      request?: ScanKeysRequest,
+      options?: QueryExecutionOptions
     ): AsyncGenerator<{ _id: string; [key: string]: unknown }> => {
       const config = this.config;
+      const admission = this.admission;
       const authHeader = this.getAuthHeader();
 
       async function* scanGenerator(): AsyncGenerator<{ _id: string; [key: string]: unknown }> {
+        options?.signal?.throwIfAborted();
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
           Accept: "application/x-ndjson",
@@ -3363,13 +3769,13 @@ export class AntflyClient {
         // Merge with any additional headers
         Object.assign(headers, config.headers);
 
-        const response = await fetch(
-          `${normalizeBaseUrl(config.baseUrl)}/db/v1/tables/${tableName}/documents`,
-          {
+        const response = await admission.prepare(options?.signal ?? undefined, (send) =>
+          send(`${normalizeBaseUrl(config.baseUrl)}/db/v1/tables/${tableName}/documents`, {
             method: "POST",
             headers,
             body: JSON.stringify(request || {}),
-          }
+            signal: options?.signal,
+          })
         );
 
         if (!response.ok) {
@@ -3385,24 +3791,38 @@ export class AntflyClient {
         const decoder = new TextDecoder();
         let buffer = "";
 
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        try {
+          while (true) {
+            options?.signal?.throwIfAborted();
+            const { done, value } = await reader.read();
+            options?.signal?.throwIfAborted();
+            if (done) break;
 
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || "";
 
-          for (const line of lines) {
-            if (line.trim()) {
-              yield JSON.parse(line);
+            for (const line of lines) {
+              if (line.trim()) {
+                options?.signal?.throwIfAborted();
+                yield JSON.parse(line);
+              }
             }
           }
-        }
 
-        // Handle any remaining content in buffer
-        if (buffer.trim()) {
-          yield JSON.parse(buffer);
+          // Handle any remaining content in buffer
+          if (buffer.trim()) {
+            options?.signal?.throwIfAborted();
+            yield JSON.parse(buffer);
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // Preserve the original parse/read error when cancellation fails.
+          } finally {
+            reader.releaseLock();
+          }
         }
       }
 
@@ -3418,10 +3838,11 @@ export class AntflyClient {
      */
     scanAll: async (
       tableName: string,
-      request?: ScanKeysRequest
+      request?: ScanKeysRequest,
+      options?: QueryExecutionOptions
     ): Promise<Array<{ _id: string; [key: string]: unknown }>> => {
       const results: Array<{ _id: string; [key: string]: unknown }> = [];
-      for await (const doc of this.tables.scan(tableName, request)) {
+      for await (const doc of this.tables.scan(tableName, request, options)) {
         results.push(doc);
       }
       return results;
@@ -3504,7 +3925,7 @@ export class AntflyClient {
     // Keep the submitted proof and its acknowledgement expectation stable even
     // when the caller reuses/mutates their request while awaiting this operation.
     const body = { ...request, owners: request.owners.map((owner) => ({ ...owner })) };
-    const { data, status } = await this.postBoundedJSON<IndexMaintenanceResponse>(
+    const { data, status } = await this.requestBoundedJSON<IndexMaintenanceResponse>(
       `/db/v1/tables/${encodeURIComponent(tableName)}/indexes/${encodeURIComponent(indexName)}/${action}`,
       body,
       { signal: options?.signal, maxRequestBytes: 128 * 1024, maxResponseBytes: 32 * 1024 },
@@ -4377,6 +4798,39 @@ export class AntflyClient {
   };
 
   indexes: IndexOperations = {
+    publication: async (tableName, indexName, token, options) => {
+      if (token.length !== 171 || !/^[A-Za-z0-9_-]{171}$/.test(token))
+        throw new Error("Invalid index publication token");
+      let prefix = "/db/v1";
+      if (options?.scope) {
+        prefix += `/databases/${encodeURIComponent(options.scope.database)}/namespaces/${encodeURIComponent(options.scope.namespace)}`;
+      }
+      const { data, status } = await this.requestBoundedJSON<IndexPublicationStatus>(
+        `${prefix}/tables/${encodeURIComponent(tableName)}/indexes/${encodeURIComponent(indexName)}/publication`,
+        undefined,
+        { signal: options?.signal, maxResponseBytes: 16 * 1024 },
+        "Failed to observe index publication",
+        "Encoding index publication",
+        false,
+        undefined,
+        undefined,
+        "GET",
+        undefined,
+        { "X-Antfly-Index-Publication-Token": token }
+      );
+      if (
+        status !== 200 ||
+        !data ||
+        data.publication_token !== token ||
+        data.index_name !== indexName ||
+        data.index_type !== "relational" ||
+        typeof data.replication_pending !== "boolean" ||
+        !["admission_unknown", "pending", "published", "failed", "canceled"].includes(data.state) ||
+        (data.replication_pending && data.state !== "admission_unknown")
+      )
+        throw new Error("Index publication response identity or confirmation mismatch");
+      return data;
+    },
     retry: (tableName, indexName, request, options) =>
       this.maintainIndex("retry", tableName, indexName, request, options),
     repair: (tableName, indexName, request, options) =>
@@ -4385,7 +4839,7 @@ export class AntflyClient {
      * List all indexes for a table
      */
     list: async (tableName: string, scope?: { database: string; namespace: string }) => {
-      const { data, error } = scope
+      const { data, error, response } = scope
         ? await this.client.GET(
             "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes",
             {
@@ -4397,7 +4851,8 @@ export class AntflyClient {
         : await this.client.GET("/db/v1/tables/{tableName}/indexes", {
             params: { path: { tableName } },
           });
-      if (error) throw new Error(`Failed to list indexes: ${error.error}`);
+      const refused = refusal("Failed to list indexes", error, response);
+      if (refused) throw refused;
       if (!data) throw new Error("Failed to list indexes: unexpected empty response");
       return data;
     },
@@ -4478,10 +4933,14 @@ export class AntflyClient {
      * Drop an index
      */
     drop: async (tableName: string, indexName: string) => {
-      const { error } = await this.client.DELETE("/db/v1/tables/{tableName}/indexes/{indexName}", {
-        params: { path: { tableName, indexName } },
-      });
-      if (error) throw new Error(`Failed to drop index: ${error.error}`);
+      const { error, response } = await this.client.DELETE(
+        "/db/v1/tables/{tableName}/indexes/{indexName}",
+        {
+          params: { path: { tableName, indexName } },
+        }
+      );
+      const refused = refusal("Failed to drop index", error, response);
+      if (refused) throw refused;
       return true;
     },
   };

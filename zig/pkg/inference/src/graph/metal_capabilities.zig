@@ -20,6 +20,17 @@
 //! host-assisted diagnostics.
 
 const std = @import("std");
+const cost_model = @import("cost.zig");
+const nodeElementCost = cost_model.nodeElementCost;
+const tensorByteSize = cost_model.tensorByteSize;
+const descByteSize = cost_model.descByteSize;
+const nodeComputeCost = cost_model.nodeComputeCost;
+const dotGeneralCost = cost_model.dotGeneralCost;
+const mul3Cost = cost_model.mul3Cost;
+const checkedMul = cost_model.checkedMul;
+const checkedAdd = cost_model.checkedAdd;
+const nodeInputBytes = cost_model.nodeInputBytes;
+
 const ml = @import("ml");
 
 const contracts = @import("backend_contracts.zig");
@@ -46,6 +57,7 @@ const CapabilityReason = partition.CapabilityReason;
 /// failing inside a Metal partition.
 pub fn supportsMetalEagerGraph(op: OpCode) bool {
     return switch (op) {
+        .fused_cross_attention => |attrs| attrs.all_keys_visible and attrs.batch == 1,
         .parameter,
         .constant,
         .neg,
@@ -73,6 +85,7 @@ pub fn supportsMetalEagerGraph(op: OpCode) bool {
         .fused_linear_no_bias,
         .fused_linear_no_bias_pair,
         .fused_layer_norm,
+        .fused_layer_norm_backward,
         .fused_rms_norm,
         .fused_gelu,
         .fused_gelu_exact,
@@ -100,6 +113,7 @@ pub fn supportsMetalEagerGraph(op: OpCode) bool {
         .scatter_add,
         .slice,
         .concat_prim,
+        .fused_concat,
         .dot_general,
         .conv_general,
         .fused_sdpa,
@@ -147,6 +161,11 @@ pub fn decideMetalEagerGraph(query: CapabilityQuery) CapabilityDecision {
             return CapabilityDecision.acceptCost(cost);
         },
         .fused_from_float32, .fused_zero_tensor => return CapabilityDecision.acceptCost(cost),
+        .fused_concat => {
+            if (@import("../ops/kernel_descriptor.zig").lower(query.graph, query.node_id) == null) return CapabilityDecision.reject(.unsupported_op);
+            if (!nodeHasMetalResidentInput(query)) return CapabilityDecision.reject(.wrong_storage);
+            return CapabilityDecision.acceptCost(cost);
+        },
         .reshape, .transpose, .broadcast_in_dim, .slice, .concat_prim => {
             if (!nodeHasMetalResidentInput(query) and !packed_quant_metadata_view) return CapabilityDecision.reject(.wrong_storage);
             return CapabilityDecision.acceptCost(cost);
@@ -333,10 +352,36 @@ fn metalEagerGraphNodeHasSupportedResidentShape(query: CapabilityQuery) bool {
         .argmax => metalArgmaxHasResidentShape(query),
         .fused_sdpa => metalSdpaHasResidentShape(query),
         .fused_gqa_causal_attention => metalGqaCausalAttentionHasResidentShape(query),
+        .fused_layer_norm_backward => layerNormGradientRows(query.graph, query.node_id) != null,
+        .fused_cross_attention => @import("../ops/kernel_descriptor.zig").lower(query.graph, query.node_id) != null,
         .fused_softmax, .fused_log_softmax => metalSoftmaxHasResidentShape(query),
         .convert_dtype => metalConvertDTypeHasResidentShape(query),
         else => true,
     };
+}
+
+/// The two Metal gradient kernels publish one F32 matrix containing dX,
+/// dGamma and dBeta, indexed with unsigned 32-bit shader offsets.
+pub fn layerNormGradientRows(graph: *const Graph, id: NodeId) ?usize {
+    const node = graph.node(id);
+    if (node.op != .fused_layer_norm_backward or node.num_inputs != 4) return null;
+    const dim = node.op.fused_layer_norm_backward.dim;
+    if (dim == 0) return null;
+    for (node.getInputs()) |source| if (source >= graph.nodeCount()) return null;
+    const input = graph.node(node.inputs[0]).output_shape;
+    if (input.dtype != .f32 or input.rank() == 0 or input.dim(input.rank() - 1) != dim or
+        !input.eq(graph.node(node.inputs[3]).output_shape)) return null;
+    for (node.inputs[1..3]) |source| {
+        const shape = graph.node(source).output_shape;
+        if (shape.dtype != .f32 or shape.rank() != 1 or shape.dim(0) != dim) return null;
+    }
+    const elements = std.math.cast(u32, input.numElements() orelse return null) orelse return null;
+    if (elements == 0 or elements % dim != 0) return null;
+    const rows = elements / dim;
+    if (rows > std.math.maxInt(u32) - 2 or dim > std.math.maxInt(u32) / (rows + 2)) return null;
+    const output = node.output_shape;
+    if (output.dtype != .f32 or output.rank() != 2 or output.dim(0) != rows + 2 or output.dim(1) != dim) return null;
+    return rows;
 }
 
 fn metalConvertDTypeHasResidentShape(query: CapabilityQuery) bool {
@@ -423,13 +468,8 @@ fn metalDotGeneralHasResidentShape(query: CapabilityQuery) bool {
             quant_matmul.packedFormatDescriptor(rhs_desc.quant_format orelse return false).supported();
     };
     if (!rhs_dense_f32 and !rhs_quant) return false;
-    const m = positiveShapeDim(lhs_shape, 0) orelse return false;
-    const k = positiveShapeDim(lhs_shape, 1) orelse return false;
-    const rhs_axis: usize = @intCast(attrs.rhs_contracting[0]);
-    const rhs_k = positiveShapeDim(rhs_shape, rhs_axis) orelse return false;
-    const n = positiveShapeDim(rhs_shape, 1 - rhs_axis) orelse return false;
-    if (k != rhs_k) return false;
-    return output_shape.dim(0) == @as(i64, @intCast(m)) and output_shape.dim(1) == @as(i64, @intCast(n));
+    const geometry = @import("../ops/kernel_geometry.zig").planDenseDotGeneral(lhs_shape.dims[0..2], rhs_shape.dims[0..2], attrs.lhs_contracting[0..1], attrs.rhs_contracting[0..1], &.{}, &.{}) catch return false;
+    return output_shape.dim(0) == @as(i64, @intCast(geometry.m)) and output_shape.dim(1) == @as(i64, @intCast(geometry.n));
 }
 
 fn metalBatchedDotGeneralHasResidentShape(
@@ -442,25 +482,18 @@ fn metalBatchedDotGeneralHasResidentShape(
     const rank = lhs_shape.rank();
     if (rank == 0 or rank != rhs_shape.rank() or rank != output_shape.rank()) return false;
     if (attrs.num_batch == 0 or rank != attrs.num_batch + 2) return false;
-    const m_axis: u8 = @intCast(rank - 2);
-    const k_axis: u8 = @intCast(rank - 1);
-    if (attrs.lhs_contracting[0] != k_axis) return false;
-    if (attrs.rhs_contracting[0] != k_axis and attrs.rhs_contracting[0] != m_axis) return false;
-
-    for (0..attrs.num_batch) |idx| {
-        if (attrs.lhs_batch[idx] != idx or attrs.rhs_batch[idx] != idx) return false;
-        const dim = lhs_shape.dim(@intCast(idx));
-        if (dim <= 0 or rhs_shape.dim(@intCast(idx)) != dim or output_shape.dim(@intCast(idx)) != dim) return false;
-    }
-
-    const m = lhs_shape.dim(m_axis);
-    const k = lhs_shape.dim(k_axis);
-    const rhs_contract_axis = attrs.rhs_contracting[0];
-    const n_axis: u8 = if (rhs_contract_axis == k_axis) m_axis else k_axis;
-    const rhs_k = rhs_shape.dim(rhs_contract_axis);
-    const n = rhs_shape.dim(n_axis);
-    if (m <= 0 or k <= 0 or rhs_k <= 0 or n <= 0 or k != rhs_k) return false;
-    return output_shape.dim(m_axis) == m and output_shape.dim(k_axis) == n and
+    const geometry = @import("../ops/kernel_geometry.zig").planBatchedDotGeneral(
+        lhs_shape.dims[0..rank],
+        rhs_shape.dims[0..rank],
+        attrs.lhs_contracting[0..1],
+        attrs.rhs_contracting[0..1],
+        attrs.lhs_batch[0..attrs.num_batch],
+        attrs.rhs_batch[0..attrs.num_batch],
+    ) catch return false;
+    if (!geometry.lhs_contract_last) return false;
+    for (0..attrs.num_batch) |axis| if (output_shape.dims[axis] != lhs_shape.dims[axis]) return false;
+    return output_shape.dims[rank - 2] == @as(i64, @intCast(geometry.m)) and
+        output_shape.dims[rank - 1] == @as(i64, @intCast(geometry.n)) and
         shapeHasConcreteElements(lhs_shape) and shapeHasConcreteElements(rhs_shape) and shapeHasConcreteElements(output_shape);
 }
 
@@ -472,20 +505,21 @@ fn metalConvGeneralHasResidentShape(query: CapabilityQuery) bool {
     if (attrs.transposed) return false;
     if (@as(usize, attrs.num_spatial) > attrs.dilations.len) return false;
     for (0..attrs.num_spatial) |axis| {
-        if (attrs.dilations[axis] != 1 or attrs.output_padding[axis] != 0) return false;
+        if (attrs.output_padding[axis] != 0) return false;
     }
 
     const input_shape = nodeInputShape(query, 0) orelse return false;
     const weight_shape = nodeInputShape(query, 1) orelse return false;
     if (input_shape.dtype != .f32 or weight_shape.dtype != .f32 or query.graph.node(query.node_id).output_shape.dtype != .f32) return false;
-    // Dilated kernels are expanded by the host interpreter only.
-    if (attrs.hasDilation()) return false;
-    if (attrs.num_spatial == 1 and attrs.groups == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
-        if ((positiveShapeDim(input_shape, 1) orelse return false) != (positiveShapeDim(weight_shape, 1) orelse return false)) return false;
-        return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.padding[0][0], null);
+    // Dilated kernels run on the Metal direct convolution kernels directly
+    // (see native_convolution.Direct); the host interpreter remains the
+    // correctness reference, not the only implementation.
+    const groups = std.math.cast(usize, attrs.groups) orelse return false;
+    if (attrs.num_spatial == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
+        return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.padding[0][0], attrs.dilations[0], groups, null);
     }
     if (attrs.num_spatial == 2 and input_shape.rank() == 4 and weight_shape.rank() == 4 and attrs.padding[0][0] == attrs.padding[0][1] and attrs.padding[1][0] == attrs.padding[1][1]) {
-        return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.strides[1], attrs.padding[0][0], attrs.padding[1][0], std.math.cast(usize, attrs.groups) orelse return false);
+        return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, attrs.strides[0], attrs.strides[1], attrs.padding[0][0], attrs.padding[1][0], attrs.dilations[0], attrs.dilations[1], groups);
     }
     return false;
 }
@@ -505,7 +539,7 @@ fn metalFusedConv1dHasResidentShape(query: CapabilityQuery) bool {
     if ((positiveShapeDim(weight_shape, 1) orelse return false) != attrs.in_channels) return false;
     if ((positiveShapeDim(weight_shape, 2) orelse return false) != attrs.kernel_size) return false;
     if ((positiveShapeDim(bias_shape, 0) orelse return false) != attrs.out_channels) return false;
-    return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride), @intCast(attrs.padding), attrs.out_channels);
+    return conv1dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride), @intCast(attrs.padding), 1, 1, attrs.out_channels);
 }
 
 fn metalFusedConv2dHasResidentShape(query: CapabilityQuery) bool {
@@ -523,7 +557,7 @@ fn metalFusedConv2dHasResidentShape(query: CapabilityQuery) bool {
     if ((positiveShapeDim(weight_shape, 2) orelse return false) != attrs.kernel_h) return false;
     if ((positiveShapeDim(weight_shape, 3) orelse return false) != attrs.kernel_w) return false;
     if ((positiveShapeDim(bias_shape, 0) orelse return false) != attrs.out_channels) return false;
-    return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride_h), @intCast(attrs.stride_w), @intCast(attrs.padding_h), @intCast(attrs.padding_w), attrs.groups);
+    return conv2dOutputMatches(query.graph.node(query.node_id).output_shape, input_shape, weight_shape, @intCast(attrs.stride_h), @intCast(attrs.stride_w), @intCast(attrs.padding_h), @intCast(attrs.padding_w), 1, 1, attrs.groups);
 }
 
 fn metalArgmaxHasResidentShape(query: CapabilityQuery) bool {
@@ -543,14 +577,17 @@ fn metalGatherHasResidentShape(query: CapabilityQuery) bool {
         .gather => |attrs| attrs,
         else => return false,
     };
-    if (attrs.elements or attrs.nd) return false;
-    if (attrs.axis != 0) return false;
+    if (attrs.elements or attrs.nd or attrs.batch_dims != 0) return false;
     const input_shape = nodeInputShape(query, 0) orelse return false;
     const indices_shape = nodeInputShape(query, 1) orelse return false;
     if (input_shape.dtype != .f32) return false;
-    if (input_shape.rank() != 2) return false;
-    if (indices_shape.rank() + 1 > ml.graph.shape.max_rank) return false;
-    return shapeHasConcreteElements(input_shape) and shapeHasConcreteElements(indices_shape);
+    if (!shapeHasConcreteElements(input_shape) or !shapeHasConcreteElements(indices_shape)) return false;
+    return switch (indices_shape.dtype) {
+        .f32 => attrs.axis == 0 and input_shape.rank() == 2 and indices_shape.rank() + 1 <= ml.graph.shape.max_rank,
+        .i32, .i64 => attrs.axis < input_shape.rank() and
+            @as(usize, input_shape.rank()) - 1 + indices_shape.rank() <= ml.graph.shape.max_rank,
+        else => false,
+    };
 }
 
 fn metalReduceHasResidentShape(query: CapabilityQuery) bool {
@@ -563,7 +600,6 @@ fn metalReduceHasResidentShape(query: CapabilityQuery) bool {
     if (input_shape.dtype != .f32) return false;
     const rank = input_shape.rank();
     if (rank == 0 or attrs.axes[0] >= rank) return false;
-    if (std.meta.activeTag(query.op) == .reduce_max and attrs.axes[0] != rank - 1) return false;
     if (input_shape.dim(attrs.axes[0]) <= 0) return false;
     return shapeHasConcreteElements(input_shape);
 }
@@ -759,6 +795,10 @@ fn metalGqaCausalAttentionHasResidentShape(query: CapabilityQuery) bool {
         .fused_gqa_causal_attention => |attrs| attrs,
         else => return false,
     };
+    if (attrs.functional_kv) {
+        const descriptor = @import("../ops/kernel_descriptor.zig").lower(query.graph, query.node_id) orelse return false;
+        if (descriptor.operation.dense_attention_rows.isGroupedCausalSuffix()) return true;
+    }
     if (attrs.batch == 0 or attrs.seq_len == 0 or attrs.num_heads == 0 or attrs.head_dim == 0) return false;
     const kv_heads = if (attrs.num_kv_heads != 0) attrs.num_kv_heads else attrs.num_heads;
     const kv_len = if (attrs.kv_seq_len != 0) attrs.kv_seq_len else attrs.seq_len;
@@ -832,17 +872,24 @@ fn conv1dOutputMatches(
     weight_shape: ml.graph.Shape,
     stride_i64: i64,
     padding_i64: i64,
+    dilation_i64: i64,
+    groups: usize,
     out_channels_override: ?usize,
 ) bool {
-    if (output_shape.rank() != 3 or stride_i64 <= 0 or padding_i64 < 0) return false;
+    if (output_shape.rank() != 3 or stride_i64 <= 0 or padding_i64 < 0 or dilation_i64 <= 0 or groups == 0) return false;
     const batch = positiveShapeDim(input_shape, 0) orelse return false;
+    const in_channels = positiveShapeDim(input_shape, 1) orelse return false;
     const time_steps = positiveShapeDim(input_shape, 2) orelse return false;
     const out_channels = out_channels_override orelse (positiveShapeDim(weight_shape, 0) orelse return false);
+    const weight_in_channels = positiveShapeDim(weight_shape, 1) orelse return false;
     const kernel_size = positiveShapeDim(weight_shape, 2) orelse return false;
+    if (in_channels % groups != 0 or out_channels % groups != 0 or weight_in_channels != in_channels / groups) return false;
     const stride: usize = @intCast(stride_i64);
     const padding: usize = @intCast(padding_i64);
-    if (time_steps + 2 * padding < kernel_size) return false;
-    const out_time = (time_steps + 2 * padding - kernel_size) / stride + 1;
+    const dilation: usize = @intCast(dilation_i64);
+    const effective_kernel = (kernel_size - 1) * dilation + 1;
+    if (time_steps + 2 * padding < effective_kernel) return false;
+    const out_time = (time_steps + 2 * padding - effective_kernel) / stride + 1;
     return out_time > 0 and
         output_shape.dim(0) == @as(i64, @intCast(batch)) and
         output_shape.dim(1) == @as(i64, @intCast(out_channels)) and
@@ -857,9 +904,12 @@ fn conv2dOutputMatches(
     stride_w_i64: i64,
     padding_h_i64: i64,
     padding_w_i64: i64,
+    dilation_h_i64: i64,
+    dilation_w_i64: i64,
     groups: usize,
 ) bool {
-    if (output_shape.rank() != 4 or stride_h_i64 <= 0 or stride_w_i64 <= 0 or padding_h_i64 < 0 or padding_w_i64 < 0 or groups == 0) return false;
+    if (output_shape.rank() != 4 or stride_h_i64 <= 0 or stride_w_i64 <= 0 or padding_h_i64 < 0 or padding_w_i64 < 0 or
+        dilation_h_i64 <= 0 or dilation_w_i64 <= 0 or groups == 0) return false;
     const batch = positiveShapeDim(input_shape, 0) orelse return false;
     const in_channels = positiveShapeDim(input_shape, 1) orelse return false;
     const height = positiveShapeDim(input_shape, 2) orelse return false;
@@ -873,9 +923,13 @@ fn conv2dOutputMatches(
     const stride_w: usize = @intCast(stride_w_i64);
     const padding_h: usize = @intCast(padding_h_i64);
     const padding_w: usize = @intCast(padding_w_i64);
-    if (height + 2 * padding_h < kernel_h or width + 2 * padding_w < kernel_w) return false;
-    const out_h = (height + 2 * padding_h - kernel_h) / stride_h + 1;
-    const out_w = (width + 2 * padding_w - kernel_w) / stride_w + 1;
+    const dilation_h: usize = @intCast(dilation_h_i64);
+    const dilation_w: usize = @intCast(dilation_w_i64);
+    const effective_kh = (kernel_h - 1) * dilation_h + 1;
+    const effective_kw = (kernel_w - 1) * dilation_w + 1;
+    if (height + 2 * padding_h < effective_kh or width + 2 * padding_w < effective_kw) return false;
+    const out_h = (height + 2 * padding_h - effective_kh) / stride_h + 1;
+    const out_w = (width + 2 * padding_w - effective_kw) / stride_w + 1;
     return out_h > 0 and out_w > 0 and
         output_shape.dim(0) == @as(i64, @intCast(batch)) and
         output_shape.dim(1) == @as(i64, @intCast(out_channels)) and
@@ -888,54 +942,6 @@ fn inputDesc(descs: []const ?contracts.TensorDesc, input_id: NodeId) ?contracts.
     const index: usize = @intCast(input_id);
     if (index >= descs.len) return null;
     return descs[index];
-}
-
-fn nodeComputeCost(graph: *const Graph, node_id: NodeId) u64 {
-    const n = graph.node(node_id);
-    return switch (n.op) {
-        .fused_linear, .fused_linear_no_bias, .fused_linear_no_bias_pair => |attrs| mul3Cost(attrs.rows, attrs.in_dim, attrs.out_dim),
-        .dot_general => |attrs| dotGeneralCost(graph, node_id, attrs) orelse nodeElementCost(graph, node_id),
-        else => nodeElementCost(graph, node_id),
-    };
-}
-
-fn dotGeneralCost(graph: *const Graph, node_id: NodeId, attrs: ml.graph.node.DotGeneralAttrs) ?u64 {
-    if (attrs.num_contracting != 1) return null;
-    const n = graph.node(node_id);
-    if (n.num_inputs < 2) return null;
-    const lhs = graph.node(n.inputs[0]).output_shape;
-    const lhs_axis = attrs.lhs_contracting[0];
-    if (lhs_axis >= lhs.rank()) return null;
-    const k = lhs.dims[lhs_axis];
-    if (k <= 0) return null;
-    return checkedMul(nodeElementCost(graph, node_id), @intCast(k));
-}
-
-fn nodeElementCost(graph: *const Graph, node_id: NodeId) u64 {
-    const shape = graph.node(node_id).output_shape;
-    const elems = shape.maxElements() orelse shape.numElements() orelse 1;
-    if (elems <= 0) return 1;
-    return @intCast(elems);
-}
-
-fn tensorByteSize(shape: ml.graph.Shape) u64 {
-    const elems = shape.maxElements() orelse shape.numElements() orelse 1;
-    if (elems <= 0) return @intCast(shape.dtype.byteSize());
-    return checkedMul(@intCast(elems), @intCast(shape.dtype.byteSize()));
-}
-
-fn descByteSize(desc: contracts.TensorDesc) u64 {
-    return tensorByteSize(desc.shape);
-}
-
-fn nodeInputBytes(query: CapabilityQuery) u64 {
-    const descs = query.tensor_descs orelse return 0;
-    const n = query.graph.node(query.node_id);
-    var total: u64 = 0;
-    for (n.getInputs()) |input_id| {
-        if (inputDesc(descs, input_id)) |desc| total = checkedAdd(total, descByteSize(desc));
-    }
-    return total;
 }
 
 fn metalHostTransferCost(query: CapabilityQuery) u64 {
@@ -1043,18 +1049,6 @@ fn descIsMetalResident(desc: contracts.TensorDesc) bool {
 
 fn metalEstimatedCost(query: CapabilityQuery) u64 {
     return checkedAdd(nodeComputeCost(query.graph, query.node_id) / 16, metalHostTransferCost(query));
-}
-
-fn mul3Cost(a: u32, b: u32, c: u32) u64 {
-    return checkedMul(checkedMul(a, b), c);
-}
-
-fn checkedMul(a: u64, b: u64) u64 {
-    return std.math.mul(u64, a, b) catch std.math.maxInt(u64);
-}
-
-fn checkedAdd(a: u64, b: u64) u64 {
-    return std.math.add(u64, a, b) catch std.math.maxInt(u64);
 }
 
 const metalHostMatmulMinComputeCost: u64 = 128 * 1024;
@@ -1334,6 +1328,67 @@ test "metal rejects ConvTranspose instead of executing ordinary convolution" {
     try std.testing.expect(!decision.can_execute);
 }
 
+test "metal capability check accepts dilated conv_general nodes" {
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = Builder.init(&graph);
+
+    // 1-D, dilation 2, groups 1: effective kernel = 2*(3-1)+1 = 5,
+    // out_time = (9-5)/1+1 = 5.
+    const input1 = try builder.parameter("input1", Shape.init(.f32, &.{ 1, 1, 9 }));
+    const weight1 = try builder.parameter("weight1", Shape.init(.f32, &.{ 1, 1, 3 }));
+    const dilated1 = try graph.addNode(.{
+        .op = .{ .conv_general = .{
+            .strides = .{ 1, 1, 1, 1 },
+            .padding = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+            .dilations = .{ 2, 1, 1, 1 },
+            .num_spatial = 1,
+            .groups = 1,
+        } },
+        .output_shape = Shape.init(.f32, &.{ 1, 1, 5 }),
+        .inputs = .{ input1, weight1, null_node, null_node },
+        .num_inputs = 2,
+    });
+
+    // 2-D, dilation 2x2, groups 2 (grouped/depthwise-style): effective
+    // kernel = 5x5, out = (9-5)/1+1 = 5.
+    const input2 = try builder.parameter("input2", Shape.init(.f32, &.{ 1, 4, 9, 9 }));
+    const weight2 = try builder.parameter("weight2", Shape.init(.f32, &.{ 4, 2, 3, 3 }));
+    const dilated2 = try graph.addNode(.{
+        .op = .{ .conv_general = .{
+            .strides = .{ 1, 1, 1, 1 },
+            .padding = .{ .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } },
+            .dilations = .{ 2, 2, 1, 1 },
+            .num_spatial = 2,
+            .groups = 2,
+        } },
+        .output_shape = Shape.init(.f32, &.{ 1, 4, 5, 5 }),
+        .inputs = .{ input2, weight2, null_node, null_node },
+        .num_inputs = 2,
+    });
+
+    const seeds = try partition.allocTensorDescriptorSeeds(allocator, &graph);
+    defer allocator.free(seeds);
+    try partition.seedAllParameterResidency(seeds, &graph, .metal, 0);
+
+    const decision1 = decideMetalEagerGraph(.{
+        .graph = &graph,
+        .node_id = dilated1,
+        .op = graph.node(dilated1).op,
+        .tensor_descs = seeds,
+    });
+    try std.testing.expect(decision1.can_execute);
+
+    const decision2 = decideMetalEagerGraph(.{
+        .graph = &graph,
+        .node_id = dilated2,
+        .op = graph.node(dilated2).op,
+        .tensor_descs = seeds,
+    });
+    try std.testing.expect(decision2.can_execute);
+}
+
 test "metal planner keeps clipclap l2 normalize tail resident" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
@@ -1569,16 +1624,19 @@ test "metal eager graph capability decisions are attrs and shape aware" {
     nd_query.op.gather.nd = true;
     try std.testing.expect(!decideMetalEagerGraph(nd_query).can_execute);
 
-    const invalid_gather_query = CapabilityQuery{
+    const axis1_gather_query = CapabilityQuery{
         .graph = &gather_graph,
         .node_id = gather_axis1,
         .op = gather_graph.node(gather_axis1).op,
         .tensor_descs = gather_seeds,
     };
+    try std.testing.expect(decideMetalEagerGraph(axis1_gather_query).can_execute);
+    try std.testing.expect(!metalEagerGraphNodeIsHostAssisted(axis1_gather_query));
+    var invalid_gather_query = axis1_gather_query;
+    invalid_gather_query.op.gather.axis = 2;
     const invalid_gather_decision = decideMetalEagerGraph(invalid_gather_query);
     try std.testing.expect(!invalid_gather_decision.can_execute);
     try std.testing.expectEqual(CapabilityReason.unsupported_op, invalid_gather_decision.reason);
-    try std.testing.expect(!metalEagerGraphNodeIsHostAssisted(invalid_gather_query));
 
     var argmax_graph = Graph.init(allocator);
     defer argmax_graph.deinit();
@@ -2314,7 +2372,7 @@ test "gemma4 graph planner keeps real qkv projection layout on metal" {
     });
     defer plan.deinit();
 
-    const reachable = try allocReachableFromOutputs(allocator, &g);
+    const reachable = try ml.graph.passes.dce.computeReachable(allocator, &g);
     defer allocator.free(reachable);
 
     try expectReachableNamedWeightLinearConsumersOnMetal(&g, &plan, reachable, "model.layers.0.self_attn.q_proj.weight", .mul_mv_ext);
@@ -2520,33 +2578,6 @@ test "seeded resident backend descriptors keep tiny device chains on metal" {
     try std.testing.expectEqual(contracts.BackendKind.metal, plan.partitions[plan.node_assignment[out]].backend);
 }
 
-fn expectNamedWeightLinearConsumersOnMetal(
-    graph: *const Graph,
-    plan: *const partition.PartitionPlan,
-    weight_name: []const u8,
-    expected_operator: operator_plan.Operator,
-) !void {
-    var found = false;
-    for (0..graph.nodeCount()) |idx| {
-        const node_id: NodeId = @intCast(idx);
-        const node = graph.node(node_id);
-        switch (node.op) {
-            .fused_linear, .fused_linear_no_bias => {},
-            else => continue,
-        }
-        const inputs = node.getInputs();
-        if (inputs.len < 2 or inputs[1] == null_node) continue;
-        const weight = graph.node(inputs[1]);
-        if (std.meta.activeTag(weight.op) != .parameter) continue;
-        if (!std.mem.eql(u8, graph.parameterName(weight), weight_name)) continue;
-
-        found = true;
-        try std.testing.expectEqual(contracts.BackendKind.metal, plan.partitions[plan.node_assignment[node_id]].backend);
-        try std.testing.expectEqual(expected_operator, plan.operatorPlanForNode(node_id).?.operator());
-    }
-    try std.testing.expect(found);
-}
-
 fn expectReachableNamedWeightLinearConsumersOnMetal(
     graph: *const Graph,
     plan: *const partition.PartitionPlan,
@@ -2612,26 +2643,6 @@ fn expectNodePlannedOnMetal(
         });
     }
     try std.testing.expectEqual(contracts.BackendKind.metal, backend);
-}
-
-fn allocReachableFromOutputs(allocator: std.mem.Allocator, graph: *const Graph) ![]bool {
-    const reachable = try allocator.alloc(bool, graph.nodeCount());
-    @memset(reachable, false);
-    for (graph.outputs.items) |output| {
-        markReachable(graph, reachable, output);
-    }
-    return reachable;
-}
-
-fn markReachable(graph: *const Graph, reachable: []bool, node_id: NodeId) void {
-    if (node_id == null_node) return;
-    const idx: usize = @intCast(node_id);
-    if (idx >= reachable.len or reachable[idx]) return;
-    reachable[idx] = true;
-    const node = graph.node(node_id);
-    for (node.getInputs()) |input_id| {
-        markReachable(graph, reachable, input_id);
-    }
 }
 
 fn expectSeededQ8LinearRoutesToMetal(rows: usize, expected_operator: operator_plan.Operator) !void {

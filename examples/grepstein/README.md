@@ -5,7 +5,8 @@ Grepstein is the GCS-backed Antfly Cloud public-records showcase tracked in
 Antfly's native `document_extraction` artifacts. It has no DocsAF dependency.
 
 V1 indexes PDFs from DOJ datasets **1–7 and 12**. Indexing datasets **8–11 is
-deferred**, and the v1 downloader refuses them. Raw preservation is independent:
+deferred** in the default v1 workflow. Explicit large-archive acquisition and
+raw preservation are independent:
 `stage-originals` accepts PDFs, images, audio, video, and ancillary files from any
 explicitly supplied release directory or ZIP, including larger releases. The
 court collection can be supplied as an existing
@@ -88,8 +89,9 @@ For a small qualification fixture or manually obtained release:
 
 Preparation checkpoints resume with `prepare --state STATE --resume`. Inspect
 `skipped.ndjson`: publication refuses a state that skipped unreadable PDFs. Fix
-or explicitly quarantine those files and prepare a new state. V1 publishes PDFs;
-other media require a separately qualified transcription workflow.
+or explicitly quarantine those files and prepare a new state. The default `pdf` profile publishes PDFs. The opt-in `transcription` profile
+selects audio in a separate state/table and uses native Whisper transcript units
+with timestamp-aware qualification; see Processing profiles below.
 
 ## Publish and load full text
 
@@ -115,10 +117,23 @@ Explicit local copies without acquisition receipts have no asserted official
 provenance. The catalog cannot be used as an Antfly load manifest.
 
 Uploads use ADC and the create-only publisher identity, with resumable GCS
-uploads, an 8 MiB upload buffer, and CRC32C validation before finalization.
+uploads and CRC32C validation before finalization. Each in-flight upload uses
+a 256 KiB-aligned buffer sized to its object, capped at 8 MiB; tiny objects use
+256 KiB rather than allocating the large-object buffer. Upload concurrency defaults to 8 (`--concurrency 1–16`), while
+catalog order and hashes remain deterministic. Completions refill any available
+worker slot; a slow early object does not stall later uploads. A temporary
+disk-backed ordinal index restores source order at publication, with a fixed
+16-byte slot per object and a metadata log; it retains no corpus-sized reorder
+map in memory. Active spool files are bounded
+by concurrency times the maximum object size; failed workers cancel siblings
+and remove their owned spools before returning.
+Create-only collisions during either streaming or finalization are resolved
+by size/checksum verification of the winning object. Cleanup cancels only the
+upload, preserving the verification context; permission and source I/O failures
+remain errors. No collision recovery overwrites an object.
 SHA-addressed objects are reused only after size/checksum verification; staged
-PDF originals use the same keys as subsequent PDF publication. ZIP members spool
-one at a time; scratch state must be outside input directories. Defaults cap
+PDF originals use the same keys as subsequent PDF publication. ZIP members are read/hashed one at a time and uploads run through the bounded
+worker window; scratch state must be outside input directories. Defaults cap
 total uncompressed inputs at 10 GiB, each original at 8 GiB, and a batch at two
 million files. Raise byte limits only for a reviewed batch and adequate worker
 scratch space. Split larger inventories into separate states.
@@ -127,13 +142,16 @@ The catalog is sealed and uploaded only after every original succeeds. A failed
 run may leave verified raw objects; rerunning reuses them and rechecks inputs.
 No partial run produces a new completed catalog. Original staging is independent
 of the existing `prepare` → `publish` → `load` path: keep that path restricted to
-the small-release PDF state for v1. Adding raw files to the bucket never adds
+the default small-release PDF state for v1, or a separately qualified processing
+profile. Adding raw files to the bucket never adds
 them to the managed instance or existing source jobs.
 
 For releases 8–11, run bulk acquisition and staging on a separately approved
 Google Cloud worker rather than routing hundreds of GB through a laptop. The
-v1 downloader does not acquire those releases and this command does not provision
-that worker. Candidate archive metadata must be reviewed before transfer; some
+default acquisition selection remains the small releases. Explicit
+`fetch-archive --dataset all-large` supports selected large archive snapshots;
+it does not provision a worker or establish official completeness. Candidate
+archive metadata must be reviewed before transfer; some
 dataset 9 mirrors explicitly declare themselves incomplete. Record that as the
 **mirror's reported status**, separately from our **unverified dataset coverage**.
 It does not establish that every available copy of dataset 9 is incomplete.
@@ -180,26 +198,121 @@ OCR failure block qualification, even when full-text search is ready. Run it
 before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
-The showcase OCR profile uses revision-pinned LightOnOCR-3-4B on shared Antfly
-inference. Qualify both reader sizes on the deployed pool and run a representative
-PDF pilot before backfill. Its native `/read` contract uses
+The PDF OCR profile uses LightOnOCR-3-4B on shared Antfly
+inference. For a throughput pilot, pass
+`--reader-config lightonocr-0.8b-reader.example.json` to select the
+0.8B checkpoint at the same 8192-token ceiling. Changing the reader checkpoint
+changes the extraction recipe. Use a separate pilot table or corpus before
+promoting it to a production profile. Qualify both sizes on the deployed pool
+and compare extraction quality across representative PDFs before backfill.
+On continuous Metal or CUDA workers, check a representative rendered page with
+the [reader admission preflight](../../docs/reference/inference-runtime.md#qualify-a-lightonocr-gpu-reader-before-indexing)
+before starting the pilot. Use the pilot's model revision, render size and
+output allowance. The reported scratch floor is for one page; measure throughput
+and transcription quality separately.
+The native `/read` contract uses
 an image-only prompt; the extraction producer sends no prompt to readers.
-The profile requests at most 2048 output tokens per page. A cached dense DOJ
-page exceeded the earlier 512-token allowance; both reader checkpoints completed
-it at 2048 and retained the checked page-tail text. This is a bounded sample,
-not a completeness guarantee for every page. The serving policy must permit
-`resources.inference.request_limits.max_output_tokens_per_item: 2048` and at
-least 12 `resources.inference.admission.max_work_units` for one image-only
-request. Keep request concurrency at one while qualifying the intended GPU and
-memory limits. The deployed 512-token/eight-unit policy needs a separately
-reviewed update before this profile can be used there.
-Truncated OCR returns an error instead of publishing incomplete text. Do not
-count failed or truncated pages as searchable. Complete the
+The profile permits up to 8192 output tokens per page, matching the native
+reader's dense-page ceiling. Redacted DOJ call-detail tables can exceed 2048
+because their HTML table structure and repeated redaction cells are part of the
+transcription. A full call-detail page that truncated at 2048 completed on
+rc.14 with 6994 output tokens at the 8192 ceiling, including its closing table
+and page footer. This single-page result establishes capacity for that sample;
+verify the remaining corpus and deployed pool separately. The serving policy
+must also permit
+`resources.inference.request_limits.max_output_tokens_per_item: 8192`.
+A larger ceiling increases per-request work and KV admission; it does not change
+memory, concurrency, or batch limits. Size the work budget for the intended
+parallelism as well: an image-only 8192-token LightOn request uses 36 work units,
+so four independent requests need 144 units with the current admission policy.
+Completed short pages still stop at EOS.
+The 8192-token value is the first-call budget, not a retry-only allowance. Keep
+it explicit in the reader file: new tables move this value into the artifact's
+`execution.max_output_tokens_per_item` policy, separate from the semantic producer
+recipe and the deployment's maximum. For existing tables, update that execution
+field through artifact PUT while retaining the stored producer, then use
+`selection: incomplete` in a bounded reprocess job. Completed source artifacts
+are preserved; incomplete PDFs may repeat pages within that source artifact. Dense HTML tables can consume many tokens even
+when their visible word count is modest. Do not change sampling, rendering,
+model revision, or source identity while comparing output-budget policies.
+Use the [same-fixture policy benchmark](../../docs/guides/inference-policy-benchmark.md)
+to measure 4096-then-retry versus 8192-first and compare isolated CPU architectures.
+
+#### Qualify the OCR ladder
+
+For a small comparison table, pass
+`--reader-config lightonocr-ladder-reader.example.json`. The inference
+coordinator serves `antfly/grepstein-ocr`. Install
+`lightonocr-ladder.document_agent.example.json` as
+`models/readers/antfly/grepstein-ocr/document_agent.json` next to a
+`config.json` containing `{}`. In the coordinator's `readers` configuration,
+register the Antfly reader aliases with their leaf endpoints and credentials.
+The managed model selectors follow the deployed Antfly Inference models.
+Use the serving revision from the response to reproduce a particular benchmark.
+
+| Alias | Model selector | `max_tokens` on the managed route |
+| --- | --- | --- |
+| `document/ocr-fast` | `lightonai/LightOnOCR-3-0.8B:safetensors` | 8192 |
+| `document/ocr-accurate` | `lightonai/LightOnOCR-3-4B:safetensors` | 8192 |
+| `document/ocr-fallback` | `google/gemma-4-E4B-it-qat-q4_0-gguf:gguf:Q4_0` | 512 |
+
+Also configure `document/ocr-verifier` with a fourth, independent OCR model on
+an inference endpoint you operate. Grepstein submits rasterized pages, so a
+replacement transcript needs independent visual corroboration. Configure the
+verifier's `max_tokens` and the definition's `max_total_tokens` to cover its
+deployment limits.
+
+For a local run, the aliases can point at a separate Antfly process that
+hosts the configured models. For Cloud, the managed route places 0.8B on the L4
+or A100 write pool, 4B on A100 write, and Gemma 4 on A100 read. The 512-token
+Gemma cap makes that fallback suitable for short pages or crops. For
+longer transcripts, use a separate Gemma deployment with a higher read
+limit and configure the alias and binding to match. Point the qualification
+run at the coordinator through its default endpoint or `--inference-url`.
+The existing 4B profile remains the default until the accuracy and throughput
+comparison passes on the same pages.
+
+Use `--reader-max-output-tokens 8192` with
+`zig/tools/qualify_reader_generator_pools.py` to exercise its exact rejection
+boundary. The synthetic probe does not establish corpus coverage.
+
+Truncated OCR remains an extraction failure. Inspect every page's completion
+status and retained-text warning; neither readable older text nor a converged
+merge proves that OCR completed. Run the
 [release qualification](../../docs/design/inference/grepstein-release-qualification.md)
-before backfill or enrichment. `zig/tools/qualify_reader_generator_pools.py`
-uses a 512-token reader policy by default; pass
-`--reader-max-output-tokens 2048` to check the larger serving ceiling and its
-exact rejection boundary. Its synthetic pass does not establish corpus coverage.
+before backfill or enrichment, and use durable table repair jobs for long-running
+retries. Pages that still truncate at the allowed ceiling require inspection and
+an explicitly qualified extraction strategy; never discard their warnings or
+mark them repaired merely because a manifest exists.
+
+For a complete result, the coordinator reports the accepted model and its
+serving revision in `data[].reader_attribution` when the backend provides it.
+Native indexing saves those values in the published unit's
+`provenance.reader_model` and `provenance.reader_revision` when it selects that
+whole-page OCR text. Mixed results use `base_reader_attribution` and regional
+overrides. Published units can carry those ranges in
+`provenance.reader_provenance_json`. The evidence field distinguishes an
+installed revision reported by the serving backend from a configured pin.
+Older backends may omit attribution.
+
+For a targeted retry of a sparse PDF, set `execution.max_ocr_recovery_regions`
+on its extraction artifact to a number from 1 to 8. After a reader
+reports `ReadOutputTruncated`, Antfly can make up to that many additional
+one-image reads for the affected page. It groups visible marks into
+top-to-bottom bands. On an opaque grayscale form with a repeated grid, it
+locates text by accounting for long, thin rulings between cell intersections.
+Crops keep the original pixels, including punctuation and rules that touch text.
+The automatic retry uses the PDF's declared image interpolation. An explicit
+sampling policy still takes precedence. Other layouts use the bounded band
+planner. Antfly keeps each accepted band's bounding box in the original PDF coordinate system. It accepts the combined
+result only when every band succeeds and the tokens, including case and
+punctuation, agree with the embedded text in order. This deliberately leaves
+pages with ambiguous layouts, rotated pages, image-only scans, and divergent
+transcriptions available for manual review. Omission disables the fallback.
+Updating the execution setting preserves completed artifacts. Use a targeted
+reprocess to try it on previously failed work. Qualification on individual
+pages does not establish the recovery rate for the corpus.
+
 The LightOnOCR models return
 Markdown, including table structure, through the same native reader API.
 `ocr.render.sampling` defaults to `auto`: smooth continuous-tone PDF images
@@ -282,7 +395,7 @@ not bypass table identity checks or infer complete coverage from accepted rows.
 
 ```sh
 ./grepstein enrich --url "$ANTFLY_URL" --stage semantic \
-  --embedder-config vertex-embedder.example.json
+  --embedder-config antfly-embedder.example.json
 ./grepstein wait --url "$ANTFLY_URL" --index embeddings
 ./grepstein enrich --url "$ANTFLY_URL" --stage graph
 ./grepstein graph --state ./grepstein-corpus --url "$ANTFLY_URL"
@@ -290,7 +403,8 @@ not bypass table identity checks or infer complete coverage from accepted rows.
 ./grepstein wait --url "$ANTFLY_URL" --index autograph_relations
 ```
 
-The showcase Vertex profile selects **`gemini-embedding-2`**, project
+The alternative `--embedder-config vertex-embedder.example.json` profile selects
+**`gemini-embedding-2`**, project
 `antfly-showcases`, location `global`, and 3072 dimensions. The index, generated
 embedding artifacts, and query embedder share the same dimensions/provider.
 The stable Google model ID is not `gemini-embedding-002`. The native adapter uses
@@ -333,8 +447,9 @@ page provenance, detects superseded extraction revisions, and reconciles stale
 unit rows. Relationship neighborhoods/path evidence are model outputs requiring
 inspection, not verified factual claims.
 
-V1 OCR uses the native Vertex reader with explicitly scoped Google identity.
-Colony's managed external gateway currently advertises text generation and
+The default OCR profile uses the native LightOnOCR reader through Antfly shared
+inference. The alternative Vertex profile requires explicitly scoped Google
+identity. Colony's managed external gateway currently advertises text generation and
 rejects image requests whose spend cannot be bounded. Do not point an OCR reader
 at that gateway and assume it works. Managed image billing/capability qualification,
 BYO Vertex connection UI/CLI, and Document AI OCR are separate follow-ups.
@@ -345,10 +460,126 @@ BYO Vertex connection UI/CLI, and Document AI OCR are separate follow-ups.
 export, derived-bucket upload, or source re-ingestion:
 
 ```sh
-./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL"
-antfly-grep --table-config ./grepstein-corpus/grep.json 'pattern'
-antfly-grep --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
+./grepstein grep --state ./grepstein-corpus --url "$ANTFLY_URL" --table "$PDF_TABLE"
+grepaf --table-config ./grepstein-corpus/grep.json --json 'pattern'
+grepaf --table-config ./grepstein-corpus/grep.json --artifact chunks 'pattern'
 ```
+
+For a hosted table, supply the table's bearer credential through
+`GREPAF_TABLE_TOKEN` before running these commands. The older
+`ANTFLY_GREP_TABLE_TOKEN` variable belongs to the prerelease `antfly-grep` binary.
+With a hosted table binding, `IndexAuthorizationFailed` can occur on the
+index-readiness request before grep searches any text. Check the variable name
+and the credential's access to the configured table.
+
+### Substring indexing for pages and transcripts
+
+On a database containing [Antfly #1942](https://github.com/antflydb/antfly/pull/1942)
+or its [v0.3.x backport](https://github.com/antflydb/antfly/pull/1944), add
+`--substring-index` to `grepstein load --create-table` to opt in for a new
+table. The sources schema planner keeps the existing `simple` word analyzer
+and adds a substring representation for `text`. The OCR and transcription
+recipes, artifact IDs, and grep bindings stay the same.
+
+For an existing populated table, use a database build containing
+[Antfly #1950](https://github.com/antflydb/antfly/pull/1950) for automatic
+rebuilds of named full-text indexes after the schema change. Earlier builds
+can report `load_failure` even when the indexed and target revisions match.
+Preview the proposed schema and affected indexes with the instance
+credentials used by `load`.
+
+```sh
+./grepstein plan-search --url "$ANTFLY_URL" --table "$PDF_TABLE"
+./grepstein plan-search --url "$ANTFLY_URL" --table "$TRANSCRIPT_TABLE"
+```
+
+An empty `changed_fields` means the table already declares the requested
+mapping. Otherwise review the schema through your normal table migration
+workflow. Submit the `schema` with the preview’s `if_match` value as the
+`If-Match` header so a concurrent schema change returns 409. The listed indexes are a conservative rebuild inventory. Both
+`document_units_text` and `document_text` select `text`, so overlapping chunks
+can add postings for words already indexed in pages or segments. Allow disk
+space for the old and new generations during migration. Existing published
+units supply the text for rebuilding. Check index readiness separately before
+requiring indexed queries. The substring mapping accelerates eligible database
+predicates. For a single case-sensitive fixed string, grep can ask the server to skip
+members that cannot match at the retained snapshot. It checks the returned
+text locally. Older servers and unsupported search modes use ordinary member
+traversal. An incomplete OCR coverage report still applies to the result.
+
+On a local sample of 64 published pages and three transcript segments, the
+first rare-literal query verified one member with substring postings and all
+67 with lexical indexing. The derived index occupied about five times as many
+bytes. The sample supports opting in when exact search matters; it does not
+estimate total production disk or whole-corpus grep latency.
+[Measurements and reproduction](benchmarks/substring-search.md)
+
+For an existence check, try `grepaf --table-config ./grepstein-corpus/grep.json -q -F EFTA02730569`.
+With an unfiltered table binding, grep can use a word from the literal pattern
+or a regex prefilter (3–128 ASCII letters or digits) to choose a PDF to visit first.
+It checks the parent permissions and runs the local matcher on its published
+pages. A stale hint, a lexical miss, or a substring inside a larger word can
+still lead to a match elsewhere. Grep continues the normal scan when needed.
+An explicit finite `--max-requests` reserves the budget for the normal scan
+and coverage checks. The usual extraction-coverage exit status applies even
+after a verified hit.
+
+To find indexed OCR pages by word, send this body to
+`POST /db/v1/tables/<table>/query`. The response includes the member ID, parent
+PDF key, and page number. `limit` bounds this result page. Use grep when you
+need ripgrep's exact substring, regex, line, or count semantics.
+
+```json
+{
+  "full_text_index": "document_units_text",
+  "full_text_search": { "match": "Trump", "field": "text" },
+  "hierarchy": { "ancestors": { "source": { "fields": ["filename"] } } },
+  "fields": ["provenance.page_number"],
+  "limit": 25
+}
+```
+
+| Search | Requirements for exhaustive artifact grep acceleration |
+|---|---|
+| List every occurrence of a literal, including substrings and punctuation | A lossless candidate query on the **artifact member text**, bound to the same snapshot as the published members. It must include unindexed or changed members for local verification, or report that a scan is required. Token hits and a top-K result cannot certify absence. |
+| Case-insensitive, Unicode, and regular-expression search | A candidate predicate compatible with the matcher's case folding and encoding, or a provably required literal. Expressions without a selective predicate can still require reading every member. |
+| Inverted searches, zero counts and full scan statistics | The authorized member inventory at that snapshot, including members with zero hits. Line-level inversion also needs the original text or an equivalent line index. |
+
+Set `PDF_TABLE` to the table you published (the hosted PDF example uses
+`grepstein_corpus_rc11`). In the JSON output, each `match` includes its parent
+document and artifact unit. PDF bindings select page and character coordinates
+from native provenance. Use a `grepaf` build that supports
+`location_projection` with the generated PDF binding. Older builds can read the
+binding after you remove that property, which requests full provenance.
+For a split PDF, the original page is the window’s starting page plus
+`source.location.page_number - 1`. The final `summary.stats` describes the search:
+
+| `scan_complete` | `coverage_complete` | How to interpret the result |
+|---|---|---|
+| true | true | The scan finished and grep observed complete, stable source coverage. Exit 0 means a match and exit 1 means no match. |
+| true | false | Grep finished searching the published text. Matches are usable. Missing OCR or changing coverage can leave content unsearched, so an empty result is inconclusive. Exit 2. |
+| false | either | The scan stopped early. Keep the matches already emitted and inspect the error and stderr before retrying. Exit 2 for this command. |
+
+For example, a truncated OCR page can retain its PDF text and still contribute
+matches. Use `--require-complete` when an exhaustive result is required.
+Use `--trace` to diagnose an interrupted scan. The `summary.stats.index_requests` count
+includes retried queries. An exit status of 2 alone does not identify which
+limit or operation interrupted a scan.
+
+An ordered scan uses one retained database snapshot. If that snapshot expires,
+rerun the whole search to obtain a new one. Combining pages from different
+snapshots can mix document revisions. On self-hosted databases where a compact
+scan still exceeds the five-minute default, size
+`lake_indexes.query_cursors.retention_ms` against the measured scan time and
+retained-storage budget (maximum one hour).
+
+Qualification checks both extraction-unit and chunk index readiness, then
+streams the sealed manifest through at most four concurrent
+workers by default. Set `qualify --concurrency 1` for a constrained instance or
+choose another limit from 1–32. Each worker still verifies the current source
+and raw native completion evidence; an error cancels sibling requests and the
+receipt remains incomplete. Receipts include the configured concurrency and
+elapsed seconds. This does not alter extraction/model concurrency.
 
 The default `extracted` stream reads `document_units_v1` through
 `document_units_text`. Each native extraction unit is a matching boundary; a
@@ -359,15 +590,71 @@ artifact lifecycle as the explorer and semantic/graph indexes. Native index
 readiness is checked separately from source publication, including failed OCR.
 
 The binding maps the corpus's existing fields to source identity and permissions.
-New prepared rows include `indexed_at` and private `user:self` reader metadata;
-regenerate and publish older prepared rows before using the new binding. Local
-principal filtering narrows results; exposed APIs still require their own current
-caller authorization/RLS. The ordinary Antfly API and binding format are the
-same in Cloud and self-hosted deployments. Never distribute a write/admin key
-with the binding.
+New prepared rows include `indexed_at` and private `user:self` reader metadata.
+Preparation saves one timestamp in `sources.json` so resumed rows retain the
+same manifest bytes. Use a new preparation state for an older unpublished
+manifest without a timestamp. For an existing table, backfill the live primary
+records in place:
+
+```sh
+./grepstein repair-grep-metadata --url "$ANTFLY_URL" --table "$PDF_TABLE" --limit 1
+./grepstein repair-grep-metadata --url "$ANTFLY_URL" --table "$PDF_TABLE" --limit 1 \
+  --apply --indexed-at "$KNOWN_INGESTION_UNIX_SECONDS" --reader 'user:self'
+```
+
+The first invocation only inventories missing fields. Use `--after` with the
+preceding page's `next_after` to select a canary that needs a patch. Supply the
+verified ingestion time and intended private reader for that batch. The command
+fills absent fields using primary document-version predicates and retains any
+existing ACL and timestamp. On conflict or an uncertain response, inspect that
+page again before advancing. Confirm the canary returns a real grep match with
+its original extraction generation and no OCR calls, then continue in bounded
+batches. The command leaves sealed manifests alone.
+
+Local principal filtering narrows results. Exposed APIs still enforce current
+caller authorization and row policy. The ordinary Antfly API and binding format
+are the same in Cloud and self-hosted deployments. Keep write/admin credentials
+out of the binding.
 
 The former `--grep-table`, `--gcs-projection-bucket` and page source-job workflow
 are retired. Existing projection tables/buckets are not automatically deleted.
+
+### Local native smoke test
+
+Build both binaries from the same checkout, then run the real PDF-to-grep path:
+
+```sh
+(cd zig && zig build antfly grepaf -j2 -Doptimize=Debug)
+(cd examples/grepstein && GOWORK=off GOEXPERIMENT=simd \
+  ANTFLY_GREPSTEIN_E2E_BINARY="$PWD/../../zig/zig-out/bin/antfly" \
+  ANTFLY_GREPSTEIN_E2E_GREP_BINARY="$PWD/../../zig/zig-out/bin/grepaf" \
+  go test -run '^TestLocalNativeGCS(Extraction|Transcription|Images|ExecutionPolicy)$' -count=1 -v)
+```
+
+This starts a standalone Antfly server and a loopback GCS protocol fixture,
+extracts an actual digital-text PDF, qualifies the artifacts, and searches both
+native extraction units and chunks with the real grep CLI. It checks original
+source identity, no content reacquisition during grep, and rejection of
+out-of-scope or changed-generation objects. It does not qualify Cloud Workload
+Identity or GPU OCR, embeddings, or relationship extraction; those need a live
+sample on the deployed shared inference runtime.
+
+The smoke also forces one-record grep pages. The separate
+`TestLocalNativeGCSExecutionPolicy` case checks a 4K-truncated OCR response
+followed by an 8K execution-policy update and incomplete-only retry.
+Already completed extraction must retain its generation and avoid another OCR call.
+Inference responses are deterministic fixtures, so this verifies orchestration,
+not model accuracy or GPU throughput.
+
+To include real Chromium interaction checks against the running native server,
+install Playwright in your development environment, then additionally set
+`ANTFLY_GREPSTEIN_E2E_BROWSER=1`. If Playwright is installed outside Node’s normal
+module search path, set `ANTFLY_GREPSTEIN_PLAYWRIGHT_MODULE` to its package path.
+`ANTFLY_GREPSTEIN_BROWSER_EXECUTABLE` optionally selects an existing Chromium
+executable. Set `ANTFLY_GREPSTEIN_E2E_ARTIFACTS` to an absolute directory to retain
+screenshots. The browser checks PDF/audio/image search, original delivery, citations,
+audio metadata/playback interaction, empty results, and visible search failures.
+It does not qualify semantic or graph model output.
 
 ## Explorer and hosting
 
@@ -396,8 +683,11 @@ GREPSTEIN_BUCKET=antfly-showcases-originals ./grepstein explore --url "$ANTFLY_U
 docker build -f examples/grepstein/Dockerfile -t grepstein .
 ```
 
-The explorer has full-text, semantic, and graph evidence modes. Graph nodes expose
-their documents/path evidence on selection. Original PDF requests are resolved
+The explorer has full-text, semantic, and graph evidence modes. Graph mode requires
+the graph enrichment and materialization stages above; a collection without its
+graph index reports the mode as unavailable. Graph searches anchor on the
+materialized graph-unit rows so their IDs match the stored edges. Graph nodes
+expose their documents/path evidence on selection. Original PDF requests are resolved
 from corpus rows and confined to the configured bucket; ADC storage credentials
 and the Antfly key never go to the browser. Cloud Run obtains its key from an
 explicit Secret Manager version. Search, OCR, and enrichment still require a live
@@ -414,7 +704,8 @@ are deferred; their raw originals can be preserved independently.
 ### Investigating incomplete OCR
 
 A manifest's `merge_status: converged` reports artifact publication, not OCR
-success. Inspect `ocr_failed_count` on document artifact summaries and run
+success. Inspect `ocr_failed_count` and the raw manifest's
+`incomplete_unit_count` and run
 `qualify` before declaring extraction complete. A nonempty text index can still
 contain embedded PDF text while OCR pages have failed. Failed OCR pages must not
 qualify for Antfly's unchanged-source fast path. Transient failures use the
@@ -426,7 +717,20 @@ or an instance-scoped key. Reprocessing an artifact preserves the source documen
 there is no need to delete its table or index. Keep native repair/reprocess job
 IDs and advance their bounded passes until complete; job creation alone is not
 proof that a repair finished. If an API response is uncertain, inspect the job or
-artifact generation before submitting the mutation again.
+artifact generation before submitting the mutation again. For Grepstein PDF
+extraction, advance a durable job with the existing table API:
+
+1. Inspect the table's `/repair/issues` and the affected documents' raw
+   `document_units_v1` manifests. Correct the fetch, renderer, or inference
+   policy that caused the failure. A historical issue may outlive the manifest
+   it describes. Use the current manifest to verify whether work is incomplete.
+2. POST `{"selection":"incomplete","limit":25,"advance":false}` to
+   `/tables/$PDF_TABLE/artifacts/document_units_v1/reprocess-jobs`. Save the
+   returned `job_id`. Use `from_key` and `to_key` for a reviewed canary range.
+3. POST to the job's `/advance` endpoint until the recorded phase is terminal.
+   Read the job and artifact manifests to verify the expected generations and
+   coverage. Run ordinary grep during recovery and strict grep when coverage
+   is expected to be complete.
 
 Cloud global discovery and named-table requests must resolve the same live user
 permissions. A `401` on global discovery with working named-table requests is a
@@ -434,3 +738,537 @@ proxy routing/authentication problem. A Cloudflare `403` with error `1010` is a
 separate transport rejection. Diagnostic clients should identify themselves with
 a descriptive application `User-Agent`, such as `antfly-cloud/grepstein-diagnostics`.
 Do not treat either response as evidence that OCR failed or that the GPU is busy.
+
+## Measuring a private sample
+
+The bounded runners use an owned loopback server and never change Cloud tables.
+Use the released runtime and the model selectors from the example:
+
+```sh
+python3 benchmark_inference.py --antfly /absolute/path/antfly \
+  --models-dir /absolute/path/models --output ./timings/inference \
+  --stages ocr embed extract --ocr-concurrency 2 --budget-seconds 180
+python3 benchmark_corpus.py --antfly /absolute/path/antfly \
+  --pdf-dir /absolute/path/verified-sample --output ./timings/native
+```
+
+Inference timings distinguish cold/warm model use, disable prompt caching, use
+distinct embedding/extraction inputs, validate completed work, and record GPU
+contention. Extraction samples require real entity spans with exact input offsets,
+evidenced relation endpoints and the expected John → worked for → Apple
+relationship. A nonempty JSON container alone does not qualify extraction.
+A failed or truncated page has no completed-page throughput. The
+native runner reports extraction time and incomplete units with OCR disabled;
+it does not call an incomplete artifact a successful OCR result. Both runners
+stop their own processes on exit and accept explicit sample/time/byte limits.
+The [Spark measurement](benchmarks/spark-rc14-2026-11-11.md) records the measured
+scope and the limits of corpus extrapolation.
+
+Managed source syncs still replace a complete physical generation when inventory
+content changes. The [native generation-cloning design](../../docs/design/source-generation-cloning.md)
+specifies the separate engine work needed to retain unchanged derived artifacts
+without full replacement writes. The qualification and load improvements here do
+not implement that engine feature.
+
+
+## Grow the qualified table without repeating sample OCR
+
+Keep the sample's table, state directory, sealed publication, document IDs,
+immutable GCS generations, page-window size, reader and index configuration.
+Raw staging never calls Antfly. Do not recreate the sample table or replace a
+managed source generation to perform this append.
+
+Prepare/publish each new batch into a separate state, then use the same table
+and the same reader/inference/semantic/graph/source-connection flags as the
+sample load. First inspect a read-only plan:
+
+```sh
+./grepstein load --state ./release-08 --url "$ANTFLY_URL" --table grepstein_corpus \
+  --append-only --accepted-state ./sample --plan-only
+# Repeat the same command without --plan-only to submit only absent documents.
+```
+
+The command streams the complete manifest through four bounded lookup workers
+before any writes, saving `append-plan.json` with new/reused counts and the
+manifest/table/configuration binding. Matching existing primary documents are
+reused without any write; a changed existing ID aborts the preflight. Uploader
+`indexed_at` alone is ignored during comparison. All source fields, permissions,
+and metadata remain significant. Numbers are decoded losslessly, including
+nanosecond timestamps larger than the exact-integer range of a float64. Newly absent IDs use an OCC transaction with
+version-zero predicates, so another writer cannot turn the append into an
+accidental update. A conflict or unknown commit outcome stops the command. Run
+it again with the same state: observed identical primaries are reused, including
+writes that committed before a response/checkpoint was lost. `load.json` is bound
+to append mode, preventing an accidental resume through ordinary upserts.
+
+Repeat `--accepted-state` for every completed prior batch in this table. These
+sealed catalogs detect identical immutable sources under different IDs across
+releases/mirrors. Such aliases currently stop with the canonical ID; they are
+not silently re-OCR'd, discarded, or granted new permissions. Reconcile them
+before publishing the append, retaining every source association in the raw
+originals catalogs. This is not automatic native artifact cloning. Source
+revisions, policy changes, producer changes, or repartitioning existing PDFs
+require an explicit update/migration rather than append mode. Coordinate table
+DDL/producer changes with the load; append does not hold an administrative lock.
+
+The native smoke covers digital PDFs and a PDF that actually invokes a loopback
+Reader fixture: load/qualify the sample, plan/append a second sealed catalog,
+resume, and query with `grepaf`. It asserts the sample's native extraction
+generation is unchanged, no extra sample Reader calls occur, and only the new
+PDF is fetched. It tests native OCR orchestration rather than model accuracy.
+
+## Preserve the large archive snapshots
+
+The [2026-11-11 candidate inventory](benchmarks/large-corpus-acquisition-2026-11-11.json)
+records four archive revisions: 229,696,444,373 compressed bytes and
+240,591,394,010 uncompressed bytes. Bounded ZIP-directory reads list 1,376,437
+PDFs, 1,491 videos, and 118 audio files plus metadata/attachments. These are
+metadata observations, not completed downloads or official coverage proofs.
+Dataset 9's selected mirror reports itself incomplete. Independent native-media
+collections and missing official files remain separate reconciliation work.
+
+`stage_large.py` defaults to metadata-only inventory. Run it on the dedicated
+staging worker with the built `grepstein` CLI, never on the application VM:
+
+```sh
+python3 stage_large.py --grepstein /usr/local/bin/grepstein \
+  --state /srv/grepstein/large
+# After reviewing the resulting acquisition-plan.json, use its stable digest.
+python3 stage_large.py --grepstein /usr/local/bin/grepstein \
+  --state /srv/grepstein/large --execute \
+  --expected-plan-sha256 750e308470b7046616906dce2c011accdc19422d8964e82ff2d79a1ade5e2f4a
+```
+
+The driver serializes orchestration in each state, pins the original in-memory
+metadata plan before content transfer, and rejects changed source identities
+afterward. It holds the CLI acquisition lock while inspecting receipts and
+staging, so a standalone acquisition cannot replace cached revisions midway.
+Every completed acquisition receipt must match the pinned source identity.
+Changed metadata requires a fresh inventory. After a crashed process, verify
+that no acquisition/staging process is running before removing an abandoned
+`archives/.lock` directory; the workflow file lock releases automatically. Defaults bound compressed and total uncompressed
+inputs to 270 GB each, with an 8 GiB maximum member. Each release/revision seals
+its own raw GCS catalog. Downloads retain revision-bound partial files and resume
+only exact HTTP ranges, falling back to a full replacement download when a
+server ignores Range. Full size, SHA-1, MD5 and ZIP structure must validate before
+an archive becomes a usable source. Staging then verifies acquisition receipts,
+hashes every member, reuses verified GCS objects, and records object generations.
+No table keys, inference credentials, OCR, transcription or index creation are
+part of this command. Keep the current sample load running independently.
+
+
+## Processing profiles
+
+Grepstein selects ordinary native producers and artifact streams; it does not
+extract or transcribe file bytes itself. `prepare --profile pdf` is the default
+and retains the existing PDF/OCR recipe and artifact names. Use
+`prepare --profile transcription` for audio. Preparation filters unsupported
+MIME types before applying file limits, and saves the profile for resume,
+publication, loading and grep configuration. A resume cannot change it.
+Raw `stage-originals` remains independent and preserves every media type.
+The native transcription profile selects WAV, MP3, M4A (MP4 audio), Ogg/Opus, AAC,
+AIFF, CAF and FLAC. AMR originals are preserved by raw staging but are excluded
+from this profile because the native decoder does not support them.
+
+Each profile uses a separate state and table in the **same Cloud instance**.
+This keeps the accepted PDF table, producer settings and sample OCR unchanged.
+Trying to load a transcription state into the PDF table fails its recipe identity
+check. Within either table, `--append-only --accepted-state ...` grows the same
+profile without rewriting matching documents or repeating their inference.
+
+For a small, authorized audio selection:
+
+```sh
+./grepstein prepare --profile transcription --state ./grepstein-speech \
+  --source 'doj-09=/absolute/path/audio-selection' --limit-files 3
+./grepstein publish --state ./grepstein-speech --bucket antfly-showcases-originals
+./grepstein load --state ./grepstein-speech --url "$ANTFLY_URL" \
+  --table grepstein_transcripts --create-table --source-connection "$GCS_CONNECTION" \
+  --inference-url "$INFERENCE_URL" --inference-secret "$INFERENCE_SECRET_NAME"
+./grepstein qualify --state ./grepstein-speech --url "$ANTFLY_URL" \
+  --table grepstein_transcripts --output ./grepstein-speech/qualification.json
+./grepstein grep --state ./grepstein-speech --url "$ANTFLY_URL" --table grepstein_transcripts
+grepaf --table-config ./grepstein-speech/grep.json 'pattern'
+```
+
+`INFERENCE_URL` is the configured shared-inference endpoint. The secret name
+references a credential already available in the server keystore; it is never a
+literal token. For the Antfly provider, this flag overrides both `api_key` and
+`bearer_token` in the authored configuration, leaving one effective credential.
+The default model is hosted Whisper-small, configured in
+[whisper-transcriber.example.json](whisper-transcriber.example.json). Pass
+`load --transcriber-config FILE` to select another native STT model/provider.
+Do not put credential values in that file; use server secret references. Keep
+exactly the same flags when resuming/adding another batch. Audio originals are
+currently bounded to 64 MiB; oversized recordings fail preparation and need an
+explicitly prepared smaller selection. `--limit-pages` belongs to the PDF profile;
+use `--limit-files` to bound an audio pilot.
+
+Both profiles publish `document_units_v1` and `document_chunks_v1` in their own
+table. The audio default grep stream is `transcript`, with `provenance` containing
+phrase offsets and any provider speaker evidence. `--artifact chunks` selects
+native semantic chunks; timing follows the phrases they overlap. Existing
+`enrich --stage semantic` and `enrich --stage graph` commands target those same
+chunk artifacts in either table. Inference, graph materialization and provider
+admission remain native operations. The hosted explorer can bind both tables as explicit collections, search them
+with bounded native queries, and deliver generation-pinned originals through its
+read-only proxy. Audio results include playback and timestamp links; PDF page
+citations are unchanged.
+
+To search both profiles on the same instance, combine the two generated table
+bindings (the PDF alias is `grepstein`; transcription uses its table name):
+
+```sh
+jq -s '.[0].tables += .[1].tables | .[0]' \
+  ./grepstein-corpus/grep.json ./grepstein-speech/grep.json > ./grepstein-all.json
+grepaf --table-config ./grepstein-all.json 'pattern'
+```
+
+Qualification dispatches from the saved profile, verifies that each record
+belongs to that profile, and includes its name in the receipt. MIME identifies
+accepted sources; the profile chooses the evidence policy. Future recipes sharing
+a MIME must explicitly select their coverage policy.
+
+Qualification proves both unit/chunk indexes are complete/queryable and inspects
+the raw native completion manifest. PDF qualification checks the sealed page
+inventory and OCR debt. Transcription qualification enumerates every unit with
+bounded cursor pages, checks text plus valid timestamp/character spans, and
+rechecks its artifact generation. Missing, failed, untimed or stale units remain
+incomplete even if the index is serving. Receipts report audio records, transcript
+segments and native units separately from PDF pages. The local native smoke
+covers GCS fetching, shared Antfly and OpenAI-compatible STT orchestration,
+append/resume, retained sample
+generation and both grep streams; provider outputs are loopback fixtures, so it
+does not establish real-model transcript quality or live Cloud identity exchange.
+
+Profiles live in `profiles.go`; the transcription recipe shares
+`antfly-sources.NativeTranscriptProducer`. Additional profiles must explicitly
+provide source selection, a native recipe, stream provenance and a coverage
+policy. There is no inferred OCR/transcription for newly preserved media. Video
+transcription and summaries can compose existing native producers through further
+profiles, but are not silently enabled here. The `images` profile below
+explicitly enables LightOn grounding for still images.
+
+LightOnOCR-3 supports **grounded image descriptions**: its `grounding` output
+includes image-region descriptions and chart data. The model card recommends
+only an empty prompt (text extraction) or `grounding`; arbitrary caption prompts
+are out of distribution. The `caption` grounding label identifies existing
+figure/table captions; descriptions appear in `image` blocks. The `images` profile
+preserves this labeled output in its own table;
+it does not silently mix descriptions into the accepted PDF extraction table.
+A general scene-caption profile can use the existing source caption preset
+with an appropriate model. See the
+[LightOnOCR-3 model card](https://huggingface.co/lightonai/LightOnOCR-3-4B).
+
+### Grounded images
+
+Use `images` for PNG, JPEG and WebP originals. It uses native document extraction
+with an explicit image route and the shared LightOnOCR-3 reader, sending
+`ocr.prompt: "grounding"` through `/read`. No local captioning or OCR is performed.
+Use a separate state/table on the same Cloud instance:
+
+```sh
+./grepstein prepare --profile images --state ./grepstein-images \
+  --source 'doj-09=/absolute/path/image-selection' --limit-files 3
+./grepstein publish --state ./grepstein-images --bucket antfly-showcases-originals
+./grepstein load --state ./grepstein-images --url "$ANTFLY_URL" \
+  --table grepstein_images --create-table --source-connection "$GCS_CONNECTION" \
+  --reader-config lightonocr-reader.example.json \
+  --inference-url "$INFERENCE_URL" --inference-secret "$INFERENCE_SECRET_NAME"
+./grepstein qualify --state ./grepstein-images --url "$ANTFLY_URL" \
+  --table grepstein_images --output ./grepstein-images/qualification.json
+./grepstein grep --state ./grepstein-images --url "$ANTFLY_URL" --table grepstein_images
+grepaf --table-config ./grepstein-images/grep.json 'vehicle'
+grepaf --table-config ./grepstein-images/grep.json --artifact chunks 'vehicle'
+```
+
+The default `grounded` stream has purpose `caption`, is marked generated, and exposes the native unit's
+verbatim labeled text, including image descriptions, OCR text and chart data.
+For example, `![image](0,300,1000,1000)` identifies an image-description block.
+These coordinates are **normalized to 0–1000**, not pixels. Labels and boxes
+remain in the unit artifact text; the example does not invent pixel-space
+provenance or claim to expose separately parsed regions. The native `provenance`
+keeps the immutable source identity and reader evidence. Semantic/graph enrichment
+can consume the same chunk artifacts. Combine this table binding with the PDF
+and transcript bindings to search all three profiles with grepaf.
+
+Qualification requires one successful native image read, zero extraction debt,
+nonempty text in every labeled block, valid normalized rectangles, native OCR
+provenance and a stable source/artifact generation. It reports image records and
+grounded blocks separately from pages/audio. Images without an `image` label may
+still contain valid text, tables or charts; qualification does not assert model
+accuracy or require an invented description. Missing/unstructured/truncated
+output fails qualification. Originals are bounded to 64 MiB and native inference
+still enforces decoded-pixel and request/admission limits. The public explorer
+continues to serve PDFs only; this profile uses native queries and grep.
+
+
+Both the image reader and hosted transcriber consume the bytes already acquired
+under the source connection's policy. The inference provider does not need bucket
+credentials or a second fetch of the private GCS URL. Native STT preserves the
+recording MIME for negotiated framed transport; older local callbacks receive an
+inline recording at their existing URL boundary. These engine fixes must be in
+the deployed Antfly runtime before using the new profiles against Cloud.
+
+Hosted transcription negotiates segmented framed attachments when advertised,
+borrowing the already fetched recording. The JSON fallback encodes directly into
+one exactly sized request body. Invocation memory planning follows the selected
+transport; local callback compatibility accounts for its inline data URI. Missing
+audio MIME is inferred from the native format detector without decoding samples.
+
+Direct-URL transcription also reserves the downloader’s temporary body buffers,
+including compressed input and output-buffer growth. Body capacities are capped
+at `max_download_bytes`. Gzip is decoded as bytes arrive, without retaining the
+encoded recording. Every gzip member is decoded and its CRC32/size verified;
+the encoded and decoded ceilings apply to the whole member sequence. Wrapped
+deflate checks its Adler-32 checksum and retains a bounded replay buffer for its zlib/raw
+format fallback, so the general admission bound remains three times the limit.
+A separate 8 MiB transport quota covers TLS buffers, trust roots and HTTP
+metadata. `DownloadContext.transport_memory_limit_bytes` configures that quota
+for library callers across HTTP, S3, GCS and pinned-range reads; exhaustion reports
+`DownloadTransportMemoryExceeded`. Detached bodies retain the caller allocator,
+while object-store credentials and connection state stay within the transport
+quota. S3/GCS response bodies move through the SDK and downloader without copying
+when their allocator matches; allocator changes copy once into the destination
+and release the original only after success.
+
+Download and encoding peaks are separate phases, so admission uses their maximum
+without increasing the transcription response limit. Pre-acquired GCS recordings
+retain their actual-size borrowed-source plan. OpenAI multipart uploads borrow
+the recording directly with a randomized, collision-checked delimiter; Antfly,
+Vertex and Cloudflare JSON uploads encode into one exact-sized body, avoiding
+multiple recording-sized buffers.
+
+Native Vertex transcriptions borrow the process provider runtime's Google
+credential manager (or retain a manager for the lifetime of a standalone asset
+runtime). Token exchanges, TLS state and cached tokens use that runtime's
+allocator, rather than a document's invocation allocator. Only the request's
+Authorization value is copied into the invocation. OAuth completes before the
+recognition JSON is built; tokens are reused until refresh is required.
+
+HTTP trust loading and peer-certificate parsing use a scoped Zig 0.17
+certificate compatibility copy with checked DER lengths. Malformed or truncated
+CA certificates return a parse error and release partial allocations. Trust and
+hostname verification remain enabled.
+
+
+Transcription adapters reject negative, nonfinite and out-of-range provider
+timestamps instead of converting them into integer values. Vertex protobuf
+offsets are parsed as decimal seconds/nanoseconds with integer arithmetic and
+rounded to milliseconds. Constructor and result ownership is established before
+fallible field allocation; failed requests release partial segments, words,
+speakers and text, including when an invocation reaches its allocator ceiling.
+
+### Hosted PDF and audio collections
+
+Configure only the tables the explorer may read; the server key must have matching
+read grants. Keep the audio profile separate from accepted PDF extraction:
+
+```sh
+GREPSTEIN_COLLECTIONS='[{"id":"pdf","label":"PDF records","table":"grepstein_corpus_rc11","profile":"pdf"},{"id":"audio","label":"Audio recordings","table":"grepstein_transcripts","profile":"transcription"}]' \
+  ./grepstein explore --url "$ANTFLY_URL"
+```
+
+The selector supports one collection or all configured collections. Combined
+search keeps each collection's ranking and provenance distinct, bounds results
+to twenty sources total, and cancels sibling requests on an upstream failure.
+The browser cannot choose arbitrary tables, query bodies or native API paths.
+There are at most four collections and four active explorer requests per process.
+
+Audio playback uses the authenticated original proxy with single byte ranges and
+HEAD support. Media type, bucket, content-addressed object name and generation
+are checked against the collection profile. The Antfly key never reaches GCS or
+the browser; the hosted service uses its own bucket-scoped identity. The speech
+model remains on shared inference, with no instance-local model pool. A browser
+that cannot decode an original format can still open/download the original.
+
+Raw Archive.org WARC collections may require authenticated access. An unrestricted
+release ZIP is a separate source: a bounded audio selection must retain its
+archive URL, strong ETag, member names/CRC32 and per-file SHA-256. Selected-member
+checks do not establish the full archive checksum or current official hosting.
+Record that distinction, and never treat a 403/interstitial as document bytes.
+
+### Resuming tables created before execution policies
+
+New tables use `grepstein-corpus-v2` semantic bindings. To resume or append to a
+released v1 table, run once with its original creation flags and reader file,
+including the original `max_tokens`. The loader verifies the old description and
+saves `table-binding.json` scoped to the endpoint, table name, table ID, original
+description and new semantic recipe. It preserves the server description,
+producer JSON, accepted records and `load.json` checkpoints. Subsequent runs can
+reuse that verified binding; append states can inherit it from `--accepted-state`.
+Model, source recipe, page-window or table-identity changes are still rejected.
+
+The current hosted example selectors apply when creating a table. To resume or
+append to a table created with an explicit model revision, use its original
+`--reader-config` or `--transcriber-config`. If the table used the earlier
+implicit Whisper default, pass the
+[original Whisper configuration](https://github.com/antflydb/antfly/blob/4ed711f50dbd201a34c2d6cf7254b0c2a3889376/examples/grepstein/whisper-transcriber.example.json)
+as `--transcriber-config`. This verifies the existing recipe and preserves its
+checkpoints.
+
+Changing a reader file alone does not update an existing table's execution
+policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
+the stored producer, then an explicit incomplete-only reprocess job if needed.
+The loader's binding migration performs no table writes or OCR.
+
+### Repair a truncated OCR page
+
+Use a database build that supports extraction page repair. Fetch the raw
+extraction manifest and source row version. Render the pinned PDF window at
+its verified source revision. Use one PNG for the whole page, or crop several
+regions and list them in reading order. Each cropped PNG needs its box in
+source PDF points. The page number is relative to that window.
+
+Save a plan beside the images, for example:
+
+```json
+{
+  "document": "document-key",
+  "document_version": "4182",
+  "artifact": "document_units_v1",
+  "generation": 12,
+  "source_fingerprint": "<copy from the raw manifest>",
+  "page_number": 9,
+  "page_bbox": [0, 0, 612, 792],
+  "reader": "lightonai/LightOnOCR-3-4B:safetensors",
+  "max_tokens": 512,
+  "images": [
+    {"file": "top.png", "bbox": [25, 690, 450, 750]},
+    {"file": "bottom.png", "bbox": [25, 120, 450, 210]}
+  ]
+}
+```
+
+Run the reader and inspect the resulting batch before submitting it. For a
+whole-page retry, choose the 0.8B reader and supply one image without
+a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
+
+```sh
+python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
+```
+
+The reader must return the requested model name, a completion status or finish
+reason for every image, and a verified serving revision for an unpinned selector.
+All crops must use the same serving revision. Aggregate token usage cannot establish
+that each crop finished.
+
+After checking the transcription against the image, submit `repair.json` to
+the table's ordinary batch endpoint. Wait for the artifact generation to
+advance, compare the status of any other failed pages, and run
+`grepaf --table-config grep.json 'repaired phrase'`.
+
+### Search legible fragments of a page that still has incomplete OCR
+
+Use this workflow when a photograph or redacted form contains a legible line
+but the rest of the page cannot be transcribed reliably. It works on main and
+v0.3.x with the corresponding `grepaf` build. Keep the PDF extraction
+stream in the grep configuration so a whole-corpus search still reports its
+native coverage. A search restricted to `--artifact reviewed` covers only the
+submitted fragments.
+
+1. Fetch the PDF window's current row with the normal document lookup. Save
+   its response body and the `X-Antfly-Version` response header together as
+   `record.json`, shaped as `{"table":"grepstein_corpus","id":"document-key","row_version":"4182","document":{...}}`.
+   Download the exact window at its published GCS generation. The helper
+   checks its bytes against the SHA-256 in the row's `version`.
+2. Inspect the original pixels. Rotate or magnify the view when needed. Write
+   each legible line separately, in reading order. Draw its rectangle on
+   the displayed page **before any reviewer rotation or crop**, as fractions
+   of the displayed width and height measured from the upper left. Skip
+   uncertain characters and keep fragments on opposite sides of a redaction
+   separate. Record who or what actually reviewed the pixels.
+3. Prepare a conditional transaction and an updated grep binding. This
+   example uses original page 26, which is page 1 of a 26–50 window.
+
+```json
+{
+  "document": "document-key",
+  "source_version": "<window sha256>:<GCS generation>",
+  "page": 26,
+  "reviewer": "reviewer identifier",
+  "fragments": [{"text": "LEGIBLE LABEL", "bbox": [0.12, 0.20, 0.48, 0.27]}]
+}
+```
+
+```sh
+python3 review_ocr_fragments.py record.json window.pdf review.json > transaction.json
+python3 review_ocr_fragments.py record.json window.pdf review.json \
+  --grep-config grep.json > grep-with-review.json
+```
+
+Submit `transaction.json` to `POST /transactions/commit` on the database API.
+A version conflict requires a fresh row lookup and source check. A successful
+transaction sets a page-scoped field on the existing PDF row. Corrections to
+the same page replace that version's previous review. The PDF's permissions
+also govern the review. For an existing table, use the same disabled indexing
+mapping for `ocr_reviews` as for `metadata` before storing annotations; the
+review binding reads specific document IDs directly. To withdraw a review,
+unset its page field in a version-guarded transaction and remove its binding.
+
+Keep the review JSON with the private source records. A full-row replacement
+can remove application annotations. For the same PDF generation, a fresh
+lookup and the saved review can restore the page field. A different source
+version requires inspecting the new bytes.
+
+```sh
+grepaf --table-config grep-with-review.json --artifact reviewed --json 'LEGIBLE'
+```
+
+The match location includes both page numbers, reviewer, byte spans, boxes
+and `coverage: partial`. Use the combined binding as input when adding another
+review. Grep checks the current source revision in the same snapshot as the
+text, including when using an old binding. A changed revision asks for a
+fresh review. The extraction manifest continues to report its actual OCR
+outcome. Only a verified whole-page transcription can establish complete page coverage.
+
+### Publish reviewed fragments into the native PDF text index
+
+Use the artifact seed API on a local or Lite table. Read the source with its
+current row version and its converged extraction manifest. Review the
+composited display of the exact PDF window before submitting any fragments.
+
+```sh
+python3 examples/grepstein/review_ocr_fragments.py record.json window.pdf review.json \
+  --native-manifest manifest.json > seed-batch.json
+curl --fail-with-body -H "Authorization: Bearer $ANTFLY_API_KEY" \
+  -H 'Content-Type: application/json' --data-binary @seed-batch.json \
+  "$ANTFLY_API_URL/tables/$ANTFLY_TABLE/batch"
+```
+
+The seed names the observed generation, source fingerprint and PDF digest.
+Once the batch succeeds, wait for the selected unit's
+`provenance.page_review.source_generation` and check a search for the
+reviewed text. Publication runs through normal artifact replay.
+
+Fragment rectangles are normalized display coordinates, measured from the top
+left. The extraction unit retains the original text, failure status and warning.
+Its text field includes the reviewed lines and its regions locate them in source
+page points. Ordinary artifact full-text search and grep use the same unit.
+`coverage: partial` identifies human-reviewed evidence. Corpus no-match remains
+inconclusive while pages are incomplete. To correct a review, submit the full
+replacement list for that page against its latest manifest. An empty list
+withdraws its reviewed lines. An explicit fresh OCR run can supersede review
+output. Confirm publication again after reprocessing or replacing source bytes.
+
+### Benchmark orientation before enabling automatic OCR
+
+`benchmark_ocr_regions.py` compares the pinned local native CPU reader on
+identical crops from Poppler's display render. A private JSON array supplies
+`id`, `pdf`, `sha256`, one-based window `page`, normalized `bbox`, visually
+reviewed `expected` text, and a reviewer-selected counterclockwise `angle` in
+degrees (including small deskew angles). Freeze these inputs before the run.
+Both variants add the same white border and make one call. Order alternates.
+The reported latency includes encoding, CLI startup and model load per call.
+
+```sh
+uv run --with pillow python examples/grepstein/benchmark_ocr_regions.py cases.json \
+  --antfly /path/to/antfly --model /path/to/pinned-reader
+```
+
+On five reviewed lines and two blank controls, the pinned PaddleOCR ONNX CPU
+reader returned two exact lines with either policy. Rotation reduced the
+vertical letter's edit distance from 28 to 9, with cold call times of 2.63 s
+and 5.35 s respectively. Neither blank yielded text. The four other text crops
+used zero rotation. This measures a reviewed orientation on a small set, and
+gives no basis for automatically accepting output or changing the default.

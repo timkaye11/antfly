@@ -33,6 +33,9 @@ class Capabilities(TypedDict):
     artifact_discovery: NotRequired[bool]
     processing_presets: NotRequired[bool]
     processing_jobs: NotRequired[bool]
+    knowledge_versions: NotRequired[list[int]]
+    knowledge_audience: NotRequired[str]
+    revision_preconditions: NotRequired[bool]
 
 
 class SourceIdentity(TypedDict):
@@ -56,6 +59,10 @@ class Source(TypedDict):
     artifacts: NotRequired[list[ArtifactBinding]]
     search_status: NotRequired[SearchStatus]
     processing: NotRequired[ProcessingDeclaration]
+    knowledge: NotRequired[KnowledgeDeclaration]
+    knowledge_status: NotRequired[KnowledgeStatus]
+    revision: NotRequired[str]
+    reconciliation_status: NotRequired[ReconciliationStatus]
 
 
 class Run(TypedDict):
@@ -65,6 +72,7 @@ class Run(TypedDict):
     outcome: Literal["unknown", "success", "partial", "failed"]
     authoritative: bool
     created_at: int
+    retry_at: NotRequired[int]
     finished_at: NotRequired[int]
     code: NotRequired[str]
     operation: NotRequired[Literal["sync", "purge"]]
@@ -112,9 +120,6 @@ class SearchStream(TypedDict):
     boundary: NotRequired[Literal["record", "unit"]]
     resource_field: NotRequired[str]
     retrieval: NotRequired[RetrievalBindings]
-
-
-TextStream = SearchStream
 
 
 class RetrievalBindings(TypedDict):
@@ -185,6 +190,7 @@ class NativeIndexDeclaration(TypedDict):
 
 class ProcessingDeclaration(TypedDict):
     indexes: NotRequired[list[NativeIndexDeclaration]]
+    substring_fields: NotRequired[list[str]]
 
 
 class ProcessingPreset(TypedDict):
@@ -194,12 +200,14 @@ class ProcessingPreset(TypedDict):
     embedder: NotRequired[dict[str, Any]]
     dimension: NotRequired[int]
     metric: NotRequired[Literal["cosine", "inner_product", "l2_squared"]]
+    substring_index: NotRequired[bool]
 
 
 class ProcessingPreview(TypedDict):
     processing: ProcessingDeclaration
     stream: SearchStream
     artifact: ArtifactBinding
+    schema_plan: NotRequired[SubstringSchemaPlan]
 
 
 class ProcessingJobRequest(TypedDict):
@@ -207,3 +215,69 @@ class ProcessingJobRequest(TypedDict):
     action: Literal["start", "status", "advance", "cancel"]
     job_id: NotRequired[str]
     limit: NotRequired[int]
+
+
+class KnowledgeDeclaration(TypedDict):
+    version: Literal[1]
+    mode: Literal["instance_one_audience"]
+    audience: str
+    entities: NotRequired[list[EntityBinding]]
+    graphs: NotRequired[list[GraphBinding]]
+
+
+class EntityBinding(TypedDict):
+    name: str
+    index: str
+    resolver: str
+    table: str
+    namespace: str
+    source_artifact: str
+    resolution_artifact: str
+    schema_uri: NotRequired[str]
+    location_field: NotRequired[str]
+
+
+class GraphBinding(TypedDict):
+    name: str
+    index: str
+    artifacts: list[str]
+    entities: NotRequired[list[str]]
+    temporal: GraphTemporalBinding
+    location_field: NotRequired[str]
+    schema_uri: NotRequired[str]
+
+
+class GraphTemporalBinding(TypedDict):
+    mapping: Literal["native_intervals_v1"]
+    history: Literal["current_state"]
+
+
+class KnowledgeStatus(TypedDict):
+    version: int
+    entities: list[RepresentationStatus]
+    graphs: list[RepresentationStatus]
+    observed_at: int
+    mode: str
+    audience: NotRequired[str]
+
+
+class KnowledgeRequest(TypedDict):
+    graph: str
+    start: list[str]
+    depth: NotRequired[int]
+    limit: NotRequired[int]
+    valid_at: NotRequired[str]
+    known_at: NotRequired[str]
+    require_snapshot: NotRequired[bool]
+    entity: NotRequired[str]
+
+
+class ReconciliationStatus(TypedDict):
+    state: Literal["pending", "failed", "ready"]
+
+
+class SubstringSchemaPlan(TypedDict):
+    changed_fields: list[str]
+    full_text_rebuild_candidates: NotRequired[list[str]]
+    if_match: NotRequired[str]
+    schema: NotRequired[dict[str, Any]]

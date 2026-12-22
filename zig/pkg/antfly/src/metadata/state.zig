@@ -34,6 +34,23 @@ pub const CandidatePlacementInfo = struct {
     read_load: u32 = 0,
     write_load: u32 = 0,
     retain_current: bool = true,
+
+    pub fn placementDomain(self: CandidatePlacementInfo, force_reallocation: bool) @import("placement_planner.zig").CandidateDomain {
+        return .{
+            .node_id = self.node_id,
+            .store_id = self.store_id,
+            .role = self.role,
+            .failure_domain = self.failure_domain,
+            .priority = self.priority,
+            .status_tag = self.status_tag,
+            .available_bytes = self.available_bytes,
+            .lease_pressure = self.lease_pressure,
+            .read_load = self.read_load,
+            .write_load = self.write_load,
+            .retain_current = !force_reallocation and self.retain_current,
+            .force_reallocate = force_reallocation,
+        };
+    }
 };
 
 pub const CapturedCurrentState = struct {
@@ -81,6 +98,7 @@ pub const MetadataState = struct {
     /// Exact hidden initial-FK groups from the durable provisioning cut. They
     /// participate in placement without entering the public desired catalog.
     initial_fk_owner_group_ids: []u64 = &.{},
+    admission_reader_group_ids: []u64 = &.{},
     projected_store_topology_present: bool = false,
     committed_nodes: std.ArrayListUnmanaged(metadata_table_manager.NodeRecord) = .empty,
     committed_stores: std.ArrayListUnmanaged(metadata_table_manager.StoreRecord) = .empty,
@@ -107,6 +125,7 @@ pub const MetadataState = struct {
         if (self.projected_node_ids.len > 0) self.alloc.free(self.projected_node_ids);
         if (self.projected_store_node_ids.len > 0) self.alloc.free(self.projected_store_node_ids);
         if (self.initial_fk_owner_group_ids.len > 0) self.alloc.free(self.initial_fk_owner_group_ids);
+        if (self.admission_reader_group_ids.len > 0) self.alloc.free(self.admission_reader_group_ids);
         if (self.projected_store_candidates.len > 0) {
             for (self.projected_store_candidates) |candidate| {
                 self.alloc.free(candidate.role);
@@ -178,6 +197,9 @@ pub const MetadataState = struct {
         } else &.{};
         var initial_fk_groups_owned = true;
         errdefer if (initial_fk_groups_owned and initial_fk_groups.len > 0) self.alloc.free(initial_fk_groups);
+        const admission_groups = if (provisioning) |projection| try @import("restore_staging.zig").admissionReaderGroups(self.alloc, projection) else try self.alloc.alloc(u64, 0);
+        var admission_groups_owned = true;
+        errdefer if (admission_groups_owned) self.alloc.free(admission_groups);
         const projected_nodes = try listProjectedNodes(self, service);
         defer freeProjectedNodes(self, service, projected_nodes);
         const projected_stores = try listProjectedStores(self, service);
@@ -191,6 +213,9 @@ pub const MetadataState = struct {
         if (self.initial_fk_owner_group_ids.len > 0) self.alloc.free(self.initial_fk_owner_group_ids);
         self.initial_fk_owner_group_ids = initial_fk_groups;
         initial_fk_groups_owned = false;
+        if (self.admission_reader_group_ids.len > 0) self.alloc.free(self.admission_reader_group_ids);
+        self.admission_reader_group_ids = admission_groups;
+        admission_groups_owned = false;
         self.clearCommitted();
         self.clearCommittedNodes();
         self.clearCommittedStores();
@@ -311,6 +336,7 @@ pub const MetadataState = struct {
                 .tables = tables,
                 .ranges = ranges,
                 .initial_fk_owner_group_ids = self.initial_fk_owner_group_ids,
+                .admission_reader_group_ids = self.admission_reader_group_ids,
                 .stores = self.committed_stores.items,
                 .merged_group_statuses = merged_group_statuses,
                 .restore_progresses = restore_progresses,
@@ -478,7 +504,7 @@ pub fn freeProjectedSchemaProgress(self: *MetadataState, service: anytype, recor
     self.alloc.free(records);
 }
 
-fn deriveStoreCandidateInfo(
+pub fn deriveStoreCandidateInfo(
     alloc: std.mem.Allocator,
     nodes: []const metadata_table_manager.NodeRecord,
     stores: []const metadata_table_manager.StoreRecord,
@@ -534,6 +560,7 @@ fn deriveStoreCandidateInfo(
                 alloc.free(candidate.failure_domain);
                 candidate.failure_domain = try alloc.dupe(u8, record.failure_domain);
             } else if (health_priority == candidate.health_priority and storePressureLess(record, candidate.*)) {
+                candidate.store_id = record.store_id;
                 candidate.available_bytes = record.available_bytes;
                 candidate.lease_pressure = record.lease_pressure;
                 candidate.read_load = record.read_load;

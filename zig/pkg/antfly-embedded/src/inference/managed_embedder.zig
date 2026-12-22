@@ -25,12 +25,13 @@ const httpx = @import("httpx");
 const hbs = @import("handlebars");
 const openai_api = @import("openai_api");
 const google_auth = @import("antfly_google").auth;
+const inference_config = @import("../common/config.zig");
 const common_secrets = @import("../common/secrets.zig");
 const credential_source_identity = @import("../common/credential_source_identity.zig");
 const credential_safety = @import("../common/credential_safety.zig");
 const provider_defaults = @import("antfly_inference_provider_defaults");
 const indexes_openapi = @import("antfly_indexes_openapi");
-const embeddings_openapi = @import("antfly_embeddings_openapi");
+const producer_identity = @import("embedding_producer_identity.zig");
 const embeddings_types = @import("antfly_embeddings");
 const scraping = @import("antfly_scraping");
 const inference_types = @import("antfly_inference_types");
@@ -465,6 +466,7 @@ pub const ProviderRuntime = struct {
     limits: *provider_limits.Registry = &provider_limits.process_registry,
     google_credentials: google_auth.CredentialManager,
     bedrock_credentials: BedrockCredentialPool,
+    remote_capability_cache: remote_capabilities.Cache,
     http_mutex: std.atomic.Mutex = .unlocked,
     http_client: std.atomic.Value(?*httpx.Client) = .init(null),
     generation_http_client: std.atomic.Value(?*httpx.Client) = .init(null),
@@ -476,6 +478,7 @@ pub const ProviderRuntime = struct {
             .io = io,
             .google_credentials = google_auth.CredentialManager.init(alloc, io),
             .bedrock_credentials = BedrockCredentialPool.init(alloc, io),
+            .remote_capability_cache = remote_capabilities.Cache.init(alloc, io),
         };
     }
 
@@ -524,6 +527,7 @@ pub const ProviderRuntime = struct {
             .keep_alive = true,
             .cookies_enabled = false,
             .max_response_size = policy.response_limit,
+            .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
             .timeouts = timeouts,
             .cancel_in_flight_on_shutdown = policy.cancel_on_shutdown,
         });
@@ -532,6 +536,7 @@ pub const ProviderRuntime = struct {
     }
 
     pub fn deinit(self: *ProviderRuntime) void {
+        self.remote_capability_cache.deinit();
         inline for (.{ &self.asset_http_client, &self.generation_http_client, &self.http_client }) |slot| if (slot.swap(null, .acq_rel)) |client| {
             client.deinit();
             self.alloc.destroy(client);
@@ -543,11 +548,22 @@ pub const ProviderRuntime = struct {
 };
 
 pub const InitOptions = struct {
+    /// Used only while constructing the provider. Never retained by entries.
+    setup_context: ?RequestContext = null,
     antfly_provider: ?AntflyProvider = null,
     /// Runtime-owned cache shared by distributed task adapters. Managed
     /// embedders borrow it; standalone callers retain an owned fallback.
     remote_capability_cache: ?*remote_capabilities.Cache = null,
     io: ?std.Io = null,
+    /// Borrowed for the constructed embedder and its request-local overlays.
+    provider_http: ?*httpx.Client = null,
+    inference_connections: ?*const inference_config.Config.ConnectionsConfig = null,
+    attribution_principal: ?[]const u8 = null,
+    attribution_metadata_json: []const u8 = "",
+    attribution_scope: ?inference_config.InferenceAttributionScope = null,
+    enable_index_attribution: bool = false,
+    /// Query planning can load several indexes before selecting a target.
+    defer_attribution_denial: bool = false,
     /// The supplied I/O executor can run the provider request and its timeout
     /// watchdog concurrently. Keep this explicit: merely having an Io value
     /// does not imply concurrency (query probes often use the global
@@ -561,6 +577,8 @@ pub const InitOptions = struct {
     inference_api_url: ?[]const u8 = null,
     inference_api_key: ?[]const u8 = null,
     source_table: []const u8 = "",
+    /// Borrowed until the constructed ManagedEmbedder is deinitialized.
+    request_id: []const u8 = "",
     /// Borrowed for the lifetime of the constructed ManagedEmbedder. Services
     /// should supply their runtime; standalone embedders retain an owned
     /// fallback for compatibility.
@@ -648,6 +666,7 @@ fn lockAtomic(mutex: *std.atomic.Mutex) void {
 pub const ManagedEmbeddingEntry = struct {
     alloc: std.mem.Allocator,
     io: ?std.Io = null,
+    discovery_context: ?RequestContext = null,
     bounded_http_request: bool = false,
     deadline_ns: ?u64 = null,
     cancellation: ?CancellationToken = null,
@@ -695,7 +714,13 @@ pub const ManagedEmbeddingEntry = struct {
     /// Request-local overlays borrow this pointer, preserving connection/DNS/
     /// TLS state without moving client synchronization objects.
     shared_http_client: ?*httpx.Client = null,
+    scoped_http: ?*ScopedEmbeddingHttp = null,
+    attribution_denied: bool = false,
     provider_runtime: ?*ProviderRuntime = null,
+    request_id: []const u8 = "",
+    remote_query_workload: bool = false,
+    retry_after_ms: ?*u64 = null,
+    retry_not_before_ns: ?*u64 = null,
     dimensions: u32,
     sparse: bool = false,
     /// Configured `inputs`: replaces the model's discovered input types, for
@@ -757,6 +782,7 @@ pub const ManagedEmbeddingEntry = struct {
     }
 
     fn httpClient(self: *const ManagedEmbeddingEntry, alloc: std.mem.Allocator, fallback: *?httpx.Client) !*httpx.Client {
+        if (self.attribution_denied) return error.InferenceAttributionDenied;
         if (self.shared_http_client) |client| return client;
         if (self.provider_runtime) |runtime| return runtime.httpClient();
         // Direct unit construction remains supported; production constructors
@@ -767,6 +793,8 @@ pub const ManagedEmbeddingEntry = struct {
 
     pub fn deinit(self: *ManagedEmbeddingEntry, alloc: std.mem.Allocator) void {
         std.debug.assert(self.alloc.ptr == alloc.ptr);
+        if (self.remote_capability_cache) |*cache| cache.deinit();
+        if (self.scoped_http) |http| http.deinit(alloc);
         if (self.quota) |*quota| quota.release();
         alloc.free(self.index_name);
         if (self.embedding_name.len > 0) alloc.free(self.embedding_name);
@@ -793,7 +821,6 @@ pub const ManagedEmbeddingEntry = struct {
             cache.deinit(alloc);
             alloc.destroy(cache);
         }
-        if (self.remote_capability_cache) |*cache| cache.deinit();
         if (self.api_key) |*api_key| api_key.deinit(alloc);
         self.auth_header_cache.deinit(alloc);
         self.* = undefined;
@@ -1166,6 +1193,8 @@ fn attachManagedBedrockCredentialCaches(
 }
 
 pub const ManagedEmbedder = struct {
+    retained_options: InitOptions = .{},
+    retained_options_arena: ?std.heap.ArenaAllocator = null,
     alloc: std.mem.Allocator,
     entries: []ManagedEmbeddingEntry,
     /// Standalone owners without an injected runtime executor share one
@@ -1220,6 +1249,24 @@ pub const ManagedEmbedder = struct {
         };
 
         var options = supplied_options;
+        const SetupCancellation = struct {
+            original: ?CancellationToken,
+            request: ?CancellationToken,
+            fn cancelled(raw: *const anyopaque) bool {
+                const value: *const @This() = @ptrCast(@alignCast(raw));
+                if (value.original) |token| if (token.isCancelled()) return true;
+                return if (value.request) |token| token.isCancelled() else false;
+            }
+        };
+        const setup_cancel = SetupCancellation{
+            .original = supplied_options.cancellation,
+            .request = if (options.setup_context) |control| control.cancellation else null,
+        };
+        if (options.setup_context) |control| {
+            try control.check();
+            if (control.deadline_ns) |deadline| options.deadline_ns = @min(deadline, options.deadline_ns orelse deadline);
+            options.cancellation = .{ .ptr = &setup_cancel, .is_cancelled_fn = SetupCancellation.cancelled };
+        }
         const owned_http_io = try bindOwnedHttpIoIfNeeded(alloc, &options);
         errdefer deinitOwnedHttpIo(alloc, owned_http_io);
 
@@ -1231,6 +1278,7 @@ pub const ManagedEmbedder = struct {
 
         var it = object.iterator();
         while (it.next()) |entry| {
+            if (options.setup_context) |control| try control.check();
             if (index_metadata.isOpaqueEntry(entry.key_ptr.*)) continue;
             var managed = try parseManagedEmbeddingEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, options, sparse_kind) orelse continue;
             entries.append(alloc, managed) catch |err| {
@@ -1245,7 +1293,10 @@ pub const ManagedEmbedder = struct {
         try collectEmbeddingVectorSpaces(root, &vector_spaces, alloc);
         try validateManagedEmbeddingLookupNames(alloc, entries.items, &vector_spaces);
 
-        for (entries.items) |*entry| try attachProviderQuota(entry, options);
+        for (entries.items) |*entry| {
+            if (options.setup_context) |control| try control.check();
+            try attachProviderQuota(entry, options);
+        }
 
         const owned_google_credentials = try attachManagedGoogleCredentialManager(
             alloc,
@@ -1272,15 +1323,36 @@ pub const ManagedEmbedder = struct {
         for (owned_entries) |*entry| {
             if (entry.antfly_provider == null) entry.provider_runtime = options.provider_runtime;
         }
-        const owned_http_client = if (options.provider_runtime == null)
+        const owned_http_client = if (options.provider_runtime == null and options.provider_http == null)
             try createManagedEmbeddingHttpClient(alloc, owned_entries)
         else
             null;
         errdefer deinitManagedEmbeddingHttpClient(alloc, owned_http_client);
         if (owned_http_client) |client| for (owned_entries) |*entry| {
-            if (entry.antfly_provider == null) entry.shared_http_client = client;
+            if (entry.antfly_provider == null and entry.shared_http_client == null) entry.shared_http_client = client;
         };
+        if (options.setup_context) |control| try control.check();
+        for (owned_entries) |*entry| {
+            entry.deadline_ns = supplied_options.deadline_ns;
+            entry.cancellation = supplied_options.cancellation;
+        }
+        var options_arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer options_arena.deinit();
+        var retained_options = supplied_options;
+        retained_options.io = options.io;
+        retained_options.bounded_http_request = options.bounded_http_request;
+        retained_options.setup_context = null;
+        retained_options.deadline_ns = null;
+        retained_options.cancellation = null;
+        retained_options.progress = null;
+        retained_options.request_id = "";
+        if (supplied_options.attribution_principal) |principal| retained_options.attribution_principal = try options_arena.allocator().dupe(u8, principal);
+        retained_options.source_table = try options_arena.allocator().dupe(u8, supplied_options.source_table);
+        if (supplied_options.inference_api_url) |value| retained_options.inference_api_url = try options_arena.allocator().dupe(u8, value);
+        if (supplied_options.inference_api_key) |value| retained_options.inference_api_key = try options_arena.allocator().dupe(u8, value);
         return .{
+            .retained_options = retained_options,
+            .retained_options_arena = options_arena,
             .alloc = alloc,
             .entries = owned_entries,
             .owned_http_io = owned_http_io,
@@ -1290,6 +1362,7 @@ pub const ManagedEmbedder = struct {
     }
 
     pub fn deinit(self: *ManagedEmbedder) void {
+        if (self.retained_options_arena) |*arena| arena.deinit();
         for (self.entries) |*entry| entry.deinit(self.alloc);
         self.alloc.free(self.entries);
         deinitManagedEmbeddingHttpClient(self.alloc, self.owned_http_client);
@@ -1341,9 +1414,17 @@ pub const ManagedEmbedder = struct {
         return false;
     }
 
+    fn cloneDenseForIndexes(raw: *anyopaque, alloc: std.mem.Allocator, indexes: []const u8, control: RequestContext) !db_embedder.DenseEmbedder {
+        const self: *ManagedEmbedder = @ptrCast(@alignCast(raw));
+        var options = self.retained_options;
+        options.setup_context = control;
+        return (try createDenseEmbedderWithOptions(alloc, indexes, options)) orelse error.ReembedUnavailable;
+    }
+
     pub fn denseInterface(self: *ManagedEmbedder) db_embedder.DenseEmbedder {
         return .{
             .ptr = self,
+            .clone_for_indexes_fn = cloneDenseForIndexes,
             .dense_embed_fn = embedDense,
             .computation_key_fn = documentComputationKey,
             .dense_embed_batch_fn = embedDenseBatch,
@@ -1356,6 +1437,7 @@ pub const ManagedEmbedder = struct {
             .dense_embed_part_items_with_context_fn = embedDensePartItemsWithContext,
             .dense_embed_part_items_planned_fn = embedDensePartItemsPlanned,
             .resolve_part_lease_fn = resolveDensePartLease,
+            .resolve_media_part_lease_fn = resolveDenseMediaPartLease,
             .part_batch_limit_fn = densePartBatchLimit,
             .capabilities_with_context_fn = denseCapabilitiesWithContext,
             .dense_embed_raster_items_with_context_fn = embedDenseRasterItemsWithContext,
@@ -1370,6 +1452,7 @@ pub const ManagedEmbedder = struct {
             .set_cancellation_fn = setEmbedderCancellation,
             .set_progress_fn = setEmbedderProgress,
             .cache_revision_fn = cacheRevision,
+            .cache_revision_from_model_fn = cacheRevisionFromModel,
             .recovery_identity_fn = recoveryIdentity,
             .foreground_bounded = self.denseForegroundBounded(),
         };
@@ -1382,10 +1465,13 @@ pub const ManagedEmbedder = struct {
             .sparse_embed_batch_fn = embedSparseBatch,
             .sparse_embed_with_context_fn = embedSparseWithContext,
             .sparse_embed_batch_with_context_fn = embedSparseBatchWithContext,
+            .resolve_generation_fn = resolveSparseGeneration,
+            .sparse_embed_batch_planned_fn = embedSparseBatchPlanned,
             .deinit_fn = deinitSparseEmbedder,
             .set_cancellation_fn = setEmbedderCancellation,
             .set_progress_fn = setEmbedderProgress,
             .cache_revision_fn = sparseCacheRevision,
+            .cache_revision_with_context_fn = sparseCacheRevisionWithContext,
             .recovery_identity_fn = recoveryIdentity,
             .foreground_bounded = self.sparseForegroundBounded(),
         };
@@ -1424,8 +1510,10 @@ pub const ManagedEmbedder = struct {
         indexes_json: []const u8,
         options: InitOptions,
     ) !?db_embedder.DenseEmbedder {
+        if (options.setup_context) |control| try control.check();
         var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
         defer parsed.deinit();
+        if (options.setup_context) |control| try control.check();
         return try createDenseEmbedderFromIndexValueWithOptions(alloc, parsed.value, options);
     }
 
@@ -1509,6 +1597,106 @@ pub const ManagedEmbedder = struct {
         return try embedWithEntryForTask(alloc, &request_entry, text, request_entry.dimensions, .retrieval_query);
     }
 
+    pub fn prepareQueryEmbedding(
+        self: *const ManagedEmbedder,
+        alloc: std.mem.Allocator,
+        index_name: []const u8,
+        deadline_ns: u64,
+        cancellation: ?CancellationToken,
+        request_id: []const u8,
+        retry_not_before_ns: ?*u64,
+    ) !PreparedQueryEmbedding {
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, .generic);
+    }
+
+    pub fn prepareQueryEmbeddingForInvocation(
+        self: *const ManagedEmbedder,
+        alloc: std.mem.Allocator,
+        index_name: []const u8,
+        deadline_ns: u64,
+        cancellation: ?CancellationToken,
+        request_id: []const u8,
+        retry_not_before_ns: ?*u64,
+        uses_template: bool,
+    ) !PreparedQueryEmbedding {
+        return self.prepareQueryEmbeddingWithPlacement(alloc, index_name, deadline_ns, cancellation, request_id, retry_not_before_ns, if (uses_template) .after_render else .text);
+    }
+
+    fn prepareQueryEmbeddingWithPlacement(
+        self: *const ManagedEmbedder,
+        alloc: std.mem.Allocator,
+        index_name: []const u8,
+        deadline_ns: u64,
+        cancellation: ?CancellationToken,
+        request_id: []const u8,
+        retry_not_before_ns: ?*u64,
+        placement: enum { generic, text, after_render },
+    ) !PreparedQueryEmbedding {
+        const configured = self.findQueryEntry(index_name) orelse return error.EmbeddingIndexNotFound;
+        if (configured.attribution_denied) return error.InferenceAttributionDenied;
+        var entry = configured.requestOverlay(alloc);
+        errdefer entry.auth_header_cache.deinit(alloc);
+        entry.deadline_ns = deadline_ns;
+        if (cancellation) |token| entry.cancellation = token;
+        entry.request_id = request_id;
+        entry.retry_not_before_ns = retry_not_before_ns;
+        entry.remote_query_workload = isAntflyProvider(entry.provider) and entry.antfly_provider == null;
+        // A template may produce media. Its invocation chooses placement after
+        // rendering, and its result is not published in the text query cache.
+        if (placement != .after_render) {
+            const shape: ?remote_capabilities.DiscoveryShape = if (placement == .text) .{ .items = 1, .modalities = .{ .text = true }, .output_tokens = 0 } else null;
+            if (try prepareRemoteQueryEmbedding(alloc, &entry, shape)) |lease| entry.planned_embedding_lease = lease;
+        }
+        return .{ .entry = entry };
+    }
+
+    pub const PreparedQueryEmbedding = struct {
+        entry: ManagedEmbeddingEntry,
+
+        pub fn deinit(self: *PreparedQueryEmbedding, alloc: std.mem.Allocator) void {
+            self.entry.auth_header_cache.deinit(alloc);
+        }
+
+        pub fn cacheHasFixedExpiration(self: *const PreparedQueryEmbedding) bool {
+            if (!self.entry.remote_query_workload) return false;
+            const lease = self.entry.planned_embedding_lease orelse return true;
+            const caps = lease.capabilities orelse return true;
+            return !caps.model_revision_pinning or caps.model_revision == null;
+        }
+
+        pub fn cacheKey(self: *const PreparedQueryEmbedding, domain: QueryCacheSecurityDomain, scope: []const u8, text: []const u8) ![32]u8 {
+            const base = try queryCacheKeyForEntry(&self.entry, domain, scope, text);
+            if (!self.entry.remote_query_workload) return base;
+            const lease = self.entry.planned_embedding_lease orelse return error.QueryEmbeddingNotCacheable;
+            const caps = lease.capabilities orelse return error.QueryEmbeddingNotCacheable;
+            const routing_scope = lease.scope_digest orelse return error.QueryEmbeddingNotCacheable;
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(&base);
+            // An alias without a published revision uses the same bounded
+            // cache contract as an unversioned embedding endpoint. Keep that
+            // namespace distinct from every advertised physical revision.
+            hash.update(&routing_scope);
+            if (!self.cacheHasFixedExpiration()) {
+                hash.update(&.{1});
+                hash.update(&caps.model_revision.?);
+            } else {
+                hash.update(&.{0});
+                if (lease.descriptor_revision) |descriptor| hash.update(descriptor.slice());
+            }
+            return hash.finalResult();
+        }
+
+        pub fn embed(self: *const PreparedQueryEmbedding, alloc: std.mem.Allocator, text: []const u8, embedding_template: ?[]const u8) ![]f32 {
+            if (embedding_template) |value| return embedQueryTemplateForEntry(alloc, &self.entry, text, value);
+            return embedWithEntryForTask(alloc, &self.entry, text, self.entry.dimensions, .retrieval_query);
+        }
+        pub fn embedWithRetryHint(self: *const PreparedQueryEmbedding, alloc: std.mem.Allocator, text: []const u8, embedding_template: ?[]const u8, retry_not_before_ns: ?*u64) ![]f32 {
+            var prepared = self.*;
+            prepared.entry.retry_not_before_ns = retry_not_before_ns;
+            return prepared.embed(alloc, text, embedding_template);
+        }
+    };
+
     /// Digest the effective dense-text embedding operation. Table and index
     /// names are intentionally excluded so equivalent configurations share
     /// results; the server-derived scope prevents cross-principal reuse.
@@ -1520,7 +1708,11 @@ pub const ManagedEmbedder = struct {
         text: []const u8,
     ) ![32]u8 {
         const entry = self.findQueryEntry(index_name) orelse return error.EmbeddingIndexNotFound;
-        if (entry.sparse or entry.declaresMedia()) return error.QueryEmbeddingNotCacheable;
+        return queryCacheKeyForEntry(entry, security_domain, security_scope, text);
+    }
+
+    fn queryCacheKeyForEntry(entry: *const ManagedEmbeddingEntry, security_domain: QueryCacheSecurityDomain, security_scope: []const u8, text: []const u8) ![32]u8 {
+        if (entry.sparse or entry.declaresMedia() or entry.scoped_http != null) return error.QueryEmbeddingNotCacheable;
         const endpoint = managedEmbeddingEndpointIdentity(entry);
         // Only effective file-backed credentials depend on this store. Other
         // credential sources must neither refresh it nor invalidate on rotation.
@@ -1563,6 +1755,10 @@ pub const ManagedEmbedder = struct {
         embedding_template: []const u8,
     ) ![]f32 {
         const entry = self.findQueryEntry(index_name) orelse return error.EmbeddingIndexNotFound;
+        return embedQueryTemplateForEntry(alloc, entry, text, embedding_template);
+    }
+
+    fn embedQueryTemplateForEntry(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, text: []const u8, embedding_template: []const u8) ![]f32 {
         const rendered = try renderQueryTemplateWithEntry(alloc, embedding_template, text, entry);
         defer alloc.free(rendered);
         try ensureEntryDeadline(entry);
@@ -1584,13 +1780,28 @@ pub const ManagedEmbedder = struct {
         var request_entry = configured_entry.requestOverlay(alloc);
         defer request_entry.auth_header_cache.deinit(alloc);
         request_entry.cancellation = cancellation;
-        const rendered = try renderQueryTemplateWithEntry(alloc, embedding_template, text, &request_entry);
-        defer alloc.free(rendered);
-        try ensureEntryDeadline(&request_entry);
-        try validateRenderedTemplate(alloc, rendered);
-        const parts = try template_mod.textToParts(alloc, rendered);
-        defer template_mod.freeContentParts(alloc, parts);
-        return embedWithEntryPartsForTask(alloc, &request_entry, parts, request_entry.dimensions, .retrieval_query) catch |err| return err;
+        return embedQueryTemplateForEntry(alloc, &request_entry, text, embedding_template);
+    }
+
+    pub fn isSparseQueryIndex(self: *const ManagedEmbedder, name: []const u8) bool {
+        const entry = self.findQueryEntry(name) orelse return false;
+        return entry.sparse;
+    }
+
+    pub fn embedSparseQuery(self: *const ManagedEmbedder, alloc: std.mem.Allocator, name: []const u8, text: []const u8, template: ?[]const u8, deadline: u64, cancellation: ?CancellationToken, request_id: []const u8, retry_hint: ?*u64) !db_embedder.SparseEmbedding {
+        var prepared = try self.prepareQueryEmbeddingForInvocation(alloc, name, deadline, cancellation, request_id, retry_hint, template != null);
+        defer prepared.deinit(alloc);
+        const entry = &prepared.entry;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const input = if (template) |pattern| input: {
+            const rendered = try renderQueryTemplateWithEntry(scratch.allocator(), pattern, text, entry);
+            try validateRenderedTemplate(scratch.allocator(), rendered);
+            const parts = try template_mod.textToParts(scratch.allocator(), rendered);
+            if (parts.len != 1 or parts[0] != .text) return error.UnsupportedQueryRequest;
+            break :input parts[0].text;
+        } else text;
+        return withQueryEmbeddingRetry(db_embedder.SparseEmbedding, alloc, entry, embedSparseWithEntryForTask, .{ input, EmbeddingTaskType.retrieval_query }, .retrieval_query, textWindowPlacement(1));
     }
 
     fn findQueryEntry(self: *const ManagedEmbedder, index_name: []const u8) ?*const ManagedEmbeddingEntry {
@@ -1642,7 +1853,10 @@ pub const ManagedEmbedder = struct {
             error.OutOfMemory => return err,
             else => return null,
         };
-        const model = capabilities.model_revision orelse return null;
+        return cacheRevisionFromModel(ptr, a, name, capabilities.model_revision orelse return null);
+    }
+
+    fn cacheRevisionFromModel(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, model: [32]u8) !?[32]u8 {
         const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
         const entry = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
         const endpoint = managedEmbeddingEndpointIdentity(entry);
@@ -1681,6 +1895,28 @@ pub const ManagedEmbedder = struct {
             entry.dimensions,
             EmbeddingTaskType.retrieval_document.canonical(),
         });
+    }
+
+    fn sparseCacheRevisionWithContext(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: RequestContext) !?[32]u8 {
+        try context.check();
+        const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
+        const configured = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
+        if (!configured.sparse) return error.UnsupportedEmbeddingProvider;
+        var entry = configured.requestOverlay(a);
+        defer entry.auth_header_cache.deinit(a);
+        var cancellation = CombinedCancellation.init(configured.cancellation, context.cancellation);
+        applyRequestContext(&entry, context, &cancellation);
+        const control = entry.discovery_context.?;
+        const local = entry.antfly_provider orelse return null;
+        const resolve = local.model_capabilities_with_context orelse {
+            if (local.model_capabilities != null) return error.UncancellableInferenceProvider;
+            return null;
+        };
+        const capabilities = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, a, entry.model, inference_work.Task.embed, control });
+        try control.check();
+        try capabilities.validate();
+        if (capabilities.task != .embed) return error.InvalidInferenceCapabilities;
+        return capabilities.model_revision;
     }
 
     fn sparseCacheRevision(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8) !?[32]u8 {
@@ -2143,10 +2379,26 @@ pub const ManagedEmbedder = struct {
         const caps = lease.capabilities orelse return error.EmbeddingCapabilitiesUnavailable;
         if (entry.antfly_provider == null and entry.provider == .antfly and entry.model_identity.len == 0 and dims != 0 and caps.numeric_responses_v1)
             return @min(requested, try httpx.numeric_response.maxRows(dims));
+        if (openAiCompatiblePacedBatchLimit(entry)) |limit| return @min(requested, limit);
         return requested;
     }
 
     fn resolveDensePartLease(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, context: ?RequestContext) !inference_work.CapabilityLease {
+        return resolveDensePartLeaseForShape(ptr, alloc, name, context, null);
+    }
+
+    fn resolveDenseMediaPartLease(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, context: ?RequestContext, items: usize) !inference_work.CapabilityLease {
+        var count = @max(items, 1);
+        while (true) {
+            return resolveDensePartLeaseForShape(ptr, alloc, name, context, count) catch |err| {
+                if (err != error.InferenceDiscoveryTooManyItems or count == 1) return err;
+                count /= 2;
+                continue;
+            };
+        }
+    }
+
+    fn resolveDensePartLeaseForShape(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, context: ?RequestContext, media_items: ?usize) !inference_work.CapabilityLease {
         const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
         const configured = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
         var entry = configured.requestOverlay(alloc);
@@ -2156,18 +2408,34 @@ pub const ManagedEmbedder = struct {
             try value.check();
             applyRequestContext(&entry, value, &cancellation);
         }
-        return densePartLeaseForEntry(&entry, alloc);
+        if (media_items == null) return densePartLeaseForEntry(&entry, alloc);
+        var lease = try discoveredEmbeddingLeaseForShape(&entry, alloc, media_items);
+        if (entry.declared_inputs) |inputs| if (lease.capabilities) |*caps| applyDeclaredInputs(caps, inputs);
+        return lease;
     }
 
     fn densePartLeaseForEntry(entry: *const ManagedEmbeddingEntry, alloc: std.mem.Allocator) !inference_work.CapabilityLease {
-        var lease = try discoveredDensePartLeaseForEntry(entry, alloc);
+        if (entry.sparse) return error.UnsupportedEmbeddingProvider;
+        var lease = try discoveredEmbeddingLeaseForEntry(entry, alloc);
         if (entry.declared_inputs) |inputs| if (lease.capabilities) |*capabilities| applyDeclaredInputs(capabilities, inputs);
         return lease;
     }
 
-    fn discoveredDensePartLeaseForEntry(entry: *const ManagedEmbeddingEntry, alloc: std.mem.Allocator) !inference_work.CapabilityLease {
-        if (entry.sparse) return error.UnsupportedEmbeddingProvider;
+    fn discoveredEmbeddingLeaseForEntry(entry: *const ManagedEmbeddingEntry, alloc: std.mem.Allocator) !inference_work.CapabilityLease {
+        return discoveredEmbeddingLeaseForShape(entry, alloc, null);
+    }
+
+    fn discoveredEmbeddingLeaseForShape(entry: *const ManagedEmbeddingEntry, alloc: std.mem.Allocator, media_items: ?usize) !inference_work.CapabilityLease {
         if (entry.antfly_provider) |local| {
+            if (entry.discovery_context) |context| {
+                try context.check();
+                const resolve = local.model_capabilities_with_context orelse return error.UncancellableInferenceProvider;
+                const result = try AntflyProviderBoundary.call("model_capabilities_with_context", local.boundary_dispatch, resolve, .{ local.ptr, alloc, entry.model, inference_work.Task.embed, context });
+                try context.check();
+                try result.validate();
+                if (result.task != .embed) return error.InvalidInferenceCapabilities;
+                return .{ .capabilities = result };
+            }
             if (local.model_capabilities) |resolve| {
                 const result = try AntflyProviderBoundary.call(
                     "model_capabilities",
@@ -2186,29 +2454,36 @@ pub const ManagedEmbedder = struct {
             const http = try entry.httpClient(alloc, &fallback_http);
             var auth_header: ?[]u8 = null;
             defer if (auth_header) |value| alloc.free(value);
-            var header_storage: [2][2][]const u8 = undefined;
-            var header_count: usize = 0;
-            if (entry.api_key) |*api_key_ref| {
+            if (entry.api_key) |*api_key_ref|
                 auth_header = try optionalBearerAuthHeaderOwned(@constCast(entry), alloc, api_key_ref);
-                if (auth_header) |value| {
-                    header_storage[header_count] = .{ "Authorization", value };
-                    header_count += 1;
+            var storage: [4][2][]const u8 = undefined;
+            const headers = remoteEmbeddingHeaders(entry, auth_header, &storage);
+            var placement: remote_capabilities.DiscoveryHeaders = .{};
+            var selected_items = media_items;
+            var lease = while (true) {
+                const discovery_headers = if (selected_items) |count| try placement.withShape(headers, .{ .items = count, .modalities = .{ .image = true }, .output_tokens = 0 }) else headers;
+                break discoverRemoteEmbeddingLease(entry, http, discovery_headers) catch |err| switch (err) {
+                    error.QueryEmbeddingOverloaded => return error.QueueFull,
+                    error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilitySelectorAbsent, error.InferenceCapabilitiesStale => return error.InferenceCapacityUnavailable,
+                    error.InferenceDiscoveryTooManyItems => {
+                        const count = selected_items orelse return err;
+                        if (count <= 1) return err;
+                        selected_items = count / 2;
+                        continue;
+                    },
+                    else => return err,
+                };
+            };
+            if (lease.capabilities != null) {
+                if (selected_items) |count| {
+                    lease.media_placement_items = count;
+                    const caps = &lease.capabilities.?;
+                    caps.batch.max_items = @min(caps.batch.max_items, count);
+                    caps.batch.preferred_items = @min(caps.batch.preferred_items, caps.batch.max_items);
                 }
+                lease.scope_digest = try remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, headers);
+                return lease;
             }
-            if (entry.source_table.len > 0) {
-                header_storage[header_count] = .{ "X-Antfly-Source-Table", entry.source_table };
-                header_count += 1;
-            }
-            const headers = header_storage[0..header_count];
-            const discovered: ?remote_capabilities.CapabilityLease = discoverRemoteEmbeddingLease(entry, http, headers) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled, error.Timeout => return err,
-                else => null,
-            };
-            if (discovered) |lease| if (lease.capabilities != null) {
-                var owned = lease;
-                owned.scope_digest = try remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, headers);
-                return owned;
-            };
         }
         if (entry.provider != .antfly and !entry.declaresMedia()) {
             // These are adapter contracts, not remote capability guesses.
@@ -2260,6 +2535,37 @@ pub const ManagedEmbedder = struct {
         const owner_alloc = self.alloc;
         self.deinit();
         owner_alloc.destroy(self);
+    }
+
+    fn resolveSparseGeneration(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, context: ?RequestContext) !db_embedder.SparseEmbedder.Generation {
+        const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
+        const configured = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
+        if (!configured.sparse) return error.UnsupportedEmbeddingProvider;
+        if (configured.antfly_provider) |local| if (local.model_capabilities == null and local.model_capabilities_with_context == null) return .{};
+        var entry = configured.requestOverlay(a);
+        defer entry.auth_header_cache.deinit(a);
+        var cancellation = CombinedCancellation.init(configured.cancellation, if (context) |value| value.cancellation else null);
+        if (context) |value| {
+            try value.check();
+            applyRequestContext(&entry, value, &cancellation);
+        }
+        const lease = try discoveredEmbeddingLeaseForEntry(&entry, a);
+        return .{ .revision = if (lease.capabilities) |caps| caps.model_revision else null, .lease = lease };
+    }
+
+    fn embedSparseBatchPlanned(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, texts: []const []const u8, context: ?RequestContext, generation: db_embedder.SparseEmbedder.Generation) ![]db_embedder.SparseEmbedding {
+        const self: *ManagedEmbedder = @ptrCast(@alignCast(ptr));
+        const configured = self.findArtifactEntry(name) orelse return error.EmbeddingIndexNotFound;
+        if (!configured.sparse) return error.UnsupportedEmbeddingProvider;
+        var entry = configured.requestOverlay(a);
+        defer entry.auth_header_cache.deinit(a);
+        var cancellation = CombinedCancellation.init(configured.cancellation, if (context) |value| value.cancellation else null);
+        if (context) |value| {
+            try value.check();
+            applyRequestContext(&entry, value, &cancellation);
+        }
+        entry.planned_embedding_lease = generation.lease;
+        return embedSparseBatchWithEntry(a, &entry, texts);
     }
 
     fn embedSparse(ptr: *anyopaque, alloc: std.mem.Allocator, embedding_name: []const u8, text: []const u8) !db_embedder.SparseEmbedding {
@@ -2360,6 +2666,11 @@ fn applyRequestContext(
         context.deadline_ns;
     entry.cancellation = cancellation.token();
     if (context.progress) |progress| entry.progress = progress;
+    var discovery = context;
+    discovery.deadline_ns = entry.deadline_ns;
+    discovery.cancellation = entry.cancellation;
+    discovery.progress = entry.progress;
+    entry.discovery_context = discovery;
 }
 
 pub const QueryCacheSecurityDomain = enum {
@@ -2416,7 +2727,7 @@ fn embeddingOperationDeadline(entry: *const ManagedEmbeddingEntry) u64 {
     return entry.deadline_ns orelse monotonicNowNs() +| max_embedding_request_timeout_ns;
 }
 
-const remote_embedding_max_response_bytes: usize = 4 << 20;
+pub const remote_embedding_max_response_bytes: usize = 4 << 20;
 const remote_embedding_response_resident_multiplier: usize = 8;
 // No JSON tree/arena exists on the numeric-only path. Four payload ceilings
 // cover HTTP buffer growth, retained compressed input and growing decoded
@@ -2449,6 +2760,7 @@ fn embeddingHttpClientConfigForDeadline(
     deadline: u64,
 ) !httpx.ClientConfig {
     var config = httpx.ClientConfig{
+        .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
         .keep_alive = false,
         // Embedding APIs authenticate explicitly. Ambient cookies must never
         // cross provider origins when the lifetime client is shared.
@@ -2483,7 +2795,7 @@ fn createManagedEmbeddingHttpClient(
     entries: []const ManagedEmbeddingEntry,
 ) !?*httpx.Client {
     for (entries) |*entry| {
-        if (entry.antfly_provider != null or entry.base_url.len == 0) continue;
+        if (entry.antfly_provider != null or entry.base_url.len == 0 or entry.shared_http_client != null or entry.attribution_denied) continue;
         var config = try embeddingHttpClientConfigForDeadline(
             entry,
             monotonicNowNs() +| max_embedding_request_timeout_ns,
@@ -2538,6 +2850,9 @@ fn applyAntflyEmbeddingRequestControls(
     if (provider.model_identity != null) provider.numeric_dense_dimensions = null;
     provider.setRequestCancellation(entry.cancellation);
     provider.setRequestTimeoutMs(timeout_ms);
+    provider.request_id = entry.request_id;
+    provider.embedding_workload = remoteEmbeddingWorkload(entry);
+    provider.retry_after_ms = entry.retry_after_ms;
     provider.setMaxResponseBytes(remote_embedding_max_response_bytes);
 }
 /// Replace discovered input types with configured `inputs`. Transport and
@@ -2549,16 +2864,38 @@ fn applyDeclaredInputs(capabilities: *inference_work.InferenceCapabilities, inpu
     mime_types.image_png = inputs.image;
     mime_types.image_jpeg = inputs.image;
     mime_types.image_webp = inputs.image;
+    if (!inputs.image) {
+        mime_types.image_bmp = false;
+        mime_types.image_gif = false;
+        mime_types.image_tiff = false;
+    }
     mime_types.audio_wav = inputs.audio;
     mime_types.audio_mpeg = inputs.audio;
     capabilities.accepted_mime_types = mime_types;
-    if (!inputs.image) capabilities.borrowed_rasters = false;
+    if (!inputs.image) {
+        capabilities.borrowed_rasters = false;
+        capabilities.image_transform = null;
+    }
     if (inputs.hasMedia()) {
         if (capabilities.input_granularity == .chunk) capabilities.input_granularity = .page;
         if (capabilities.batch.max_media_parts_per_item == 0) capabilities.batch.max_media_parts_per_item = 1;
     } else if (capabilities.input_granularity == .page) {
         capabilities.input_granularity = .chunk;
     }
+}
+
+test "managed embedder declared text-only inputs retain a valid descriptor" {
+    var caps = inference_work.InferenceCapabilities{
+        .task = .embed,
+        .input_modalities = .{ .text = true, .image = true },
+        .accepted_mime_types = .{ .text_plain = true, .image_tiff = true, .image_gif = true, .image_bmp = true },
+        .input_granularity = .page,
+        .image_transform = .{ .target_width = 224, .target_height = 224, .resize_mode = .stretch, .resample = .bilinear },
+        .output = .embedding,
+    };
+    applyDeclaredInputs(&caps, .{ .text = true, .image = false, .audio = false });
+    try caps.validate();
+    try std.testing.expectEqual(@as(usize, 1), caps.accepted_mime_types.count());
 }
 
 fn entryForegroundBounded(entry: *const ManagedEmbeddingEntry, sparse: bool) bool {
@@ -2845,12 +3182,14 @@ pub fn embeddingSemanticProducerJsonAllocWithOptions(
         .object => |object| object.get("embedder") orelse return error.InvalidCreateTableRequest,
         else => return error.InvalidCreateTableRequest,
     };
-    var embedder_cfg = parseEmbedderConfigFromValue(alloc, embedder_value) catch |err| switch (err) {
+    var original_cfg = parseEmbedderConfigFromValue(alloc, embedder_value) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCreateTableRequest,
     };
-    defer embedder_cfg.deinit(alloc);
-    const provider = try parseEmbedderProvider(embedder_cfg);
+    defer original_cfg.deinit(alloc);
+    const provider = try parseEmbedderProvider(original_cfg);
+    const connection = try EmbeddingConnection.resolve(original_cfg, provider, options);
+    const embedder_cfg = if (connection) |selected| selected.effective(original_cfg) else original_cfg;
     if (embedder_cfg.model.len == 0 and provider != .antfly) return error.InvalidCreateTableRequest;
     const region = if (provider == .bedrock)
         try resolveBedrockRegion(alloc, embedder_cfg)
@@ -2870,7 +3209,7 @@ pub fn embeddingSemanticProducerJsonAllocWithOptions(
     else
         try alloc.dupe(u8, "");
     defer alloc.free(project_id);
-    const endpoint = switch (provider) {
+    const endpoint = if (connection) |selected| try selected.endpoint(alloc, provider, embedder_cfg, region) else switch (provider) {
         .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
         .openai => try resolveOpenAiBaseUrl(alloc, embedder_cfg),
         .openrouter => try resolveOpenRouterBaseUrl(alloc, embedder_cfg),
@@ -2906,7 +3245,7 @@ pub fn embeddingSemanticProducerJsonAllocWithOptions(
     };
     return try std.json.Stringify.valueAlloc(alloc, SemanticProducer{
         .provider = @tagName(provider),
-        .model = embedder_cfg.model,
+        .model = original_cfg.model,
         .endpoint = endpoint,
         .region = region,
         .project_id = if (project_id.len > 0) project_id else null,
@@ -3041,6 +3380,23 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
     if (root.get("summarizer") != null) return error.UnsupportedCreateTableRequest;
     const leann_algorithm = try denseAlgorithmIsLeann(root);
     if (sparse and leann_algorithm) return error.InvalidCreateTableRequest;
+    if (root.get("lake_bulk_build")) |algorithm| {
+        if (algorithm != .null) {
+            if (sparse or leann_algorithm or algorithm != .string) return error.InvalidCreateTableRequest;
+            const lloyd = std.mem.eql(u8, algorithm.string, "lloyd");
+            const emeans = std.mem.eql(u8, algorithm.string, "emeans");
+            if (!lloyd and !emeans) return error.InvalidCreateTableRequest;
+            if (emeans and !std.mem.eql(u8, if (cfg.distance_metric) |metric| @tagName(metric) else @tagName(shared_vector.default_distance_metric), "l2_squared")) {
+                return error.InvalidCreateTableRequest;
+            }
+        }
+    }
+
+    if (root.get("lake_bulk_build_max_input_bytes")) |limit| {
+        if (limit != .integer or limit.integer <= 0) return error.InvalidCreateTableRequest;
+        const algorithm = root.get("lake_bulk_build") orelse return error.InvalidCreateTableRequest;
+        if (algorithm == .null) return error.InvalidCreateTableRequest;
+    }
 
     const field_name = cfg.field;
     const template_value = cfg.template;
@@ -3100,6 +3456,7 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
             defer out.deinit(alloc);
             try out.appendSlice(alloc, "{\"field\":");
             try appendJsonString(alloc, &out, source_field);
+            try out.appendSlice(alloc, ",\"external\":true");
             try appendCoveragePolicyIfPresent(alloc, &out, cfg.coverage_policy);
             try appendExecutionObjectIfPresent(alloc, &out, root);
             try out.append(alloc, '}');
@@ -3207,11 +3564,17 @@ pub fn translateEmbeddingsIndexConfigJsonWithOptions(
     try out.appendSlice(alloc, dims_json);
     try out.appendSlice(alloc, ",\"metric\":");
     try appendJsonString(alloc, &out, metric);
-    // Transient vector storage re-embeds candidates from the document's own
-    // field or template, so it needs the index's embedder and one vector per
-    // document: no external vectors, chunking, or artifacts from other
-    // enrichments.
-    if (leann_algorithm) try appendLeannIndexConfig(alloc, &out, root, !external and !artifact_backed and chunker_json == null and embedder_json != null);
+    // Dropping stored vectors relies on re-embedding candidates from the
+    // document's own field or template (re-chunked the way the producer
+    // chunks it), so it needs the index's embedder: no external vectors or
+    // artifacts from other enrichments. `auto` keeps media-derived vectors
+    // itself; `transient` drops everything, so its chunker must be text-only.
+    const owns_input = !external and !artifact_backed and embedder_json != null;
+    const text_only_chunks = if (root.get("chunker")) |chunker| textOnlyChunker(chunker) else true;
+    if (leann_algorithm) try appendLeannIndexConfig(alloc, &out, root, .{
+        .auto = owns_input,
+        .transient = owns_input and text_only_chunks,
+    });
     if (artifact_sources.len > 0) {
         try appendArtifactIndexSources(alloc, &out, artifact_sources);
     } else {
@@ -3278,6 +3641,26 @@ fn denseAlgorithmIsLeann(root: std.json.ObjectMap) !bool {
     return leann;
 }
 
+/// Whether a chunker's vectors can be reproduced from chunk text alone:
+/// fixed text chunking, with no audio windows, media policy, model outputs
+/// or chunk embedding targets (those embed media parts or carry vectors the
+/// re-embedder cannot recompute).
+fn textOnlyChunker(chunker: std.json.Value) bool {
+    if (chunker != .object) return false;
+    for ([_][]const u8{ "audio", "policy", "outputs", "embedding" }) |key| {
+        if (chunker.object.get(key)) |value| if (value != .null) return false;
+    }
+    if (chunker.object.get("model")) |model| {
+        if (model != .string) return false;
+        const fixed = [_][]const u8{ "fixed", "fixed_bert", "fixed_bpe", "fixed-bert-tokenizer" };
+        for (fixed) |name| {
+            if (std.mem.eql(u8, model.string, name)) return true;
+        }
+        return false;
+    }
+    return true;
+}
+
 /// Mirrors `leann.Config.default_rabitq_bits` (this module does not depend on
 /// the vector index library).
 const leann_default_rabitq_bits: i64 = 4;
@@ -3288,12 +3671,17 @@ const leann_default_rabitq_bits: i64 = 4;
 /// dense index's top-level `quantization_bits`, shared with HBC; HBC's
 /// `quantization_refine` does not apply, since LEANN's error bounds already
 /// decide which candidates get exact distances.
-fn appendLeannIndexConfig(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), root: std.json.ObjectMap, can_reembed: bool) !void {
+/// Which `vector_storage` modes an index's input allows besides `persistent`.
+const LeannStorageAllowed = struct { auto: bool, transient: bool };
+
+fn appendLeannIndexConfig(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), root: std.json.ObjectMap, allowed: LeannStorageAllowed) !void {
     var max_degree: i64 = 30;
     var quantizer: []const u8 = "rabitq";
     var search_ef: i64 = 0;
     var bound_scale: f64 = 1.0;
     var batch_size: i64 = 0;
+    var reembed_budget_ms: i64 = 0;
+    var media_vectors: []const u8 = "full";
     var quantization_bits: i64 = 0;
     var vector_storage: ?[]const u8 = null;
     if (root.get("leann")) |leann| {
@@ -3319,9 +3707,15 @@ fn appendLeannIndexConfig(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged
                 if (!(bound_scale >= 0 and bound_scale <= 8)) return error.InvalidCreateTableRequest;
             } else if (std.mem.eql(u8, key, "batch_size")) {
                 batch_size = try jsonIntegerInRange(value, 0, 1024);
+            } else if (std.mem.eql(u8, key, "reembed_budget_ms")) {
+                reembed_budget_ms = try jsonIntegerInRange(value, 0, 600_000);
+            } else if (std.mem.eql(u8, key, "media_vectors")) {
+                if (value != .string) return error.InvalidCreateTableRequest;
+                if (!std.mem.eql(u8, value.string, "full") and !std.mem.eql(u8, value.string, "int8")) return error.InvalidCreateTableRequest;
+                media_vectors = value.string;
             } else if (std.mem.eql(u8, key, "vector_storage")) {
                 if (value != .string) return error.InvalidCreateTableRequest;
-                if (!std.mem.eql(u8, value.string, "transient") and !std.mem.eql(u8, value.string, "persistent")) return error.InvalidCreateTableRequest;
+                if (!std.mem.eql(u8, value.string, "auto") and !std.mem.eql(u8, value.string, "transient") and !std.mem.eql(u8, value.string, "persistent")) return error.InvalidCreateTableRequest;
                 vector_storage = value.string;
             } else return error.InvalidCreateTableRequest;
         }
@@ -3332,17 +3726,22 @@ fn appendLeannIndexConfig(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged
     const rabitq = std.mem.eql(u8, quantizer, "rabitq");
     if (!rabitq and quantization_bits > 1) return error.InvalidCreateTableRequest;
     if (quantization_bits == 0) quantization_bits = if (rabitq) leann_default_rabitq_bits else 1;
-    // Transient storage rebuilds graphs from RaBitQ codes, so PQ keeps
-    // vectors. It is the default wherever re-embedding is possible.
-    const transient_allowed = can_reembed and rabitq;
+    // Dropping vectors rebuilds graphs from RaBitQ codes, so PQ keeps them.
+    // `auto` is the default wherever the index owns its input: it drops the
+    // vectors re-embedding can reproduce from text and keeps the rest.
+    const auto_allowed = allowed.auto and rabitq;
+    const transient_allowed = allowed.transient and rabitq;
     if (vector_storage) |requested| {
         if (std.mem.eql(u8, requested, "transient") and !transient_allowed) return error.InvalidCreateTableRequest;
+        if (std.mem.eql(u8, requested, "auto") and !auto_allowed) return error.InvalidCreateTableRequest;
     }
-    const resolved_storage = vector_storage orelse if (transient_allowed) "transient" else "persistent";
+    const resolved_storage = vector_storage orelse if (auto_allowed) "auto" else "persistent";
+    // int8 copies replace vectors only where vectors are dropped at all.
+    if (std.mem.eql(u8, media_vectors, "int8") and std.mem.eql(u8, resolved_storage, "persistent")) return error.InvalidCreateTableRequest;
     const json = try std.fmt.allocPrint(
         alloc,
-        ",\"algorithm\":\"leann\",\"leann\":{{\"max_degree\":{d},\"quantizer\":\"{s}\",\"quantization_bits\":{d},\"vector_storage\":\"{s}\",\"search_ef\":{d},\"bound_scale\":{d},\"batch_size\":{d}}}",
-        .{ max_degree, quantizer, quantization_bits, resolved_storage, search_ef, bound_scale, batch_size },
+        ",\"algorithm\":\"leann\",\"leann\":{{\"max_degree\":{d},\"quantizer\":\"{s}\",\"quantization_bits\":{d},\"vector_storage\":\"{s}\",\"search_ef\":{d},\"bound_scale\":{d},\"batch_size\":{d},\"reembed_budget_ms\":{d},\"media_vectors\":\"{s}\"}}",
+        .{ max_degree, quantizer, quantization_bits, resolved_storage, search_ef, bound_scale, batch_size, reembed_budget_ms, media_vectors },
     );
     defer alloc.free(json);
     try out.appendSlice(alloc, json);
@@ -3369,22 +3768,55 @@ test "managed embedder translates leann algorithm into dense config" {
     try std.testing.expect(std.mem.indexOf(u8, out, "\"vector_storage\":\"persistent\"") != null);
 
     for ([_][2][]const u8{
-        // An embedder-backed field index defaults to transient storage.
+        // An embedder-backed field index defaults to auto storage.
         .{
             \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann"}
             ,
-            "\"vector_storage\":\"transient\"",
+            "\"vector_storage\":\"auto\"",
         },
         .{
             \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"vector_storage":"persistent"}}
             ,
             "\"vector_storage\":\"persistent\"",
         },
+        .{
+            \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"reembed_budget_ms":250}}
+            ,
+            "\"reembed_budget_ms\":250",
+        },
+        .{
+            \\{"template":"{{remoteMedia url=image_url}}","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"media_vectors":"int8"}}
+            ,
+            "\"media_vectors\":\"int8\"",
+        },
         // PQ graphs rebuild from vectors, so they keep them.
         .{
             \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"quantizer":"pq"}}
             ,
             "\"vector_storage\":\"persistent\"",
+        },
+        // Text chunks are re-chunked and re-embedded like whole documents.
+        .{
+            \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"chunker":{"provider":"antfly","model":"fixed","text":{"target_tokens":64}},"algorithm":"leann"}
+            ,
+            "\"vector_storage\":\"auto\"",
+        },
+        .{
+            \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"chunker":{"provider":"antfly","model":"fixed","text":{"target_tokens":64}},"algorithm":"leann","leann":{"vector_storage":"transient"}}
+            ,
+            "\"vector_storage\":\"transient\"",
+        },
+        // Audio windows and media templates default to auto too: auto keeps
+        // the media-derived vectors it cannot re-embed.
+        .{
+            \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"chunker":{"provider":"antfly","audio":{"window_duration_ms":30000}},"algorithm":"leann"}
+            ,
+            "\"vector_storage\":\"auto\"",
+        },
+        .{
+            \\{"template":"{{#if image_url}}{{remoteMedia url=image_url}}{{/if}}","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann"}
+            ,
+            "\"vector_storage\":\"auto\"",
         },
     }) |case| {
         var p = try std.json.parseFromSlice(std.json.Value, alloc, case[0], .{});
@@ -3434,9 +3866,19 @@ test "managed embedder translates leann algorithm into dense config" {
         ,
         \\{"external":true,"dimension":4,"algorithm":"leann","leann":{"vector_storage":"transient"}}
         ,
+        // External vectors cannot be re-embedded at all.
+        \\{"external":true,"dimension":4,"algorithm":"leann","leann":{"vector_storage":"auto"}}
+        ,
+        // int8 copies need dropped vectors to replace.
+        \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"vector_storage":"persistent","media_vectors":"int8"}}
+        ,
+        \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"quantizer":"pq","vector_storage":"auto"}}
+        ,
         \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"quantizer":"pq","vector_storage":"transient"}}
         ,
         \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"algorithm":"leann","leann":{"vector_storage":"sometimes"}}
+        ,
+        \\{"field":"body","dimension":3,"embedder":{"provider":"antfly","model":"antflydb/test"},"chunker":{"provider":"antfly","audio":{"window_duration_ms":30000}},"algorithm":"leann","leann":{"vector_storage":"transient"}}
         ,
     }) |bad| {
         var p = try std.json.parseFromSlice(std.json.Value, alloc, bad, .{});
@@ -3869,7 +4311,7 @@ fn embeddingEnrichmentExpectedDimensions(value: std.json.Value) !u32 {
 fn resolveArtifactBackedEmbeddingDimensions(
     index_value: std.json.Value,
     catalog_root: std.json.Value,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
 ) !u32 {
     var resolved: ?u32 = null;
     var source_count: usize = 0;
@@ -3906,121 +4348,9 @@ fn resolveArtifactBackedEmbeddingDimensions(
     return resolved orelse error.EmbeddingArtifactDimensionRequired;
 }
 
-fn semanticProducerV2Sparse(value: std.json.Value) !?bool {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return null,
-    };
-    const version = object.get("version") orelse return null;
-    if (version != .integer) return error.InvalidEmbeddingArtifactProducer;
-    if (version.integer < 2) return null;
-    if (version.integer != 2) return error.InvalidEmbeddingArtifactProducer;
-    const sparse = object.get("sparse") orelse return error.InvalidEmbeddingArtifactProducer;
-    return switch (sparse) {
-        .bool => |enabled| enabled,
-        else => error.InvalidEmbeddingArtifactProducer,
-    };
-}
-
-/// Adapt a v2 semantic identity into the parser's configuration shape solely
-/// to construct a temporary comparison entry. The result must never be added
-/// to the executable registry because it deliberately contains no credentials.
-fn semanticProducerComparisonConfigJsonAlloc(
-    alloc: std.mem.Allocator,
-    value: std.json.Value,
-) !?[]u8 {
-    const object = switch (value) {
-        .object => |object| object,
-        else => return null,
-    };
-    _ = (try semanticProducerV2Sparse(value)) orelse return null;
-    var fields = object.iterator();
-    while (fields.next()) |field| {
-        const allowed = std.mem.eql(u8, field.key_ptr.*, "version") or
-            std.mem.eql(u8, field.key_ptr.*, "provider") or
-            std.mem.eql(u8, field.key_ptr.*, "model") or
-            std.mem.eql(u8, field.key_ptr.*, "endpoint") or
-            std.mem.eql(u8, field.key_ptr.*, "region") or
-            std.mem.eql(u8, field.key_ptr.*, "project_id") or
-            std.mem.eql(u8, field.key_ptr.*, "request_format") or
-            std.mem.eql(u8, field.key_ptr.*, "task_encoding") or
-            std.mem.eql(u8, field.key_ptr.*, "sparse") or
-            // Identities written before input types were derived from
-            // capabilities carry this; it no longer affects identity.
-            std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field) or
-            std.mem.eql(u8, field.key_ptr.*, "input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "truncate") or
-            std.mem.eql(u8, field.key_ptr.*, "query_input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "document_input_type") or
-            std.mem.eql(u8, field.key_ptr.*, "query_instruction") or
-            std.mem.eql(u8, field.key_ptr.*, "model_identity");
-        if (!allowed) return error.InvalidEmbeddingArtifactProducer;
-    }
-    if (object.get("url") != null or object.get("api_url") != null or object.get("base_url") != null)
-        return error.InvalidEmbeddingArtifactProducer;
-
-    const provider = object.get("provider") orelse return error.InvalidEmbeddingArtifactProducer;
-    const model = object.get("model") orelse return error.InvalidEmbeddingArtifactProducer;
-    const endpoint = object.get("endpoint") orelse return error.InvalidEmbeddingArtifactProducer;
-    if (provider != .string or provider.string.len == 0 or
-        model != .string or
-        endpoint != .string or endpoint.string.len == 0)
-    {
-        return error.InvalidEmbeddingArtifactProducer;
-    }
-    if (credential_safety.containsSecretReference(endpoint.string) or credential_safety.urlContainsCredentials(endpoint.string))
-        return error.InvalidEmbeddingArtifactProducer;
-    const embedded = std.mem.eql(u8, endpoint.string, "antfly:embedded");
-    if (embedded and !std.mem.eql(u8, provider.string, "antfly"))
-        return error.InvalidEmbeddingArtifactProducer;
-
-    const SemanticExecutionConfig = struct {
-        provider: []const u8,
-        model: []const u8,
-        url: ?[]const u8,
-        region: ?[]const u8 = null,
-        location: ?[]const u8 = null,
-        project_id: ?[]const u8 = null,
-        request_format: ?[]const u8 = null,
-        task_encoding: ?[]const u8 = null,
-        input_type: ?[]const u8 = null,
-        truncate: ?[]const u8 = null,
-        query_input_type: ?[]const u8 = null,
-        document_input_type: ?[]const u8 = null,
-        query_instruction: ?[]const u8 = null,
-        model_identity: ?[]const u8 = null,
-    };
-    const optionalString = struct {
-        fn get(source: std.json.ObjectMap, name: []const u8) !?[]const u8 {
-            const field = source.get(name) orelse return null;
-            if (field != .string) return error.InvalidEmbeddingArtifactProducer;
-            return field.string;
-        }
-    }.get;
-    if (object.get(legacy_identity_multimodal_field)) |field| {
-        if (field != .bool) return error.InvalidEmbeddingArtifactProducer;
-    }
-    // The identity uses a provider-neutral region field; execution uses the
-    // provider's own configuration spelling. Never re-resolve a pinned Vertex
-    // location from the comparison process's environment.
-    const pinned_region = try optionalString(object, "region");
-    const vertex = std.mem.eql(u8, provider.string, "vertex");
-    return try std.json.Stringify.valueAlloc(alloc, SemanticExecutionConfig{
-        .provider = provider.string,
-        .model = model.string,
-        .url = if (embedded) null else endpoint.string,
-        .region = if (vertex) null else pinned_region,
-        .location = if (vertex) pinned_region else null,
-        .project_id = try optionalString(object, "project_id"),
-        .request_format = try optionalString(object, "request_format"),
-        .task_encoding = try optionalString(object, "task_encoding"),
-        .input_type = try optionalString(object, "input_type"),
-        .truncate = try optionalString(object, "truncate"),
-        .query_input_type = try optionalString(object, "query_input_type"),
-        .document_input_type = try optionalString(object, "document_input_type"),
-        .query_instruction = try optionalString(object, "query_instruction"),
-        .model_identity = try optionalString(object, "model_identity"),
-    }, .{ .emit_null_optional_fields = false });
+fn semanticProducerComparisonConfigJsonAlloc(alloc: std.mem.Allocator, value: std.json.Value) !?[]u8 {
+    const comparison = try producer_identity.parse(value) orelse return null;
+    return try std.json.Stringify.valueAlloc(alloc, comparison, .{ .emit_null_optional_fields = false });
 }
 
 const ArtifactManagedEmbeddingEntry = struct {
@@ -4032,7 +4362,7 @@ fn buildArtifactManagedEmbeddingEntryFromProducerValue(
     alloc: std.mem.Allocator,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     producer: std.json.Value,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
@@ -4040,7 +4370,7 @@ fn buildArtifactManagedEmbeddingEntryFromProducerValue(
     artifact_cfg.embedding_name = artifact_name;
     artifact_cfg.sources = null;
     const sparse = artifact_cfg.sparse orelse false;
-    if (try semanticProducerV2Sparse(producer)) |producer_sparse| {
+    if (try producer_identity.sparseFlag(producer)) |producer_sparse| {
         if (producer_sparse != sparse) return error.InvalidEmbeddingArtifactProducer;
     }
     const dims = if (sparse) 0 else try resolveDeclaredEmbeddingDimensionsRequired(artifact_cfg);
@@ -4067,7 +4397,7 @@ fn buildArtifactManagedEmbeddingEntry(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
 ) !ArtifactManagedEmbeddingEntry {
     var enrichment: ?std.json.Value = null;
@@ -4121,7 +4451,7 @@ fn validateEmbeddingEnrichmentProducerValue(
     executable_entries: ?[]const ManagedEmbeddingEntry,
     sparse_kind: ?bool,
 ) !void {
-    const producer_sparse = try semanticProducerV2Sparse(producer);
+    const producer_sparse = try producer_identity.sparseFlag(producer);
     if (producer_sparse) |sparse| {
         // Stage factories own only one executable registry. Do not mistake
         // the other stage's deliberately omitted owner for an orphan.
@@ -4135,7 +4465,7 @@ fn validateEmbeddingEnrichmentProducerValue(
     // encode dense/sparse shape. The complete consumer validation supplies the
     // actual shape later; one dimension is sufficient for parse-only checks.
     const sparse = producer_sparse orelse false;
-    const cfg: indexes_openapi.EmbeddingsIndexConfig = .{
+    const cfg: EmbeddingRecipe = .{
         .dimension = if (sparse) null else enrichment_dims orelse 1,
         .sparse = sparse,
         .embedding_name = enrichment_name,
@@ -4312,10 +4642,8 @@ fn validateCatalogOwnerSemanticIdentity(
     var parsed_identity = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
         return error.InvalidEmbeddingArtifactProducer;
     defer parsed_identity.deinit();
-    const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, parsed_identity.value);
-    defer if (comparison) |value| alloc.free(value);
-    if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
-    const semantic_sparse = (try semanticProducerV2Sparse(parsed_identity.value)) orelse
+    _ = try producer_identity.parse(parsed_identity.value) orelse return error.InvalidEmbeddingArtifactProducer;
+    const semantic_sparse = (try producer_identity.sparseFlag(parsed_identity.value)) orelse
         return error.InvalidEmbeddingArtifactProducer;
     if (semantic_sparse != owner.sparse) return error.InvalidEmbeddingArtifactProducer;
 
@@ -4508,11 +4836,6 @@ fn semanticIdentityFieldsEqual(lhs: std.json.Value, rhs: std.json.Value) bool {
     };
 }
 
-/// Written by identities before embedder input types were derived from model
-/// capabilities. Accepted on read and ignored: what a model accepts does not
-/// change the vectors it produces.
-const legacy_identity_multimodal_field = "multimodal";
-
 fn semanticIdentityDefaultField(name: []const u8) ?std.json.Value {
     if (std.mem.eql(u8, name, "region") or
         std.mem.eql(u8, name, "project_id") or
@@ -4543,16 +4866,14 @@ fn validateCatalogSemanticProducerOwner(
     defer owner_identity.deinit();
     if (owner_identity.value != .object or producer != .object)
         return error.InvalidEmbeddingArtifactProducer;
-    const owner_sparse = (try semanticProducerV2Sparse(owner_identity.value)) orelse
+    const owner_sparse = (try producer_identity.sparseFlag(owner_identity.value)) orelse
         return error.InvalidEmbeddingArtifactProducer;
     if (owner_sparse != owner.sparse) return error.InvalidEmbeddingArtifactProducer;
-    const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, owner_identity.value);
-    defer if (comparison) |raw| alloc.free(raw);
-    if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
+    _ = try producer_identity.parse(owner_identity.value) orelse return error.InvalidEmbeddingArtifactProducer;
 
     var fields = owner_identity.value.object.iterator();
     while (fields.next()) |field| {
-        if (std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field)) continue;
+        if (std.mem.eql(u8, field.key_ptr.*, producer_identity.legacy_identity_multimodal_field)) continue;
         const producer_field = producer.object.get(field.key_ptr.*) orelse
             semanticIdentityDefaultField(field.key_ptr.*) orelse
             return error.InvalidEmbeddingArtifactProducer;
@@ -4566,7 +4887,7 @@ fn validateCatalogSemanticProducerOwner(
     // that was absent from the admitted owner identity.
     var producer_fields = producer.object.iterator();
     while (producer_fields.next()) |field| {
-        if (std.mem.eql(u8, field.key_ptr.*, legacy_identity_multimodal_field)) continue;
+        if (std.mem.eql(u8, field.key_ptr.*, producer_identity.legacy_identity_multimodal_field)) continue;
         const owner_field = owner_identity.value.object.get(field.key_ptr.*) orelse
             semanticIdentityDefaultField(field.key_ptr.*) orelse
             return error.InvalidEmbeddingArtifactProducer;
@@ -4659,10 +4980,7 @@ fn validateCatalogEmbeddingProducerOwnership(
                         },
                         else => return error.InvalidEmbeddingArtifactProducer,
                     };
-                    if (try semanticProducerV2Sparse(producer)) |_| {
-                        const comparison = try semanticProducerComparisonConfigJsonAlloc(alloc, producer);
-                        defer if (comparison) |raw| alloc.free(raw);
-                        if (comparison == null) return error.InvalidEmbeddingArtifactProducer;
+                    if (try producer_identity.parse(producer) != null) {
                         try validateCatalogProducerShape(
                             owner orelse return error.InvalidEmbeddingArtifactProducer,
                             expected_dims,
@@ -4841,7 +5159,7 @@ fn registerArtifactManagedEmbeddingLookup(
     root: std.json.Value,
     index_name: []const u8,
     artifact_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     options: InitOptions,
     entries: *std.ArrayListUnmanaged(ManagedEmbeddingEntry),
 ) !void {
@@ -5053,7 +5371,7 @@ fn catalogSemanticExecutionBindingAlloc(
     var identity = std.json.parseFromSlice(std.json.Value, alloc, semantic.string, .{}) catch
         return error.InvalidEmbeddingArtifactProducer;
     defer identity.deinit();
-    if ((try semanticProducerV2Sparse(identity.value)) == null)
+    if ((try producer_identity.sparseFlag(identity.value)) == null)
         return error.InvalidEmbeddingArtifactProducer;
     const endpoint = try semanticIdentityStringField(identity.value, "endpoint");
     const region = try semanticIdentityStringField(identity.value, "region");
@@ -5091,23 +5409,132 @@ fn shouldUseAntflyProvider(embedder: embeddings_types.Config, options: InitOptio
     return options.antfly_provider != null and !hasRemoteAntflyEndpoint(embedder, options.inference_api_url);
 }
 
+const EmbeddingConnection = struct {
+    reference: inference_config.InferenceModelReference,
+    config: inference_config.Config.InferenceConnectionConfig,
+
+    fn resolve(cfg: embeddings_types.Config, provider: ProviderKind, options: InitOptions) !?EmbeddingConnection {
+        const reference = (try inference_config.InferenceModelReference.parse(cfg.model)) orelse return null;
+        const connections = options.inference_connections orelse return error.ConnectionNotFound;
+        const connection = try inference_config.resolveInferenceConnection(connections, reference.connection, "models.embed");
+        if (!std.mem.eql(u8, connection.provider, @tagName(provider))) return error.ModelTaskMismatch;
+        if (cfg.url.len != 0 or cfg.api_key != null or cfg.region.len != 0 or cfg.location.len != 0 or
+            cfg.project_id.len != 0 or cfg.credentials_path.len != 0 or cfg.account_id != null or cfg.gateway_id != null) return error.InvalidManagedEmbeddingIndex;
+        if (connection.url) |url| {
+            if (!inference_config.validInferenceURL(url)) return error.InvalidConnectionURL;
+        } else if (provider == .antfly) return error.ConnectionURLMissing;
+        return .{ .reference = reference, .config = connection };
+    }
+
+    fn effective(self: EmbeddingConnection, original: embeddings_types.Config) embeddings_types.Config {
+        var cfg = original;
+        cfg.model = self.reference.model;
+        cfg.url = self.config.url orelse "";
+        cfg.api_key = self.config.api_key;
+        cfg.account_id = self.config.account_id;
+        cfg.gateway_id = self.config.gateway_id;
+        cfg.region = self.config.region orelse "";
+        cfg.project_id = self.config.project_id orelse "";
+        cfg.location = self.config.location orelse "";
+        cfg.credentials_path = self.config.credentials_path orelse "";
+        return cfg;
+    }
+
+    fn endpoint(self: EmbeddingConnection, alloc: std.mem.Allocator, provider: ProviderKind, cfg: embeddings_types.Config, region: []const u8) ![]u8 {
+        return switch (provider) {
+            .cloudflare => embeddings_types.cloudflare.baseUrl(alloc, cfg.account_id, self.config.url),
+            .openai => resolveOpenAiBaseUrl(alloc, cfg),
+            .openrouter => resolveOpenRouterBaseUrl(alloc, cfg),
+            .ollama => resolveOllamaBaseUrl(alloc, cfg),
+            .cohere => resolveCohereBaseUrl(alloc, cfg),
+            .gemini => resolveGeminiBaseUrl(alloc, cfg),
+            .bedrock => resolveBedrockEndpoint(alloc, cfg, region),
+            .vertex => resolveVertexBaseUrl(alloc, cfg, region),
+            .antfly => normalizeAntflyInferenceBaseUrl(alloc, self.config.url.?),
+        };
+    }
+};
+
+const ScopedEmbeddingHttp = struct {
+    arena: std.heap.ArenaAllocator,
+    client: httpx.Client,
+    headers: inference_config.InferenceRequestHeaders,
+    attempts: @import("../common/inference_telemetry.zig").ProviderAttempts,
+
+    fn create(alloc: std.mem.Allocator, connection: EmbeddingConnection, endpoint: []const u8, options: InitOptions) !*ScopedEmbeddingHttp {
+        const self = try alloc.create(ScopedEmbeddingHttp);
+        errdefer alloc.destroy(self);
+        self.arena = std.heap.ArenaAllocator.init(alloc);
+        errdefer self.arena.deinit();
+        const arena = self.arena.allocator();
+        const scope: ?inference_config.InferenceAttributionScope = if (connection.config.attribution == null or options.attribution_principal == null)
+            null
+        else if (options.attribution_scope) |trusted|
+            .{
+                .tenant = try arena.dupe(u8, trusted.tenant),
+                .project = if (trusted.project) |project| try arena.dupe(u8, project) else null,
+            }
+        else
+            try inference_config.inferenceScopeFromAuthenticatedMetadata(arena, options.attribution_metadata_json);
+        const identity: ?inference_config.InferenceAttributionIdentity = if (options.attribution_principal != null)
+            inference_config.authenticatedInferenceAttribution(connection.config.attribution, options.attribution_principal, scope)
+        else if (options.enable_index_attribution)
+            .{ .workload = .{ .operation = .index_embed, .physical_table = options.source_table } }
+        else
+            null;
+        self.headers = try inference_config.InferenceRequestHeaders.init(self.arena.allocator(), connection.config, options.secret_store, identity);
+        self.attempts = .{
+            .connection = try arena.dupe(u8, connection.reference.connection),
+            .task = "embed",
+            .model = try arena.dupe(u8, connection.reference.model),
+            .billing_principal = if (connection.config.attribution != null)
+                if (options.attribution_principal) |principal| try arena.dupe(u8, principal) else null
+            else
+                null,
+            .billing_scope = inference_config.InferenceAttributionIdentity.billingScope(identity),
+            .billing_workload = if (connection.config.attribution != null) if (identity) |value| switch (value) {
+                .workload => |workload| try arena.dupe(u8, workload.physical_table),
+                else => null,
+            } else null else null,
+        };
+        const default_url = if (connection.config.url == null) try self.arena.allocator().dupe(u8, endpoint) else null;
+        const transport = try connection.config.transportConfigWithDefaultURL(.{
+            .request_headers = self.headers.source(),
+            .attempt_result_observer = self.attempts.observer(),
+            .keep_alive = true,
+            .max_response_size = remote_embedding_max_response_bytes,
+            .timeouts = httpx.Timeouts.uniform(max_embedding_request_timeout_ms),
+        }, default_url);
+        self.client = httpx.Client.initWithConfig(std.heap.smp_allocator, options.io orelse return error.InferenceTransportUnavailable, transport);
+        return self;
+    }
+
+    fn deinit(self: *ScopedEmbeddingHttp, alloc: std.mem.Allocator) void {
+        self.client.deinit();
+        self.arena.deinit();
+        alloc.destroy(self);
+    }
+};
+
 fn buildManagedEmbeddingEntry(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
     dimensions: u32,
     semantic_binding: ?CatalogSemanticExecutionBinding,
 ) !ManagedEmbeddingEntry {
     const sparse = cfg.sparse orelse false;
-    var embedder_cfg = parseEmbedderConfigFromValue(alloc, embedder) catch |err| switch (err) {
+    var original_cfg = parseEmbedderConfigFromValue(alloc, embedder) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidManagedEmbeddingIndex,
     };
-    defer embedder_cfg.deinit(alloc);
+    defer original_cfg.deinit(alloc);
 
-    const provider = try parseEmbedderProvider(embedder_cfg);
+    const provider = try parseEmbedderProvider(original_cfg);
+    const connection = try EmbeddingConnection.resolve(original_cfg, provider, options);
+    const embedder_cfg = if (connection) |selected| selected.effective(original_cfg) else original_cfg;
     if (embedder_cfg.model.len == 0 and provider != .antfly) return error.InvalidManagedEmbeddingIndex;
     const bedrock_request_format = if (provider == .bedrock)
         try bedrock_provider.resolveRequestFormat(
@@ -5187,8 +5614,22 @@ fn buildManagedEmbeddingEntry(
     else
         @constCast("");
     errdefer if (location.len > 0) alloc.free(location);
-    const base_url = if (semantic_binding) |binding|
+    if (connection) |selected| {
+        if (semantic_binding) |binding| {
+            const endpoint = try selected.endpoint(alloc, provider, embedder_cfg, provider_region);
+            defer alloc.free(endpoint);
+            if (binding.embedded or !std.mem.eql(u8, endpoint, binding.endpoint)) return error.InvalidEmbeddingArtifactProducer;
+            if (provider == .bedrock and embedder_cfg.region.len > 0 and !std.mem.eql(u8, embedder_cfg.region, binding.region)) return error.InvalidEmbeddingArtifactProducer;
+            if (provider == .vertex and (embedder_cfg.location.len > 0 and !std.mem.eql(u8, embedder_cfg.location, binding.region) or
+                embedder_cfg.project_id.len > 0 and !std.mem.eql(u8, embedder_cfg.project_id, binding.project_id))) return error.InvalidEmbeddingArtifactProducer;
+        }
+    }
+    const base_url = if (provider == .antfly and antfly_provider == null and connection == null and (options.provider_http == null or options.provider_http.?.config.request_origin == null))
+        try remoteAntflyExecutionBaseUrl(alloc, embedder_cfg, options, semantic_binding, try @import("../common/provider_transport_route.zig").configured())
+    else if (semantic_binding) |binding|
         try alloc.dupe(u8, if (binding.embedded) "" else binding.endpoint)
+    else if (connection) |selected|
+        try selected.endpoint(alloc, provider, embedder_cfg, provider_region)
     else switch (provider) {
         .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
         .openai => try resolveOpenAiBaseUrl(alloc, embedder_cfg),
@@ -5238,14 +5679,27 @@ fn buildManagedEmbeddingEntry(
                 null,
             "ANTFLY_INFERENCE_API_KEY",
         ),
-        .ollama, .bedrock, .vertex => null,
+        .bedrock, .vertex => if (embedder_cfg.api_key) |token|
+            try common_secrets.SecretValue.initConfigOrProviderDefault(alloc, token, if (provider == .bedrock) "AWS_BEARER_TOKEN_BEDROCK" else "VERTEX_API_KEY")
+        else
+            null,
+        .ollama => null,
     };
     errdefer if (api_key) |*owned_api_key| owned_api_key.deinit(alloc);
 
+    var attribution_denied = false;
+    const scoped_http = if (connection) |selected| ScopedEmbeddingHttp.create(alloc, selected, base_url, options) catch |err| blk: {
+        if (err != error.InferenceAttributionDenied or !options.defer_attribution_denial) return err;
+        attribution_denied = true;
+        break :blk null;
+    } else null;
     return .{
         .alloc = alloc,
         .io = options.io,
         .bounded_http_request = options.bounded_http_request,
+        .shared_http_client = if (scoped_http) |http| &http.client else options.provider_http,
+        .scoped_http = scoped_http,
+        .attribution_denied = attribution_denied,
         .deadline_ns = options.deadline_ns,
         .cancellation = options.cancellation,
         .progress = options.progress,
@@ -5258,6 +5712,7 @@ fn buildManagedEmbeddingEntry(
         .base_url = base_url,
         .gateway_id = gateway_id,
         .source_table = source_table,
+        .request_id = options.request_id,
         .region = provider_region,
         .project_id = project_id,
         .location = location,
@@ -5281,22 +5736,205 @@ fn buildManagedEmbeddingEntry(
         .requests_per_minute = requests_per_minute,
         .burst = burst,
         .antfly_provider = antfly_provider,
-        .shared_remote_capability_cache = if (provider == .antfly and antfly_provider == null)
+        // Discovery keys include explicit routing selectors, while a managed
+        // client's fixed and attribution headers are applied by its transport.
+        // A lease from one such client cannot be reused by another policy scope.
+        .shared_remote_capability_cache = if (provider == .antfly and antfly_provider == null and connection == null)
             options.remote_capability_cache
         else
             null,
-        .remote_capability_cache = if (provider == .antfly and antfly_provider == null and options.remote_capability_cache == null)
+        .remote_capability_cache = if (provider == .antfly and antfly_provider == null and (connection != null or options.remote_capability_cache == null))
             remote_capabilities.Cache.init(alloc, options.io orelse std.Io.Threaded.global_single_threaded.io())
         else
             null,
     };
 }
 
+test "managed embedder pins a connection endpoint without persisting credentials" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"private":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"openai","url":"https://gateway.internal","api_key":"local-secret","headers":{"X-Team":"indexing"}}}}}
+    );
+    defer config.deinit();
+    const raw =
+        \\{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"openai","model":"connections/private/models/text-embedding-3-small"}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    const options: InitOptions = .{ .io = std.testing.io, .inference_connections = &config.connections };
+    const identity = try embeddingSemanticProducerJsonAllocWithOptions(a, parsed.value, options);
+    defer a.free(identity);
+    try std.testing.expect(std.mem.indexOf(u8, identity, "https://gateway.internal/v1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, identity, "connections/private/models/text-embedding-3-small") != null);
+    try std.testing.expect(std.mem.indexOf(u8, identity, "local-secret") == null);
+    try std.testing.expect(std.mem.indexOf(u8, identity, "X-Team") == null);
+}
+
+test "managed embedder isolates Antfly capability leases from the shared runtime" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"private":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"antfly","url":"https://gateway.internal/ai/v1","api_key":"fixture","headers":{"X-Team":"docs"}}}}}
+    );
+    defer config.deinit();
+    var shared_cache = remote_capabilities.Cache.init(a, std.testing.io);
+    defer shared_cache.deinit();
+    const indexes =
+        \\{"search":{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"antfly","model":"connections/private/models/embeddinggemma2"}}}
+    ;
+    var first = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+        .io = std.testing.io,
+        .inference_connections = &config.connections,
+        .remote_capability_cache = &shared_cache,
+    });
+    defer first.deinit();
+    var second = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+        .io = std.testing.io,
+        .inference_connections = &config.connections,
+        .remote_capability_cache = &shared_cache,
+    });
+    defer second.deinit();
+    const first_cache = first.findQueryEntry("search").?.capabilityCache().?;
+    const second_cache = second.findQueryEntry("search").?.capabilityCache().?;
+    try std.testing.expect(first_cache != &shared_cache);
+    try std.testing.expect(second_cache != &shared_cache);
+    try std.testing.expect(first_cache != second_cache);
+}
+
+test "managed embedder takes Cloudflare routing and credentials from the connection" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"workers":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"cloudflare","account_id":"account","gateway_id":"gateway","api_key":"fixture"}}}}
+    );
+    defer config.deinit();
+    const options: InitOptions = .{ .inference_connections = &config.connections };
+    var index = try embeddings_types.parseConfigFromSlice(a,
+        \\{"provider":"cloudflare","model":"connections/workers/models/@cf/baai/bge-base-en-v1.5"}
+    );
+    defer index.deinit(a);
+    const connection = (try EmbeddingConnection.resolve(index, .cloudflare, options)).?;
+    const effective = connection.effective(index);
+    try std.testing.expectEqualStrings("@cf/baai/bge-base-en-v1.5", effective.model);
+    try std.testing.expectEqualStrings("gateway", effective.gateway_id.?);
+    try std.testing.expectEqualStrings("fixture", effective.api_key.?);
+    const endpoint = try connection.endpoint(a, .cloudflare, effective, "");
+    defer a.free(endpoint);
+    try std.testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/account/ai/v1", endpoint);
+    var overridden = index;
+    overridden.account_id = "another-account";
+    try std.testing.expectError(error.InvalidManagedEmbeddingIndex, EmbeddingConnection.resolve(overridden, .cloudflare, options));
+}
+
+test "managed embedder pins cloud connection placement and excludes bearer tokens" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"google":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"vertex","url":"https://vertex.internal","project_id":"production","location":"us-central1","api_key":"token-value"}},"aws":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"bedrock","url":"https://bedrock.internal","region":"us-west-2","api_key":"token-value"}},"regional":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"bedrock","region":"eu-west-1"}}}}
+    );
+    defer config.deinit();
+    const options: InitOptions = .{ .io = std.testing.io, .inference_connections = &config.connections };
+    for ([_]struct { index: []const u8, endpoint_prefix: []const u8, region: []const u8 }{
+        .{
+            .index = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":2,\"embedder\":{\"provider\":\"vertex\",\"model\":\"connections/google/models/text-embedding-005\"}}",
+            .endpoint_prefix = "https://vertex.internal",
+            .region = "us-central1",
+        },
+        .{
+            .index = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":2,\"embedder\":{\"provider\":\"bedrock\",\"model\":\"connections/aws/models/amazon.titan-embed-text-v2:0\"}}",
+            .endpoint_prefix = "https://bedrock.internal",
+            .region = "us-west-2",
+        },
+        .{
+            .index = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":2,\"embedder\":{\"provider\":\"bedrock\",\"model\":\"connections/regional/models/amazon.titan-embed-text-v2:0\"}}",
+            .endpoint_prefix = "https://bedrock-runtime.eu-west-1.amazonaws.com",
+            .region = "eu-west-1",
+        },
+    }) |fixture| {
+        var index = try std.json.parseFromSlice(std.json.Value, a, fixture.index, .{});
+        defer index.deinit();
+        const identity = try embeddingSemanticProducerJsonAllocWithOptions(a, index.value, options);
+        defer a.free(identity);
+        var decoded = try std.json.parseFromSlice(std.json.Value, a, identity, .{});
+        defer decoded.deinit();
+        try std.testing.expect(std.mem.startsWith(u8, decoded.value.object.get("endpoint").?.string, fixture.endpoint_prefix));
+        try std.testing.expectEqualStrings(fixture.region, decoded.value.object.get("region").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, identity, "token-value") == null);
+    }
+}
+
+test "managed embedder binds default endpoint and request headers to the same client" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"aws":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"bedrock","region":"eu-west-1","allow_private_ips":false,"headers":{"X-Team":"indexing"}}}}}
+    );
+    defer config.deinit();
+    const indexes =
+        \\{"search":{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"bedrock","model":"connections/aws/models/amazon.titan-embed-text-v2:0"}}}
+    ;
+    var managed = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+        .io = std.testing.io,
+        .inference_connections = &config.connections,
+    });
+    defer managed.deinit();
+    const entry = managed.findQueryEntry("search").?;
+    const client_cfg = entry.scoped_http.?.client.config;
+    try std.testing.expectEqualStrings("bedrock-runtime.eu-west-1.amazonaws.com", client_cfg.request_origin.?.host.?);
+    try std.testing.expect(client_cfg.address_filter != null);
+    const source = client_cfg.request_headers.?;
+    var headers = httpx.Headers.init(a);
+    defer headers.deinit();
+    try source.apply(source.context, &headers);
+    try std.testing.expectEqualStrings("indexing", headers.get("X-Team").?);
+}
+
+test "managed embedder forwards billing only for a mapped query principal" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"private":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"openai","url":"https://gateway.internal","attribution":{"header":"X-Billing-Team","principals":{"alice":"team-a"},"projects":{"acme/search":"search-team"}}}}}}
+    );
+    defer config.deinit();
+    const indexes =
+        \\{"search":{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"openai","model":"connections/private/models/text-embedding-3-small"}}}
+    ;
+    var options: InitOptions = .{
+        .io = std.testing.io,
+        .inference_connections = &config.connections,
+        .attribution_principal = "alice",
+        .defer_attribution_denial = true,
+    };
+    var allowed = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, options);
+    defer allowed.deinit();
+    const allowed_entry = allowed.findQueryEntry("search").?;
+    const source = allowed_entry.scoped_http.?.client.config.request_headers.?;
+    var headers = httpx.Headers.init(a);
+    defer headers.deinit();
+    try source.apply(source.context, &headers);
+    try std.testing.expectEqualStrings("team-a", headers.get("X-Billing-Team").?);
+
+    options.attribution_metadata_json = "{\"tenant_id\":\"acme\",\"project_id\":\"search\"}";
+    var scoped = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, options);
+    defer scoped.deinit();
+    const scoped_source = scoped.findQueryEntry("search").?.scoped_http.?.client.config.request_headers.?;
+    var scoped_headers = httpx.Headers.init(a);
+    defer scoped_headers.deinit();
+    try scoped_source.apply(scoped_source.context, &scoped_headers);
+    try std.testing.expectEqualStrings("search-team", scoped_headers.get("X-Billing-Team").?);
+
+    options.attribution_metadata_json = "{\"tenant_id\":\"other\",\"project_id\":\"search\"}";
+    var cross_tenant = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, options);
+    defer cross_tenant.deinit();
+    try std.testing.expectError(error.InferenceAttributionDenied, cross_tenant.prepareQueryEmbedding(a, "search", 0, null, "", null));
+
+    options.attribution_metadata_json = "";
+    options.attribution_principal = "bob";
+    var denied = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, options);
+    defer denied.deinit();
+    try std.testing.expectError(error.InferenceAttributionDenied, denied.prepareQueryEmbedding(a, "search", 0, null, "", null));
+}
+
 fn isAntflyProvider(provider: ProviderKind) bool {
     return provider == .antfly;
 }
 
-fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig) !?u32 {
+fn resolveDeclaredEmbeddingDimensions(cfg: EmbeddingRecipe) !?u32 {
     if (cfg.dimension) |dimension| {
         return std.math.cast(u32, dimension) orelse error.InvalidCreateTableRequest;
     }
@@ -5319,7 +5957,7 @@ fn resolveDeclaredEmbeddingDimensions(cfg: indexes_openapi.EmbeddingsIndexConfig
     return null;
 }
 
-fn resolveDeclaredEmbeddingDimensionsRequired(cfg: indexes_openapi.EmbeddingsIndexConfig) !u32 {
+fn resolveDeclaredEmbeddingDimensionsRequired(cfg: EmbeddingRecipe) !u32 {
     return (try resolveDeclaredEmbeddingDimensions(cfg)) orelse error.InvalidCreateTableRequest;
 }
 
@@ -5350,7 +5988,7 @@ pub fn denseModelCapabilities(
 fn resolveEmbeddingDimensionsForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     options: InitOptions,
 ) !u32 {
@@ -5367,7 +6005,7 @@ fn resolveEmbeddingDimensionsForManagedConfig(
 fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     semantic_binding: ?CatalogSemanticExecutionBinding,
@@ -5389,7 +6027,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithSemanticBinding(
 fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
     validation: DimensionProbeValidation,
@@ -5412,7 +6050,7 @@ fn resolveEmbeddingDimensionsForManagedConfigWithValidation(
 fn validateSparseEmbeddingForManagedConfig(
     alloc: std.mem.Allocator,
     index_name: []const u8,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     embedder: std.json.Value,
     supplied_options: InitOptions,
 ) !void {
@@ -5443,7 +6081,7 @@ fn validateSparseEmbeddingOnce(alloc: std.mem.Allocator, entry: *const ManagedEm
 
 fn resolveEmbeddingDimensionsForEntry(
     alloc: std.mem.Allocator,
-    cfg: indexes_openapi.EmbeddingsIndexConfig,
+    cfg: EmbeddingRecipe,
     entry: *const ManagedEmbeddingEntry,
     probe_retry_budget_ns: ?u64,
 ) !u32 {
@@ -5646,6 +6284,7 @@ fn isOperationalEmbeddingProbeError(err: anyerror) bool {
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionTimedOut,
+        error.TlsTransportReadFailed,
         error.Timeout,
         error.NetworkUnreachable,
         error.HostLacksNetworkAddresses,
@@ -5659,6 +6298,7 @@ fn isOperationalEmbeddingProbeError(err: anyerror) bool {
         // errors. Dimension probing must preserve that operational class when
         // `validation: defer_probe` is selected.
         error.RemoteCapabilityDiscoveryTransient,
+        error.RemoteCapabilitySelectorAbsent,
         // Executor admission is transport capacity, not a malformed index
         // definition. Surface it through the retryable probe-unavailable
         // contract so clients do not turn transient saturation into a
@@ -5692,11 +6332,21 @@ fn inferEmbeddingDimensionsFromEntry(
     return std.math.cast(u32, vector.len) orelse error.InvalidCreateTableRequest;
 }
 
+// Existing catalogs can contain the v0.3 single-artifact recipe.
+const EmbeddingRecipe = blk: {
+    const current = @typeInfo(indexes_openapi.EmbeddingsIndexConfig).@"struct";
+    const stored = @typeInfo(struct {
+        embedding_name: ?[]const u8 = null,
+        source_artifact_name: ?[]const u8 = null,
+    }).@"struct";
+    break :blk @Struct(.auto, null, current.field_names ++ stored.field_names, current.field_types ++ stored.field_types, current.field_attrs ++ stored.field_attrs);
+};
+
 fn parseEmbeddingsIndexConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
-) !std.json.Parsed(indexes_openapi.EmbeddingsIndexConfig) {
-    return try std.json.parseFromValue(indexes_openapi.EmbeddingsIndexConfig, alloc, value, .{
+) !std.json.Parsed(EmbeddingRecipe) {
+    return try std.json.parseFromValue(EmbeddingRecipe, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -5720,12 +6370,7 @@ fn parseEmbedderConfigFromValue(
     alloc: std.mem.Allocator,
     value: std.json.Value,
 ) !embeddings_types.Config {
-    const parsed = try std.json.parseFromValue(embeddings_openapi.EmbedderConfig, alloc, value, .{
-        .allocate = .alloc_always,
-        .ignore_unknown_fields = true,
-    });
-    defer parsed.deinit();
-    return try embeddings_types.configFromOpenApi(alloc, parsed.value);
+    return embeddings_types.parseStoredConfigFromValue(alloc, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
 }
 
 fn resolveEmbedderRequestsPerMinute(value: std.json.Value, provider: ProviderKind) !u32 {
@@ -6072,10 +6717,14 @@ fn normalizeLocalEmbeddingError(err: anyerror) anyerror {
     };
 }
 
+fn remoteEmbeddingWorkload(entry: *const ManagedEmbeddingEntry) antfly_provider_mod.EmbeddingWorkload {
+    return if (entry.remote_query_workload) .query else .document;
+}
+
 fn remoteEmbeddingHeaders(
     entry: *const ManagedEmbeddingEntry,
     authorization_header: ?[]const u8,
-    storage: *[2][2][]const u8,
+    storage: *[4][2][]const u8,
 ) []const [2][]const u8 {
     var count: usize = 0;
     if (authorization_header) |value| {
@@ -6086,7 +6735,42 @@ fn remoteEmbeddingHeaders(
         storage[count] = .{ "X-Antfly-Source-Table", entry.source_table };
         count += 1;
     }
+    storage[count] = .{ "X-Antfly-Inference-Workload-Type", remoteEmbeddingWorkload(entry).headerValue() };
+    count += 1;
+    if (entry.request_id.len > 0) {
+        storage[count] = .{ remote_capabilities.parent_request_id_header, entry.request_id };
+        count += 1;
+    }
     return storage[0..count];
+}
+
+fn embeddingPlacementHeaders(placement: *remote_capabilities.DiscoveryHeaders, base: []const [2][]const u8, items: usize, media: bool) ![]const [2][]const u8 {
+    return placement.withShape(base, .{ .items = @max(items, 1), .media = media, .modalities = .{ .text = !media }, .output_tokens = 0 });
+}
+
+fn hasEmbeddingMedia(parts: []const template_mod.ContentPart) bool {
+    for (parts) |part| {
+        if (part != .text) return true;
+    }
+    return false;
+}
+
+fn embeddingPartsDiscoveryShape(parts: []const template_mod.ContentPart, items: usize) remote_capabilities.DiscoveryShape {
+    var modalities: inference_work.Modalities = .{};
+    for (parts) |part| switch (part) {
+        .text => modalities.text = true,
+        .media_url => modalities.image = true,
+        .binary => |media| if (inference_work.modalityForMimeType(media.mime_type)) |required| {
+            mergeModalities(&modalities, required);
+        },
+    };
+    const media = hasEmbeddingMedia(parts);
+    return .{
+        .items = @max(items, 1),
+        .media = media,
+        .modalities = modalities,
+        .output_tokens = 0,
+    };
 }
 
 fn textEmbeddingInvocationShape(texts: []const []const u8) !inference_work.InvocationShape {
@@ -6213,14 +6897,10 @@ fn bindRemoteEmbeddingLease(
     http: *httpx.Client,
     provider: *antfly_provider_mod.Provider,
     headers: []const [2][]const u8,
+    placement_headers: []const [2][]const u8,
     shape: inference_work.InvocationShape,
 ) !remote_capabilities.CapabilityLease {
-    const lease = try acquireRemoteEmbeddingLease(
-        entry,
-        http,
-        provider,
-        headers,
-    );
+    const lease = try acquireRemoteEmbeddingLease(entry, http, provider, headers, placement_headers, null);
     if (lease.capabilities) |capabilities| try capabilities.validateInvocation(.embed, shape);
     return lease;
 }
@@ -6232,7 +6912,10 @@ fn discoverRemoteEmbeddingLease(entry: *const ManagedEmbeddingEntry, http: *http
     const cache = entry.capabilityCache() orelse return error.InferenceCapabilitiesUnavailable;
     var lease = try cache.getOrDiscoverLeaseWithContext(http, entry.base_url, entry.model, .embed, headers, .{
         .deadline_ns = entry.deadline_ns,
+        .retry_not_before_ns = entry.retry_not_before_ns,
         .cancellation = entry.cancellation orelse .none,
+        .refresh_in_background = entry.remote_query_workload and entry.shared_http_client == null and
+            (if (entry.provider_runtime) |runtime| cache == &runtime.remote_capability_cache else false),
     });
     // Older catalogs expose an observed identity without promising that their
     // executor can pin it. Keep those routes usable, but never stamp their
@@ -6243,29 +6926,56 @@ fn discoverRemoteEmbeddingLease(entry: *const ManagedEmbeddingEntry, http: *http
     return lease;
 }
 
+fn resolvePlannedRemoteEmbeddingLease(
+    alloc: std.mem.Allocator,
+    entry: *const ManagedEmbeddingEntry,
+    http: *httpx.Client,
+    headers: []const [2][]const u8,
+    placement_headers: []const [2][]const u8,
+    planned: remote_capabilities.CapabilityLease,
+    media_items: ?usize,
+) !remote_capabilities.CapabilityLease {
+    const scope = planned.scope_digest orelse return planned;
+    const shaped_scope = try remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, placement_headers);
+    if (std.mem.eql(u8, &scope, &shaped_scope)) return planned;
+    const base_scope = try remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, headers);
+    if (!std.mem.eql(u8, &scope, &base_scope)) return error.InferenceCapabilitiesStale;
+    if (planned.routing_token == null) return planned;
+    if (planned.media_placement_items) |limit| {
+        if (media_items) |count| if (count <= limit) return planned;
+    }
+
+    const revision = planned.descriptor_revision orelse return error.InferenceCapabilitiesStale;
+    var execution = try discoverRemoteEmbeddingLease(entry, http, placement_headers);
+    const discovered_revision = execution.descriptor_revision orelse return error.InferenceCapabilitiesStale;
+    if (execution.routing_token == null or !std.mem.eql(u8, revision.slice(), discovered_revision.slice())) {
+        // The caller records the generation it planned before dispatch.
+        return error.InferenceCapabilitiesStale;
+    }
+    if (entry.declared_inputs) |inputs| if (execution.capabilities) |*caps| applyDeclaredInputs(caps, inputs);
+    execution.scope_digest = shaped_scope;
+    execution.planning_only = planned.planning_only;
+    return execution;
+}
+
 fn acquireRemoteEmbeddingLease(
     entry: *const ManagedEmbeddingEntry,
     http: *httpx.Client,
     provider: *antfly_provider_mod.Provider,
     headers: []const [2][]const u8,
+    placement_headers: []const [2][]const u8,
+    media_items: ?usize,
 ) !remote_capabilities.CapabilityLease {
     if (entry.planned_embedding_lease) |planned| {
-        if (planned.scope_digest) |scope| {
-            const actual = try remote_capabilities.scopeDigest(provider.allocator, entry.base_url, entry.model, .embed, headers);
-            if (!std.mem.eql(u8, &scope, &actual)) return error.InferenceCapabilitiesStale;
-        }
-        // Keep the coordinator's route and descriptor through every retry.
-        // Discovering another lease here could stamp its vectors with the old
-        // generation captured before execution.
-        provider.model_revision = if (planned.capabilities) |caps| caps.model_revision else null;
-        var execution = planned;
+        var execution = try resolvePlannedRemoteEmbeddingLease(provider.allocator, entry, http, headers, placement_headers, planned, media_items);
+        provider.model_revision = if (execution.capabilities) |caps| caps.model_revision else null;
         if (execution.planning_only) execution.capabilities = null;
         provider.setFramedAttachments(if (execution.capabilities) |caps| caps.framed_attachments else false);
-        if (planned.routing_token) |token| try provider.setCapabilityToken(token.slice());
-        if (planned.descriptor_revision) |revision| try provider.setCapabilityRevision(revision.slice());
+        if (execution.routing_token) |token| try provider.setCapabilityToken(token.slice());
+        if (execution.descriptor_revision) |revision| try provider.setCapabilityRevision(revision.slice());
         return execution;
     }
-    const lease = try discoverRemoteEmbeddingLease(entry, http, headers);
+    const lease = try discoverRemoteEmbeddingLease(entry, http, placement_headers);
     provider.model_revision = if (lease.capabilities) |caps| caps.model_revision else null;
     // Providers are reused across invocations, but transport support belongs
     // to this concrete lease. Reset first so a legacy or downgraded route can
@@ -6285,6 +6995,7 @@ fn bindRemoteEmbeddingPartsLease(
     http: *httpx.Client,
     provider: *antfly_provider_mod.Provider,
     headers: []const [2][]const u8,
+    placement_headers: []const [2][]const u8,
     parts: []const template_mod.ContentPart,
     independently_addressable: bool,
 ) !remote_capabilities.CapabilityLease {
@@ -6293,6 +7004,8 @@ fn bindRemoteEmbeddingPartsLease(
         http,
         provider,
         headers,
+        placement_headers,
+        if (hasEmbeddingMedia(parts)) (if (independently_addressable) parts.len else 1) else null,
     );
     if (lease.capabilities) |capabilities| {
         const transport: inference_work.AttachmentTransport = if (capabilities.framed_attachments)
@@ -6315,9 +7028,23 @@ fn bindRemoteEmbeddingPartsLease(
 fn invalidateRemoteEmbeddingLease(
     entry: *const ManagedEmbeddingEntry,
     headers: []const [2][]const u8,
+    lease: remote_capabilities.CapabilityLease,
 ) !void {
     const cache = entry.capabilityCache() orelse return;
-    try cache.invalidate(entry.base_url, entry.model, .embed, headers);
+    const rejected: remote_capabilities.LeaseIdentity = .{
+        .routing_token = lease.routing_token,
+        .descriptor_revision = lease.descriptor_revision,
+    };
+    try cache.invalidateLease(entry.base_url, entry.model, .embed, headers, rejected);
+    if (headers.len > 0 and std.ascii.eqlIgnoreCase(headers[headers.len - 1][0], remote_capabilities.discovery_shape_header)) {
+        const base = headers[0 .. headers.len - 1];
+        try cache.invalidateLease(entry.base_url, entry.model, .embed, base, rejected);
+        if (lease.media_placement_items) |count| {
+            var placement: remote_capabilities.DiscoveryHeaders = .{};
+            const planned_headers = try placement.withShape(base, .{ .items = count, .modalities = .{ .image = true }, .output_tokens = 0 });
+            try cache.invalidateLease(entry.base_url, entry.model, .embed, planned_headers, rejected);
+        }
+    }
 }
 
 fn embedWithEntryParts(
@@ -6336,7 +7063,7 @@ fn embedWithEntryPartsForTask(
     dims: u32,
     task_type: EmbeddingTaskType,
 ) ![]f32 {
-    return withQueryEmbeddingRetry([]f32, alloc, entry, embedWithEntryPartsForTaskOnce, .{ parts, dims, task_type }, task_type);
+    return withQueryEmbeddingRetry([]f32, alloc, entry, embedWithEntryPartsForTaskOnce, .{ parts, dims, task_type }, task_type, embeddingPartsDiscoveryShape(parts, 1));
 }
 
 fn embedWithEntryPartsForTaskOnce(
@@ -6361,7 +7088,10 @@ fn embedWithEntryPartsForTaskOnce(
         defer if (fallback_http) |*client| client.deinit();
         const http = try entry.httpClient(alloc, &fallback_http);
 
+        const bearer = if (entry.api_key) |*key| try key.resolveOwned(alloc, entry.secret_store) else null;
+        defer if (bearer) |value| alloc.free(value);
         var provider = bedrock_provider.Provider.initWithCredentialCache(alloc, http, .{
+            .embedding_bearer_token = bearer,
             .region = entry.region,
             .endpoint = entry.base_url,
             .request_format = entry.bedrock_request_format,
@@ -6424,14 +7154,17 @@ fn embedWithEntryPartsForTaskOnce(
                 try provider.setAuthorizationHeader(auth_header);
             }
         }
-        var capability_header_storage: [2][2][]const u8 = undefined;
+        var capability_header_storage: [4][2][]const u8 = undefined;
         const capability_headers = remoteEmbeddingHeaders(entry, auth_header_owned, &capability_header_storage);
-        _ = try bindRemoteEmbeddingPartsLease(
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const placement_headers = try placement.withShape(capability_headers, embeddingPartsDiscoveryShape(parts, 1));
+        const lease = try bindRemoteEmbeddingPartsLease(
             alloc,
             entry,
             http,
             &provider,
             capability_headers,
+            placement_headers,
             parts,
             false,
         );
@@ -6447,7 +7180,7 @@ fn embedWithEntryPartsForTaskOnce(
         ) catch |err| switch (err) {
             error.EmptyResponse => return error.EmptyEmbeddingResponse,
             error.InferenceCapabilitiesStale => {
-                try invalidateRemoteEmbeddingLease(entry, capability_headers);
+                try invalidateRemoteEmbeddingLease(entry, placement_headers, lease);
                 return err;
             },
             else => return err,
@@ -6909,44 +7642,31 @@ fn embedPartItemsWithEntry(
     try provider.setSourceTable(entry.source_table);
     var auth_header_owned: ?[]u8 = null;
     defer if (auth_header_owned) |value| alloc.free(value);
-    var capability_header_storage: [2][2][]const u8 = undefined;
-    var capability_header_count: usize = 0;
     if (entry.api_key) |*api_key_ref| {
         if (try optionalBearerAuthHeaderOwned(@constCast(entry), alloc, api_key_ref)) |auth_header| {
             auth_header_owned = auth_header;
             try provider.setAuthorizationHeader(auth_header);
-            capability_header_storage[capability_header_count] = .{ "Authorization", auth_header };
-            capability_header_count += 1;
         }
     }
-    if (entry.source_table.len > 0) {
-        capability_header_storage[capability_header_count] = .{ "X-Antfly-Source-Table", entry.source_table };
-        capability_header_count += 1;
-    }
-    const capability_headers = capability_header_storage[0..capability_header_count];
-    const capability_cache = entry.capabilityCache() orelse return error.InferenceCapabilitiesUnavailable;
+    var capability_header_storage: [4][2][]const u8 = undefined;
+    const capability_headers = remoteEmbeddingHeaders(entry, auth_header_owned, &capability_header_storage);
+    var placement: remote_capabilities.DiscoveryHeaders = .{};
+    const placement_headers = try placement.withShape(capability_headers, embeddingPartsDiscoveryShape(items, items.len));
     const planned_capabilities = planned_lease.capabilities orelse return error.EmbeddingCapabilitiesUnavailable;
-    if (planned_lease.scope_digest) |scope| {
-        const current_scope = try remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, capability_headers);
-        if (!std.mem.eql(u8, &scope, &current_scope)) return error.InferenceCapabilitiesStale;
-        const lease = planned_lease;
+    const execution_lease = if (planned_lease.scope_digest != null) lease: {
+        const lease = try resolvePlannedRemoteEmbeddingLease(alloc, entry, http, capability_headers, placement_headers, planned_lease, if (hasEmbeddingMedia(items)) items.len else null);
         const live = lease.capabilities orelse return error.InferenceCapabilitiesStale;
         try validateDensePartItemInvocation(alloc, live, if (live.framed_attachments) .segmented_framed_binary else .base64_payload, items);
+        provider.model_revision = live.model_revision;
         provider.setFramedAttachments(live.framed_attachments);
         if (lease.routing_token) |token| try provider.setCapabilityToken(token.slice());
         if (lease.descriptor_revision) |revision| try provider.setCapabilityRevision(revision.slice());
         if (live.numeric_responses_v1 and dims != 0) provider.numeric_dense_dimensions = dims;
-    } else if (planned_capabilities.numeric_responses_v1 and dims != 0) {
-        return error.InferenceCapabilitiesStale;
-    } else _ = try bindRemoteEmbeddingPartsLease(
-        alloc,
-        entry,
-        http,
-        &provider,
-        capability_headers,
-        items,
-        true,
-    );
+        break :lease lease;
+    } else if (planned_capabilities.numeric_responses_v1 and dims != 0)
+        return error.InferenceCapabilitiesStale
+    else
+        try bindRemoteEmbeddingPartsLease(alloc, entry, http, &provider, capability_headers, placement_headers, items, true);
     const operation_deadline_ns = embeddingOperationDeadline(entry);
     try applyAntflyEmbeddingRequestControls(entry, &provider, operation_deadline_ns);
     if (provider.numeric_dense_dimensions != null) provider.setMaxResponseBytes(try numericDenseResponseLimit(items.len, dims));
@@ -6954,7 +7674,7 @@ fn embedPartItemsWithEntry(
     var result = provider.embedParts(alloc, entry.model, items) catch |err| switch (err) {
         error.EmptyResponse => return error.EmptyEmbeddingResponse,
         error.InferenceCapabilitiesStale => {
-            try capability_cache.invalidate(entry.base_url, entry.model, .embed, capability_headers);
+            try invalidateRemoteEmbeddingLease(entry, placement_headers, execution_lease);
             return err;
         },
         else => return err,
@@ -6969,7 +7689,11 @@ fn embedSparseWithEntry(
     entry: *const ManagedEmbeddingEntry,
     text: []const u8,
 ) !db_embedder.SparseEmbedding {
-    var batch = try embedSparseBatchWithEntry(alloc, entry, &.{text});
+    return embedSparseWithEntryForTask(alloc, entry, text, .retrieval_document);
+}
+
+fn embedSparseWithEntryForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, text: []const u8, task: EmbeddingTaskType) !db_embedder.SparseEmbedding {
+    var batch = try embedSparseBatchForTask(alloc, entry, &.{text}, task);
     errdefer db_embedder.freeSparseEmbeddingBatch(alloc, batch);
     if (batch.len == 0) return error.EmptyEmbeddingResponse;
 
@@ -6986,7 +7710,11 @@ fn embedSparseBatchWithEntry(
     entry: *const ManagedEmbeddingEntry,
     texts: []const []const u8,
 ) ![]db_embedder.SparseEmbedding {
-    try embeddingRequestContext(entry, .retrieval_document).request.updateDetail(
+    return embedSparseBatchForTask(alloc, entry, texts, .retrieval_document);
+}
+
+fn embedSparseBatchForTask(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, texts: []const []const u8, task: EmbeddingTaskType) ![]db_embedder.SparseEmbedding {
+    try embeddingRequestContext(entry, task).request.updateDetail(
         if (entry.provider == .antfly) .loading_model else .executing,
         0,
         1,
@@ -6997,8 +7725,9 @@ fn embedSparseBatchWithEntry(
         .antfly => {
             if (entry.antfly_provider) |local| {
                 try checkEntryDispatchDeadline(entry);
-                const context = embeddingRequestContext(entry, .retrieval_document);
+                const context = embeddingRequestContext(entry, task);
                 try context.check();
+                if ((context.model_revision != null or context.model_identity != null) and local.embed_sparse_texts_with_context == null) return error.InvalidEmbeddingIdentity;
                 const embeddings = (if (local.embed_sparse_texts_with_context) |embed_with_context|
                     AntflyProviderBoundary.call("embed_sparse_texts_with_context", local.boundary_dispatch, embed_with_context, .{ local.ptr, alloc, entry.model, texts, context })
                 else
@@ -7027,13 +7756,16 @@ fn embedSparseBatchWithEntry(
                     try provider.setAuthorizationHeader(auth_header);
                 }
             }
-            var capability_header_storage: [2][2][]const u8 = undefined;
+            var capability_header_storage: [4][2][]const u8 = undefined;
             const capability_headers = remoteEmbeddingHeaders(entry, auth_header_owned, &capability_header_storage);
-            _ = try bindRemoteEmbeddingLease(
+            var placement: remote_capabilities.DiscoveryHeaders = .{};
+            const placement_headers = try embeddingPlacementHeaders(&placement, capability_headers, texts.len, false);
+            const lease = try bindRemoteEmbeddingLease(
                 entry,
                 http,
                 &provider,
                 capability_headers,
+                placement_headers,
                 try textEmbeddingInvocationShape(texts),
             );
             const operation_deadline_ns = embeddingOperationDeadline(entry);
@@ -7041,7 +7773,7 @@ fn embedSparseBatchWithEntry(
 
             var result = provider.embedSparse(alloc, entry.model, texts) catch |err| {
                 if (err == error.InferenceCapabilitiesStale)
-                    try invalidateRemoteEmbeddingLease(entry, capability_headers);
+                    try invalidateRemoteEmbeddingLease(entry, placement_headers, lease);
                 return err;
             };
             defer result.deinit();
@@ -7103,6 +7835,25 @@ pub fn testTextOnlyManagedProvidersRejectMedia() !void {
         error.UnsupportedEmbeddingProvider,
         embedWithEntryParts(std.testing.allocator, &managed.entries[0], &parts, 3072),
     );
+}
+
+pub fn defaultConnectionEmbeddingURL(alloc: std.mem.Allocator, provider_name: []const u8, location: ?[]const u8, region: ?[]const u8) !?[]const u8 {
+    if (std.mem.eql(u8, provider_name, "openai")) return try resolveOpenAiBaseUrl(alloc, .{ .provider = .openai });
+    if (std.mem.eql(u8, provider_name, "openrouter")) return try resolveOpenRouterBaseUrl(alloc, .{ .provider = .openrouter });
+    if (std.mem.eql(u8, provider_name, "ollama")) return try resolveOllamaBaseUrl(alloc, .{ .provider = .ollama });
+    if (std.mem.eql(u8, provider_name, "cohere")) return try resolveCohereBaseUrl(alloc, .{ .provider = .cohere });
+    if (std.mem.eql(u8, provider_name, "gemini")) return try resolveGeminiBaseUrl(alloc, .{ .provider = .gemini });
+    if (std.mem.eql(u8, provider_name, "vertex")) {
+        const effective_location = try resolveVertexLocation(alloc, .{ .provider = .vertex, .location = location orelse "" });
+        defer alloc.free(effective_location);
+        return try provider_defaults.vertexRegionalV1BaseAlloc(alloc, "", effective_location);
+    }
+    if (std.mem.eql(u8, provider_name, "bedrock")) {
+        const effective_region = try resolveBedrockRegion(alloc, .{ .provider = .bedrock, .region = region orelse "" });
+        defer alloc.free(effective_region);
+        return try provider_defaults.bedrockRuntimeEndpointAlloc(alloc, "", effective_region);
+    }
+    return null;
 }
 
 fn resolveOpenAiBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config) ![]u8 {
@@ -7176,6 +7927,57 @@ fn resolveVertexLocation(alloc: std.mem.Allocator, embedder: embeddings_types.Co
 
 fn resolveVertexBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config, location: []const u8) ![]u8 {
     return try provider_defaults.vertexRegionalV1BaseAlloc(alloc, embedder.url, location);
+}
+
+fn remoteAntflyExecutionBaseUrl(
+    alloc: std.mem.Allocator,
+    embedder: embeddings_types.Config,
+    options: InitOptions,
+    stored: ?CatalogSemanticExecutionBinding,
+    route: ?httpx.EquivalentRoute,
+) ![]u8 {
+    // A catalog pin takes precedence over the worker's defaults. Choose the
+    // execution URL before deriving the credential, quota and capability keys.
+    const logical = if (stored) |binding| binding.endpoint else try resolveAntflyInferenceBaseUrl(alloc, embedder, options);
+    if (route) |r| {
+        if (std.mem.eql(u8, logical, r.logical) and sameAntflyInferenceEndpoint(r.transport, options.inference_api_url)) {
+            defer if (stored == null) alloc.free(logical);
+            return alloc.dupe(u8, r.transport);
+        }
+    }
+    return if (stored != null) alloc.dupe(u8, logical) else logical;
+}
+
+test "managed embedder selects an attested catalog endpoint before credential lookup" {
+    const a = std.testing.allocator;
+    const route = try httpx.EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1");
+    const stored = CatalogSemanticExecutionBinding{ .endpoint = @constCast(route.logical), .embedded = false, .region = "", .project_id = "" };
+    const cfg = embeddings_types.Config{ .provider = .antfly, .url = @constCast(route.logical) };
+    for ([_]?CatalogSemanticExecutionBinding{ stored, null }) |pin| {
+        const url = try remoteAntflyExecutionBaseUrl(a, cfg, .{ .inference_api_url = route.transport }, pin, route);
+        defer a.free(url);
+        try std.testing.expectEqualStrings(route.transport, url);
+        const unrelated = try remoteAntflyExecutionBaseUrl(a, cfg, .{ .inference_api_url = "https://other.test/ai/v1" }, pin, route);
+        defer a.free(unrelated);
+        try std.testing.expectEqualStrings(route.logical, unrelated);
+    }
+}
+
+test "managed embedder reopens an attested catalog endpoint with the rotated credential" {
+    // Exercise actual process configuration in an isolated test invocation.
+    const route = (try @import("../common/provider_transport_route.zig").configured()) orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const model = "embed@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const identity = try std.json.Stringify.valueAlloc(a, .{ .version = 2, .provider = "antfly", .model = model, .endpoint = route.logical, .region = "", .request_format = "", .sparse = false, .input_type = "", .truncate = "" }, .{});
+    defer a.free(identity);
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .vectors = .{ .type = "embeddings", .field = "text", .dimension = 3, .embedder = .{ .provider = "antfly", .model = model }, .semantic_producer = identity } }, .{});
+    defer a.free(catalog);
+    var reopened = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, catalog, .{ .inference_api_url = route.transport, .inference_api_key = "rotated-fixture" });
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings(route.transport, reopened.entries[0].base_url);
+    const key = (try reopened.entries[0].api_key.?.resolveOwned(a, null)).?;
+    defer a.free(key);
+    try std.testing.expectEqualStrings("rotated-fixture", key);
 }
 
 fn resolveAntflyInferenceBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config, options: InitOptions) ![]u8 {
@@ -7389,6 +8191,23 @@ pub fn testEmbeddingTaskRouting() !void {
     try std.testing.expectEqualStrings("search_document", config.document_input_type);
     try std.testing.expectEqualStrings("", config.query_instruction);
 
+    // A released inline config and its canonical replacement describe the
+    // same vector space and must reproduce the same stored identity bytes.
+    const old_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","query_input_type":"search_query","document_input_type":"search_document"}}
+    , .{});
+    defer old_index.deinit();
+    const new_index = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+        \\{"type":"embeddings","dimension":16,"field":"body","embedder":{"provider":"cohere","model":"embed-v4.0","retrieval":{"query_input_type":"search_query","document_input_type":"search_document"}}}
+    , .{});
+    defer new_index.deinit();
+    const old_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, old_index.value);
+    defer std.testing.allocator.free(old_identity);
+    const new_identity = try embeddingSemanticProducerJsonAlloc(std.testing.allocator, new_index.value);
+    defer std.testing.allocator.free(new_identity);
+    try std.testing.expect(std.mem.indexOf(u8, old_identity, "\"query_input_type\":\"search_query\"") != null);
+    try std.testing.expectEqualStrings(old_identity, new_identity);
+
     var antfly_parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
         \\{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF","retrieval":{"query_instruction":"retrieve passages"}}
     , .{});
@@ -7409,63 +8228,238 @@ fn embedBatchWithEntryForTask(
     dims: u32,
     task_type: EmbeddingTaskType,
 ) ![]const []const f32 {
-    return withQueryEmbeddingRetry([]const []const f32, alloc, entry, embedBatchWithEntryForTaskOnce, .{ texts, dims, task_type }, task_type);
+    return embedTextWindow(alloc, entry, texts, dims, task_type) catch |err| {
+        if (err != error.InferenceDiscoveryTooManyItems or texts.len <= 1 or
+            !isAntflyProvider(entry.provider) or entry.antfly_provider != null) return err;
+        return embedSmallerTextWindows(alloc, entry, texts, dims, task_type);
+    };
+}
+
+fn embedTextWindow(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, texts: []const []const u8, dims: u32, task_type: EmbeddingTaskType) ![]const []const f32 {
+    return withQueryEmbeddingRetry([]const []const f32, alloc, entry, embedBatchWithEntryForTaskOnce, .{ texts, dims, task_type }, task_type, textWindowPlacement(texts.len));
+}
+
+fn textWindowPlacement(count: usize) remote_capabilities.DiscoveryShape {
+    return .{ .items = @max(count, 1), .modalities = .{ .text = true }, .output_tokens = 0 };
+}
+
+fn sameTextWindowContract(prior: remote_capabilities.CapabilityLease, current: remote_capabilities.CapabilityLease) bool {
+    const old_caps = prior.capabilities;
+    const new_caps = current.capabilities;
+    const old_model = if (old_caps) |caps| caps.model_revision else null;
+    const new_model = if (new_caps) |caps| caps.model_revision else null;
+    if (!std.meta.eql(old_model, new_model)) return false;
+    if (old_model != null and old_caps.?.model_revision_pinning and new_caps.?.model_revision_pinning) {
+        return old_caps.?.output == new_caps.?.output and
+            old_caps.?.result_cardinality == new_caps.?.result_cardinality and
+            std.meta.eql(old_caps.?.dense_output, new_caps.?.dense_output);
+    }
+    if (prior.descriptor_revision) |expected| {
+        const actual = current.descriptor_revision orelse return false;
+        return std.mem.eql(u8, expected.slice(), actual.slice());
+    }
+    return current.descriptor_revision == null;
+}
+
+test "split text windows compare pinned output identity across placement contracts" {
+    const prior: remote_capabilities.CapabilityLease = .{
+        .descriptor_revision = try remote_capabilities.CapabilityRevision.init("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        .capabilities = .{
+            .task = .embed,
+            .input_modalities = .{ .text = true },
+            .input_granularity = .chunk,
+            .output = .embedding,
+            .model_revision = @splat(1),
+            .model_revision_pinning = true,
+            .dense_output = .{ .native_dimensions = 3, .minimum_dimensions = 3 },
+        },
+    };
+    var current = prior;
+    current.descriptor_revision = try remote_capabilities.CapabilityRevision.init("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    current.capabilities.?.numeric_responses_v1 = true;
+    try std.testing.expect(sameTextWindowContract(prior, current));
+    current.capabilities.?.dense_output.?.native_dimensions = 4;
+    try std.testing.expect(!sameTextWindowContract(prior, current));
+    current.capabilities = prior.capabilities;
+    current.capabilities.?.model_revision = @splat(2);
+    try std.testing.expect(!sameTextWindowContract(prior, current));
+    current.capabilities = prior.capabilities;
+    current.capabilities.?.model_revision_pinning = false;
+    try std.testing.expect(!sameTextWindowContract(prior, current));
+}
+
+fn embedSmallerTextWindows(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, texts: []const []const u8, dims: u32, task_type: EmbeddingTaskType) ![]const []const f32 {
+    var bounded = entry.requestOverlay(alloc);
+    defer bounded.auth_header_cache.deinit(alloc);
+    bounded.deadline_ns = embeddingOperationDeadline(entry);
+    if (task_type == .retrieval_query and entry.planned_embedding_lease == null) bounded.remote_query_workload = true;
+
+    var witness = entry.planned_embedding_lease;
+    var limit = texts.len / 2;
+    const results = try alloc.alloc([]const f32, texts.len);
+    var filled: usize = 0;
+    errdefer {
+        for (results[0..filled]) |vector| alloc.free(vector);
+        alloc.free(results);
+    }
+    var placement_refreshes: usize = 0;
+    while (filled < texts.len) {
+        const count = @min(limit, texts.len - filled);
+        bounded.planned_embedding_lease = null;
+        const placement = (prepareRemoteQueryEmbedding(alloc, &bounded, textWindowPlacement(count)) catch |err| {
+            if (err != error.InferenceDiscoveryTooManyItems or count <= 1) return err;
+            limit = count / 2;
+            continue;
+        }) orelse return error.InferenceCapabilitiesUnavailable;
+        if (witness) |prior| {
+            if (!sameTextWindowContract(prior, placement))
+                return error.InferenceCapabilitiesStale;
+        } else witness = placement;
+        bounded.planned_embedding_lease = placement;
+        const vectors = embedTextWindow(alloc, &bounded, texts[filled..][0..count], dims, task_type) catch |err| {
+            if (err != error.InferenceCapabilitiesStale or placement_refreshes >= 3) return err;
+            placement_refreshes += 1;
+            try ensureEntryDeadline(&bounded);
+            continue;
+        };
+        placement_refreshes = 0;
+        if (vectors.len != count) {
+            db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
+            return error.InvalidEmbeddingResponse;
+        }
+        @memcpy(results[filled..][0..count], vectors);
+        filled += count;
+        alloc.free(vectors);
+    }
+    return results;
+}
+
+// Request-ID sampling keeps all stages of a sampled search correlatable.
+fn logRemoteQueryEmbeddingStage(entry: *const ManagedEmbeddingEntry, stage: []const u8, started_ns: u64, attempts: usize, failure: ?anyerror) void {
+    const took_ms = (monotonicNowNs() -| started_ns) / std.time.ns_per_ms;
+    const outcome = if (failure) |err| @errorName(err) else "ok";
+    const fmt = "remote query embedding stage={s} model={s} request_id={s} took_ms={d} attempts={d} outcome={s}";
+    const args = .{ stage, entry.model, entry.request_id, took_ms, attempts, outcome };
+    if (entry.request_id.len != 0 and std.hash.Wyhash.hash(0, entry.request_id) % 128 == 0) {
+        std.log.info(fmt, args);
+    } else {
+        std.log.debug(fmt, args);
+    }
 }
 
 // A query retry budget covers inference, not scale-from-zero preparation.
 // Reuse the normal capability cache before establishing the default query clock.
-fn prepareRemoteQueryEmbedding(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry) !void {
-    if (!isAntflyProvider(entry.provider) or entry.antfly_provider != null or entry.planned_embedding_lease != null) return;
+fn prepareRemoteQueryEmbedding(alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, shape: ?remote_capabilities.DiscoveryShape) !?remote_capabilities.CapabilityLease {
+    if (!isAntflyProvider(entry.provider) or entry.antfly_provider != null or entry.planned_embedding_lease != null) return null;
     var fallback_http: ?httpx.Client = null;
     defer if (fallback_http) |*client| client.deinit();
     const http = try entry.httpClient(alloc, &fallback_http);
     var auth: ?[]u8 = null;
     defer if (auth) |value| alloc.free(value);
     if (entry.api_key) |*key| auth = try optionalBearerAuthHeaderOwned(@constCast(entry), alloc, key);
-    var storage: [2][2][]const u8 = undefined;
+    var storage: [4][2][]const u8 = undefined;
     const headers = remoteEmbeddingHeaders(entry, auth, &storage);
-    _ = try discoverRemoteEmbeddingLease(entry, http, headers);
+    var placement: remote_capabilities.DiscoveryHeaders = .{};
+    const discovery_headers = if (shape) |value|
+        try placement.withShape(headers, value)
+    else
+        headers;
+    const started = monotonicNowNs();
+    var failure: ?anyerror = null;
+    defer logRemoteQueryEmbeddingStage(entry, "discovery", started, 1, failure);
+    var lease = discoverRemoteEmbeddingLease(entry, http, discovery_headers) catch |err| {
+        failure = err;
+        return err;
+    };
+    lease.scope_digest = remote_capabilities.scopeDigest(alloc, entry.base_url, entry.model, .embed, discovery_headers) catch |err| {
+        failure = err;
+        return err;
+    };
+    return lease;
 }
 
-fn withQueryEmbeddingRetry(comptime Result: type, alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, comptime invoke: anytype, args: anytype, task_type: EmbeddingTaskType) !Result {
+fn withQueryEmbeddingRetry(comptime Result: type, alloc: std.mem.Allocator, entry: *const ManagedEmbeddingEntry, comptime invoke: anytype, args: anytype, task_type: EmbeddingTaskType, shape: ?remote_capabilities.DiscoveryShape) !Result {
     if (task_type != .retrieval_query) return @call(.auto, invoke, .{ alloc, entry } ++ args);
     // A foreground query shares inference capacity with backfill. Keep one
     // deadline across retries, and yield the executor during bounded waits.
-    var attempt: usize = 0;
-    try prepareRemoteQueryEmbedding(alloc, entry);
-    const deadline = embeddingOperationDeadline(entry);
+    const remote = isAntflyProvider(entry.provider) and entry.antfly_provider == null;
     var bounded = entry.requestOverlay(alloc);
-    bounded.deadline_ns = deadline;
     defer bounded.auth_header_cache.deinit(alloc);
-    while (true) : (attempt += 1) {
-        try ensureEntryDeadline(&bounded);
-        return @call(.auto, invoke, .{ alloc, &bounded } ++ args) catch |err| {
-            // An interactive query does not care whether the local provider
-            // never ran the request (EmbedAdmissionRefused) or a provider
-            // failed outright (EmbedTransientFailure): either retries the
-            // same way here. Only the document enrichment retry-budget
-            // accounting needs the finer-grained identity, so collapse it
-            // back once this retry gives up, keeping every caller outside
-            // this loop seeing the one query-path unavailable error it saw
-            // before that distinction existed.
-            const admission_refused = err == error.EmbedAdmissionRefused;
-            const retryable = err == error.EmbedTransientFailure or admission_refused;
-            if (!retryable or attempt >= 3) return if (admission_refused) error.EmbedTransientFailure else err;
-            try waitQueryEmbeddingRetry(&bounded, deadline);
+    // A caller-owned plan carries its original routing scope.
+    bounded.remote_query_workload = remote and (entry.remote_query_workload or entry.planned_embedding_lease == null);
+    if (try prepareRemoteQueryEmbedding(alloc, &bounded, shape)) |lease| bounded.planned_embedding_lease = lease;
+    const deadline = embeddingOperationDeadline(entry);
+    bounded.deadline_ns = deadline;
+    const started = monotonicNowNs();
+    var attempts: usize = 0;
+    var retry_after_ms: u64 = 0;
+    var upstream_retry_not_before: u64 = 0;
+    bounded.retry_after_ms = &retry_after_ms;
+    bounded.retry_not_before_ns = &upstream_retry_not_before;
+    var failure: ?anyerror = null;
+    defer {
+        if (remote) logRemoteQueryEmbeddingStage(entry, "inference", started, attempts, failure);
+        if (entry.retry_not_before_ns) |hint| hint.* = if (failure != null) upstream_retry_not_before else 0;
+    }
+    while (true) {
+        ensureEntryDeadline(&bounded) catch |err| {
+            failure = err;
+            return err;
+        };
+        attempts += 1;
+        retry_after_ms = 0;
+        upstream_retry_not_before = 0;
+        const result = @call(.auto, invoke, .{ alloc, &bounded } ++ args) catch |err| {
+            const admission_refused = err == error.EmbedAdmissionRefused or err == error.QueueFull or err == error.InferenceCapacityUnavailable;
+            if (retry_after_ms != 0)
+                upstream_retry_not_before = @max(upstream_retry_not_before, monotonicNowNs() +| (retry_after_ms *| std.time.ns_per_ms));
+            const stale = err == error.InferenceCapabilitiesStale and entry.planned_embedding_lease == null;
+            // A socket read failure underneath TLS can lose an embedding
+            // response. Recompute under the query's existing deadline.
+            const transient = err == error.EmbedTransientFailure or err == error.TlsTransportReadFailed or
+                (err == error.EmbedRateLimited and retry_after_ms != 0);
+            if ((!admission_refused and !stale and !transient) or attempts >= 4) {
+                failure = err;
+                return if (admission_refused) error.EmbedTransientFailure else err;
+            }
+            std.log.debug("query embedding retry model={s} request_id={s} attempt={d} err={s}", .{
+                entry.model, entry.request_id, attempts, @errorName(err),
+            });
+            if (stale) {
+                bounded.planned_embedding_lease = null;
+            } else {
+                const waited = waitQueryEmbeddingRetry(&bounded, deadline, attempts, retry_after_ms) catch |wait_err| {
+                    failure = wait_err;
+                    return wait_err;
+                };
+                if (!waited) {
+                    failure = err;
+                    return if (admission_refused) error.EmbedTransientFailure else err;
+                }
+            }
             continue;
         };
+        return result;
     }
 }
 
-fn waitQueryEmbeddingRetry(entry: *const ManagedEmbeddingEntry, deadline: u64) !void {
-    const wake = @min(deadline, monotonicNowNs() +| std.time.ns_per_s);
+fn waitQueryEmbeddingRetry(entry: *const ManagedEmbeddingEntry, deadline: u64, attempts: usize, retry_after_ms: u64) !bool {
+    try ensureEntryDeadline(entry);
+    const io = embeddingIo(entry);
+    var random: [2]u8 = undefined;
+    io.random(&random);
+    const backoff_ms = @as(u64, 250) << @as(u6, @intCast(@min(attempts - 1, 3)));
+    const jitter_ms = std.mem.readInt(u16, &random, .little) % (backoff_ms + 1);
+    const wait_ms = if (retry_after_ms != 0) retry_after_ms +| jitter_ms else backoff_ms + jitter_ms;
+    const wake = monotonicNowNs() +| (wait_ms *| std.time.ns_per_ms);
+    if (wake >= deadline) return false;
     while (monotonicNowNs() < wake) {
         try ensureEntryDeadline(entry);
         const remaining = wake -| monotonicNowNs();
         embeddingIo(entry).sleep(.fromNanoseconds(@intCast(@min(remaining, 50 * std.time.ns_per_ms))), .awake) catch return error.Cancelled;
     }
     try ensureEntryDeadline(entry);
-    if (monotonicNowNs() >= deadline) return error.Timeout;
+    return true;
 }
 
 fn embedBatchWithEntryForTaskOnce(
@@ -7551,13 +8545,16 @@ fn embedBatchWithEntryForTaskOnce(
                     try provider.setAuthorizationHeader(auth_header);
                 }
             }
-            var capability_header_storage: [2][2][]const u8 = undefined;
+            var capability_header_storage: [4][2][]const u8 = undefined;
             const capability_headers = remoteEmbeddingHeaders(entry, auth_header_owned, &capability_header_storage);
-            _ = try bindRemoteEmbeddingLease(
+            var placement: remote_capabilities.DiscoveryHeaders = .{};
+            const placement_headers = try embeddingPlacementHeaders(&placement, capability_headers, texts.len, false);
+            const lease = try bindRemoteEmbeddingLease(
                 entry,
                 http,
                 &provider,
                 capability_headers,
+                placement_headers,
                 try textEmbeddingInvocationShape(texts),
             );
             const operation_deadline_ns = embeddingOperationDeadline(entry);
@@ -7571,7 +8568,7 @@ fn embedBatchWithEntryForTaskOnce(
                 effectiveInstruction(entry, task_type),
             ) catch |err| {
                 if (err == error.InferenceCapabilitiesStale)
-                    try invalidateRemoteEmbeddingLease(entry, capability_headers);
+                    try invalidateRemoteEmbeddingLease(entry, placement_headers, lease);
                 return err;
             };
             errdefer result.deinit();
@@ -7647,7 +8644,9 @@ fn embedBatchWithVertex(
     var fallback_http: ?httpx.Client = null;
     defer if (fallback_http) |*client| client.deinit();
     const http = try entry.httpClient(alloc, &fallback_http);
-    const token_source = if (entry.google_credentials) |manager|
+    const bearer = if (entry.api_key) |*key| try key.resolveOwned(alloc, entry.secret_store) else null;
+    defer if (bearer) |value| alloc.free(value);
+    const token_source = if (bearer != null) null else if (entry.google_credentials) |manager|
         manager.tokenSourceWithControl(
             if (entry.credentials_path.len > 0) entry.credentials_path else null,
             vertex_provider.vertex_auth_scope,
@@ -7664,6 +8663,7 @@ fn embedBatchWithVertex(
         .location = entry.location,
         .credentials_path = if (entry.credentials_path.len > 0) entry.credentials_path else null,
         .token_source = token_source,
+        .bearer_token = bearer,
         .request_control = auth_control,
     });
     defer provider.deinit();
@@ -7833,7 +8833,10 @@ fn embedBatchWithBedrockRequest(
     var fallback_http: ?httpx.Client = null;
     defer if (fallback_http) |*client| client.deinit();
     const http = try entry.httpClient(alloc, &fallback_http);
+    const bearer = if (entry.api_key) |*key| try key.resolveOwned(alloc, entry.secret_store) else null;
+    defer if (bearer) |value| alloc.free(value);
     var provider = bedrock_provider.Provider.initWithCredentialCache(alloc, http, .{
+        .embedding_bearer_token = bearer,
         .region = entry.region,
         .endpoint = entry.base_url,
         .request_format = entry.bedrock_request_format,
@@ -7851,6 +8854,16 @@ fn embedBatchWithBedrockRequest(
     return try adoptDenseBatchResult(alloc, &result);
 }
 
+/// Keep the planned callback within a single paced provider request.
+fn openAiCompatiblePacedBatchLimit(entry: *const ManagedEmbeddingEntry) ?usize {
+    const burst = @max(@as(usize, 1), @as(usize, @intCast(entry.burst)));
+    return switch (entry.provider) {
+        .cloudflare => if (entry.requests_per_minute > 0) @min(100, burst) else 100,
+        .openai, .openrouter, .ollama => if (entry.requests_per_minute > 0) burst else null,
+        else => null,
+    };
+}
+
 fn embedBatchWithOpenAiCompatiblePacedChunks(
     alloc: std.mem.Allocator,
     entry: *const ManagedEmbeddingEntry,
@@ -7858,7 +8871,7 @@ fn embedBatchWithOpenAiCompatiblePacedChunks(
     dims: u32,
     task_type: EmbeddingTaskType,
 ) ![]const []const f32 {
-    const chunk_size = if (entry.provider == .cloudflare) @min(@as(usize, 100), if (entry.requests_per_minute > 0) @max(@as(usize, 1), @as(usize, entry.burst)) else 100) else @max(@as(usize, 1), @as(usize, @intCast(entry.burst)));
+    const chunk_size = openAiCompatiblePacedBatchLimit(entry) orelse unreachable;
     var out = std.ArrayListUnmanaged([]const f32).empty;
     errdefer {
         for (out.items) |vector| alloc.free(vector);
@@ -8325,6 +9338,8 @@ test "managed embedder owned numeric lease executes without cache residency and 
         .shared_remote_capability_cache = &cache,
     }};
     var managed = ManagedEmbedder{ .alloc = alloc, .entries = &entries };
+    var placement: remote_capabilities.DiscoveryHeaders = .{};
+    const shaped_headers = try placement.withShape(&.{.{ "X-Antfly-Inference-Workload-Type", "write-heavy" }}, .{ .items = 1, .modalities = .{ .image = true }, .output_tokens = 0 });
     const lease = inference_work.CapabilityLease{
         .capabilities = .{
             .task = .embed,
@@ -8338,7 +9353,7 @@ test "managed embedder owned numeric lease executes without cache residency and 
         },
         .routing_token = try remote_capabilities.RoutingToken.init("owned-route"),
         .descriptor_revision = try remote_capabilities.CapabilityRevision.init("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
-        .scope_digest = try remote_capabilities.scopeDigest(alloc, url, "clipclap", .embed, &.{}),
+        .scope_digest = try remote_capabilities.scopeDigest(alloc, url, "clipclap", .embed, shaped_headers),
     };
     const planned = managed.denseInterface().withPartLease(lease);
     const items = [_]template_mod.ContentPart{.{ .binary = .{
@@ -8348,9 +9363,15 @@ test "managed embedder owned numeric lease executes without cache residency and 
     const vectors = try planned.embedDensePartItems(alloc, "visual", &items, 2);
     defer db_embedder.freeDenseEmbeddingBatch(alloc, vectors);
     try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, vectors[0]);
+    var media_window = lease;
+    media_window.scope_digest = try remote_capabilities.scopeDigest(alloc, url, "clipclap", .embed, &.{.{ "X-Antfly-Inference-Workload-Type", "write-heavy" }});
+    media_window.media_placement_items = 4;
+    const page_vectors = try managed.denseInterface().withPartLease(media_window).embedDensePartItems(alloc, "visual", &items, 2);
+    defer db_embedder.freeDenseEmbeddingBatch(alloc, page_vectors);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, page_vectors[0]);
     entries[0].source_table = @constCast("rotated-scope");
     try std.testing.expectError(error.InferenceCapabilitiesStale, planned.embedDensePartItems(alloc, "visual", &items, 2));
-    try std.testing.expectEqual(@as(usize, 1), app.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), app.calls.load(.acquire));
 }
 
 test "managed embedder media planning is pure and typed results avoid JSON reservations" {
@@ -9404,7 +10425,7 @@ test "managed embedder translates external sparse embeddings config" {
     const config_json = try translateEmbeddingsIndexConfigJson(std.testing.allocator, "semantic_idx", parsed.value);
     defer std.testing.allocator.free(config_json);
 
-    try std.testing.expectEqualStrings("{\"field\":\"embedding\"}", config_json);
+    try std.testing.expectEqualStrings("{\"field\":\"embedding\",\"external\":true}", config_json);
 }
 
 test "managed embedder translates chunker config into db generator config" {
@@ -10067,11 +11088,13 @@ test "managed embedder retries query model capacity and keeps cancellation and d
     try std.testing.expectEqual(@as(usize, 2), app.calls.load(.acquire));
     var entry = managed.entries[0].requestOverlay(alloc);
     entry.deadline_ns = monotonicNowNs();
-    try std.testing.expectError(error.Timeout, waitQueryEmbeddingRetry(&entry, entry.deadline_ns.?));
+    try std.testing.expectError(error.Timeout, waitQueryEmbeddingRetry(&entry, entry.deadline_ns.?, 1, 0));
     var canceled = std.atomic.Value(bool).init(true);
     entry.deadline_ns = null;
     entry.cancellation = CancellationToken.fromAtomic(&canceled);
-    try std.testing.expectError(error.Cancelled, waitQueryEmbeddingRetry(&entry, monotonicNowNs() + std.time.ns_per_s));
+    try std.testing.expectError(error.Cancelled, waitQueryEmbeddingRetry(&entry, monotonicNowNs() + std.time.ns_per_s, 1, 0));
+    entry.cancellation = null;
+    try std.testing.expect(!try waitQueryEmbeddingRetry(&entry, monotonicNowNs() + std.time.ns_per_s, 1, 3000));
 }
 
 test "managed embedder paces repeated openai compatible requests" {
@@ -11017,7 +12040,7 @@ pub fn testLocalAdmissionOverloadNormalization() !void {
     const sparse_entry = managed.findEntry("sparse_idx").?;
     const multimodal_entry = managed.findEntry("multimodal_idx").?;
 
-    try std.testing.expectError(error.QueueFull, managed.embedQuery(std.testing.allocator, "dense_idx", "query"));
+    try std.testing.expectError(error.EmbedTransientFailure, managed.embedQuery(std.testing.allocator, "dense_idx", "query"));
     try std.testing.expectError(error.QueueFull, embedSparseWithEntry(std.testing.allocator, sparse_entry, "query"));
     try std.testing.expectError(error.QueueFull, embedWithEntryParts(std.testing.allocator, multimodal_entry, &media_parts, 3));
 
@@ -11766,6 +12789,24 @@ pub fn testSparseCacheRevision() !void {
         fn sparse(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const []const u8) anyerror![]db_embedder.SparseEmbedding {
             return a.alloc(db_embedder.SparseEmbedding, 0);
         }
+        fn controlledSparse(ptr: *anyopaque, a: std.mem.Allocator, _: []const u8, texts: []const []const u8, context: EmbeddingRequestContext) ![]db_embedder.SparseEmbedding {
+            try context.check();
+            try std.testing.expectEqual(@as(?[32]u8, @as([32]u8, @splat(7))), context.model_revision);
+            try std.testing.expectEqual(@as(usize, 1), texts.len);
+            const calls: *u8 = @ptrCast(@alignCast(ptr));
+            calls.* += 1;
+            const out = try a.alloc(db_embedder.SparseEmbedding, 1);
+            errdefer a.free(out);
+            const indices = try a.dupe(u32, &.{7});
+            errdefer a.free(indices);
+            out[0] = .{ .indices = indices, .values = try a.dupe(f32, &.{7}) };
+            return out;
+        }
+        fn controlledCapabilities(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, task: inference_work.Task, context: RequestContext) !inference_work.InferenceCapabilities {
+            try context.check();
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), context.deadline_ns);
+            return capabilities(ptr, a, name, task);
+        }
         fn capabilities(_: *anyopaque, _: std.mem.Allocator, _: []const u8, task: inference_work.Task) anyerror!inference_work.InferenceCapabilities {
             return .{ .task = task, .input_modalities = .{ .text = true }, .accepted_mime_types = .{ .text_plain = true }, .input_granularity = .item, .output = .embedding, .model_revision = @as([32]u8, @splat(7)) };
         }
@@ -11775,6 +12816,11 @@ pub fn testSparseCacheRevision() !void {
     defer managed.deinit();
     const dense_port = managed.denseInterface();
     const initial = (try dense_port.cache_revision_fn.?(dense_port.ptr, std.testing.allocator, "semantic_idx")).?;
+    const derive = dense_port.cache_revision_from_model_fn.?;
+    // Deriving the identity requires no provider capability callback.
+    managed.entries[0].antfly_provider.?.model_capabilities = null;
+    try std.testing.expectEqual(initial, (try derive(dense_port.ptr, std.testing.allocator, "semantic_idx", @splat(7))).?);
+    managed.entries[0].antfly_provider.?.model_capabilities = Local.capabilities;
     inline for (.{ "truncate", "query_instruction", "input_type", "document_input_type", "model_identity" }) |field| {
         @field(managed.entries[0], field) = try std.testing.allocator.dupe(u8, "different-setting");
         const changed = (try dense_port.cache_revision_fn.?(dense_port.ptr, std.testing.allocator, "semantic_idx")).?;
@@ -11791,7 +12837,7 @@ pub fn testSparseCacheRevision() !void {
     managed.entries[0].api_key = .{ .literal = @constCast("tenant-a") };
     const tenant_a = (try dense_port.cache_revision_fn.?(dense_port.ptr, std.testing.allocator, "semantic_idx")).?;
     managed.entries[0].api_key = .{ .literal = @constCast("tenant-b") };
-    const tenant_b = (try dense_port.cache_revision_fn.?(dense_port.ptr, std.testing.allocator, "semantic_idx")).?;
+    const tenant_b = (try derive(dense_port.ptr, std.testing.allocator, "semantic_idx", @splat(7))).?;
     try std.testing.expect(!std.mem.eql(u8, &tenant_a, &tenant_b));
     managed.entries[0].api_key = original_api_key;
     managed.entries[0].sparse = true;
@@ -11800,6 +12846,17 @@ pub fn testSparseCacheRevision() !void {
     try std.testing.expectEqual(@as([32]u8, @splat(7)), revision);
     const dense = managed.denseInterface();
     try std.testing.expect((try dense.cache_revision_fn.?(dense.ptr, std.testing.allocator, "semantic_idx")) == null);
+    const control: RequestContext = .{ .io = std.testing.io, .deadline_ns = std.math.maxInt(u64) };
+    managed.entries[0].antfly_provider.?.model_capabilities_with_context = Local.controlledCapabilities;
+    const controlled_sparse = managed.sparseInterface().withRequestContext(control);
+    try std.testing.expectEqual(@as(?[32]u8, @as([32]u8, @splat(7))), try controlled_sparse.captureRevision(std.testing.allocator, "semantic_idx"));
+    managed.entries[0].antfly_provider.?.embed_sparse_texts_with_context = Local.controlledSparse;
+    const generation = try controlled_sparse.captureGeneration(std.testing.allocator, "semantic_idx");
+    const vectors = try controlled_sparse.withGeneration(generation).embedSparseBatch(std.testing.allocator, "semantic_idx", &.{ "first", "second" });
+    defer db_embedder.freeSparseEmbeddingBatch(std.testing.allocator, vectors);
+    try std.testing.expectEqual(@as(u8, 2), context);
+    managed.entries[0].antfly_provider.?.model_capabilities_with_context = null;
+    try std.testing.expectError(error.UncancellableInferenceProvider, controlled_sparse.captureRevision(std.testing.allocator, "semantic_idx"));
 }
 
 test "managed embedder endpoint access denial survives HTTP probing and runtime transport" {
@@ -11951,7 +13008,7 @@ test "managed embedder Cloudflare configuration survives every allocation failur
 
 test "managed embedder Cloudflare index declarations retain fixed dimensions" {
     for ([_]bool{ true, false }) |alias| {
-        const config = indexes_openapi.EmbeddingsIndexConfig{ .embedder = .{ .cloudflare_embedder_config = .{
+        const config = EmbeddingRecipe{ .embedder = .{ .cloudflare_embedder_config = .{
             .provider = "cloudflare",
             .account_id = "account",
             .model = "@cf/baai/bge-base-en-v1.5",
@@ -12141,6 +13198,213 @@ test "Google canonical Vertex artifact identities retain their pinned execution 
     }
 }
 
+test "managed embedder retries TLS transport reads within the query budget" {
+    const Probe = struct {
+        calls: usize = 0,
+        failure: anyerror,
+
+        fn embed(_: std.mem.Allocator, _: *const ManagedEmbeddingEntry, probe: *@This()) !usize {
+            probe.calls += 1;
+            if (probe.calls == 1) return probe.failure;
+            return probe.calls;
+        }
+    };
+    const a = std.testing.allocator;
+    const entry: ManagedEmbeddingEntry = .{
+        .alloc = a,
+        .index_name = @constCast("semantic"),
+        .provider = .openai,
+        .model = @constCast("remote"),
+        .base_url = @constCast("https://example.invalid"),
+        .dimensions = 3,
+        .io = std.testing.io,
+        .deadline_ns = monotonicNowNs() + 5 * std.time.ns_per_s,
+    };
+    var transport = Probe{ .failure = error.TlsTransportReadFailed };
+    const attempts = try withQueryEmbeddingRetry(usize, a, &entry, Probe.embed, .{&transport}, .retrieval_query, null);
+    try std.testing.expectEqual(@as(usize, 2), attempts);
+
+    var invalid_record = Probe{ .failure = error.TlsBadRecordMac };
+    try std.testing.expectError(error.TlsBadRecordMac, withQueryEmbeddingRetry(usize, a, &entry, Probe.embed, .{&invalid_record}, .retrieval_query, null));
+    try std.testing.expectEqual(@as(usize, 1), invalid_record.calls);
+}
+
+test "managed embedder capability refresh serves stale while one passive refresh runs" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = httpx.TestServer.start(a, io, &.{
+        .{ .method = .GET, .path = "/ai/v1/models", .max_uses = 1, .respond = .{
+            .body = "{\"embedders\":{\"remote\":{\"inputs\":[\"text\"]}}}",
+        } },
+        .{ .method = .GET, .path = "/ai/v1/models", .max_uses = 1, .respond = .{
+            .status = 503,
+            .headers = &.{.{ .name = remote_capabilities.model_activation_header, .value = "supported" }},
+        } },
+    }) catch |err| switch (err) {
+        error.Unexpected => return error.SkipZigTest,
+        else => return err,
+    };
+    defer server.deinit();
+    var http = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false, .retry_policy = .{ .max_retries = 0 } });
+    defer http.deinit();
+    var cache = remote_capabilities.Cache.init(a, io);
+    defer cache.deinit();
+
+    const Prime = struct {
+        fn run(c: *remote_capabilities.Cache, h: *httpx.Client, url: []const u8) !void {
+            const lease = try c.getOrDiscoverLease(h, url, "remote", .embed, &.{});
+            try std.testing.expect(lease.capabilities != null);
+        }
+    };
+    var prime = try io.concurrent(Prime.run, .{ &cache, &http, server.baseUrl() });
+    try server.handleOne();
+    try prime.await(io);
+    var entries = cache.entries.iterator();
+    entries.next().?.value_ptr.expires_at_ns = 0;
+
+    const context: remote_capabilities.WaitContext = .{ .refresh_in_background = true };
+    for (0..3) |_| {
+        const lease = try cache.getOrDiscoverLeaseWithContext(&http, server.baseUrl(), "remote", .embed, &.{}, context);
+        try std.testing.expect(lease.capabilities.?.input_modalities.text);
+    }
+    try server.handleOne();
+    try cache.refreshes.await(io);
+    entries = cache.entries.iterator();
+    try std.testing.expect(entries.next().?.value_ptr.refresh_not_before_ns > monotonicNowNs());
+}
+
+test "managed embedder stops document publication on discovery failure" {
+    const a = std.testing.allocator;
+    const Service = struct {
+        attempts: std.atomic.Value(usize) = .init(0),
+
+        fn execute(raw: *anyopaque, _: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(http_common.Method.GET, request.method);
+            try std.testing.expectEqualStrings("write-heavy", request.header("X-Antfly-Inference-Workload-Type") orelse "");
+            _ = self.attempts.fetchAdd(1, .monotonic);
+            return .{ .status = 502 };
+        }
+    };
+    var service = Service{};
+    var listener = std_http_listener.StdHttpListener.init(a, .{}, .{ .ptr = &service, .vtable = &.{ .execute = Service.execute } });
+    defer listener.deinit();
+    try listener.start();
+    const url = try listener.baseUri(a);
+    defer a.free(url);
+    var managed = try ManagedEmbedder.initFromIndexesJsonWithOptions(
+        a,
+        "{\"semantic\":{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"remote\"}}}",
+        .{ .io = std.testing.io, .inference_api_url = url },
+    );
+    defer managed.deinit();
+    try std.testing.expectError(error.InferenceCapacityUnavailable, managed.denseInterface().captureTextGeneration(a, "semantic"));
+    try std.testing.expect(service.attempts.load(.monotonic) > 0);
+}
+
+test "managed embedder reuses query discovery across requests and retries hosted capacity" {
+    const a = std.testing.allocator;
+    const Service = struct {
+        discoveries: std.atomic.Value(u32) = .init(0),
+        embeds: std.atomic.Value(u32) = .init(0),
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const request_id = request.header(remote_capabilities.parent_request_id_header) orelse return error.MissingRequestID;
+            const document = std.mem.eql(u8, "document", request_id);
+            try std.testing.expectEqualStrings(if (document) "write-heavy" else "read-heavy", request.header("X-Antfly-Inference-Workload-Type") orelse "");
+            if (request.method == .GET) {
+                try std.testing.expectEqualStrings(if (document) "document" else "first", request_id);
+                try std.testing.expect(std.mem.endsWith(u8, request.uri, "/models?model=remote&task=embed&operation=embed"));
+                _ = self.discoveries.fetchAdd(1, .monotonic);
+                return .{ .status = 200, .body = try alloc.dupe(u8, "{\"embedders\":{\"remote\":{\"inputs\":[\"text\"]}}}") };
+            }
+
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/embed"));
+            try std.testing.expect(std.mem.indexOf(u8, request.body, if (document) "RETRIEVAL_DOCUMENT" else "RETRIEVAL_QUERY") != null);
+            const attempt = self.embeds.fetchAdd(1, .monotonic);
+            try std.testing.expectEqualStrings(if (document) "document" else if (attempt < 2) "first" else "second", request_id);
+            if (attempt == 0) return .{ .status = 503, .body = try alloc.dupe(u8, "{\"reason\":\"inference_capacity\",\"retryable\":true}") };
+            return .{ .status = 200, .body = try alloc.dupe(u8, "{\"model\":\"remote\",\"data\":[{\"embedding\":[1,0,0]}]}") };
+        }
+    };
+
+    var service = Service{};
+    var listener = std_http_listener.StdHttpListener.init(a, .{}, .{ .ptr = &service, .vtable = &.{ .execute = Service.execute } });
+    defer listener.deinit();
+    try listener.start();
+    const address = try listener.baseUri(a);
+    defer a.free(address);
+    const url = try std.fmt.allocPrint(a, "{s}/ai/v1", .{address});
+    defer a.free(url);
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    var runtime = ProviderRuntime.init(a, threaded.io());
+    defer runtime.deinit();
+
+    const indexes = "{\"semantic\":{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"remote\"}}}";
+    for ([_][]const u8{ "first", "second", "document" }) |request_id| {
+        var managed = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
+            .io = threaded.io(),
+            .inference_api_url = url,
+            .provider_runtime = &runtime,
+            .remote_capability_cache = &runtime.remote_capability_cache,
+            .request_id = request_id,
+        });
+        defer managed.deinit();
+        const entry = managed.findQueryEntry("semantic").?;
+        const vector = if (std.mem.eql(u8, request_id, "document"))
+            try embedWithEntryForTask(a, entry, request_id, entry.dimensions, .retrieval_document)
+        else
+            try managed.embedQuery(a, "semantic", request_id);
+        defer a.free(vector);
+        try std.testing.expectEqualSlices(f32, &.{ 1, 0, 0 }, vector);
+    }
+    try std.testing.expectEqual(@as(u32, 2), service.discoveries.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 4), service.embeds.load(.monotonic));
+}
+
+test "managed embedder query cache keys follow the pinned remote generation and routing scope" {
+    const a = std.testing.allocator;
+    var managed = try ManagedEmbedder.initFromIndexesJsonWithOptions(
+        a,
+        "{\"semantic\":{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"mutable-alias\"}}}",
+        .{ .inference_api_url = "https://inference.example" },
+    );
+    defer managed.deinit();
+    var prepared: ManagedEmbedder.PreparedQueryEmbedding = .{ .entry = managed.findQueryEntry("semantic").?.requestOverlay(a) };
+    defer prepared.deinit(a);
+    prepared.entry.remote_query_workload = true;
+    try std.testing.expectError(error.QueryEmbeddingNotCacheable, prepared.cacheKey(.principal, "alice", "same text"));
+    prepared.entry.planned_embedding_lease = .{
+        .scope_digest = @splat(1),
+        .capabilities = .{
+            .task = .embed,
+            .input_modalities = .{ .text = true },
+            .input_granularity = .chunk,
+            .output = .embedding,
+            .model_revision = @splat(2),
+            .model_revision_pinning = true,
+        },
+    };
+    const original = try prepared.cacheKey(.principal, "alice", "same text");
+    prepared.entry.request_id = "different request";
+    try std.testing.expectEqual(original, try prepared.cacheKey(.principal, "alice", "same text"));
+    prepared.entry.planned_embedding_lease.?.capabilities.?.model_revision = @splat(3);
+    const updated = try prepared.cacheKey(.principal, "alice", "same text");
+    try std.testing.expect(!std.mem.eql(u8, &original, &updated));
+    prepared.entry.planned_embedding_lease.?.scope_digest = @splat(4);
+    const rerouted = try prepared.cacheKey(.principal, "alice", "same text");
+    try std.testing.expect(!std.mem.eql(u8, &updated, &rerouted));
+    prepared.entry.planned_embedding_lease.?.capabilities.?.model_revision = null;
+    prepared.entry.planned_embedding_lease.?.capabilities.?.model_revision_pinning = false;
+    const alias = try prepared.cacheKey(.principal, "alice", "same text");
+    try std.testing.expect(!std.mem.eql(u8, &rerouted, &alias));
+    try std.testing.expectEqual(alias, try prepared.cacheKey(.principal, "alice", "same text"));
+}
+
 test "managed embedder cold activation precedes default probe and query inference budgets" {
     const a = std.testing.allocator;
     var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -12319,6 +13583,18 @@ test "managed embedder text batch limits follow provider model and format contra
     }
 }
 
+test "managed embedder planned text dispatch respects paced provider request size" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"semantic":{"type":"embeddings","field":"body","dimension":3,"embedder":{"provider":"openai","model":"embed-v1","url":"https://example.invalid/v1","requests_per_minute":60,"burst":2}}}
+    ;
+    var managed = try ManagedEmbedder.initFromIndexesJson(alloc, json);
+    defer managed.deinit();
+    const dense = managed.denseInterface();
+    const generation = try dense.captureTextGeneration(alloc, "semantic");
+    try std.testing.expectEqual(@as(usize, 2), try dense.withTextGeneration(generation).partBatchLimit("semantic", 3, 10));
+}
+
 test "managed embedder Ollama text batches preserve full HTTP arrays and result order" {
     const a = std.testing.allocator;
     const App = struct {
@@ -12379,6 +13655,10 @@ test "managed embedder grouped queries preserve ordered parts task and single ou
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{ .task = .embed, .input_modalities = .{ .text = true, .image = true }, .accepted_mime_types = .{ .text_plain = true, .image_png = true }, .input_granularity = .page, .output = .embedding, .batch = .{ .mode = .serial_compatibility, .max_items = 1 }, .model_revision = @as([32]u8, @splat(self.revision)) };
         }
+        fn controlledCapabilities(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, task: inference_work.Task, context: RequestContext) !inference_work.InferenceCapabilities {
+            try context.check();
+            return capabilities(ptr, alloc, model, task);
+        }
         fn texts(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
             return error.UnexpectedTextCall;
         }
@@ -12424,7 +13704,7 @@ test "managed embedder grouped queries preserve ordered parts task and single ou
     };
     const a = std.testing.allocator;
     var p = P{};
-    var entries = [_]ManagedEmbeddingEntry{.{ .alloc = a, .index_name = @constCast("visual"), .provider = .antfly, .model = @constCast("model"), .base_url = @constCast("antfly:embedded"), .dimensions = 2, .io = std.testing.io, .declared_inputs = .{ .text = true, .image = true }, .antfly_provider = .{ .ptr = &p, .owns_invocation_admission = true, .embed_dense_texts = P.texts, .embed_sparse_texts = P.sparse, .embed_dense_parts = P.items, .embed_dense_parts_with_context = P.itemWithContext, .embed_dense_group_with_context = P.group, .model_capabilities = P.capabilities } }};
+    var entries = [_]ManagedEmbeddingEntry{.{ .alloc = a, .index_name = @constCast("visual"), .provider = .antfly, .model = @constCast("model"), .base_url = @constCast("antfly:embedded"), .dimensions = 2, .io = std.testing.io, .declared_inputs = .{ .text = true, .image = true }, .antfly_provider = .{ .ptr = &p, .owns_invocation_admission = true, .embed_dense_texts = P.texts, .embed_sparse_texts = P.sparse, .embed_dense_parts = P.items, .embed_dense_parts_with_context = P.itemWithContext, .embed_dense_group_with_context = P.group, .model_capabilities = P.capabilities, .model_capabilities_with_context = P.controlledCapabilities } }};
     var managed = ManagedEmbedder{ .alloc = a, .entries = &entries };
     const vector = try managed.embedQueryWithTemplate(a, "visual", "data:image/png;base64,AA==", "astronaut {{media url=this}}");
     defer a.free(vector);
@@ -12553,6 +13833,10 @@ test "managed embedder legacy parts reject revision bound groups and independent
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{ .task = .embed, .input_modalities = .{ .text = true, .image = true }, .accepted_mime_types = .{ .text_plain = true, .image_png = true }, .input_granularity = .page, .output = .embedding, .batch = .{ .mode = .serial_compatibility, .max_items = 1 }, .model_revision = @as([32]u8, @splat(self.revision)) };
         }
+        fn controlledCapabilities(ptr: *anyopaque, alloc: std.mem.Allocator, model: []const u8, task: inference_work.Task, context: RequestContext) !inference_work.InferenceCapabilities {
+            try context.check();
+            return capabilities(ptr, alloc, model, task);
+        }
         fn texts(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
             return error.TestUnexpectedResult;
         }
@@ -12567,7 +13851,7 @@ test "managed embedder legacy parts reject revision bound groups and independent
     };
     const a = std.testing.allocator;
     var local = Local{};
-    var entries = [_]ManagedEmbeddingEntry{.{ .alloc = a, .index_name = @constCast("visual"), .provider = .antfly, .model = @constCast("model"), .base_url = @constCast("antfly:embedded"), .dimensions = 2, .io = std.testing.io, .declared_inputs = .{ .text = true, .image = true }, .antfly_provider = .{ .ptr = &local, .owns_invocation_admission = true, .embed_dense_texts = Local.texts, .embed_sparse_texts = Local.sparse, .embed_dense_parts = Local.parts, .model_capabilities = Local.capabilities } }};
+    var entries = [_]ManagedEmbeddingEntry{.{ .alloc = a, .index_name = @constCast("visual"), .provider = .antfly, .model = @constCast("model"), .base_url = @constCast("antfly:embedded"), .dimensions = 2, .io = std.testing.io, .declared_inputs = .{ .text = true, .image = true }, .antfly_provider = .{ .ptr = &local, .owns_invocation_admission = true, .embed_dense_texts = Local.texts, .embed_sparse_texts = Local.sparse, .embed_dense_parts = Local.parts, .model_capabilities = Local.capabilities, .model_capabilities_with_context = Local.controlledCapabilities } }};
     var managed = ManagedEmbedder{ .alloc = a, .entries = &entries };
     const dense = managed.denseInterface();
     const context = RequestContext{ .io = std.testing.io, .deadline_ns = null };
@@ -12684,11 +13968,56 @@ test "managed embedder HTTP revision pins fence text grouped framed and numeric 
     try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, legacy_rows[0]);
     // Once an upgraded endpoint advertises execution pinning, discovery must
     // retain its revision and propagate it automatically through real calls.
-    try invalidateRemoteEmbeddingLease(&entries[0], &.{});
+    try cache.invalidate(entries[0].base_url, entries[0].model, .embed, &.{.{ "X-Antfly-Inference-Workload-Type", "write-heavy" }});
     app.mode.store(4, .release);
     const upgraded = try managed.denseInterface().captureTextGeneration(a, "visual");
     try std.testing.expectEqual(@as([32]u8, @splat(0x11)), upgraded.revision.?);
     const upgraded_rows = try managed.denseInterface().withTextGeneration(upgraded).embedDenseBatch(a, "visual", &.{"upgraded"}, 2);
     defer db_embedder.freeDenseEmbeddingBatch(a, upgraded_rows);
     try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.75 }, upgraded_rows[0]);
+}
+
+test "offline lake build configuration validates algorithms metrics and corpus allowances" {
+    const a = std.testing.allocator;
+    const valid = [_][]const u8{
+        \\{"type":"embeddings","external":true,"dimension":8}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"lloyd","distance_metric":"cosine","lake_bulk_build_max_input_bytes":4294967296}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"emeans"}
+        ,
+    };
+    for (valid) |raw| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        const normalized = try translateEmbeddingsIndexConfigJsonWithOptions(a, "dense", parsed.value, .{});
+        defer a.free(normalized);
+        var result = try std.json.parseFromSlice(std.json.Value, a, normalized, .{});
+        defer result.deinit();
+        try std.testing.expectEqual(@as(i64, 8), result.value.object.get("dims").?.integer);
+    }
+    const invalid = [_][]const u8{
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"emeans","distance_metric":"cosine"}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"lloyd","sparse":true}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build_max_input_bytes":4294967296}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"lloyd","lake_bulk_build_max_input_bytes":0}
+        ,
+        \\{"type":"embeddings","external":true,"dimension":8,"lake_bulk_build":"lloyd","lake_bulk_build_max_input_bytes":"large"}
+        ,
+    };
+    for (invalid) |raw| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        if (translateEmbeddingsIndexConfigJsonWithOptions(a, "dense", parsed.value, .{})) |normalized| {
+            a.free(normalized);
+            return error.TestExpectedError;
+        } else |_| {}
+    }
+}
+
+test "managed embedder commit requirements sparse discovery carries caller context" {
+    try testSparseCacheRevision();
 }

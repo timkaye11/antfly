@@ -49,6 +49,11 @@ pub const ManagedReadRuntimeConfig = struct {
     reranker_runtime: ?*reranking_runtime.Runtime = null,
     remote_content: ?*const scraping.RemoteContentConfig = null,
     remote_capability_cache: ?*remote_capabilities.Cache = null,
+    /// Reads published graph metric scores for a window of hits, for a
+    /// graph metric blend placed after another rerank stage.
+    graph_metric_scores: ?GraphMetricScoreReader = null,
+    /// Aggregates a relation's members (`aggregations.<name>.from`).
+    relation_aggregations: ?RelationAggregationReader = null,
     source_table: []const u8 = "",
 
     pub fn forTable(self: ManagedReadRuntimeConfig, table_name: []const u8) ManagedReadRuntimeConfig {
@@ -58,6 +63,25 @@ pub const ManagedReadRuntimeConfig = struct {
     }
 };
 
+pub const GraphMetricScoreReader = struct {
+    ctx: *anyopaque,
+    /// Returns one score per id, null when the node has none; also the
+    /// published generation the scores came from.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8) anyerror!GraphMetricScores,
+};
+
+pub const RelationAggregationReader = struct {
+    ctx: *anyopaque,
+    /// Runs `aggregations_json` over the documents `ids` names.
+    read: *const fn (ctx: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult, ids: []const []const u8, aggregations_json: []const u8) anyerror![]db_mod.aggregations.SearchAggregationResult,
+};
+
+pub const GraphMetricScores = struct {
+    scores: []?f64,
+    published_generation: u64 = 0,
+    status: ?db_mod.types.GraphMetricStatus = null,
+};
+
 pub fn applyQueryPostProcessing(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
@@ -65,18 +89,293 @@ pub fn applyQueryPostProcessing(
     meta: *query_api.QueryResponseMeta,
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !void {
-    if (req.evaluation_limit > 0) {
-        try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
-        return;
+    try applyHitPostProcessing(alloc, req, result, meta, runtime_cfg);
+    try applyGraphPostProcessing(alloc, req, result, meta, runtime_cfg);
+}
+
+/// Finalize the retrieval page before graph result references consume it.
+/// Graph-scoped evaluation depends on traversal output and runs separately.
+pub fn applyHitPostProcessing(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    // The rerank stages in the request's order; a graph metric blend that
+    // comes first already ran inside retrieval, unless retrieval fused
+    // globally and left it to the coordinator.
+    var stage_buf: [3]db_mod.types.RerankStage = undefined;
+    var hit_req = req;
+    if (req.evaluation_graph) hit_req.evaluation_limit = 0;
+    var stages = req.rerank_order.present(hit_req, &stage_buf);
+    var window_buf: [3]u32 = undefined;
+    var windows = req.rerank_order.windows(hit_req, &window_buf);
+    const graph_applied = stages.len > 0 and stages[0] == .graph_metric and req.rerank_order.graphMetricInRetrieval(hit_req);
+    if (graph_applied) {
+        stages = stages[1..];
+        windows = windows[1..];
     }
-    if ((req.reranker == null and req.pruner == null) or result.hits.len == 0) return;
-    const candidate_count = if (req.reranker != null)
-        try applyReranker(alloc, req, result, meta, runtime_cfg)
-    else
-        result.hits.len;
-    const pruned_count = pruneSearchHitPrefix(req, result.hits[0..candidate_count]).len;
-    const output_limit = if (req.reranker) |reranker| rerankerOutputLimit(req.limit, reranker.top_n) else req.limit;
-    try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, output_limit);
+    // Relations aggregations read: the fused window as retrieval returned it,
+    // and the candidates `post_filter` and paging narrow.
+    const relations = req.relation_aggregation_sources;
+    if (relations.fused) try result.recordRelationMembers("$fused_results", result.hits);
+    const keeps_window = req.relationAggregationsNeedWindow();
+    if (stages.len == 0 and !keeps_window and (req.pruner == null or result.hits.len == 0)) return;
+    const query_eval = @import("antfly_local_sources").functions_query_eval;
+    // Hits after the last model stage that it did not score stay unpruned.
+    var candidate_count = result.hits.len;
+    for (stages, 0..) |stage, position| {
+        const last = position + 1 == stages.len;
+        // A later stage reranks only the top of its predecessor's output.
+        if (position > 0 or graph_applied) try narrowToStageWindow(alloc, result, windows[position]);
+        switch (stage) {
+            .model => if (result.hits.len > 0) {
+                candidate_count = try applyReranker(alloc, withModelWindow(req, windows[position]), result, meta, runtime_cfg);
+            },
+            .graph_metric => if (result.hits.len > 0) {
+                try applyGraphMetricStage(alloc, req, result, runtime_cfg);
+                candidate_count = result.hits.len;
+            },
+            .evaluate => {
+                if (relations.candidates) try result.recordRelationMembers("$candidates", result.hits);
+                if (last) {
+                    // Evaluation pages its own output and reports the window.
+                    try query_eval.apply(alloc, req, result, meta, runtime_cfg);
+                    return;
+                }
+                var window = req;
+                window.offset = 0;
+                window.limit = @intCast(@min(result.hits.len, std.math.maxInt(u32)));
+                return query_eval.applyWithFinalizer(alloc, window, result, meta, runtime_cfg, RemainingHitStages{
+                    .alloc = alloc,
+                    .req = req,
+                    .meta = meta,
+                    .config = runtime_cfg,
+                    .stages = stages[position + 1 ..],
+                    .windows = windows[position + 1 ..],
+                });
+            },
+        }
+    }
+    if (relations.candidates) try result.recordRelationMembers("$candidates", result.hits);
+    const pruned_count = pruneSearchHitPrefix(req, result.hits[0..@min(candidate_count, result.hits.len)]).len;
+    try pageSearchHitsAfterScoreTransforms(alloc, result, pruned_count, req.offset, req.limit);
+}
+
+const RemainingHitStages = struct {
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    meta: *query_api.QueryResponseMeta,
+    config: ManagedReadRuntimeConfig,
+    stages: []const db_mod.types.RerankStage,
+    windows: []const u32,
+
+    pub fn apply(self: @This(), result: *db_mod.types.SearchResult) !void {
+        var count = result.hits.len;
+        for (self.stages, self.windows) |stage, window| {
+            if (result.hits.len == 0) break;
+            try narrowToStageWindow(self.alloc, result, window);
+            count = @min(count, result.hits.len);
+            switch (stage) {
+                .model => count = try applyReranker(self.alloc, withModelWindow(self.req, window), result, self.meta, self.config),
+                .graph_metric => {
+                    try applyGraphMetricStage(self.alloc, self.req, result, self.config);
+                    count = result.hits.len;
+                },
+                .evaluate => unreachable,
+            }
+        }
+        const kept = pruneSearchHitPrefix(self.req, result.hits[0..count]).len;
+        try pageSearchHitsAfterScoreTransforms(self.alloc, result, kept, self.req.offset, self.req.limit);
+    }
+};
+
+/// A model stage without its own `candidate_count` reranks its whole window.
+fn withModelWindow(req: db_mod.types.SearchRequest, window: u32) db_mod.types.SearchRequest {
+    var staged = req;
+    if (staged.reranker) |*cfg| {
+        if (cfg.candidate_count == null) cfg.candidate_count = @intCast(window);
+    }
+    return staged;
+}
+
+/// Drops the hits past a stage's window; earlier stages ordered them.
+fn narrowToStageWindow(alloc: std.mem.Allocator, result: *db_mod.types.SearchResult, window: u32) !void {
+    if (result.hits.len <= window) return;
+    try pageSearchHitsAfterScoreTransforms(alloc, result, window, 0, window);
+}
+
+/// The graph metric blend at the coordinator: published metric scores for
+/// the current window, blended exactly as retrieval blends them, reordered
+/// without cutting the page (later stages and paging do that).
+fn applyGraphMetricStage(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    const rerank = req.graph_metric_rerank orelse return;
+    const reader = runtime_cfg.graph_metric_scores orelse return error.UnsupportedQueryRequest;
+    const ids = try alloc.alloc([]const u8, result.hits.len);
+    defer alloc.free(ids);
+    for (result.hits, ids) |hit, *id| id.* = hit.id;
+    var read = try reader.read(reader.ctx, result.alloc, runtime_cfg.source_table, req, result, ids);
+    defer result.alloc.free(read.scores);
+    errdefer if (read.status) |*status| status.deinit(result.alloc);
+    const blend = db_mod.graph_metric_rerank;
+    const selected = try blend.selectPageAlloc(alloc, result.hits, read.scores, .{
+        .base_weight = rerank.base_weight,
+        .metric_weight = rerank.weight,
+        .missing_score = rerank.missing_score,
+    }, 0, @intCast(result.hits.len));
+    defer alloc.free(selected);
+    const reordered = try result.alloc.alloc(db_mod.types.SearchHit, selected.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (reordered[0..initialized]) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
+        result.alloc.free(reordered);
+    }
+    for (selected, reordered) |selection, *out| {
+        var hit = result.hits[selection.original_index];
+        const index_name = try result.alloc.dupe(u8, rerank.index_name);
+        errdefer result.alloc.free(index_name);
+        const metric_name = try result.alloc.dupe(u8, rerank.metric_name);
+        hit.score_details = .{
+            .index_name = index_name,
+            .metric_name = metric_name,
+            .base_score = selection.base_score,
+            .base_weight = rerank.base_weight,
+            .metric_score = selection.metric_score,
+            .metric_score_used = selection.metric_score_used,
+            .metric_weight = rerank.weight,
+            .missing_score_used = selection.metric_score == null,
+            .final_score = selection.final_score,
+            .published_generation = read.published_generation,
+        };
+        hit.score = selection.final_score;
+        out.* = hit;
+        initialized += 1;
+    }
+    for (result.hits) |*hit| if (hit.score_details) |*details| details.deinit(result.alloc);
+    // Every hit is selected (the window is the whole result), so the moved
+    // hits own all the memory the old slice held.
+    result.alloc.free(result.hits);
+    result.hits = reordered;
+    if (result.graph_metric_rerank_status) |*status| status.deinit(result.alloc);
+    result.graph_metric_rerank_status = read.status;
+}
+
+/// Evaluate graph bindings only after their named graph results exist.
+pub fn applyGraphPostProcessing(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    if (req.evaluation_limit > 0 and req.evaluation_graph)
+        try @import("antfly_local_sources").functions_query_eval.apply(alloc, req, result, meta, runtime_cfg);
+    try applyRelationAggregations(alloc, req, result, meta, runtime_cfg);
+}
+
+/// `aggregations.<name>.from`: each relation's members aggregate with the
+/// ordinary engine, one read per relation, after the page and the graph
+/// results exist. `$hits` is the returned page; `$graph.<name>` its nodes in
+/// this table; the others were captured where they exist.
+pub fn applyRelationAggregations(
+    alloc: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    result: *db_mod.types.SearchResult,
+    meta: *query_api.QueryResponseMeta,
+    runtime_cfg: ManagedReadRuntimeConfig,
+) !void {
+    if (req.relation_aggregations_json.len == 0) return;
+    const reader = runtime_cfg.relation_aggregations orelse return error.UnsupportedQueryRequest;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.relation_aggregations_json, .{});
+    // Group the aggregations by relation, in request order.
+    var groups = std.StringArrayHashMapUnmanaged(std.json.ObjectMap).empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        const from = entry.value_ptr.object.get("from").?.string;
+        const group = try groups.getOrPut(arena, from);
+        if (!group.found_existing) group.value_ptr.* = .empty;
+        try group.value_ptr.put(arena, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
+    }
+    for (groups.keys(), groups.values()) |from, aggregations| {
+        const ids = try relationIdsAlloc(arena, from, result, runtime_cfg.source_table);
+        const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
+        const read = try reader.read(reader.ctx, alloc, runtime_cfg.source_table, req, result, ids, aggregations_json);
+        errdefer db_mod.aggregations.deinitResults(alloc, read);
+        const combined = try alloc.alloc(db_mod.aggregations.SearchAggregationResult, meta.aggregation_results.len + read.len);
+        @memcpy(combined[0..meta.aggregation_results.len], meta.aggregation_results);
+        @memcpy(combined[meta.aggregation_results.len..], read);
+        if (meta.aggregation_results.len > 0) alloc.free(meta.aggregation_results);
+        if (read.len > 0) alloc.free(read);
+        meta.aggregation_results = combined;
+    }
+}
+
+fn relationIdsAlloc(arena: std.mem.Allocator, from: []const u8, result: *const db_mod.types.SearchResult, source_table: []const u8) ![]const []const u8 {
+    if (std.mem.eql(u8, from, "$query_results")) {
+        const ids = try arena.alloc([]const u8, result.hits.len);
+        for (result.hits, ids) |hit, *id| id.* = hit.id;
+        return ids;
+    }
+    if (std.mem.startsWith(u8, from, "$graph_results.")) {
+        const name = from["$graph_results.".len..];
+        for (result.graph_results) |graph| {
+            if (!std.mem.eql(u8, graph.name, name)) continue;
+            var ids = std.ArrayListUnmanaged([]const u8).empty;
+            for (graph.nodes) |node| {
+                // Nodes in other tables are not this table's documents.
+                if (node.table) |table| if (!std.mem.eql(u8, table, source_table)) continue;
+                try ids.append(arena, node.key);
+            }
+            return ids.items;
+        }
+        return error.InvalidQueryRequest;
+    }
+    return result.relationMembers(from) orelse error.UnsupportedQueryRequest;
+}
+
+fn resolveQueryReranker(
+    arena: std.mem.Allocator,
+    req: db_mod.types.SearchRequest,
+    cfg: *reranking_runtime.Config,
+) !?local.inference_connection_runtime.ResolvedInferenceConnection {
+    const reference = (try local.common_config.InferenceModelReference.parse(cfg.model)) orelse return null;
+    const binding = req.inference_binding orelse return error.ConnectionNotFound;
+    const connection = try local.common_config.resolveInferenceConnection(
+        binding.connections,
+        reference.connection,
+        "models.rerank",
+    );
+    if (!std.mem.eql(u8, connection.provider, @tagName(cfg.provider))) return error.InvalidRerankerConfig;
+    if (cfg.url.len != 0 or cfg.api_key != null or cfg.account_id != null or
+        cfg.gateway_id != null or cfg.project_id.len != 0 or cfg.credentials_path.len != 0)
+        return error.InvalidRerankerConfig;
+
+    cfg.model = reference.model;
+    cfg.api_key = connection.api_key;
+    cfg.account_id = connection.account_id;
+    cfg.gateway_id = connection.gateway_id;
+    cfg.project_id = connection.project_id orelse "";
+    cfg.credentials_path = connection.credentials_path orelse "";
+    cfg.url = if (connection.url) |url| url else switch (cfg.provider) {
+        .antfly => return error.InvalidRerankerConfig,
+        .cloudflare => try @import("antfly_reranking").cloudflare.nativeUrl(
+            arena,
+            cfg.account_id orelse return error.InvalidRerankerConfig,
+            cfg.model,
+        ),
+        .cohere, .vertex => cfg.defaultedUrl(),
+    };
+    try cfg.validate();
+    return .{ .reference = reference, .config = connection };
 }
 
 pub fn applyReranker(
@@ -86,11 +385,17 @@ pub fn applyReranker(
     meta: *query_api.QueryResponseMeta,
     runtime_cfg: ManagedReadRuntimeConfig,
 ) !usize {
-    const cfg = req.reranker orelse return 0;
+    var cfg = req.reranker orelse return 0;
+    var policy_arena = std.heap.ArenaAllocator.init(alloc);
+    defer policy_arena.deinit();
+    const connection = resolveQueryReranker(policy_arena.allocator(), req, &cfg) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidQueryRequest,
+    };
     if (req.reranker_query_text.len == 0) return error.UnsupportedQueryRequest;
     try checkQueryDeadline(req);
 
-    const output_limit = rerankerOutputLimit(req.limit, cfg.top_n);
+    const output_limit = req.limit;
     const rerank_count = rerankerCandidateCount(result.hits.len, cfg.candidate_count, req.offset, output_limit);
 
     var inference_lane: ?db_mod.background_runtime.BackendRuntime.InferenceLaneLease = null;
@@ -109,7 +414,16 @@ pub fn applyReranker(
 
     var fallback_http: ?httpx.Client = null;
     defer if (fallback_http) |*http| http.deinit();
-    const http = if (runtime_cfg.reranker_runtime) |runtime|
+    const http = if (connection) |resolved| blk: {
+        const binding = req.inference_binding.?;
+        fallback_http = try local.inference_connection_runtime.client(policy_arena.allocator(), alloc, io, resolved, cfg.url, "rerank", .{
+            .principal = binding.principal,
+            .metadata_json = binding.metadata_json,
+            .secret_store = runtime_cfg.secret_store,
+            .max_response_bytes = 4 << 20,
+        });
+        break :blk &fallback_http.?;
+    } else if (runtime_cfg.reranker_runtime) |runtime|
         &runtime.http
     else blk: {
         fallback_http = httpx.Client.initWithConfig(alloc, io, .{ .keep_alive = false });
@@ -136,20 +450,24 @@ pub fn applyReranker(
     var documents = try RerankerDocuments.init(alloc, rerank_count);
     defer documents.deinit();
     const render_config = rerankerRenderConfig(runtime_cfg, req, io);
-    for (result.hits[0..rerank_count], 0..) |hit, i| {
+    const candidates = result.hits[0..rerank_count];
+    const slots = try alloc.alloc(usize, candidates.len);
+    defer alloc.free(slots);
+    for (candidates, 0..) |hit, i| {
         if ((i & 31) == 0) try inference_context.check();
-        try documents.render(i, doc_template, hit, render_config);
+        if (try documents.appendHit(req, cfg, doc_template, hit, render_config)) slots[documents.initialized - 1] = i;
     }
-    const content = try documents.content();
+    const content = documents.content();
 
     const dependencies: reranking_runtime.Options = .{
-        .antfly_provider = runtime_cfg.antfly_provider,
+        .antfly_provider = if (connection == null) runtime_cfg.antfly_provider else null,
         .secret_store = runtime_cfg.secret_store,
-        .inference_api_key = runtime_cfg.inference_api_key,
-        .capability_cache = runtime_cfg.remote_capability_cache,
+        .inference_api_key = if (connection == null) runtime_cfg.inference_api_key else null,
+        .capability_cache = if (connection == null) runtime_cfg.remote_capability_cache else null,
+        .runtime = runtime_cfg.reranker_runtime,
         .execution = execution_context.Context{
-            .default_endpoint = runtime_cfg.inference_api_url,
-            .capability_cache = runtime_cfg.remote_capability_cache,
+            .default_endpoint = if (connection == null) runtime_cfg.inference_api_url else null,
+            .capability_cache = if (connection == null) runtime_cfg.remote_capability_cache else null,
             .io = io,
             .routing = .{ .source_table = runtime_cfg.source_table },
             .deadline_ns = req.execution_deadline_ns,
@@ -157,17 +475,10 @@ pub fn applyReranker(
         },
         .execution_context = inference_context,
     };
-    const scores = if (runtime_cfg.reranker_runtime) |runtime|
-        runtime.rerankContentAdmitted(alloc, cfg, dependencies, req.reranker_query_text, content)
+    const scores: anyerror![]f32 = if (content.texts.len == 0)
+        &.{}
     else
-        reranking_runtime.rerankContentWithOptions(
-            alloc,
-            http,
-            cfg,
-            dependencies,
-            req.reranker_query_text,
-            content,
-        );
+        reranking_runtime.rerankContentWithOptions(alloc, http, cfg, dependencies, req.reranker_query_text, content);
     const owned_scores = scores catch |err| switch (err) {
         error.InvalidRateLimitPolicy,
         error.ConflictingRateLimitPolicy,
@@ -205,27 +516,51 @@ pub fn applyReranker(
     };
     defer alloc.free(owned_scores);
     try checkQueryDeadline(req);
-    if (owned_scores.len != rerank_count) return error.RerankUpstreamFailure;
+    if (owned_scores.len != documents.initialized) return error.RerankUpstreamFailure;
 
-    for (result.hits[0..rerank_count], 0..) |*hit, i| {
-        hit.score = owned_scores[i];
-    }
-    std.sort.pdq(db_mod.types.SearchHit, result.hits[0..rerank_count], {}, struct {
-        fn lessThan(_: void, a: db_mod.types.SearchHit, b: db_mod.types.SearchHit) bool {
-            const a_score = a.score orelse 0;
-            const b_score = b.score orelse 0;
-            if (a_score != b_score) return a_score > b_score;
-            return std.mem.order(u8, a.id, b.id) == .lt;
-        }
-    }.lessThan);
-
+    const candidate_count = orderRerankedHits(req, candidates, slots[0..owned_scores.len], owned_scores);
     meta.reranker = .{
         .provider = cfg.provider,
         .model = cfg.model,
         .documents_reranked = @intCast(owned_scores.len),
         .duration_ms = @intCast(@divTrunc(platform_time.monotonicNs() - rerank_start_ns, std.time.ns_per_ms)),
     };
-    return rerank_count;
+    return candidate_count;
+}
+
+fn orderRerankedHits(
+    req: db_mod.types.SearchRequest,
+    hits: []db_mod.types.SearchHit,
+    slots: []const usize,
+    scores: []const f32,
+) usize {
+    for (slots, scores) |slot, score| hits[slot].score = score;
+    // Sort through the scored slots so unscored hits retain their fused rank.
+    std.sort.pdqContext(0, slots.len, struct {
+        slots: []const usize,
+        hits: []db_mod.types.SearchHit,
+
+        pub fn lessThan(self: @This(), left: usize, right: usize) bool {
+            const a = self.hits[self.slots[left]];
+            const b = self.hits[self.slots[right]];
+            if (a.score.? != b.score.?) return a.score.? > b.score.?;
+            return std.mem.order(u8, a.id, b.id) == .lt;
+        }
+
+        pub fn swap(self: @This(), left: usize, right: usize) void {
+            std.mem.swap(db_mod.types.SearchHit, &self.hits[self.slots[left]], &self.hits[self.slots[right]]);
+        }
+    }{ .hits = hits, .slots = slots });
+
+    // Score-based pruning needs a contiguous window in the model's score
+    // domain. Unscored hits in the tail are freed by the usual paging step.
+    const pruner = req.pruner orelse return hits.len;
+    if (pruner.min_absolute_score == 0 and pruner.min_score_ratio == 0 and
+        pruner.std_dev_threshold == 0 and pruner.max_score_gap_percent == 0) return hits.len;
+    for (slots, 0..) |slot, i| {
+        if (i != slot) std.mem.swap(db_mod.types.SearchHit, &hits[i], &hits[slot]);
+    }
+    return slots.len;
 }
 
 const SearchHitPrunerAdapter = struct {
@@ -251,10 +586,6 @@ pub fn rerankerCandidateCount(
 ) usize {
     const window = candidate_count orelse offset +| output_limit;
     return @min(hit_count, window);
-}
-
-pub fn rerankerOutputLimit(query_limit: u32, top_n: ?u32) u32 {
-    return top_n orelse query_limit;
 }
 
 fn rerankerRenderConfig(
@@ -325,39 +656,58 @@ const RerankerDocuments = struct {
         self.* = undefined;
     }
 
-    /// Renders hit `index`. A hit without stored data, or one whose template
-    /// fails to render, becomes an empty document so one bad row cannot fail
-    /// the query; cancellation, deadline, and allocation failures propagate.
-    fn render(
+    fn appendHit(
         self: *RerankerDocuments,
-        index: usize,
+        req: db_mod.types.SearchRequest,
+        cfg: reranking_runtime.Config,
         doc_template: []const u8,
         hit: db_mod.types.SearchHit,
         config: template_remote.RenderConfig,
-    ) !void {
-        std.debug.assert(index == self.initialized);
-        const raw = hit.stored_data orelse {
-            self.texts[index] = try self.alloc.dupe(u8, "");
-            self.initialized += 1;
-            return;
-        };
+    ) !bool {
+        if (req.hierarchy_grouped_matches and cfg.template.len == 0 and hit.chunk_hits.len > 0) {
+            const best = hit.chunk_hits[0];
+            if (best.stored_data) |stored| {
+                var projected = try local.api_query_contract.projectHierarchyMemberSource(self.alloc, stored, best.artifact_ref, .{
+                    .fields = req.hierarchy_match_fields,
+                    .include_all_fields = req.hierarchy_match_include_all_fields,
+                });
+                defer db_mod.types.deinitJsonValue(self.alloc, &projected);
+                const raw = try std.json.Stringify.valueAlloc(self.alloc, projected, .{});
+                defer self.alloc.free(raw);
+                if (try self.render(doc_template, raw, config)) return true;
+            }
+        }
+        return self.render(doc_template, hit.stored_data orelse return false, config);
+    }
+
+    /// Append one provider input only when rendering produced text or media.
+    fn render(
+        self: *RerankerDocuments,
+        doc_template: []const u8,
+        raw: []const u8,
+        config: template_remote.RenderConfig,
+    ) !bool {
+        const index = self.initialized;
         const rendered = template_remote.renderJsonToTextWithConfig(self.alloc, doc_template, raw, config) catch |err| {
             if (isFatalRerankerRenderError(err)) return err;
-            self.texts[index] = try self.alloc.dupe(u8, "");
-            self.initialized += 1;
-            return;
+            return false;
         };
         if (!hasRenderedDirective(rendered)) {
+            if (std.mem.trim(u8, rendered, &std.ascii.whitespace).len == 0) {
+                self.alloc.free(rendered);
+                return false;
+            }
             self.texts[index] = rendered;
             self.initialized += 1;
-            return;
+            return true;
         }
         defer self.alloc.free(rendered);
         // Markers are present: split media from text and drop the error
         // directives a failed remote fetch leaves behind.
         const parts = try template_mod.textToParts(self.alloc, rendered);
+        errdefer template_mod.freeContentParts(self.alloc, parts);
         var joined: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer joined.deinit(self.alloc);
+        defer joined.deinit(self.alloc);
         var has_media = false;
         for (parts) |part| switch (part) {
             .text => |text| {
@@ -366,6 +716,10 @@ const RerankerDocuments = struct {
             },
             else => has_media = true,
         };
+        if (!has_media and std.mem.trim(u8, joined.items, &std.ascii.whitespace).len == 0) {
+            template_mod.freeContentParts(self.alloc, parts);
+            return false;
+        }
         self.texts[index] = try joined.toOwnedSlice(self.alloc);
         self.initialized += 1;
         if (has_media) {
@@ -373,16 +727,19 @@ const RerankerDocuments = struct {
         } else {
             template_mod.freeContentParts(self.alloc, parts);
         }
+        return true;
     }
 
-    fn content(self: *RerankerDocuments) !reranking_runtime.Documents {
-        std.debug.assert(self.initialized == self.texts.len);
+    fn content(self: *RerankerDocuments) reranking_runtime.Documents {
+        const texts = self.texts[0..self.initialized];
+        const owned_parts = self.owned_parts[0..self.initialized];
         var has_media = false;
-        for (self.owned_parts) |parts| if (parts != null) {
+        for (owned_parts) |parts| if (parts != null) {
             has_media = true;
         };
-        if (!has_media) return .{ .texts = self.texts };
-        for (self.parts_view, self.owned_parts, self.text_parts, self.texts) |*view, owned, *text_part, text| {
+        if (!has_media) return .{ .texts = texts };
+        const views = self.parts_view[0..self.initialized];
+        for (views, owned_parts, self.text_parts[0..self.initialized], texts) |*view, owned, *text_part, text| {
             if (owned) |parts| {
                 view.* = parts;
             } else {
@@ -390,7 +747,7 @@ const RerankerDocuments = struct {
                 view.* = @as(*const [1]template_mod.ContentPart, text_part);
             }
         }
-        return .{ .texts = self.texts, .parts = self.parts_view };
+        return .{ .texts = texts, .parts = views };
     }
 };
 

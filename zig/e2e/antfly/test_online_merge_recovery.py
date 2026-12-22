@@ -22,18 +22,22 @@ case interrupts all advertised owner Raft links while leaving processes alive.
 """
 
 import json
+import subprocess
 import threading
 import time
 from collections import deque
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote
 
 import pytest
 import requests
 import test_backup_restore as backups
+import test_cdc as cdc
 from helpers import PhaseTimings, wait_until
 
 three_by_three_backup_cluster = backups.three_by_three_backup_cluster
+pg_cdc_source = cdc.pg_cdc_source
 
 
 def wait_for_constraint_activation(cluster, session, table, *, timeout_s=90):
@@ -145,6 +149,56 @@ def test_constraint_activation_wait_preserves_process_failure():
 
     with pytest.raises(AssertionError, match="owner exited"):
         wait_for_constraint_activation(Cluster(), None, "parent")
+
+
+def parse_owner_control(body, path):
+    """Inspect control objects and the batch codec's explicit version envelopes."""
+    try:
+        control = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return {}
+    if path.endswith("/quepaxa/online-merge-write"):
+        if not isinstance(control, dict) or not isinstance(
+            control.get("batch_json"), str
+        ):
+            return {}
+        try:
+            control = json.loads(control["batch_json"])
+        except ValueError:
+            return {}
+    # Ordinary writes tag the begin request with the transaction producer.
+    # The fault needs this coordinator's accepted decision before it can
+    # intercept a participant's reply for the same transaction.
+    if (
+        path.endswith("/txn-begin")
+        and isinstance(control, list)
+        and len(control) == 3
+        and control[0] == "producer-begin-v1"
+        and control[1] in ("ordinary", "legacy_cdc")
+        and isinstance(control[2], dict)
+    ):
+        control = control[2]
+    if (
+        isinstance(control, list)
+        and len(control) == 2
+        and isinstance(control[0], str)
+        and isinstance(control[1], dict)
+    ):
+        tag, payload = control
+        if tag in (
+            "row-semantics-batch-v1",
+            "row-semantics-batch-v2",
+            "row-semantics-batch-v3",
+            "row-semantics-batch-v4",
+            "document-revisions-batch-v1",
+            "prepared-enrichments-batch-v1",
+            "exact-prepare-batch-v1",
+        ):
+            control = payload
+    if not isinstance(control, dict):
+        return {}
+    control["_fault_path"] = path
+    return control
 
 
 class OwnerLinkFault:
@@ -388,6 +442,52 @@ class OwnerLinkFault:
             self.healed = True
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'[{"operation":{"snapshot":{}}}]',
+        b'["unknown-v1",{"operation":{"snapshot":{}}}]',
+        b'"batch"',
+        b"null",
+        b"7",
+        b"\xff",
+    ],
+)
+def test_owner_link_fault_ignores_opaque_batch_roots(body):
+    fault = OwnerLinkFault("snapshot")
+    control = parse_owner_control(body, "/internal/groups/7/batch-routed-v1")
+    fault.observe_request(control)
+    assert not fault.block(0, control)
+    assert not fault.observed()
+    # Actual object control traffic still reaches the exact armed fault.
+    snapshot = parse_owner_control(
+        b'{"operation":{"snapshot":{}}}', "/internal/groups/7/online-merge-io"
+    )
+    assert fault.block(0, snapshot)
+    assert fault.observed() == {0}
+
+
+@pytest.mark.parametrize(
+    "marker", ["row-semantics-batch-v1", "document-revisions-batch-v1"]
+)
+@pytest.mark.parametrize(
+    "window,payload",
+    [
+        ("release", {"_online_source": {"release": {}}}),
+        (
+            "accept",
+            {"_merge_checkpoint": {"kind": "page_v4_accept"}, "_artifact_catalog": {}},
+        ),
+    ],
+)
+def test_owner_link_fault_matches_versioned_control_batches(marker, window, payload):
+    fault = OwnerLinkFault(window)
+    body = json.dumps([marker, payload]).encode()
+    control = parse_owner_control(body, "/internal/groups/7/batch-routed-v1")
+    assert fault.block(0, control)
+    assert fault.observed() == {0}
+
+
 def test_owner_link_failed_response_diagnostics_survive_heal_and_stay_bounded():
     class Response:
         status_code = 400
@@ -409,6 +509,18 @@ def test_owner_link_failed_response_diagnostics_survive_heal_and_stay_bounded():
     assert fault.failed_responses() == observations
     assert not fault.observed()
     assert not fault.transaction_observations
+
+
+def test_owner_link_fault_matches_quepaxa_release_envelope():
+    path = "/internal/v1/groups/17/tables/rows/quepaxa/online-merge-write"
+    control = {"_online_source": {"release": {}}}
+    envelope = json.dumps({"batch_json": json.dumps(control)})
+    parsed = parse_owner_control(envelope, path)
+    fault = OwnerLinkFault("release")
+
+    assert fault.matches(parsed)
+    assert parsed["_fault_path"] == path
+    assert not fault.matches(parse_owner_control('{"batch_json":"bad"}', path))
 
 
 def test_ordered_accept_fault_holds_effects_only_after_committed_reply_loss():
@@ -610,10 +722,362 @@ def test_fault_proxy_tick_override_handles_cli_defaults(explicit):
         assert command[command.index(option) + 1] == "50"
 
 
+class CdcUploadFault(OwnerLinkFault):
+    def __init__(self, window):
+        super().__init__(window)
+        self.armed = False
+        self.original = None
+        self.merge_permitted = False
+        self.acceptance_upload = None
+        self.committed_transactions = {}
+        self.source_transactions = {}
+        self.reclaimed = threading.Event()
+        self.replacement = None
+        self.upload_observations = deque(maxlen=32)
+        self.source_transaction_observations = deque(maxlen=32)
+        self.first_chunk = None
+
+    @staticmethod
+    def wire_bytes(value):
+        return bytes(value) if isinstance(value, list) else value.encode()
+
+    @classmethod
+    def upload_token(cls, body):
+        attempt = cls.wire_bytes(body["command"]["spec"]["attempt"])
+        return int.from_bytes(attempt[:8], "big")
+
+    @staticmethod
+    def upload(body):
+        if not body.get("_fault_path", "").endswith("/source-plan/control-v1"):
+            return None
+        if body.get("operation") != "submit":
+            return None
+        return body["command"]
+
+    def block(self, index, body):
+        command = self.upload(body)
+        with self.lock:
+            if self.healed or not self.armed:
+                return False
+            if self.original is not None and not self.merge_permitted:
+                source = body.get("_online_source", {})
+                if isinstance(source, dict) and "admit" in source:
+                    return True
+            transaction = body.get("_transaction", {})
+            phase = transaction.get("phase")
+            path = body.get("_fault_path", "")
+            if self.window == "cdc_accepted" and phase == "begin_source_scope_v1":
+                scope = transaction["source_scope"]
+                self.source_transactions[transaction["txn_id"]] = (
+                    scope["binding"],
+                    int(scope["token"]),
+                )
+            if phase and self.original is not None:
+                self.source_transaction_observations.append(
+                    (path, phase, (transaction.get("source_scope") or {}).get("token"))
+                )
+            certified_source = None
+            if self.window == "cdc_accepted" and phase == "publish_completion_v1":
+                txn_id = transaction["txn_id"]
+                source = self.source_transactions.get(txn_id)
+                if source is not None:
+                    envelope = json.loads(transaction["completion_certificate"])
+                    manifest = envelope["certificate"]["manifest"]
+                    if self.wire_bytes(manifest["transaction_id"]).hex() == txn_id:
+                        certified_source = source
+                        self.committed_transactions.setdefault(source[1], set()).add(
+                            txn_id
+                        )
+            if self.window == "cdc_accepted":
+                if (
+                    self.original is None
+                    and command is not None
+                    and command["action"] == "begin"
+                    and len(command["spec"]["chunk_hashes"]) > 1
+                ):
+                    # Keep the request identity even if BEGIN's response is
+                    # ambiguous. The matching committed decision proves it.
+                    self.acceptance_upload = body
+                if self.acceptance_upload is None:
+                    return False
+                if certified_source == (
+                    self.acceptance_upload["command"]["spec"]["binding"],
+                    self.upload_token(self.acceptance_upload),
+                ):
+                    # The original coordinator committed its native checkpoint
+                    # before any participant can publish this certificate.
+                    self.original = self.acceptance_upload
+                    self.reply_dropped.set()
+                    return True
+                return False
+            if self.original is None:
+                first = self.first_chunk
+                if (
+                    self.window == "cdc_chunk"
+                    and first is not None
+                    and command is not None
+                    and command["action"] == "chunk"
+                    and command["ordinal"] == 1
+                    and body["source_owner"] == first["source_owner"]
+                    and command["spec"] == first["command"]["spec"]
+                ):
+                    # The uploader cannot ask for the second chunk until the
+                    # first is confirmed by apply or a qualified read. Stop
+                    # before forwarding so the donor still has a partial upload.
+                    self.original = first
+                    self.reply_dropped.set()
+                    return True
+                return False
+            if self.window == "cdc_seal" and path.endswith("/source-plan/chunk-v1"):
+                # A successful observe can recover the lost seal reply. Hold
+                # the exact frozen payload read so the original worker cannot
+                # admit the transaction before the checkpoint owner moves.
+                spec = body.get("request", {}).get("query", {}).get("spec")
+                if (
+                    body.get("source_owner") == self.original["source_owner"]
+                    and spec == self.original["command"]["spec"]
+                ):
+                    return True
+            donor = self.original["_fault_path"].rsplit("/source-plan/", 1)[0]
+            if path.startswith(donor + "/") and (
+                path.endswith("/txn-begin") or phase == "begin_source_scope_v1"
+            ):
+                return True
+            if command is None:
+                return False
+            if (
+                command["spec"]["attempt"]
+                != self.original["command"]["spec"]["attempt"]
+            ):
+                return False
+            return command["action"] in ("begin", "chunk", "seal")
+
+    def drop_reply(self, index, body):
+        command = self.upload(body)
+        with self.lock:
+            if not self.armed or self.healed or self.original is not None:
+                return False
+            accepted = body.get("_observed_committed_upload")
+            if accepted is not None:
+                self.original = accepted
+                self.reply_dropped.set()
+                return True
+            confirmed_chunk = body.get("_observed_first_chunk")
+            if confirmed_chunk is not None:
+                self.original = confirmed_chunk
+                self.reply_dropped.set()
+                return True
+            if command is None or not body.get("_upload_applied"):
+                return False
+            if command["action"] != self.window.removeprefix("cdc_"):
+                return False
+            if len(command["spec"]["chunk_hashes"]) < 2:
+                return False
+            if self.window == "cdc_chunk" and command["ordinal"] != 0:
+                return False
+            self.original = body
+            self.reply_dropped.set()
+            return True
+
+    def observe_response(self, index, body, response):
+        super().observe_response(index, body, response)
+        command = self.upload(body)
+        with self.lock:
+            if self.armed and command is not None:
+                if (
+                    self.window == "cdc_chunk"
+                    and command["action"] == "chunk"
+                    and command["ordinal"] == 0
+                    and len(command["spec"]["chunk_hashes"]) > 1
+                ):
+                    self.first_chunk = body
+                self.upload_observations.append(
+                    (
+                        command["action"],
+                        command.get("ordinal"),
+                        len(command["spec"]["chunk_hashes"]),
+                        response.status_code,
+                    )
+                )
+        if response.status_code != 200:
+            return
+        if body.get("_fault_path", "").endswith("/source-plan/observe-v1"):
+            # A chunk can commit while its command result is unconfirmed.
+            # The next qualified read can prove the same partial upload.
+            with self.lock:
+                first = self.first_chunk
+                if (
+                    self.armed
+                    and first is not None
+                    and body.get("source_owner") == first["source_owner"]
+                    and body.get("query", {}).get("spec") == first["command"]["spec"]
+                ):
+                    status = (response.json().get("observation") or {}).get(
+                        "status"
+                    ) or {}
+                    if (
+                        status.get("present")
+                        and status.get("seal") is None
+                        and status.get("fence") is None
+                        and self.wire_bytes(status["received"]) == b"\x01" + bytes(15)
+                    ):
+                        body["_observed_first_chunk"] = first
+            return
+        if body.get("_fault_path", "").endswith("/history/decision-v1"):
+            decision = response.json().get("decision") or {}
+            record = decision.get("record") or {}
+            with self.lock:
+                if (
+                    self.armed
+                    and record.get("status") == "committed"
+                    and record.get("source_scope")
+                ):
+                    scope = record["source_scope"]
+                    token = int(scope["token"])
+                    identity = self.wire_bytes(body["transaction_id"]).hex()
+                    self.committed_transactions.setdefault(token, set()).add(identity)
+                    accepted = self.acceptance_upload
+                    if (
+                        self.window == "cdc_accepted"
+                        and self.original is None
+                        and accepted is not None
+                        and token == self.upload_token(accepted)
+                        and self.wire_bytes(scope["binding"])
+                        == self.wire_bytes(accepted["command"]["spec"]["binding"])
+                    ):
+                        # The coordinator's qualified COMMIT read also proves
+                        # acceptance when participant publication stays local.
+                        body["_observed_committed_upload"] = accepted
+        if command is None:
+            return
+        applied = (response.json().get("outcome") or {}).get("applied")
+        if applied is None:
+            return
+        body["_upload_applied"] = True
+        with self.lock:
+            if self.original is None:
+                return
+            old = self.original["command"]["spec"]["attempt"]
+            if command["action"] == "reclaim" and command["spec"]["attempt"] == old:
+                if applied.get("reclamation") is not None:
+                    self.reclaimed.set()
+            if command["action"] == "begin" and command["spec"]["attempt"] != old:
+                self.replacement = body
+
+
+def test_cdc_chunk_fault_blocks_second_chunk_after_unconfirmed_reply():
+    fault = CdcUploadFault("cdc_chunk")
+    fault.armed = True
+    spec = {"attempt": "first", "chunk_hashes": ["first", "second"]}
+    first = {
+        "_fault_path": "/internal/groups/7/source-plan/control-v1",
+        "operation": "submit",
+        "source_owner": {"group_id": 7},
+        "command": {"action": "chunk", "ordinal": 0, "spec": spec},
+    }
+    response = requests.Response()
+    response.status_code = 200
+    response._content = b'{"outcome": null}'
+    fault.observe_response(0, first, response)
+    assert not fault.drop_reply(0, first)
+
+    second = first | {"command": first["command"] | {"ordinal": 1}}
+    other_attempt = second | {
+        "command": second["command"] | {"spec": spec | {"attempt": "other"}}
+    }
+    assert not fault.block(0, other_attempt)
+    assert fault.block(0, second)
+    assert fault.reply_dropped.is_set()
+    assert fault.original is first
+
+
+def test_cdc_seal_fault_holds_only_the_interrupted_frozen_payload():
+    fault = CdcUploadFault("cdc_seal")
+    fault.armed = True
+    spec = {"attempt": "interrupted", "chunk_hashes": ["first", "second"]}
+    owner = {"group_id": 7}
+    seal = {
+        "_fault_path": "/internal/groups/7/source-plan/control-v1",
+        "_upload_applied": True,
+        "operation": "submit",
+        "source_owner": owner,
+        "command": {"action": "seal", "spec": spec},
+    }
+    assert fault.drop_reply(0, seal)
+    chunk = {
+        "_fault_path": "/internal/groups/7/source-plan/chunk-v1",
+        "source_owner": owner,
+        "request": {"query": {"spec": spec}},
+    }
+    assert fault.block(0, chunk)
+    assert not fault.block(0, chunk | {"source_owner": {"group_id": 8}})
+    assert not fault.block(
+        0,
+        chunk
+        | {
+            "request": {"query": {"spec": spec | {"attempt": "successor"}}},
+        },
+    )
+    assert not fault.block(
+        0,
+        chunk
+        | {
+            "_fault_path": "/internal/groups/7/source-plan/observe-v1",
+        },
+    )
+
+
+def test_cdc_accepted_fault_matches_committed_upload_without_forwarded_publish():
+    fault = CdcUploadFault("cdc_accepted")
+    fault.armed = True
+    token = 9
+    upload = {
+        "_fault_path": "/internal/groups/7/source-plan/control-v1",
+        "operation": "submit",
+        "source_owner": {"group_id": 7},
+        "command": {
+            "action": "begin",
+            "spec": {
+                "attempt": list(token.to_bytes(8, "big") + bytes(24)),
+                "binding": [1] * 32,
+                "chunk_hashes": ["first", "second"],
+            },
+        },
+    }
+    assert not fault.block(0, upload)
+
+    def observe(status, binding):
+        decision = {
+            "_fault_path": "/internal/groups/7/history/decision-v1",
+            "transaction_id": [3] * 16,
+        }
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(
+            {
+                "decision": {
+                    "record": {
+                        "status": status,
+                        "source_scope": {"token": token, "binding": binding},
+                    }
+                }
+            }
+        ).encode()
+        fault.observe_response(0, decision, response)
+        return fault.drop_reply(0, decision)
+
+    assert not observe("pending", [1] * 32)
+    assert not observe("committed", [2] * 32)
+    assert observe("committed", [1] * 32)
+    assert fault.reply_dropped.is_set()
+    assert fault.original is upload
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
-    fault = OwnerLinkFault(request.param)
-    proxy_raft = request.node.callspec.params["crash"] == "raft_quorum"
+    fault_type = CdcUploadFault if request.param.startswith("cdc_") else OwnerLinkFault
+    fault = fault_type(request.param)
+    proxy_raft = request.node.callspec.params.get("crash") == "raft_quorum"
     upstreams = [None] * 6
 
     def handler(index):
@@ -634,14 +1098,14 @@ def owner_link_fault(request, monkeypatch):
                 # through unchanged unless the quorum outage is active.
                 control = {}
                 if index < 3 and self.command == "POST" and "/internal/" in self.path:
-                    try:
-                        control = json.loads(body)
-                    except (ValueError, UnicodeDecodeError):
-                        pass
-                    if isinstance(control, dict):
-                        # Test-only metadata: the original wire bytes below
-                        # are forwarded unchanged to the actual owner.
-                        control["_fault_path"] = self.path
+                    # Test-only metadata: the original wire bytes below
+                    # are forwarded unchanged to the actual owner.
+                    control = parse_owner_control(body, self.path)
+                    if isinstance(fault, CdcUploadFault) and fault.upload(control):
+                        control["_replay_target"] = (
+                            index,
+                            self.headers.get("X-Antfly-Catalog-Route-Fence"),
+                        )
                 raft_blocked = index >= 3 and fault.raft_cut.is_set()
                 if index < 3:
                     fault.observe_request(control)
@@ -690,7 +1154,10 @@ def owner_link_fault(request, monkeypatch):
                                 "content-encoding",
                                 "transfer-encoding",
                             }:
-                                self.send_header(key, value)
+                                name = key.replace("\r", "").replace("\n", "")
+                                field = value.replace("\r", "").replace("\n", "")
+                                if name == key and field == value:
+                                    self.send_header(name, field)
                         self.send_header("Content-Length", str(len(response.content)))
                         if index < 3:
                             self.send_header("Connection", "close")
@@ -762,6 +1229,359 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
     return three_by_three_backup_cluster
 
 
+@pytest.fixture
+def cdc_merge_cluster(request, monkeypatch, tmp_path, owner_link_fault, pg_cdc_source):
+    original = backups.ThreeByThreeBackupCluster._write_config
+
+    def configure(cluster):
+        original(cluster)
+        directory = tmp_path / "replication-spool"
+        directory.mkdir()
+        namespace = subprocess.check_output(
+            [cluster.binary, "storage", "provision-pgwire-spool", str(directory)],
+            text=True,
+            timeout=10,
+        ).strip()
+        config = json.loads(cluster.config_path.read_text())
+        config["pgwire"] = {
+            "replication_spool": {"directory": str(directory), "namespace": namespace}
+        }
+        cluster.config_path.write_text(json.dumps(config))
+
+    monkeypatch.setattr(backups.ThreeByThreeBackupCluster, "_write_config", configure)
+    return request.getfixturevalue("three_by_three_backup_cluster")
+
+
+@pytest.mark.parametrize(
+    "owner_link_fault",
+    ["cdc_begin", "cdc_chunk", "cdc_seal", "cdc_accepted"],
+    indirect=True,
+)
+def test_native_cdc_upload_survives_checkpoint_owner_merge(
+    cdc_merge_cluster, pg_cdc_source, owner_link_fault
+):
+    cluster = cdc_merge_cluster
+    fault = owner_link_fault
+    table = f"cdc_merge_{time.time_ns()}"
+    provider = pg_cdc_source["table_name"]
+    source = {
+        "type": "postgres",
+        "dsn": cdc._pg_dsn(),
+        "postgres_table": provider,
+        "key_template": "id",
+        "slot_name": pg_cdc_source["slot_name"],
+        "publication_name": pg_cdc_source["publication_name"],
+        "require_exact_cutover": True,
+    }
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 3, "replication_sources": [source]}
+        )
+        table_id = cluster.table_ids[table]
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        ), cluster.debug_logs()
+
+        def snapshot():
+            leader = cluster.metadata_stable_leader_id(timeout_s=10)
+            return cluster.metadata_snapshot(leader - 1, request_timeout_s=3)
+
+        def checkpoint():
+            for status in snapshot().get("replication_source_statuses", []):
+                if int(status["table_id"]) == table_id:
+                    return status.get("accepted_stream_checkpoint")
+            return None
+
+        before = wait_until(checkpoint, timeout_s=120, interval_s=0.5)
+        assert before, cluster.debug_logs()
+
+        # The bootstrap's final cleanup must finish before the proxy arms.
+        def current_document(key):
+            for url in cluster.data_api_urls:
+                document = backups._lookup_doc_from_url(
+                    session, url, table, key, timeout_s=3
+                )
+                if document is not None:
+                    return document
+            return None
+
+        assert wait_until(lambda: current_document("user-1"), timeout_s=45), (
+            cluster.debug_logs()
+        )
+        with fault.lock:
+            fault.armed = True
+        cdc._run_psql(f"""
+            INSERT INTO {provider} (id, name, tier)
+            SELECT 'fault-' || i, repeat('x', 280000), 'gold'
+            FROM generate_series(1, 6) AS i
+        """)
+        if not fault.reply_dropped.wait(90):
+            with fault.lock:
+                uploads = list(fault.upload_observations)
+            pytest.fail(
+                f"upload replies={uploads} checkpoint_advanced={checkpoint() != before} "
+                f"row_delivered={current_document('fault-1') is not None}\n"
+                f"{cluster.debug_logs()}"
+            )
+        owner = fault.original["source_owner"]
+        donor = int(owner["group_id"])
+        view = snapshot()
+        ranges = sorted(
+            (row for row in view["ranges"] if int(row["table_id"]) == table_id),
+            key=lambda row: row["start_key"],
+        )
+        donor_index = next(
+            i for i, row in enumerate(ranges) if int(row["group_id"]) == donor
+        )
+        receiver = int(
+            ranges[
+                donor_index + 1 if donor_index + 1 < len(ranges) else donor_index - 1
+            ]["group_id"]
+        )
+        physical = next(
+            row["name"] for row in view["tables"] if int(row["table_id"]) == table_id
+        )
+        next_route = cluster.metadata_stable_leader_id(timeout_s=30) - 1
+
+        def submit_merge(remaining):
+            nonlocal next_route
+            route = next_route % len(cluster.metadata_admin_urls)
+            next_route += 1
+            return session.post(
+                f"{cluster.metadata_admin_urls[route]}/internal/v1/tables/{quote(physical, safe='')}/merge",
+                headers=backups.internal_service_headers(),
+                json={
+                    "donor_group_id": donor,
+                    "receiver_group_id": receiver,
+                    "allow_doc_identity_reassignment": True,
+                },
+                timeout=min(20, remaining),
+            )
+
+        def observe_merge(remaining):
+            nonlocal next_route
+            route = next_route % len(cluster.metadata_admin_urls)
+            next_route += 1
+            observed = cluster.metadata_snapshot(
+                route, request_timeout_s=min(2, remaining)
+            )
+            return any(
+                int(merge["donor_group_id"]) == donor
+                and int(merge["receiver_group_id"]) == receiver
+                for merge in observed["merge_transitions"]
+            )
+
+        backups._admit_metadata_transition(submit_merge, observe_merge, timeout_s=45)
+        leader = cluster.metadata_stable_leader_id(timeout_s=20) - 1
+        cluster.metadata_procs[leader].kill()
+        cluster.metadata_procs[leader].wait(timeout=10)
+        cluster.restart_crashed_node(metadata=True, index=leader)
+        with fault.lock:
+            fault.merge_permitted = True
+        if fault.window == "cdc_accepted":
+
+            def draining():
+                return any(
+                    int(merge["donor_group_id"]) == donor
+                    and int(merge["receiver_group_id"]) == receiver
+                    and (merge.get("online") or {}).get("phase") == "tail"
+                    for merge in snapshot()["merge_transitions"]
+                )
+
+            assert wait_until(draining, timeout_s=90, interval_s=0.5), (
+                f"{fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
+            fault.heal()
+
+        def cutover():
+            routes = {
+                int(row["group_id"])
+                for row in snapshot()["ranges"]
+                if int(row["table_id"]) == table_id
+            }
+            return donor not in routes and receiver in routes
+
+        assert wait_until(cutover, timeout_s=120, interval_s=0.5), (
+            f"{fault.failed_responses()}\n{cluster.debug_logs()}"
+        )
+        assert fault.reclaimed.wait(60), cluster.debug_logs()
+        after = wait_until(
+            lambda: value if (value := checkpoint()) and value != before else None,
+            timeout_s=90,
+        )
+        assert after, cluster.debug_logs()
+        for i in range(1, 7):
+            assert wait_until(lambda: current_document(f"fault-{i}"), timeout_s=10) == {
+                "id": f"fault-{i}",
+                "name": "x" * 280000,
+                "tier": "gold",
+            }
+        if fault.window != "cdc_accepted":
+            replacement = fault.replacement
+            assert replacement is not None, (
+                f"upload replies={list(fault.upload_observations)} "
+                f"transactions={list(fault.source_transaction_observations)} "
+                f"committed={list(fault.committed_transactions)} "
+                f"original_token={fault.upload_token(fault.original)}\n"
+                f"{cluster.debug_logs()}"
+            )
+            assert int(replacement["source_owner"]["group_id"]) == receiver
+            assert (
+                replacement["command"]["spec"]["domain"]
+                == fault.original["command"]["spec"]["domain"]
+            )
+        else:
+            assert fault.replacement is None, cluster.debug_logs()
+        # Bypass the fault proxy to replay the old worker's exact command
+        # against the original store with its original route authorization.
+        donor_index, stale_fence = fault.original["_replay_target"]
+        assert stale_fence is not None
+        stale_request = {
+            key: value
+            for key, value in fault.original.items()
+            if not key.startswith("_")
+        }
+        stale_headers = backups.internal_service_headers() | {
+            "X-Antfly-Catalog-Route-Fence": stale_fence,
+            "X-Antfly-Catalog-Route-Deadline-Ms": "1000",
+        }
+
+        def merge_finished():
+            state = snapshot()
+            for merge in state["merge_transitions"]:
+                if (
+                    int(merge["donor_group_id"]) == donor
+                    and int(merge["receiver_group_id"]) == receiver
+                ):
+                    return merge["phase"] == "finalized"
+            # Metadata can collect the terminal transition before this poll.
+            # Cutover and reclamation have already been observed, so require
+            # the retired donor's placement to be gone as well.
+            return all(
+                int(placement["record"]["group_id"]) != donor
+                for placement in state["placement_intents"]
+            )
+
+        def stale_worker_rejected():
+            response = session.post(
+                cluster.data_urls[donor_index] + fault.original["_fault_path"],
+                headers=stale_headers,
+                json=stale_request,
+                timeout=3,
+            )
+            assert response.status_code in (409, 503), response.text
+            # The owner can already be retired by the time this replay
+            # arrives. Its durable reclamation receipt was observed above.
+            return response.status_code == 409 or merge_finished()
+
+        assert wait_until(stale_worker_rejected, timeout_s=20), cluster.debug_logs()
+        assert checkpoint() == after
+        with fault.lock:
+            original_token = fault.upload_token(fault.original)
+            original_commits = fault.committed_transactions.get(original_token, set())
+            if fault.window == "cdc_accepted":
+                assert len(original_commits) == 1, fault.committed_transactions
+            else:
+                assert not original_commits, fault.committed_transactions
+                replacement_token = fault.upload_token(replacement)
+                assert (
+                    len(fault.committed_transactions.get(replacement_token, ())) == 1
+                ), fault.committed_transactions
+        cdc._run_psql(f"""
+            INSERT INTO {provider} (id, name, tier)
+            VALUES ('after-cutover', 'continued', 'gold')
+        """)
+        assert wait_until(lambda: current_document("after-cutover"), timeout_s=30) == {
+            "id": "after-cutover",
+            "name": "continued",
+            "tier": "gold",
+        }
+        assert wait_until(
+            lambda: (current := checkpoint()) and current != after, timeout_s=30
+        ), cluster.debug_logs()
+
+        if not wait_until(merge_finished, timeout_s=60):
+            state = snapshot()
+            donor_placements = [
+                placement
+                for placement in state["placement_intents"]
+                if int(placement["record"]["group_id"]) == donor
+            ]
+            donor_reports = [
+                (store["store_id"], store["health_class"], report)
+                for store in state["stores"]
+                for report in store.get("group_statuses") or []
+                if int(report["group_id"]) == donor
+            ]
+            pytest.fail(
+                f"Donor placements: {donor_placements}\n"
+                f"Donor Raft reports: {donor_reports}\n"
+                f"Owner failures: {fault.failed_responses()}\n{cluster.debug_logs()}"
+            )
+
+
+@backups.both_replication_backends
+@pytest.mark.parametrize("owner_link_fault", ["release"], indirect=True)
+def test_online_merge_recovers_cold_donor_after_cutover(
+    faulted_merge_cluster, owner_link_fault
+):
+    fault = owner_link_fault
+
+    def interrupt(cluster, table_id, donor, receiver, _table_name, _documents):
+        assert wait_until(fault.observed, timeout_s=90, interval_s=0.1), (
+            f"never reached release\n{cluster.debug_logs()}"
+        )
+
+        def published_cutover():
+            for snapshot in cluster.metadata_snapshots(request_timeout_s=3):
+                if snapshot is None:
+                    continue
+                online = next(
+                    (
+                        record.get("online")
+                        for record in snapshot["merge_transitions"]
+                        if int(record["donor_group_id"]) == donor
+                        and int(record["receiver_group_id"]) == receiver
+                    ),
+                    None,
+                )
+                if online is None or online["phase"] != "release":
+                    continue
+                live = {
+                    int(record["group_id"])
+                    for record in snapshot["ranges"]
+                    if int(record["table_id"]) == table_id
+                }
+                assert donor not in live and receiver in live and len(live) == 2
+                return online
+            return None
+
+        online = wait_until(published_cutover, timeout_s=30, interval_s=0.25)
+        assert online is not None, cluster.debug_logs()
+
+        # A cold restart forces release to find the physical donor after its
+        # public route has gone, even when no data process kept it mounted.
+        for process in cluster.data_procs:
+            process.kill()
+        for process in cluster.data_procs:
+            process.wait(timeout=10)
+        fault.clear_observed()
+        try:
+            for index in range(len(cluster.data_procs)):
+                cluster.restart_crashed_node(metadata=False, index=index)
+            assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
+                f"cold donor never resumed release\n{cluster.debug_logs()}"
+            )
+        finally:
+            fault.heal()
+        return online
+
+    backups._exercise_online_document_merge(
+        faulted_merge_cluster, after_accept=interrupt
+    )
+
+
 @pytest.mark.parametrize(
     "owner_link_fault,crash",
     [
@@ -769,7 +1589,6 @@ def faulted_merge_cluster(owner_link_fault, three_by_three_backup_cluster):
         ("snapshot", "owner"),
         ("finalize", "owner"),
         ("release", "coordinator"),
-        ("release", "donor_restart"),
         ("snapshot", "raft_quorum"),
         ("snapshot", "status_latency"),
         ("release", "reply_loss"),
@@ -923,25 +1742,6 @@ def test_online_merge_recovers_after_owner_link_outage_and_crash(
                     cluster, session, table_name, tail
                 )
             documents.update(tail)
-        if crash == "donor_restart":
-            # Every source owner becomes cold after its serving range has
-            # retired. Recovery must prepare it from lifecycle authority;
-            # cached handles on another replica cannot hide the missing route.
-            for process in cluster.data_procs:
-                process.kill()
-            for process in cluster.data_procs:
-                process.wait(timeout=10)
-            fault.clear_observed()
-            try:
-                for index in range(len(cluster.data_procs)):
-                    cluster.restart_crashed_node(metadata=False, index=index)
-                assert wait_until(fault.observed, timeout_s=60, interval_s=0.1), (
-                    "cold donor never resumed release",
-                    cluster.debug_logs(),
-                )
-            finally:
-                fault.heal()
-            return online
         if crash == "status_latency":
             fault.status_delay_s = 1.1
             fault.heal()
@@ -1278,3 +2078,93 @@ def test_online_fk_merge_preserves_shadow_claims_and_retained_references(
             timeout_s=60,
         ), cluster.debug_logs()
         timings.mark("verify.post_cutover_cascade")
+
+
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_merge_admission_observes_uncertain_submission_without_replaying(lost_reply):
+    attempts, observations = [], []
+    now = [0.0]
+
+    def submit(remaining):
+        attempts.append(remaining)
+        assert len(attempts) <= 2, "uncertain mutation was resubmitted"
+        if len(attempts) == 2 and lost_reply:
+            raise requests.Timeout("reply lost")
+        result = requests.Response()
+        result.status_code = 503
+        result._content = b"metadata authority unavailable"
+        result.headers["X-Antfly-Raft-Mutation-Outcome"] = (
+            "not-proposed-v1" if len(attempts) == 1 else "unknown-v1"
+        )
+        if len(attempts) == 1:
+            result.headers["X-Antfly-Metadata-Mutation-Not-Admitted"] = "true"
+        return result
+
+    def observe(remaining):
+        observations.append(remaining)
+        if len(observations) == 1:
+            raise requests.Timeout("observation timed out")
+        return len(observations) == 3
+
+    backups._admit_metadata_transition(
+        submit,
+        observe,
+        timeout_s=1,
+        clock=lambda: now[0],
+        sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+    )
+    assert len(attempts) == 2 and len(observations) == 3
+    assert all(0 < remaining <= 1 for remaining in attempts + observations)
+
+
+@pytest.mark.parametrize("outcome", [None, "unknown-v1", "not-proposed-v1"])
+def test_merge_admission_never_blindly_retries_unproven_rejections(outcome):
+    attempts = []
+    now = [0.0]
+
+    def submit(remaining):
+        attempts.append(remaining)
+        result = requests.Response()
+        result.status_code = 503
+        result._content = b"unavailable"
+        if outcome:
+            result.headers["X-Antfly-Raft-Mutation-Outcome"] = outcome
+        return result
+
+    with pytest.raises(AssertionError):
+        backups._admit_metadata_transition(
+            submit,
+            lambda remaining: False,
+            timeout_s=0.2,
+            clock=lambda: now[0],
+            sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+        )
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_merge_admission_rejects_late_success(uncertain):
+    now = [0.0]
+
+    def submit(remaining):
+        result = requests.Response()
+        result.status_code = 503 if uncertain else 202
+        result._content = b""
+        if uncertain:
+            result.headers["X-Antfly-Raft-Mutation-Outcome"] = "unknown-v1"
+        else:
+            now[0] = 2
+        return result
+
+    def observe(remaining):
+        now[0] = 2
+        return True
+
+    with pytest.raises(AssertionError, match="exceeded its deadline"):
+        backups._admit_metadata_transition(
+            submit,
+            observe,
+            timeout_s=1,
+            clock=lambda: now[0],
+            sleep=lambda delay: now.__setitem__(0, now[0] + delay),
+        )

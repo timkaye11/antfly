@@ -62,6 +62,7 @@ PACKAGE_ENTRYPOINTS = (
 # Generated data modules resolve to their producers. Only Zig's standard library
 # and build-generated configuration constants terminate traversal.
 SOURCE_MODULES = {
+    "antfly_compress": ("zig/lib/compress/src/mod.zig",),
     "antfly_documents": ("zig/lib/documents/src/root.zig",),
     "antfly_media": ("zig/lib/media/src/mod.zig",),
     "antfly_video": ("zig/lib/video/src/mod.zig",),
@@ -108,6 +109,7 @@ SOURCE_MODULES = {
         "zig/pkg/antfly-server-api/src/openapi/generated/antfly_usermgr_server_openapi/root.zig",
     ),
     "antfly_cancellation": ("zig/lib/runtime/src/cancellation.zig",),
+    "antfly_chat_context": ("zig/lib/chat_context/root.zig",),
     "antfly_cache_budget": ("zig/lib/runtime/src/cache_budget.zig",),
     "antfly_runtime_abi": ("zig/lib/runtime/src/root.zig",),
     "antfly_private_error_diagnostics": (
@@ -330,6 +332,7 @@ SOURCE_MODULES = {
     "antfly_storage_root": ("zig/pkg/antfly-embedded/src/capi_embedded_root.zig",),
     "antfly_synthesizing": ("zig/lib/synthesizing/src/mod.zig",),
     "antfly_transcribing": ("zig/lib/transcribing/src/mod.zig",),
+    "antfly_tile": ("zig/lib/tile/src/mod.zig",),
     "antfly_vector": ("zig/lib/vector/src/mod.zig",),
     "antfly_vectorindex": ("zig/lib/vectorindex/src/mod.zig",),
     "bloom": ("zig/lib/bloom/src/mod.zig",),
@@ -374,7 +377,6 @@ SOURCE_MODULES = {
         "zig/pkg/antfly-embedded/src/runtime_failure_identity.zig",
     ),
     "kernel_owner_abi": ("zig/pkg/antfly-embedded/src/storage/kernel_owner_abi.zig",),
-    "lmdb_engine": ("zig/lib/lmdb/src/root.zig",),
     "local_query_client": ("zig/pkg/antfly-embedded/src/storage/query_client.zig",),
     "local_query_abi": ("zig/pkg/antfly-embedded/src/storage/local_query_abi.zig",),
     "metal_jit_identity": ("zig/pkg/inference/tools/jit_identity.zig",),
@@ -404,7 +406,7 @@ SOURCE_MODULES = {
     "structlog": ("zig/lib/structlog/src/root.zig",),
     "usermgr_storage": ("zig/pkg/antfly/src/usermgr/storage_imports.zig",),
     "vopr": ("zig/lib/vopr/src/root.zig",),
-    "xla_proto": ("zig/lib/pjrt/proto/xla_proto_stub.zig",),
+    "xla_proto": ("zig/lib/pjrt/proto/xla_proto.zig",),
 }
 CONFIGURATION_IMPORTS = {
     "apple_native_options",
@@ -442,11 +444,12 @@ SERVER_ENTRYPOINTS = (
 
 def server_only_sources() -> set[str]:
     owners = set(SERVER_ENTRYPOINTS)
-    directory = ROOT / SERVER_SOURCE_ROOT / "storage/hot_standby"
-    owners.update(
-        path.relative_to(ROOT / SERVER_SOURCE_ROOT).as_posix()
-        for path in directory.rglob("*.zig")
-    )
+    source_root = ROOT / SERVER_SOURCE_ROOT
+    for directory in ("replication/hot_standby", "storage/hot_standby"):
+        owners.update(
+            path.relative_to(source_root).as_posix()
+            for path in (source_root / directory).rglob("*.zig")
+        )
     return owners
 
 

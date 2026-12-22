@@ -1,17 +1,29 @@
 # Decisions
 
-Standalone decisions use `POST /decisions` (`/ai/v1/decisions` on the standalone
-server). Named question and answer arrays, `input`, `choices`, `levels` and
+Send decisions to `POST /ai/v1/decisions` or its imperative alias
+`POST /ai/v1/decide`. Both accept the same requests and return the same responses.
+Named question and answer arrays, `input`, `choices`, `levels` and
 predicate `probability` follow the [OpenAI Decisions conventions](https://developers.openai.com/api/docs/guides/decisions).
 Antfly adds embedding similarity answers, multi-choice selection and text
 batches. Supported hosted providers also accept multimodal evidence; see the
 [gateway decision contract](inference-gateway.md#public-contracts)
-for provider and method restrictions. Native trained/embedding decisions and the
-browser surface retain their text restrictions. Choice values are strings and
+for provider and method restrictions. The CUDA inference node accepts inline still
+images for GLiDE-27B through the same decision endpoint and CLI. Other native
+trained checkpoints, embedding decisions and the browser use text.
+[GLiDE-27B request examples](../guides/models/glide.mdx#run-glide-27b-on-cuda)
+
+Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
 
+**Choose a stable, descriptive question name.** GLiNER2.5-Decide receives
+`name` as its classification task and `instructions` as its prompt. Changing
+either can change the answer and probabilities. For “How did this member
+vote?”, use `vote`. A name like `voted_against` suggests a different question.
+Keep tracking IDs in the caller and map them to question names. Recheck
+thresholds on representative data whenever you rename a task.
+
 `/extract` retains entities, relations, attributes, structured records and
-ordinary classification. Standalone Laya, OpenDecider and EmbeddingGemma
+ordinary classification. Standalone GLiDE, Laya, OpenDecider and EmbeddingGemma
 workflows use `/decisions`. The unreleased extraction decision output and
 Boolean and ordinal decision modes have been removed.
 
@@ -97,7 +109,7 @@ and their combined expanded size is limited to 16 MiB before model admission.
 Model limits may reject smaller requests. Shared transport reduces request bytes;
 it does not imply shared model computation or lower billed token usage.
 
-`antfly-grep --decision-context shared-v1` opts into this format. Its default
+`grepaf --decision-context shared-v1` opts into this format. Its default
 `legacy` transport remains compatible with existing endpoints.
 
 ## Embedding similarity and multi-choice
@@ -137,6 +149,10 @@ curl --fail-with-body http://127.0.0.1:8080/ai/v1/decisions \
   -H 'Content-Type: application/json' --data-binary @decision.json
 antfly inference decisions ./models --request decision.json --backend metal
 ```
+
+Repeat `--request` to run several files against one loaded model; the CLI prints
+one JSON response per line. `--repeat N` re-runs the files N times, interleaved,
+and prints each file's median and minimum latency on stderr.
 
 The inference listener serves `/decisions` directly (default port 8090).
 Existing binding methods consume the same JSON: C `antfly_inference_decide_json`,
@@ -199,7 +215,8 @@ predicates require trained deciders. A database handle alone does not configure
 SQL providers.
 
 Validate quality, thresholds and resource limits on your workload before
-deployment. Preparation and limits are in [Laya](../guides/models/laya.mdx) and
+deployment. Preparation and limits are in [GLiDE](../guides/models/glide.mdx),
+[Laya](../guides/models/laya.mdx) and
 [EmbeddingGemma 2](../guides/models/embeddinggemma2.mdx).
 
 ## Decider cascades
@@ -410,3 +427,17 @@ Probabilities from different models are not calibrated against each other, so
 set each band on labelled examples for the models involved and measure how
 often inputs escalate. The trace has what an evaluation needs: the answering
 stage, whether each answer escalated, and per-stage usage.
+
+### GLiNER schema characters and validation
+
+GLiNER reserves `(` and `)` in classification schema strings, including
+question names, instructions, choice values, and descriptions. For an aside,
+write `yes [in favor]`. Ordinary input text can contain parentheses.
+GLiNER also reserves `[P]`, `[L]`, `[C]`, `[E]`, `[R]`, `[DESCRIPTION]`,
+`[EXAMPLE]`, `[OUTPUT]`, `[SEP_TEXT]`, and `[SEP_STRUCT]` in schema strings.
+
+For a choice question, supply `instructions` and an array of objects such
+as `[{"value":"yes"},{"value":"no"}]`. Check the HTTP 400 response's
+`path` for a JSON Pointer such as `/questions/0/choices/1/description`.
+A reserved marker appears in `reserved`. Trained models that reject choice
+examples report `UNSUPPORTED_FEATURE` with the model and examples path.

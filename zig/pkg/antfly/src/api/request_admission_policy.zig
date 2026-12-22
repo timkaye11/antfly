@@ -28,6 +28,31 @@ pub const PublicOperationPolicy = struct {
 /// that deliberately bypass foreground admission. A newly generated route
 /// therefore fails its contract test until its resource class is reviewed.
 pub const public_operation_policies = [_]PublicOperationPolicy{
+    // Graph execution selects query/write admission after bounded compilation,
+    // as SQL does. Catalog DDL and transaction receipt reads stay control-plane.
+    .{ .operation_id = "listGraphs", .class = .none },
+    .{ .operation_id = "getGraph", .class = .none },
+    .{ .operation_id = "createGraph", .class = .none },
+    .{ .operation_id = "updateGraph", .class = .none },
+    .{ .operation_id = "dropGraph", .class = .none },
+    .{ .operation_id = "executeGraphQuery", .class = .none },
+    .{ .operation_id = "getTransactionStatus", .class = .none },
+    // Privacy previews invoke providers and findings scan bounded storage pages.
+    // Durable policy/scan updates share write admission with curation changes.
+    .{ .operation_id = "getTablePrivacy", .class = .none },
+    .{ .operation_id = "getNamespaceTablePrivacy", .class = .none },
+    .{ .operation_id = "getTablePrivacyScan", .class = .none },
+    .{ .operation_id = "getNamespaceTablePrivacyScan", .class = .none },
+    .{ .operation_id = "putTablePrivacy", .class = .write },
+    .{ .operation_id = "putNamespaceTablePrivacy", .class = .write },
+    .{ .operation_id = "startTablePrivacyScan", .class = .write },
+    .{ .operation_id = "startNamespaceTablePrivacyScan", .class = .write },
+    .{ .operation_id = "previewTablePrivacy", .class = .query },
+    .{ .operation_id = "previewNamespaceTablePrivacy", .class = .query },
+    .{ .operation_id = "listTablePrivacyFindings", .class = .query },
+    .{ .operation_id = "listNamespaceTablePrivacyFindings", .class = .query },
+    .{ .operation_id = "queryTablePrivacyFindings", .class = .query },
+    .{ .operation_id = "queryNamespaceTablePrivacyFindings", .class = .query },
     // Resolver model calls share query admission; durable curation shares write admission.
     .{ .operation_id = "listResolvers", .class = .none },
     .{ .operation_id = "namespaceListResolvers", .class = .none },
@@ -121,8 +146,16 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "lookupNamespaceTableDocument", .class = .none },
     .{ .operation_id = "listNamespaceTableIndexes", .class = .none },
     .{ .operation_id = "getNamespaceTableIndex", .class = .none },
+    .{ .operation_id = "getNamespaceTableIndexPublication", .class = .none },
     .{ .operation_id = "createNamespaceTableIndex", .class = .none },
     .{ .operation_id = "dropNamespaceTableIndex", .class = .none },
+    // Index aliases are catalog bindings; swapping one runs no query.
+    .{ .operation_id = "getNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "putNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "deleteNamespaceTableIndexAlias", .class = .none },
+    .{ .operation_id = "getTableIndexAlias", .class = .none },
+    .{ .operation_id = "putTableIndexAlias", .class = .none },
+    .{ .operation_id = "deleteTableIndexAlias", .class = .none },
     .{ .operation_id = "queryNamespaceTable", .class = .query },
     .{ .operation_id = "renameNamespaceTable", .class = .none },
     .{ .operation_id = "restoreNamespaceTable", .class = .none },
@@ -184,11 +217,15 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     // SQL execution selects query/write admission after bounded compilation
     // or prepared-plan lookup; preparation/close do not execute data work.
     .{ .operation_id = "executeSQL", .class = .none },
+    // Observation of a durable catalog receipt performs no SQL execution.
+    .{ .operation_id = "getSQLCatalogOperation", .class = .none },
     .{ .operation_id = "prepareSQL", .class = .none },
     .{ .operation_id = "openSQLConnection", .class = .none },
     .{ .operation_id = "closeSQLConnection", .class = .none },
     .{ .operation_id = "closePreparedSQL", .class = .none },
     .{ .operation_id = "executePreparedSQL", .class = .none },
+    // Notification polling reads a connection's queue, not table data.
+    .{ .operation_id = "pollSQLNotifications", .class = .none },
     .{ .operation_id = "restore", .class = .none },
     .{ .operation_id = "listRestoreJobs", .class = .none },
     .{ .operation_id = "getRestoreJob", .class = .none },
@@ -202,6 +239,11 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "createTable", .class = .none },
     .{ .operation_id = "dropTable", .class = .none },
     .{ .operation_id = "listArtifactEnrichments", .class = .none },
+    // Dependency inspection reads artifact state and retained lineage from
+    // the table's shards, so it is admitted as a query.
+    .{ .operation_id = "getArtifactDependencies", .class = .query },
+    .{ .operation_id = "analyzeDependencyImpact", .class = .query },
+    .{ .operation_id = "countEnrichmentOutputs", .class = .query },
     .{ .operation_id = "putArtifactEnrichment", .class = .none },
     .{ .operation_id = "deleteArtifactEnrichment", .class = .none },
     .{ .operation_id = "reprocessDocumentArtifactRange", .class = .none },
@@ -234,6 +276,9 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "reprocessDocumentArtifact", .class = .none },
     .{ .operation_id = "listIndexes", .class = .none },
     .{ .operation_id = "getIndex", .class = .none },
+    .{ .operation_id = "getIndexPublication", .class = .none },
+    .{ .operation_id = "getSchemaValidationPublication", .class = .none },
+    .{ .operation_id = "getNamespaceSchemaValidationPublication", .class = .none },
     .{ .operation_id = "createIndex", .class = .none },
     .{ .operation_id = "dropIndex", .class = .none },
     .{ .operation_id = "executeGraphMetricAction", .class = .none },
@@ -270,6 +315,11 @@ pub const public_operation_policies = [_]PublicOperationPolicy{
     .{ .operation_id = "stageTransactionSession", .class = .none },
     .{ .operation_id = "stageTransactionWrite", .class = .none },
 };
+
+/// Background research and retrieval passes one tenant may have queued or
+/// running at once on a node, so one tenant's long jobs cannot occupy the
+/// whole background lane.
+pub const max_background_agent_passes_per_tenant: usize = 2;
 
 pub fn publicOperationClass(operation_id: []const u8) ?Class {
     for (public_operation_policies) |policy| {

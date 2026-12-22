@@ -27,23 +27,23 @@ const admin_api = @import("../../admin/mod.zig");
 const admin = @import("admin.zig");
 const admin_cli = @import("admin_cli.zig");
 const backup_manifest = @import("backup_manifest.zig");
-const commit_gate = @import("commit_gate.zig");
-const fencing = @import("fencing.zig");
+const commit_gate = @import("../../replication/hot_standby/commit_gate.zig");
+const fencing = @import("../../replication/hot_standby/fencing.zig");
 const metrics = @import("metrics.zig");
 const owner_job_gate = @import("owner_job_gate.zig");
 const operator = @import("operator.zig");
-const primary_mod = @import("primary.zig");
-const read_gate = @import("read_gate.zig");
-const rejoin = @import("rejoin.zig");
-const replication_api = @import("replication_api.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
+const read_gate = @import("../../replication/hot_standby/read_gate.zig");
+const rejoin = @import("../../replication/hot_standby/rejoin.zig");
+const replication_api = @import("../../replication/hot_standby/replication_api.zig");
 const replication_log = @import("replication_log.zig");
 const replication_record = @import("antfly_local_sources").storage_db_replication_record;
-const session = @import("session.zig");
+const session = @import("../../replication/hot_standby/session.zig");
 const slot_store = @import("slot_store.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const status = @import("status.zig");
 const validation = @import("validation.zig");
-const write_gate = @import("write_gate.zig");
+const write_gate = @import("../../replication/hot_standby/write_gate.zig");
 
 var test_path_counter: u64 = 0;
 
@@ -2231,8 +2231,8 @@ test "storage.hot_standby admin exec runs slot lifecycle and status commands" {
 
     const prometheus_body = try renderPrometheusAlloc(alloc, primary_metrics);
     defer alloc.free(prometheus_body);
-    try expectContains(prometheus_body, "antfly_ha_primary_current_lsn 2\n");
-    try expectContains(prometheus_body, "antfly_ha_slot_apply_lag_lsn{slot=\"standby-a\"} 1\n");
+    try expectContains(prometheus_body, "antfly_standby_primary_current_lsn 2\n");
+    try expectContains(prometheus_body, "antfly_standby_slot_apply_lag_lsn{slot=\"standby-a\"} 1\n");
 
     const table_body = try renderTableAlloc(alloc, primary_metrics);
     defer alloc.free(table_body);
@@ -2250,7 +2250,7 @@ test "storage.hot_standby admin exec runs slot lifecycle and status commands" {
     var rendered = try executeAndRenderAlloc(alloc, .{ .primary = &primary }, rendered_plan);
     defer rendered.deinit(alloc);
     try std.testing.expectEqualStrings("text/plain; version=0.0.4", rendered.content_type);
-    try expectContains(rendered.body, "antfly_ha_primary_current_lsn 2\n");
+    try expectContains(rendered.body, "antfly_standby_primary_current_lsn 2\n");
 }
 
 test "storage.hot_standby admin exec renders operator plan command" {
@@ -2930,7 +2930,7 @@ test "storage.hot_standby admin exec runs read commit promote and rejoin command
     var fenced_assess_prometheus = try renderOutputAlloc(alloc, fenced_assess, fenced_assess_plan.output);
     defer fenced_assess_prometheus.deinit(alloc);
     try std.testing.expectEqualStrings("text/plain; version=0.0.4", fenced_assess_prometheus.content_type);
-    try expectContains(fenced_assess_prometheus.body, "antfly_ha_promotion_can_promote 1\n");
+    try expectContains(fenced_assess_prometheus.body, "antfly_standby_promotion_can_promote 1\n");
 
     var promote_plan = try admin_cli.parse(alloc, &.{ "--table", "promote", "--current-fence" });
     defer promote_plan.deinit(alloc);
@@ -2983,9 +2983,9 @@ test "storage.hot_standby admin exec runs read commit promote and rejoin command
     try expectContains(rejoin_json, "\"action\":\"reject_unfenced\"");
     const rejoin_prometheus = try renderPrometheusAlloc(alloc, rejoin_result);
     defer alloc.free(rejoin_prometheus);
-    try expectContains(rejoin_prometheus, "antfly_ha_rejoin_action_code 0\n");
-    try expectContains(rejoin_prometheus, "antfly_ha_rejoin_reason_code 0\n");
-    try expectContains(rejoin_prometheus, "antfly_ha_rejoin_rejected_unfenced 1\n");
+    try expectContains(rejoin_prometheus, "antfly_standby_rejoin_action_code 0\n");
+    try expectContains(rejoin_prometheus, "antfly_standby_rejoin_reason_code 0\n");
+    try expectContains(rejoin_prometheus, "antfly_standby_rejoin_rejected_unfenced 1\n");
 
     const read_json = try renderJsonAlloc(alloc, read);
     defer alloc.free(read_json);

@@ -16,12 +16,13 @@
 const std = @import("std");
 const embedded_db = @import("antfly_embedded_db");
 const embedded_api = @import("antfly_embedded_api");
-const termite = @import("inference_runtime");
+const inference_runtime = @import("inference_runtime");
 
+pub const panic = inference_runtime.panic;
 pub const std_options_debug_io: std.Io = .failing;
 
 comptime {
-    _ = termite; // force termite export fn declarations into the binary
+    _ = inference_runtime; // force inference export fn declarations into the binary
 }
 
 pub const std_options: std.Options = .{
@@ -41,7 +42,7 @@ const Api = embedded_api.Api;
 const MemoryStorage = embedded_db.MemoryStorage;
 const DenseEmbedder = embedded_db.DenseEmbedder;
 
-// Termite WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
+// Antfly Inference WASM export functions — accessed via linker symbols since they are `export fn`, not `pub fn`
 extern fn tokenize(tok_handle: u32, text_ptr: [*]const u8, text_len: u32, max_len: u32, out_ids_ptr: [*]i32, out_mask_ptr: [*]i32) u32;
 extern fn embed(model_handle: u32, ids_ptr: [*]const i64, ids_len: u32, mask_ptr: [*]const i64, mask_len: u32, batch_size: u32, seq_len: u32, out_ptr: [*]f32) u32;
 
@@ -50,18 +51,67 @@ var last_message_len: usize = 0;
 var last_result: ?[]u8 = null;
 var global_storage: ?MemoryStorage = null;
 var global_api: ?Api = null;
-var local_embedder: ?TermiteDenseEmbedder = null;
+var local_embedder: ?AntflyDenseEmbedder = null;
 
-// --- TermiteDenseEmbedder: bridges antfly's DenseEmbedder vtable to termite WASM exports ---
+// --- Host file storage: the browser supplies files (OPFS) through env imports ---
 
-const TermiteDenseEmbedder = struct {
+extern fn antfly_host_fs_size(path_ptr: usize, path_len: usize) i64;
+extern fn antfly_host_fs_read(path_ptr: usize, path_len: usize, offset: u64, out_ptr: usize, out_len: usize) i64;
+extern fn antfly_host_fs_write(path_ptr: usize, path_len: usize, ptr: usize, len: usize, append: u32) i64;
+extern fn antfly_host_fs_sync(path_ptr: usize, path_len: usize) i64;
+extern fn antfly_host_fs_rename(old_ptr: usize, old_len: usize, new_ptr: usize, new_len: usize) i64;
+extern fn antfly_host_fs_remove(path_ptr: usize, path_len: usize, tree: u32) i64;
+extern fn antfly_host_fs_list(path_ptr: usize, path_len: usize, dirs: u32, out_ptr: usize, out_len: usize) i64;
+extern fn antfly_host_fs_now_ns() u64;
+
+const host_fs = struct {
+    fn size(_: ?*anyopaque, path: []const u8) i64 {
+        return antfly_host_fs_size(@intFromPtr(path.ptr), path.len);
+    }
+    fn read(_: ?*anyopaque, path: []const u8, offset: u64, out: []u8) i64 {
+        return antfly_host_fs_read(@intFromPtr(path.ptr), path.len, offset, @intFromPtr(out.ptr), out.len);
+    }
+    fn write(_: ?*anyopaque, path: []const u8, bytes: []const u8, append: bool) i64 {
+        return antfly_host_fs_write(@intFromPtr(path.ptr), path.len, @intFromPtr(bytes.ptr), bytes.len, @intFromBool(append));
+    }
+    fn sync(_: ?*anyopaque, path: []const u8) i64 {
+        return antfly_host_fs_sync(@intFromPtr(path.ptr), path.len);
+    }
+    fn rename(_: ?*anyopaque, old: []const u8, new: []const u8) i64 {
+        return antfly_host_fs_rename(@intFromPtr(old.ptr), old.len, @intFromPtr(new.ptr), new.len);
+    }
+    fn remove(_: ?*anyopaque, path: []const u8, tree: bool) i64 {
+        return antfly_host_fs_remove(@intFromPtr(path.ptr), path.len, @intFromBool(tree));
+    }
+    fn list(_: ?*anyopaque, path: []const u8, dirs: bool, out: []u8) i64 {
+        return antfly_host_fs_list(@intFromPtr(path.ptr), path.len, @intFromBool(dirs), @intFromPtr(out.ptr), out.len);
+    }
+    fn now(_: ?*anyopaque) u64 {
+        return antfly_host_fs_now_ns();
+    }
+};
+
+var host_file_storage: embedded_db.HostFileStorage = .init(.{
+    .size = host_fs.size,
+    .read = host_fs.read,
+    .write = host_fs.write,
+    .sync = host_fs.sync,
+    .rename = host_fs.rename,
+    .remove = host_fs.remove,
+    .list = host_fs.list,
+    .now_ns = host_fs.now,
+});
+
+// --- AntflyDenseEmbedder: bridges antfly's DenseEmbedder vtable to Antfly Inference WASM exports ---
+
+const AntflyDenseEmbedder = struct {
     model_handle: u32,
     tok_handle: u32,
     max_seq_len: u32,
     hidden_size: u32,
 
     fn embedDense(ptr: *anyopaque, alloc: std.mem.Allocator, _: []const u8, text: []const u8, dims: u32) anyerror![]f32 {
-        const self: *TermiteDenseEmbedder = @ptrCast(@alignCast(ptr));
+        const self: *AntflyDenseEmbedder = @ptrCast(@alignCast(ptr));
         const wasm_alloc = std.heap.wasm_allocator;
         const max_len = self.max_seq_len;
 
@@ -113,7 +163,7 @@ const TermiteDenseEmbedder = struct {
         return result;
     }
 
-    fn interface(self: *TermiteDenseEmbedder) DenseEmbedder {
+    fn interface(self: *AntflyDenseEmbedder) DenseEmbedder {
         return .{
             .ptr = self,
             .dense_embed_fn = embedDense,
@@ -203,6 +253,46 @@ fn closeState() void {
     closeApiOnly();
     if (global_storage) |*storage| storage.deinit();
     global_storage = null;
+}
+
+fn openHostFiles(path: []const u8) !void {
+    closeState();
+    installHostRenderer();
+    global_api = try Api.openHosted(allocator(), path, .{
+        .table_name = "docs",
+        .db = .{
+            .primary_backend = .{ .lsm = .{ .flush_threshold = 1 } },
+            .storage = host_file_storage.storage(),
+        },
+    });
+    errdefer closeApiOnly();
+    const indexes = try global_api.?.db.listIndexes(allocator());
+    defer embedded_db.types.freeIndexConfigs(allocator(), indexes);
+    for (indexes) |index| {
+        if (std.mem.eql(u8, index.name, "full_text_index_v0")) return;
+    }
+    try global_api.?.db.addIndex(.{
+        .name = "full_text_index_v0",
+        .kind = .full_text,
+        .config_json = "{}",
+    });
+}
+
+/// Open (or reopen) a hosted database whose files the host provides through
+/// the `antfly_host_fs_*` imports (in browsers, an OPFS pool). A new database
+/// receives the default full-text index.
+pub export fn antfly_embedded_open_host_fs(path_ptr: usize, path_len: usize) u32 {
+    const path = inputSlice(path_ptr, path_len);
+    if (path.len == 0 or path[0] != '/') {
+        setMessage("InvalidPath");
+        return 1;
+    }
+    openHostFiles(path) catch |err| {
+        setMessage(@errorName(err));
+        return 1;
+    };
+    setMessage("ok");
+    return 0;
 }
 
 fn openWithCurrentStorage(add_index: bool) !void {

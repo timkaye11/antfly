@@ -55,11 +55,42 @@ pub const NativeResidualLocationPlane = struct {
             .residual_checksum = self.residual_checksums[index],
         };
     }
+
+    pub fn slice(self: @This(), start: usize, end: usize) @This() {
+        return .{
+            .reader_generations = self.reader_generations[start..end],
+            .reader_shard_ids = self.reader_shard_ids[start..end],
+            .revisions = self.revisions[start..end],
+            .residual_offsets = self.residual_offsets[start..end],
+            .residual_lengths = self.residual_lengths[start..end],
+            .residual_checksums = self.residual_checksums[start..end],
+        };
+    }
 };
 const Allocator = std.mem.Allocator;
 const vec = @import("antfly_vector").vector;
 
 pub const HBCConfig = struct {
+    pub fn newIndexBits(self: HBCConfig) u8 {
+        return if (self.quantization_bits != 0) self.quantization_bits else self.defaultBits();
+    }
+
+    pub fn defaultBits(self: HBCConfig) u8 {
+        return if (self.use_quantization and self.dims >= 2) 4 else 1;
+    }
+
+    // Select rotation only after reading the persisted width. Older one-bit
+    // indexes may have neither a width byte nor an explicit rotation option.
+    pub fn applyStoredBits(self: *HBCConfig, bits: u8) !void {
+        if (bits == 0 or bits > 8) return error.Corrupted;
+        if (bits > 1) {
+            if (self.dims < 2) return error.InvalidIndexConfig;
+            if (self.quantization_bits == 0) self.use_random_ortho_trans = true;
+            if (!self.use_random_ortho_trans) return error.QuantizationBitsRequireRotation;
+        }
+        self.quantization_bits = bits;
+    }
+
     pub const RerankPolicy = enum {
         always,
         boundary,
@@ -90,6 +121,8 @@ pub const HBCConfig = struct {
     dims: u32,
     metric: vec.DistanceMetric = .l2_squared,
     split_algo: vec.ClustAlgorithm = .kmeans,
+    /// Opt-in CPU L2 e-means for ordinary binary leaf splits only.
+    experimental_emeans_leaf_splits: bool = false,
     branching_factor: u32 = 16,
     leaf_size: u32 = 100,
     search_width: u32 = 32,
@@ -106,13 +139,16 @@ pub const HBCConfig = struct {
     /// extended RaBitQ codes (`antfly_vector.rabitq_ex`) and leaf scoring
     /// refines 1-bit estimates with them (`quantization_refine`). Extended
     /// codes assume `use_random_ortho_trans`.
-    quantization_bits: u8 = 1,
+    /// Zero requests automatic selection at open. Never persist zero.
+    quantization_bits: u8 = 0,
     quantization_refine: QuantizationRefine = .near_cutoff,
     /// `near_cutoff` rescores a candidate when its 1-bit estimate minus this
     /// many 1-bit error bounds could still enter the heap. The 1-bit bound
     /// is roughly 1.3 standard deviations, so small values miss neighbors.
     quantization_refine_margin: f32 = 2,
     bulk_build_algo: BulkBuildAlgo = .hilbert_seeded,
+    /// Optional reservoir size for Lloyd and e-means bulk leaf training. Zero uses all rows.
+    bulk_build_training_sample_size: usize = 0,
     prefer_key_local_leaf_splits: bool = false,
     key_local_leaf_split_penalty: f32 = 1.10,
     max_cached_nodes: usize = 100_000,
@@ -147,6 +183,15 @@ pub const QuantizationRefine = enum {
 
 pub const StorageBackend = enum {
     lsm,
+    /// WS4-for-vectors: one native commit per HBC publication, via
+    /// `storage/native_catalog_backend.zig`, instead of an LSM instance (its
+    /// own WAL) on Lite's virtual filesystem. See
+    /// `docs/design/lite-performance/lite-single-commit-write-path.md`.
+    /// Lite-only: the hosted server never selects this. Orthogonal to the
+    /// experimental native posting-WAL raw-storage AUTHORITY mode
+    /// (`hbc_backend.OpenedBackend.native`): a `.native_catalog`-backed
+    /// index is never promoted to that mode.
+    native_catalog,
 };
 
 pub const BulkBuildAlgo = enum {
@@ -154,6 +199,8 @@ pub const BulkBuildAlgo = enum {
     hilbert_seeded,
     doc_key_seeded,
     kmeans,
+    /// Experimental CPU L2 leaf clustering; parent levels still use Lloyd.
+    emeans,
 };
 
 pub const Node = struct {
@@ -199,15 +246,20 @@ pub const Node = struct {
     }
 
     pub fn clone(self: Node, alloc: Allocator) !Node {
+        const centroid = try alloc.dupe(f32, self.centroid);
+        errdefer alloc.free(centroid);
+        const children = try alloc.dupe(u64, self.children);
+        errdefer alloc.free(children);
+        const members = try alloc.dupe(u64, self.members);
         return .{
             .id = self.id,
             .is_leaf = self.is_leaf,
             .level = self.level,
             .parent = self.parent,
-            .centroid = try alloc.dupe(f32, self.centroid),
+            .centroid = centroid,
             .covering_radius = self.covering_radius,
-            .children = try alloc.dupe(u64, self.children),
-            .members = try alloc.dupe(u64, self.members),
+            .children = children,
+            .members = members,
             .posting_state = self.posting_state,
             .backing = &.{},
         };
@@ -327,3 +379,37 @@ pub const SplitRebuildWork = struct {
         return self.right_only_members + self.mixed_right_members;
     }
 };
+
+test "node clone frees partial ownership after allocation failure" {
+    const Check = struct {
+        fn run(a: Allocator) !void {
+            var centroid = [_]f32{ 1, 2 };
+            var children = [_]u64{ 3, 4 };
+            var members = [_]u64{ 5, 6 };
+            const node: Node = .{ .id = 1, .is_leaf = false, .level = 1, .parent = 0, .centroid = &centroid, .children = &children, .members = &members };
+            var copy = try node.clone(a);
+            defer copy.deinit(a);
+            try std.testing.expectEqualSlices(f32, &centroid, copy.centroid);
+            try std.testing.expectEqualSlices(u64, &children, copy.children);
+            try std.testing.expectEqualSlices(u64, &members, copy.members);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+}
+
+test "HBC automatic width respects stored codecs and one-dimensional vectors" {
+    const defaults = HBCConfig{ .dims = 768 };
+    var fresh = defaults;
+    try fresh.applyStoredBits(fresh.newIndexBits());
+    try std.testing.expectEqual(@as(u8, 4), fresh.quantization_bits);
+    try std.testing.expect(fresh.use_random_ortho_trans);
+    var old = defaults;
+    try old.applyStoredBits(1);
+    try std.testing.expect(!old.use_random_ortho_trans);
+    try std.testing.expectEqual(@as(u8, 1), old.quantization_bits);
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 1 }).newIndexBits());
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 768, .use_quantization = false }).newIndexBits());
+    try std.testing.expectEqual(@as(u8, 1), (HBCConfig{ .dims = 768, .quantization_bits = 1 }).newIndexBits());
+    try std.testing.expectError(error.Corrupted, old.applyStoredBits(0));
+    try std.testing.expectError(error.QuantizationBitsRequireRotation, old.applyStoredBits(4));
+}

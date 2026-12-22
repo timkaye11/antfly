@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Negotiated native retained pages. Control operations keep their JSON wire
+//! Native retained SQL row pages. Control operations keep their JSON wire
 //! contract; page cells use the versioned, bounded SQL column block codec.
 const std = @import("std");
 const sources = @import("antfly_local_sources");
@@ -22,22 +22,10 @@ const View = sources.storage_relational_read_view.View;
 const spill = sources.sql_spill;
 const Datum = catalog.Row.Cell;
 const A = std.mem.Allocator;
-pub const media_type = "application/vnd.antfly.sql-page.v1";
-pub const magic = "ARP\x01";
-pub const compact_magic = "ARP\x02";
-pub const compact_media_type = "application/vnd.antfly.sql-page.v2";
-pub const Format = enum { json, v1, v2 };
-pub fn formatForAccept(accept: []const u8) Format {
-    if (std.mem.eql(u8, accept, compact_media_type)) return .v2;
-    if (std.mem.eql(u8, accept, media_type)) return .v1;
-    return .json;
-}
-pub fn isNative(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, magic) or std.mem.startsWith(u8, bytes, compact_magic);
-}
-// ARP1 freezes NCB1, including its native value encodings. Incompatible spill
-// or cell codec changes require a new media type, not silent wire evolution.
-const block_magic = "NCB\x01";
+pub const media_type = "application/vnd.antfly.sql-page.v2";
+const magic = "ARP\x02";
+// The page media type fixes the nested column block encoding.
+const block_magic = "NCB\x02";
 pub const max_bytes = 32 << 20;
 
 fn blob(w: *std.Io.Writer, bytes: []const u8) !void {
@@ -46,14 +34,11 @@ fn blob(w: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 pub fn encode(alloc: A, sequence: u64, rows: []const View.Row, after: ?[]const u8) ![]u8 {
-    return encodeVersion(alloc, sequence, rows, after, .v1);
+    return encodeMode(true, alloc, sequence, rows, after);
 }
-pub fn encodeVersion(alloc: A, sequence: u64, rows: []const View.Row, after: ?[]const u8, version: spill.ColumnarVersion) ![]u8 {
-    return encodeMode(true, alloc, sequence, rows, after, version);
-}
-fn encodeMode(comptime direct: bool, alloc: A, sequence: u64, rows: []const View.Row, after: ?[]const u8, version: spill.ColumnarVersion) ![]u8 {
+fn encodeMode(comptime direct: bool, alloc: A, sequence: u64, rows: []const View.Row, after: ?[]const u8) ![]u8 {
     var output_budget: sources.sql_memory_budget = .{ .backing = alloc, .limit = max_bytes };
-    return encodeBounded(direct, alloc, &output_budget, sequence, rows, after, version) catch |err| {
+    return encodeBounded(direct, alloc, &output_budget, sequence, rows, after) catch |err| {
         if (output_budget.exhausted) return error.RetainedReadPageTooLarge;
         // Every writer in this memory-only codec is allocating. Preserve the
         // allocator failure identity rather than leaking Writer.WriteFailed.
@@ -98,15 +83,59 @@ const RowPlan = struct {
         const mapping = self.ordinals orelse return self.input.cell(names[ordinal]);
         const source = mapping[ordinal] orelse return .{};
         const result = try self.input.typed_cells.?.at(source);
+        result.validateTemporal() catch return error.InvalidRetainedReadPage;
         if ((!try self.present(names, ordinal) and !result.sql_null) or
-            (result.sql_null and (result.value != .null or result.array != null or result.numeric != null)) or
-            (result.array != null and (result.value != .null or result.numeric != null or result.patterns != null)) or
-            (result.numeric != null and (result.value != .null or result.patterns != null))) return error.InvalidRetainedReadPage;
+            result.patterns() != null or
+            (result.sql_null and (result.value != .null or result.array != null or result.numeric != null or result.extension != null)) or
+            (result.array != null and (result.value != .null or result.numeric != null or result.extension != null)) or
+            (result.numeric != null and (result.value != .null or result.extension != null))) return error.InvalidRetainedReadPage;
         return result;
     }
 };
 
-fn encodeBounded(comptime direct: bool, alloc: A, output_budget: *sources.sql_memory_budget, sequence: u64, rows: []const View.Row, after: ?[]const u8, version: spill.ColumnarVersion) ![]u8 {
+test "retained read page validates tagged cell extensions before serialization" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const layout = try catalog.Row.TypedLayout.init(arena.allocator(), &.{"v"});
+    const instant: sources.sql_temporal_value.Value = .{ .timestamp = .{ .micros = 42 } };
+    var cells = [_]Datum{Datum.typedTemporal(&instant)};
+    const row: View.Row = .{ .id = "row", .version = 1, .schema_version = 1, .value = .null, .typed_cells = .{ .layout = layout, .values = &cells } };
+    const plan: RowPlan = .{ .input = &row, .ordinals = &.{0} };
+    try std.testing.expectEqual(@as(i64, 42), (try plan.value(&.{"v"}, 0)).temporal().?.timestamp.micros);
+    var extension_bytes: [64]u8 align(16) = undefined;
+    for ([_]Datum{
+        .{ .extension = &instant },
+        .{ .extension_kind = .temporal },
+        .{ .extension_kind = .temporal, .extension = &instant, .sql_null = true },
+        .{ .extension_kind = .patterns, .extension = &extension_bytes, .sql_null = false },
+        .{ .extension_kind = .temporal, .extension = &instant, .sql_null = false, .value = .{ .integer = 1 } },
+        .{ .numeric = @ptrCast(&extension_bytes), .sql_null = false, .value = .{ .integer = 1 } },
+    }) |invalid| {
+        cells[0] = invalid;
+        try std.testing.expectError(error.InvalidRetainedReadPage, plan.value(&.{"v"}, 0));
+    }
+    cells[0] = Datum.typedTemporal(&instant);
+    const encoded = try encode(std.testing.allocator, 7, &.{row}, null);
+    defer std.testing.allocator.free(encoded);
+    var decoded = try decode(std.testing.allocator, encoded, 7, 1, 1);
+    defer decoded.deinit();
+    const restored = try decoded.rows[0].cell("v");
+    try std.testing.expect(!restored.sql_null);
+    try std.testing.expectEqual(@as(i64, 42), restored.temporal().?.timestamp.micros);
+    const ranges = sources.sql_range_value;
+    var context: ranges.Context = .{ .alloc = arena.allocator() };
+    const range = try ranges.parseLeaky(&context, .numrange, "[1.00,10.000)");
+    cells[0] = Datum.typedRange(&range);
+    const range_encoded = try encode(std.testing.allocator, 8, &.{row}, null);
+    defer std.testing.allocator.free(range_encoded);
+    var range_decoded = try decode(std.testing.allocator, range_encoded, 8, 1, 1);
+    defer range_decoded.deinit();
+    const range_restored = try range_decoded.rows[0].cell("v");
+    try std.testing.expect(!range_restored.sql_null);
+    try std.testing.expectEqualStrings("[1.00,10.000)", try ranges.formatLeaky(&context, range_restored.range().?.*));
+}
+
+fn encodeBounded(comptime direct: bool, alloc: A, output_budget: *sources.sql_memory_budget, sequence: u64, rows: []const View.Row, after: ?[]const u8) ![]u8 {
     if (rows.len > 4096) return error.InvalidRetainedReadPage;
     var out: std.Io.Writer.Allocating = .init(output_budget.allocator());
     defer out.deinit();
@@ -145,7 +174,7 @@ fn encodeBounded(comptime direct: bool, alloc: A, output_budget: *sources.sql_me
     }
 
     const w = &out.writer;
-    try w.writeAll(if (version == .v1) magic else compact_magic);
+    try w.writeAll(magic);
     try w.writeInt(u64, sequence, .little);
     try w.writeInt(u32, @intCast(rows.len), .little);
     try w.writeInt(u32, @intCast(names.count()), .little);
@@ -155,8 +184,11 @@ fn encodeBounded(comptime direct: bool, alloc: A, output_budget: *sources.sql_me
         try blob(w, row.id);
         try w.writeInt(u64, row.version, .little);
         try w.writeInt(u32, row.schema_version, .little);
-        try w.writeByte(@intFromBool(row.expected_content_digest != null));
-        if (row.expected_content_digest) |digest| try w.writeAll(&digest);
+        if (row.stale_frozen_birth and (row.expected_content_digest != null or row.expected_mutation_revision != null)) return error.InvalidRetainedReadPage;
+        const digest_present: u8 = if (row.stale_frozen_birth) 3 else if (row.expected_mutation_revision != null) 2 else @intFromBool(row.expected_content_digest != null);
+        try w.writeByte(digest_present);
+        if (row.expected_content_digest) |digest| try w.writeAll(&digest) else if (digest_present == 2) return error.InvalidRetainedReadPage;
+        if (row.expected_mutation_revision) |revision| try w.writeInt(u64, revision, .little);
         if (row.document) |document| {
             const json = try std.json.Stringify.valueAlloc(a, document, .{});
             try blob(w, json);
@@ -229,11 +261,11 @@ fn encodeBounded(comptime direct: bool, alloc: A, output_budget: *sources.sql_me
                 if (prefix > max_bytes - 4) return error.RetainedReadPageTooLarge;
                 try response.appendNTimes(output_budget.allocator(), 0, 4);
                 const begin = response.items.len;
-                try spill.appendColumnarBatchVersion(output_budget.allocator(), b, &response, batch, ordinals[0..count], max_bytes, version);
+                try spill.appendColumnarBatchVersion(output_budget.allocator(), b, &response, batch, ordinals[0..count], max_bytes, .v2);
                 std.mem.writeInt(u32, response.items[prefix..][0..4], @intCast(response.items.len - begin), .little);
             } else {
                 // Frozen allocation path retained only as a test oracle.
-                const bytes = try spill.encodeColumnarBatchVersionAlloc(b, batch, ordinals[0..count], max_bytes, version);
+                const bytes = try spill.encodeColumnarBatchVersionAlloc(b, batch, ordinals[0..count], max_bytes, .v2);
                 try blob(w, bytes);
             }
             column += width;
@@ -277,8 +309,7 @@ pub fn decode(alloc: A, bytes: []const u8, sequence: u64, schema_version: u32, l
     const owned = try a.dupe(u8, bytes);
     var r: Reader = .{ .bytes = owned };
     const format = try r.take(magic.len);
-    const compact = std.mem.eql(u8, format, compact_magic);
-    if ((!compact and !std.mem.eql(u8, format, magic)) or try r.int(u64) != sequence) return error.InvalidRetainedReadPage;
+    if (!std.mem.eql(u8, format, magic) or try r.int(u64) != sequence) return error.InvalidRetainedReadPage;
     const count = try r.int(u32);
     const width = try r.int(u32);
     if (count > limit or width > 65536 or (count == 0 and width != 0)) return error.InvalidRetainedReadPage;
@@ -293,10 +324,12 @@ pub fn decode(alloc: A, bytes: []const u8, sequence: u64, schema_version: u32, l
         if (try r.int(u32) != schema_version) return error.InvalidRetainedReadPage;
         const has_digest = try r.int(u8);
         const digest: ?[32]u8 = switch (has_digest) {
-            0 => null,
-            1 => (try r.take(32))[0..32].*,
+            0, 3 => null,
+            1, 2 => (try r.take(32))[0..32].*,
             else => return error.InvalidRetainedReadPage,
         };
+        const revision: ?u64 = if (has_digest == 2) try r.int(u64) else null;
+        if (revision == 0) return error.InvalidRetainedReadPage;
         const document = if (try r.optional()) |json| try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .allocate = .alloc_if_needed, .parse_numbers = false }) else null;
         const presence = try a.alloc(bool, width);
         for (presence) |*flag| flag.* = switch (try r.int(u8)) {
@@ -304,7 +337,7 @@ pub fn decode(alloc: A, bytes: []const u8, sequence: u64, schema_version: u32, l
             1 => true,
             else => return error.InvalidRetainedReadPage,
         };
-        row.* = .{ .id = id, .version = version, .schema_version = schema_version, .value = .null, .typed_cells = .{ .layout = layout, .presence = presence }, .expected_content_digest = digest, .document = document };
+        row.* = .{ .id = id, .version = version, .schema_version = schema_version, .value = .null, .typed_cells = .{ .layout = layout, .presence = presence }, .expected_content_digest = digest, .expected_mutation_revision = revision, .stale_frozen_birth = has_digest == 3, .document = document };
     }
     var cache_blocks: std.ArrayList(spill.ColumnarBlock) = .empty;
     errdefer for (cache_blocks.items) |block| block.deinit();
@@ -316,7 +349,7 @@ pub fn decode(alloc: A, bytes: []const u8, sequence: u64, schema_version: u32, l
         for (blocks) |*block| {
             const k = @min(1024, width - column);
             const encoded = try r.required();
-            if (!std.mem.startsWith(u8, encoded, if (compact) "NCB\x02" else block_magic)) return error.InvalidRetainedReadPage;
+            if (!std.mem.startsWith(u8, encoded, block_magic)) return error.InvalidRetainedReadPage;
             try cache_blocks.ensureUnusedCapacity(a, 1);
             block.* = try spill.decodeColumnarBlockForForwarding(a, alloc, encoded, max_bytes);
             cache_blocks.appendAssumeCapacity(block.*);
@@ -356,19 +389,19 @@ fn consumerTests() type {
             for (values) |*value| value.* = Datum.json(.{ .integer = 42 });
             const rows = try sa.alloc(View.Row, 256);
             for (rows) |*row| row.* = .{ .id = "row", .version = 1, .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = values } };
-            for ([_]spill.ColumnarVersion{ .v1, .v2 }) |version| {
+            {
                 var old: sources.sql_memory_budget = .{ .backing = a, .limit = 8 << 20 };
-                const expected = try encodeMode(false, old.allocator(), 1, rows, "after", version);
+                const expected = try encodeMode(false, old.allocator(), 1, rows, "after");
                 defer old.allocator().free(expected);
                 var direct: sources.sql_memory_budget = .{ .backing = a, .limit = 8 << 20 };
-                const actual = try encodeMode(true, direct.allocator(), 1, rows, "after", version);
+                const actual = try encodeMode(true, direct.allocator(), 1, rows, "after");
                 defer direct.allocator().free(actual);
                 try std.testing.expectEqualSlices(u8, expected, actual);
                 try std.testing.expect(direct.peak < old.peak);
-                std.debug.print("RESPONSE_APPEND version={s} before_peak={d} after_peak={d} wire={d}\n", .{ @tagName(version), old.peak, direct.peak, actual.len });
+                std.debug.print("RESPONSE_APPEND before_peak={d} after_peak={d} wire={d}\n", .{ old.peak, direct.peak, actual.len });
             }
             var budget: sources.sql_memory_budget = .{ .backing = a, .limit = 8 << 20 };
-            const bytes = try encodeVersion(budget.allocator(), 1, rows, null, .v2);
+            const bytes = try encode(budget.allocator(), 1, rows, null);
             defer budget.allocator().free(bytes);
             // Inputs and the returned wire are accounted separately. The old tile's
             // temporary cells alone exceeded this complete encoder allocation budget.
@@ -377,7 +410,7 @@ fn consumerTests() type {
             var page = try decode(a, bytes, 1, 3, 256);
             defer page.deinit();
             try std.testing.expectEqual(@as(i64, 42), (try page.rows[255].typed_cells.?.at(1023)).value.integer);
-            const repeated = try encodeVersion(a, 1, page.rows, null, .v2);
+            const repeated = try encode(a, 1, page.rows, null);
             defer a.free(repeated);
             try std.testing.expectEqualSlices(u8, bytes, repeated);
             var other = try decode(a, bytes, 1, 3, 256);
@@ -385,7 +418,7 @@ fn consumerTests() type {
             const mixed = try a.alloc(View.Row, page.rows.len);
             defer a.free(mixed);
             for (mixed, 0..) |*row, index| row.* = if (index % 2 == 0) page.rows[index] else other.rows[index];
-            const merged = try encodeVersion(a, 1, mixed, null, .v2);
+            const merged = try encode(a, 1, mixed, null);
             defer a.free(merged);
             try std.testing.expectEqualSlices(u8, bytes, merged);
         }
@@ -399,8 +432,8 @@ fn consumerTests() type {
                     const json = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"x\":[9007199254740993,1e-3]}", .{ .parse_numbers = false });
                     const layout = try catalog.Row.TypedLayout.init(a, &.{"j"});
                     const rows = [_]View.Row{.{ .id = "key", .version = 1, .schema_version = 3, .value = .null, .typed_cells = .{ .layout = layout, .values = &.{Datum.json(json)} } }};
-                    for ([_]spill.ColumnarVersion{ .v1, .v2 }) |version| {
-                        const bytes = try encodeVersion(a, 1, &rows, null, version);
+                    {
+                        const bytes = try encode(a, 1, &rows, null);
                         var page = try decode(backing, bytes, 1, 3, 1);
                         var active = true;
                         defer if (active) page.deinit();
@@ -415,7 +448,7 @@ fn consumerTests() type {
                         const range = (try columnar.frozenJson(0, ordinal, false)).?;
                         const frozen = columnar.json_owner.?.cached.get(@intFromPtr(range.bytes.ptr)).?;
                         try std.testing.expect(frozen.value == null);
-                        const replay = try encodeVersion(a, 1, retained.rows, null, version);
+                        const replay = try encode(a, 1, retained.rows, null);
                         try std.testing.expectEqualSlices(u8, bytes, replay);
                         try std.testing.expect(frozen.value == null);
                         try std.testing.expectEqualStrings("9007199254740993", (try row.cell("j")).value.object.get("x").?.array.items[0].number_string);

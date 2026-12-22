@@ -16,15 +16,62 @@
 //! Checked allocation-failure campaigns with optional successful-allocation traces.
 const std = @import("std");
 
+pub const CheckedAllocator = struct {
+    safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0, .check_write_after_free = true }),
+    traces: bool,
+
+    pub fn init() !CheckedAllocator {
+        return .{ .traces = try allocationTracesEnabled() };
+    }
+
+    pub fn allocator(self: *@This()) std.mem.Allocator {
+        return if (self.traces) std.testing.allocator else self.safe.allocator();
+    }
+
+    pub fn deinit(self: *@This()) void {
+        if (self.safe.deinit() != 0) @panic("video test allocator leaked");
+    }
+};
+
+// The failure schedule counts allocations. An opportunistic in-place resize
+// can change that count as the backing heap shifts between replays (for
+// example, when Linux can extend a mapping). Drive the explicit allocation
+// fallback consistently while retaining the backing allocator's safety checks.
+const StableBacking = struct {
+    backing: std.mem.Allocator,
+
+    fn allocator(self: *StableBacking) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, return_address: usize) ?[*]u8 {
+        const self: *StableBacking = @ptrCast(@alignCast(ptr));
+        return self.backing.rawAlloc(len, alignment, return_address);
+    }
+
+    fn free(ptr: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+        const self: *StableBacking = @ptrCast(@alignCast(ptr));
+        self.backing.rawFree(bytes, alignment, return_address);
+    }
+};
+
 pub fn checkAllAllocationFailures(comptime run: anytype, args: anytype) !void {
     // Keep exhaustive failure injection and SafeAllocator's leak, mismatch,
     // double-free and write-after-free checks. Capturing successful allocation
     // stacks in every replay dominates these repeated campaigns on Darwin.
     // FailingAllocator still retains the stack of the injected failure.
-    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0, .check_write_after_free = true });
-    defer if (safe.deinit() != 0) @panic("video test allocator leaked");
-    const traces = try allocationTracesEnabled();
-    try std.testing.checkAllAllocationFailures(if (traces) std.testing.allocator else safe.allocator(), run, args);
+    var checked = try CheckedAllocator.init();
+    defer checked.deinit();
+    var stable = StableBacking{ .backing = checked.allocator() };
+    std.testing.checkAllAllocationFailures(stable.allocator(), run, args) catch |err| {
+        std.debug.print("allocation-failure campaign returned {s}\n", .{@errorName(err)});
+        return err;
+    };
 }
 
 fn allocationTracesEnabled() !bool {

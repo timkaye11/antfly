@@ -36,12 +36,17 @@ const enrichment_mod = @import("../enrichment/mod.zig");
 const search_sources = @import("../search_sources.zig");
 const runtime_manager = @import("manager.zig");
 const managed_embedder = @import("antfly_local_sources").inference_managed_embedder;
+const asset_producer_runtime = @import("antfly_local_sources").asset_producer_runtime;
 const aws = @import("antfly_credentials").aws;
 const foreign_mod = @import("../../foreign/mod.zig");
 const scraping = @import("antfly_scraping");
 const object_store_support = @import("antfly_local_sources").serverless_object_store_support;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const common_config = @import("antfly_local_sources").common_config;
+
+const internal_queries = @import("../../api/internal_query_operations.zig");
+const query_embedding_cache = @import("antfly_inference_query_embedding_cache");
+const cache_budget = @import("antfly_cache_budget");
 
 pub const BootstrapConfig = struct {
     pub const S3Options = object_store_support.S3Options;
@@ -61,6 +66,9 @@ pub const BootstrapConfig = struct {
     wal_document_index: bool = false,
     wal_packed_pages: bool = false,
     wal_deferred_indexes: bool = false,
+    /// Explicit layout-v3 activation on a new/migrated prefix. All readers and
+    /// metadata writers must support catalog intents before this is selected.
+    wal_catalog_fences: bool = false,
     point_read_blocks: bool = false,
     /// Managed reader contract and physical collection, new WAL prefixes only.
     wal_gc: bool = false,
@@ -71,9 +79,15 @@ pub const BootstrapConfig = struct {
     query_cache_dir: ?[]const u8 = null,
     query_cache_max_bytes: u64 = 4 * 1024 * 1024 * 1024,
     query_cache_payload_max_bytes: u64 = 64 * 1024 * 1024,
-    /// Only the current wire is supported while serverless is unreleased.
-    manifest_write_version: u16 = manifest_mod.codec.wire_version,
     embedding_indexes_json: ?[]const u8 = null,
+    embedding_cache: ?internal_queries.QueryEmbeddingCache = null,
+    query_embedding_runtime: ?*managed_embedder.ProviderRuntime = null,
+    inference_api_url: ?[]const u8 = null,
+    inference_api_key: ?[]const u8 = null,
+    /// Borrowed asset producer for named enrichments (generator, extractor,
+    /// document_extraction, ...); the host owns it. Null builds the
+    /// standalone producer runtime over the stack's embedding providers.
+    asset_producer: ?@import("antfly_local_sources").storage_db_enrichment_asset_producer.Producer = null,
     sparse_embedding_index_name: []const u8 = search_sources.default_sparse_embedding_index_name,
     chunk_embedding_index_name: []const u8 = search_sources.default_chunk_embedding_index_name,
     chunk_embedding_dimensions: u32 = 8,
@@ -426,7 +440,11 @@ pub const OwnedStack = struct {
     resident_points_enabled: bool = false,
     point_index_enabled: bool = false,
     embedding_provider_runtime: managed_embedder.ProviderRuntime,
+    embedding_cache: query_embedding_cache.QueryEmbeddingCache,
+    embedding_cache_budget: cache_budget.CacheBudget,
     managed_query_embedder: ?managed_embedder.ManagedEmbedder = null,
+    /// The standalone asset producer runtime, when the host lends none.
+    asset_runtime: ?*asset_producer_runtime.Runtime = null,
     dense_query_index_name: ?[]u8 = null,
     sparse_query_index_name: []u8 = undefined,
     owned_foreign_registry: ?*foreign_mod.Registry = null,
@@ -440,6 +458,11 @@ pub const OwnedStack = struct {
         self.alloc = alloc;
         self.embedding_provider_runtime = managed_embedder.ProviderRuntime.init(alloc, io);
         errdefer self.embedding_provider_runtime.deinit();
+        const embedding_cache_config: query_embedding_cache.Config = .{};
+        self.embedding_cache_budget = cache_budget.CacheBudget.init(embedding_cache_config.max_bytes);
+        self.embedding_cache = query_embedding_cache.QueryEmbeddingCache.init(alloc, io, embedding_cache_config);
+        errdefer self.embedding_cache.deinit(&self.embedding_cache_budget);
+        const query_embedding_runtime = cfg.query_embedding_runtime orelse &self.embedding_provider_runtime;
         self.s3_client_pool = try S3ClientPool.init(alloc);
         errdefer self.s3_client_pool.deinit();
         self.gcs_client_pool = GcsClientPool.init(alloc, self.s3_client_pool.io_impl.io());
@@ -493,7 +516,6 @@ pub const OwnedStack = struct {
             try ensureConfiguredBucket(client, target.bucket, shouldCreateGcsBucket(cfg.gcs_options[1]));
             break :blk try manifest_object_store.ObjectStore.initWithClient(alloc, client, target.bucket, target.prefix);
         } else try manifest_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.manifests_uri, cfg.s3_options[1]);
-        try self.manifests_impl.setWriteVersion(cfg.manifest_write_version);
         self.manifests = self.manifests_impl.manifestStore();
         errdefer self.manifests.deinit();
 
@@ -516,7 +538,7 @@ pub const OwnedStack = struct {
         } else try wal_object_store.ObjectStore.initRemoteUriWithS3Options(alloc, cfg.wal_uri, cfg.s3_options[2]);
         self.wal = self.wal_impl.walStore();
         // Establish unwind ownership before configuration can perform I/O.
-        if (cfg.indexed_wal) self.wal_impl.enableIndexed(.{ .read_state = cfg.native_read_state, .document_index = cfg.wal_document_index, .packed_pages = cfg.wal_packed_pages, .deferred_indexes = cfg.wal_deferred_indexes, .managed_collection = cfg.wal_gc }) catch |err| {
+        if (cfg.indexed_wal) self.wal_impl.enableIndexed(.{ .catalog_fences = cfg.wal_catalog_fences, .read_state = cfg.native_read_state, .document_index = cfg.wal_document_index, .packed_pages = cfg.wal_packed_pages, .deferred_indexes = cfg.wal_deferred_indexes, .managed_collection = cfg.wal_gc }) catch |err| {
             self.wal.deinit();
             return err;
         };
@@ -611,6 +633,13 @@ pub const OwnedStack = struct {
         self.status = try runtimeStatusAlloc(alloc, cfg);
         var status_owned = true;
         errdefer if (status_owned) self.status.deinit(alloc);
+        if (cfg.asset_producer == null) self.asset_runtime = try asset_producer_runtime.Runtime.createOwned(alloc, io, .{
+            .provider_runtime = &self.embedding_provider_runtime,
+            .inference_api_url = cfg.inference_api_url,
+            .inference_api_key = cfg.inference_api_key,
+            .secret_store = cfg.secret_store,
+        });
+        errdefer self.destroyAssetRuntime();
         self.runtime = runtime_manager.ManagedRuntime.initWithIo(alloc, io, .{
             .tick_interval_ms = cfg.tick_interval_ms,
             .sql_execution_gc = cfg.sql_execution_gc,
@@ -625,6 +654,7 @@ pub const OwnedStack = struct {
                 .secret_store = cfg.secret_store,
                 .remote_content = cfg.remote_content,
             },
+            .asset_producer = cfg.asset_producer orelse self.asset_runtime.?.producer(),
         }, &self.catalog, build_mod.Pruner.init(alloc, &self.artifacts, &self.manifests, &self.progress, &self.wal));
         var runtime_owned = true;
         errdefer if (runtime_owned) self.runtime.deinit();
@@ -654,7 +684,10 @@ pub const OwnedStack = struct {
                 .bounded_http_request = true,
                 .secret_store = cfg.secret_store,
                 .remote_content = cfg.remote_content,
-                .provider_runtime = &self.embedding_provider_runtime,
+                .provider_runtime = query_embedding_runtime,
+                .remote_capability_cache = &query_embedding_runtime.remote_capability_cache,
+                .inference_api_url = cfg.inference_api_url,
+                .inference_api_key = cfg.inference_api_key,
             };
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
             defer parsed.deinit();
@@ -706,7 +739,11 @@ pub const OwnedStack = struct {
         } };
         try self.handler.setGraphExecutionLimits(cfg.graph_execution_limits);
         self.handler.setIo(io);
-        self.handler.setEmbeddingProviderRuntime(&self.embedding_provider_runtime);
+        self.handler.setEmbeddingProviderRuntime(query_embedding_runtime);
+        self.handler.embedding_cache = cfg.embedding_cache orelse .{ .cache = &self.embedding_cache, .budget = &self.embedding_cache_budget };
+        self.handler.inference_api_url = cfg.inference_api_url;
+        self.handler.inference_api_key = cfg.inference_api_key;
+        self.handler.embedding_secret_store = cfg.secret_store;
         self.handler.configureAdmission(cfg.query_max_concurrent_requests, cfg.write_max_concurrent_requests);
         self.handler.setRemoteContent(cfg.remote_content);
         if (self.query_cache) |*query_cache| self.handler.setQueryCache(query_cache);
@@ -755,12 +792,21 @@ pub const OwnedStack = struct {
         return query_mod.live_session.Session.open(alloc, &self.query, &self.wal, namespace, configured);
     }
 
+    fn destroyAssetRuntime(self: *OwnedStack) void {
+        const runtime = self.asset_runtime orelse return;
+        runtime.deinit();
+        self.alloc.destroy(runtime);
+        self.asset_runtime = null;
+    }
+
     pub fn deinit(self: *OwnedStack) void {
         self.resident_points.deinit(self.alloc);
         self.read_states.deinit();
         self.runtime.deinit();
+        self.destroyAssetRuntime();
         if (self.wal_collector) |collector| self.alloc.destroy(collector);
         if (self.managed_query_embedder) |*query_embedder| query_embedder.deinit();
+        self.embedding_cache.deinit(&self.embedding_cache_budget);
         self.embedding_provider_runtime.deinit();
         if (self.dense_query_index_name) |index_name| self.alloc.free(index_name);
         self.alloc.free(self.sparse_query_index_name);
@@ -794,13 +840,10 @@ fn workLeaseOwnerIdAlloc(alloc: Allocator, io: std.Io) ![]u8 {
 }
 
 pub fn validateConfig(alloc: Allocator, cfg: BootstrapConfig) !void {
-    if ((cfg.resident_points or cfg.native_read_state or cfg.wal_document_index or cfg.wal_gc or cfg.wal_packed_pages or cfg.wal_deferred_indexes) and !cfg.indexed_wal) return error.IndexedWalRequired;
+    if ((cfg.resident_points or cfg.native_read_state or cfg.wal_document_index or cfg.wal_gc or cfg.wal_packed_pages or cfg.wal_deferred_indexes or cfg.wal_catalog_fences) and !cfg.indexed_wal) return error.IndexedWalRequired;
     if (cfg.tick_interval_ms == 0) return error.InvalidTickInterval;
     if (cfg.graph_metric_max_parallelism == 0 or cfg.graph_metric_max_parallelism > build_mod.max_graph_metric_compute_parallelism)
         return error.InvalidGraphMetricBuildOptions;
-    if (cfg.manifest_write_version != manifest_mod.codec.wire_version) {
-        return error.UnsupportedManifestWriteVersion;
-    }
     if (cfg.work_lease_ttl_ms == 0) return error.InvalidWorkLeaseTtl;
     if (cfg.work_lease_owner_id) |owner_id| {
         if (std.mem.trim(u8, owner_id, &std.ascii.whitespace).len == 0) {
@@ -1469,7 +1512,7 @@ test "runtime bootstrap requires bounded query cache budgets" {
     try std.testing.expectError(error.QueryCachePayloadExceedsBudget, validateConfig(alloc, invalid));
 }
 
-test "runtime bootstrap requires bounded graph metric parallelism and current manifest wire" {
+test "runtime bootstrap requires bounded graph metric parallelism" {
     const alloc = std.testing.allocator;
     const base = BootstrapConfig{
         .artifacts_uri = "file:///tmp/antfly-artifacts",
@@ -1484,12 +1527,6 @@ test "runtime bootstrap requires bounded graph metric parallelism and current ma
     try std.testing.expectError(error.InvalidGraphMetricBuildOptions, validateConfig(alloc, invalid));
     invalid.graph_metric_max_parallelism = 17;
     try std.testing.expectError(error.InvalidGraphMetricBuildOptions, validateConfig(alloc, invalid));
-    try std.testing.expectEqual(manifest_mod.codec.wire_version, base.manifest_write_version);
-    invalid = base;
-    for ([_]u16{ 12, manifest_mod.codec.wire_version - 1, manifest_mod.codec.wire_version + 1 }) |version| {
-        invalid.manifest_write_version = version;
-        try std.testing.expectError(error.UnsupportedManifestWriteVersion, validateConfig(alloc, invalid));
-    }
 }
 
 test "runtime bootstrap bucket provisioning fails closed" {

@@ -339,6 +339,11 @@ pub const Estimate = struct {
     kv_tier: ResidencyTier,
     scratch_bytes: usize,
     scratch_tier: ResidencyTier,
+    /// Independently retained host metadata, even for a backend-resident run.
+    /// This is additive to the original KV and execution scratch estimates.
+    host_metadata_bytes: usize = 0,
+    /// Full-prompt host input planes retained independently of chunk scratch.
+    host_input_bytes: usize = 0,
 };
 
 pub const EstimateError = error{
@@ -363,10 +368,24 @@ pub const RunBudget = struct {
         return .{ .limits = limits };
     }
 
+    pub fn currentAmounts(self: *const RunBudget) AdmissionAmounts {
+        return .{
+            .host_weight_bytes = self.host_weight_bytes,
+            .backend_weight_bytes = self.backend_weight_bytes,
+            .host_kv_bytes = self.host_kv_bytes,
+            .backend_kv_bytes = self.backend_kv_bytes,
+            .host_scratch_bytes = self.host_scratch_bytes,
+            .backend_scratch_bytes = self.backend_scratch_bytes,
+        };
+    }
+
     pub fn reserveEstimate(self: *RunBudget, estimate: Estimate) !void {
+        const host_extra = std.math.add(usize, estimate.host_metadata_bytes, estimate.host_input_bytes) catch return error.ResourceLimitExceeded;
         try self.tryReserve(.{ .kind = .kv, .tier = estimate.kv_tier, .bytes = estimate.kv_bytes });
         errdefer self.release(.{ .kind = .kv, .tier = estimate.kv_tier, .bytes = estimate.kv_bytes });
         try self.tryReserve(.{ .kind = .scratch, .tier = estimate.scratch_tier, .bytes = estimate.scratch_bytes });
+        errdefer self.release(.{ .kind = .scratch, .tier = estimate.scratch_tier, .bytes = estimate.scratch_bytes });
+        try self.tryReserve(.{ .kind = .scratch, .tier = .host, .bytes = host_extra });
     }
 
     /// Roll back a previously successful reserveEstimate call. Batch admission
@@ -374,6 +393,8 @@ pub const RunBudget = struct {
     /// per-run reservation, so one rejected request cannot consume the local
     /// budget of later requests in the same batch.
     pub fn releaseEstimate(self: *RunBudget, estimate: Estimate) void {
+        self.release(.{ .kind = .scratch, .tier = .host, .bytes = estimate.host_input_bytes });
+        self.release(.{ .kind = .scratch, .tier = .host, .bytes = estimate.host_metadata_bytes });
         self.release(.{ .kind = .scratch, .tier = estimate.scratch_tier, .bytes = estimate.scratch_bytes });
         self.release(.{ .kind = .kv, .tier = estimate.kv_tier, .bytes = estimate.kv_bytes });
     }
@@ -611,7 +632,7 @@ pub const AdmissionAmounts = struct {
         return addSaturating(self.host_scratch_bytes, self.backend_scratch_bytes);
     }
 
-    pub fn fromEstimate(estimate: Estimate) @This() {
+    pub fn fromEstimate(estimate: Estimate) !@This() {
         var amounts: @This() = .{};
         switch (estimate.kv_tier) {
             .disk => {},
@@ -623,6 +644,8 @@ pub const AdmissionAmounts = struct {
             .host => amounts.host_scratch_bytes = estimate.scratch_bytes,
             .backend => amounts.backend_scratch_bytes = estimate.scratch_bytes,
         }
+        amounts.host_scratch_bytes = std.math.add(usize, amounts.host_scratch_bytes, estimate.host_metadata_bytes) catch return error.ResourceLimitExceeded;
+        amounts.host_scratch_bytes = std.math.add(usize, amounts.host_scratch_bytes, estimate.host_input_bytes) catch return error.ResourceLimitExceeded;
         return amounts;
     }
 
@@ -740,10 +763,242 @@ pub const AdmissionResourceBudget = struct {
     }
 };
 
+/// Already admitted model resources, retaining their original CPU/GPU domain.
+/// This is a feasibility description, never a second reservation.
+pub const Residency = struct {
+    by_backend: [backend_class_count]AdmissionAmounts = emptyAdmissionAmountsByBackend(),
+
+    pub fn fromAmounts(backend: BackendClass, amounts: AdmissionAmounts) Residency {
+        var result = Residency{};
+        result.by_backend[backendClassIndex(backend)] = amounts;
+        return result;
+    }
+
+    pub fn fromLease(lease: AdmissionLease) Residency {
+        return .{ .by_backend = lease.amounts_by_backend };
+    }
+
+    pub fn merge(self: Residency, other: Residency) !Residency {
+        var result = self;
+        for (&result.by_backend, other.by_backend) |*amounts, addition|
+            amounts.* = try amounts.merge(addition);
+        return result;
+    }
+
+    pub fn total(self: Residency) !AdmissionAmounts {
+        return self.by_backend[0].merge(self.by_backend[1]);
+    }
+};
+
+/// Model-owned publication of its live lease set. Readers copy two small
+/// counters under an accounting lock; they never scan models, allocate, or
+/// acquire the optional-session gate. The model outlives all borrowing sessions.
+pub const ResidencySource = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    value: Residency = .{},
+
+    pub fn snapshot(self: *ResidencySource) Residency {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.value;
+    }
+
+    pub fn replace(self: *ResidencySource, value: Residency) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.value = value;
+    }
+};
+
+/// Request- or load-flight-owned failure details. Concurrent preparation may
+/// report through the same sink, but no pointer is retained by a model/lease.
+pub const AdmissionFailure = struct {
+    mutex: std.atomic.Mutex = .unlocked,
+    value: ?AdmissionAmounts.LimitExceeded = null,
+    contention: ?Contention = null,
+
+    pub const Contention = struct {
+        pressure: AdmissionPressure,
+        requested: AdmissionAmounts,
+        limits: Limits,
+    };
+
+    pub fn recordContention(self: *AdmissionFailure, value: ?Contention) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.contention = value;
+    }
+
+    pub fn contentionSnapshot(self: *AdmissionFailure) ?Contention {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.contention;
+    }
+
+    /// Retry boundaries redirect attempts here. Success discards speculative
+    /// failures; only the operation's terminal error updates its parent sink.
+    /// Do not move a capture after borrowing sink().
+    pub const Capture = struct {
+        parent: ?*AdmissionFailure,
+        failure: AdmissionFailure = .{},
+
+        pub fn init(parent: ?*AdmissionFailure) Capture {
+            return .{ .parent = parent };
+        }
+
+        pub fn sink(self: *Capture) ?*AdmissionFailure {
+            return if (self.parent != null) &self.failure else null;
+        }
+
+        pub fn publish(self: *Capture, err: anyerror) void {
+            if (self.parent) |parent| {
+                switch (err) {
+                    error.ResourceLimitExceeded => parent.record(self.failure.snapshot()),
+                    error.ResourceTemporarilyUnavailable => parent.recordContention(self.failure.contentionSnapshot()),
+                    else => {},
+                }
+            }
+        }
+    };
+
+    pub fn record(self: *AdmissionFailure, value: ?AdmissionAmounts.LimitExceeded) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.value = value;
+    }
+
+    pub fn snapshot(self: *AdmissionFailure) ?AdmissionAmounts.LimitExceeded {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.value;
+    }
+};
+
+/// Ordered starts may temporarily stop new rolling work while active
+/// requests finish. Continuation and cleanup reservations remain eligible.
+pub const DeviceStart = union(enum) {
+    ordinary,
+    refill,
+    ordered: ?*const DeviceWaiter,
+};
+
+pub const DeviceWaiter = struct {
+    next: ?*DeviceWaiter = null,
+    queued: bool = false,
+    wait_deadline_ns: u64 = 0,
+};
+
 pub const AdmissionRequest = struct {
+    /// Only embedding sessions with automatic scratch budgets opt in.
+    /// Shared, physical and intrinsic per-request limits always apply.
+    isolate_from_bulk_scratch: bool = false,
+    device_start: DeviceStart = .ordinary,
     backend_class: BackendClass,
     limits: Limits,
     amounts: AdmissionAmounts,
+    /// Already admitted residency required by this operation. Used only for
+    /// intrinsic feasibility, never charged again. Callers must own its leases.
+    required_residency: Residency = .{},
+    /// Optional request-local diagnostic; never retained by the controller.
+    limit_exceeded: ?*?AdmissionAmounts.LimitExceeded = null,
+    failure: ?*AdmissionFailure = null,
+};
+
+fn publishAdmissionFailure(requests: []const AdmissionRequest, err: anyerror, failure: ?AdmissionAmounts.LimitExceeded) void {
+    if (err != error.ResourceLimitExceeded) return;
+    for (requests) |request| {
+        if (request.failure) |sink| sink.record(failure);
+    }
+}
+
+pub const SingleRequestFloor = struct {
+    scratch_bytes: usize,
+    domain_scratch_limit_bytes: usize,
+    shared_scratch_limit_bytes: usize,
+    denial: ?AdmissionAmounts.LimitExceeded,
+};
+
+// Shared by reservation and cumulative request validation, so neither path
+// can omit required residency or confuse an impossible plan with contention.
+const AdmissionPlan = struct {
+    amounts_by_backend: [backend_class_count]AdmissionAmounts = emptyAdmissionAmountsByBackend(),
+    required: Residency = .{},
+    limits_by_backend: [backend_class_count]Limits = .{ .{}, .{} },
+    active_backends: [backend_class_count]bool = .{ false, false },
+    amounts: AdmissionAmounts = .{},
+
+    fn init(requests: []const AdmissionRequest) !AdmissionPlan {
+        var plan = AdmissionPlan{};
+        for (requests) |request| if (request.limit_exceeded) |out| {
+            out.* = null;
+        };
+        for (requests) |request| {
+            const index = backendClassIndex(request.backend_class);
+            plan.required = plan.required.merge(request.required_residency) catch return error.ResourceLimitExceeded;
+            plan.required.by_backend[index] = plan.required.by_backend[index].merge(request.amounts) catch return error.ResourceLimitExceeded;
+            plan.amounts_by_backend[index] = plan.amounts_by_backend[index].merge(request.amounts) catch return error.ResourceLimitExceeded;
+            plan.limits_by_backend[index] = if (plan.active_backends[index]) intersectAdmissionLimits(plan.limits_by_backend[index], request.limits) else request.limits;
+            plan.active_backends[index] = true;
+            plan.amounts = plan.amounts.merge(request.amounts) catch return error.ResourceLimitExceeded;
+        }
+        return plan;
+    }
+
+    fn validate(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        try self.validateDomains(controller, requests, shared, failure);
+        try self.validateShared(requests, shared, failure);
+    }
+
+    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, shared: ?SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        for (0..backend_class_count) |index| {
+            if (!self.active_backends[index]) continue;
+            if (self.required.by_backend[index].firstLimitExceeded(self.limits_by_backend[index]) catch return error.ResourceLimitExceeded) |exceeded| {
+                const detail = try self.domainFailureDetail(shared orelse controller.sharedLimitsSnapshot(), exceeded);
+                failure.* = detail;
+                for (requests) |request| {
+                    if (backendClassIndex(request.backend_class) == index) {
+                        if (request.limit_exceeded) |out| out.* = detail;
+                    }
+                }
+                return error.ResourceLimitExceeded;
+            }
+        }
+    }
+
+    // One operator cap can apply both to a backend and to the whole process.
+    // Report all required residency for that cap even when the backend alone
+    // already exceeds it. A separately configured backend cap keeps its scope.
+    fn domainFailureDetail(self: *const AdmissionPlan, shared: SharedAdmissionLimits, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
+        if (domain.limit == .backend) return domain;
+        const single: Limits = switch (domain.limit) {
+            .host => .{ .host_limit_bytes = shared.host_limit_bytes },
+            .combined => .{ .combined_limit_bytes = shared.unified_limit_bytes },
+            .scratch => .{ .scratch_limit_bytes = shared.scratch_limit_bytes },
+            .kv => .{ .kv_limit_bytes = shared.kv_limit_bytes },
+            .backend => unreachable,
+        };
+        const total = self.required.total() catch return error.ResourceLimitExceeded;
+        if (total.firstLimitExceeded(single) catch return error.ResourceLimitExceeded) |aggregate| {
+            if (aggregate.limit_bytes == domain.limit_bytes) return aggregate;
+        }
+        return domain;
+    }
+
+    fn validateShared(self: *const AdmissionPlan, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        const required = self.required.total() catch return error.ResourceLimitExceeded;
+        if (required.firstLimitExceeded(.{
+            .host_limit_bytes = shared.host_limit_bytes,
+            .combined_limit_bytes = shared.unified_limit_bytes,
+            .kv_limit_bytes = shared.kv_limit_bytes,
+            .scratch_limit_bytes = shared.scratch_limit_bytes,
+        }) catch return error.ResourceLimitExceeded) |exceeded| {
+            failure.* = exceeded;
+            for (requests) |request| {
+                if (request.limit_exceeded) |out| out.* = exceeded;
+            }
+            return error.ResourceLimitExceeded;
+        }
+    }
 };
 
 /// A bounded sub-ledger for KV/scratch already charged by a model's resident
@@ -762,15 +1017,22 @@ pub const ReservedGenerationWorkspace = struct {
         return limits;
     }
 
+    pub fn coveredAmounts(amounts: AdmissionAmounts) AdmissionAmounts {
+        return .{ .backend_kv_bytes = amounts.backend_kv_bytes, .backend_scratch_bytes = amounts.backend_scratch_bytes };
+    }
+
+    /// Unlike a process limit, a zero workspace capacity supplies zero credit.
+    pub fn capacityExceeded(self: *const @This(), covered: AdmissionAmounts) ?AdmissionAmounts.LimitExceeded {
+        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes)
+            return .{ .limit = .kv, .requested_bytes = covered.backend_kv_bytes, .limit_bytes = self.capacity.backend_kv_bytes };
+        if (covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
+            return .{ .limit = .scratch, .requested_bytes = covered.backend_scratch_bytes, .limit_bytes = self.capacity.backend_scratch_bytes };
+        return null;
+    }
+
     pub fn acquire(self: *@This(), amounts: *AdmissionAmounts) !AdmissionLease {
-        const covered = AdmissionAmounts{
-            .backend_kv_bytes = amounts.backend_kv_bytes,
-            .backend_scratch_bytes = amounts.backend_scratch_bytes,
-        };
-        // Zero capacity means no credit, not an unlimited sub-ledger.
-        if (covered.backend_kv_bytes > self.capacity.backend_kv_bytes or
-            covered.backend_scratch_bytes > self.capacity.backend_scratch_bytes)
-            return error.ResourceLimitExceeded;
+        const covered = coveredAmounts(amounts.*);
+        if (self.capacityExceeded(covered) != null) return error.ResourceLimitExceeded;
         const lease = try self.borrowed.tryAcquire(.gpu, .{
             .kv_limit_bytes = self.capacity.backend_kv_bytes,
             .scratch_limit_bytes = self.capacity.backend_scratch_bytes,
@@ -786,6 +1048,7 @@ pub const ReservedGenerationWorkspace = struct {
 /// relieve the failed budget instead of evicting by coarse byte-category
 /// overlap. Permanent `ResourceLimitExceeded` failures never report pressure.
 pub const AdmissionPressure = union(enum) {
+    device_queue,
     shared_host,
     shared_unified,
     shared_kv,
@@ -809,7 +1072,199 @@ fn emptyAdmissionAmountsByBackend() [backend_class_count]AdmissionAmounts {
     return .{ .{}, .{} };
 }
 
+/// Optional owner reference for leases that can survive their publisher.
+/// Released only after the controller and external budget finish releasing.
+pub const LeaseLifetime = struct {
+    context: *anyopaque,
+    release: *const fn (*anyopaque) void,
+};
+
+/// A partitioned lease retains the exact external budget which issued its
+/// opaque token. Logical members shrink that one reservation; the last member
+/// releases it exactly once. Provider and controller lifetimes are distinct:
+/// retaining the provider does not authorize an escaped controller pointer.
+const SharedExternalAdmission = struct {
+    allocator: std.mem.Allocator,
+    controller: *AdmissionController,
+    budget: AdmissionResourceBudget,
+    token: usize,
+    amounts: AdmissionAmounts,
+    references: usize = 1,
+    mutex: std.atomic.Mutex = .unlocked,
+    /// One inline callback owns a metadata/provider lifetime pin even if the
+    /// final logical member releases reentrantly. No worker/queue/allocation.
+    callback_active: bool = false,
+    pending_refund: bool = false,
+
+    fn create(requested_allocator: std.mem.Allocator, controller: *AdmissionController, token: usize, amounts: AdmissionAmounts) !*@This() {
+        const allocator = controller.metadata_allocator orelse requested_allocator;
+        const owner = try allocator.create(@This());
+        errdefer allocator.destroy(owner);
+        // A nonempty original reservation prevents reconfiguration between
+        // this snapshot and registration of the shared-token exclusion.
+        spinLockAdmission(&controller.mutex);
+        const budget = controller.resource_budget orelse {
+            controller.mutex.unlock();
+            return error.InvalidAdmissionLeasePartition;
+        };
+        controller.mutex.unlock();
+        if (!budget.retainContext()) return error.ResourceOwnerShuttingDown;
+        errdefer budget.releaseContext();
+        spinLockAdmission(&controller.mutex);
+        const count = std.math.add(usize, controller.shared_external_owners, 1) catch {
+            controller.mutex.unlock();
+            return error.ResourceLimitExceeded;
+        };
+        controller.shared_external_owners = count;
+        controller.mutex.unlock();
+        owner.* = .{ .allocator = allocator, .controller = controller, .budget = budget, .token = token, .amounts = amounts };
+        return owner;
+    }
+
+    fn dropPreparedReference(self: *@This()) void {
+        spinLockAdmission(&self.mutex);
+        std.debug.assert(self.references > 1);
+        self.references -= 1;
+        self.mutex.unlock();
+    }
+
+    /// The original lease still owns its unchanged external token. Discard
+    /// unpublished split metadata WITHOUT reducing or releasing that token.
+    fn destroyUnpublished(self: *@This()) void {
+        std.debug.assert(self.references == 2 and !self.callback_active);
+        const controller = self.controller;
+        const budget = self.budget;
+        const allocator = self.allocator;
+        spinLockAdmission(&controller.mutex);
+        std.debug.assert(controller.shared_external_owners != 0);
+        controller.shared_external_owners -= 1;
+        controller.mutex.unlock();
+        allocator.destroy(self);
+        budget.releaseContext();
+    }
+
+    fn addReference(self: *@This()) !void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.references == 0) return error.InvalidAdmissionLeasePartition;
+        self.references = std.math.add(usize, self.references, 1) catch return error.ResourceLimitExceeded;
+    }
+
+    /// A member is exclusively borrowed by its caller. Other members may
+    /// release from the callback; those monotonic refunds never mutate this
+    /// member's reduction until the supplier has actually accepted it.
+    fn reduce(self: *@This(), released: AdmissionAmounts) !void {
+        spinLockAdmission(&self.mutex);
+        const remaining = subtractAdmissionAmounts(self.amounts, released) orelse {
+            self.mutex.unlock();
+            return error.InvalidAdmissionLeaseReduction;
+        };
+        if (self.callback_active) {
+            self.mutex.unlock();
+            return error.ResourceTemporarilyUnavailable;
+        }
+        std.debug.assert(self.references != 0);
+        self.callback_active = true; // in-flight owner/provider lifetime pin
+        self.pending_refund = false;
+        const budget = self.budget;
+        const token = self.token;
+        self.mutex.unlock();
+
+        const result = budget.retain(budget.context, token, remaining);
+
+        spinLockAdmission(&self.mutex);
+        if (result) |_| {
+            // Only releases of OTHER members can have changed the aggregate.
+            // This member's exclusive borrow still owns every released byte.
+            std.debug.assert(self.references != 0);
+            self.amounts = subtractAdmissionAmounts(self.amounts, released) orelse
+                @panic("partition member changed during its exclusive reduction");
+        } else |_| {}
+        const drain = self.pending_refund;
+        if (!drain) self.callback_active = false;
+        self.mutex.unlock();
+        if (drain) self.drainRefundsOutsideMutex();
+        // No self access after draining: the in-flight pin may have performed
+        // the last token release. Preserve the ORIGINAL fallible outcome.
+        return result;
+    }
+
+    fn releaseMember(self: *@This(), amounts: AdmissionAmounts) void {
+        spinLockAdmission(&self.mutex);
+        std.debug.assert(self.references > 0);
+        self.amounts = subtractAdmissionAmounts(self.amounts, amounts) orelse
+            @panic("partitioned admission released unowned amounts");
+        self.references -= 1;
+        if (self.callback_active) {
+            // Aggregate refunds are monotonic. A zero-byte member only needs
+            // work if it is the final reference; no redundant shrink loop.
+            if (self.references == 0 or !std.meta.eql(amounts, AdmissionAmounts{})) self.pending_refund = true;
+            self.mutex.unlock();
+            return;
+        }
+        self.callback_active = true; // exact one draining callback lifetime pin
+        self.pending_refund = false;
+        self.mutex.unlock();
+        self.drainRefundsOutsideMutex();
+    }
+
+    /// Serialize supplier calls while leaving metadata unlocked. Reentrant
+    /// member releases only coalesce a lower target; they never wait for this
+    /// callback. Fallible reductions instead report busy without mutation.
+    fn drainRefundsOutsideMutex(self: *@This()) void {
+        while (true) {
+            spinLockAdmission(&self.mutex);
+            std.debug.assert(self.callback_active);
+            if (self.references == 0) {
+                std.debug.assert(std.meta.eql(self.amounts, AdmissionAmounts{}));
+                self.mutex.unlock();
+                self.releaseLastOutsideMutex();
+                return;
+            }
+            const remaining = self.amounts;
+            const budget = self.budget;
+            const token = self.token;
+            self.pending_refund = false;
+            self.mutex.unlock();
+            // Infallible release preserves the old refusal semantics: supplier
+            // may retain a larger reservation until a later shrink/final free.
+            budget.retain(budget.context, token, remaining) catch {};
+            spinLockAdmission(&self.mutex);
+            if (self.pending_refund) {
+                self.mutex.unlock();
+                continue;
+            }
+            self.callback_active = false;
+            self.mutex.unlock();
+            return;
+        }
+    }
+
+    fn releaseLastOutsideMutex(self: *@This()) void {
+        const controller = self.controller;
+        const budget = self.budget;
+        const token = self.token;
+        const allocator = self.allocator;
+        // Keep controller/provider exclusion THROUGH the exact final release
+        // callback, including when zero-byte members outlive physical storage.
+        budget.release(budget.context, token);
+        const previous_receipts = controller.external_receipts.fetchSub(1, .acq_rel);
+        std.debug.assert(previous_receipts != 0);
+        spinLockAdmission(&self.mutex);
+        std.debug.assert(self.references == 0 and self.callback_active);
+        self.callback_active = false;
+        self.mutex.unlock();
+        spinLockAdmission(&controller.mutex);
+        std.debug.assert(controller.shared_external_owners > 0);
+        controller.shared_external_owners -= 1;
+        controller.mutex.unlock();
+        allocator.destroy(self);
+        budget.releaseContext();
+    }
+};
+
 pub const AdmissionLease = struct {
+    lifetime: ?LeaseLifetime = null,
     controller: ?*AdmissionController,
     amounts: AdmissionAmounts,
     amounts_by_backend: [backend_class_count]AdmissionAmounts,
@@ -817,6 +1272,7 @@ pub const AdmissionLease = struct {
     /// Opaque exactly-once ownership token returned by the external process
     /// manager. Byte totals are never reconstructed for release.
     external_lease: ?usize = null,
+    shared_external: ?*SharedExternalAdmission = null,
     /// Bytes committed against the current live-memory pressure epoch. This is
     /// deliberately separate from policy accounting: the kernel/cgroup probe
     /// reflects physical pressure, while AdmissionAmounts tracks ownership.
@@ -826,6 +1282,146 @@ pub const AdmissionLease = struct {
     /// receive credit for memory they may already have observed as free.
     live_settled_bytes: usize = 0,
     live_settled_epoch: u64 = 0,
+
+    /// Borrow an indivisible execution lease until the caller leaves its
+    /// execution scope. No bytes leave the physical or shared ledgers.
+    pub fn scopeBulkScratch(self: *const AdmissionLease) BulkScratchScope {
+        const controller = self.controller.?;
+        const index = backendClassIndex(self.retain_backend_class.?);
+        const bytes = self.amounts_by_backend[index].scratchTotalBytes();
+        spinLockAdmission(&controller.mutex);
+        defer controller.mutex.unlock();
+        controller.bulk_scratch[index] += bytes;
+        std.debug.assert(controller.bulk_scratch[index] <= controller.admitted_by_backend[index].scratchTotalBytes());
+        return .{ .controller = controller, .index = index, .bytes = bytes };
+    }
+
+    pub const BulkScratchScope = struct {
+        controller: *AdmissionController,
+        index: usize,
+        bytes: usize,
+
+        pub fn end(self: @This()) void {
+            spinLockAdmission(&self.controller.mutex);
+            defer self.controller.mutex.unlock();
+            self.controller.bulk_scratch[self.index] -= self.bytes;
+        }
+    };
+
+    /// Exclusively borrows the source until commit/abort. Preparation can
+    /// allocate shared-token metadata but changes no owned amounts or quota.
+    /// Several DIFFERENT lease members can prepare before an atomic commit.
+    pub const PreparedPartition = struct {
+        source: *AdmissionLease,
+        child: AdmissionLease,
+        remaining: AdmissionAmounts,
+        domain_remaining: AdmissionAmounts,
+        original_amounts: AdmissionAmounts,
+        original_external: ?usize,
+        original_shared: ?*SharedExternalAdmission,
+        index: usize,
+        created_shared: bool,
+        held: bool = true,
+
+        pub fn commit(self: *PreparedPartition) AdmissionLease {
+            std.debug.assert(self.held);
+            std.debug.assert(self.source.controller == self.child.controller);
+            std.debug.assert(std.meta.eql(self.source.amounts, self.original_amounts));
+            std.debug.assert(self.source.external_lease == self.original_external and self.source.shared_external == self.original_shared);
+            self.source.amounts = self.remaining;
+            self.source.amounts_by_backend[self.index] = self.domain_remaining;
+            self.source.live_reserved_bytes -= self.child.live_reserved_bytes;
+            self.source.live_settled_bytes -= self.child.live_settled_bytes;
+            self.source.external_lease = null;
+            self.source.shared_external = self.child.shared_external;
+            self.held = false;
+            return self.child;
+        }
+        pub fn abort(self: *PreparedPartition) void {
+            if (!self.held) return;
+            self.held = false;
+            if (self.child.shared_external) |owner| {
+                if (self.created_shared) owner.destroyUnpublished() else owner.dropPreparedReference();
+            }
+        }
+    };
+
+    pub fn preparePartition(self: *AdmissionLease, allocator: std.mem.Allocator, amounts: AdmissionAmounts) !PreparedPartition {
+        const controller = self.controller orelse return error.AdmissionLeaseReleased;
+        const backend = self.retain_backend_class orelse return error.InvalidAdmissionLeasePartition;
+        if (self.lifetime != null or std.meta.eql(amounts, AdmissionAmounts{})) return error.InvalidAdmissionLeasePartition;
+        const remaining = subtractAdmissionAmounts(self.amounts, amounts) orelse return error.InvalidAdmissionLeasePartition;
+        const index = backendClassIndex(backend);
+        const domain_remaining = subtractAdmissionAmounts(self.amounts_by_backend[index], amounts) orelse return error.InvalidAdmissionLeasePartition;
+        if (!std.meta.eql(self.amounts_by_backend[index], self.amounts)) return error.InvalidAdmissionLeasePartition;
+        const live_bytes = liveHostBytes(amounts) catch return error.InvalidAdmissionLeasePartition;
+        const pending = @min(self.live_reserved_bytes, live_bytes);
+        const settled = @min(self.live_settled_bytes, live_bytes - pending);
+        var shared = self.shared_external;
+        var created_shared = false;
+        if (shared) |owner| {
+            try owner.addReference();
+        } else if (self.external_lease) |token| {
+            shared = try SharedExternalAdmission.create(allocator, controller, token, self.amounts);
+            shared.?.references = 2; // original member + prepared child
+            created_shared = true;
+        }
+        var domains = emptyAdmissionAmountsByBackend();
+        domains[index] = amounts;
+        return .{
+            .source = self,
+            .child = .{ .controller = controller, .amounts = amounts, .amounts_by_backend = domains, .retain_backend_class = backend, .live_reserved_bytes = pending, .live_settled_bytes = settled, .live_settled_epoch = self.live_settled_epoch, .shared_external = shared },
+            .remaining = remaining,
+            .domain_remaining = domain_remaining,
+            .original_amounts = self.amounts,
+            .original_external = self.external_lease,
+            .original_shared = self.shared_external,
+            .index = index,
+            .created_shared = created_shared,
+        };
+    }
+
+    /// Transfer an owned subset without another reservation or refund/reacquire
+    /// gap. All fallible work precedes ownership mutation; direct callers retain
+    /// the original API while transactions can prepare multiple members first.
+    pub fn partition(self: *AdmissionLease, allocator: std.mem.Allocator, amounts: AdmissionAmounts) !AdmissionLease {
+        var prepared = try self.preparePartition(allocator, amounts);
+        return prepared.commit();
+    }
+
+    /// Host-residency splits use the same transactional receipt owner as native buffers.
+    pub fn split(self: *AdmissionLease, part: AdmissionAmounts) !AdmissionLease {
+        return self.splitWithAllocator(std.heap.smp_allocator, part);
+    }
+
+    fn splitWithAllocator(self: *AdmissionLease, allocator: std.mem.Allocator, part: AdmissionAmounts) !AdmissionLease {
+        if (self.lifetime != null or std.meta.eql(part, AdmissionAmounts{}) or
+            subtractAdmissionAmounts(self.amounts, part) == null)
+            return error.InvalidAdmissionLeaseReduction;
+        const host_bytes = try liveHostBytes(part);
+        if (self.live_reserved_bytes != 0 and host_bytes > self.live_reserved_bytes)
+            return error.InvalidAdmissionLeaseReduction;
+        return self.partition(allocator, part);
+    }
+
+    pub fn hasExternalReceipt(self: *const AdmissionLease) bool {
+        return self.external_lease != null or self.shared_external != null;
+    }
+
+    /// Shared partitions remain one external receipt. Consumers that require
+    /// independent receipts must not mistake a split token for unowned credit.
+    pub fn sharesExternalReceipt(self: *const AdmissionLease, other: *const AdmissionLease) bool {
+        if (self.controller == null or self.controller != other.controller) return false;
+        const token = self.externalToken() orelse return false;
+        return other.externalToken() == token;
+    }
+
+    fn externalToken(self: *const AdmissionLease) ?usize {
+        if (self.external_lease) |token| return token;
+        // A live partition owns a reference, so its receipt cannot retire
+        // concurrently with this query. A lease itself has a single owner.
+        return if (self.shared_external) |group| group.token else null;
+    }
 
     /// Reduce a peak reservation to the bytes that remain resident after a
     /// construction/import phase. This never acquires new capacity, so the
@@ -838,15 +1434,19 @@ pub const AdmissionLease = struct {
             return error.InvalidAdmissionLeaseReduction;
         const retained_live_bytes = liveHostBytes(retained) catch
             return error.InvalidAdmissionLeaseReduction;
-        try controller.retainExternalLease(self.external_lease, retained);
-        controller.releaseSingle(backend_class, released);
+        if (self.shared_external) |owner|
+            try owner.reduce(released)
+        else
+            try controller.retainExternalLease(self.external_lease, retained);
+        const wake: AdmissionController.LiveWake = if (std.meta.eql(released, AdmissionAmounts{})) .immediate else .with_policy_refund;
         if (self.live_reserved_bytes != 0) {
-            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes);
+            self.live_settled_epoch = controller.settleLiveReservation(self.live_reserved_bytes, retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
         } else if (retained_live_bytes < self.live_settled_bytes) {
-            controller.releaseSettledResidency(self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes);
+            controller.refundLiveCapacity(0, self.live_settled_epoch, self.live_settled_bytes - retained_live_bytes, wake);
             self.live_settled_bytes = retained_live_bytes;
         }
+        controller.releaseSingle(backend_class, released);
         self.amounts = retained;
         self.amounts_by_backend[backendClassIndex(backend_class)] = retained;
         self.live_reserved_bytes = 0;
@@ -854,17 +1454,23 @@ pub const AdmissionLease = struct {
 
     pub fn release(self: *AdmissionLease) void {
         const controller = self.controller orelse return;
-        controller.releaseLiveReservation(self.live_reserved_bytes);
-        controller.releaseSettledResidency(self.live_settled_epoch, self.live_settled_bytes);
-        controller.release(self.amounts_by_backend, self.amounts, self.external_lease);
-        self.controller = null;
-        self.amounts = .{};
-        self.amounts_by_backend = emptyAdmissionAmountsByBackend();
-        self.retain_backend_class = null;
-        self.external_lease = null;
-        self.live_reserved_bytes = 0;
-        self.live_settled_bytes = 0;
-        self.live_settled_epoch = 0;
+        // Detach the complete caller handle before any arbitrary provider
+        // callback. Reentrant release is now idempotent, and a context finalizer
+        // cannot leave us writing into its already-destroyed lease storage.
+        const owned = self.*;
+        self.* = .{
+            .controller = null,
+            .amounts = .{},
+            .amounts_by_backend = emptyAdmissionAmountsByBackend(),
+            .retain_backend_class = null,
+            .live_reserved_bytes = 0,
+        };
+        controller.refundLiveCapacity(owned.live_reserved_bytes, owned.live_settled_epoch, owned.live_settled_bytes, if (std.meta.eql(owned.amounts, AdmissionAmounts{})) .immediate else .with_policy_refund);
+        if (owned.shared_external) |owner| {
+            owner.releaseMember(owned.amounts);
+            controller.releaseLocal(owned.amounts_by_backend, owned.amounts);
+        } else controller.release(owned.amounts_by_backend, owned.amounts, owned.external_lease);
+        if (owned.lifetime) |owner| owner.release(owner.context);
     }
 };
 
@@ -888,11 +1494,11 @@ pub const LiveReservation = struct {
 
     /// Call only after physical allocation, without a fallible step between
     /// allocation and transfer. Remaining credit stays pending in this epoch.
-    pub fn materialize(self: *@This(), bytes: usize) Residency {
+    pub fn materialize(self: *@This(), bytes: usize) LiveReservation.Residency {
         std.debug.assert(bytes <= self.remaining);
         self.remaining -= bytes;
         if (!self.tracked) return .{};
-        return .{ .controller = self.controller, .epoch = self.controller.settleLiveReservation(bytes, bytes), .bytes = bytes };
+        return .{ .controller = self.controller, .epoch = self.controller.settleLiveReservation(bytes, bytes, .immediate), .bytes = bytes };
     }
 
     pub fn release(self: *@This()) void {
@@ -902,14 +1508,28 @@ pub const LiveReservation = struct {
 };
 
 pub const AdmissionController = struct {
+    /// Optional stable allocator for controller-owned shared-token metadata.
+    /// Initialize before publication and keep immutable for this controller's
+    /// complete lifetime. Raw controllers preserve requested allocation.
+    metadata_allocator: ?std.mem.Allocator = null,
     mutex: std.atomic.Mutex = .unlocked,
-    /// Serializes reservations against one sampled live-memory capacity. While
-    /// any lease is pending, every concurrent admission consumes the same
-    /// sample instead of independently spending MemAvailable.
+    capacity_epoch: std.atomic.Value(u32) = .init(0),
+    capacity_waiters: std.atomic.Value(u32) = .init(0),
+    capacity_wait_list: std.DoublyLinkedList = .{},
+
+    device_queue_head: ?*DeviceWaiter = null,
+    device_queue_tail: ?*DeviceWaiter = null,
+    device_queue_len: usize = 0,
+
+    /// All callers spend the same OS sample. A pressure-limited epoch may
+    /// take a fresh sample, carrying its entire outstanding pending balance.
     live_mutex: std.atomic.Mutex = .unlocked,
     live_capacity_bytes: usize = 0,
     live_pending_bytes: usize = 0,
+    live_settled_bytes: usize = 0,
     live_epoch: u64 = 0,
+    live_refresh_after_ns: ?u64 = null,
+    live_sample_denied: bool = false,
     /// Suppress a warning storm while repeated requests are denied by the
     /// same live-memory pressure condition. A successful new epoch clears it.
     live_denial_reported: bool = false,
@@ -918,6 +1538,7 @@ pub const AdmissionController = struct {
     /// shared physical domain, while workload/device policy is enforced against
     /// the matching backend bucket below.
     admitted: AdmissionAmounts = .{},
+    bulk_scratch: [backend_class_count]usize = @splat(0),
     admitted_by_backend: [backend_class_count]AdmissionAmounts =
         emptyAdmissionAmountsByBackend(),
     shared_limits: SharedAdmissionLimits = .{},
@@ -927,13 +1548,46 @@ pub const AdmissionController = struct {
     process_memory_limit_bytes: usize = 0,
     process_memory_limit_provenance: ProcessMemoryLimitProvenance = .automatic,
     resource_budget: ?AdmissionResourceBudget = null,
+    // A zero-byte member may still own an opaque partitioned token. Keep its
+    // producer installed until the final exactly-once release callback.
+    shared_external_owners: usize = 0,
+    local_resource_pins: usize = 0,
+
+    /// A zero-byte lease still owns its external receipt. Track receipt
+    /// lifetimes independently of bytes so capability replacement cannot route
+    /// a pending release to a different budget, including across split owners.
+    external_receipts: std.atomic.Value(usize) = .init(0),
     /// Opt-in fault injection for live server regression tests. Production
     /// callers leave this at zero, so normal admission behavior is unchanged.
     forced_run_denials_for_testing: std.atomic.Value(usize) = .init(0),
+    /// Tests that exercise policy rather than host pressure replace the OS
+    /// sample with a fixed one; production reads the live probe.
+    live_memory_for_testing: if (builtin.is_test) ?SystemMemoryInfo else void = if (builtin.is_test) null else {},
+
+    const CapacityWaiter = struct {
+        link: std.DoublyLinkedList.Node = .{},
+        io: std.Io,
+
+        fn from(link: *std.DoublyLinkedList.Node) *@This() {
+            return @fieldParentPtr("link", link);
+        }
+
+        fn sameDomain(self: *const @This(), io: std.Io) bool {
+            return self.io.vtable == io.vtable and self.io.userdata == io.userdata;
+        }
+    };
 
     pub fn deinit(self: *AdmissionController) void {
         self.configureResourceBudget(null) catch
             @panic("admission controller deinitialized with active resource leases");
+    }
+
+    pub fn configureLiveMemoryForTesting(self: *AdmissionController, info: SystemMemoryInfo) void {
+        comptime std.debug.assert(builtin.is_test);
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        self.live_memory_for_testing = info;
+        self.endLiveEpoch();
     }
 
     pub fn configureForcedRunDenialsForTesting(
@@ -996,8 +1650,19 @@ pub const AdmissionController = struct {
         spinLockAdmission(&self.mutex);
         defer self.mutex.unlock();
         std.debug.assert(std.meta.eql(self.admitted, AdmissionAmounts{}));
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        if (self.process_memory_limit_bytes == limit_bytes and self.process_memory_limit_provenance == provenance) return;
         self.process_memory_limit_bytes = limit_bytes;
         self.process_memory_limit_provenance = provenance;
+        if (self.live_pending_bytes == 0) {
+            self.endLiveEpoch();
+        } else {
+            // A direct physical reservation can predate its policy lease. Its
+            // pending bytes survive, but the old envelope must not fund another.
+            self.live_capacity_bytes = 0;
+            self.live_refresh_after_ns = 0;
+        }
     }
 
     /// Re-sample the authoritative live-memory signal without acquiring a new
@@ -1014,6 +1679,26 @@ pub const AdmissionController = struct {
         return false;
     }
 
+    /// A numerical lane may perform optional local ledger reservations only
+    /// while this pin excludes installing a re-entrant external supplier.
+    pub const LocalResourcePin = struct {
+        controller: *AdmissionController,
+        pub fn release(self: LocalResourcePin) void {
+            spinLockAdmission(&self.controller.mutex);
+            defer self.controller.mutex.unlock();
+            std.debug.assert(self.controller.local_resource_pins > 0);
+            self.controller.local_resource_pins -= 1;
+        }
+    };
+
+    pub fn tryPinLocalResources(self: *AdmissionController) ?LocalResourcePin {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.resource_budget != null or self.local_resource_pins == std.math.maxInt(usize)) return null;
+        self.local_resource_pins += 1;
+        return .{ .controller = self };
+    }
+
     pub fn configureResourceBudget(
         self: *AdmissionController,
         resource_budget: ?AdmissionResourceBudget,
@@ -1026,7 +1711,7 @@ pub const AdmissionController = struct {
         }
         errdefer if (resource_budget) |budget| budget.releaseContext();
         spinLockAdmission(&self.mutex);
-        if (!std.meta.eql(self.admitted, AdmissionAmounts{})) {
+        if (!std.meta.eql(self.admitted, AdmissionAmounts{}) or self.shared_external_owners != 0 or self.local_resource_pins != 0 or self.external_receipts.load(.acquire) != 0) {
             self.mutex.unlock();
             return error.ResourceBudgetInUse;
         }
@@ -1034,6 +1719,60 @@ pub const AdmissionController = struct {
         self.resource_budget = resource_budget;
         self.mutex.unlock();
         if (previous) |budget| budget.releaseContext();
+    }
+
+    pub fn enqueueDeviceStart(self: *AdmissionController, waiter: *DeviceWaiter) !void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.device_queue_len == 128) return error.ResourceTemporarilyUnavailable;
+        self.pushDeviceWaiterLocked(waiter);
+    }
+
+    /// An admitted continuation holds memory. It can stop new refills when
+    /// there is no waiter, but it must not wait behind work that needs it to
+    /// release its existing reservation.
+    pub fn tryProtectDeviceContinuation(self: *AdmissionController, waiter: *DeviceWaiter) bool {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.device_queue_head != null) return false;
+        self.pushDeviceWaiterLocked(waiter);
+        return true;
+    }
+
+    fn pushDeviceWaiterLocked(self: *AdmissionController, waiter: *DeviceWaiter) void {
+        std.debug.assert(!waiter.queued and waiter.next == null);
+        if (self.device_queue_tail) |tail| tail.next = waiter else self.device_queue_head = waiter;
+        self.device_queue_tail = waiter;
+        self.device_queue_len += 1;
+        waiter.queued = true;
+    }
+
+    pub fn dequeueDeviceStart(self: *AdmissionController, waiter: *DeviceWaiter) void {
+        spinLockAdmission(&self.mutex);
+        if (!waiter.queued) {
+            self.mutex.unlock();
+            return;
+        }
+        var previous: ?*DeviceWaiter = null;
+        var current = self.device_queue_head;
+        while (current) |item| : (current = item.next) {
+            if (item == waiter) break;
+            previous = item;
+        }
+        std.debug.assert(current == waiter);
+        const changed_head = previous == null;
+        if (previous) |item| item.next = waiter.next else self.device_queue_head = waiter.next;
+        if (self.device_queue_tail == waiter) self.device_queue_tail = previous;
+        self.device_queue_len -= 1;
+        waiter.* = .{};
+        self.mutex.unlock();
+        if (changed_head) self.signalCapacityChange();
+    }
+
+    pub fn queuedDeviceStarts(self: *AdmissionController) usize {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.device_queue_len;
     }
 
     pub fn tryAcquire(
@@ -1090,29 +1829,76 @@ pub const AdmissionController = struct {
         );
     }
 
+    pub fn inspectSingleRequest(self: *AdmissionController, request: AdmissionRequest) !SingleRequestFloor {
+        const requests = [_]AdmissionRequest{request};
+        const plan = try AdmissionPlan.init(&requests);
+        const required = try plan.required.total();
+        const shared = self.sharedLimitsSnapshot();
+        var denial: ?AdmissionAmounts.LimitExceeded = null;
+        plan.validate(self, &requests, shared, &denial) catch |err| {
+            if (denial == null) return err;
+        };
+        return .{ .scratch_bytes = required.scratchTotalBytes(), .domain_scratch_limit_bytes = request.limits.scratch_limit_bytes, .shared_scratch_limit_bytes = shared.scratch_limit_bytes, .denial = denial };
+    }
+
+    /// Check an operation's entire owned working set without charging it again.
+    /// No live-memory probe or occupancy check belongs in intrinsic feasibility.
+    pub fn validateRequests(self: *AdmissionController, requests: []const AdmissionRequest) !void {
+        var failure: ?AdmissionAmounts.LimitExceeded = null;
+        return self.validateRequestPlan(requests, &failure) catch |err| {
+            publishAdmissionFailure(requests, err, failure);
+            return err;
+        };
+    }
+
+    fn validateRequestPlan(self: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
+        const plan = try AdmissionPlan.init(requests);
+        try plan.validate(self, requests, self.sharedLimitsSnapshot(), failure);
+    }
+
     pub fn tryAcquireRequestsWithPressure(
         self: *AdmissionController,
         requests: []const AdmissionRequest,
         check_live_memory: bool,
         pressure: *?AdmissionPressure,
     ) !AdmissionLease {
-        pressure.* = null;
-        var amounts_by_backend = emptyAdmissionAmountsByBackend();
-        var limits_by_backend = [_]Limits{ .{}, .{} };
-        var active_backends = [_]bool{ false, false };
-        var amounts: AdmissionAmounts = .{};
+        var failure: ?AdmissionAmounts.LimitExceeded = null;
+        return self.acquireRequestPlan(requests, check_live_memory, pressure, &failure) catch |err| {
+            publishAdmissionFailure(requests, err, failure);
+            if (err == error.ResourceTemporarilyUnavailable) if (pressure.*) |cause| {
+                for (requests) |request| {
+                    if (request.failure) |sink| sink.recordContention(.{
+                        .pressure = cause,
+                        .requested = request.amounts,
+                        .limits = request.limits,
+                    });
+                }
+            };
+            return err;
+        };
+    }
 
-        for (requests) |request| {
-            const index = backendClassIndex(request.backend_class);
-            amounts_by_backend[index] = amounts_by_backend[index].merge(request.amounts) catch
-                return error.ResourceLimitExceeded;
-            limits_by_backend[index] = if (active_backends[index])
-                intersectAdmissionLimits(limits_by_backend[index], request.limits)
-            else
-                request.limits;
-            active_backends[index] = true;
-            amounts = amounts.merge(request.amounts) catch return error.ResourceLimitExceeded;
-        }
+    fn acquireRequestPlan(
+        self: *AdmissionController,
+        requests: []const AdmissionRequest,
+        check_live_memory: bool,
+        pressure: *?AdmissionPressure,
+        failure: *?AdmissionAmounts.LimitExceeded,
+    ) !AdmissionLease {
+        pressure.* = null;
+        const plan = try AdmissionPlan.init(requests);
+        try plan.validateDomains(self, requests, null, failure);
+        // A mixed plan must honor the strictest caller. GLiNER can raise
+        // its own automatic floor above an embedding session's whole
+        // scratch allowance. Count peer embeddings against that allowance
+        // while retaining the full physical charge for every workload.
+        const isolate_bulk = for (requests) |request| {
+            if (!request.isolate_from_bulk_scratch) break false;
+        } else true;
+        const amounts_by_backend = plan.amounts_by_backend;
+        const limits_by_backend = plan.limits_by_backend;
+        const active_backends = plan.active_backends;
+        const amounts = plan.amounts;
 
         const request_host = amounts.hostTotalBytesChecked() catch return error.ResourceLimitExceeded;
         const request_backend = amounts.backendTotalBytesChecked() catch return error.ResourceLimitExceeded;
@@ -1121,15 +1907,7 @@ pub const AdmissionController = struct {
         const request_combined = std.math.add(usize, request_host, request_backend) catch
             return error.ResourceLimitExceeded;
 
-        // Check every intrinsic limit before considering contention. An
-        // occupied host pool must not hide an impossible scratch/KV/backend
-        // request and cause needless eviction and retries.
-        for (0..backend_class_count) |index| {
-            if (!active_backends[index]) continue;
-            if ((amounts_by_backend[index].firstLimitExceeded(limits_by_backend[index]) catch
-                return error.ResourceLimitExceeded) != null) return error.ResourceLimitExceeded;
-        }
-
+        var external_budget: ?AdmissionResourceBudget = null;
         // Publish a provisional reservation while holding only the in-memory
         // accounting lock. The potentially blocking OS/cgroup probe runs after
         // unlock; concurrent requests see the provisional bytes and therefore
@@ -1140,10 +1918,19 @@ pub const AdmissionController = struct {
 
             // Shared limits can tighten concurrently; inspect them only under
             // the accounting lock, before testing aggregate occupancy.
-            try checkAdmissionLimit(request_host, request_host, self.shared_limits.host_limit_bytes);
-            try checkAdmissionLimit(request_combined, request_combined, self.shared_limits.unified_limit_bytes);
-            try checkAdmissionLimit(request_kv, request_kv, self.shared_limits.kv_limit_bytes);
-            try checkAdmissionLimit(request_scratch, request_scratch, self.shared_limits.scratch_limit_bytes);
+            try plan.validateShared(requests, self.shared_limits, failure);
+            if (self.device_queue_head) |head| for (requests) |request| {
+                if (request.backend_class != .gpu) continue;
+                const allowed = switch (request.device_start) {
+                    .ordinary => true,
+                    .refill => false,
+                    .ordered => |waiter| waiter == head,
+                };
+                if (!allowed) {
+                    pressure.* = .device_queue;
+                    return error.ResourceTemporarilyUnavailable;
+                }
+            };
 
             const next = addAdmissionAmounts(self.admitted, amounts) orelse
                 return error.ResourceLimitExceeded;
@@ -1244,26 +2031,33 @@ pub const AdmissionController = struct {
                 );
                 try checkAdmissionLimitWithPressure(
                     domain_request_scratch,
-                    next_scratch,
+                    if (isolate_bulk) next_scratch - self.bulk_scratch[index] else next_scratch,
                     limits.scratch_limit_bytes,
                     .{ .domain_scratch = backend_class },
                     pressure,
                 );
                 next_by_backend[index] = domain_next;
             }
+            external_budget = self.resource_budget;
+            if (external_budget != null) {
+                if (self.external_receipts.load(.monotonic) == std.math.maxInt(usize)) return error.ResourceLimitExceeded;
+                _ = self.external_receipts.fetchAdd(1, .release);
+            }
             self.admitted = next;
             self.admitted_by_backend = next_by_backend;
         }
 
         var external_lease: ?usize = null;
-        if (self.resource_budget) |resource_budget| {
+        if (external_budget) |resource_budget| {
             const token = resource_budget.try_reserve(resource_budget.context, amounts) catch |err| {
                 if (err == error.ResourceTemporarilyUnavailable)
                     pressure.* = .external_budget;
+                _ = self.external_receipts.fetchSub(1, .acq_rel);
                 self.releaseLocal(amounts_by_backend, amounts);
                 return err;
             };
             if (token == 0) {
+                _ = self.external_receipts.fetchSub(1, .acq_rel);
                 self.releaseLocal(amounts_by_backend, amounts);
                 return error.ResourceLimitExceeded;
             }
@@ -1343,17 +2137,17 @@ pub const AdmissionController = struct {
         amounts: AdmissionAmounts,
         external_lease: ?usize,
     ) void {
-        if (external_lease) |token| {
-            // Keep the local reservation published until the external owner has
-            // consumed its exactly-once token. configureResourceBudget() uses
-            // that reservation as its exclusion condition, so releasing local
-            // accounting first would let a concurrent reconfiguration detach
-            // the old context and route this token to a different capability.
-            const resource_budget = self.resource_budget orelse
-                @panic("external admission lease lost its resource budget");
-            resource_budget.release(resource_budget.context, token);
-        }
+        if (external_lease) |token| self.releaseExternalLease(token);
         self.releaseLocal(amounts_by_backend, amounts);
+    }
+
+    fn releaseExternalLease(self: *AdmissionController, token: usize) void {
+        // Keep local counters published until the external receipt is consumed.
+        // They exclude reconfiguration/detachment of its capability context.
+        const resource_budget = self.resource_budget orelse @panic("external admission lease lost its resource budget");
+        resource_budget.release(resource_budget.context, token);
+        const previous = self.external_receipts.fetchSub(1, .acq_rel);
+        std.debug.assert(previous != 0);
     }
 
     fn retainExternalLease(
@@ -1367,19 +2161,101 @@ pub const AdmissionController = struct {
         try resource_budget.retain(resource_budget.context, token, retained);
     }
 
+    /// Observe before attempting admission. A refund between the attempt and
+    /// the wait leaves a different epoch, so the waiter will not sleep on it.
+    pub fn capacityEpoch(self: *const AdmissionController) u32 {
+        return self.capacity_epoch.load(.seq_cst);
+    }
+
+    /// A known refill cannot fit its own bytes even before adding any shared
+    /// peaks. Return an epoch from the same snapshot so a racing refund wakes
+    /// the waiter. Fairness and permanent-limit decisions require a real attempt.
+    pub fn blockedUnifiedRefillEpoch(self: *AdmissionController, requested: usize) ?u32 {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const limit = self.shared_limits.unified_limit_bytes;
+        if (self.device_queue_head != null or requested == 0 or requested > limit) return null;
+        const held = self.admitted.hostTotalBytes() +| self.admitted.backendTotalBytes();
+        return if (held > limit - requested) self.capacityEpoch() else null;
+    }
+
+    /// A live denial remains actionable until a pending refund or the next
+    /// permitted OS probe. Check the sample and the wait epoch together so
+    /// the caller can skip the ordinary local rollback notification.
+    pub fn blockedLiveRefillEpoch(self: *AdmissionController, bytes: usize) ?u32 {
+        spinLockAdmission(&self.live_mutex);
+        defer self.live_mutex.unlock();
+        return self.blockedLiveRefillEpochAt(bytes, platform.time.monotonicNs());
+    }
+
+    fn blockedLiveRefillEpochAt(self: *const AdmissionController, bytes: usize, now: u64) ?u32 {
+        if (bytes <= self.spendableLiveBytes()) return null;
+        const next = self.live_refresh_after_ns orelse return null;
+        return if (now < next) self.capacityEpoch() else null;
+    }
+
+    pub fn waitForCapacityChange(
+        self: *AdmissionController,
+        io: std.Io,
+        observed: u32,
+        max_wait_ns: u64,
+    ) std.Io.Cancelable!void {
+        if (self.capacityEpoch() != observed or max_wait_ns == 0) return;
+        var waiter = CapacityWaiter{ .io = io };
+        spinLockAdmission(&self.mutex);
+        // Keep each I/O domain contiguous so one wake broadcasts to its waiters.
+        var next = self.capacity_wait_list.first;
+        while (next) |node| : (next = node.next) {
+            if (CapacityWaiter.from(node).sameDomain(io)) break;
+        }
+        if (next) |node| self.capacity_wait_list.insertBefore(node, &waiter.link) else self.capacity_wait_list.prepend(&waiter.link);
+        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
+        self.mutex.unlock();
+        defer {
+            spinLockAdmission(&self.mutex);
+            self.capacity_wait_list.remove(&waiter.link);
+            _ = self.capacity_waiters.fetchSub(1, .seq_cst);
+            self.mutex.unlock();
+        }
+        if (self.capacityEpoch() != observed) return;
+        try io.futexWaitTimeout(u32, &self.capacity_epoch.raw, observed, .{
+            .duration = .{ .raw = .fromNanoseconds(@intCast(max_wait_ns)), .clock = .awake },
+        });
+    }
+
     fn releaseLocal(
         self: *AdmissionController,
         amounts_by_backend: [backend_class_count]AdmissionAmounts,
         amounts: AdmissionAmounts,
     ) void {
         spinLockAdmission(&self.mutex);
-        defer self.mutex.unlock();
         subtractAdmissionAmountsInPlace(&self.admitted, amounts);
         for (0..backend_class_count) |index|
             subtractAdmissionAmountsInPlace(
                 &self.admitted_by_backend[index],
                 amounts_by_backend[index],
             );
+        self.mutex.unlock();
+        if (!std.meta.eql(amounts, AdmissionAmounts{})) self.signalCapacityChange();
+    }
+
+    fn signalCapacityChange(self: *AdmissionController) void {
+        _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
+        if (self.capacity_waiters.load(.seq_cst) == 0) return;
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const last = CapacityWaiter.from(self.capacity_wait_list.last orelse return);
+        var next = self.capacity_wait_list.first;
+        while (next) |node| {
+            const waiter = CapacityWaiter.from(node);
+            waiter.io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+            // A server normally has one I/O domain, regardless of queue depth.
+            if (last.sameDomain(waiter.io)) break;
+            next = node.next;
+            while (next) |n| : (next = n.next) {
+                if (!CapacityWaiter.from(n).sameDomain(waiter.io)) break;
+            }
+        }
     }
 
     /// Reserve physical capacity once, then materialize it in bounded pieces.
@@ -1395,15 +2271,9 @@ pub const AdmissionController = struct {
         spinLockAdmission(&self.live_mutex);
         defer self.live_mutex.unlock();
 
-        const info = if (self.live_pending_bytes == 0)
-            currentSystemMemoryInfoForLimit(
-                self.process_memory_limit_bytes,
-                self.process_memory_limit_provenance,
-            )
-        else
-            null;
-        const starts_new_epoch = self.live_pending_bytes == 0;
-        const reserved = self.tryReserveLiveCapacityLocked(incremental_bytes, info) catch |err| {
+        var info: ?SystemMemoryInfo = null;
+        const epoch = self.live_epoch;
+        const reserved = self.tryReserveLiveCapacityLocked(incremental_bytes, LiveProbe{}, &info) catch |err| {
             if (err == error.ResourceTemporarilyUnavailable and !self.live_denial_reported) {
                 if (info) |memory_info| {
                     const available = memory_info.available_bytes orelse 0;
@@ -1427,16 +2297,43 @@ pub const AdmissionController = struct {
                 } else {
                     std.log.warn(
                         "inference live-memory admission denied requested_bytes={d} pending_bytes={d} capacity_bytes={d} basis=shared_epoch",
-                        .{ incremental_bytes, self.live_pending_bytes, self.live_capacity_bytes },
+                        .{ incremental_bytes, self.live_pending_bytes, self.pendingCapacity() },
                     );
                 }
                 self.live_denial_reported = true;
             }
             return err;
         };
-        if (starts_new_epoch) self.live_denial_reported = false;
+        if (epoch != self.live_epoch) self.live_denial_reported = false;
         return reserved;
     }
+
+    const live_refresh_interval_ns = 250 * std.time.ns_per_ms;
+    const LiveProbe = struct {
+        fn now(_: @This()) u64 {
+            return platform.time.monotonicNs();
+        }
+
+        fn read(_: @This(), controller: *const AdmissionController) ?SystemMemoryInfo {
+            if (comptime builtin.is_test) if (controller.live_memory_for_testing) |info| return info;
+            return currentSystemMemoryInfoForLimit(controller.process_memory_limit_bytes, controller.process_memory_limit_provenance);
+        }
+    };
+
+    const TestLiveProbe = struct {
+        at: u64,
+        info: ?SystemMemoryInfo,
+        reads: usize = 0,
+
+        fn now(self: *const @This()) u64 {
+            return self.at;
+        }
+
+        fn read(self: *@This(), _: *const AdmissionController) ?SystemMemoryInfo {
+            self.reads += 1;
+            return self.info;
+        }
+    };
 
     fn tryReserveLiveCapacityWithInfo(
         self: *AdmissionController,
@@ -1446,75 +2343,128 @@ pub const AdmissionController = struct {
         if (incremental_bytes == 0) return 0;
         spinLockAdmission(&self.live_mutex);
         defer self.live_mutex.unlock();
-        return self.tryReserveLiveCapacityLocked(incremental_bytes, info);
+        // Older deterministic fixtures hold a fixed sample through settlement.
+        var probe = TestLiveProbe{ .at = std.math.maxInt(u64) - live_refresh_interval_ns, .info = info };
+        var observed: ?SystemMemoryInfo = null;
+        return self.tryReserveLiveCapacityLocked(incremental_bytes, &probe, &observed);
     }
 
-    fn tryReserveLiveCapacityLocked(
-        self: *AdmissionController,
-        incremental_bytes: usize,
-        info: ?SystemMemoryInfo,
-    ) !usize {
-        std.debug.assert(incremental_bytes > 0);
-        if (self.live_pending_bytes == 0) {
-            const memory_info = info orelse return 0;
-            const available = memory_info.available_bytes orelse return 0;
-            const reserve = liveHostAdmissionReserve(memory_info);
-            self.live_epoch = std.math.add(u64, self.live_epoch, 1) catch return error.ResourceTemporarilyUnavailable;
-            self.live_capacity_bytes = available -| reserve;
-        }
-
-        const next_pending = std.math.add(
-            usize,
-            self.live_pending_bytes,
-            incremental_bytes,
-        ) catch {
-            if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-            return error.ResourceTemporarilyUnavailable;
-        };
-        if (next_pending > self.live_capacity_bytes) {
-            if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-            return error.ResourceTemporarilyUnavailable;
-        }
-        self.live_pending_bytes = next_pending;
-        return incremental_bytes;
+    fn pendingCapacity(self: *const AdmissionController) usize {
+        return self.live_capacity_bytes -| self.live_settled_bytes;
     }
+
+    fn spendableLiveBytes(self: *const AdmissionController) usize {
+        return self.pendingCapacity() -| self.live_pending_bytes;
+    }
+
+    fn tryReserveLiveCapacityLocked(self: *AdmissionController, bytes: usize, probe: anytype, observed: *?SystemMemoryInfo) !usize {
+        std.debug.assert(bytes > 0);
+        if (self.live_pending_bytes != 0 and bytes <= self.spendableLiveBytes()) {
+            self.live_pending_bytes += bytes;
+            return bytes;
+        }
+        const now = probe.now();
+        const had_sample = self.live_refresh_after_ns != null;
+        if (self.live_refresh_after_ns) |next| {
+            if (now < next) {
+                // A cold denial keeps its sampled limit for the cooldown too.
+                // A smaller request may still fit that same unused balance.
+                if (self.live_pending_bytes == 0 and bytes <= self.pendingCapacity()) {
+                    self.live_pending_bytes = bytes;
+                    return bytes;
+                }
+                self.live_sample_denied = true;
+                return error.ResourceTemporarilyUnavailable;
+            }
+        } else if (self.live_pending_bytes != 0) return error.ResourceTemporarilyUnavailable;
+
+        self.live_refresh_after_ns = now +| live_refresh_interval_ns;
+        observed.* = probe.read(self);
+        const available = if (observed.*) |info| info.available_bytes else null;
+        if (available == null) {
+            // Keep an existing sample authoritative when the OS probe fails.
+            if (had_sample) {
+                self.live_sample_denied = true;
+                return error.ResourceTemporarilyUnavailable;
+            }
+            self.live_refresh_after_ns = null;
+            return 0;
+        }
+        self.live_epoch = std.math.add(u64, self.live_epoch, 1) catch return error.ResourceTemporarilyUnavailable;
+        self.live_capacity_bytes = available.? -| liveHostAdmissionReserve(observed.*.?);
+        // Materialized memory is reflected in the new OS sample. Its old
+        // release receipts cannot refund it again. All pending bytes still
+        // count, even if some have already been touched by their owners.
+        self.live_settled_bytes = 0;
+        self.live_sample_denied = bytes > self.spendableLiveBytes();
+        if (self.live_sample_denied) return error.ResourceTemporarilyUnavailable;
+        self.live_pending_bytes += bytes;
+        return bytes;
+    }
+
+    fn endLiveEpoch(self: *AdmissionController) void {
+        self.live_capacity_bytes = 0;
+        self.live_settled_bytes = 0;
+        self.live_refresh_after_ns = null;
+        self.live_sample_denied = false;
+    }
+
+    const LiveWake = enum { immediate, with_policy_refund };
 
     /// Construction/import peaks are no longer pending once the session is
     /// live. Preserve the capacity consumed by resident physical memory until
-    /// the pressure epoch drains; a subsequent epoch re-samples the kernel.
+    /// the next sample of actual kernel headroom.
     fn settleLiveReservation(
         self: *AdmissionController,
         reserved_bytes: usize,
         retained_bytes: usize,
+        wake: LiveWake,
     ) u64 {
         if (reserved_bytes == 0) return 0;
         std.debug.assert(retained_bytes <= reserved_bytes);
         spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
+        const previous = self.spendableLiveBytes();
         std.debug.assert(reserved_bytes <= self.live_pending_bytes);
         self.live_pending_bytes -= reserved_bytes;
-        self.live_capacity_bytes -|= retained_bytes;
-        if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
-        return self.live_epoch;
+        self.live_settled_bytes += retained_bytes;
+        const epoch = self.live_epoch;
+        self.unlockAfterLiveRefund(previous, wake);
+        return epoch;
     }
 
     fn releaseSettledResidency(self: *AdmissionController, epoch: u64, bytes: usize) void {
-        if (bytes == 0) return;
-        spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
-        if (self.live_pending_bytes != 0 and self.live_epoch == epoch) self.live_capacity_bytes +|= bytes;
+        self.refundLiveCapacity(0, epoch, bytes, .immediate);
     }
 
-    fn releaseLiveReservation(
-        self: *AdmissionController,
-        reserved_bytes: usize,
-    ) void {
-        if (reserved_bytes == 0) return;
+    fn releaseLiveReservation(self: *AdmissionController, bytes: usize) void {
+        self.refundLiveCapacity(bytes, 0, 0, .immediate);
+    }
+
+    fn refundLiveCapacity(self: *AdmissionController, pending: usize, epoch: u64, settled: usize, wake: LiveWake) void {
+        if (pending == 0 and settled == 0) return;
         spinLockAdmission(&self.live_mutex);
-        defer self.live_mutex.unlock();
-        std.debug.assert(reserved_bytes <= self.live_pending_bytes);
-        self.live_pending_bytes -= reserved_bytes;
-        if (self.live_pending_bytes == 0) self.live_capacity_bytes = 0;
+        const current = if (self.live_epoch == epoch and
+            (self.live_pending_bytes != 0 or self.live_sample_denied)) settled else 0;
+        if (pending == 0 and current == 0) {
+            self.live_mutex.unlock();
+            return;
+        }
+        const previous = self.spendableLiveBytes();
+        std.debug.assert(pending <= self.live_pending_bytes and current <= self.live_settled_bytes);
+        self.live_pending_bytes -= pending;
+        self.live_settled_bytes -= current;
+        self.unlockAfterLiveRefund(previous, wake);
+    }
+
+    fn unlockAfterLiveRefund(self: *AdmissionController, previous: usize, wake: LiveWake) void {
+        // A compound denial can roll back its own final pending prefix. Keep
+        // the sample so the full request cannot repeatedly spend and return
+        // that prefix before another peer releases bytes or the OS is sampled.
+        const drained = self.live_pending_bytes == 0 and !self.live_sample_denied;
+        if (drained) self.endLiveEpoch();
+        const notify = wake == .immediate and (drained or self.spendableLiveBytes() > previous);
+        self.live_mutex.unlock();
+        if (notify) self.signalCapacityChange();
     }
 };
 
@@ -1539,7 +2489,7 @@ fn intersectAdmissionLimit(a: usize, b: usize) usize {
     return @min(a, b);
 }
 
-fn intersectAdmissionLimits(a: Limits, b: Limits) Limits {
+pub fn intersectAdmissionLimits(a: Limits, b: Limits) Limits {
     return .{
         .host_limit_bytes = intersectAdmissionLimit(a.host_limit_bytes, b.host_limit_bytes),
         .backend_limit_bytes = intersectAdmissionLimit(a.backend_limit_bytes, b.backend_limit_bytes),
@@ -1608,12 +2558,7 @@ fn checkAdmissionLimitWithPressure(
     };
 }
 
-fn checkLiveHostMemory(incremental_bytes: usize) !void {
-    const info = currentSystemMemoryInfo() orelse return;
-    return checkLiveHostMemoryWithInfo(info, incremental_bytes);
-}
-
-fn liveHostBytes(amounts: AdmissionAmounts) !usize {
+pub fn liveHostBytes(amounts: AdmissionAmounts) !usize {
     const host = try amounts.hostTotalBytesChecked();
     if (builtin.os.tag != .macos) return host;
     return std.math.add(
@@ -1679,6 +2624,14 @@ fn liveHostAdmissionReserve(info: SystemMemoryInfo) usize {
     };
 }
 
+/// The bytes one more live admission may take from this availability sample:
+/// what `checkLiveHostMemoryWithInfo` admits, for callers that choose between
+/// envelopes before they ask. Null when the host reports no availability.
+pub fn liveHostAdmissionCapacity(info: SystemMemoryInfo) ?usize {
+    const available = info.available_bytes orelse return null;
+    return available -| liveHostAdmissionReserve(info);
+}
+
 fn checkLiveHostMemoryWithInfo(info: SystemMemoryInfo, incremental_bytes: usize) !void {
     const available = info.available_bytes orelse return;
     const reserve = liveHostAdmissionReserve(info);
@@ -1701,6 +2654,20 @@ pub fn withAutomaticScratchFloor(limits: Limits, explicit_scratch_limit: usize, 
         result.scratch_limit_bytes = @max(result.scratch_limit_bytes, required);
     }
     return result;
+}
+
+test "live admission capacity is exactly what the live check admits" {
+    // A 36 GiB Mac at 69 and 70 percent of memory free: the node headroom
+    // leaves just under and just over a 16 GiB envelope.
+    const total: usize = 38_654_705_664;
+    const tight: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = 26_671_746_908, .availability_basis = .macos_memory_pressure };
+    const roomy: SystemMemoryInfo = .{ .total_bytes = total, .available_bytes = total / 100 * 70, .availability_basis = .macos_memory_pressure };
+    try std.testing.expectEqual(@as(usize, 17_008_070_492), liveHostAdmissionCapacity(tight).?);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, checkLiveHostMemoryWithInfo(tight, gib(16)));
+    try checkLiveHostMemoryWithInfo(tight, liveHostAdmissionCapacity(tight).?);
+    try std.testing.expect(liveHostAdmissionCapacity(roomy).? >= gib(16));
+    try checkLiveHostMemoryWithInfo(roomy, gib(16));
+    try std.testing.expect(liveHostAdmissionCapacity(.{ .total_bytes = total }) == null);
 }
 
 test "model scratch floors preserve explicit caps and physical memory envelopes" {
@@ -1753,7 +2720,10 @@ fn discreteDeviceLimitsForCapacity(physical_host: usize, device_bytes: usize) Li
 /// Apply this after either kind of workload-policy adjustment.
 pub fn clampDiscreteDeviceLimits(limits: Limits, device_bytes: usize, process_limit: usize) Limits {
     if (device_bytes == 0) return limits;
-    const physical = limitsForDiscreteDevice(limits, device_bytes, process_limit);
+    return clampDiscreteDeviceLimitsForCapacity(limits, limitsForDiscreteDevice(limits, device_bytes, process_limit));
+}
+
+fn clampDiscreteDeviceLimitsForCapacity(limits: Limits, physical: Limits) Limits {
     var out = limits;
     out.host_limit_bytes = intersectAdmissionLimit(out.host_limit_bytes, physical.host_limit_bytes);
     out.backend_limit_bytes = intersectAdmissionLimit(out.backend_limit_bytes, physical.backend_limit_bytes);
@@ -1764,6 +2734,16 @@ pub fn clampDiscreteDeviceLimits(limits: Limits, device_bytes: usize, process_li
     out.kv_limit_bytes = intersectAdmissionLimit(out.kv_limit_bytes, out.combined_limit_bytes);
     out.scratch_limit_bytes = intersectAdmissionLimit(out.scratch_limit_bytes, out.combined_limit_bytes);
     return out;
+}
+
+/// Keep operator provenance distinct from a nonzero automatically derived
+/// process limit. Explicit envelopes already express operator headroom; bound
+/// them by the real host/cgroup capacity and one finite emergency reserve.
+pub fn clampDiscreteDeviceLimitsWithProcessPolicy(limits: Limits, device_bytes: usize, process_limit: usize, provenance: ProcessMemoryLimitProvenance) Limits {
+    if (provenance != .explicit) return clampDiscreteDeviceLimits(limits, device_bytes, process_limit);
+    if (device_bytes == 0) return limits;
+    const physical = discreteDeviceLimitsForCapacity(defaultSharedAdmissionLimitsWithProcessPolicy(process_limit, provenance).host_limit_bytes, device_bytes);
+    return clampDiscreteDeviceLimitsForCapacity(limits, physical);
 }
 
 /// Integrated CUDA and unified-memory accelerators share one physical pool.
@@ -1831,6 +2811,43 @@ pub fn defaultSharedAdmissionLimitsWithProcessLimit(
         };
     };
     return defaults;
+}
+
+fn sharedAdmissionLimitsForMemory(detected: ?SystemMemoryInfo, process_limit: usize, provenance: ProcessMemoryLimitProvenance) ?SharedAdmissionLimits {
+    const physical = detected orelse return null;
+    const info = stableMemoryInfoForLimit(physical, process_limit) orelse return null;
+    const reserve = if (provenance == .explicit and process_limit != 0)
+        @min(mib(512), info.total_bytes / 2)
+    else
+        @min(info.total_bytes, liveHostMemoryHeadroom(info.total_bytes));
+    const safe_pool = info.total_bytes - reserve;
+    return .{ .host_limit_bytes = safe_pool, .unified_limit_bytes = if (builtin.os.tag == .macos) safe_pool else 0 };
+}
+
+pub fn defaultSharedAdmissionLimitsWithProcessPolicy(process_limit: usize, provenance: ProcessMemoryLimitProvenance) SharedAdmissionLimits {
+    if (provenance != .explicit or process_limit == 0) return defaultSharedAdmissionLimitsWithProcessLimit(process_limit);
+    return sharedAdmissionLimitsForMemory(currentSystemMemoryInfo(), process_limit, provenance) orelse defaultSharedAdmissionLimitsWithProcessLimit(process_limit);
+}
+
+pub fn sharedAdmissionLimitsWithOverridesAndProcessPolicy(overrides: Limits, process_limit: usize, provenance: ProcessMemoryLimitProvenance) SharedAdmissionLimits {
+    if (provenance != .explicit) return sharedAdmissionLimitsWithOverridesAndProcessLimit(overrides, process_limit);
+    const physical = defaultSharedAdmissionLimitsWithProcessPolicy(process_limit, provenance);
+    var limits = physical;
+    if (overrides.host_limit_bytes > 0) limits.host_limit_bytes = @min(overrides.host_limit_bytes, physical.host_limit_bytes);
+    if (builtin.os.tag == .macos and overrides.combined_limit_bytes > 0) limits.unified_limit_bytes = @min(overrides.combined_limit_bytes, physical.host_limit_bytes);
+    return limits;
+}
+
+test "explicit process sizing applies one emergency reserve and preserves hard capacity and automatic sizing" {
+    const detected = SystemMemoryInfo{ .total_bytes = gib(128), .available_bytes = gib(128), .availability_basis = .mem_available };
+    try std.testing.expectEqual(@as(?SharedAdmissionLimits, null), sharedAdmissionLimitsForMemory(null, gib(12), .explicit));
+    try std.testing.expectEqual(gib(6), sharedAdmissionLimitsForMemory(detected, gib(12), .automatic).?.host_limit_bytes);
+    try std.testing.expectEqual(gib(12) - mib(512), sharedAdmissionLimitsForMemory(detected, gib(12), .explicit).?.host_limit_bytes);
+    const cgroup = SystemMemoryInfo{ .total_bytes = gib(4), .available_bytes = gib(4), .availability_basis = .mem_available };
+    try std.testing.expectEqual(gib(4) - mib(512), sharedAdmissionLimitsForMemory(cgroup, gib(12), .explicit).?.host_limit_bytes);
+    try std.testing.expectEqual(mib(128), sharedAdmissionLimitsForMemory(cgroup, mib(256), .explicit).?.host_limit_bytes);
+    const huge = SystemMemoryInfo{ .total_bytes = std.math.maxInt(usize), .available_bytes = std.math.maxInt(usize), .availability_basis = .mem_available };
+    try std.testing.expectEqual(std.math.maxInt(usize) - mib(512), sharedAdmissionLimitsForMemory(huge, std.math.maxInt(usize), .explicit).?.host_limit_bytes);
 }
 
 /// Node overrides are global policy for shared physical domains, while the
@@ -2038,10 +3055,7 @@ fn deriveLimitsForBackend(backend: BackendClass, info: SystemMemoryInfo) Limits 
             // headroom. The live pressure check sees only materialized bytes;
             // this stable cap also protects concurrent reservations that have
             // not reached memory.current/MemAvailable yet.
-            const host_limit = @min(
-                clampBytes(safe_pool / 2, gib(2), gib(8)),
-                safe_pool,
-            );
+            const host_limit = safe_pool;
             break :blk .{
                 .host_limit_bytes = host_limit,
                 .backend_limit_bytes = 0,
@@ -2051,23 +3065,28 @@ fn deriveLimitsForBackend(backend: BackendClass, info: SystemMemoryInfo) Limits 
                     host_limit,
                 ),
                 .scratch_limit_bytes = @min(
-                    clampBytes(safe_pool / 12, mib(256), gib(1)),
+                    // CPU media inference can need several GiB of transient
+                    // encoder/decoder memory. Scale with the safe process pool
+                    // instead of imposing a model-independent 1 GiB ceiling.
+                    // This is a category cap, not an upfront reservation; the
+                    // host/combined ledger and live checks still bound the sum.
+                    @max(safe_pool / 4, mib(256)),
                     host_limit,
                 ),
             };
         },
         .gpu => blk: {
-            var combined = clampBytes(safe_pool / 2, gib(6), gib(12));
-            // Metal uses unified memory; discrete Linux GPU residency is not
-            // constrained by the process cgroup's host-memory limit.
-            if (builtin.os.tag == .macos) combined = @min(combined, safe_pool);
-            const host_limit = @min(
+            const combined = if (builtin.os.tag == .macos) safe_pool else clampBytes(safe_pool / 2, gib(6), gib(12));
+            // Unified-memory model weights and lazy media encoders share the
+            // physical host pool. A staging fraction sized for discrete GPUs
+            // artificially caps that working set even when RAM is available.
+            const host_limit = if (builtin.os.tag == .macos) safe_pool else @min(
                 clampBytes(combined / 4, gib(1), gib(3)),
                 safe_pool,
             );
             break :blk .{
                 .host_limit_bytes = host_limit,
-                .backend_limit_bytes = @min(
+                .backend_limit_bytes = if (builtin.os.tag == .macos) safe_pool else @min(
                     clampBytes((combined * 3) / 4, gib(4), gib(9)),
                     combined,
                 ),
@@ -2802,10 +3821,6 @@ fn saturatingAdd(a: usize, b: usize) usize {
     return std.math.add(usize, a, b) catch std.math.maxInt(usize);
 }
 
-fn saturatingMul(a: usize, b: usize) usize {
-    return std.math.mul(usize, a, b) catch std.math.maxInt(usize);
-}
-
 fn pageAlignTokens(tokens: usize) usize {
     const nonzero = @max(tokens, 1);
     const remainder = nonzero % 16;
@@ -2842,7 +3857,7 @@ fn recurrentStateProduct(values: []const usize) EstimateError!usize {
 /// Persistent CUDA recurrent histories are page-owned, not shared decoder
 /// workspace. Serial generation and reader cohorts use this same envelope.
 pub fn gptRecurrentBackendStateBytes(backend: kv_pool.BackendKind, config: gpt_mod.Config) EstimateError!usize {
-    if (backend != .cuda or !config.qwen35_device_only_state or !config.isQwen35()) return 0;
+    if (backend != .cuda or !config.recurrent_device_only_state or !config.isQwen35()) return 0;
     const key_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_key_heads, config.qwen35_linear_key_head_dim });
     const value_dim = try recurrentStateProduct(&.{ config.qwen35_linear_num_value_heads, config.qwen35_linear_value_head_dim });
     const conv_dim = std.math.add(usize, try recurrentStateProduct(&.{ key_dim, 2 }), value_dim) catch return error.ResourceLimitExceeded;
@@ -2979,10 +3994,29 @@ pub fn estimateGptGenerationForKvPolicy(
     const scratch_bytes = std.math.add(
         usize,
         base_scratch_bytes,
-        std.math.add(usize, cuda_deferred_activation_scratch, try gptRecurrentBackendStateBytes(backend, config)) catch return error.ResourceLimitExceeded,
+        std.math.add(
+            usize,
+            std.math.add(usize, cuda_deferred_activation_scratch, try gptRecurrentBackendStateBytes(backend, config)) catch return error.ResourceLimitExceeded,
+            if (backend == .native) @import("../../execution/recurrent_state_admission.zig").NativeHostState.requiredBytes(config) catch return error.ResourceLimitExceeded else 0,
+        ) catch return error.ResourceLimitExceeded,
     ) catch return error.ResourceLimitExceeded;
 
+    const replay_capacity = if (kv_dtype == .f16 or kv_dtype == .polar4 or kv_dtype == .turbo3)
+        platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") orelse 0
+    else
+        0;
+    const view_metadata_bytes = @import("../kv/view_metadata.zig").hostBytes(@max(total_tokens, replay_capacity), generation_kv_page_size_tokens, false) catch return error.ResourceLimitExceeded;
+    // Both canonical KV owners retain their prepared deltas until the paired
+    // table/total/view publication completes. Their real temporary ID spills
+    // coexist with the state-owned view history and each other. A full prompt
+    // can now use the same transaction, so bound the larger of a prompt
+    // publication and one generated burst; they never prepare simultaneously.
+    const owner_spill_bytes = @import("../kv/writable_blocks.zig").spillHostBytes(total_tokens, @max(prompt_tokens, max_tokens), replay_capacity, generation_kv_page_size_tokens, false) catch return error.ResourceLimitExceeded;
+    const paired_spill_bytes = std.math.mul(usize, 2, owner_spill_bytes) catch return error.ResourceLimitExceeded;
+    const host_metadata_bytes = std.math.add(usize, view_metadata_bytes, paired_spill_bytes) catch return error.ResourceLimitExceeded;
+
     return .{
+        .host_metadata_bytes = host_metadata_bytes,
         .prompt_tokens = prompt_tokens,
         .retained_tokens = retained_tokens,
         .kv_bytes = kv_bytes,
@@ -3013,10 +4047,36 @@ pub const GptGenerationBudgetComponent = struct {
     /// A persisted prefill executable has one exact prompt shape; reducing
     /// chunk rows would select a different executable, not a smaller workspace.
     fixed_prefill_shape: bool = false,
+    /// Full-prompt F32 embedding planes live independently of bounded layer
+    /// activations. Callers describe preparation's real retained/staging peak.
+    prompt_input_copies: u8 = 0,
+    host_prompt_input_copies: u8 = 0,
+
+    /// Automatic allowances beside model residency, never upfront reservations.
+    /// Operator overrides and physical/process checks remain authoritative.
+    pub fn fullWindowBudgetFloor(self: @This(), context_tokens: usize, chunk_rows: usize, backend_residency_bytes: usize, auxiliary: Limits) !Limits {
+        if (context_tokens < 2 or context_tokens > self.config.max_position_embeddings) return error.InvalidModelConfig;
+        const footprint = try self.estimate(context_tokens - 1, 1, chunk_rows);
+        const host = try std.math.add(usize, footprint.host_input_bytes, footprint.host_metadata_bytes);
+        const backend = try std.math.add(usize, backend_residency_bytes, try std.math.add(usize, footprint.kv_bytes, footprint.scratch_bytes));
+        return .{
+            .host_limit_bytes = try std.math.add(usize, auxiliary.host_limit_bytes, host),
+            .backend_limit_bytes = try std.math.add(usize, auxiliary.backend_limit_bytes, backend),
+            .combined_limit_bytes = try std.math.add(usize, auxiliary.combined_limit_bytes, try std.math.add(usize, host, backend)),
+            .kv_limit_bytes = @max(auxiliary.kv_limit_bytes, footprint.kv_bytes),
+            .scratch_limit_bytes = try std.math.add(usize, auxiliary.scratch_limit_bytes, try std.math.add(usize, host, footprint.scratch_bytes)),
+        };
+    }
 
     pub fn estimate(self: @This(), prompt_tokens: usize, max_tokens: usize, chunk: usize) !Estimate {
         var result = try estimateGptGenerationForKvPolicy(self.backend, self.kv_dtype, self.config, prompt_tokens, max_tokens, chunk, self.kv_capacity_policy);
         if (self.backend == .native and self.backend_owns_kv) result.kv_bytes = 0;
+        if (self.prompt_input_copies != 0 or self.host_prompt_input_copies != 0) {
+            const input_bytes = checkedProduct(&.{ prompt_tokens, self.config.hidden_size, @sizeOf(f32) }) catch return error.ResourceLimitExceeded;
+            const resident_inputs = std.math.mul(usize, input_bytes, self.prompt_input_copies) catch return error.ResourceLimitExceeded;
+            result.scratch_bytes = std.math.add(usize, result.scratch_bytes, resident_inputs) catch return error.ResourceLimitExceeded;
+            result.host_input_bytes = std.math.mul(usize, input_bytes, self.host_prompt_input_copies) catch return error.ResourceLimitExceeded;
+        }
         return result;
     }
 
@@ -3970,7 +5030,138 @@ test "live memory admissions share one sampled capacity epoch" {
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(2), info);
     controller.releaseLiveReservation(gib(2));
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(10), controller.spendableLiveBytes());
+}
+
+test "live memory admissions refresh stale headroom while charging every outstanding page" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    const pending = 96_475_640;
+    const requested = 1_163_698_176;
+    const initial = 1_206_911_872;
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 1,
+        .info = .{ .total_bytes = gib(2), .available_bytes = initial + mib(512), .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    _ = try ctl.tryReserveLiveCapacityLocked(pending, &probe, &sampled);
+    const first_epoch = ctl.live_epoch;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
+    try std.testing.expectEqual(ctl.capacityEpoch(), ctl.blockedLiveRefillEpochAt(requested, probe.at).?);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(requested, probe.at) == null);
+    // The new sample fits either request individually but misses the joint
+    // physical commitment by a byte. No caller can spend those bytes twice.
+    probe.info.?.available_bytes = mib(512) + pending + requested - 1;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(pending, ctl.live_pending_bytes);
+    try std.testing.expect(ctl.live_epoch != first_epoch);
+    probe.info.?.available_bytes = mib(512) + pending + requested;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    _ = try ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled);
+    try std.testing.expectEqual(pending + requested, ctl.live_pending_bytes);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    const before = ctl.capacityEpoch();
+    ctl.releaseLiveReservation(requested);
+    try std.testing.expect(ctl.capacityEpoch() != before);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(requested, probe.at) == null);
+    _ = try ctl.tryReserveLiveCapacityLocked(requested, &probe, &sampled);
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    // Fixed policy precedes the live check even with ample sampled capacity.
+    try std.testing.expectError(error.ResourceLimitExceeded, ctl.tryAcquire(.cpu, .{ .host_limit_bytes = 8 }, .{ .host_scratch_bytes = 9 }, true));
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, ctl.snapshot());
+    ctl.releaseLiveReservation(pending + requested);
+}
+
+test "live memory admissions cannot refund an earlier OS sample or overspend a falling sample" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 0,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 600, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    _ = try ctl.tryReserveLiveCapacityLocked(300, &probe, &sampled);
+    const old = ctl.settleLiveReservation(100, 80, .immediate);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    probe.info.?.available_bytes = mib(512) + 50;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(400, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 200), ctl.live_pending_bytes);
+    ctl.releaseSettledResidency(old, 80);
+    const current = ctl.settleLiveReservation(180, 170, .immediate);
+    try std.testing.expect(current != old);
+    const before = ctl.capacityEpoch();
+    ctl.releaseSettledResidency(current, 120);
+    try std.testing.expectEqual(before, ctl.capacityEpoch());
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    ctl.releaseSettledResidency(current, 30);
+    try std.testing.expect(ctl.capacityEpoch() != before);
+    _ = try ctl.tryReserveLiveCapacityLocked(10, &probe, &sampled);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    ctl.releaseSettledResidency(current, 20);
+    ctl.releaseLiveReservation(30);
+}
+
+test "live memory admissions throttle empty pressure epochs and preserve a failed probe" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 20,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 11, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(12, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 0), ctl.live_pending_bytes);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(11, probe.at) == null);
+    probe.at += AdmissionController.live_refresh_interval_ns;
+    probe.info = null;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(12, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    _ = try ctl.tryReserveLiveCapacityLocked(11, &probe, &sampled);
+    try std.testing.expectEqual(@as(usize, 2), probe.reads);
+    ctl.configureProcessMemoryLimit(mib(512), .explicit);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(1, probe.at) == null);
+    probe.info = .{ .total_bytes = mib(512), .available_bytes = 0, .live_admission_policy = .explicit_process_envelope };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(1, &probe, &sampled));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
+    ctl.releaseLiveReservation(11);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at) != null);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(12, probe.at + AdmissionController.live_refresh_interval_ns) == null);
+}
+
+test "live memory admissions keep a denied compound prefix cooldown and coalesce policy refunds" {
+    var ctl = AdmissionController{};
+    defer ctl.deinit();
+    var probe = AdmissionController.TestLiveProbe{
+        .at = 0,
+        .info = .{ .total_bytes = gib(2), .available_bytes = mib(512) + 100, .live_admission_policy = .explicit_process_envelope },
+    };
+    var sampled: ?SystemMemoryInfo = null;
+    var prefix = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 40 }, false);
+    defer prefix.release();
+    prefix.live_reserved_bytes = try ctl.tryReserveLiveCapacityLocked(40, &probe, &sampled);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctl.tryReserveLiveCapacityLocked(70, &probe, &sampled));
+    const first = ctl.capacityEpoch();
+    prefix.release();
+    try std.testing.expectEqual(first +% 1, ctl.capacityEpoch());
+    try std.testing.expectEqual(ctl.capacityEpoch(), ctl.blockedLiveRefillEpochAt(110, probe.at).?);
+    try std.testing.expect(ctl.blockedLiveRefillEpochAt(100, probe.at) == null);
+    try std.testing.expectEqual(@as(usize, 0), ctl.live_pending_bytes);
+    var owner = try ctl.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 80 }, false);
+    defer owner.release();
+    owner.live_reserved_bytes = try ctl.tryReserveLiveCapacityLocked(80, &probe, &sampled);
+    try owner.retain(.{ .host_scratch_bytes = 35 });
+    try std.testing.expectEqual(first +% 2, ctl.capacityEpoch());
+    try std.testing.expectEqual(@as(usize, 65), ctl.spendableLiveBytes());
+    owner.release();
+    try std.testing.expectEqual(first +% 3, ctl.capacityEpoch());
+    try std.testing.expectEqual(@as(usize, 100), ctl.spendableLiveBytes());
+    try std.testing.expectEqual(@as(usize, 1), probe.reads);
 }
 
 test "settled live residency remains committed during pressure epoch" {
@@ -3982,10 +5173,10 @@ test "settled live residency remains committed during pressure epoch" {
 
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(3), info);
     _ = try controller.tryReserveLiveCapacityWithInfo(gib(1), info);
-    _ = controller.settleLiveReservation(gib(3), gib(2));
+    _ = controller.settleLiveReservation(gib(3), gib(2), .immediate);
 
     try std.testing.expectEqual(gib(1), controller.live_pending_bytes);
-    try std.testing.expectEqual(gib(8), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(8), controller.pendingCapacity());
     try std.testing.expectError(
         error.ResourceTemporarilyUnavailable,
         controller.tryReserveLiveCapacityWithInfo(gib(8), info),
@@ -3993,7 +5184,7 @@ test "settled live residency remains committed during pressure epoch" {
 
     controller.releaseLiveReservation(gib(1));
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.live_capacity_bytes);
+    try std.testing.expectEqual(gib(8), controller.spendableLiveBytes());
 }
 
 test "unified device discovery preserves existing leases and never loosens capacity" {
@@ -4042,6 +5233,67 @@ test "unified device and CPU bytes share one system-memory domain" {
         AdmissionAmounts{},
         controller.snapshotBackend(.cpu),
     );
+}
+
+test "coincident domain and shared caps report the whole operation even below the domain floor" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    // Dense 4B PAGE residency is split between its Metal request and CPU
+    // tokenizer. Raising the combined limit to the first reported minimum
+    // must not reveal another part of the same operation.
+    const device: usize = 14_262_240_676;
+    const tokenizer: usize = 216_670_646;
+    const total = device + tokenizer;
+    var controller = AdmissionController{};
+    var failure = AdmissionFailure{};
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    var request = AdmissionRequest{
+        .backend_class = .gpu,
+        .limits = .{},
+        .amounts = .{ .backend_scratch_bytes = device },
+        .required_residency = .fromAmounts(.cpu, .{ .host_weight_bytes = tokenizer }),
+        .failure = &failure,
+        .limit_exceeded = &detail,
+    };
+    for ([_]usize{ device - 1, device, total - 1 }) |cap| {
+        request.limits.combined_limit_bytes = cap;
+        controller.configureSharedLimits(.{ .unified_limit_bytes = cap });
+        const expected = AdmissionAmounts.LimitExceeded{ .limit = .combined, .requested_bytes = total, .limit_bytes = cap };
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(expected, failure.snapshot().?);
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{request}, false));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+    }
+    controller.configureSharedLimits(.{ .unified_limit_bytes = total });
+    request.limits.combined_limit_bytes = device - 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    try std.testing.expectEqual(device, detail.?.requested_bytes);
+    request.limits.combined_limit_bytes = total;
+    try controller.validateRequests(&.{request});
+    var exact = try controller.tryAcquireRequests(&.{request}, false);
+    defer exact.release();
+}
+
+test "shared category diagnostics retain separately limited backend bytes" {
+    var controller = AdmissionController{};
+    controller.configureSharedLimits(.{ .host_limit_bytes = 10, .scratch_limit_bytes = 10, .kv_limit_bytes = 10 });
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    for ([_]struct { limits: Limits, amounts: AdmissionAmounts, pinned: AdmissionAmounts, expected: usize }{
+        .{ .limits = .{ .host_limit_bytes = 10 }, .amounts = .{ .host_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 3 }, .expected = 14 },
+        .{ .limits = .{ .scratch_limit_bytes = 10 }, .amounts = .{ .backend_scratch_bytes = 11 }, .pinned = .{ .host_scratch_bytes = 4 }, .expected = 15 },
+        .{ .limits = .{ .kv_limit_bytes = 10 }, .amounts = .{ .backend_kv_bytes = 11 }, .pinned = .{ .host_kv_bytes = 5 }, .expected = 16 },
+        .{ .limits = .{ .backend_limit_bytes = 10 }, .amounts = .{ .backend_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 10 }, .expected = 11 },
+    }) |case| {
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{.{
+            .backend_class = .gpu,
+            .amounts = case.amounts,
+            .limits = case.limits,
+            .required_residency = .fromAmounts(.cpu, case.pinned),
+            .limit_exceeded = &detail,
+        }}));
+        try std.testing.expectEqual(case.expected, detail.?.requested_bytes);
+    }
 }
 
 test "multi-domain admission is atomic and uses each domain limits" {
@@ -4415,7 +5667,12 @@ test "generation budget downshifts target and draft together" {
         .{ .backend = .metal, .kv_dtype = .f16, .config = cfg },
         .{ .backend = .metal, .kv_dtype = .f16, .config = cfg },
     };
+    // Keep the original operator cap. The independent host view/history and
+    // both full-prompt prepared-owner spill envelopes also occupy scratch.
     var budget = RunBudget.init(.{ .scratch_limit_bytes = 50_000 });
+    const rejected_component = try estimateGptGeneration(.metal, .f16, cfg, 200, 1, 64);
+    const rejected_scratch = try std.math.add(usize, rejected_component.scratch_bytes, rejected_component.host_metadata_bytes);
+    try std.testing.expect(try std.math.mul(usize, 2, rejected_scratch) > budget.limits.scratch_limit_bytes);
 
     const selected = try reserveGptGenerationAtLargestChunk(
         &budget,
@@ -4424,11 +5681,10 @@ test "generation budget downshifts target and draft together" {
         1,
         200,
     );
-    try std.testing.expectEqual(@as(usize, 64), selected);
-    try std.testing.expectEqual(
-        2 * (try estimateGptGeneration(.metal, .f16, cfg, 200, 1, 64)).scratch_bytes,
-        budget.scratchTotalBytes(),
-    );
+    try std.testing.expectEqual(@as(usize, 32), selected);
+    const selected_component = try estimateGptGeneration(.metal, .f16, cfg, 200, 1, 32);
+    const selected_total = try std.math.add(usize, selected_component.scratch_bytes, selected_component.host_metadata_bytes);
+    try std.testing.expectEqual(try std.math.mul(usize, 2, selected_total), budget.scratchTotalBytes());
 }
 
 test "cuda Gemma4 prefill rejects unsafe 2051 row physical envelope" {
@@ -4546,10 +5802,12 @@ test "generation budget respects each workspace and stricter operator caps" {
     // The larger target allowance must not hide the draft's smaller workspace.
     var budget = RunBudget.init(.{});
     try std.testing.expectEqual(@as(usize, 64), try reserveGptGenerationAtLargestChunk(&budget, &components, 512, 1, 512));
-    try std.testing.expectEqual(small.scratch_bytes * 2, budget.scratchTotalBytes());
+    const small_total = try std.math.add(usize, small.scratch_bytes, small.host_metadata_bytes);
+    try std.testing.expectEqual(try std.math.mul(usize, 2, small_total), budget.scratchTotalBytes());
     // Explicit request caps still constrain the sum of both components.
     const minimum = try estimateGptGeneration(.cuda, .f16, cfg, 512, 1, 32);
-    budget = RunBudget.init(.{ .scratch_limit_bytes = minimum.scratch_bytes * 2 });
+    const minimum_total = try std.math.add(usize, minimum.scratch_bytes, minimum.host_metadata_bytes);
+    budget = RunBudget.init(.{ .scratch_limit_bytes = try std.math.mul(usize, 2, minimum_total) });
     try std.testing.expectEqual(@as(usize, 32), try reserveGptGenerationAtLargestChunk(&budget, &components, 512, 1, 512));
     // Zero credit is a hard bound, unlike zero in the process-wide Limits.
     components[1].workspace_capacity.?.backend_scratch_bytes = 0;
@@ -4579,7 +5837,8 @@ test "generation budget rolls back all components when the minimum chunk fails" 
         .{ .backend = .native, .kv_dtype = .f16, .config = cfg },
         .{ .backend = .native, .kv_dtype = .f16, .config = cfg },
     };
-    const one_component_scratch = (try estimateGptGeneration(.native, .f16, cfg, 200, 1, 32)).scratch_bytes;
+    const one_component = try estimateGptGeneration(.native, .f16, cfg, 200, 1, 32);
+    const one_component_scratch = try std.math.add(usize, one_component.scratch_bytes, one_component.host_metadata_bytes);
     var budget = RunBudget.init(.{ .scratch_limit_bytes = one_component_scratch + 1 });
 
     try std.testing.expectError(
@@ -4661,7 +5920,7 @@ test "admission rejects aggregate overflow across backend domains" {
 }
 
 test "combined target and draft estimates are admitted atomically" {
-    const target = AdmissionAmounts.fromEstimate(.{
+    const target = try AdmissionAmounts.fromEstimate(.{
         .prompt_tokens = 8,
         .retained_tokens = 16,
         .kv_bytes = 40,
@@ -4669,7 +5928,7 @@ test "combined target and draft estimates are admitted atomically" {
         .scratch_bytes = 10,
         .scratch_tier = .host,
     });
-    const draft = AdmissionAmounts.fromEstimate(.{
+    const draft = try AdmissionAmounts.fromEstimate(.{
         .prompt_tokens = 8,
         .retained_tokens = 16,
         .kv_bytes = 30,
@@ -4703,7 +5962,8 @@ test "derive gpu limits keeps combined cap sane" {
         .available_bytes = gib(40),
     });
     try std.testing.expect(limits.combined_limit_bytes >= gib(6));
-    try std.testing.expect(limits.combined_limit_bytes <= gib(12));
+    const upper_bound = if (builtin.os.tag == .macos) gib(40) - liveHostMemoryHeadroom(gib(64)) else gib(12);
+    try std.testing.expect(limits.combined_limit_bytes <= upper_bound);
     try std.testing.expect(limits.backend_limit_bytes <= limits.combined_limit_bytes);
 }
 
@@ -4719,9 +5979,9 @@ test "embeddinggemma2 live retained admission returns freed residency within its
         defer lease.release();
         lease.live_reserved_bytes = try controller.tryReserveLiveCapacityWithInfo(mib(128), info);
         try lease.retain(.{ .host_scratch_bytes = mib(64) });
-        try std.testing.expectEqual(capacity - mib(64), controller.live_capacity_bytes);
+        try std.testing.expectEqual(capacity - mib(64), controller.pendingCapacity());
         try lease.retain(.{ .host_scratch_bytes = mib(32) });
-        try std.testing.expectEqual(capacity - mib(32), controller.live_capacity_bytes);
+        try std.testing.expectEqual(capacity - mib(32), controller.pendingCapacity());
         lease.release();
         try std.testing.expectEqual(capacity, controller.live_capacity_bytes);
         try std.testing.expectEqual(pending, controller.live_pending_bytes);
@@ -4763,17 +6023,18 @@ test "physical memory clamping bounds unspecified unlimited domains" {
 test "LightOnOCR3 automatic CUDA recurrent state has serial admission and rollback" {
     var cfg = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../../models/testdata/lightonocr3/config-4b.json"));
     const host_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
-    cfg.qwen35_device_only_state = true;
+    cfg.recurrent_device_only_state = true;
     const device_state = try estimateGptGeneration(.cuda, .f16, cfg, 128, 64, 128);
     const retained = try gptRecurrentBackendStateBytes(.cuda, cfg);
     try std.testing.expect(retained > 0);
     try std.testing.expectEqual(host_state.scratch_bytes + retained, device_state.scratch_bytes);
     try std.testing.expectEqual(@as(usize, 0), try gptRecurrentBackendStateBytes(.native, cfg));
-    var budget = RunBudget.init(.{ .scratch_limit_bytes = host_state.scratch_bytes });
+    const host_scratch = try std.math.add(usize, host_state.scratch_bytes, host_state.host_metadata_bytes);
+    var budget = RunBudget.init(.{ .scratch_limit_bytes = host_scratch });
     try std.testing.expectError(error.MemoryBudgetExceeded, budget.reserveEstimate(device_state));
     try std.testing.expectEqual(@as(usize, 0), budget.backend_kv_bytes);
     try std.testing.expectEqual(@as(usize, 0), budget.backend_scratch_bytes);
-    budget.limits.scratch_limit_bytes = device_state.scratch_bytes;
+    budget.limits.scratch_limit_bytes = try std.math.add(usize, device_state.scratch_bytes, device_state.host_metadata_bytes);
     try budget.reserveEstimate(device_state);
     budget.releaseEstimate(device_state);
     try std.testing.expectEqual(@as(usize, 0), budget.backend_kv_bytes);
@@ -4805,6 +6066,268 @@ test "LightOnOCR3 physical CUDA clamping preserves host scratch and KV within co
     var explicit = requested;
     explicit.scratch_limit_bytes = mib(32);
     try std.testing.expectEqual(mib(32), clampDiscreteDeviceLimits(explicit, gib(24), gib(2)).scratch_limit_bytes);
+}
+
+const PartitionBudgetRecorder = struct {
+    current: AdmissionAmounts = .{},
+    references: usize = 1,
+    reserves: usize = 0,
+    releases: usize = 0,
+    reject_context: bool = false,
+    reject_retain: bool = false,
+    controller: ?*AdmissionController = null,
+    reconfiguration_blocked: bool = false,
+
+    fn capability(self: *@This()) AdmissionResourceBudget {
+        return .{ .context = self, .retain_context = retainContext, .release_context = releaseContext, .try_reserve = reserve, .retain = retain, .release = release };
+    }
+    fn retainContext(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.reject_context) return false;
+        self.references += 1;
+        return true;
+    }
+    fn releaseContext(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        std.debug.assert(self.references > 1);
+        self.references -= 1;
+    }
+    fn reserve(raw: *anyopaque, amounts: AdmissionAmounts) AdmissionResourceError!usize {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (self.reserves != 0) return error.ResourceLimitExceeded;
+        self.reserves += 1;
+        self.current = amounts;
+        return 0x1166;
+    }
+    fn retain(raw: *anyopaque, token: usize, amounts: AdmissionAmounts) AdmissionResourceError!void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (token != 0x1166) return error.ResourceLimitExceeded;
+        if (self.reject_retain) return error.ResourceTemporarilyUnavailable;
+        _ = subtractAdmissionAmounts(self.current, amounts) orelse return error.ResourceLimitExceeded;
+        self.current = amounts;
+    }
+    fn release(raw: *anyopaque, token: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        std.debug.assert(token == 0x1166);
+        self.releases += 1;
+        std.debug.assert(self.releases == 1);
+        if (self.controller) |controller| {
+            controller.configureResourceBudget(null) catch |err| {
+                self.reconfiguration_blocked = err == error.ResourceBudgetInUse;
+            };
+        }
+        self.current = .{};
+    }
+};
+
+test "admission partition transfers ownership without another reservation or capacity gap" {
+    const a = std.testing.allocator;
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var source = try controller.tryAcquire(.gpu, .{ .combined_limit_bytes = 96 }, .{ .host_scratch_bytes = 32, .backend_scratch_bytes = 64 }, false);
+    defer source.release();
+    const original = controller.snapshot();
+    var child = try source.partition(a, .{ .host_scratch_bytes = 16, .backend_scratch_bytes = 32 });
+    defer child.release();
+    try std.testing.expectEqualDeep(original, controller.snapshot());
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .host_scratch_bytes = 16, .backend_scratch_bytes = 32 }, source.amounts);
+    try std.testing.expectError(error.InvalidAdmissionLeasePartition, source.partition(a, .{ .backend_scratch_bytes = 33 }));
+    try std.testing.expectError(error.InvalidAdmissionLeasePartition, source.partition(a, .{}));
+    try child.retain(.{ .backend_scratch_bytes = 24 });
+    source.release();
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .backend_scratch_bytes = 24 }, controller.snapshot());
+    child.release();
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "admission partition retains one exact external token through nested splits and zero-byte members" {
+    const a = std.testing.allocator;
+    var recorder = PartitionBudgetRecorder{};
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    recorder.controller = &controller;
+    try controller.configureResourceBudget(recorder.capability());
+    var source = try controller.tryAcquire(.gpu, .{}, .{ .host_scratch_bytes = 128, .backend_scratch_bytes = 256 }, false);
+    defer source.release();
+    var child = try source.partition(a, .{ .host_scratch_bytes = 16, .backend_scratch_bytes = 64 });
+    defer child.release();
+    var nested = try child.partition(a, .{ .host_scratch_bytes = 8, .backend_scratch_bytes = 32 });
+    defer nested.release();
+    try std.testing.expectEqual(@as(usize, 1), recorder.reserves);
+    try std.testing.expectEqual(@as(usize, 3), recorder.references);
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .host_scratch_bytes = 128, .backend_scratch_bytes = 256 }, controller.snapshot());
+    try std.testing.expectEqualDeep(controller.snapshot(), recorder.current);
+    try source.retain(.{ .host_scratch_bytes = 32, .backend_scratch_bytes = 128 });
+    const before = controller.snapshot();
+    recorder.reject_retain = true;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, nested.retain(.{ .backend_scratch_bytes = 16 }));
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .host_scratch_bytes = 8, .backend_scratch_bytes = 32 }, nested.amounts);
+    try std.testing.expectEqualDeep(before, controller.snapshot());
+    try std.testing.expectEqualDeep(before, recorder.current);
+    recorder.reject_retain = false;
+    source.release();
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .host_scratch_bytes = 16, .backend_scratch_bytes = 64 }, controller.snapshot());
+    try child.retain(.{});
+    try nested.retain(.{});
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, recorder.current);
+    try std.testing.expectEqual(@as(usize, 0), recorder.releases);
+    try std.testing.expectError(error.ResourceBudgetInUse, controller.configureResourceBudget(null));
+    child.release();
+    try std.testing.expectEqual(@as(usize, 0), recorder.releases);
+    nested.release();
+    try std.testing.expectEqual(@as(usize, 1), recorder.releases);
+    try std.testing.expect(recorder.reconfiguration_blocked);
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), recorder.references);
+}
+
+test "admission partition allocation and producer lifetime failures leave the original token intact" {
+    const a = std.testing.allocator;
+    var recorder = PartitionBudgetRecorder{};
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    try controller.configureResourceBudget(recorder.capability());
+    var source = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 128 }, false);
+    defer source.release();
+    const original = source;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, source.partition(failing.allocator(), .{ .host_scratch_bytes = 64 }));
+    try std.testing.expectEqualDeep(original, source);
+    recorder.reject_context = true;
+    try std.testing.expectError(error.ResourceOwnerShuttingDown, source.partition(a, .{ .host_scratch_bytes = 64 }));
+    try std.testing.expectEqualDeep(original, source);
+    try std.testing.expectEqual(@as(usize, 2), recorder.references);
+    recorder.reject_context = false;
+    var child = try source.partition(a, .{ .host_scratch_bytes = 64 });
+    defer child.release();
+    recorder.reject_retain = true;
+    // An infallible child release conservatively keeps the old external peak
+    // when its provider refuses a shrink; final release still consumes it once.
+    child.release();
+    try std.testing.expectEqual(@as(usize, 128), recorder.current.host_scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 64), controller.snapshot().host_scratch_bytes);
+    source.release();
+    try std.testing.expectEqual(@as(usize, 1), recorder.releases);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "admission partition splits pending and settled live-memory ownership exactly" {
+    const a = std.testing.allocator;
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var source = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 128 }, false);
+    defer source.release();
+    // Deterministic sampled epoch; no platform/cgroup probe participates.
+    controller.live_capacity_bytes = 1024;
+    controller.live_pending_bytes = 128;
+    controller.live_epoch = 17;
+    source.live_reserved_bytes = 128;
+    var child = try source.partition(a, .{ .host_scratch_bytes = 32 });
+    defer child.release();
+    try std.testing.expectEqual(@as(usize, 96), source.live_reserved_bytes);
+    try std.testing.expectEqual(@as(usize, 32), child.live_reserved_bytes);
+    try std.testing.expectEqual(@as(usize, 128), controller.live_pending_bytes);
+    try source.retain(.{ .host_scratch_bytes = 64 });
+    try std.testing.expectEqual(@as(usize, 32), controller.live_pending_bytes);
+    try std.testing.expectEqual(@as(usize, 64), source.live_settled_bytes);
+    var resident = try source.partition(a, .{ .host_scratch_bytes = 16 });
+    defer resident.release();
+    try std.testing.expectEqual(@as(usize, 16), resident.live_settled_bytes);
+    try std.testing.expectEqual(@as(u64, 17), resident.live_settled_epoch);
+    try std.testing.expectEqual(@as(usize, 48), source.live_settled_bytes);
+    const capacity = controller.pendingCapacity();
+    resident.release();
+    try std.testing.expectEqual(capacity + 16, controller.pendingCapacity());
+    source.release();
+    child.release();
+    try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
+    try std.testing.expectEqual(@as(usize, 0), controller.live_capacity_bytes);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "admission partition external promotion unwinds every allocation failure" {
+    const Case = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var recorder = PartitionBudgetRecorder{};
+            var controller = AdmissionController{};
+            defer {
+                controller.deinit();
+                std.debug.assert(recorder.references == 1 and recorder.releases == 1);
+            }
+            try controller.configureResourceBudget(recorder.capability());
+            var source = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 128 }, false);
+            defer source.release();
+            var child = try source.partition(a, .{ .host_scratch_bytes = 64 });
+            defer child.release();
+            var nested = try child.partition(a, .{ .host_scratch_bytes = 32 });
+            defer nested.release();
+            try source.retain(.{ .host_scratch_bytes = 32 });
+            try child.retain(.{ .host_scratch_bytes = 16 });
+            try std.testing.expectEqual(@as(usize, 1), recorder.reserves);
+            try std.testing.expectEqual(@as(usize, 80), controller.snapshot().host_scratch_bytes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
+}
+
+test "external partition metadata uses stable controller allocator and raw controllers preserve requested OOM" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |stable_owner| {
+        var recorder = PartitionBudgetRecorder{};
+        var controller = AdmissionController{ .metadata_allocator = if (stable_owner) a else null };
+        defer controller.deinit();
+        try controller.configureResourceBudget(recorder.capability());
+        var source = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 32 }, false);
+        defer source.release();
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        if (stable_owner) {
+            var child = try source.partition(failing.allocator(), .{ .host_scratch_bytes = 16 });
+            defer child.release();
+            try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+            try std.testing.expect(!failing.has_induced_failure);
+            const owner = child.shared_external.?;
+            try std.testing.expect(owner.allocator.ptr == a.ptr and owner.allocator.vtable == a.vtable);
+            source.release();
+            child.release();
+            try std.testing.expectEqual(@as(usize, 1), recorder.releases);
+        } else {
+            try std.testing.expectError(error.OutOfMemory, source.partition(failing.allocator(), .{ .host_scratch_bytes = 16 }));
+            try std.testing.expect(failing.has_induced_failure);
+            try std.testing.expectEqual(AdmissionAmounts{ .host_scratch_bytes = 32 }, source.amounts);
+            try std.testing.expect(source.shared_external == null and source.external_lease != null);
+            source.release();
+            try std.testing.expectEqual(@as(usize, 1), recorder.releases);
+        }
+        try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+    }
+}
+
+test "admission prepared partition abort preserves exact external token and original amounts" {
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var budget = PartitionBudgetRecorder{};
+    try controller.configureResourceBudget(budget.capability());
+    var original = try controller.tryAcquire(.gpu, .{}, .{ .backend_kv_bytes = 96 }, false);
+    defer original.release();
+    const before = controller.snapshot();
+    var pending = try original.preparePartition(std.testing.allocator, .{ .backend_kv_bytes = 32 });
+    try std.testing.expectEqual(@as(usize, 96), original.amounts.backend_kv_bytes);
+    try std.testing.expect(original.external_lease != null and original.shared_external == null);
+    try std.testing.expectEqual(@as(usize, 1), controller.shared_external_owners);
+    pending.abort();
+    try std.testing.expectEqual(@as(usize, 0), controller.shared_external_owners);
+    try std.testing.expectEqual(before.backend_kv_bytes, controller.snapshot().backend_kv_bytes);
+    try std.testing.expectEqual(@as(usize, 1), budget.reserves);
+    try std.testing.expectEqual(@as(usize, 0), budget.releases);
+    try std.testing.expectEqual(@as(usize, 2), budget.references); // controller + fixture
+    var child = try original.partition(std.testing.allocator, .{ .backend_kv_bytes = 32 });
+    defer child.release();
+    var second = try original.preparePartition(std.testing.allocator, .{ .backend_kv_bytes = 16 });
+    second.abort();
+    try std.testing.expectEqual(@as(usize, 64), original.amounts.backend_kv_bytes);
+    try std.testing.expectEqual(@as(usize, 96), budget.current.backend_kv_bytes);
+    try std.testing.expectEqual(@as(usize, 1), budget.reserves);
 }
 
 test "permanent admission limits win over unrelated host contention" {
@@ -4839,6 +6362,332 @@ test "permanent admission limits win over unrelated host contention" {
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().hostTotalBytes());
 }
 
+const ReentrantPartitionBudgetProbe = struct {
+    base: PartitionBudgetRecorder = .{},
+    owner: ?*SharedExternalAdmission = null,
+    release_first: ?*AdmissionLease = null,
+    release_second: ?*AdmissionLease = null,
+    busy_member: ?*AdmissionLease = null,
+    armed: bool = false,
+    fail_armed: bool = false,
+    lock_violation: bool = false,
+    busy_seen: bool = false,
+    busy_atomic: bool = true,
+    retain_calls: usize = 0,
+    release_observed_inside_retain: bool = false,
+    pause: bool = false,
+    paused_once: bool = false,
+    entered: std.atomic.Value(bool) = .init(false),
+    proceed: std.atomic.Value(bool) = .init(false),
+
+    fn capability(self: *@This()) AdmissionResourceBudget {
+        return .{ .context = self, .retain_context = retainContext, .release_context = releaseContext, .try_reserve = reserve, .retain = retain, .release = release };
+    }
+    fn retainContext(raw: *anyopaque) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return PartitionBudgetRecorder.retainContext(&self.base);
+    }
+    fn releaseContext(raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        PartitionBudgetRecorder.releaseContext(&self.base);
+    }
+    fn reserve(raw: *anyopaque, amounts: AdmissionAmounts) AdmissionResourceError!usize {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return PartitionBudgetRecorder.reserve(&self.base, amounts);
+    }
+    fn checkUnlocked(self: *@This()) bool {
+        if (self.owner) |owner| {
+            if (owner.mutex.tryLock()) owner.mutex.unlock() else {
+                self.lock_violation = true;
+                return false; // old implementation fails without a test hang
+            }
+        }
+        if (self.base.controller) |controller| {
+            if (controller.mutex.tryLock()) controller.mutex.unlock() else {
+                self.lock_violation = true;
+                return false;
+            }
+        }
+        return true;
+    }
+    fn retain(raw: *anyopaque, token: usize, amounts: AdmissionAmounts) AdmissionResourceError!void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (!self.checkUnlocked()) return error.ResourceTemporarilyUnavailable;
+        self.retain_calls += 1;
+        if (self.pause and !self.paused_once) {
+            self.paused_once = true;
+            self.entered.store(true, .release);
+            while (!self.proceed.load(.acquire)) std.atomic.spinLoopHint();
+        }
+        if (self.armed) {
+            self.armed = false;
+            if (self.busy_member) |member| {
+                const before = member.amounts;
+                member.retain(.{}) catch |err| {
+                    self.busy_seen = err == error.ResourceTemporarilyUnavailable;
+                };
+                self.busy_atomic = std.meta.eql(before, member.amounts);
+            }
+            if (self.release_first) |member| member.release();
+            if (self.release_second) |member| member.release();
+            self.release_observed_inside_retain = self.base.releases != 0;
+            if (self.fail_armed) {
+                self.fail_armed = false;
+                return error.ResourceTemporarilyUnavailable;
+            }
+        }
+        return PartitionBudgetRecorder.retain(&self.base, token, amounts);
+    }
+    fn release(raw: *anyopaque, token: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        _ = self.checkUnlocked();
+        PartitionBudgetRecorder.release(&self.base, token);
+        self.owner = null; // metadata may die before provider context unpin
+    }
+};
+
+fn reentrantSharedReductionCase(fail: bool, refuse_drain: bool) !void {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var probe: ReentrantPartitionBudgetProbe = .{};
+    var controller: AdmissionController = .{ .metadata_allocator = failing.allocator() };
+    defer controller.deinit();
+    probe.base.controller = &controller;
+    try controller.configureResourceBudget(probe.capability());
+    var source = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 80 }, false);
+    defer source.release();
+    var child = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer child.release();
+    var sibling = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer sibling.release();
+    probe.owner = source.shared_external.?;
+    probe.release_first = &child;
+    probe.busy_member = &sibling;
+    probe.fail_armed = fail;
+    probe.base.reject_retain = refuse_drain;
+    probe.armed = true;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    if (fail) {
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, source.retain(.{ .backend_scratch_bytes = 20 }));
+    } else try source.retain(.{ .backend_scratch_bytes = 20 });
+    try std.testing.expect(probe.busy_seen and probe.busy_atomic);
+    try std.testing.expect(!probe.lock_violation);
+    try std.testing.expect(child.controller == null);
+    try std.testing.expectEqual(@as(usize, if (fail) 40 else 20), source.amounts.backend_scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 20), sibling.amounts.backend_scratch_bytes);
+    const expected: usize = if (fail) 60 else 40;
+    try std.testing.expectEqual(expected, controller.snapshot().backend_scratch_bytes);
+    try std.testing.expectEqual(if (refuse_drain) @as(usize, 80) else expected, probe.base.current.backend_scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 2), probe.retain_calls); // initial+coalesced
+    try std.testing.expectEqual(@as(usize, 0), probe.base.releases);
+    source.release();
+    sibling.release();
+    try std.testing.expectEqual(@as(usize, 1), probe.base.reserves);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.releases);
+    try std.testing.expect(probe.base.reconfiguration_blocked);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+    try std.testing.expect(!failing.has_induced_failure);
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.references);
+}
+
+test "shared external callbacks reenter another partition without mutex or failure atomicity violations" {
+    try reentrantSharedReductionCase(false, false);
+    try reentrantSharedReductionCase(true, false);
+    try reentrantSharedReductionCase(true, true);
+}
+
+test "shared external final zero members remain pinned through reentrant callback and release same token once" {
+    const a = std.testing.allocator;
+    var probe: ReentrantPartitionBudgetProbe = .{};
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    probe.base.controller = &controller;
+    try controller.configureResourceBudget(probe.capability());
+    var source = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 80 }, false);
+    defer source.release();
+    var child = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer child.release();
+    var sibling = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer sibling.release();
+    probe.owner = source.shared_external.?;
+    try source.retain(.{});
+    try child.retain(.{});
+    try sibling.retain(.{});
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+    probe.release_first = &child;
+    probe.release_second = &sibling;
+    probe.armed = true;
+    source.release();
+    try std.testing.expect(!probe.release_observed_inside_retain);
+    try std.testing.expect(!probe.lock_violation);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.reserves);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.releases);
+    try std.testing.expect(probe.base.reconfiguration_blocked); // count-only exclusion
+    try std.testing.expectEqual(@as(usize, 2), probe.base.references); // provider pin now dropped
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.references);
+}
+
+test "shared external callback pin survives other threads releasing every remaining member" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var probe: ReentrantPartitionBudgetProbe = .{};
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    probe.base.controller = &controller;
+    try controller.configureResourceBudget(probe.capability());
+    var source = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 80 }, false);
+    defer source.release();
+    var child = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer child.release();
+    var sibling = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer sibling.release();
+    probe.owner = source.shared_external.?;
+    probe.pause = true;
+    const Worker = struct {
+        fn run(lease: *AdmissionLease) void {
+            lease.release();
+        }
+    };
+    const worker = try std.Thread.spawn(.{}, Worker.run, .{&source});
+    var joined = false;
+    defer if (!joined) {
+        probe.proceed.store(true, .release);
+        worker.join();
+    };
+    const deadline = platform.time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (!probe.entered.load(.acquire) and platform.time.monotonicNs() < deadline) std.atomic.spinLoopHint();
+    try std.testing.expect(probe.entered.load(.acquire));
+    child.release();
+    sibling.release();
+    try std.testing.expectEqual(@as(usize, 0), probe.base.releases);
+    try std.testing.expectEqual(@as(usize, 3), probe.base.references);
+    try std.testing.expectEqual(@as(usize, 1), controller.shared_external_owners);
+    probe.proceed.store(true, .release);
+    worker.join();
+    joined = true;
+    try std.testing.expectEqual(@as(usize, 1), probe.base.reserves);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.releases);
+    try std.testing.expect(!probe.lock_violation);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.references);
+}
+
+test "shared external callback can release its already detached caller handle idempotently" {
+    const a = std.testing.allocator;
+    var probe: ReentrantPartitionBudgetProbe = .{};
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    probe.base.controller = &controller;
+    try controller.configureResourceBudget(probe.capability());
+    var source = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 80 }, false);
+    defer source.release();
+    var child = try source.partition(a, .{ .backend_scratch_bytes = 20 });
+    defer child.release();
+    probe.owner = source.shared_external.?;
+    probe.release_first = &source;
+    probe.release_second = &child;
+    probe.armed = true;
+    source.release();
+    try std.testing.expect(source.controller == null and source.shared_external == null);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, source.amounts);
+    try std.testing.expect(child.controller == null);
+    try std.testing.expect(!probe.lock_violation);
+    try std.testing.expect(!probe.release_observed_inside_retain);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.reserves);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.releases);
+    try std.testing.expectEqualDeep(AdmissionAmounts{}, controller.snapshot());
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), probe.base.references);
+}
+
+test "Native generation independently declares recurrent host state without borrowing KV or original scratch floor" {
+    const cfg = gpt_mod.Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .num_attention_heads = 1, .num_key_value_heads = 1, .intermediate_size = 8, .vocab_size = 16, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
+    var ordinary = cfg;
+    ordinary.qwen35_has_linear_attention = false;
+    const base = try estimateGptGeneration(.native, .f32, ordinary, 4, 2, 4);
+    const owned = try estimateGptGeneration(.native, .f32, cfg, 4, 2, 4);
+    const state_bytes = try @import("../../execution/recurrent_state_admission.zig").NativeHostState.requiredBytes(cfg);
+    try std.testing.expectEqual(base.kv_bytes, owned.kv_bytes);
+    try std.testing.expectEqual(base.scratch_bytes + state_bytes, owned.scratch_bytes);
+    try std.testing.expectEqual(base.host_metadata_bytes, owned.host_metadata_bytes);
+    const complete_scratch = try std.math.add(usize, owned.scratch_bytes, owned.host_metadata_bytes);
+    var below = RunBudget.init(.{ .scratch_limit_bytes = complete_scratch - 1 });
+    try std.testing.expectError(error.MemoryBudgetExceeded, below.reserveEstimate(owned));
+    var exact = RunBudget.init(.{ .scratch_limit_bytes = complete_scratch });
+    try exact.reserveEstimate(owned);
+}
+
+test "Native generation header-only Qwen cache remains an exact independent primary component" {
+    const cfg = gpt_mod.Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .num_attention_heads = 1, .num_key_value_heads = 1, .intermediate_size = 8, .vocab_size = 16, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 1, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
+    var no_cache = cfg;
+    no_cache.qwen35_has_linear_attention = false;
+    const base = try estimateGptGeneration(.native, .f32, no_cache, 4, 1, 4);
+    const actual = try estimateGptGeneration(.native, .f32, cfg, 4, 1, 4);
+    const required = try @import("../../execution/recurrent_state_admission.zig").NativeHostState.requiredBytes(cfg);
+    try std.testing.expect(required > 0);
+    try std.testing.expectEqual(base.kv_bytes, actual.kv_bytes);
+    try std.testing.expectEqual(base.scratch_bytes + required, actual.scratch_bytes);
+    try std.testing.expectEqual(base.host_metadata_bytes, actual.host_metadata_bytes);
+    const complete_scratch = try std.math.add(usize, actual.scratch_bytes, actual.host_metadata_bytes);
+    var below = RunBudget.init(.{ .scratch_limit_bytes = complete_scratch - 1 });
+    try std.testing.expectError(error.MemoryBudgetExceeded, below.reserveEstimate(actual));
+    var exact = RunBudget.init(.{ .scratch_limit_bytes = complete_scratch });
+    try exact.reserveEstimate(actual);
+}
+
+test "generation host metadata remains independent checked host scratch across budget and controller amounts" {
+    const estimate = Estimate{ .prompt_tokens = 1, .retained_tokens = 2, .kv_bytes = 40, .kv_tier = .backend, .scratch_bytes = 50, .scratch_tier = .backend, .host_metadata_bytes = 10 };
+    const amounts = try AdmissionAmounts.fromEstimate(estimate);
+    try std.testing.expectEqualDeep(AdmissionAmounts{ .backend_kv_bytes = 40, .backend_scratch_bytes = 50, .host_scratch_bytes = 10 }, amounts);
+    var below = RunBudget.init(.{ .host_limit_bytes = 9 });
+    try std.testing.expectError(error.MemoryBudgetExceeded, below.reserveEstimate(estimate));
+    try std.testing.expectEqual(@as(usize, 0), below.hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 0), below.backendTotalBytes());
+    var exact = RunBudget.init(.{ .host_limit_bytes = 10, .backend_limit_bytes = 90, .combined_limit_bytes = 100 });
+    try exact.reserveEstimate(estimate);
+    try std.testing.expectEqual(@as(usize, 10), exact.host_scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 50), exact.backend_scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 40), exact.backend_kv_bytes);
+    exact.releaseEstimate(estimate);
+    try std.testing.expectEqual(@as(usize, 0), exact.hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 0), exact.backendTotalBytes());
+    var native = estimate;
+    native.scratch_tier = .host;
+    try std.testing.expectEqual(@as(usize, 60), (try AdmissionAmounts.fromEstimate(native)).host_scratch_bytes);
+    native.scratch_bytes = std.math.maxInt(usize);
+    try std.testing.expectError(error.ResourceLimitExceeded, AdmissionAmounts.fromEstimate(native));
+}
+
+test "generation host metadata adds both simultaneous prepared KV spill owners to state view history" {
+    const cfg = gpt_mod.Config{ .hidden_size = 4, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .intermediate_size = 8, .vocab_size = 16 };
+    const estimate = try estimateGptGeneration(.native, .f32, cfg, 24000, 1, 1);
+    const view_bytes = try @import("../kv/view_metadata.zig").hostBytes(24001, generation_kv_page_size_tokens, false);
+    const generated_spills = try @import("../kv/writable_blocks.zig").spillHostBytes(24001, 1, 0, generation_kv_page_size_tokens, false);
+    const owner_spills = try @import("../kv/writable_blocks.zig").spillHostBytes(24001, 24000, 0, generation_kv_page_size_tokens, false);
+    // One generated token cannot spill the acquired-ID inline array. The
+    // independently large front-retirement array must still be declared.
+    try std.testing.expectEqual(@as(usize, (1501 + 1) * @sizeOf(@import("../kv/block.zig").KvBlockId)), generated_spills);
+    // A full 24000-row prefill also spills its acquired-page IDs. Prompt and
+    // generated phases are sequential; one maximum bound covers both owners.
+    try std.testing.expectEqual(@as(usize, (1501 + 1502) * @sizeOf(@import("../kv/block.zig").KvBlockId)), owner_spills);
+    try std.testing.expectEqual(try std.math.add(usize, view_bytes, try std.math.mul(usize, 2, owner_spills)), estimate.host_metadata_bytes);
+    try std.testing.expect(estimate.host_metadata_bytes > view_bytes);
+    var below = RunBudget.init(.{ .host_limit_bytes = estimate.host_metadata_bytes - 1 });
+    var host_only = estimate;
+    host_only.kv_bytes = 0;
+    host_only.scratch_bytes = 0;
+    try std.testing.expectError(error.MemoryBudgetExceeded, below.reserveEstimate(host_only));
+    try std.testing.expectEqual(@as(usize, 0), below.hostTotalBytes());
+    var exact = RunBudget.init(.{ .host_limit_bytes = estimate.host_metadata_bytes });
+    try exact.reserveEstimate(host_only);
+    exact.releaseEstimate(host_only);
+    try std.testing.expectEqual(@as(usize, 0), exact.hostTotalBytes());
+}
+
 test "shared invocation quotas aggregate CPU and GPU KV and scratch atomically" {
     inline for (.{ true, false }) |kv| {
         var controller = AdmissionController{};
@@ -4870,11 +6719,14 @@ test "generation budget preserves managed prefill shape and external KV ownershi
     const component = GptGenerationBudgetComponent{ .backend = .native, .kv_dtype = .f32, .config = cfg, .backend_owns_kv = true, .fixed_prefill_shape = true };
     const expected = try component.estimate(200, 8, 200);
     try std.testing.expectEqual(@as(usize, 0), expected.kv_bytes);
-    var roomy = RunBudget.init(.{});
+    const expected_scratch = try std.math.add(usize, expected.scratch_bytes, expected.host_metadata_bytes);
+    try std.testing.expect(expected.host_metadata_bytes > 0);
+    var roomy = RunBudget.init(.{ .scratch_limit_bytes = expected_scratch });
     const admitted = try reserveGptGenerationPrefill(&roomy, &.{component}, 200, 8, 32);
     try std.testing.expectEqual(@as(usize, 200), admitted.max_chunk_rows);
-    try std.testing.expectEqual(expected.scratch_bytes, admitted.max_scratch_bytes);
-    var tight = RunBudget.init(.{ .scratch_limit_bytes = expected.scratch_bytes - 1 });
+    try std.testing.expectEqual(expected_scratch, admitted.max_scratch_bytes);
+    try std.testing.expectEqual(expected_scratch, roomy.scratchTotalBytes());
+    var tight = RunBudget.init(.{ .scratch_limit_bytes = expected_scratch - 1 });
     try std.testing.expectError(error.MemoryBudgetExceeded, reserveGptGenerationPrefill(&tight, &.{component}, 200, 8, 32));
     try std.testing.expectEqual(@as(usize, 0), tight.scratchTotalBytes());
 }
@@ -4907,4 +6759,502 @@ test "managed PJRT metadata residency cannot refund a newer pressure epoch" {
     resident.release();
     try std.testing.expectEqual(next, controller.live_pending_bytes);
     try std.testing.expectEqual(capacity, controller.live_capacity_bytes);
+}
+
+test "required model residency distinguishes impossible media loads from contention" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .host_limit_bytes = 100, .combined_limit_bytes = 200 };
+    var model = try controller.tryAcquire(.gpu, limits, .{ .host_weight_bytes = 90 }, false);
+    defer model.release();
+    var exceeded: ?AdmissionAmounts.LimitExceeded = null;
+    const request = AdmissionRequest{ .backend_class = .gpu, .limits = limits, .amounts = .{ .host_weight_bytes = 20 }, .required_residency = .fromLease(model), .limit_exceeded = &exceeded };
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{request}, false));
+    try std.testing.expectEqual(AdmissionAmounts.LimitExceeded{ .limit = .host, .requested_bytes = 110, .limit_bytes = 100 }, exceeded.?);
+    // The same occupancy is temporary if the resident model is unrelated.
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, request.amounts, false));
+    var fitting = request;
+    fitting.amounts.host_weight_bytes = 10;
+    var encoder = try controller.tryAcquireRequests(&.{fitting}, false);
+    defer encoder.release();
+    try std.testing.expectEqual(@as(?AdmissionAmounts.LimitExceeded, null), exceeded);
+    try std.testing.expectEqual(@as(usize, 100), controller.snapshot().hostTotalBytes());
+}
+
+test "unified memory default admits Gemma weights and media encoder in the shared pool" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const limits = deriveLimitsForBackend(.gpu, .{ .total_bytes = gib(36), .available_bytes = gib(36) });
+    const safe_pool = gib(36) - liveHostMemoryHeadroom(gib(36));
+    try std.testing.expectEqual(safe_pool, limits.host_limit_bytes);
+    try std.testing.expectEqual(safe_pool, limits.combined_limit_bytes);
+    var controller = AdmissionController{};
+    controller.configureSharedLimits(.{ .host_limit_bytes = safe_pool, .unified_limit_bytes = safe_pool });
+    var weights = try controller.tryAcquire(.gpu, limits, .{ .host_weight_bytes = 5315805258 }, false);
+    defer weights.release();
+    var encoder = try controller.tryAcquireRequests(&.{.{ .backend_class = .gpu, .limits = limits, .amounts = .{ .host_weight_bytes = 991552256 }, .required_residency = .fromLease(weights) }}, false);
+    defer encoder.release();
+    const capped = applyLimitOverrides(limits, .{ .host_limit_bytes = 5423376736 });
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{.{ .backend_class = .gpu, .limits = capped, .amounts = .{ .host_weight_bytes = 991552256 }, .required_residency = .fromLease(weights) }}, false));
+}
+
+test "required residency admission preserves CPU and GPU policy domains" {
+    var controller = AdmissionController{};
+    controller.configureSharedLimits(.{ .host_limit_bytes = 150 });
+    var weights = try controller.tryAcquire(.gpu, .{ .host_limit_bytes = 60 }, .{ .host_weight_bytes = 40 }, false);
+    defer weights.release();
+    var tokenizer = try controller.tryAcquire(.cpu, .{ .host_limit_bytes = 100 }, .{ .host_weight_bytes = 70 }, false);
+    defer tokenizer.release();
+    const required = try Residency.fromLease(weights).merge(.fromLease(tokenizer));
+    var request = try controller.tryAcquireRequests(&.{.{ .backend_class = .gpu, .limits = .{ .host_limit_bytes = 60 }, .amounts = .{ .host_scratch_bytes = 20 }, .required_residency = required }}, false);
+    defer request.release();
+    try std.testing.expectEqual(@as(usize, 60), controller.snapshotBackend(.gpu).hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 70), controller.snapshotBackend(.cpu).hostTotalBytes());
+}
+
+test "model residency admission publication stays coherent across concurrent updates" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Writer = struct {
+        fn run(source: *ResidencySource) void {
+            for (1..10001) |i| source.replace(.{ .by_backend = .{ .{ .host_weight_bytes = i }, .{ .backend_weight_bytes = i * 2 } } });
+        }
+    };
+    var source = ResidencySource{};
+    var writer = try std.testing.io.concurrent(Writer.run, .{&source});
+    defer writer.await(std.testing.io);
+    for (0..10000) |_| {
+        const value = source.snapshot();
+        try std.testing.expectEqual(value.by_backend[0].host_weight_bytes * 2, value.by_backend[1].backend_weight_bytes);
+    }
+}
+
+test "request admission failure sinks preserve concurrent isolation" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const Probe = struct {
+        controller: *AdmissionController,
+        failure: *AdmissionFailure,
+        bytes: usize,
+        fn run(self: @This()) !void {
+            for (0..1000) |_| {
+                try std.testing.expectError(error.ResourceLimitExceeded, self.controller.tryAcquireRequests(&.{.{
+                    .backend_class = .cpu,
+                    .limits = .{ .host_limit_bytes = 100 },
+                    .amounts = .{ .host_scratch_bytes = self.bytes },
+                    .failure = self.failure,
+                }}, false));
+                try std.testing.expectEqual(self.bytes, self.failure.snapshot().?.requested_bytes);
+            }
+        }
+    };
+    var controller = AdmissionController{};
+    var first = AdmissionFailure{};
+    var second = AdmissionFailure{};
+    var one = try std.testing.io.concurrent(Probe.run, .{Probe{ .controller = &controller, .failure = &first, .bytes = 110 }});
+    var two = try std.testing.io.concurrent(Probe.run, .{Probe{ .controller = &controller, .failure = &second, .bytes = 120 }});
+    try one.await(std.testing.io);
+    try two.await(std.testing.io);
+    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().hostTotalBytes());
+}
+
+test "CPU scratch scales with the safe pool while total reservations remain bounded" {
+    for ([_]usize{ mib(128), gib(2), gib(8), gib(32), gib(128) }) |total| {
+        const limits = deriveLimitsForBackend(.cpu, .{ .total_bytes = total, .available_bytes = total });
+        try std.testing.expect(limits.scratch_limit_bytes <= limits.host_limit_bytes);
+        if (total >= gib(32)) try std.testing.expect(limits.scratch_limit_bytes >= gib(4));
+        var controller = AdmissionController{};
+        var scratch = try controller.tryAcquire(.cpu, limits, .{ .host_scratch_bytes = limits.scratch_limit_bytes }, false);
+        defer scratch.release();
+        if (limits.host_limit_bytes == 0) continue;
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.cpu, limits, .{ .host_weight_bytes = limits.host_limit_bytes }, false));
+    }
+}
+
+const PartitionBudgetFixture = struct {
+    current: AdmissionAmounts = .{},
+    reserves: usize = 0,
+    releases: usize = 0,
+    fail_retain: bool = false,
+    controller: *AdmissionController,
+    blocked_reconfiguration: bool = false,
+
+    fn reserve(context: *anyopaque, amounts: AdmissionAmounts) AdmissionResourceError!usize {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        self.reserves += 1;
+        std.debug.assert(std.meta.eql(self.current, AdmissionAmounts{}));
+        self.current = amounts;
+        return 17;
+    }
+    fn retain(context: *anyopaque, token: usize, amounts: AdmissionAmounts) AdmissionResourceError!void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        std.debug.assert(token == 17);
+        if (self.fail_retain) return error.ResourceTemporarilyUnavailable;
+        _ = subtractAdmissionAmounts(self.current, amounts) orelse return error.ResourceLimitExceeded;
+        self.current = amounts;
+    }
+    fn release(context: *anyopaque, token: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(context));
+        std.debug.assert(token == 17);
+        self.releases += 1;
+        self.controller.configureResourceBudget(null) catch |err| {
+            self.blocked_reconfiguration = err == error.ResourceBudgetInUse;
+        };
+        self.current = .{};
+    }
+    fn budget(self: *@This()) AdmissionResourceBudget {
+        return .{ .context = self, .try_reserve = reserve, .retain = retain, .release = release };
+    }
+};
+
+test "Gemma4 CUDA host PLE partitions conserve pending and settled live-memory credits" {
+    var controller = AdmissionController{};
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 100 }, false);
+    defer model.release();
+    // A deterministic pressure epoch, including another owner's 20-byte
+    // reservation, keeps returned residency credit observable through release.
+    controller.live_capacity_bytes = 1000;
+    controller.live_pending_bytes = 120;
+    controller.live_epoch = 7;
+    model.live_reserved_bytes = 100;
+    var host = try model.split(.{ .host_weight_bytes = 40 });
+    defer host.release();
+    try std.testing.expectEqual(@as(usize, 60), model.live_reserved_bytes);
+    try std.testing.expectEqual(@as(usize, 40), host.live_reserved_bytes);
+    try std.testing.expectEqual(@as(usize, 120), controller.live_pending_bytes);
+    try host.retain(.{ .host_weight_bytes = 30 });
+    var fragment = try host.split(.{ .host_weight_bytes = 10 });
+    defer fragment.release();
+    try std.testing.expectEqual(@as(usize, 20), host.live_settled_bytes);
+    try std.testing.expectEqual(@as(usize, 10), fragment.live_settled_bytes);
+    model.release();
+    try std.testing.expectEqual(@as(usize, 20), controller.live_pending_bytes);
+    fragment.release();
+    host.release();
+    try std.testing.expectEqual(@as(usize, 1000), controller.live_capacity_bytes);
+    controller.releaseLiveReservation(20);
+    try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "local resource pin excludes a reentrant supplier without holding the admission mutex" {
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    var supplier = PartitionBudgetFixture{ .controller = &controller };
+    {
+        const pin = controller.tryPinLocalResources() orelse return error.TestUnexpectedResult;
+        defer pin.release();
+        try std.testing.expectError(error.ResourceBudgetInUse, controller.configureResourceBudget(supplier.budget()));
+        var lease = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 256 }, false);
+        defer lease.release();
+        try std.testing.expectEqual(@as(usize, 256), controller.snapshot().backend_scratch_bytes);
+        try std.testing.expect(!lease.hasExternalReceipt());
+    }
+    try controller.configureResourceBudget(supplier.budget());
+    try std.testing.expect(controller.tryPinLocalResources() == null);
+    try std.testing.expectEqual(@as(usize, 0), supplier.reserves);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "Gemma4 CUDA host PLE external partitions share one receipt through nested splits and zero retention" {
+    var controller = AdmissionController{};
+    var fixture = PartitionBudgetFixture{ .controller = &controller };
+    try controller.configureResourceBudget(fixture.budget());
+    defer controller.deinit();
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 100, .backend_weight_bytes = 80 }, false);
+    defer model.release();
+    const borrowed_before_split = model;
+    var host = try model.splitWithAllocator(std.testing.allocator, .{ .host_weight_bytes = 40 });
+    defer host.release();
+    try std.testing.expect(model.hasExternalReceipt() and host.hasExternalReceipt());
+    try std.testing.expect(model.sharesExternalReceipt(&host));
+    try std.testing.expect(host.sharesExternalReceipt(&borrowed_before_split));
+    var fragment = try model.splitWithAllocator(std.testing.allocator, .{ .host_weight_bytes = 20 });
+    defer fragment.release();
+    try std.testing.expectEqual(@as(usize, 1), fixture.reserves);
+    try host.retain(.{ .host_weight_bytes = 30 });
+    try model.retain(.{ .host_weight_bytes = 20, .backend_weight_bytes = 60 });
+    try std.testing.expectEqual(controller.snapshot(), fixture.current);
+    fragment.release();
+    host.release();
+    try std.testing.expectEqual(model.amounts, fixture.current);
+    try model.retain(.{});
+    try std.testing.expectEqual(@as(usize, 0), fixture.releases);
+    // Zero bytes do not end the receipt's lifetime. Its final owner must
+    // consume it before resource-budget replacement becomes legal.
+    try std.testing.expectError(error.ResourceBudgetInUse, controller.configureResourceBudget(null));
+    model.release();
+    try std.testing.expect(fixture.blocked_reconfiguration);
+    try controller.configureResourceBudget(null);
+    try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "Gemma4 CUDA host PLE partition failures preserve receipts and conservatively retire reductions" {
+    var controller = AdmissionController{};
+    var fixture = PartitionBudgetFixture{ .controller = &controller };
+    try controller.configureResourceBudget(fixture.budget());
+    defer controller.deinit();
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 100 }, false);
+    defer model.release();
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, model.splitWithAllocator(failing.allocator(), .{ .host_weight_bytes = 40 }));
+    try std.testing.expectEqual(@as(?usize, 17), model.external_lease);
+    try std.testing.expect(model.shared_external == null);
+    try std.testing.expectError(error.InvalidAdmissionLeaseReduction, model.split(.{ .host_weight_bytes = 101 }));
+    try std.testing.expectError(error.InvalidAdmissionLeaseReduction, model.split(.{}));
+    var host = try model.splitWithAllocator(std.testing.allocator, .{ .host_weight_bytes = 40 });
+    defer host.release();
+    fixture.fail_retain = true;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, host.retain(.{ .host_weight_bytes = 30 }));
+    try std.testing.expectEqual(@as(usize, 40), host.amounts.host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 100), fixture.current.host_weight_bytes);
+    model.release(); // Failed external reduction must not lose its receipt.
+    try std.testing.expectEqual(@as(usize, 40), controller.snapshot().host_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 100), fixture.current.host_weight_bytes);
+    fixture.fail_retain = false;
+    try host.retain(host.amounts);
+    try std.testing.expectEqual(host.amounts, fixture.current);
+    host.release();
+    try std.testing.expectEqual(@as(usize, 1), fixture.reserves);
+    try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "Gemma4 CUDA host PLE partition owners can retain and release concurrently" {
+    const Worker = struct {
+        fn run(lease: *AdmissionLease) void {
+            while (true) {
+                lease.retain(.{ .host_weight_bytes = 10 }) catch |err| {
+                    if (err == error.ResourceTemporarilyUnavailable) {
+                        std.atomic.spinLoopHint();
+                        continue;
+                    }
+                    @panic("partition retain failed");
+                };
+                break;
+            }
+            lease.release();
+        }
+    };
+    var controller = AdmissionController{};
+    var fixture = PartitionBudgetFixture{ .controller = &controller };
+    try controller.configureResourceBudget(fixture.budget());
+    defer controller.deinit();
+    var model = try controller.tryAcquire(.gpu, .{}, .{ .host_weight_bytes = 100 }, false);
+    defer model.release();
+    var host = try model.splitWithAllocator(std.testing.allocator, .{ .host_weight_bytes = 40 });
+    defer host.release();
+    const first = try std.Thread.spawn(.{}, Worker.run, .{&model});
+    const second = std.Thread.spawn(.{}, Worker.run, .{&host}) catch |err| {
+        first.join();
+        return err;
+    };
+    second.join();
+    first.join();
+    try std.testing.expectEqual(@as(usize, 1), fixture.releases);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "prepared prompt input planes remain admitted when layer chunks shrink" {
+    const config = gpt_mod.Config{ .hidden_size = 8, .num_hidden_layers = 1, .num_attention_heads = 1, .num_key_value_heads = 1, .attention_head_dim = 8, .intermediate_size = 16, .vocab_size = 8, .max_position_embeddings = 131072 };
+    const ordinary = GptGenerationBudgetComponent{ .backend = .cuda, .kv_dtype = .f16, .config = config };
+    var prepared = ordinary;
+    prepared.prompt_input_copies = 2;
+    prepared.host_prompt_input_copies = 1;
+    const base = try ordinary.estimate(65536, 32, 32);
+    const complete = try prepared.estimate(65536, 32, 32);
+    const minimum = try prepared.estimate(65536, 32, 1);
+    const input_bytes: usize = 65536 * 8 * 4;
+    try std.testing.expectEqual(input_bytes, complete.host_input_bytes);
+    try std.testing.expectEqual(input_bytes, minimum.host_input_bytes);
+    try std.testing.expectEqual(base.scratch_bytes + 2 * input_bytes, complete.scratch_bytes);
+    const amounts = try AdmissionAmounts.fromEstimate(complete);
+    try std.testing.expectEqual(base.host_metadata_bytes + input_bytes, amounts.host_scratch_bytes);
+    // Halving layer scratch cannot waive a retained full-prompt input plane.
+    var denied = RunBudget.init(.{ .host_limit_bytes = amounts.host_scratch_bytes - 1 });
+    try std.testing.expectError(error.MemoryBudgetExceeded, reserveGptGenerationAtLargestChunk(&denied, &.{prepared}, 65536, 32, 8192));
+    try std.testing.expectEqual(@as(usize, 0), denied.hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 0), denied.backendTotalBytes());
+    var exact = RunBudget.init(.{ .host_limit_bytes = amounts.host_scratch_bytes, .backend_limit_bytes = amounts.backendTotalBytes() });
+    try exact.reserveEstimate(complete);
+    exact.releaseEstimate(complete);
+    try std.testing.expectEqual(@as(usize, 0), exact.hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 0), exact.backendTotalBytes());
+    var overflow = complete;
+    overflow.host_input_bytes = std.math.maxInt(usize);
+    try std.testing.expectError(error.ResourceLimitExceeded, exact.reserveEstimate(overflow));
+    try std.testing.expectError(error.ResourceLimitExceeded, AdmissionAmounts.fromEstimate(overflow));
+    try std.testing.expectEqual(@as(usize, 0), exact.backendTotalBytes());
+}
+
+test "shared full window allowance admits Metal residency and preserves explicit caps" {
+    const config = gpt_mod.Config{ .hidden_size = 8, .num_hidden_layers = 2, .num_attention_heads = 1, .num_key_value_heads = 1, .attention_head_dim = 8, .intermediate_size = 16, .vocab_size = 8, .max_position_embeddings = 4096 };
+    const component = GptGenerationBudgetComponent{ .backend = .metal, .kv_dtype = .f16, .config = config, .prompt_input_copies = 2, .host_prompt_input_copies = 1 };
+    const residency = 8 * 1024 * 1024;
+    const floor = try component.fullWindowBudgetFloor(4096, 512, residency, .{});
+    const request = try component.estimate(4064, 32, 512);
+    var budget = RunBudget.init(floor);
+    try budget.tryReserve(.{ .kind = .weight, .tier = .backend, .bytes = residency });
+    try budget.reserveEstimate(request);
+    budget.releaseEstimate(request);
+    try std.testing.expectEqual(residency, budget.backendTotalBytes());
+    budget.release(.{ .kind = .weight, .tier = .backend, .bytes = residency });
+    try std.testing.expectEqual(@as(usize, 0), budget.hostTotalBytes());
+    try std.testing.expectEqual(@as(usize, 0), budget.backendTotalBytes());
+    var capped = RunBudget.init(applyLimitOverrides(floor, .{ .kv_limit_bytes = request.kv_bytes - 1 }));
+    try std.testing.expectError(error.MemoryBudgetExceeded, capped.reserveEstimate(request));
+    try std.testing.expectEqual(@as(usize, 0), capped.backendTotalBytes());
+    try std.testing.expectError(error.InvalidModelConfig, component.fullWindowBudgetFloor(4097, 512, residency, .{}));
+    try std.testing.expectError(error.Overflow, component.fullWindowBudgetFloor(4096, 512, std.math.maxInt(usize), .{}));
+}
+
+test "capacity waiter observes a released admission lease" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .kv_limit_bytes = 32 };
+    var owner = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    defer owner.release();
+    const observed = controller.capacityEpoch();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 1 }, false));
+    try std.testing.expectEqual(observed, controller.capacityEpoch());
+    owner.release();
+    try std.testing.expect(controller.capacityEpoch() != observed);
+    // The release that occurred before registration still makes the wait
+    // complete immediately, and the registered waiter count stays balanced.
+    try controller.waitForCapacityChange(std.testing.io, observed, std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u32, 0), controller.capacity_waiters.load(.acquire));
+    var next = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    next.release();
+}
+
+test "capacity refunds broadcast once through each registered I/O domain" {
+    const Domain = struct {
+        controller: *AdmissionController,
+        table: *const std.Io.VTable,
+        nested: ?*@This() = null,
+        waits: usize = 0,
+        wakes: usize = 0,
+
+        fn io(self: *@This()) std.Io {
+            return .{ .userdata = self, .vtable = self.table };
+        }
+
+        fn wait(raw: ?*anyopaque, _: *const u32, observed: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.waits += 1;
+            if (self.nested) |next| {
+                self.nested = null;
+                return self.controller.waitForCapacityChange(next.io(), observed, 1);
+            }
+            self.controller.signalCapacityChange();
+        }
+
+        fn wake(raw: ?*anyopaque, _: *const u32, _: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wakes += 1;
+        }
+    };
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var table = std.testing.io.vtable.*;
+    table.futexWait = Domain.wait;
+    table.futexWake = Domain.wake;
+    var a = Domain{ .controller = &controller, .table = &table };
+    var b = Domain{ .controller = &controller, .table = &table, .nested = &a };
+    a.nested = &b;
+    const observed = controller.capacityEpoch();
+    try controller.waitForCapacityChange(a.io(), observed, 1);
+    try std.testing.expectEqual(2, a.waits);
+    try std.testing.expectEqual(1, b.waits);
+    try std.testing.expectEqual(1, a.wakes);
+    try std.testing.expectEqual(1, b.wakes);
+    try std.testing.expectEqual(observed +% 1, controller.capacityEpoch());
+    try std.testing.expect(controller.capacity_wait_list.first == null);
+}
+
+test "device admission drains refills and serves ordered starts without blocking continuation" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .backend_limit_bytes = 100 };
+    const refill = AdmissionRequest{ .backend_class = .gpu, .limits = limits, .amounts = .{ .backend_scratch_bytes = 35 }, .device_start = .refill };
+    var reader = try controller.tryAcquireRequests(&.{refill}, false);
+    defer reader.release();
+    var older: DeviceWaiter = .{};
+    var younger: DeviceWaiter = .{};
+    var admitted_continuation: DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&older);
+    defer controller.dequeueDeviceStart(&older);
+    try controller.enqueueDeviceStart(&younger);
+    defer controller.dequeueDeviceStart(&younger);
+    try std.testing.expect(!controller.tryProtectDeviceContinuation(&admitted_continuation));
+    try std.testing.expect(!admitted_continuation.queued);
+    var first = refill;
+    first.amounts.backend_scratch_bytes = 70;
+    first.device_start = .{ .ordered = &older };
+    var second = first;
+    second.device_start = .{ .ordered = &younger };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{first}, false));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{refill}, false));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{second}, false));
+    var continuation = try controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = 10 }, false);
+    continuation.release();
+    reader.release();
+    var audio = try controller.tryAcquireRequests(&.{first}, false);
+    audio.release();
+    const before = controller.capacityEpoch();
+    controller.dequeueDeviceStart(&older);
+    try std.testing.expect(before != controller.capacityEpoch());
+    var next_audio = try controller.tryAcquireRequests(&.{second}, false);
+    next_audio.release();
+    controller.dequeueDeviceStart(&younger);
+    try std.testing.expectEqual(@as(usize, 0), controller.queuedDeviceStarts());
+    try std.testing.expect(controller.tryProtectDeviceContinuation(&admitted_continuation));
+    defer controller.dequeueDeviceStart(&admitted_continuation);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{refill}, false));
+    controller.dequeueDeviceStart(&admitted_continuation);
+    var refilled = try controller.tryAcquireRequests(&.{refill}, false);
+    refilled.release();
+}
+
+test "read admission preflight includes required residency and leaves occupancy unchanged" {
+    var controller: AdmissionController = .{};
+    const request = AdmissionRequest{
+        .backend_class = .gpu,
+        .amounts = .{ .backend_scratch_bytes = 8 },
+        .required_residency = .fromAmounts(.cpu, .{ .host_scratch_bytes = 3 }),
+        .limits = .{ .scratch_limit_bytes = 10 },
+    };
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 10 });
+    const refused = try controller.inspectSingleRequest(request);
+    try std.testing.expectEqual(@as(usize, 11), refused.scratch_bytes);
+    try std.testing.expectEqual(@as(usize, 10), refused.denial.?.limit_bytes);
+    try std.testing.expectEqual(@as(usize, 11), refused.denial.?.requested_bytes);
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    controller.configureSharedLimits(.{ .scratch_limit_bytes = 11 });
+    const accepted = try controller.inspectSingleRequest(request);
+    try std.testing.expect(accepted.denial == null);
+    try controller.validateRequests(&.{request});
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "automatic embedding admission isolates bulk scratch without bypassing shared or peer limits" {
+    var controller: AdmissionController = .{};
+    const limits: Limits = .{ .scratch_limit_bytes = gib(2), .combined_limit_bytes = gib(8) };
+    var extraction = try controller.tryAcquire(.gpu, .{ .scratch_limit_bytes = gib(3) }, .{ .backend_scratch_bytes = gib(3) }, false);
+    defer extraction.release();
+    const query: AdmissionRequest = .{ .backend_class = .gpu, .limits = limits, .amounts = .{ .host_scratch_bytes = 65536 }, .isolate_from_bulk_scratch = true };
+    {
+        const scope = extraction.scopeBulkScratch();
+        defer scope.end();
+        var lease = try controller.tryAcquireRequests(&.{query}, false);
+        defer lease.release();
+        try std.testing.expectEqual(gib(3) + 65536, controller.snapshot().scratchTotalBytes());
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, query.amounts, false));
+        var peer = query;
+        peer.amounts = .{ .backend_scratch_bytes = gib(2) };
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{peer}, false));
+        peer.amounts.backend_scratch_bytes += 1;
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{peer}, false));
+        controller.tightenInvocationQuotas(.{ .scratch_limit_bytes = gib(3) + 65536 });
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{query}, false));
+    }
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{query}, false));
+    extraction.release();
+    var after = try controller.tryAcquireRequests(&.{query}, false);
+    defer after.release();
 }

@@ -189,7 +189,7 @@ pub fn storageEligible(req: anytype) bool {
 }
 pub fn sourceStorageEligible(req: anytype) bool {
     return req.include_stored and
-        req.document_authority_mode == .none and req.return_mode == .parent and
+        req.document_authority_mode == .none and (req.return_mode == .parent or req.return_mode == .member) and
         !req.hasHitEvaluation() and req.evaluation_json.len == 0 and
         req.reranker == null and req.pruner == null and req.highlight == null and
         req.graph_queries.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null and
@@ -1115,7 +1115,7 @@ test "api query contract raw aliases retain selected provenance without DOM read
 
 test "api query contract normalized receipts preserve work depth bytes and cancellation" {
     const budget = @import("../sql/raw_json_budget.zig");
-    const Work = @import("../sql/numeric_value.zig").Context;
+    const Work = @import("../sql/numeric/value.zig").Context;
     const a = std.testing.allocator;
     var work: Work = .{ .alloc = a, .remaining = 10 };
     const value = try budget.normalizePrepared(a, "{\"n\":[1,null]}", .{ .depth = 3, .wire_bytes = 1024 }, &work);

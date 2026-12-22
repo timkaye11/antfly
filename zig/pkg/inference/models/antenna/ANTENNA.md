@@ -54,7 +54,7 @@ trail following), as this model is one encoder with many heads.
 
 | Property | Value | Source |
 | --- | --- | --- |
-| Base | `fastino/gliner2-large-v1`, architecture `span` (`SpanExtractor`), `max_width` 8, `markerV0` span mode, `count_lstm` | [model card](https://huggingface.co/fastino/GLiNER2.5-Decide) and `config.json` at `7ee5da4c2415e32259bcdc0b1a7367c32ce8d6f6` |
+| Base | `fastino/gliner2-large-v1`, architecture `span` (`SpanExtractor`), `max_width` 8, `markerV0` span mode, `count_lstm` | [model card](https://huggingface.co/fastino/GLiNER2.5-Decide) and `config.json` at `5a7adf72a23b4d311abae6ce050d7f0012bb3416` |
 | Encoder | `microsoft/deberta-v3-large`: 24 layers, hidden 1024, 128,011-token English vocabulary, relative positions (256 buckets) | `encoder_config/config.json` |
 | Parameters | 340M (vendor figure) | blog |
 | License | Apache-2.0 | model card |
@@ -419,7 +419,7 @@ step 1 (`src/finetune/`, `src/graph/`, `lib/ml/src/graph/`,
 | LoRA, LoRA+, QLoRA (NF4), recursive LoRA | `src/finetune/lora*.zig`, `qlora_nf4.zig`, `recursive_lora.zig` | |
 | Activation checkpointing and bounded recomputation | `lib/ml/src/graph/checkpoint.zig`, `src/graph/recomputed_training.zig` | |
 | Device-resident training on Metal and CUDA | `src/graph/resident_training_*.zig` | GLiNER2.5 and Laya |
-| Fused training attention with backward | `src/ops/cuda/gliner25.zig` (`debertaTrainingAttentionBackwardV1`) | DeBERTa, CUDA; the ModernBERT op (CPU, Metal) is gap 1 |
+| Fused training attention with backward | `src/ops/cuda/resident_structured.zig` (`debertaTrainingAttentionBackwardV1`) | DeBERTa, CUDA; the ModernBERT op (CPU, Metal) is gap 1 |
 | Host contrastive and embedding losses: InfoNCE, Matryoshka, cross-batch memory, SPLADE with FLOPS regularization, NEFTune | `src/finetune/fused_chunker_train.zig`, `infonce_cpu.zig` | loss code only; not yet connected to a trained encoder (see Background) |
 | ModernBERT training graph on resident Metal | `src/finetune/laya/graph.zig`, `training.zig`, `job.zig` | Hugging Face layout, global and local layers, runtime RoPE tables and masks; attention materialized, capped at `batch·S²·heads ≤ 64Mi` |
 | Encoder-independent boundary heads and losses | `src/finetune/gliner/boundary_encoder_graph.zig` (`RoutedNodes`), `boundary_train_step.zig` | encoder is one builder call; DeBERTa-specific today |
@@ -673,7 +673,7 @@ places the gap in the classification label markers.
 ## References
 
 - Laya tree packing: [antflydb/antfly#875](https://github.com/antflydb/antfly/pull/875), [LAYA.md](../laya/LAYA.md)
-- GLiNER2.5-Decide: [blog](https://fastino.ai/blog/gliner-2-5-decide-open-weight-decision-model), [model](https://huggingface.co/fastino/GLiNER2.5-Decide) (`7ee5da4c2415e32259bcdc0b1a7367c32ce8d6f6`)
+- GLiNER2.5-Decide: [blog](https://fastino.ai/blog/gliner-2-5-decide-open-weight-decision-model), [model](https://huggingface.co/fastino/GLiNER2.5-Decide) (`5a7adf72a23b4d311abae6ce050d7f0012bb3416`)
 - GLiNER2 base: [fastino/gliner2-large-v1](https://huggingface.co/fastino/gliner2-large-v1) (`bf90d758a5d482bbfc276041b8cb7b570e5318e3`)
 - GLiNER2 library: [fastino-ai/GLiNER2](https://github.com/fastino-ai/GLiNER2) (`55656fbfa01d3d4a77485e1a1eeeaf682990ccdf`); paper [arXiv:2507.18546](https://arxiv.org/abs/2507.18546)
 - GLiNER2.5 boundary checkpoints and pins: `scripts/gliner25/oracle_manifest.json`

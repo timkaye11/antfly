@@ -367,6 +367,8 @@ pub const LookupNamespaceTableDocumentPathParams = struct {
 pub const LookupNamespaceTableDocumentParams = struct {
     /// Comma-separated list of fields to include in the response.
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
 };
@@ -457,6 +459,35 @@ pub fn parseNamespaceUnsuppressEntityBody(allocator: std.mem.Allocator, body: []
     return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Inspect an index alias
+pub const GetNamespaceTableIndexAliasPathParams = struct {
+    database_name: []const u8,
+    namespace_name: []const u8,
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
+/// Atomically create or swap an index alias
+pub const PutNamespaceTableIndexAliasPathParams = struct {
+    database_name: []const u8,
+    namespace_name: []const u8,
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
+/// Parse the JSON request body for putNamespaceTableIndexAlias.
+pub fn parsePutNamespaceTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
+    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Conditionally delete an index alias
+pub const DeleteNamespaceTableIndexAliasPathParams = struct {
+    database_name: []const u8,
+    namespace_name: []const u8,
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
 /// List indexes for an explicit namespace table
 pub const ListNamespaceTableIndexesPathParams = struct {
     /// Database name
@@ -522,6 +553,14 @@ pub const ExecuteNamespaceTableGraphMetricActionPathParams = struct {
     metric_name: []const u8,
     /// Operational action to apply to the graph metric materialization
     action: []const u8,
+};
+
+/// Observe an exact index publication in an explicit namespace
+pub const GetNamespaceTableIndexPublicationPathParams = struct {
+    database_name: []const u8,
+    namespace_name: []const u8,
+    table_name: []const u8,
+    index_name: []const u8,
 };
 
 /// Repair an index generation
@@ -640,8 +679,8 @@ pub const QueryNamespaceTablePathParams = struct {
 };
 
 /// Parse the JSON request body for queryNamespaceTable.
-pub fn parseQueryNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StatefulQueryRequest) {
-    return std.json.parseFromSlice(types.StatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+pub fn parseQueryNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
+    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Rename catalog resource
@@ -888,6 +927,13 @@ pub fn parsePatchNamespaceTableSchemaBody(allocator: std.mem.Allocator, body: []
     return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Observe an exact namespaced validation-only schema publication
+pub const GetNamespaceSchemaValidationPublicationPathParams = struct {
+    database_name: []const u8,
+    namespace_name: []const u8,
+    table_name: []const u8,
+};
+
 /// Set namespace tablespace
 pub const SetNamespaceTableTablespacePathParams = struct {
     table_name: []const u8,
@@ -1088,6 +1134,21 @@ pub fn parseOpenSQLConnectionBody(allocator: std.mem.Allocator, body: []const u8
 pub const CloseSQLConnectionPathParams = struct {
     connection_id: []const u8,
 };
+
+/// Receive and acknowledge committed SQL notifications
+pub const PollSQLNotificationsPathParams = struct {
+    connection_id: []const u8,
+};
+
+/// Parse the JSON request body for pollSQLNotifications.
+pub fn parsePollSQLNotificationsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLNotificationPollRequest) {
+    return std.json.parseFromSlice(types.SQLNotificationPollRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Parse the JSON request body for getSQLCatalogOperation.
+pub fn parseGetSQLCatalogOperationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLCatalogRecoveryRequest) {
+    return std.json.parseFromSlice(types.SQLCatalogRecoveryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
 
 /// Parse the JSON request body for prepareSQL.
 pub fn parsePrepareSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLPrepareRequest) {
@@ -1343,6 +1404,17 @@ pub fn parseRejectCurationProposalBody(allocator: std.mem.Allocator, body: []con
     return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Find generated artifacts that consumed a source document
+pub const AnalyzeDependencyImpactPathParams = struct {
+    /// Name of the source table
+    table_name: []const u8,
+};
+
+/// Parse the JSON request body for analyzeDependencyImpact.
+pub fn parseAnalyzeDependencyImpactBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DependencyImpactRequest) {
+    return std.json.parseFromSlice(types.DependencyImpactRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
 /// Adopt stored write destinations with the current credential
 pub const ReauthorizeTableDestinationsPathParams = struct {
     /// Name of the table whose stored destinations should be adopted
@@ -1371,6 +1443,8 @@ pub const LookupKeyPathParams = struct {
 pub const LookupKeyParams = struct {
     /// Comma-separated list of fields to include in the response. If not specified, returns the full document. Supports: - Simple fields: "title,author" - Nested paths: "user.address.city" - Wildcards: "_chunks.*" - Exclusions: "-_chunks.*._embedding" - Special fields: "_embeddings,_summaries,_chunks"
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency for the lookup. The default `read_index` routes to the primary for linearizable reads. `stale` allows a hot standby to serve the lookup at its safe-read LSN. Owned object document tables support only explicit `stale` reads of published generations. The default `read_index` and `leader_lease` are rejected with HTTP 400. Use `sync_level=full_index` on writes to wait for publication before a stale lookup.
     consistency: ?[]const u8 = null,
 };
@@ -1403,6 +1477,21 @@ pub const GetDocumentArtifactManifestParams = struct {
     detail: ?[]const u8 = null,
 };
 
+/// Inspect an artifact's context dependencies and freshness
+pub const GetArtifactDependenciesPathParams = struct {
+    /// Name of the table
+    table_name: []const u8,
+    /// Percent-encoded source document key.
+    key: []const u8,
+    /// Name of an asset enrichment that declares context sources.
+    artifact_name: []const u8,
+};
+
+pub const GetArtifactDependenciesParams = struct {
+    freshness: ?[]const u8 = null,
+    wait_timeout_ms: ?[]const u8 = null,
+};
+
 /// Reprocess a derived artifact
 pub const ReprocessDocumentArtifactPathParams = struct {
     /// Name of the table
@@ -1412,6 +1501,17 @@ pub const ReprocessDocumentArtifactPathParams = struct {
     /// Name of the derived document artifact.
     artifact_name: []const u8,
 };
+
+/// Count enrichment outputs by origin
+pub const CountEnrichmentOutputsPathParams = struct {
+    /// Name of the table
+    table_name: []const u8,
+};
+
+/// Parse the JSON request body for countEnrichmentOutputs.
+pub fn parseCountEnrichmentOutputsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.EnrichmentCountsRequest) {
+    return std.json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
 
 /// List a bounded page of entity consumer replay progress
 pub const ListEntityResolverProgressPathParams = struct {
@@ -1485,6 +1585,29 @@ pub fn parseUnsuppressEntityBody(allocator: std.mem.Allocator, body: []const u8)
     return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Inspect an index alias
+pub const GetTableIndexAliasPathParams = struct {
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
+/// Atomically create or swap an index alias
+pub const PutTableIndexAliasPathParams = struct {
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
+/// Parse the JSON request body for putTableIndexAlias.
+pub fn parsePutTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
+    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
+
+/// Conditionally delete an index alias
+pub const DeleteTableIndexAliasPathParams = struct {
+    table_name: []const u8,
+    alias_name: []const u8,
+};
+
 /// List all indexes for a table
 pub const ListIndexesPathParams = struct {
     /// Name of the table
@@ -1530,6 +1653,12 @@ pub const ExecuteGraphMetricActionPathParams = struct {
     metric_name: []const u8,
     /// Operational action to apply to the graph metric materialization
     action: []const u8,
+};
+
+/// Observe an exact index publication
+pub const GetIndexPublicationPathParams = struct {
+    table_name: []const u8,
+    index_name: []const u8,
 };
 
 /// Repair an index generation
@@ -1692,8 +1821,8 @@ pub const QueryTablePathParams = struct {
 };
 
 /// Parse the JSON request body for queryTable.
-pub fn parseQueryTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StatefulQueryRequest) {
-    return std.json.parseFromSlice(types.StatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+pub fn parseQueryTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
+    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable index control job
@@ -1962,6 +2091,11 @@ pub fn parsePatchSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std
     return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
+/// Observe an exact validation-only schema publication
+pub const GetSchemaValidationPublicationPathParams = struct {
+    table_name: []const u8,
+};
+
 /// Create or resume a table storage migration job
 pub const CreateTableStorageMigrationPathParams = struct {
     table_name: []const u8,
@@ -2173,11 +2307,15 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:suppress", .operation_id = "namespaceSuppressEntity", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unmerge", .operation_id = "namespaceUnmergeEntity", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unsuppress", .operation_id = "namespaceUnsuppressEntity", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "getNamespaceTableIndexAlias", .request_body = .none, .streaming_response = false },
+    .{ .method = "PUT", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "putNamespaceTableIndexAlias", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "DELETE", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "deleteNamespaceTableIndexAlias", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes", .operation_id = "listNamespaceTableIndexes", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}", .operation_id = "getNamespaceTableIndex", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}", .operation_id = "createNamespaceTableIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}", .operation_id = "dropNamespaceTableIndex", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}", .operation_id = "executeNamespaceTableGraphMetricAction", .request_body = .none, .streaming_response = false },
+    .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication", .operation_id = "getNamespaceTableIndexPublication", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/repair", .operation_id = "repairNamespaceIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/retry", .operation_id = "retryNamespaceIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy", .operation_id = "getNamespaceTablePrivacy", .request_body = .none, .streaming_response = false },
@@ -2208,6 +2346,7 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/query", .operation_id = "queryNamespaceRelationalRows", .request_body = .buffered, .streaming_response = true },
     .{ .method = "PUT", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema", .operation_id = "updateNamespaceTableSchema", .request_body = .buffered, .streaming_response = false },
     .{ .method = "PATCH", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema", .operation_id = "patchNamespaceTableSchema", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "GET", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication", .operation_id = "getNamespaceSchemaValidationPublication", .request_body = .none, .streaming_response = false },
     .{ .method = "PUT", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace", .operation_id = "setNamespaceTableTablespace", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace", .operation_id = "clearNamespaceTableTablespace", .request_body = .none, .streaming_response = false },
     .{ .method = "PUT", .path = "/databases/{databaseName}/namespaces/{namespaceName}/tablespace", .operation_id = "setNamespaceTablespace", .request_body = .buffered, .streaming_response = false },
@@ -2238,6 +2377,8 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/sql", .operation_id = "executeSQL", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/sql/connections", .operation_id = "openSQLConnection", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/sql/connections/{connection_id}", .operation_id = "closeSQLConnection", .request_body = .none, .streaming_response = false },
+    .{ .method = "POST", .path = "/sql/connections/{connection_id}/notifications", .operation_id = "pollSQLNotifications", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "POST", .path = "/sql/operations/status", .operation_id = "getSQLCatalogOperation", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/sql/prepared", .operation_id = "prepareSQL", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/sql/prepared/{prepared_id}", .operation_id = "closePreparedSQL", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/sql/prepared/{prepared_id}/execute", .operation_id = "executePreparedSQL", .request_body = .buffered, .streaming_response = false },
@@ -2267,12 +2408,15 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/tables/{tableName}/curation/proposals/{proposalId}", .operation_id = "getCurationProposal", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/curation/proposals/{proposalId}:accept", .operation_id = "acceptCurationProposal", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/curation/proposals/{proposalId}:reject", .operation_id = "rejectCurationProposal", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "POST", .path = "/tables/{tableName}/dependencies/impact", .operation_id = "analyzeDependencyImpact", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/destination-authorization", .operation_id = "reauthorizeTableDestinations", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/documents", .operation_id = "scanKeys", .request_body = .buffered, .streaming_response = true },
     .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}", .operation_id = "lookupKey", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}/artifacts", .operation_id = "listDocumentArtifactManifests", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}", .operation_id = "getDocumentArtifactManifest", .request_body = .none, .streaming_response = false },
+    .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies", .operation_id = "getArtifactDependencies", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess", .operation_id = "reprocessDocumentArtifact", .request_body = .none, .streaming_response = false },
+    .{ .method = "POST", .path = "/tables/{tableName}/enrichments/counts", .operation_id = "countEnrichmentOutputs", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/entities/{key}/progress", .operation_id = "listEntityResolverProgress", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/entities/{key}/redirects", .operation_id = "listEntityResolverState", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/entities/{key}:distinct", .operation_id = "pinEntitiesDistinct", .request_body = .buffered, .streaming_response = false },
@@ -2280,11 +2424,15 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/tables/{tableName}/entities/{key}:suppress", .operation_id = "suppressEntity", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/entities/{key}:unmerge", .operation_id = "unmergeEntity", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/entities/{key}:unsuppress", .operation_id = "unsuppressEntity", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "GET", .path = "/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "getTableIndexAlias", .request_body = .none, .streaming_response = false },
+    .{ .method = "PUT", .path = "/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "putTableIndexAlias", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "DELETE", .path = "/tables/{tableName}/index-aliases/{aliasName}", .operation_id = "deleteTableIndexAlias", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/indexes", .operation_id = "listIndexes", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/indexes/{indexName}", .operation_id = "getIndex", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/indexes/{indexName}", .operation_id = "createIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "DELETE", .path = "/tables/{tableName}/indexes/{indexName}", .operation_id = "dropIndex", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}", .operation_id = "executeGraphMetricAction", .request_body = .none, .streaming_response = false },
+    .{ .method = "GET", .path = "/tables/{tableName}/indexes/{indexName}/publication", .operation_id = "getIndexPublication", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/indexes/{indexName}/repair", .operation_id = "repairIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/indexes/{indexName}/retry", .operation_id = "retryIndex", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/lake/catalog", .operation_id = "getLakeCatalog", .request_body = .none, .streaming_response = false },
@@ -2328,6 +2476,7 @@ pub const routes = [_]Route{
     .{ .method = "POST", .path = "/tables/{tableName}/rows/query", .operation_id = "queryRelationalRows", .request_body = .buffered, .streaming_response = true },
     .{ .method = "PUT", .path = "/tables/{tableName}/schema", .operation_id = "updateSchema", .request_body = .buffered, .streaming_response = false },
     .{ .method = "PATCH", .path = "/tables/{tableName}/schema", .operation_id = "patchSchema", .request_body = .buffered, .streaming_response = false },
+    .{ .method = "GET", .path = "/tables/{tableName}/schema/publication", .operation_id = "getSchemaValidationPublication", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/storage/migrations", .operation_id = "createTableStorageMigration", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/storage/migrations/{jobId}", .operation_id = "getTableStorageMigration", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/storage/migrations/{jobId}", .operation_id = "advanceTableStorageMigration", .request_body = .buffered, .streaming_response = false },
@@ -2412,11 +2561,15 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "namespaceSuppressEntity")) @compileError("ServerRouter: Impl missing required method 'namespaceSuppressEntity'");
         if (!@hasDecl(Impl, "namespaceUnmergeEntity")) @compileError("ServerRouter: Impl missing required method 'namespaceUnmergeEntity'");
         if (!@hasDecl(Impl, "namespaceUnsuppressEntity")) @compileError("ServerRouter: Impl missing required method 'namespaceUnsuppressEntity'");
+        if (!@hasDecl(Impl, "getNamespaceTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'getNamespaceTableIndexAlias'");
+        if (!@hasDecl(Impl, "putNamespaceTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'putNamespaceTableIndexAlias'");
+        if (!@hasDecl(Impl, "deleteNamespaceTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'deleteNamespaceTableIndexAlias'");
         if (!@hasDecl(Impl, "listNamespaceTableIndexes")) @compileError("ServerRouter: Impl missing required method 'listNamespaceTableIndexes'");
         if (!@hasDecl(Impl, "getNamespaceTableIndex")) @compileError("ServerRouter: Impl missing required method 'getNamespaceTableIndex'");
         if (!@hasDecl(Impl, "createNamespaceTableIndex")) @compileError("ServerRouter: Impl missing required method 'createNamespaceTableIndex'");
         if (!@hasDecl(Impl, "dropNamespaceTableIndex")) @compileError("ServerRouter: Impl missing required method 'dropNamespaceTableIndex'");
         if (!@hasDecl(Impl, "executeNamespaceTableGraphMetricAction")) @compileError("ServerRouter: Impl missing required method 'executeNamespaceTableGraphMetricAction'");
+        if (!@hasDecl(Impl, "getNamespaceTableIndexPublication")) @compileError("ServerRouter: Impl missing required method 'getNamespaceTableIndexPublication'");
         if (!@hasDecl(Impl, "repairNamespaceIndex")) @compileError("ServerRouter: Impl missing required method 'repairNamespaceIndex'");
         if (!@hasDecl(Impl, "retryNamespaceIndex")) @compileError("ServerRouter: Impl missing required method 'retryNamespaceIndex'");
         if (!@hasDecl(Impl, "getNamespaceTablePrivacy")) @compileError("ServerRouter: Impl missing required method 'getNamespaceTablePrivacy'");
@@ -2447,6 +2600,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "queryNamespaceRelationalRows")) @compileError("ServerRouter: Impl missing required method 'queryNamespaceRelationalRows'");
         if (!@hasDecl(Impl, "updateNamespaceTableSchema")) @compileError("ServerRouter: Impl missing required method 'updateNamespaceTableSchema'");
         if (!@hasDecl(Impl, "patchNamespaceTableSchema")) @compileError("ServerRouter: Impl missing required method 'patchNamespaceTableSchema'");
+        if (!@hasDecl(Impl, "getNamespaceSchemaValidationPublication")) @compileError("ServerRouter: Impl missing required method 'getNamespaceSchemaValidationPublication'");
         if (!@hasDecl(Impl, "setNamespaceTableTablespace")) @compileError("ServerRouter: Impl missing required method 'setNamespaceTableTablespace'");
         if (!@hasDecl(Impl, "clearNamespaceTableTablespace")) @compileError("ServerRouter: Impl missing required method 'clearNamespaceTableTablespace'");
         if (!@hasDecl(Impl, "setNamespaceTablespace")) @compileError("ServerRouter: Impl missing required method 'setNamespaceTablespace'");
@@ -2477,6 +2631,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "executeSQL")) @compileError("ServerRouter: Impl missing required method 'executeSQL'");
         if (!@hasDecl(Impl, "openSQLConnection")) @compileError("ServerRouter: Impl missing required method 'openSQLConnection'");
         if (!@hasDecl(Impl, "closeSQLConnection")) @compileError("ServerRouter: Impl missing required method 'closeSQLConnection'");
+        if (!@hasDecl(Impl, "pollSQLNotifications")) @compileError("ServerRouter: Impl missing required method 'pollSQLNotifications'");
+        if (!@hasDecl(Impl, "getSQLCatalogOperation")) @compileError("ServerRouter: Impl missing required method 'getSQLCatalogOperation'");
         if (!@hasDecl(Impl, "prepareSQL")) @compileError("ServerRouter: Impl missing required method 'prepareSQL'");
         if (!@hasDecl(Impl, "closePreparedSQL")) @compileError("ServerRouter: Impl missing required method 'closePreparedSQL'");
         if (!@hasDecl(Impl, "executePreparedSQL")) @compileError("ServerRouter: Impl missing required method 'executePreparedSQL'");
@@ -2506,12 +2662,15 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "getCurationProposal")) @compileError("ServerRouter: Impl missing required method 'getCurationProposal'");
         if (!@hasDecl(Impl, "acceptCurationProposal")) @compileError("ServerRouter: Impl missing required method 'acceptCurationProposal'");
         if (!@hasDecl(Impl, "rejectCurationProposal")) @compileError("ServerRouter: Impl missing required method 'rejectCurationProposal'");
+        if (!@hasDecl(Impl, "analyzeDependencyImpact")) @compileError("ServerRouter: Impl missing required method 'analyzeDependencyImpact'");
         if (!@hasDecl(Impl, "reauthorizeTableDestinations")) @compileError("ServerRouter: Impl missing required method 'reauthorizeTableDestinations'");
         if (!@hasDecl(Impl, "scanKeys")) @compileError("ServerRouter: Impl missing required method 'scanKeys'");
         if (!@hasDecl(Impl, "lookupKey")) @compileError("ServerRouter: Impl missing required method 'lookupKey'");
         if (!@hasDecl(Impl, "listDocumentArtifactManifests")) @compileError("ServerRouter: Impl missing required method 'listDocumentArtifactManifests'");
         if (!@hasDecl(Impl, "getDocumentArtifactManifest")) @compileError("ServerRouter: Impl missing required method 'getDocumentArtifactManifest'");
+        if (!@hasDecl(Impl, "getArtifactDependencies")) @compileError("ServerRouter: Impl missing required method 'getArtifactDependencies'");
         if (!@hasDecl(Impl, "reprocessDocumentArtifact")) @compileError("ServerRouter: Impl missing required method 'reprocessDocumentArtifact'");
+        if (!@hasDecl(Impl, "countEnrichmentOutputs")) @compileError("ServerRouter: Impl missing required method 'countEnrichmentOutputs'");
         if (!@hasDecl(Impl, "listEntityResolverProgress")) @compileError("ServerRouter: Impl missing required method 'listEntityResolverProgress'");
         if (!@hasDecl(Impl, "listEntityResolverState")) @compileError("ServerRouter: Impl missing required method 'listEntityResolverState'");
         if (!@hasDecl(Impl, "pinEntitiesDistinct")) @compileError("ServerRouter: Impl missing required method 'pinEntitiesDistinct'");
@@ -2519,11 +2678,15 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "suppressEntity")) @compileError("ServerRouter: Impl missing required method 'suppressEntity'");
         if (!@hasDecl(Impl, "unmergeEntity")) @compileError("ServerRouter: Impl missing required method 'unmergeEntity'");
         if (!@hasDecl(Impl, "unsuppressEntity")) @compileError("ServerRouter: Impl missing required method 'unsuppressEntity'");
+        if (!@hasDecl(Impl, "getTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'getTableIndexAlias'");
+        if (!@hasDecl(Impl, "putTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'putTableIndexAlias'");
+        if (!@hasDecl(Impl, "deleteTableIndexAlias")) @compileError("ServerRouter: Impl missing required method 'deleteTableIndexAlias'");
         if (!@hasDecl(Impl, "listIndexes")) @compileError("ServerRouter: Impl missing required method 'listIndexes'");
         if (!@hasDecl(Impl, "getIndex")) @compileError("ServerRouter: Impl missing required method 'getIndex'");
         if (!@hasDecl(Impl, "createIndex")) @compileError("ServerRouter: Impl missing required method 'createIndex'");
         if (!@hasDecl(Impl, "dropIndex")) @compileError("ServerRouter: Impl missing required method 'dropIndex'");
         if (!@hasDecl(Impl, "executeGraphMetricAction")) @compileError("ServerRouter: Impl missing required method 'executeGraphMetricAction'");
+        if (!@hasDecl(Impl, "getIndexPublication")) @compileError("ServerRouter: Impl missing required method 'getIndexPublication'");
         if (!@hasDecl(Impl, "repairIndex")) @compileError("ServerRouter: Impl missing required method 'repairIndex'");
         if (!@hasDecl(Impl, "retryIndex")) @compileError("ServerRouter: Impl missing required method 'retryIndex'");
         if (!@hasDecl(Impl, "getLakeCatalog")) @compileError("ServerRouter: Impl missing required method 'getLakeCatalog'");
@@ -2567,6 +2730,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "queryRelationalRows")) @compileError("ServerRouter: Impl missing required method 'queryRelationalRows'");
         if (!@hasDecl(Impl, "updateSchema")) @compileError("ServerRouter: Impl missing required method 'updateSchema'");
         if (!@hasDecl(Impl, "patchSchema")) @compileError("ServerRouter: Impl missing required method 'patchSchema'");
+        if (!@hasDecl(Impl, "getSchemaValidationPublication")) @compileError("ServerRouter: Impl missing required method 'getSchemaValidationPublication'");
         if (!@hasDecl(Impl, "createTableStorageMigration")) @compileError("ServerRouter: Impl missing required method 'createTableStorageMigration'");
         if (!@hasDecl(Impl, "getTableStorageMigration")) @compileError("ServerRouter: Impl missing required method 'getTableStorageMigration'");
         if (!@hasDecl(Impl, "advanceTableStorageMigration")) @compileError("ServerRouter: Impl missing required method 'advanceTableStorageMigration'");
@@ -2649,11 +2813,15 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/entities/:key:suppress", httpx.Handler.bind(self.impl, namespaceSuppressEntity));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/entities/:key:unmerge", httpx.Handler.bind(self.impl, namespaceUnmergeEntity));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/entities/:key:unsuppress", httpx.Handler.bind(self.impl, namespaceUnsuppressEntity));
+            try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, getNamespaceTableIndexAlias));
+            try server.put("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, putNamespaceTableIndexAlias));
+            try server.delete("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, deleteNamespaceTableIndexAlias));
             try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes", httpx.Handler.bind(self.impl, listNamespaceTableIndexes));
             try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, getNamespaceTableIndex));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, createNamespaceTableIndex));
             try server.delete("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, dropNamespaceTableIndex));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName/graph-metrics/:metricName::action", httpx.Handler.bind(self.impl, executeNamespaceTableGraphMetricAction));
+            try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName/publication", httpx.Handler.bind(self.impl, getNamespaceTableIndexPublication));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName/repair", httpx.Handler.bind(self.impl, repairNamespaceIndex));
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/indexes/:indexName/retry", httpx.Handler.bind(self.impl, retryNamespaceIndex));
             try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/privacy", httpx.Handler.bind(self.impl, getNamespaceTablePrivacy));
@@ -2684,6 +2852,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/rows/query", httpx.Handler.bind(self.impl, queryNamespaceRelationalRows));
             try server.put("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/schema", httpx.Handler.bind(self.impl, updateNamespaceTableSchema));
             try server.patch("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/schema", httpx.Handler.bind(self.impl, patchNamespaceTableSchema));
+            try server.get("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/schema/publication", httpx.Handler.bind(self.impl, getNamespaceSchemaValidationPublication));
             try server.put("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/tablespace", httpx.Handler.bind(self.impl, setNamespaceTableTablespace));
             try server.delete("/databases/:databaseName/namespaces/:namespaceName/tables/:tableName/tablespace", httpx.Handler.bind(self.impl, clearNamespaceTableTablespace));
             try server.put("/databases/:databaseName/namespaces/:namespaceName/tablespace", httpx.Handler.bind(self.impl, setNamespaceTablespace));
@@ -2714,6 +2883,8 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/sql", httpx.Handler.bind(self.impl, executeSQL));
             try server.post("/sql/connections", httpx.Handler.bind(self.impl, openSQLConnection));
             try server.delete("/sql/connections/:connection_id", httpx.Handler.bind(self.impl, closeSQLConnection));
+            try server.post("/sql/connections/:connection_id/notifications", httpx.Handler.bind(self.impl, pollSQLNotifications));
+            try server.post("/sql/operations/status", httpx.Handler.bind(self.impl, getSQLCatalogOperation));
             try server.post("/sql/prepared", httpx.Handler.bind(self.impl, prepareSQL));
             try server.delete("/sql/prepared/:prepared_id", httpx.Handler.bind(self.impl, closePreparedSQL));
             try server.post("/sql/prepared/:prepared_id/execute", httpx.Handler.bind(self.impl, executePreparedSQL));
@@ -2743,12 +2914,15 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.get("/tables/:tableName/curation/proposals/:proposalId", httpx.Handler.bind(self.impl, getCurationProposal));
             try server.post("/tables/:tableName/curation/proposals/:proposalId:accept", httpx.Handler.bind(self.impl, acceptCurationProposal));
             try server.post("/tables/:tableName/curation/proposals/:proposalId:reject", httpx.Handler.bind(self.impl, rejectCurationProposal));
+            try server.post("/tables/:tableName/dependencies/impact", httpx.Handler.bind(self.impl, analyzeDependencyImpact));
             try server.post("/tables/:tableName/destination-authorization", httpx.Handler.bind(self.impl, reauthorizeTableDestinations));
             try server.post("/tables/:tableName/documents", httpx.Handler.bind(self.impl, scanKeys));
             try server.get("/tables/:tableName/documents/:key", httpx.Handler.bind(self.impl, lookupKey));
             try server.get("/tables/:tableName/documents/:key/artifacts", httpx.Handler.bind(self.impl, listDocumentArtifactManifests));
             try server.get("/tables/:tableName/documents/:key/artifacts/:artifactName", httpx.Handler.bind(self.impl, getDocumentArtifactManifest));
+            try server.get("/tables/:tableName/documents/:key/artifacts/:artifactName/dependencies", httpx.Handler.bind(self.impl, getArtifactDependencies));
             try server.post("/tables/:tableName/documents/:key/artifacts/:artifactName/reprocess", httpx.Handler.bind(self.impl, reprocessDocumentArtifact));
+            try server.post("/tables/:tableName/enrichments/counts", httpx.Handler.bind(self.impl, countEnrichmentOutputs));
             try server.get("/tables/:tableName/entities/:key/progress", httpx.Handler.bind(self.impl, listEntityResolverProgress));
             try server.get("/tables/:tableName/entities/:key/redirects", httpx.Handler.bind(self.impl, listEntityResolverState));
             try server.post("/tables/:tableName/entities/:key:distinct", httpx.Handler.bind(self.impl, pinEntitiesDistinct));
@@ -2756,11 +2930,15 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/tables/:tableName/entities/:key:suppress", httpx.Handler.bind(self.impl, suppressEntity));
             try server.post("/tables/:tableName/entities/:key:unmerge", httpx.Handler.bind(self.impl, unmergeEntity));
             try server.post("/tables/:tableName/entities/:key:unsuppress", httpx.Handler.bind(self.impl, unsuppressEntity));
+            try server.get("/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, getTableIndexAlias));
+            try server.put("/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, putTableIndexAlias));
+            try server.delete("/tables/:tableName/index-aliases/:aliasName", httpx.Handler.bind(self.impl, deleteTableIndexAlias));
             try server.get("/tables/:tableName/indexes", httpx.Handler.bind(self.impl, listIndexes));
             try server.get("/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, getIndex));
             try server.post("/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, createIndex));
             try server.delete("/tables/:tableName/indexes/:indexName", httpx.Handler.bind(self.impl, dropIndex));
             try server.post("/tables/:tableName/indexes/:indexName/graph-metrics/:metricName::action", httpx.Handler.bind(self.impl, executeGraphMetricAction));
+            try server.get("/tables/:tableName/indexes/:indexName/publication", httpx.Handler.bind(self.impl, getIndexPublication));
             try server.post("/tables/:tableName/indexes/:indexName/repair", httpx.Handler.bind(self.impl, repairIndex));
             try server.post("/tables/:tableName/indexes/:indexName/retry", httpx.Handler.bind(self.impl, retryIndex));
             try server.get("/tables/:tableName/lake/catalog", httpx.Handler.bind(self.impl, getLakeCatalog));
@@ -2804,6 +2982,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/tables/:tableName/rows/query", httpx.Handler.bind(self.impl, queryRelationalRows));
             try server.put("/tables/:tableName/schema", httpx.Handler.bind(self.impl, updateSchema));
             try server.patch("/tables/:tableName/schema", httpx.Handler.bind(self.impl, patchSchema));
+            try server.get("/tables/:tableName/schema/publication", httpx.Handler.bind(self.impl, getSchemaValidationPublication));
             try server.post("/tables/:tableName/storage/migrations", httpx.Handler.bind(self.impl, createTableStorageMigration));
             try server.get("/tables/:tableName/storage/migrations/:jobId", httpx.Handler.bind(self.impl, getTableStorageMigration));
             try server.post("/tables/:tableName/storage/migrations/:jobId", httpx.Handler.bind(self.impl, advanceTableStorageMigration));
@@ -3170,6 +3349,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const query_params = LookupNamespaceTableDocumentParams{
                 .fields = try ctx.queryDecoded("fields"),
+                .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
             };
             return impl.lookupNamespaceTableDocument(ctx, database_name, namespace_name, table_name, key, query_params);
@@ -3249,6 +3429,36 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.namespaceUnsuppressEntity(ctx, database_name, namespace_name, table_name, key);
         }
 
+        /// Inspect an index alias
+        /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+        fn getNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.getNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
+        }
+
+        /// Atomically create or swap an index alias
+        /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+        fn putNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.putNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
+        }
+
+        /// Conditionally delete an index alias
+        /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+        fn deleteNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.deleteNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
+        }
+
         /// List indexes for an explicit namespace table
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes
         fn listNamespaceTableIndexes(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -3298,6 +3508,16 @@ pub fn ServerRouter(comptime Impl: type) type {
             const metric_name = ctx.param("metricName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: metricName" });
             const action = ctx.param("action") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: action" });
             return impl.executeNamespaceTableGraphMetricAction(ctx, database_name, namespace_name, table_name, index_name, metric_name, action);
+        }
+
+        /// Observe an exact index publication in an explicit namespace
+        /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication
+        fn getNamespaceTableIndexPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            return impl.getNamespaceTableIndexPublication(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Repair an index generation
@@ -3604,6 +3824,15 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.patchNamespaceTableSchema(ctx, database_name, namespace_name, table_name);
         }
 
+        /// Observe an exact namespaced validation-only schema publication
+        /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication
+        fn getNamespaceSchemaValidationPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            return impl.getNamespaceSchemaValidationPublication(ctx, database_name, namespace_name, table_name);
+        }
+
         /// Set namespace tablespace
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
         fn setNamespaceTableTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -3814,6 +4043,19 @@ pub fn ServerRouter(comptime Impl: type) type {
         fn closeSQLConnection(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
             return impl.closeSQLConnection(ctx, connection_id);
+        }
+
+        /// Receive and acknowledge committed SQL notifications
+        /// POST /sql/connections/{connection_id}/notifications
+        fn pollSQLNotifications(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
+            return impl.pollSQLNotifications(ctx, connection_id);
+        }
+
+        /// Observe an exact retained SQL catalog operation
+        /// POST /sql/operations/status
+        fn getSQLCatalogOperation(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            return impl.getSQLCatalogOperation(ctx);
         }
 
         /// Create a durable prepared SQL resource
@@ -4039,6 +4281,13 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.rejectCurationProposal(ctx, table_name, proposal_id);
         }
 
+        /// Find generated artifacts that consumed a source document
+        /// POST /tables/{tableName}/dependencies/impact
+        fn analyzeDependencyImpact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            return impl.analyzeDependencyImpact(ctx, table_name);
+        }
+
         /// Adopt stored write destinations with the current credential
         /// POST /tables/{tableName}/destination-authorization
         fn reauthorizeTableDestinations(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -4060,6 +4309,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const query_params = LookupKeyParams{
                 .fields = try ctx.queryDecoded("fields"),
+                .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
             };
             return impl.lookupKey(ctx, table_name, key, query_params);
@@ -4088,6 +4338,19 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.getDocumentArtifactManifest(ctx, table_name, key, artifact_name, query_params);
         }
 
+        /// Inspect an artifact's context dependencies and freshness
+        /// GET /tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies
+        fn getArtifactDependencies(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const query_params = GetArtifactDependenciesParams{
+                .freshness = try ctx.queryDecoded("freshness"),
+                .wait_timeout_ms = try ctx.queryDecoded("wait_timeout_ms"),
+            };
+            return impl.getArtifactDependencies(ctx, table_name, key, artifact_name, query_params);
+        }
+
         /// Reprocess a derived artifact
         /// POST /tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess
         fn reprocessDocumentArtifact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -4095,6 +4358,13 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
             return impl.reprocessDocumentArtifact(ctx, table_name, key, artifact_name);
+        }
+
+        /// Count enrichment outputs by origin
+        /// POST /tables/{tableName}/enrichments/counts
+        fn countEnrichmentOutputs(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            return impl.countEnrichmentOutputs(ctx, table_name);
         }
 
         /// List a bounded page of entity consumer replay progress
@@ -4157,6 +4427,30 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.unsuppressEntity(ctx, table_name, key);
         }
 
+        /// Inspect an index alias
+        /// GET /tables/{tableName}/index-aliases/{aliasName}
+        fn getTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.getTableIndexAlias(ctx, table_name, alias_name);
+        }
+
+        /// Atomically create or swap an index alias
+        /// PUT /tables/{tableName}/index-aliases/{aliasName}
+        fn putTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.putTableIndexAlias(ctx, table_name, alias_name);
+        }
+
+        /// Conditionally delete an index alias
+        /// DELETE /tables/{tableName}/index-aliases/{aliasName}
+        fn deleteTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            return impl.deleteTableIndexAlias(ctx, table_name, alias_name);
+        }
+
         /// List all indexes for a table
         /// GET /tables/{tableName}/indexes
         fn listIndexes(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -4196,6 +4490,14 @@ pub fn ServerRouter(comptime Impl: type) type {
             const metric_name = ctx.param("metricName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: metricName" });
             const action = ctx.param("action") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: action" });
             return impl.executeGraphMetricAction(ctx, table_name, index_name, metric_name, action);
+        }
+
+        /// Observe an exact index publication
+        /// GET /tables/{tableName}/indexes/{indexName}/publication
+        fn getIndexPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            return impl.getIndexPublication(ctx, table_name, index_name);
         }
 
         /// Repair an index generation
@@ -4546,6 +4848,13 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.patchSchema(ctx, table_name, query_params);
         }
 
+        /// Observe an exact validation-only schema publication
+        /// GET /tables/{tableName}/schema/publication
+        fn getSchemaValidationPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            return impl.getSchemaValidationPublication(ctx, table_name);
+        }
+
         /// Create or resume a table storage migration job
         /// POST /tables/{tableName}/storage/migrations
         fn createTableStorageMigration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
@@ -4754,11 +5063,15 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn namespaceSuppressEntity(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn namespaceUnmergeEntity(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn namespaceUnsuppressEntity(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, key: []const u8) !httpx.Response
+//   fn getNamespaceTableIndexAlias(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8) !httpx.Response
+//   fn putNamespaceTableIndexAlias(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8) !httpx.Response
+//   fn deleteNamespaceTableIndexAlias(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8) !httpx.Response
 //   fn listNamespaceTableIndexes(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
 //   fn getNamespaceTableIndex(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn createNamespaceTableIndex(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn dropNamespaceTableIndex(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn executeNamespaceTableGraphMetricAction(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8) !httpx.Response
+//   fn getNamespaceTableIndexPublication(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn repairNamespaceIndex(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn retryNamespaceIndex(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn getNamespaceTablePrivacy(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
@@ -4789,6 +5102,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn queryNamespaceRelationalRows(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
 //   fn updateNamespaceTableSchema(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
 //   fn patchNamespaceTableSchema(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
+//   fn getNamespaceSchemaValidationPublication(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !httpx.Response
 //   fn setNamespaceTableTablespace(self: *Impl, ctx: *httpx.Context, table_name: []const u8, database_name: []const u8, namespace_name: []const u8) !httpx.Response
 //   fn clearNamespaceTableTablespace(self: *Impl, ctx: *httpx.Context, table_name: []const u8, database_name: []const u8, namespace_name: []const u8) !httpx.Response
 //   fn setNamespaceTablespace(self: *Impl, ctx: *httpx.Context, database_name: []const u8, namespace_name: []const u8) !httpx.Response
@@ -4819,6 +5133,8 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn executeSQL(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn openSQLConnection(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn closeSQLConnection(self: *Impl, ctx: *httpx.Context, connection_id: []const u8) !httpx.Response
+//   fn pollSQLNotifications(self: *Impl, ctx: *httpx.Context, connection_id: []const u8) !httpx.Response
+//   fn getSQLCatalogOperation(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn prepareSQL(self: *Impl, ctx: *httpx.Context) !httpx.Response
 //   fn closePreparedSQL(self: *Impl, ctx: *httpx.Context, prepared_id: []const u8) !httpx.Response
 //   fn executePreparedSQL(self: *Impl, ctx: *httpx.Context, prepared_id: []const u8) !httpx.Response
@@ -4848,12 +5164,15 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn getCurationProposal(self: *Impl, ctx: *httpx.Context, table_name: []const u8, proposal_id: []const u8) !httpx.Response
 //   fn acceptCurationProposal(self: *Impl, ctx: *httpx.Context, table_name: []const u8, proposal_id: []const u8) !httpx.Response
 //   fn rejectCurationProposal(self: *Impl, ctx: *httpx.Context, table_name: []const u8, proposal_id: []const u8) !httpx.Response
+//   fn analyzeDependencyImpact(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn reauthorizeTableDestinations(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn scanKeys(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn lookupKey(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: LookupKeyParams) !httpx.Response
 //   fn listDocumentArtifactManifests(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: ListDocumentArtifactManifestsParams) !httpx.Response
 //   fn getDocumentArtifactManifest(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetDocumentArtifactManifestParams) !httpx.Response
+//   fn getArtifactDependencies(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetArtifactDependenciesParams) !httpx.Response
 //   fn reprocessDocumentArtifact(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8) !httpx.Response
+//   fn countEnrichmentOutputs(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn listEntityResolverProgress(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: ListEntityResolverProgressParams) !httpx.Response
 //   fn listEntityResolverState(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn pinEntitiesDistinct(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
@@ -4861,11 +5180,15 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn suppressEntity(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn unmergeEntity(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn unsuppressEntity(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
+//   fn getTableIndexAlias(self: *Impl, ctx: *httpx.Context, table_name: []const u8, alias_name: []const u8) !httpx.Response
+//   fn putTableIndexAlias(self: *Impl, ctx: *httpx.Context, table_name: []const u8, alias_name: []const u8) !httpx.Response
+//   fn deleteTableIndexAlias(self: *Impl, ctx: *httpx.Context, table_name: []const u8, alias_name: []const u8) !httpx.Response
 //   fn listIndexes(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn getIndex(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn createIndex(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn dropIndex(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn executeGraphMetricAction(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8, metric_name: []const u8, action: []const u8) !httpx.Response
+//   fn getIndexPublication(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn repairIndex(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn retryIndex(self: *Impl, ctx: *httpx.Context, table_name: []const u8, index_name: []const u8) !httpx.Response
 //   fn getLakeCatalog(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
@@ -4909,6 +5232,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn queryRelationalRows(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn updateSchema(self: *Impl, ctx: *httpx.Context, table_name: []const u8, params: UpdateSchemaParams) !httpx.Response
 //   fn patchSchema(self: *Impl, ctx: *httpx.Context, table_name: []const u8, params: PatchSchemaParams) !httpx.Response
+//   fn getSchemaValidationPublication(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn createTableStorageMigration(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn getTableStorageMigration(self: *Impl, ctx: *httpx.Context, table_name: []const u8, job_id: []const u8) !httpx.Response
 //   fn advanceTableStorageMigration(self: *Impl, ctx: *httpx.Context, table_name: []const u8, job_id: []const u8) !httpx.Response

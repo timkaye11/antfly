@@ -29,7 +29,6 @@ from collections import deque
 import errno
 import json
 import os
-import platform
 import re
 import signal
 import shlex
@@ -266,26 +265,6 @@ def active_build_processes(root_pid: int, cwd: Path) -> list[dict]:
     except (OSError, subprocess.CalledProcessError):
         return []
     return process_diagnostics(snapshot, root_pid, cwd)
-
-
-# Immutable Nix compiler from native run 40380791678 (glibc-linked Zig 0.17.0).
-# Its complete stripped Debug audit peaked at 7,656,402,944 bytes for the whole
-# process tree. The audit-only 9 GiB cap retains >25% above that sampled peak
-# and leaves 2 GiB for auxiliary claims inside the existing 20 GiB budget.
-# A different derivation must be measured before opting into this profile.
-QUALIFIED_AUDIT_COMPILER = Path(
-    "/nix/store/3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0/bin/zig"
-)
-
-
-def qualified_audit_memory(zig: str, jobs: int = 2) -> bool:
-    if jobs != 2 or sys.platform != "linux" or platform.machine() != "x86_64":
-        return False
-    executable = shutil.which(zig)
-    return (
-        executable is not None
-        and Path(executable).resolve() == QUALIFIED_AUDIT_COMPILER
-    )
 
 
 def cgroup_memory_stat() -> dict[str, int]:
@@ -625,6 +604,7 @@ def partition_cases(cases):
         "physical local query": 411,
         "consumer test root": 78,
         "owner integration test": 51,
+        "opaque query dispatcher": 30,
     }
     groups = [[], []]
     loads = [0, 0]
@@ -638,13 +618,20 @@ def partition_cases(cases):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--zig", default="zig")
-    parser.add_argument("--jobs", type=int, default=2)
+    # Honor the process affinity assigned by the runner. Four compiler slots
+    # allow two independent incremental mutations after one shared cold build.
+    cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
+    parser.add_argument("--jobs", type=int, default=min(4, cpus))
     parser.add_argument("--report", type=Path)
     parser.add_argument(
         "--case-workers",
         type=int,
         choices=(1, 2),
-        help="Parallel mutation workers; two requires the measured Linux profile",
+        help="Maximum concurrent mutation workspaces (automatic within CPU and memory budgets)",
     )
     catalog_mode = parser.add_mutually_exclusive_group()
     catalog_mode.add_argument("--write-control-catalog", action="store_true")
@@ -666,15 +653,11 @@ def main() -> None:
     records = []
     report_lock = threading.RLock()
     abort = threading.Event()
-    measured_memory = qualified_audit_memory(args.zig, args.jobs)
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
 
-    case_workers = args.case_workers or (2 if measured_memory else 1)
-    if case_workers == 2 and not measured_memory:
-        parser.error(
-            "two mutation workers require the qualified two-slot Linux memory profile"
-        )
+    case_workers = args.case_workers or (2 if args.jobs >= 4 else 1)
+    worker_max_rss = None
 
     def publish():
         with report_lock:
@@ -689,14 +672,11 @@ def main() -> None:
             (
                 "read coordination",
                 "api/table_reads.zig",
-                # A retained multi-range cut leases its DB generations inside
-                # the physical owner and reuses the canonical read merger.
-                # The query and distributed owners invalidate this shared source.
-                {"antfly-runtime-distributed", "antfly-runtime-local_query"},
-                (
-                    ARCHIVES
-                    - {"antfly-runtime-distributed", "antfly-runtime-local_query"}
-                )
+                # The physical kernel owns retained-read execution; distributed
+                # coordination imports this source too. The opaque query
+                # dispatcher must remain independent of both implementations.
+                {"antfly-runtime-distributed", "antfly-storage-kernel"},
+                (ARCHIVES - {"antfly-runtime-distributed", "antfly-storage-kernel"})
                 | {"storage-owner-tests", "storage-owner-enrichment-tests"},
             ),
             (
@@ -709,8 +689,8 @@ def main() -> None:
             (
                 "physical DB",
                 "storage/db/db.zig",
-                {"antfly-storage-kernel", "antfly-runtime-local_query"},
-                (ARCHIVES - {"antfly-storage-kernel", "antfly-runtime-local_query"})
+                {"antfly-storage-kernel"},
+                (ARCHIVES - {"antfly-storage-kernel"})
                 | {
                     "storage-owner-tests",
                     "storage-owner-source-tests",
@@ -721,14 +701,26 @@ def main() -> None:
             (
                 "physical local query",
                 "storage/query.zig",
-                {"antfly-storage-kernel", "antfly-runtime-local_query"},
-                (ARCHIVES - {"antfly-storage-kernel", "antfly-runtime-local_query"})
+                {"antfly-storage-kernel"},
+                (ARCHIVES - {"antfly-storage-kernel"})
                 | {
                     "storage-owner-tests",
                     "storage-owner-source-tests",
                     "storage-owner-enrichment-tests",
                 }
                 | CONSUMERS,
+            ),
+            (
+                "opaque query dispatcher",
+                "storage/local_query_dispatch.zig",
+                {"antfly-runtime-local_query"},
+                (ARCHIVES - {"antfly-runtime-local_query"})
+                | CONSUMERS
+                | {
+                    "storage-owner-tests",
+                    "storage-owner-source-tests",
+                    "storage-owner-enrichment-tests",
+                },
             ),
             (
                 "owner integration test",
@@ -747,12 +739,12 @@ def main() -> None:
                 "storage/kernel_owner_abi.zig",
                 {
                     "antfly-storage-kernel",
-                    "antfly-runtime-local_query",
                     "antfly-runtime-distributed",
                     "storage-owner-tests",
                 },
                 {
                     "antfly-runtime-cli",
+                    "antfly-runtime-local_query",
                     "antfly-runtime-enrichment_compute",
                     "antfly-runtime-inference",
                     "storage-owner-enrichment-tests",
@@ -793,6 +785,9 @@ def main() -> None:
                 # imports, not debug symbols. Retaining symbols across source
                 # mutations fills the PVC and forces repeated cold rebuilds.
                 "-Dstrip=true",
+                "-Dcpu=baseline",
+                "-Dcuda=false",
+                "-Dinference-optimize=debug",
                 "-Dmetal=false",
                 "-Dsystem-blas=false",
                 "-Dantfly-version=compilation-check",
@@ -804,23 +799,12 @@ def main() -> None:
                 "--cache-dir",
                 ".zig-cache",
             ]
-            if measured_memory:
-                # Keep every qualified axis explicit; other compiler/profile
-                # combinations retain the production reservations unchanged.
-                arguments.extend(
-                    [
-                        "-Dnative-linux-ownership-memory=true",
-                        "-Dcpu=baseline",
-                        "-Dcuda=false",
-                        "-Dinference-optimize=debug",
-                    ]
-                )
+            if worker_max_rss is not None:
+                arguments.extend(["--maxrss", str(worker_max_rss)])
             command = bounded_build_command(args.zig, arguments)
             record = {
                 "case": label,
-                "memory_profile": "nix-glibc-0.17-stripped-debug"
-                if measured_memory
-                else "production",
+                "memory_profile": "production",
                 "status": "running",
                 "command": command,
                 "disk_free_before_bytes": shutil.disk_usage(work).free,
@@ -847,12 +831,12 @@ def main() -> None:
                         "ZIG_LOCAL_CACHE_DIR": ".zig-cache",
                         "ZIG_GLOBAL_CACHE_DIR": ".zig-global-cache",
                     },
-                    # The cold graph has several independent archives and
-                    # owner/consumer executables. A newly started compiler is
-                    # not stalled because earlier units consumed 30 minutes.
-                    # Keep the original bound per compiler/idle period, plus
-                    # an absolute one-hour bound for the complete cold graph.
-                    timeout_seconds=3600 if label.endswith("cold") else 1800,
+                    # Contract mutations can rebuild several independent
+                    # archives and consumer executables, just like a cold
+                    # graph. Bound each compiler/idle period separately: a
+                    # six-minute final compiler is not stalled because earlier
+                    # units consumed the graph's first 24 minutes.
+                    timeout_seconds=3600,
                     compiler_timeout_seconds=1800,
                 )
             except BaseException as err:
@@ -968,13 +952,33 @@ def main() -> None:
                 abort.set()
                 raise
 
-        if case_workers == 1:
-            run_cases(baseline, cases)
-            return
+        if case_workers == 2:
+            total = int(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(ZIG_ROOT / "tools/run_bounded_zig_build.py"),
+                        "--print-max-rss",
+                    ],
+                    text=True,
+                )
+            )
+            largest = int((baseline.cwd / "zig-out/storage-audit-max-rss").read_text())
+            if args.jobs >= 2 and total // 2 >= largest:
+                worker_max_rss = total // 2
+            else:
+                print(
+                    f"Using one mutation workspace: {args.jobs} compiler slots, "
+                    f"{total} bytes available, {largest} bytes reserved per worker",
+                    flush=True,
+                )
+                case_workers = 1
 
         workers = []
         for index in range(case_workers):
-            workspace = AuditWorkspace(work / f"worker-{index}", 1)
+            workspace = AuditWorkspace(
+                work / f"worker-{index}", args.jobs // case_workers
+            )
             clone_audit_workspace(baseline, workspace)
             # Require real compiler cache hits before accepting relocation.
             # This fails closed if a future build starts embedding root paths.
@@ -987,6 +991,10 @@ def main() -> None:
         # references so a worker's disk-pressure rollover can reclaim its work.
         shutil.rmtree(baseline.local_cache)
         shutil.rmtree(baseline.global_cache)
+        if case_workers == 1:
+            run_cases(workers[0], cases)
+            return
+
         executor = ThreadPoolExecutor(max_workers=case_workers)
         try:
             pending = [

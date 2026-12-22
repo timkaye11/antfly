@@ -368,6 +368,8 @@ pub const PendingWorkOptions = struct {
 };
 
 pub const StepItem = struct {
+    /// Original scheduler identity; absent only for standalone legacy callers.
+    request_id: ?RequestId = null,
     work_ptr: *anyopaque,
     phase: Phase,
     query_sequence_len: usize,
@@ -377,6 +379,8 @@ pub const StepItem = struct {
 };
 
 pub const Snapshot = struct {
+    prefill_tokens: usize = 0,
+    decode_context_tokens: usize = 0,
     waiting_requests: usize,
     prefill_requests: usize,
     decode_requests: usize,
@@ -1102,6 +1106,7 @@ pub const NativeGenerateCoordinator = struct {
                 if (pending.request_id != lease.request_id) return false;
                 try out.append(allocator, .{
                     .work_ptr = pending.work_ptr,
+                    .request_id = pending.request_id,
                     .phase = .decode,
                     .query_sequence_len = 1,
                     .total_sequence_len = pending.total_sequence_len,
@@ -1121,6 +1126,7 @@ pub const NativeGenerateCoordinator = struct {
                 if (pending.request_id != lease.request_id) return false;
                 try out.append(allocator, .{
                     .work_ptr = pending.work_ptr,
+                    .request_id = pending.request_id,
                     .phase = .prefill,
                     .query_sequence_len = pending.query_sequence_len,
                     .total_sequence_len = pending.total_sequence_len,
@@ -1175,6 +1181,7 @@ pub const NativeGenerateCoordinator = struct {
             }
             try out.append(allocator, .{
                 .work_ptr = pending.work_ptr,
+                .request_id = pending.request_id,
                 .phase = .decode,
                 .query_sequence_len = 1,
                 .total_sequence_len = pending.total_sequence_len,
@@ -1206,6 +1213,7 @@ pub const NativeGenerateCoordinator = struct {
             }
             try out.append(allocator, .{
                 .work_ptr = pending.work_ptr,
+                .request_id = pending.request_id,
                 .phase = .prefill,
                 .query_sequence_len = pending.query_sequence_len,
                 .total_sequence_len = pending.total_sequence_len,
@@ -1451,7 +1459,12 @@ pub const NativeGenerateCoordinator = struct {
         var waiting_requests: usize = 0;
         var prefill_requests: usize = 0;
         var decode_requests: usize = 0;
+        var prefill_tokens: usize = 0;
+        var decode_context_tokens: usize = 0;
         for (self.entries.items) |entry| {
+            if (entry.phase == .decode) {
+                decode_context_tokens +|= entry.total_prompt_tokens +| entry.generated_tokens;
+            } else prefill_tokens +|= entry.prompt_tokens -| entry.prompt_tokens_processed;
             switch (entry.phase) {
                 .waiting => waiting_requests += 1,
                 .prefill => prefill_requests += 1,
@@ -1459,6 +1472,8 @@ pub const NativeGenerateCoordinator = struct {
             }
         }
         return .{
+            .prefill_tokens = prefill_tokens,
+            .decode_context_tokens = decode_context_tokens,
             .waiting_requests = waiting_requests,
             .prefill_requests = prefill_requests,
             .decode_requests = decode_requests,

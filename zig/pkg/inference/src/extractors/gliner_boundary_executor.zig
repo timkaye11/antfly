@@ -17,6 +17,7 @@
 //! Metal group compatible inputs into bounded physical batches; native retains
 //! its qualified serial request execution.
 //! Output is buffered atomically and independently bounded across all inputs.
+const compute_provider = @import("../backends/compute_provider.zig");
 const std = @import("std");
 const wire = @import("extraction_v2.zig");
 const model = @import("../models/gliner_boundary.zig");
@@ -46,6 +47,10 @@ pub const ItemExecution = struct {
 };
 
 pub const Options = struct {
+    /// A real compiled session owns every encoder/head stage. Native callers
+    /// leave this null and retain their qualified eager program.
+    compiled_batch_size: usize = 1,
+    compiled_session: ?@import("../backends/session.zig").Session = null,
     /// Synchronous row consumer for independent broker callers. It owns
     /// serialization failures locally; the executor never builds a combined
     /// response when this sink is installed.
@@ -171,6 +176,7 @@ pub fn observeSample(observer: ?observation.Observer, sample: pipeline.Sample, t
 /// Runs before acquiring a backend or executing an input, so unsupported
 /// features in later items cannot consume earlier items' model execution.
 pub fn preflight(request: *const wire.Request, options: Options) !void {
+    if (options.compiled_batch_size == 0 or options.compiled_batch_size > 8) return error.ResourceLimitExceeded;
     try progress(options, null, "preflight");
     if (request.items.len == 0 or options.max_response_bytes == 0) return error.InvalidExtractionRequest;
     for (request.items, 0..) |item, index| {
@@ -236,13 +242,20 @@ pub fn executeQualified(cb: *const compute.ComputeBackend, allocator: Allocator,
     if (options.control) |control| try control.check();
     try cb.checkExecutionControl();
     if (cb.kind() != .native and (cb.kind() != .metal and cb.kind() != .cuda)) return error.UnsupportedGlinerBoundaryBackend;
+    if (options.compiled_session) |session| {
+        const profile = @import("../architectures/session_factory.zig").getPjrtExecutionProfile(session) orelse return error.UnsupportedGlinerBoundaryRuntime;
+        // The BF16 source gate is qualified only for one physical row.
+        // Batching changes reductions even with deterministic compilation.
+        if (profile.precision == .bf16 and options.compiled_batch_size != 1) return error.UnsupportedGlinerBoundaryRuntime;
+    }
     const identity = options.identity orelse return error.UnsupportedGlinerBoundaryRuntime;
     if (identity.backbone != config.backbone) return error.GlinerBoundaryArtifactMismatch;
-    var gate = try qualification.Admission.initResolved(identity, switch (cb.kind()) {
+    const qualified_backend: @import("../models/gliner_boundary_qualification.zig").Backend = if (options.compiled_session) |session| try qualification.backendForSession(session) else switch (cb.kind()) {
         .metal => .metal,
         .cuda => .cuda,
         else => .native,
-    }, request, options.pipeline, options.control);
+    };
+    var gate = try qualification.Admission.initResolved(identity, qualified_backend, request, options.pipeline, options.control);
     var local_store = PreparationStore.init(allocator);
     defer local_store.deinit();
     var prepared_options = options;
@@ -322,11 +335,13 @@ pub fn referenceEncoderDeviceBytes(backend: compute.BackendKind, allocator: Allo
         config: *const model.Config,
         options: Options,
         precision: Precision,
+        backend: compute.BackendKind,
         peak: usize = 0,
         failure: ?anyerror = null,
         fn note(self: *@This(), prepared: *const processor.PreparedBatch) void {
             if (self.failure != null) return;
             const planned = device_engine.plan(self.config, prepared, .{
+                .backend = self.backend,
                 .precision = self.precision,
                 .execution_policy = .reference_v1,
                 .admission = self.options.engine.limits,
@@ -360,6 +375,7 @@ pub fn referenceEncoderDeviceBytes(backend: compute.BackendKind, allocator: Allo
             var pipeline_options = items[0].options.native(self.options.pipeline);
             pipeline_options.control = self.options.control;
             _ = try device_request.plan(self.config, prepared, schemas[0..items.len], .{
+                .backend = self.backend,
                 .independent_requests = self.options.row_sink != null or self.options.brokered_request,
                 .precision = self.precision,
                 .execution_policy = .reference_v1,
@@ -371,7 +387,7 @@ pub fn referenceEncoderDeviceBytes(backend: compute.BackendKind, allocator: Allo
             self.note(prepared);
         }
     };
-    var receiver = Receiver{ .config = config, .options = options, .precision = identity.precision };
+    var receiver = Receiver{ .config = config, .options = options, .precision = identity.precision, .backend = backend };
     try planRequestGeometry(backend, allocator, config, tokenizer, request, options, &receiver);
     if (receiver.failure) |err| return err;
     if (receiver.peak == 0) return error.InvalidBoundaryPipelineInput;
@@ -381,7 +397,7 @@ pub fn referenceEncoderDeviceBytes(backend: compute.BackendKind, allocator: Allo
 /// Contiguous compatible items share one forward pass without reordering results.
 /// The same preparation/planning routine runs before qualification and execution.
 fn prepareGroup(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, items: []const wire.Item, options: Options) !processor.PreparedBatch {
-    const limit = if (backend == .cuda or backend == .metal) @min(options.processor.max_batch_items, options.engine.limits.max_batch, options.pipeline.head_limits.max_batch, options.pipeline.task_limits.math.max_batch, options.device.head.max_batch) else 1;
+    const limit = if (options.compiled_session != null) @min(options.compiled_batch_size, @min(options.processor.max_batch_items, @min(options.engine.limits.max_batch, options.pipeline.head_limits.max_batch))) else if (backend == .cuda or backend == .metal) @min(options.processor.max_batch_items, options.engine.limits.max_batch, options.pipeline.head_limits.max_batch, options.pipeline.task_limits.math.max_batch, options.device.head.max_batch) else 1;
     if (limit == 0 or items.len == 0) return error.ResourceLimitExceeded;
     var count: usize = 1;
     while (count < @min(limit, items.len) and items[count].options.long_document.mode != .window and std.meta.eql(items[0].options, items[count].options)) : (count += 1) {}
@@ -434,6 +450,32 @@ fn observeGroup(allocator: Allocator, config: *const model.Config, items: []cons
         view.samples = prepared.samples[index..][0..1];
         try gate.observeSingle(allocator, item.text, &view, qualification.singleProcessor(config, item, options.processor, options.engine.limits.max_queries, options.control));
     }
+}
+
+/// Measure the actual tokenizer/window geometry used by this executor.
+/// Qualification callers retain these observations; no range is inferred from
+/// checkpoint metadata or a configured maximum.
+pub fn measureRequestGeometry(allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options) !@import("../models/gliner_boundary_qualification.zig").LengthContract {
+    const Policy = @import("../models/gliner_boundary_qualification.zig");
+    const Measurement = struct {
+        items: usize,
+        value: ?Policy.LengthContract = null,
+        pub fn observe(self: *@This(), bytes: usize, words: usize, windows: usize, prepared: *const processor.PreparedBatch) !void {
+            const measured = try qualification.lengths(self.items, bytes, words, windows, prepared);
+            if (self.value) |*previous| {
+                inline for (comptime std.meta.fieldNames(Policy.LengthContract)) |name| {
+                    @field(previous, name).min = @min(@field(previous, name).min, @field(measured, name).min);
+                    @field(previous, name).max = @max(@field(previous, name).max, @field(measured, name).max);
+                }
+            } else self.value = measured;
+        }
+        pub fn observeSingle(self: *@This(), a: Allocator, text: []const u8, prepared: *const processor.PreparedBatch, processor_options: processor.Options) !void {
+            try self.observe(text.len, try qualification.sourceWords(a, text, processor_options), 1, prepared);
+        }
+    };
+    var measurement = Measurement{ .items = request.items.len };
+    try planRequestGeometry(.native, allocator, config, tokenizer, request, options, &measurement);
+    return measurement.value orelse error.InvalidExtractionRequest;
 }
 
 fn planRequestGeometry(backend: compute.BackendKind, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options, gate: anytype) !void {
@@ -489,6 +531,14 @@ fn planRequestGeometry(backend: compute.BackendKind, allocator: Allocator, confi
 }
 
 fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, config: *const model.Config, tokenizer: Tokenizer, request: *const wire.Request, options: Options, gate: ?*qualification.Admission) ![]u8 {
+    if (options.compiled_session) |session| {
+        if (session.backend() != .pjrt) return error.UnsupportedGlinerBoundaryBackend;
+        if (options.identity) |expected| {
+            const actual = try @import("../architectures/session_factory.zig").getGlinerBoundaryIdentity(session);
+            if (!std.mem.eql(u8, &expected.fingerprint(), &actual.fingerprint())) return error.GlinerBoundaryArtifactMismatch;
+        }
+    }
+
     if (cb.kind() != .native and cb.kind() != .wasm and (cb.kind() != .metal and cb.kind() != .cuda)) return error.UnsupportedGlinerBoundaryBackend;
     if (cb.kind() != .native and options.identity == null) return error.MissingGlinerBoundaryIdentity;
     if (options.identity) |identity| if (identity.backbone != config.backbone) return error.GlinerBoundaryArtifactMismatch;
@@ -523,6 +573,7 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
             pipeline_options.control = options.control;
             pipeline_options.max_output_values = remaining_values;
             const long_options = long_executor.Options{
+                .compiled_session = options.compiled_session,
                 .preparations = options.preparations,
                 .identity = options.identity orelse return error.MissingGlinerBoundaryIdentity,
                 .processor = item.options.preprocessing(options.processor),
@@ -582,7 +633,9 @@ fn executeChecked(cb: *const compute.ComputeBackend, allocator: Allocator, confi
             row_check = .{ .sink = sink, .first = index };
             pipeline_options.independent_rows = .{ .errors = row_errors[0..prepared.samples.len], .context = &row_check, .check_fn = RowCheck.check };
         }
-        var result = switch (cb.kind()) {
+        var result = if (options.compiled_session) |session|
+            try @import("../pipelines/gliner_boundary_program.zig").run(session, allocator, config, &prepared, schemas, pipeline_options, engine_options)
+        else switch (cb.kind()) {
             .native, .wasm => native: {
                 var encoded = try engine.encodeNative(cb, allocator, config, &prepared, engine_options);
                 defer encoded.deinit();
@@ -768,7 +821,7 @@ fn testPinnedSmallExecutor(directory: []const u8, converted: bool, metal: bool) 
     defer if (watchdog) |owner| owner.destroy();
     if (watchdog) |owner| try owner.start(std.testing.io);
     const control = Control{ .hard_cancellation = if (watchdog) |owner| owner.boundary() else null, .deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s };
-    var managed = try factory.getManagedComputeBackend(session, scratch, null, control);
+    var managed = try compute_provider.acquire(session, scratch, null, control);
     defer managed.deinit();
     const response = try execute(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, .{ .identity = try factory.getGlinerBoundaryIdentity(session), .control = control });
     defer scratch.free(response);
@@ -866,7 +919,7 @@ fn testWindowBatch(directory: []const u8, metal: bool) !void {
     defer if (watchdog) |owner| owner.destroy();
     if (watchdog) |owner| try owner.start(std.testing.io);
     const control = Control{ .hard_cancellation = if (watchdog) |owner| owner.boundary() else null, .deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s };
-    var managed = try factory.getManagedComputeBackend(session, scratch, null, control);
+    var managed = try compute_provider.acquire(session, scratch, null, control);
     defer managed.deinit();
     const options = Options{ .identity = identity, .control = control };
     const result = try execute(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options);
@@ -1682,6 +1735,13 @@ test "GPU boundary request groups distinct ragged inputs within physical limits"
     var tight = geometry_options;
     tight.device.max_encoder_device_bytes = encoder_bytes - 1;
     try std.testing.expectError(error.ResourceLimitExceeded, referenceEncoderDeviceBytes(.metal, a, &config, tokenizer.tokenizer(), &request, tight));
+    const cuda_bytes = try referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, geometry_options);
+    try std.testing.expect(cuda_bytes > encoder_bytes);
+    tight.device.max_encoder_device_bytes = cuda_bytes - 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, tight));
+    const cuda_plan = try device_engine.plan(&config, &group, .{ .backend = .cuda });
+    const metal_plan = try device_engine.plan(&config, &group, .{ .backend = .metal });
+    try std.testing.expectEqual(@as(usize, 32 * 1024 * 1024), cuda_plan.activation_upper_bound_bytes - metal_plan.activation_upper_bound_bytes);
 }
 
 test "GPU boundary classification windows fit backend-specific reference reservations" {
@@ -1702,7 +1762,13 @@ test "GPU boundary classification windows fit backend-specific reference reserva
         peak: usize = 0,
         failure: ?anyerror = null,
         fn note(self: *@This(), prepared: *const processor.PreparedBatch) void {
-            const planned = device_engine.plan(self.config, prepared, .{ .precision = .fp32, .max_device_bytes = self.options.device.max_encoder_device_bytes }) catch |err| {
+            // Must plan for the same backend this receiver observes under
+            // (.cuda, below): the CUDA device plan reserves an extra fixed
+            // attention workspace (and a small compact-metadata table) that
+            // the default (.metal) plan omits, so leaving `.backend` unset
+            // here would silently re-derive the Metal-sized peak and diverge
+            // from `referenceEncoderDeviceBytes(.cuda, ...)`.
+            const planned = device_engine.plan(self.config, prepared, .{ .backend = .cuda, .precision = .fp32, .max_device_bytes = self.options.device.max_encoder_device_bytes }) catch |err| {
                 self.failure = err;
                 return;
             };
@@ -1721,8 +1787,18 @@ test "GPU boundary classification windows fit backend-specific reference reserva
     if (receiver.failure) |err| return err;
     try std.testing.expectEqual(receiver.peak, reserved);
     try std.testing.expect(reserved > metal_reserved);
-    var tight = options;
-    tight.device.max_encoder_device_bytes = reserved - 1;
+    // CUDA may reduce a physical window group while preserving every window.
+    var bounded = options;
+    bounded.device.max_encoder_device_bytes = reserved - 1;
+    const replanned = try referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, bounded);
+    try std.testing.expect(replanned > 0 and replanned <= bounded.device.max_encoder_device_bytes);
+    var serial = options;
+    serial.long_document.window_batch_size = 1;
+    const irreducible = try referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, serial);
+    try std.testing.expect(irreducible > 0 and irreducible < reserved);
+    var tight = serial;
+    // Upstream can also repartition single-row windows; reject the true minimum.
+    tight.device.max_encoder_device_bytes = 1;
     try std.testing.expectError(error.ResourceLimitExceeded, referenceEncoderDeviceBytes(.cuda, a, &config, tokenizer.tokenizer(), &request, tight));
 }
 
@@ -1749,27 +1825,50 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
     defer watchdog.destroy();
     try watchdog.start(std.testing.io);
     const Cancel = struct {
-        cancelled: bool = false,
+        cancelled: std.atomic.Value(bool) = .init(false),
+        owner_thread: std.Thread.Id,
         session: @TypeOf(session),
         after_kernel_launch: ?usize = null,
         fn check(raw: ?*anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (self.cancelled) return error.Cancelled;
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            // The watchdog may poll on another thread. Only the request owner
+            // can sample a running backend's non-atomic launch counters.
+            if (std.Thread.getCurrentId() != self.owner_thread) return;
             if (comptime factory.CudaRuntimeStats != void) {
                 if (self.after_kernel_launch) |limit| {
-                    if (factory.getCudaRuntimeStats(self.session).?.kernel_launches >= limit) return error.Cancelled;
+                    if (factory.getCudaRuntimeStats(self.session).?.kernel_launches >= limit) {
+                        self.cancelled.store(true, .release);
+                        return error.Cancelled;
+                    }
                 }
             }
         }
     };
-    var cancellation = Cancel{ .session = session };
-    const control = Control{ .ptr = &cancellation, .check_fn = Cancel.check, .hard_cancellation = watchdog.boundary(), .deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s };
+    var cancellation = Cancel{ .session = session, .owner_thread = std.Thread.getCurrentId() };
+    const control = Control{ .ptr = &cancellation, .check_fn = Cancel.check, .hard_cancellation = watchdog.boundary(), .cancellation_grace_ns = 5 * std.time.ns_per_s };
     var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = a, .limit = 256 * 1024 * 1024 };
     defer std.debug.assert(bounded.live == 0);
     const scratch = bounded.allocator();
-    var managed = try factory.getManagedComputeBackend(session, scratch, null, control);
-    defer managed.deinit();
-    const options = Options{ .identity = identity, .control = control };
+    const RequestRunner = struct {
+        session: @TypeOf(session),
+        allocator: Allocator,
+        config: *const model.Config,
+        tokenizer: Tokenizer,
+        control: Control,
+
+        fn run(self: @This(), request: *const wire.Request, policy: Options) ![]u8 {
+            var active = self.control;
+            active.deadline_ns = @import("antfly_platform").time.monotonicNs() + 180 * std.time.ns_per_s;
+            var managed = try compute_provider.acquire(self.session, self.allocator, null, active);
+            defer managed.deinit();
+            var options = policy;
+            options.control = active;
+            return executeDevice(&managed.backend, self.allocator, self.config, self.tokenizer, request, options);
+        }
+    };
+    const runner = RequestRunner{ .session = session, .allocator = scratch, .config = &config, .tokenizer = tokenizer.tokenizer(), .control = control };
+    const options = Options{ .identity = identity };
     for ([_]usize{ 0, 2, 8, 32 }) |window_count| {
         var texts = [_][]const u8{
             "Please refund the duplicate charge. I do not need technical help.",
@@ -1801,12 +1900,12 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
         if (window_count != 0) for (request.items) |*item| {
             item.options.long_document = .{ .mode = .window, .window_words = 8, .overlap_words = 2, .max_windows = 32 };
         };
-        const batched = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options);
+        const batched = try runner.run(&request, options);
         defer scratch.free(batched);
         var serial_options = options;
         serial_options.engine.limits.max_batch = 1;
         serial_options.long_document.window_batch_size = 1;
-        const serial = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, serial_options);
+        const serial = try runner.run(&request, serial_options);
         defer scratch.free(serial);
         const expected = try std.json.parseFromSlice(std.json.Value, scratch, serial, .{});
         defer expected.deinit();
@@ -1828,16 +1927,17 @@ test "CUDA boundary managed Multi-Decide batches windows and recovers after canc
                 try std.testing.expectApproxEqAbs(label.object.get("score").?.float, other.object.get("score").?.float, 5e-4);
             }
         }
-        cancellation.cancelled = true;
-        try std.testing.expectError(error.Cancelled, executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options));
-        cancellation.cancelled = false;
+        cancellation.cancelled.store(true, .release);
+        try std.testing.expectError(error.Cancelled, runner.run(&request, options));
+        cancellation.cancelled.store(false, .release);
         if (comptime factory.CudaRuntimeStats != void) {
             const before = factory.getCudaRuntimeStats(session).?.kernel_launches;
             cancellation.after_kernel_launch = before + 8;
-            try std.testing.expectError(error.Cancelled, executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options));
+            try std.testing.expectError(error.Cancelled, runner.run(&request, options));
             try std.testing.expect(factory.getCudaRuntimeStats(session).?.kernel_launches >= before + 8);
             cancellation.after_kernel_launch = null;
-            const recovered = try executeDevice(&managed.backend, scratch, &config, tokenizer.tokenizer(), &request, options);
+            cancellation.cancelled.store(false, .release);
+            const recovered = try runner.run(&request, options);
             defer scratch.free(recovered);
             try std.testing.expectEqualStrings(batched, recovered);
         }
@@ -2168,6 +2268,54 @@ test "boundary qualification native full-context groups fit head budgets before 
     request.items[0].text = text[0 .. 4095 * 4];
     try std.testing.expectError(error.ResourceLimitExceeded, prepareGroup(.native, a, &config, tok.tokenizer(), request.items, .{ .identity = identity, .pipeline = options.pipeline }));
     std.debug.print("native-head admission: windows={} words={} admitted_batch={} planned_bytes={}\n", .{ usage.window_count, receiver.words, receiver.batch, planned.intermediate_bytes });
+}
+
+test "GLiNER CUDA long document preflight shrinks groups to fit the encoder budget" {
+    const a = std.testing.allocator;
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"probe","schema":{"entities":["x"]},"options":{"long_document":{"mode":"window","window_words":5,"overlap_words":0}},"inputs":[{"content":"Ada met Bob and Carl met Dan today"}]}
+    , .{});
+    defer request.deinit();
+    const item = &request.items[0];
+    var tokenizer = QualificationGeometryTest.TokenizerProbe{ .one_token_words = true };
+    const config = QualificationGeometryTest.config();
+    var identity = @import("../models/gliner_boundary_qualification.zig").fastino_gliner25_base_v1;
+    identity.backbone = config.backbone;
+    const Receiver = struct {
+        largest_group: usize = 0,
+
+        pub fn observe(_: *@This(), _: usize, _: usize, _: usize, _: *const processor.PreparedBatch) !void {}
+        pub fn observeWindowGroup(self: *@This(), batch: *const processor.PreparedBatch) void {
+            self.largest_group = @max(self.largest_group, batch.samples.len);
+        }
+    };
+    var options = long_executor.Options{ .identity = identity, .limits = .{ .window_batch_size = 2 } };
+    var receiver = Receiver{};
+    const control = try long_executor.planGeometry(.cuda, a, &config, tokenizer.tokenizer(), item, options, &receiver);
+    try std.testing.expectEqual(@as(usize, 2), control.window_count);
+    try std.testing.expectEqual(@as(usize, 2), receiver.largest_group);
+
+    // A budget just below the CUDA two-row plan still fits one CUDA row and
+    // both Metal rows. Derive it from the tokenized rows and actual planner.
+    var one = try processor.prepare(a, tokenizer.tokenizer(), &.{.{ .text = "Ada met Bob and", .schema = &item.compiled }}, .{});
+    defer one.deinit();
+    var two = try processor.prepare(a, tokenizer.tokenizer(), &.{
+        .{ .text = "Ada met Bob and", .schema = &item.compiled },
+        .{ .text = "Carl met Dan today", .schema = &item.compiled },
+    }, .{});
+    defer two.deinit();
+    const schemas = [_]*const @TypeOf(item.compiled){ &item.compiled, &item.compiled };
+    const cuda_one = try device_request.plan(&config, &one, schemas[0..1], .{ .backend = .cuda });
+    const cuda_two = try device_request.plan(&config, &two, &schemas, .{ .backend = .cuda });
+    const metal_two = try device_request.plan(&config, &two, &schemas, .{ .backend = .metal });
+    options.device.max_encoder_device_bytes = cuda_two.encoder.device_upper_bound_bytes - 1;
+    try std.testing.expect(options.device.max_encoder_device_bytes >= cuda_one.encoder.device_upper_bound_bytes);
+    try std.testing.expect(options.device.max_encoder_device_bytes >= metal_two.encoder.device_upper_bound_bytes);
+
+    receiver = .{};
+    const constrained = try long_executor.planGeometry(.cuda, a, &config, tokenizer.tokenizer(), item, options, &receiver);
+    try std.testing.expectEqual(control.window_count, constrained.window_count);
+    try std.testing.expectEqual(@as(usize, 1), receiver.largest_group);
 }
 
 test "gliner microbatch preflight includes record callback downloads" {

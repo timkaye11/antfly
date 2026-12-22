@@ -40,6 +40,8 @@ pub fn compareRows(left: Row, right: Row, orders: []const Order) !std.math.Order
     if (left.keys.len != orders.len or right.keys.len != orders.len) return error.InvalidSqlBackendResponse;
     if (left.normalized) |l| if (right.normalized) |r| if (@import("sort_key.zig").compare(l, r)) |order| return if (order == .eq) std.math.order(left.ordinal, right.ordinal) else order;
     for (left.keys, right.keys, orders) |a, b, order| {
+        try a.validateTemporal();
+        try b.validateTemporal();
         if (a.sql_null or b.sql_null) {
             if (a.sql_null and b.sql_null) continue;
             const nulls_first = order.nulls_first orelse order.descending;
@@ -138,6 +140,9 @@ pub const TopK = struct {
     json_pool: ?*@import("typed_store.zig").Store.JsonPool = null,
     pool_bytes: usize = 0,
     scalar_mutex: std.atomic.Mutex = .unlocked,
+    // Competitive scalar payloads need one reusable descriptor vector. Their
+    // values are copied into winner ownership before this vector is reused.
+    scalar_row: @import("execution_batch.zig").ScalarRow = .{},
     fn syncPool(self: *TopK) void {
         const bytes = if (self.json_pool) |pool| pool.budget.live +| @sizeOf(@TypeOf(pool.*)) else @as(usize, 0);
         self.retained_bytes = self.retained_bytes - self.pool_bytes +| bytes;
@@ -311,6 +316,7 @@ pub const TopK = struct {
         if (self.scratch) |*scratch| scratch.deinit();
         self.alloc.free(self.entries);
         self.alloc.free(self.orders);
+        self.scalar_row.deinit(self.alloc);
         if (self.json_pool) |pool| pool.deinit();
         self.* = undefined;
     }
@@ -333,13 +339,14 @@ pub const TopK = struct {
     }
     pub fn addBatch(self: *TopK, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, ordinals: []const u64) !void {
         if (batch.len() != keys.len or keys.len != ordinals.len or self.finished) return error.InvalidSqlBackendResponse;
-        var lease = @import("typed_store.zig").Store.JsonLease.init(self.alloc);
+        const control = if (self.spill_manager) |manager| manager.workControl() else null;
+        var lease = @import("typed_store.zig").Store.JsonLease.initControlled(self.alloc, control);
         defer lease.deinit();
         var index: usize = 0;
         while (index < batch.len()) : (index += 1) {
             if (index != 0 and index % 64 == 0) {
                 lease.deinit();
-                lease = .init(self.alloc);
+                lease = .initControlled(self.alloc, control);
             }
             if (self.external) |sort| {
                 const selection = try a.alloc(usize, batch.len() - index);
@@ -386,7 +393,22 @@ pub const TopK = struct {
                     try self.external.?.addBatch(selected, keys[index..][0..1], ordinals[index..][0..1]);
                 };
             } else {
-                row.values = try batch.row(a, index);
+                if (batch == .rows) {
+                    row.values = batch.rows[index];
+                } else {
+                    const old_capacity = self.scalar_row.values.capacity;
+                    const growth = MemoryBudget.arrayListGrowthBytes(self.scalar_row.values, batch.width() -| self.scalar_row.values.items.len);
+                    if (growth > self.max_bytes -| self.retained_bytes) {
+                        try self.startSpill();
+                        const selection = try a.alloc(usize, batch.len() - index);
+                        for (selection, index..) |*position, i| position.* = i;
+                        return self.external.?.addBatch(try batch.select(a, selection), keys[index..], ordinals[index..]);
+                    }
+                    const values = try self.scalar_row.prepare(self.alloc, batch.width());
+                    self.retained_bytes +|= (self.scalar_row.values.capacity - old_capacity) *| @sizeOf(Datum);
+                    for (values, 0..) |*value, column| value.* = try batch.cell(a, index, column);
+                    row.values = values;
+                }
                 self.retainInMemory(row) catch |err| try self.spillCandidate(row, err);
             }
         }
@@ -621,7 +643,7 @@ pub const TopK = struct {
 };
 
 pub const Aggregate = struct {
-    pub const Kind = enum { count, sum, avg, min, max, bool_and, bool_or, pattern_set };
+    pub const Kind = enum { count, sum, avg, min, max, bool_and, bool_or, pattern_set, array_agg };
     pub fn presenceOnly(kind: Kind) bool {
         return kind == .min or kind == .max or kind == .bool_and or kind == .bool_or;
     }
@@ -629,8 +651,8 @@ pub const Aggregate = struct {
     alloc: Allocator,
     kind: Kind,
     input_type: ?ast.ColumnType,
-    input_element: ?@import("array_value.zig").ElementType = null,
-    numeric: ?*@import("numeric_aggregate.zig").Reducer = null,
+    input_element: ?@import("array/value.zig").ElementType = null,
+    numeric: ?*@import("numeric/aggregate.zig").Reducer = null,
     wide: ?*@import("wide_aggregate.zig").State = null,
     count: u64 = 0,
     integer_sum: i128 = 0,
@@ -640,28 +662,50 @@ pub const Aggregate = struct {
     boolean: bool = false,
     selected: ?OwnedRow = null,
     patterns: ?*PatternState = null,
+    collection: ?*ArrayState = null,
     distinct: bool = false,
     distinct_support: ?*@import("cypher").statistic.SupportSet = null,
     distinct_heads: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     distinct_values: std.ArrayList(struct { row: OwnedRow, next: ?usize }) = .empty,
     const PatternState = struct { values: std.json.Array, has_null: bool = false };
+    pub const ArrayState = struct {
+        arena: std.heap.ArenaAllocator,
+        values: std.ArrayList(Datum) = .empty,
+        has_null: bool = false,
+        retained_bytes: usize = 0,
+        elements: usize = 0,
+        fn append(self: *@This(), value: Datum, borrowed: bool) !void {
+            const limits: @import("array/value.zig").Limits = .{};
+            const elements = if (value.array) |array| array.cardinality() else 1;
+            const bytes = try datumBytes(value);
+            if (elements > limits.elements -| self.elements or bytes > limits.bytes -| self.retained_bytes) return error.SqlProgramLimitExceeded;
+            const a = self.arena.allocator();
+            try self.values.ensureUnusedCapacity(self.arena.child_allocator, 1);
+            const copy = if (borrowed) value else try cloneDatum(a, value);
+            self.values.appendAssumeCapacity(copy);
+            self.elements += elements;
+            self.retained_bytes += bytes;
+        }
+    };
 
     pub fn validate(kind: Kind, input_type: ?ast.ColumnType) !void {
+        if (input_type == .void and kind != .count) return if (kind == .array_agg) error.SqlArrayTypeNotFound else error.SqlUndefinedFunction;
         if ((kind == .sum or kind == .avg) and input_type != null and input_type != .integer and input_type != .number) return error.SqlTypeMismatch;
         if ((kind == .bool_and or kind == .bool_or) and input_type != null and input_type != .boolean) return error.SqlTypeMismatch;
         if (kind == .pattern_set and input_type != null and input_type != .string) return error.SqlTypeMismatch;
+        if (kind == .array_agg and (input_type == null or input_type == .datetime)) return error.UnsupportedSqlShape;
     }
 
     pub fn init(alloc: Allocator, kind: Kind, input_type: ?ast.ColumnType) !Aggregate {
         return initTyped(alloc, kind, input_type, null);
     }
 
-    pub fn initTyped(alloc: Allocator, kind: Kind, input_type: ?ast.ColumnType, input_element: ?@import("array_value.zig").ElementType) !Aggregate {
+    pub fn initTyped(alloc: Allocator, kind: Kind, input_type: ?ast.ColumnType, input_element: ?@import("array/value.zig").ElementType) !Aggregate {
         try validate(kind, input_type);
         var result: Aggregate = .{ .alloc = alloc, .kind = kind, .input_type = input_type, .input_element = input_element, .boolean = kind == .bool_and };
         if (input_element == .numeric and (kind == .sum or kind == .avg)) {
             if (input_type != .number) return error.SqlTypeMismatch;
-            const reducer = try alloc.create(@import("numeric_aggregate.zig").Reducer);
+            const reducer = try alloc.create(@import("numeric/aggregate.zig").Reducer);
             reducer.* = .{ .alloc = alloc };
             result.numeric = reducer;
         }
@@ -669,6 +713,11 @@ pub const Aggregate = struct {
             const state = try alloc.create(PatternState);
             state.* = .{ .values = .init(alloc) };
             result.patterns = state;
+        }
+        if (kind == .array_agg) {
+            const state = try alloc.create(ArrayState);
+            state.* = .{ .arena = .init(alloc) };
+            result.collection = state;
         }
         return result;
     }
@@ -682,6 +731,11 @@ pub const Aggregate = struct {
         if (self.selected) |*value| value.deinit();
         if (self.patterns) |state| {
             state.values.deinit();
+            self.alloc.destroy(state);
+        }
+        if (self.collection) |state| {
+            state.values.deinit(self.alloc);
+            state.arena.deinit();
             self.alloc.destroy(state);
         }
         if (self.distinct_support) |support| {
@@ -731,6 +785,18 @@ pub const Aggregate = struct {
         try self.addDistinctCount(try support.merge(self.alloc, source));
     }
     pub fn update(self: *Aggregate, value: Datum) !void {
+        try value.validateTemporal();
+        if (self.collection) |state| {
+            if (value.sql_null) {
+                if (self.input_type == .array) return error.SqlArrayAggregateNull;
+                if (self.distinct and state.has_null) return;
+                if (self.count == std.math.maxInt(i64)) return error.SqlNumericOutOfRange;
+                try state.append(value, true);
+                state.has_null = true;
+                self.count += 1;
+                return;
+            }
+        }
         if (self.wide) |wide| return wide.add(value, @import("catalog.zig").Count.one);
         if (value.sql_null) {
             if (self.patterns) |state| {
@@ -774,7 +840,7 @@ pub const Aggregate = struct {
                     .float => |v| v,
                     else => return error.SqlTypeMismatch,
                 };
-                if (self.kind == .sum) {
+                if (self.kind == .sum or integerAverage(self.kind, self.input_type, self.input_element)) {
                     if (self.input_type == .integer) {
                         if (value.value != .integer) return error.SqlTypeMismatch;
                         self.integer_sum = std.math.add(i128, self.integer_sum, value.value.integer) catch return error.SqlNumericOutOfRange;
@@ -802,7 +868,9 @@ pub const Aggregate = struct {
                 if (self.selected) |current| {
                     const order = try scalar.compareDatums(value, current.row.values[0]);
                     if (order != (if (self.kind == .min) std.math.Order.lt else .gt)) {
-                        self.count += 1;
+                        // Extrema retain presence even when the incoming value
+                        // does not replace the winner, including legacy weights.
+                        self.count = 1;
                         return;
                     }
                 }
@@ -815,6 +883,23 @@ pub const Aggregate = struct {
                 // copy until the grouped operator releases both together.
                 if (!self.distinct) return error.InvalidSqlBackendResponse;
                 try self.patterns.?.values.append(self.distinct_values.items[self.distinct_values.items.len - 1].row.row.values[0].value);
+            },
+            .array_agg => {
+                const state = self.collection.?;
+                if (self.input_type == .array) {
+                    const input = value.array orelse return error.SqlTypeMismatch;
+                    if (input.dimensions.len == 0) return error.SqlArrayAggregateEmpty;
+                    if (input.dimensions.len == 6) return error.SqlProgramLimitExceeded;
+                    if (state.values.items.len != 0) {
+                        const first = state.values.items[0].array.?;
+                        if (first.element_type != input.element_type or first.dimensions.len != input.dimensions.len) return error.SqlArrayAggregateDimensions;
+                        for (first.dimensions, input.dimensions) |left, right| if (!std.meta.eql(left, right)) return error.SqlArrayAggregateDimensions;
+                    }
+                }
+                // DISTINCT already owns this payload. Ordinary accumulation
+                // copies into one shared bounded region, never a per-row arena.
+                const retained = if (self.distinct) self.distinct_values.items[self.distinct_values.items.len - 1].row.row.values[0] else value;
+                try state.append(retained, self.distinct);
             },
         }
         self.count = if (presenceOnly(self.kind)) 1 else self.count + 1;
@@ -846,7 +931,10 @@ pub const Aggregate = struct {
     }
 
     pub fn finish(self: *const Aggregate) !Datum {
-        if (self.wide) |wide| return wide.finish(self.kind, self.input_type == .integer, self.input_element == .numeric);
+        if (self.wide) |wide| {
+            const exact = self.input_element == .numeric or integerNumericOutput(self.kind, self.input_type, self.input_element);
+            return wide.finish(self.kind, self.input_type == .integer, exact);
+        }
         if (self.kind == .count) return Datum.json(.{ .integer = std.math.cast(i64, self.count) orelse return error.SqlNumericOutOfRange });
         if (self.kind == .pattern_set) return Datum.json(.{ .array = self.patterns.?.values });
         if (self.count == 0) return .{};
@@ -857,15 +945,277 @@ pub const Aggregate = struct {
         return switch (self.kind) {
             .count => unreachable,
             .sum => Datum.json(if (self.input_type == .integer) .{ .integer = std.math.cast(i64, self.integer_sum) orelse return error.SqlNumericOutOfRange } else .{ .float = self.number_sum }),
-            .avg => Datum.json(.{ .float = self.mean }),
+            .avg => if (integerAverage(self.kind, self.input_type, self.input_element)) error.InvalidSqlBackendResponse else Datum.json(.{ .float = self.mean }),
             .bool_and, .bool_or => Datum.json(.{ .bool = self.boolean }),
             .min, .max => self.selected.?.row.values[0],
             .pattern_set => unreachable,
+            .array_agg => return error.InvalidSqlBackendResponse,
         };
+    }
+
+    pub fn bigintSum(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
+        return kind == .sum and input_type == .integer and identity == .int64;
+    }
+
+    pub fn integerAverage(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
+        return kind == .avg and input_type == .integer and (identity == .int16 or identity == .int32 or identity == .int64);
+    }
+
+    /// Reducers whose state is the exact `integer_sum`.
+    pub fn sumsIntegers(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
+        return (kind == .sum and input_type == .integer) or integerAverage(kind, input_type, identity);
+    }
+
+    pub fn integerNumericOutput(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
+        return bigintSum(kind, input_type, identity) or integerAverage(kind, input_type, identity);
+    }
+
+    pub fn averageType(input: scalar.Type) scalar.Type {
+        return .{ .kind = .number, .element_type = if (input.kind == .integer or input.element_type == .numeric) .numeric else .float64, .nullable = true };
+    }
+
+    /// One signature for grouping, windows and symbolic set/recursive binding.
+    /// SUM loses an input NUMERIC typmod; it does not lose builtin identity.
+    pub fn sumType(input: scalar.Type) scalar.Type {
+        var output = input;
+        output.nullable = true;
+        output.numeric_modifier = null;
+        if (input.kind == .integer) {
+            if (input.element_type == null or input.element_type == .int64) {
+                output.kind = .number;
+                output.element_type = .numeric;
+            } else output.element_type = .int64;
+        }
+        return output;
+    }
+
+    /// SQL output belongs to the consumer's result arena, not a temporary
+    /// partial reducer. Integer transitions remain allocation-free and exact.
+    pub fn finishOutput(self: *const Aggregate, result: Allocator) !Datum {
+        if (self.kind == .array_agg) {
+            if (self.count == 0) return .{};
+            const arrays = @import("array/value.zig");
+            const state = self.collection.?;
+            const input_array = if (self.input_type == .array) state.values.items[0].array else null;
+            const element = if (input_array) |input| input.element_type else self.input_element orelse switch (self.input_type.?) {
+                .string => arrays.ElementType.text,
+                .uuid => .uuid,
+                .integer => .int64,
+                .number => .float64,
+                .boolean => .boolean,
+                .json => .jsonb,
+                else => return error.UnsupportedSqlShape,
+            };
+            const width: usize = if (input_array) |input| input.cardinality() else 1;
+            const cells = try result.alloc(Datum, std.math.mul(usize, state.values.items.len, width) catch return error.SqlProgramLimitExceeded);
+            for (state.values.items, 0..) |value, index| {
+                if (input_array != null) {
+                    for (0..width) |cell| cells[index * width + cell] = try cloneDatum(result, value.array.?.flatCell(cell));
+                } else cells[index] = try cloneDatum(result, value);
+            }
+            const dimensions = try result.alloc(arrays.Dimension, 1 + (if (input_array) |input| input.dimensions.len else @as(usize, 0)));
+            dimensions[0] = .{ .length = std.math.cast(u32, state.values.items.len) orelse return error.SqlProgramLimitExceeded };
+            if (input_array) |input| @memcpy(dimensions[1..], input.dimensions);
+            const value = try result.create(arrays.Value);
+            value.* = try arrays.Value.init(element, dimensions, cells, .{});
+            return Datum.typedArray(value);
+        }
+        // A promoted state's exact sum and count live in `wide`.
+        if (self.wide == null and self.count != 0) {
+            if (bigintSum(self.kind, self.input_type, self.input_element)) return integerSumOutput(result, self.integer_sum);
+            if (integerAverage(self.kind, self.input_type, self.input_element)) return integerAverageOutput(result, self.integer_sum, self.count);
+        }
+        return cloneDatum(result, try self.finish());
+    }
+
+    /// Exact sum/count division occurs once per result, never per input row.
+    /// The bounded division kernel supplies PostgreSQL's NUMERIC result scale.
+    pub fn integerAverageOutput(result: Allocator, sum: i128, count: u64) !Datum {
+        if (count == 0 or count > std.math.maxInt(i64)) return error.InvalidSqlBackendResponse;
+        const numeric = @import("numeric/value.zig");
+        var numerator_digits: [10]u16 = undefined;
+        var denominator_digits: [5]u16 = undefined;
+        const numerator = numeric.integer128View(sum, &numerator_digits);
+        const denominator = numeric.integerView(@intCast(count), &denominator_digits);
+        var context: numeric.Context = .{ .alloc = result };
+        var quotient = try numeric.divide(&context, numerator, denominator);
+        defer quotient.deinit();
+        const value = try result.create(numeric.Value);
+        errdefer result.destroy(value);
+        value.* = quotient.value;
+        value.digits = try result.dupe(u16, quotient.value.digits);
+        return Datum.typedNumeric(value);
+    }
+
+    pub fn integerSumOutput(result: Allocator, sum: i128) !Datum {
+        const numeric = @import("numeric/value.zig");
+        var storage: [10]u16 = undefined;
+        const view = numeric.integer128View(sum, &storage);
+        const value = try result.create(numeric.Value);
+        errdefer result.destroy(value);
+        value.* = view;
+        value.digits = try result.dupe(u16, view.digits);
+        return Datum.typedNumeric(value);
     }
 };
 
-pub const AggregateSpec = struct { kind: Aggregate.Kind, input_type: ?ast.ColumnType = null, input_element: ?@import("array_value.zig").ElementType = null, distinct: bool = false };
+test "SQL integer AVG finalization preserves exact allocation free transitions" {
+    const Harness = struct {
+        fn run(a: Allocator) !void {
+            var no_memory = std.heap.FixedBufferAllocator.init(&.{});
+            var state = try Aggregate.initTyped(no_memory.allocator(), .avg, .integer, .int64);
+            defer state.deinit();
+            for ([_]i64{ 9007199254740993, 9007199254740994 }) |input| try state.update(Datum.json(.{ .integer = input }));
+            // Borrowed primitive finalization cannot allocate an exact result
+            // and must never expose the unused floating mean as a real zero.
+            try std.testing.expectError(error.InvalidSqlBackendResponse, state.finish());
+            defer {
+                std.debug.assert(state.count == 2);
+                std.debug.assert(state.integer_sum == 18014398509481987);
+                std.debug.assert(state.mean == 0);
+            }
+            const value = try state.finishOutput(a);
+            defer a.destroy(@constCast(value.numeric.?));
+            defer a.free(value.numeric.?.digits);
+            var context: @import("numeric/value.zig").Context = .{ .alloc = a };
+            const text = try @import("numeric/value.zig").format(&context, value.numeric.?.*);
+            defer a.free(text);
+            try std.testing.expectEqualStrings("9007199254740993.5000", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "SQL integer AVG partial merges retain exact widened sums and consumer ownership" {
+    const a = std.testing.allocator;
+    const spec: AggregateSpec = .{ .kind = .avg, .input_type = .integer, .input_element = .int64 };
+    try std.testing.expect(exactMergeable(spec));
+    var state = try Aggregate.initTyped(a, .avg, .integer, .int64);
+    defer state.deinit();
+    try state.update(Datum.json(.{ .integer = std.math.maxInt(i64) }));
+    const encoded = try @import("aggregate_partial.zig").cell(a, state);
+    defer a.free(encoded.value.string);
+    const corrupt = try a.dupe(u8, encoded.value.string);
+    defer a.free(corrupt);
+    std.mem.writeInt(u64, corrupt[49..57], @bitCast(@as(f64, 1)), .little);
+    try std.testing.expectError(error.InvalidSqlSpill, @import("aggregate_partial.zig").decode(a, Datum.json(.{ .string = corrupt }), spec));
+    @memcpy(corrupt, encoded.value.string);
+    std.mem.writeInt(u128, corrupt[17..33], @bitCast(@as(i128, std.math.maxInt(i128))), .little);
+    try std.testing.expectError(error.InvalidSqlSpill, @import("aggregate_partial.zig").decode(a, Datum.json(.{ .string = corrupt }), spec));
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = blk: {
+        var restored = try @import("aggregate_partial.zig").decode(a, encoded, spec);
+        defer restored.deinit();
+        try @import("aggregate_partial.zig").merge(&restored, state);
+        try std.testing.expectEqual(@as(i128, std.math.maxInt(i64)) * 2, restored.integer_sum);
+        break :blk try restored.finishOutput(arena.allocator());
+    };
+    var context: @import("numeric/value.zig").Context = .{ .alloc = arena.allocator() };
+    try std.testing.expectEqualStrings("9223372036854775807", try @import("numeric/value.zig").format(&context, result.numeric.?.*));
+}
+
+test "SQL integer AVG spills exact vector and DISTINCT sums without per input numeric allocation" {
+    const a = std.testing.allocator;
+    const Hook = struct {
+        fn check(_: *anyopaque) anyerror!void {}
+    };
+    for ([_]bool{ false, true }) |distinct| {
+        var token: u8 = 0;
+        var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &token, .checkpoint = Hook.check, .async_writes = false };
+        defer manager.deinit();
+        const group = try Grouped.create(a, &.{.{ .kind = .avg, .input_type = .integer, .input_element = .int32, .distinct = distinct }}, .{ .bytes = 64 * 1024, .spill = &manager });
+        defer group.deinit();
+        for (0..3000) |i| try group.add(&.{Datum.json(.{ .integer = @intCast(i % 1000) })}, &.{Datum.json(.{ .integer = if (i < 1000) 1 else 2 })});
+        try std.testing.expect(group.external != null);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var seen: usize = 0;
+        while (true) {
+            _ = arena.reset(.free_all);
+            const row = (try group.nextResult(arena.allocator())) orelse break;
+            var context: @import("numeric/value.zig").Context = .{ .alloc = arena.allocator() };
+            try std.testing.expectEqualStrings(if (distinct) "1.5000000000000000" else "1.6666666666666667", try @import("numeric/value.zig").format(&context, row.aggregates[0].numeric.?.*));
+            seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1000), seen);
+        try std.testing.expect(manager.written_bytes > 0);
+    }
+}
+
+test "SQL bigint SUM output failures preserve allocation free transitions" {
+    const Harness = struct {
+        fn run(a: Allocator) !void {
+            var no_memory = std.heap.FixedBufferAllocator.init(&.{});
+            var state = try Aggregate.initTyped(no_memory.allocator(), .sum, .integer, .int64);
+            defer state.deinit();
+            try state.update(Datum.json(.{ .integer = std.math.maxInt(i64) }));
+            try state.update(Datum.json(.{ .integer = std.math.maxInt(i64) }));
+            defer {
+                std.debug.assert(state.count == 2);
+                std.debug.assert(state.integer_sum == @as(i128, std.math.maxInt(i64)) * 2);
+            }
+            const value = try state.finishOutput(a);
+            defer a.destroy(@constCast(value.numeric.?));
+            defer a.free(value.numeric.?.digits);
+            var context: @import("numeric/value.zig").Context = .{ .alloc = a };
+            const text = try @import("numeric/value.zig").format(&context, value.numeric.?.*);
+            defer a.free(text);
+            try std.testing.expectEqualStrings("18446744073709551614", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "SQL bigint SUM spilled vector and distinct reducers retain exact outputs" {
+    const a = std.testing.allocator;
+    const Hook = struct {
+        fn check(_: *anyopaque) anyerror!void {}
+    };
+    for ([_]bool{ false, true }) |distinct| {
+        var token: u8 = 0;
+        var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &token, .checkpoint = Hook.check, .async_writes = false };
+        defer manager.deinit();
+        const group = try Grouped.create(a, &.{.{ .kind = .sum, .input_type = .integer, .input_element = .int64, .distinct = distinct }}, .{ .bytes = 64 * 1024, .spill = &manager });
+        defer group.deinit();
+        for (0..4000) |i| try group.add(&.{Datum.json(.{ .integer = @intCast(i % 1000) })}, &.{Datum.json(.{ .integer = if (i / 1000 % 2 == 0) std.math.maxInt(i64) else -1 })});
+        try std.testing.expect(group.external != null);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var seen: usize = 0;
+        while (true) {
+            _ = arena.reset(.free_all);
+            const row = (try group.nextResult(arena.allocator())) orelse break;
+            var context: @import("numeric/value.zig").Context = .{ .alloc = arena.allocator() };
+            const text = try @import("numeric/value.zig").format(&context, row.aggregates[0].numeric.?.*);
+            try std.testing.expectEqualStrings(if (distinct) "9223372036854775806" else "18446744073709551612", text);
+            seen += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1000), seen);
+        try std.testing.expect(manager.written_bytes > 0);
+    }
+}
+
+test "SQL bigint SUM partials retain i128 transitions and own numeric output" {
+    const a = std.testing.allocator;
+    var state = try Aggregate.initTyped(a, .sum, .integer, .int64);
+    defer state.deinit();
+    try state.update(Datum.json(.{ .integer = std.math.maxInt(i64) }));
+    try state.update(Datum.json(.{ .integer = std.math.maxInt(i64) }));
+    const encoded = try @import("aggregate_partial.zig").cell(a, state);
+    defer a.free(encoded.value.string);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = blk: {
+        var restored = try @import("aggregate_partial.zig").decode(a, encoded, .{ .kind = .sum, .input_type = .integer, .input_element = .int64 });
+        defer restored.deinit();
+        break :blk try restored.finishOutput(arena.allocator());
+    };
+    var context: @import("numeric/value.zig").Context = .{ .alloc = arena.allocator() };
+    try std.testing.expectEqualStrings("18446744073709551614", try @import("numeric/value.zig").format(&context, result.numeric.?.*));
+}
+
+pub const AggregateSpec = struct { kind: Aggregate.Kind, input_type: ?ast.ColumnType = null, input_element: ?@import("array/value.zig").ElementType = null, distinct: bool = false };
 
 /// Associative exact states may use worker and hash-partition reduction.
 /// This is not primitive SIMD eligibility: NUMERIC has its own flat lane.
@@ -880,7 +1230,7 @@ pub fn exactMergeable(spec: AggregateSpec) bool {
         else => false,
     };
     return spec.kind == .count or spec.kind == .bool_and or spec.kind == .bool_or or
-        (spec.kind == .sum and spec.input_type == .integer) or
+        Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element) or
         ((spec.kind == .sum or spec.kind == .avg) and spec.input_type == .number and spec.input_element == .numeric);
 }
 pub const GroupBatch = struct {
@@ -909,6 +1259,54 @@ pub const GroupResult = struct {
     /// dense partials leave this null; slot identities never depend on aliases.
     aggregate_slots: ?[]const u16 = null,
 };
+
+test "SQL hash batch admission charges cold column directories before retention" {
+    var parent: MemoryBudget = .{ .backing = std.testing.allocator, .limit = 1024 * 1024 };
+    defer std.debug.assert(parent.live == 0);
+    const join = try HashJoin.create(parent.allocator(), .{ .bytes = parent.limit });
+    defer join.deinit();
+    const row: [64]Datum = @splat(.{});
+    const key = [_]Datum{Datum.json(.{ .integer = 1 })};
+    const rows = [_][]const Datum{&row};
+    const keys = [_][]const Datum{&key};
+    parent.limit = parent.live + 16 * 1024;
+    try std.testing.expectEqual(@as(usize, 0), try join.addBatchUntilFull(std.testing.allocator, .{ .rows = &rows }, &keys));
+    try std.testing.expectEqual(@as(usize, 0), join.row_count);
+    try std.testing.expect(!parent.isLocallyExhausted());
+}
+
+test "SQL hash batch admission reserves geometric entry replacement before growth" {
+    var parent: MemoryBudget = .{ .backing = std.testing.allocator, .limit = 1024 * 1024 };
+    defer std.debug.assert(parent.live == 0);
+    const join = try HashJoin.create(parent.allocator(), .{ .bytes = parent.limit });
+    defer join.deinit();
+    const row = [_]Datum{Datum.json(.{ .integer = 1 })};
+    while (join.entries.items.len < 256 or join.entries.items.len != join.entries.capacity) try join.add(&row, &row);
+    const rows = [_][]const Datum{&row};
+    const before = join.row_count;
+    parent.limit = parent.live + 6144;
+    try std.testing.expectEqual(@as(usize, 0), try join.addBatchUntilFull(std.testing.allocator, .{ .rows = &rows }, &rows));
+    try std.testing.expectEqual(before, join.row_count);
+    try std.testing.expect(!parent.isLocallyExhausted());
+}
+
+test "SQL hash batch admission respects enclosing quota before retained mutation" {
+    var parent: MemoryBudget = .{ .backing = std.testing.allocator, .limit = 128 * 1024 };
+    defer std.debug.assert(parent.live == 0);
+    const join = try HashJoin.create(parent.allocator(), .{ .bytes = parent.limit });
+    defer join.deinit();
+    // A sibling retains most of the statement budget while this hash still
+    // has its entire local allowance. Declining must not poison either quota.
+    const sibling = try parent.allocator().alloc(u8, parent.limit - parent.live - 2048);
+    defer parent.allocator().free(sibling);
+    const row = [_]Datum{Datum.json(.{ .integer = 1 })};
+    const rows = [_][]const Datum{&row};
+    try std.testing.expectEqual(@as(usize, 0), try join.addBatchUntilFull(std.testing.allocator, .{ .rows = &rows }, &rows));
+    try std.testing.expectEqual(@as(usize, 0), join.row_count);
+    try std.testing.expectEqual(@as(usize, 0), join.entries.items.len);
+    try std.testing.expect(!parent.isLocallyExhausted());
+    try std.testing.expect(!join.budget.isLocallyExhausted());
+}
 
 /// Build-side ownership for a streaming hash join. Probe rows remain borrowed
 /// from one native page; only the build relation occupies retained memory.
@@ -978,7 +1376,7 @@ pub const HashJoin = struct {
         }
     };
 
-    pub const Limits = struct { rows: usize = 100000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
+    pub const Limits = struct { widen_control: ?@import("typed_store.zig").WidenControl = null, rows: usize = 100000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
     const Entry = struct { next: ?usize, width: usize, matched: bool = false };
     pub const Match = struct {
         index: usize,
@@ -1218,7 +1616,7 @@ pub const HashJoin = struct {
                     const cell = try values.cell(a, row, column);
                     const size = try datumBytes(cell);
                     result.decoded +|= size;
-                    result.retained +|= if (cell.array != null or cell.numeric != null or cell.patterns != null) size else try @import("typed_store.zig").retainedCellBytes(cell);
+                    result.retained +|= if (cell.array != null or cell.numeric != null or cell.extension != null) size else try @import("typed_store.zig").retainedCellBytes(cell);
                 }
             }
             return result;
@@ -1262,20 +1660,26 @@ pub const HashJoin = struct {
                 } else if (estimate) |*size| {
                     const decoded = try datumBytes(cell);
                     size.decoded +|= decoded;
-                    size.retained +|= if (cell.numeric != null or cell.patterns != null) decoded else try @import("typed_store.zig").retainedCellBytes(cell);
+                    size.retained +|= if (cell.numeric != null or cell.extension != null) decoded else try @import("typed_store.zig").retainedCellBytes(cell);
                 }
                 if (cell.sql_null) {
-                    if (cell.value != .null or cell.array != null or cell.numeric != null or cell.patterns != null) identifiable = false;
+                    if (cell.value != .null or cell.array != null or cell.numeric != null or cell.extension != null) identifiable = false;
                     part.kind = 4;
                 } else if (cell.array) |value| {
-                    if (cell.value != .null or cell.numeric != null or cell.patterns != null) identifiable = false;
+                    if (cell.value != .null or cell.numeric != null or cell.extension != null) identifiable = false;
                     part.* = .{ .kind = 5, .first = @intFromPtr(value) };
                 } else if (cell.numeric) |value| {
-                    if (cell.value != .null or cell.patterns != null) identifiable = false;
+                    if (cell.value != .null or cell.extension != null) identifiable = false;
                     part.* = .{ .kind = 6, .first = @intFromPtr(value) };
-                } else if (cell.patterns) |value| {
+                } else if (cell.patterns()) |value| {
                     if (cell.value != .null) identifiable = false;
                     part.* = .{ .kind = 7, .first = @intFromPtr(value) };
+                } else if (cell.extension != null or cell.extension_kind != .none) {
+                    try cell.validateTemporal();
+                    // Tagged temporal payloads are not untyped JSON null and
+                    // must not share a cached retained-body identity with it.
+                    identifiable = false;
+                    part.* = .{};
                 } else {
                     part.* = switch (cell.value) {
                         .null => .{ .kind = 8 },
@@ -1394,8 +1798,8 @@ pub const HashJoin = struct {
         }
         self.value_columns.deinit();
         self.key_columns.deinit();
-        self.value_columns = .init(alloc);
-        self.key_columns = .init(alloc);
+        self.value_columns = .initControlled(alloc, self.limits.widen_control);
+        self.key_columns = .initControlled(alloc, self.limits.widen_control);
         self.entries.clearAndFree(alloc);
         self.heads.clearAndFree(alloc);
         self.disk_heads = heads;
@@ -1417,8 +1821,8 @@ pub const HashJoin = struct {
         if (limits.bytes < @sizeOf(HashJoin)) return error.SqlProgramLimitExceeded;
         const self = try alloc.create(HashJoin);
         self.* = .{ .backing = alloc, .budget = .{ .backing = alloc, .limit = limits.bytes - @sizeOf(HashJoin) }, .limits = limits, .value_columns = undefined, .key_columns = undefined };
-        self.value_columns = .init(self.budget.allocator());
-        self.key_columns = .init(self.budget.allocator());
+        self.value_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
+        self.key_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
         self.disk_arena = std.heap.ArenaAllocator.init(self.budget.allocator());
         return self;
     }
@@ -1472,7 +1876,7 @@ pub const HashJoin = struct {
         self.row_count += 1;
     }
     fn admitBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !bool {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitBatchLeased(a, batch, keys, &payloads);
     }
@@ -1485,18 +1889,28 @@ pub const HashJoin = struct {
             if (row.len > 256 or (self.key_count != null and row.len != self.key_count.?)) return error.InvalidSqlBackendResponse;
             for (row) |value| needed +|= (try datumBytes(value)) *| 4;
         }
-        needed +|= self.value_columns.dictionaryGrowthBytes(batch.len()) *| 2;
-        needed +|= self.key_columns.dictionaryGrowthBytes(keys.len) *| 2;
+        needed +|= MemoryBudget.arrayListGrowthBytes(self.entries, keys.len);
+        needed +|= MemoryBudget.hashTableGrowthBytes(self.heads, keys.len);
+        if (!self.value_columns.initialized) needed +|= @import("typed_store.zig").columnMetadataBytes(batch.width());
+        if (!self.key_columns.initialized and keys.len != 0) needed +|= @import("typed_store.zig").columnMetadataBytes(keys[0].len);
+        needed +|= self.value_columns.appendGrowthBytes(batch.len()) *| 2;
+        needed +|= self.key_columns.appendGrowthBytes(keys.len) *| 2;
         // A final single row may cross the soft halfway mark, as scalar
         // admission historically did. The allocator retains the hard ceiling.
         const ceiling = if (keys.len == 1 and self.budget.live <= self.budget.limit / 2) self.budget.limit else self.budget.limit / 2;
-        const available = ceiling -| self.budget.live;
+        const retained = self.budget.allocator();
+        // Input decoding and sibling operators share the statement quota.
+        // Local hash headroom is not a reservation in that enclosing budget.
+        const available = @min(ceiling -| self.budget.live, @import("memory_budget.zig").headroom(retained) orelse std.math.maxInt(usize));
         if (needed > available) return false;
         needed +|= (try self.value_columns.batchAppendBytesLeased(a, batch, (available - needed) / 4, payloads)) *| 4;
         if (needed > available) return false;
         const hashes = try @import("batch_hash.zig").rows(a, keys, false);
         defer a.free(hashes);
-        const retained = self.budget.allocator();
+        // Key hashing/JSON leases may have consumed parent scratch capacity
+        // since the first estimate. Decline atomically before retained writes
+        // so the caller can partition/spill without poisoning quota admission.
+        if (needed > (@import("memory_budget.zig").headroom(retained) orelse available)) return false;
         try self.entries.ensureUnusedCapacity(retained, keys.len);
         try self.heads.ensureUnusedCapacity(retained, @intCast(keys.len));
         try self.value_columns.appendBatchLeased(batch, payloads);
@@ -1514,7 +1928,7 @@ pub const HashJoin = struct {
     /// failed reservation leaves retained state unchanged; descriptors are
     /// reclaimed between attempts and source leases remain pinned by callers.
     fn admitPrefix(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum, begin: usize) !usize {
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         return self.admitPrefixLeased(a, batch, keys, begin, &payloads);
     }
@@ -1538,7 +1952,7 @@ pub const HashJoin = struct {
     pub fn addBatch(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !void {
         if (batch.len() != keys.len or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {
@@ -1580,7 +1994,7 @@ pub const HashJoin = struct {
     pub fn addBatchUntilFull(self: *HashJoin, a: Allocator, batch: @import("execution_batch.zig").Batch, keys: []const []const Datum) !usize {
         if (batch.len() != keys.len or self.disk != null or self.sealed) return error.InvalidSqlBackendResponse;
         if (keys.len > self.limits.rows -| self.row_count) return error.SqlProgramLimitExceeded;
-        var payloads = @import("typed_store.zig").Store.JsonLease.init(a);
+        var payloads = @import("typed_store.zig").Store.JsonLease.initControlled(a, self.limits.widen_control);
         defer payloads.deinit();
         var begin: usize = 0;
         while (begin != keys.len) {
@@ -1808,7 +2222,7 @@ pub const HashJoin = struct {
 /// states, never the scanned rows. A stable heap owner keeps quota allocator
 /// pointers valid through map growth and result handoff.
 pub const Grouped = struct {
-    pub const Limits = struct { groups: usize = 10000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
+    pub const Limits = struct { widen_control: ?@import("typed_store.zig").WidenControl = null, groups: usize = 10000, bytes: usize = 8 * 1024 * 1024, spill: ?*@import("spill.zig").Manager = null };
     pub const Reducers = struct { ptr: *anyopaque, groups: []const *Grouped, release: *const fn (*anyopaque) void };
     /// Already unique, fully reduced keys. Pulls own only a bounded output
     /// page; no hash table or second grouping/spill pass is required.
@@ -1864,9 +2278,11 @@ pub const Grouped = struct {
     /// Consume a certified prefix without allocating aggregate/output cells.
     /// The producer owns key traversal; logical row/page quotas still apply.
     pub fn skipPrefix(self: *Grouped, maximum: usize) !usize {
+        if (self.failed) return error.InvalidSqlBackendResponse;
         const source = self.finalized orelse return 0;
         const skip = source.skip orelse return 0;
         if (!source.ordered or maximum == 0) return 0;
+        errdefer self.failed = true;
         const count = try skip(source.ptr, maximum);
         if (count > maximum or count > source.count -| self.output_count) return error.InvalidSqlBackendResponse;
         try self.finalized_quota.admit(count, count < maximum);
@@ -1890,7 +2306,7 @@ pub const Grouped = struct {
             column.clear(alloc);
         }
         self.key_columns.deinit();
-        self.key_columns = .init(alloc);
+        self.key_columns = .initControlled(alloc, self.limits.widen_control);
         _ = self.results.reset(.free_all);
         self.groups.clearAndFree(alloc);
         self.heads.clearAndFree(alloc);
@@ -1918,6 +2334,7 @@ pub const Grouped = struct {
     pub fn nextResultBatch(self: *Grouped, a: Allocator, maximum: usize, exact: bool) !?GroupBatch {
         if (maximum == 0) return error.InvalidSqlLimit;
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextFinalized(a, maximum, exact);
         if (self.reducers) |reducers| {
             while (self.reducer_cursor < reducers.groups.len) {
@@ -1950,7 +2367,7 @@ pub const Grouped = struct {
             fn cell(raw: *anyopaque, alloc: Allocator, row: usize, column: usize) anyerror!Datum {
                 const reader: *@This() = @ptrCast(@alignCast(raw));
                 const index = reader.begin + row;
-                if (!reader.exact) return reader.group.state_columns[column].finish(index);
+                if (!reader.exact) return reader.group.state_columns[column].finishOutput(alloc, index);
                 const state = try reader.group.state_columns[column].snapshot(alloc, index);
                 return @import("aggregate_partial.zig").cell(alloc, state);
             }
@@ -1966,6 +2383,8 @@ pub const Grouped = struct {
         };
     }
     pub fn nextResult(self: *Grouped, alloc: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(alloc, 1, false)) orelse return null;
             return .{ .keys = try batch.keys.row(alloc, 0), .aggregates = try batch.aggregates.row(alloc, 0), .ordinal = batch.ordinals[0] };
@@ -1994,6 +2413,8 @@ pub const Grouped = struct {
         return result;
     }
     pub fn nextTypedPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) return self.nextPartialResult(a);
         if (self.external) |external| {
             // Decode once at the spill boundary, before any compact join pair.
@@ -2010,6 +2431,8 @@ pub const Grouped = struct {
         return .{ .keys = try self.key_columns.row(a, index), .aggregates = &.{}, .typed_states = states, .ordinal = self.groups.items[index].ordinal };
     }
     pub fn nextPartialResult(self: *Grouped, a: Allocator) !?GroupResult {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             const batch = (try self.nextFinalized(a, 1, true)) orelse return null;
             return .{ .keys = try batch.keys.row(a, 0), .aggregates = try batch.aggregates.row(a, 0), .ordinal = batch.ordinals[0] };
@@ -2027,7 +2450,7 @@ pub const Grouped = struct {
         const self = try alloc.create(Grouped);
         errdefer alloc.destroy(self);
         self.* = .{ .backing = alloc, .budget = .{ .backing = alloc, .limit = limits.bytes - @sizeOf(Grouped) }, .specs = undefined, .limits = limits, .key_columns = undefined, .state_columns = &.{}, .results = .init(alloc) };
-        self.key_columns = .init(self.budget.allocator());
+        self.key_columns = .initControlled(self.budget.allocator(), self.limits.widen_control);
         self.specs = self.budget.allocator().dupe(AggregateSpec, specs) catch |err| return if (self.budget.exhausted) error.SqlProgramLimitExceeded else err;
         errdefer self.budget.allocator().free(self.specs);
         self.state_columns = try self.budget.allocator().alloc(@import("aggregate_state.zig").Column, specs.len);
@@ -2059,14 +2482,11 @@ pub const Grouped = struct {
         if (self.failed or self.finished) return error.InvalidSqlBackendResponse;
         if (inputs.len != self.specs.len or keys.len > 256 or (self.key_count != null and self.key_count.? != keys.len)) return error.InvalidSqlBackendResponse;
         self.key_count = keys.len;
-        const disk_patterns = for (self.specs) |spec| {
-            if (spec.kind == .pattern_set) break true;
-        } else false;
         if (self.external == null and self.limits.spill != null) {
-            if (disk_patterns) try self.startSpill();
-        }
-        if (self.external == null and self.limits.spill != null) {
-            if (!try self.canRetain(keys, inputs)) try self.startSpill();
+            const disk_patterns = for (self.specs) |spec| {
+                if (spec.kind == .pattern_set) break true;
+            } else false;
+            if (disk_patterns or !try self.canRetain(keys, inputs)) try self.startSpill();
         }
         if (self.external) |external| {
             try external.add(keys, inputs, self.source_ordinal orelse self.rows_seen);
@@ -2105,7 +2525,7 @@ pub const Grouped = struct {
             state.distinct = spec.distinct;
             try state.update(input);
             if (spec.distinct or state.count == 0 or Aggregate.presenceOnly(spec.kind)) continue;
-            if (spec.kind == .pattern_set or ((spec.kind == .sum or spec.kind == .avg) and state.numeric == null and spec.input_type != .integer)) return error.InvalidSqlBackendResponse;
+            if (spec.kind == .pattern_set or spec.kind == .array_agg or ((spec.kind == .sum or spec.kind == .avg) and state.numeric == null and spec.input_type != .integer)) return error.InvalidSqlBackendResponse;
             if (state.numeric) |reducer| {
                 reducer.state.count = weight;
                 reducer.state.nan_count *= weight;
@@ -2113,7 +2533,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= weight;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, weight) catch return error.SqlNumericOutOfRange;
             }
-            if (spec.kind == .sum and spec.input_type == .integer)
+            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element))
                 state.integer_sum = std.math.mul(i128, state.integer_sum, weight) catch return error.SqlNumericOutOfRange;
             state.count = weight;
         }
@@ -2141,7 +2561,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= count;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, count) catch return error.SqlNumericOutOfRange;
             }
-            if (spec.kind == .sum and spec.input_type == .integer) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
+            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element)) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
             state.count = count;
             return state;
         };
@@ -2272,7 +2692,7 @@ pub const Grouped = struct {
             for (column) |value| needed +|= (try datumBytes(value)) *| 4;
         };
         var fast = self.external == null and needed <= self.budget.limit -| self.budget.live and self.budget.live <= self.budget.limit / 2;
-        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.input_element == .numeric) {
+        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg or spec.input_element == .numeric) {
             fast = false;
         };
         if (!fast) {
@@ -2456,7 +2876,7 @@ pub const Grouped = struct {
     /// rows or retained groups, allowing an owning spill reader to switch modes.
     pub fn tryAddEncodedColumns(self: *Grouped, keys: []const @import("execution_batch.zig").Batch, inputs: []const @import("execution_batch.zig").Batch, count: usize, identity: InputIdentity) !bool {
         if (count < 2 or keys.len == 0 or self.external != null) return false;
-        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or (spec.input_element == .numeric and !exactMergeable(spec))) return false;
+        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg or (spec.input_element == .numeric and !exactMergeable(spec))) return false;
         return self.addEncodedWindow(keys, inputs, count, identity);
     }
     /// Validate and admit a bounded columnar checkpoint window atomically.
@@ -2618,7 +3038,7 @@ pub const Grouped = struct {
         // Admit its state once and use bounded scratch windows. Variable-width
         // MIN/MAX reserve the largest possible winner rather than every row.
         var global = keys.len == 0 and self.external == null;
-        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.input_element == .numeric) {
+        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg or spec.input_element == .numeric) {
             global = false;
         };
         if (global) {
@@ -2678,7 +3098,7 @@ pub const Grouped = struct {
             }
         }
         var fast = self.external == null and count > 1;
-        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or (spec.input_element == .numeric and !exactMergeable(spec))) {
+        for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg or (spec.input_element == .numeric and !exactMergeable(spec))) {
             fast = false;
         };
         // Optional census workspace is independently reclaimable. A declined
@@ -2780,7 +3200,7 @@ pub const Grouped = struct {
             // entire page. Admit bounded prefixes before spilling the suffix.
             // Existing fixed-width groups need no new retained allocation.
             var typed = self.external == null;
-            for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or (spec.input_element == .numeric and !exactMergeable(spec))) {
+            for (self.specs) |spec| if (spec.distinct or spec.kind == .pattern_set or spec.kind == .array_agg or (spec.input_element == .numeric and !exactMergeable(spec))) {
                 typed = false;
             };
             if (typed and count > 1) return false;
@@ -2861,6 +3281,15 @@ pub const Grouped = struct {
         needed +|= (try self.key_columns.appendBytes(keys)) *| 4;
         for (inputs) |input| needed +|= (try datumBytes(input)) *| 4;
         needed +|= try self.numericGrowth(keys, inputs);
+        const uses_collection = for (self.specs) |spec| {
+            if (spec.kind == .array_agg) break true;
+        } else false;
+        if (uses_collection) if (try self.findGroup(keys)) |slot| {
+            for (self.state_columns) |column| if (column.spec.kind == .array_agg) {
+                const existing = column.values.dynamic.items[slot].collection.?;
+                needed +|= MemoryBudget.arrayListGrowthBytes(existing.values, 1);
+            };
+        };
         for (self.state_columns, inputs) |*column, input| needed +|= column.updateGrowth(input, 1);
         return self.budget.live <= self.budget.limit / 2 and needed <= self.budget.limit -| self.budget.live;
     }
@@ -2947,7 +3376,8 @@ pub const Grouped = struct {
     }
     pub fn mergeExactSelected(self: *Grouped, source: *Grouped, ordinal_base: u64, selection: ?[]const usize) !void {
         if (selection != null and source.external != null) return error.InvalidSqlBackendResponse;
-        if (self.failed or self.finished or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        if (self.failed or self.finished or source.failed or self.specs.len != source.specs.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         var arena = std.heap.ArenaAllocator.init(self.backing);
         defer arena.deinit();
         if (source.external != null) {
@@ -3111,10 +3541,13 @@ pub const Grouped = struct {
         var state_bytes: usize = 0;
         for (states) |state| {
             if (state.wide) |wide| state_bytes +|= (@sizeOf(@import("wide_aggregate.zig").State) + (wide.total.value.digits.len + wide.count.value.digits.len) *| @sizeOf(u16)) *| 8;
-            if (state.numeric) |reducer| state_bytes +|= (reducer.state.buckets.items.len *| @sizeOf(i128) +| @sizeOf(@import("numeric_aggregate.zig").Reducer)) *| 4;
+            if (state.numeric) |reducer| state_bytes +|= (reducer.state.buckets.items.len *| @sizeOf(i128) +| @sizeOf(@import("numeric/aggregate.zig").Reducer)) *| 4;
             if (state.distinct_support) |support| state_bytes +|= support.words.count() *| 64 +| 256;
             if (state.selected) |selected| state_bytes +|= (try datumBytes(selected.row.values[0])) *| 4;
             for (state.distinct_values.items) |entry| state_bytes +|= (try datumBytes(entry.row.row.values[0]) +| @sizeOf(Aggregate)) *| 4;
+            if (state.collection) |collection| {
+                state_bytes +|= (collection.values.items.len *| @sizeOf(Datum) +| collection.retained_bytes) *| 4;
+            }
         }
         state_bytes +|= try self.numericStateGrowth(keys, states, slots);
         if (self.external == null and !try self.canRetainAdditional(keys, inputs, state_bytes)) {
@@ -3137,6 +3570,9 @@ pub const Grouped = struct {
         return self.exportPartialAt(external, 0);
     }
     pub fn exportPartialAt(self: *Grouped, external: *@import("spill_grouped.zig").Grouped, ordinal_base: u64) !void {
+        if (self.failed) return error.InvalidSqlBackendResponse;
+        // Export borrows the source. The serial reducer may reuse it if the
+        // temporary spill destination cannot admit the exported rows.
         var scratch = std.heap.ArenaAllocator.init(self.backing);
         defer scratch.deinit();
         for (self.groups.items, 0..) |group, index| {
@@ -3292,10 +3728,11 @@ pub const Grouped = struct {
 
     pub fn resultAt(self: *Grouped, alloc: Allocator, index: usize) !GroupResult {
         if (self.failed or index >= self.groups.items.len) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         self.finished = true;
         const values = try alloc.alloc(Datum, self.specs.len);
         errdefer alloc.free(values);
-        for (self.state_columns, values) |*column, *value| value.* = try column.finish(index);
+        for (self.state_columns, values) |*column, *value| value.* = try column.finishOutput(alloc, index);
         return .{ .keys = try self.key_columns.row(self.results.allocator(), index), .aggregates = values, .ordinal = self.groups.items[index].ordinal };
     }
 
@@ -3358,6 +3795,7 @@ pub const Grouped = struct {
     /// operator. Use a caller arena or individually free each aggregates slice.
     pub fn finish(self: *Grouped, alloc: Allocator) ![]GroupResult {
         if (self.failed) return error.InvalidSqlBackendResponse;
+        errdefer self.failed = true;
         if (self.finalized != null) {
             var rows: std.ArrayList(GroupResult) = .empty;
             errdefer rows.deinit(alloc);
@@ -3380,10 +3818,44 @@ pub const Grouped = struct {
 };
 
 pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
+    return cloneDatumWithContext(alloc, value, null);
+}
+
+pub fn cloneDatumWithContext(alloc: Allocator, value: Datum, context: ?*@import("numeric/value.zig").Context) anyerror!Datum {
+    if (context) |work| try work.pollCheckpoint(1);
+    try value.validateCarrier();
+    if (value.read_failure != null) return value;
+    if (value.isVoid()) return value;
+    if (value.bytes()) |bytes| {
+        const owned = try alloc.create(@import("bytea_value.zig").Value);
+        errdefer alloc.destroy(owned);
+        owned.* = .{ .bytes = try alloc.dupe(u8, bytes) };
+        return Datum.typedBytes(owned);
+    }
+    if (value.enumeration()) |atom| return Datum.typedEnum(try atom.clone(alloc));
+    if (value.range()) |range| {
+        const ranges = @import("range/value.zig");
+        const owned = try alloc.create(ranges.Value);
+        errdefer alloc.destroy(owned);
+        owned.* = range.*;
+        if (owned.lower) |*point| if (point.* == .number) {
+            point.number.digits = try alloc.dupe(u16, point.number.digits);
+        };
+        errdefer if (owned.lower) |point| if (point == .number) alloc.free(point.number.digits);
+        if (owned.upper) |*point| if (point.* == .number) {
+            point.number.digits = try alloc.dupe(u16, point.number.digits);
+        };
+        return Datum.typedRange(owned);
+    }
+    if (value.temporal()) |temporal| {
+        const owned = try alloc.create(@import("temporal/value.zig").Value);
+        owned.* = temporal.*;
+        return Datum.typedTemporal(owned);
+    }
     if (value.numeric) |number| {
-        if (value.sql_null or value.array != null or value.patterns != null or value.value != .null) return error.SqlTypeMismatch;
-        const exact = @import("numeric_value.zig");
-        var ctx: exact.Context = .{ .alloc = alloc };
+        if (value.sql_null or value.array != null or value.patterns() != null or value.value != .null) return error.SqlTypeMismatch;
+        const exact = @import("numeric/value.zig");
+        var ctx: exact.Context = .{ .alloc = alloc, .parent = context };
         try exact.validateCanonical(&ctx, number.*);
         const owned = try alloc.create(exact.Value);
         errdefer alloc.destroy(owned);
@@ -3392,28 +3864,168 @@ pub fn cloneDatum(alloc: Allocator, value: Datum) anyerror!Datum {
         return Datum.typedNumeric(owned);
     }
     if (value.array) |array| {
-        if (value.sql_null or value.patterns != null or value.value != .null) return error.SqlTypeMismatch;
-        const owned = try alloc.create(@import("array_value.zig").Value);
-        const dimensions = try alloc.dupe(@import("array_value.zig").Dimension, array.dimensions);
+        if (value.sql_null or value.patterns() != null or value.value != .null) return error.SqlTypeMismatch;
+        const owned = try alloc.create(@import("array/value.zig").Value);
+        const dimensions = try alloc.dupe(@import("array/value.zig").Dimension, array.dimensions);
         if (array.stored) |stored| {
             const copy = try alloc.create(@import("../common/sql_array_layout.zig").View);
             copy.* = stored.*;
-            copy.bytes = try alloc.dupe(u8, stored.bytes);
+            const bytes = try alloc.alloc(u8, stored.bytes.len);
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                const end = @min(bytes.len, offset +| 16384);
+                if (context) |work| try work.pollCheckpoint(end - offset);
+                @memcpy(bytes[offset..end], stored.bytes[offset..end]);
+                offset = end;
+            }
+            copy.bytes = bytes;
             owned.* = .{ .element_type = array.element_type, .dimensions = dimensions, .stored = copy };
             return Datum.typedArray(owned);
         }
         const elements = try alloc.alloc(Datum, array.cardinality());
-        var footprint: usize = @sizeOf(@import("array_value.zig").Value) + dimensions.len * @sizeOf(@import("array_value.zig").Dimension);
+        var footprint: usize = @sizeOf(@import("array/value.zig").Value) + dimensions.len * @sizeOf(@import("array/value.zig").Dimension);
         for (0..array.cardinality(), elements) |array_cell_0, *out| {
             const element = array.flatCell(array_cell_0);
             if (element.array != null) return error.SqlTypeMismatch;
-            out.* = try cloneDatum(alloc, element);
+            out.* = try cloneDatumWithContext(alloc, element, context);
             if (array.prepared_footprint == null) footprint +|= try datumBytes(out.*);
         }
         owned.* = .{ .element_type = array.element_type, .dimensions = dimensions, .elements = elements, .prepared_footprint = array.prepared_footprint orelse footprint };
         return Datum.typedArray(owned);
     }
-    return .{ .value = try cloneJson(alloc, value.value, 0), .sql_null = value.sql_null, .patterns = value.patterns };
+    return Datum.fromParts(try cloneJson(alloc, value.value, 0), value.sql_null, value.patterns());
+}
+
+fn temporalOperatorOwnershipScenario(a: Allocator) !void {
+    const temporal = @import("temporal/value.zig");
+    const values = [_]temporal.Value{
+        .{ .date = .{ .days = temporal.min_date } },
+        .{ .date = .{ .days = 0 } },
+        .{ .time = .{ .micros = temporal.micros_per_day } },
+        .{ .time_tz = .{ .time = .{ .micros = 3_600_000_000 }, .seconds_west = -3600 } },
+        .{ .time_tz = .{ .time = .{ .micros = 0 }, .seconds_west = 0 } },
+        .{ .timestamp = .{ .micros = temporal.end_timestamp - 1 } },
+        .{ .timestamp_tz = .{ .micros = -946_684_800_000_001 } },
+        .{ .interval = .{ .months = 1 } },
+        .{ .interval = .{ .days = 30 } },
+        .{ .interval = .{ .days = 31 } },
+        .{ .interval = .{ .micros = std.math.minInt(i64) } },
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    var store = @import("typed_store.zig").Store.init(a);
+    defer store.deinit();
+    var cells: [values.len]Datum = undefined;
+    var rows: [values.len]Row = undefined;
+    for (&values, &cells, &rows, 0..) |*value, *cell, *row, i| {
+        cell.* = try cloneDatum(owned, Datum.typedTemporal(value));
+        try std.testing.expect(cell.temporal().? != value);
+        try std.testing.expectEqual(@as(usize, @sizeOf(Datum) + @sizeOf(temporal.Value)), try datumBytes(cell.*));
+        _ = try store.append(&.{cell.*});
+        const retained = try store.cell(owned, i, 0);
+        try std.testing.expect(retained.temporal().? != cell.temporal().?);
+        try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(cell.*, retained));
+        try std.testing.expect(try store.equal(owned, i, &.{cell.*}, false));
+        row.* = .{ .values = cells[i..][0..1], .keys = cells[i..][0..1], .ordinal = i };
+    }
+    const spill = @import("spill.zig");
+    const bytes = try spill.encodeColumnarBlockAlloc(a, &rows, 16 << 10);
+    defer a.free(bytes);
+    const restored = try spill.decodeColumnarBlockInArena(owned, bytes, 16 << 10);
+    for (cells, 0..) |cell, i| {
+        const value = try restored.cell(i, 0);
+        try std.testing.expect(!value.sql_null and value.temporal() != null and value.value == .null);
+        try std.testing.expect(value.temporal().? != cell.temporal().?);
+        try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(cell, value));
+        try std.testing.expectEqual(try scalar.semanticHashDatum(cell), try scalar.semanticHashDatum(value));
+        try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(cell, try restored.keyCell(i, 0)));
+    }
+    for ([_]bool{ false, true }) |descending| {
+        const orders = [_]Order{.{ .descending = descending }};
+        for (cells) |left| for (cells) |right| {
+            if (left.temporal().?.kind() != right.temporal().?.kind()) continue;
+            const expected = try compareRows(.{ .values = &.{}, .keys = &.{left}, .ordinal = 0 }, .{ .values = &.{}, .keys = &.{right}, .ordinal = 0 }, &orders);
+            const keys = @import("sort_key.zig");
+            const left_key = keys.encode(&.{left}, &orders) orelse return error.MissingTemporalSortKey;
+            const right_key = keys.encode(&.{right}, &orders) orelse return error.MissingTemporalSortKey;
+            try std.testing.expectEqual(expected, keys.compare(left_key, right_key).?);
+        };
+    }
+    const spec: AggregateSpec = .{ .kind = .min };
+    const join = try HashJoin.create(a, .{});
+    defer join.deinit();
+    const membership = try TupleMembership.create(a, 1, .{}, null);
+    defer membership.deinit();
+    for (cells[7..10]) |cell| {
+        try join.add(&.{cell}, &.{cell});
+        try membership.add(&.{cell});
+    }
+    try membership.seal();
+    try std.testing.expectEqual(@import("tuple_membership.zig").Truth.yes, try membership.probe(&.{cells[8]}));
+    var probe = try join.probe(&.{cells[8]});
+    var matches: usize = 0;
+    while (try probe.next()) |match| {
+        const materialized = try match.materializeValues(owned);
+        try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(cells[8], materialized[0]));
+        matches += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), matches);
+    var minimum = try Aggregate.initTyped(a, spec.kind, spec.input_type, null);
+    defer minimum.deinit();
+    var distinct = try Aggregate.initTyped(a, .count, null, null);
+    distinct.distinct = true;
+    defer distinct.deinit();
+    for (cells[7..10]) |cell| {
+        try minimum.update(cell);
+        try distinct.update(cell);
+    }
+    try std.testing.expectEqual(@as(i64, 2), (try distinct.finish()).value.integer);
+    const partials = try @import("aggregate_partial.zig").encode(a, &.{minimum});
+    defer {
+        for (partials) |partial| a.free(partial.value.string);
+        a.free(partials);
+    }
+    var resumed = try @import("aggregate_partial.zig").decode(a, partials[0], spec);
+    defer resumed.deinit();
+    try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(try minimum.finish(), try resumed.finish()));
+}
+
+test "SQL temporal operator ownership sort distinct spill and aggregate checkpoints" {
+    try temporalOperatorOwnershipScenario(std.testing.allocator);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, temporalOperatorOwnershipScenario, .{});
+}
+
+test "SQL temporal Datums reject mixed payloads and preserve bounded ingress" {
+    const temporal = @import("temporal/value.zig");
+    const value: temporal.Value = .{ .interval = .{ .months = 1 } };
+    const equivalent: temporal.Value = .{ .interval = .{ .days = 30 } };
+    const cell = Datum.typedTemporal(&value);
+    for ([_]Datum{
+        .{ .extension_kind = .temporal, .extension = &value },
+        .{ .extension_kind = .temporal, .extension = &value, .sql_null = false, .value = .{ .string = "wrong" } },
+    }) |bad| {
+        try std.testing.expectError(error.SqlTypeMismatch, scalar.compareDatums(bad, cell));
+        try std.testing.expectError(error.SqlTypeMismatch, scalar.semanticHashDatum(bad));
+        try std.testing.expectError(error.SqlTypeMismatch, cloneDatum(std.testing.allocator, bad));
+    }
+    try std.testing.expectError(error.SqlTypeMismatch, @import("array/value.zig").Value.init(.jsonb, &.{.{ .length = 1, .lower = 1 }}, &.{cell}, .{}));
+    try std.testing.expect((try @import("vector_eval.zig").binary(.eq, cell, Datum.typedTemporal(&equivalent))).value.bool);
+    try std.testing.expectError(error.SqlTypeMismatch, @import("vector_eval.zig").binary(.add, cell, cell));
+    try std.testing.expectError(error.UnsupportedSqlShape, @import("describe.zig").coerceDatum(std.testing.allocator, cell, .datetime, null));
+    var bytes: [16]u8 = undefined;
+    const binary = try temporal.encode(value, &bytes);
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    var work: @import("array/value.zig").Budget = .{ .remaining = 0 };
+    try std.testing.expectError(error.SqlProgramLimitExceeded, scalar.temporalBinaryLeaky(none.allocator(), .interval, binary, &work));
+    work = .{};
+    try std.testing.expectError(error.OutOfMemory, scalar.temporalBinaryLeaky(none.allocator(), .interval, binary, &work));
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    work = .{};
+    const parsed = try scalar.temporalBinaryLeaky(arena.allocator(), .interval, binary, &work);
+    try std.testing.expect(!parsed.sql_null and parsed.temporal() != null and parsed.value == .null);
+    try std.testing.expectEqual(std.math.Order.eq, try scalar.compareDatums(parsed, cell));
 }
 
 fn cloneJson(alloc: Allocator, value: Json, depth: usize) error{ OutOfMemory, SqlProgramLimitExceeded }!Json {
@@ -3437,7 +4049,12 @@ fn cloneJson(alloc: Allocator, value: Json, depth: usize) error{ OutOfMemory, Sq
     };
 }
 pub fn datumBytes(value: Datum) anyerror!usize {
-    if (value.numeric) |number| return @sizeOf(Datum) + @sizeOf(@import("numeric_value.zig").Value) + number.digits.len * 2;
+    try value.validateTemporal();
+    if (value.enumeration()) |atom| return @sizeOf(Datum) + @sizeOf(@import("../common/sql_enum_value.zig").Value) + atom.text.len + atom.order_key.len;
+    if (value.range()) |range| return @sizeOf(Datum) + @import("range/value.zig").retainedSize(range.*);
+    if (value.temporal() != null) return @sizeOf(Datum) + @sizeOf(@import("temporal/value.zig").Value);
+    if (value.bytes()) |bytes| return @sizeOf(Datum) + @sizeOf(scalar.Bytea.Value) + bytes.len;
+    if (value.numeric) |number| return @sizeOf(Datum) + @sizeOf(@import("numeric/value.zig").Value) + number.digits.len * 2;
     if (value.array) |array| return @sizeOf(Datum) +| try array.retainedBytes();
     return jsonBytes(value.value, 0);
 }
@@ -3457,8 +4074,36 @@ fn jsonBytes(value: Json, depth: usize) error{SqlProgramLimitExceeded}!usize {
     return size;
 }
 
+test "SQL range sorting preserves endpoint order and semantic ties" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ranges = @import("range/value.zig");
+    var context: ranges.Context = .{ .alloc = arena.allocator() };
+    const inputs = [_][]const u8{ "[1,10)", "empty", "(,)", "[1.00,10.000)", "[-Infinity,Infinity]", "[NaN,NaN]" };
+    const values = try arena.allocator().alloc(ranges.Value, inputs.len);
+    const datums = try arena.allocator().alloc(Datum, inputs.len);
+    for (inputs, values, datums) |text, *value, *datum| {
+        value.* = try ranges.parseLeaky(&context, .numrange, text);
+        datum.* = .typedRange(value);
+        try std.testing.expect(@import("sort_key.zig").encode(&.{datum.*}, &[_]Order{.{}}) == null);
+    }
+    for ([_]bool{ false, true }) |descending| {
+        const orders = [_]Order{.{ .descending = descending }};
+        var top = try TopK.init(a, inputs.len, &orders, 128 * 1024);
+        defer top.deinit();
+        for (datums, 0..) |datum, index| try top.add(.{ .values = &.{datum}, .keys = &.{datum}, .ordinal = index });
+        const ordered = try top.finish(a);
+        defer a.free(ordered);
+        for (ordered[0 .. ordered.len - 1], ordered[1..]) |left, right| {
+            try std.testing.expect((try compareRows(left, right, &orders)) != .gt);
+        }
+        try std.testing.expectEqual(@as(u64, if (descending) 5 else 1), ordered[0].ordinal);
+    }
+}
+
 test "SQL typed array physical keys preserve ordering hashes join equality and copied ownership" {
-    const arrays = @import("array_value.zig");
+    const arrays = @import("array/value.zig");
     const a = std.testing.allocator;
     const elements = &.{ Datum.json(.{ .integer = 1 }), Datum.json(.{ .integer = 2 }) };
     const first = try arrays.Value.init(.int32, &.{.{ .length = 2, .lower = 0 }}, elements, .{});
@@ -3584,6 +4229,119 @@ test "SQL top K encoding releases retained rows incrementally" {
     try std.testing.expectError(error.InvalidSqlBackendResponse, top.finish(alloc));
     top.releaseFinishedRow(1);
     try std.testing.expect(top.retained_bytes < 1024);
+}
+
+test "SQL array aggregation retains typed nulls ordered duplicates and portable checkpoints" {
+    const Harness = struct {
+        fn run(a: Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const out = arena.allocator();
+            for ([_]bool{ false, true }) |distinct| {
+                var state = try Aggregate.initTyped(a, .array_agg, .json, .jsonb);
+                defer state.deinit();
+                state.distinct = distinct;
+                try std.testing.expect((try state.finishOutput(out)).sql_null);
+                for ([_]Datum{ Datum.json(.null), .{}, Datum.json(.{ .string = "x" }), Datum.json(.null), .{} }) |value| try state.update(value);
+                const spec: AggregateSpec = .{ .kind = .array_agg, .input_type = .json, .input_element = .jsonb, .distinct = distinct };
+                const bytes = try @import("aggregate_partial.zig").cell(out, state);
+                var restored = try @import("aggregate_partial.zig").decode(a, bytes, spec);
+                defer restored.deinit();
+                const result = (try restored.finishOutput(out)).array.?;
+                try std.testing.expectEqual(@as(usize, if (distinct) 3 else 5), result.cardinality());
+                try std.testing.expect(!result.flatCell(0).sql_null and result.flatCell(0).value == .null);
+                try std.testing.expect(result.flatCell(1).sql_null);
+                try std.testing.expectEqualStrings("x", result.flatCell(2).value.string);
+                try std.testing.expectEqual(@as(i32, 1), result.dimensions[0].lower);
+            }
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "SQL array aggregation extends array rank and preserves source bounds" {
+    const arrays = @import("array/value.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const value = try arrays.Value.init(.int32, &.{.{ .length = 2, .lower = -2 }}, &.{ Datum.json(.{ .integer = 1 }), .{} }, .{});
+    var state = try Aggregate.initTyped(std.testing.allocator, .array_agg, .array, .int32);
+    defer state.deinit();
+    try state.update(Datum.typedArray(&value));
+    try state.update(Datum.typedArray(&value));
+    const result = (try state.finishOutput(a)).array.?;
+    try std.testing.expectEqual(@as(usize, 2), result.dimensions.len);
+    try std.testing.expectEqual(@as(u32, 2), result.dimensions[0].length);
+    try std.testing.expectEqual(@as(i32, -2), result.dimensions[1].lower);
+    try std.testing.expectEqual(@as(usize, 4), result.cardinality());
+    try std.testing.expect(result.flatCell(3).sql_null);
+    try std.testing.expectError(error.SqlArrayAggregateNull, state.update(.{}));
+    const empty = try arrays.Value.init(.int32, &.{}, &.{}, .{});
+    try std.testing.expectError(error.SqlArrayAggregateEmpty, state.update(Datum.typedArray(&empty)));
+    var changed = value;
+    changed.dimensions = &.{.{ .length = 2, .lower = 1 }};
+    try std.testing.expectError(error.SqlArrayAggregateDimensions, state.update(Datum.typedArray(&changed)));
+}
+
+test "SQL array aggregation shares bounded grouped spill without losing source order" {
+    const Hook = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    const a = std.testing.allocator;
+    var dummy: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &dummy, .checkpoint = Hook.check };
+    defer manager.deinit();
+    for ([_]bool{ false, true }) |distinct| {
+        const group = try Grouped.create(a, &.{.{ .kind = .array_agg, .input_type = .integer, .input_element = .int32, .distinct = distinct }}, .{ .bytes = 64 * 1024, .spill = &manager });
+        defer group.deinit();
+        for (0..96) |index| try group.add(&.{Datum.json(.{ .integer = 1 })}, &.{if (index % 12 == 0) .{} else Datum.json(.{ .integer = @intCast(index % 12) })});
+        try std.testing.expect(group.external == null);
+        // Exercise an actual midstream partial-state handoff. An available
+        // spill manager must not force tiny arrays through temporary files.
+        try group.startSpill();
+        try std.testing.expect(group.external != null);
+        for (96..144) |index| try group.add(&.{Datum.json(.{ .integer = 1 })}, &.{if (index % 12 == 0) .{} else Datum.json(.{ .integer = @intCast(index % 12) })});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const row = (try group.nextResult(arena.allocator())).?;
+        const array = row.aggregates[0].array.?;
+        try std.testing.expectEqual(@as(usize, if (distinct) 12 else 144), array.cardinality());
+        for (0..array.cardinality()) |index| {
+            const cell = array.flatCell(index);
+            if (!distinct) {
+                if (index % 12 == 0) try std.testing.expect(cell.sql_null) else try std.testing.expectEqual(@as(i64, @intCast(index % 12)), cell.value.integer);
+            }
+        }
+        if (distinct) {
+            var seen: u12 = 0;
+            for (0..array.cardinality()) |index| {
+                const cell = array.flatCell(index);
+                const slot: u4 = if (cell.sql_null) 0 else std.math.cast(u4, cell.value.integer) orelse return error.InvalidSqlBackendResponse;
+                if (slot >= 12) return error.InvalidSqlBackendResponse;
+                seen |= @as(u12, 1) << slot;
+            }
+            try std.testing.expectEqual(std.math.maxInt(u12), seen);
+        }
+        try std.testing.expect((try group.nextResult(arena.allocator())) == null);
+    }
+}
+
+test "SQL array aggregation uses shared linear storage and rejects growth before retention" {
+    const a = std.testing.allocator;
+    var state = try Aggregate.initTyped(a, .array_agg, .integer, .int32);
+    defer state.deinit();
+    const start = std.Io.Clock.now(.awake, std.testing.io).nanoseconds;
+    for (0..10_000) |index| try state.update(Datum.json(.{ .integer = @intCast(index) }));
+    const elapsed = std.Io.Clock.now(.awake, std.testing.io).nanoseconds - start;
+    const retained = state.collection.?.arena.queryCapacity() + state.collection.?.values.capacity * @sizeOf(Datum);
+    std.debug.print("SQL array_agg: rows=10000 retained_bytes={} elapsed_ns={} shared_regions=1\n", .{ retained, elapsed });
+    // Linear Datum storage plus geometric vector growth, not one separately
+    // allocated arena and ownership record for every primitive input.
+    try std.testing.expect(retained < 4 * 10_000 * @sizeOf(Datum));
+    state.collection.?.elements = 65_536;
+    try std.testing.expectError(error.SqlProgramLimitExceeded, state.update(Datum.json(.{ .integer = 10_000 })));
+    try std.testing.expectEqual(@as(usize, 10_000), state.collection.?.values.items.len);
+    try std.testing.expectEqual(@as(u64, 10_000), state.count);
 }
 
 test "SQL aggregates preserve empty null exact integer and large average semantics" {
@@ -3974,7 +4732,7 @@ test "SQL spilled aggregate partials merge averages extrema booleans and high ca
 }
 
 test "SQL NUMERIC aggregate exponent gaps spill before row worker and checkpoint mutation" {
-    const numeric = @import("numeric_value.zig");
+    const numeric = @import("numeric/value.zig");
     const a = std.testing.allocator;
     var context: numeric.Context = .{ .alloc = a };
     var high = try numeric.parse(&context, "1e10000");
@@ -4026,6 +4784,32 @@ test "SQL NUMERIC aggregate exponent gaps spill before row worker and checkpoint
     }
 }
 
+test "SQL array_agg retains ordered nulls across on-disk group replay" {
+    const Hook = struct {
+        fn check(_: *anyopaque) !void {}
+    };
+    const a = std.testing.allocator;
+    var dummy: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &dummy, .checkpoint = Hook.check };
+    defer manager.deinit();
+    const group = try Grouped.create(a, &.{.{ .kind = .array_agg, .input_type = .integer, .input_element = .int32 }}, .{ .bytes = 128 * 1024, .spill = &manager });
+    defer group.deinit();
+    for (0..4000) |index| {
+        const value = if (index % 11 == 0) Datum{} else Datum.json(.{ .integer = @intCast(index) });
+        try group.add(&.{}, &.{value});
+    }
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = (try group.nextResult(arena.allocator())).?.aggregates[0].array.?;
+    try std.testing.expectEqual(@import("array/value.zig").ElementType.int32, result.element_type);
+    try std.testing.expectEqual(@as(usize, 4000), result.cardinality());
+    for (0..4000) |index| {
+        const cell = result.flatCell(index);
+        if (index % 11 == 0) try std.testing.expect(cell.sql_null) else try std.testing.expectEqual(@as(i64, @intCast(index)), cell.value.integer);
+    }
+    try std.testing.expect(manager.written_bytes > 0);
+}
+
 test "SQL pattern sets spill distinct state and preserve reusable quantified null semantics" {
     const Hook = struct {
         fn check(_: *anyopaque) !void {}
@@ -4044,8 +4828,8 @@ test "SQL pattern sets spill distinct state and preserve reusable quantified nul
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = (try group.nextResult(arena.allocator())).?;
-    try std.testing.expectEqual(@as(usize, 2001), result.aggregates[0].patterns.?.count);
-    try std.testing.expectEqual(@as(usize, 2000), result.aggregates[1].patterns.?.count);
+    try std.testing.expectEqual(@as(usize, 2001), result.aggregates[0].patterns().?.count);
+    try std.testing.expectEqual(@as(usize, 2000), result.aggregates[1].patterns().?.count);
     const operand: ast.Scalar = .{ .literal = .{ .string = "absent" } };
     const patterns: ast.Scalar = .{ .column = "p" };
     const no: ast.Scalar = .{ .literal = .{ .boolean = false } };
@@ -4486,8 +5270,8 @@ test "SQL weighted bags preserve exact numeric states DISTINCT NULLs and spill" 
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const pa = arena.allocator();
-        var numeric_context: @import("numeric_value.zig").Context = .{ .alloc = pa };
-        var numeric = try @import("numeric_value.zig").parse(&numeric_context, "12345678901234567890.12345");
+        var numeric_context: @import("numeric/value.zig").Context = .{ .alloc = pa };
+        var numeric = try @import("numeric/value.zig").parse(&numeric_context, "12345678901234567890.12345");
         defer numeric.deinit();
         const input = [_]Datum{
             Datum.json(.{ .integer = 1 }),      Datum.json(.{ .integer = std.math.maxInt(i64) }),
@@ -4548,7 +5332,7 @@ test "SQL weighted TopK clips bags after large offsets in memory and spill" {
     };
     try Harness.run(std.testing.allocator, true);
     try Harness.run(std.testing.allocator, false);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{false});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{false});
 }
 
 test "SQL typed grouped partial batches preserve overlapping groups null extrema and ordinals" {
@@ -4913,7 +5697,7 @@ test "SQL exact NUMERIC checkpoint columns admit exponent unions and preserve SU
     var sums: [32]Datum = undefined;
     var averages: [32]Datum = undefined;
     var ordinals: [32]u64 = undefined;
-    var work: @import("array_value.zig").Budget = .{};
+    var work: @import("array/value.zig").Budget = .{};
     for (&keys, &sums, &averages, &ordinals, 0..) |*key, *sum, *average, *ordinal, i| {
         key.* = Datum.json(.{ .integer = @intCast(i % 2) });
         ordinal.* = 100 - i;
@@ -5369,7 +6153,7 @@ test "SQL native spill preserves owner bound patterns and wide rows under tiny b
             @memset(values, Datum.json(.{ .integer = 42 }));
             const body: [4096]u8 = @splat('x');
             if (pattern) |set| {
-                values[0] = .{ .sql_null = false, .patterns = &set.interface };
+                values[0] = Datum.fromParts(.null, false, &set.interface);
                 values[1] = Datum.json(.{ .string = &body });
             }
             try join.add(values, &.{key});
@@ -5380,9 +6164,9 @@ test "SQL native spill preserves owner bound patterns and wide rows under tiny b
             const result = try match.materializeValues(output.allocator());
             try std.testing.expectEqual(width, result.len);
             if (pattern) |set| {
-                try std.testing.expect(result[0].patterns == &set.interface);
+                try std.testing.expect(result[0].patterns() == &set.interface);
                 var offset: u64 = 0;
-                const item = (try result[0].patterns.?.next(result[0].patterns.?.ptr, output.allocator(), &offset)).?;
+                const item = (try result[0].patterns().?.next(result[0].patterns().?.ptr, output.allocator(), &offset)).?;
                 try std.testing.expectEqualStrings("%cat%", item.value.string);
                 try std.testing.expectEqualStrings(&body, result[1].value.string);
             } else for (result) |cell| try std.testing.expectEqual(@as(i64, 42), cell.value.integer);
@@ -5545,7 +6329,7 @@ test "SQL native spill keys share cache pressure across scalar and cohort writes
 
 test "SQL native cohort sizing reuses immutable array estimates and validates each key" {
     const Fixture = struct {
-        array: *@import("array_value.zig").Value,
+        array: *@import("array/value.zig").Value,
         reads: usize = 0,
         fn read(raw: *anyopaque, _: Allocator, _: usize, _: usize) !Datum {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -5559,7 +6343,7 @@ test "SQL native cohort sizing reuses immutable array estimates and validates ea
             const sa = source.allocator();
             const elements = try sa.alloc(Datum, cardinality);
             for (elements, 0..) |*element, index| element.* = Datum.json(.{ .integer = @intCast(index) });
-            var array = try @import("array_value.zig").Value.init(.int64, &.{.{ .length = @intCast(cardinality) }}, elements, .{});
+            var array = try @import("array/value.zig").Value.init(.int64, &.{.{ .length = @intCast(cardinality) }}, elements, .{});
             var fixture: @This() = .{ .array = &array };
             var dummy: u8 = 0;
             var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &dummy, .checkpoint = check, .compression = .none, .async_writes = false };
@@ -6064,8 +6848,10 @@ fn groupedBitmapScenario(backing: Allocator, count: usize) !void {
 }
 
 test "SQL grouped bitmap growth spills before retaining rehashes and merges scalar inputs" {
-    try groupedBitmapScenario(std.testing.allocator, 512);
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, groupedBitmapScenario, .{@as(usize, 2)});
+    var checked = try @import("antfly_platform").allocator.CheckedTestAllocator.init();
+    defer checked.deinit();
+    try groupedBitmapScenario(checked.allocator(), 512);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(checked.allocator(), groupedBitmapScenario, .{@as(usize, 2)});
 }
 
 fn statisticBatchScenario(backing: Allocator, count: usize) !void {
@@ -6105,8 +6891,10 @@ fn statisticBatchScenario(backing: Allocator, count: usize) !void {
 }
 
 test "SQL statistic batches preserve sparse ownership and promoted bins through spill" {
-    try statisticBatchScenario(std.testing.allocator, 512);
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, statisticBatchScenario, .{@as(usize, 2)});
+    var checked = try @import("antfly_platform").allocator.CheckedTestAllocator.init();
+    defer checked.deinit();
+    try statisticBatchScenario(checked.allocator(), 512);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(checked.allocator(), statisticBatchScenario, .{@as(usize, 2)});
 }
 
 test "SQL finalized aggregate streams bypass hash retention and fence ownership and quotas" {
@@ -6115,6 +6903,11 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         count: usize,
         position: usize = 0,
         closes: usize = 0,
+        fn skip(raw: *anyopaque, maximum: usize) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.position += maximum;
+            return error.OutOfMemory;
+        }
         fn close(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.closes += 1;
@@ -6158,6 +6951,16 @@ test "SQL finalized aggregate streams bypass hash retention and fence ownership 
         try std.testing.expectEqual(@as(u64, 0), group.hash_probes);
     }
     try std.testing.expectEqual(@as(usize, 1), source.closes);
+    {
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        var failing = Source{ .count = 2 };
+        try group.adoptFinalized(.{ .ptr = &failing, .count = 2, .ordered = true, .skip = Source.skip, .next = Source.next, .close = Source.close }, 1);
+        try std.testing.expectError(error.OutOfMemory, group.skipPrefix(1));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
+        try std.testing.expectEqual(@as(usize, 1), failing.position);
+    }
     source = .{ .count = 10 };
     {
         const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{ .groups = 10, .bytes = 16 * 1024 });
@@ -6465,4 +7268,128 @@ test "SQL native key metadata cache keeps distinct probe work bounded" {
         std.debug.print("native distinct probes: lanes={} scalar_decodes={} cached_decodes={} scalar_median_ns={} cached_median_ns={}\n", .{ count, decodes[0], decodes[1], timings[0][1], timings[1][1] });
     }
     try std.testing.expectEqual(@as(usize, 0), budget.live);
+}
+
+test "SQL collection aggregates own reducer outputs after state destruction" {
+    const Harness = struct {
+        fn run(a: Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const out = arena.allocator();
+            const numeric = @import("numeric/value.zig");
+            var context: numeric.Context = .{ .alloc = a };
+            var parsed = try numeric.parse(&context, "12.375");
+            defer parsed.deinit();
+            for ([_]Aggregate.Kind{ .sum, .avg, .min, .max }) |kind| {
+                const value = blk: {
+                    var state = try Aggregate.initTyped(a, kind, .number, .numeric);
+                    defer state.deinit();
+                    try state.update(Datum.typedNumeric(&parsed.value));
+                    break :blk try state.finishOutput(out);
+                };
+                var format_context: numeric.Context = .{ .alloc = out };
+                const text = try numeric.format(&format_context, value.numeric.?.*);
+                try std.testing.expect(std.mem.startsWith(u8, text, "12.375"));
+            }
+            const value = blk: {
+                var state = try Aggregate.initTyped(a, .min, .string, .text);
+                defer state.deinit();
+                try state.update(Datum.json(.{ .string = "retained" }));
+                break :blk try state.finishOutput(out);
+            };
+            try std.testing.expectEqualStrings("retained", value.value.string);
+        }
+    };
+    try Harness.run(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+test "SQL top K reader batches reuse scalar descriptors without page growth and unwind every allocation failure" {
+    const Fixture = struct {
+        start: usize,
+        fn read(raw: *anyopaque, _: Allocator, row: usize, column: usize) !Datum {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return switch (column) {
+                0 => Datum.json(.{ .integer = @intCast(self.start - row) }),
+                1 => Datum.json(.{ .string = "retained payload" }),
+                else => error.InvalidSqlBackendResponse,
+            };
+        }
+        fn run(a: Allocator) !void {
+            var top = try TopK.init(a, 2, &.{.{}}, 64 * 1024);
+            defer top.deinit();
+            var page = std.heap.ArenaAllocator.init(a);
+            defer page.deinit();
+            for (0..3) |part| {
+                var input: @This() = .{ .start = 96 - part * 32 };
+                var values: [32][1]Datum = undefined;
+                var keys: [32][]const Datum = undefined;
+                var ordinals: [32]u64 = undefined;
+                for (&values, &keys, &ordinals, 0..) |*value, *key, *ordinal, row| {
+                    value.* = .{Datum.json(.{ .integer = @intCast(input.start - row) })};
+                    key.* = value;
+                    ordinal.* = part * 32 + row;
+                }
+                try top.addBatch(page.allocator(), .{ .reader = .{ .ptr = &input, .count = 32, .width = 2, .read = read } }, &keys, &ordinals);
+                // Primitive reader rows need no producer-owned transient
+                // vectors, even when all 96 candidates displace winners.
+                try std.testing.expectEqual(@as(usize, 0), page.queryCapacity());
+            }
+            const rows = try top.finish(a);
+            defer a.free(rows);
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            for (rows, 1..) |row, expected| {
+                try std.testing.expectEqual(@as(i64, @intCast(expected)), row.values[0].value.integer);
+                try std.testing.expectEqualStrings("retained payload", row.values[1].value.string);
+            }
+        }
+    };
+    try Fixture.run(std.testing.allocator);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "grouped partial output failure is terminal across readers" {
+    for ([_]bool{ true, false }) |typed| {
+        const a = std.testing.allocator;
+        const group = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer group.deinit();
+        try group.add(&.{}, &.{.{}});
+        var empty: [0]u8 = .{};
+        var bounded = std.heap.FixedBufferAllocator.init(&empty);
+        const result = if (typed) group.nextTypedPartialResult(bounded.allocator()) else group.nextPartialResult(bounded.allocator());
+        try std.testing.expectError(error.OutOfMemory, result);
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.skipPrefix(1));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextTypedPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextPartialResult(a));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResultBatch(a, 1, false));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, group.nextResult(a));
+        const destination = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+        defer destination.deinit();
+        try std.testing.expectError(error.InvalidSqlBackendResponse, destination.mergeExact(group, 0));
+        try std.testing.expect(!destination.failed);
+    }
+}
+
+test "grouped export allocation failure preserves the source for serial reduction" {
+    const a = std.testing.allocator;
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var marker: u8 = 0;
+    var manager: @import("spill.zig").Manager = .{ .alloc = failing.allocator(), .io = std.testing.io, .context = &marker, .checkpoint = struct {
+        fn check(_: *anyopaque) !void {}
+    }.check };
+    defer manager.deinit();
+    const source = try Grouped.create(a, &.{.{ .kind = .count }}, .{});
+    defer source.deinit();
+    try source.add(&.{}, &.{Datum.json(.{ .integer = 7 })});
+    var external = try @import("spill_grouped.zig").Grouped.init(a, &manager, source.specs, 0, 64 * 1024);
+    defer external.deinit();
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, source.exportPartial(&external));
+    const destination = try Grouped.create(a, source.specs, .{});
+    defer destination.deinit();
+    try destination.mergeExact(source, 0);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const result = (try destination.nextResult(arena.allocator())).?;
+    try std.testing.expectEqual(@as(i64, 1), result.aggregates[0].value.integer);
 }

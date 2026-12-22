@@ -62,7 +62,7 @@ int main(void) {
 #pragma clang diagnostic pop
                 MTLCompileOptions *modern = [MTLCompileOptions new];
                 modern.languageVersion = versions[i];
-                termite_metal_set_precise_math(modern);
+                antfly_metal_set_precise_math(modern);
                 if (legacy.mathMode != modern.mathMode ||
                     legacy.mathFloatingPointFunctions != modern.mathFloatingPointFunctions) {
                     fprintf(stderr, "precision mismatch: legacy=(%ld,%ld), modern=(%ld,%ld)\n",
@@ -104,6 +104,25 @@ int main(void) {
             if result.returncode == 77:
                 self.skipTest("requires macOS 15 or later")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class MetalPrecisePolicyTests(unittest.TestCase):
+    RUNTIME_SOURCES = (
+        BACKENDS / "metal_kernels.m",
+        BACKENDS / "metal_mtp_head_impl.h",
+        ROOT / "zig/pkg/inference/src/ops/metal/bf16_mps.mm",
+    )
+
+    def test_runtime_precise_libraries_use_the_shared_helper(self):
+        # Safe arithmetic alone keeps fast functions; every precise runtime
+        # library sets both through antfly_metal_set_precise_math.
+        for path in self.RUNTIME_SOURCES:
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                self.assertNotRegex(
+                    line,
+                    r"\.mathMode\s*=\s*MTLMathModeSafe",
+                    f"{path.relative_to(ROOT)}:{number} sets safe math without precise functions",
+                )
 
 
 if __name__ == "__main__":

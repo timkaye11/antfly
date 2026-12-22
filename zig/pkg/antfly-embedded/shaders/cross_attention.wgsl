@@ -23,7 +23,7 @@
 // Each workgroup computes one output row for one (batch, head, query_position).
 // Dispatch: (num_heads, batch, dec_seq) workgroups.
 //
-// Max enc_seq: 512 (limited by workgroup shared memory).
+// Max enc_seq: 2048 (limited by workgroup shared memory).
 
 struct Params {
     dec_seq: u32,
@@ -31,7 +31,7 @@ struct Params {
     num_heads: u32,
     head_dim: u32,
     scale: f32,       // 1.0 / sqrt(head_dim), precomputed on host
-    _pad: u32,        // align to 24 bytes (6 x u32)
+    has_mask: u32,
 };
 
 @group(0) @binding(0) var<storage, read> Q: array<f32>;
@@ -42,7 +42,7 @@ struct Params {
 @group(0) @binding(5) var<uniform> params: Params;
 
 const WG: u32 = 256u;
-const MAX_SEQ: u32 = 512u;
+const MAX_SEQ: u32 = 2048u;
 
 var<workgroup> scores: array<f32, MAX_SEQ>;
 var<workgroup> reduce_buf: array<f32, WG>;
@@ -69,17 +69,16 @@ fn cross_attention(
     var local_max: f32 = -3.402823466e+38;
 
     for (var ki = tid; ki < ES; ki += WG) {
+        if (params.has_mask != 0u && enc_mask[b * ES + ki] == 0u) {
+            scores[ki] = -3.402823466e+38;
+            continue;
+        }
         var dot: f32 = 0.0;
         let k_base = (b * ES + ki) * k_stride + h * D;
         for (var d: u32 = 0u; d < D; d++) {
             dot += Q[q_base + d] * K[k_base + d];
         }
         dot *= params.scale;
-
-        // Apply encoder padding mask
-        if (enc_mask[b * ES + ki] == 0u) {
-            dot = -3.402823466e+38;
-        }
 
         scores[ki] = dot;
         local_max = max(local_max, dot);
@@ -96,11 +95,15 @@ fn cross_attention(
         workgroupBarrier();
     }
     let row_max = reduce_buf[0];
+    workgroupBarrier();
 
     // ---- Step 3: exp(score - max) and partial sum ----
     var local_sum: f32 = 0.0;
     for (var ki = tid; ki < ES; ki += WG) {
-        let e = exp(scores[ki] - row_max);
+        var e = 0.0;
+        if (params.has_mask == 0u || enc_mask[b * ES + ki] != 0u) {
+            e = exp(scores[ki] - row_max);
+        }
         scores[ki] = e;
         local_sum += e;
     }
@@ -128,6 +131,7 @@ fn cross_attention(
     for (var d = tid; d < D; d += WG) {
         var acc: f32 = 0.0;
         for (var vi: u32 = 0u; vi < ES; vi++) {
+            if (params.has_mask != 0u && enc_mask[b * ES + vi] == 0u) { continue; }
             acc += scores[vi] * V[(b * ES + vi) * k_stride + h * D + d];
         }
         out[out_base + d] = acc;

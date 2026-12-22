@@ -23,9 +23,18 @@ const db_mod = struct {
     pub const TextMemoryAttributionStats = @import("../storage/db/text_memory_stats.zig").TextMemoryAttributionStats;
 };
 const backend_types = @import("../storage/backend_types.zig");
+pub const history_consumer = @import("../storage/history_consumer.zig");
+pub const history_grant_wire = @import("../storage/history_grant_wire.zig");
+pub const history_resolution_wire = @import("../storage/history_resolution_wire.zig");
+pub const history_ordered = @import("../storage/history_ordered.zig");
+pub const history_bootstrap_wire = @import("../storage/history_bootstrap_wire.zig");
+pub const history_page = @import("../storage/history_page.zig");
+pub const history_page_wire = @import("../storage/history_page_wire.zig");
+pub const changefeed_projection = @import("../common/changefeed_projection.zig");
 const table_create_contract = @import("table_create_contract.zig");
 const backup_contract = @import("backup_contract.zig");
 const distributed_txn = @import("distributed_txn_contract.zig");
+const ShardWriteIdentity = @import("operation.zig").ShardWriteIdentity;
 const table_drop_contract = @import("table_drop_contract.zig");
 const metadata_api = @import("../metadata/catalog_mutation_stamp.zig");
 const runtime_status = @import("runtime_status.zig");
@@ -54,6 +63,7 @@ pub const LocalStructuralReconcileResult = struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: bool = false,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,
@@ -80,8 +90,27 @@ pub const TableWriteSource = struct {
     /// Transaction-ID commits enforce owner-routed range guards atomically
     /// with primary writes, including read-only guard participants.
     supports_sql_range_guards: bool = false,
+    /// Trusted backend capability, never a request hint: row defaults,
+    /// generated values, schema and CHECK validation share the atomic native
+    /// preparation/commit boundary. Ingress must not evaluate volatile defaults
+    /// in a disposable validation copy before invoking that owner.
+    prepares_rows_atomically: bool = false,
+    /// Understood on supported transaction shapes; unsupported shapes fail
+    /// explicitly rather than dropping an origin in a legacy fallback.
+    supports_transaction_producers: bool = false,
+    /// Reviewed BEGIN/PREPARE callbacks preserve explicit native origin.
+    supports_transaction_producer_phases: bool = false,
+    /// Resolve validates the epoch against the acquired storage owner before apply.
+    validates_local_decision_route: bool = false,
+    /// Group-local reads and batches acquire the same identity-checked
+    /// owner registry. Callers may admit both while excluding transitions.
+    shares_group_owner_with_reads: bool = false,
+    stages_startup_reconciliation: bool = false,
 
     pub const VTable = struct {
+        /// The owner serializes primary commits and has no external ordered
+        /// replication effects. Applies only to ordinary local document batches.
+        concurrent_document_batches: ?*const fn (*anyopaque) bool = null,
         activate_range_tracking: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("operation.zig").RequestContext) anyerror!void = null,
         txn_status_group_local_with_request: ?*const fn (
             ptr: *anyopaque,
@@ -161,6 +190,10 @@ pub const TableWriteSource = struct {
             action: []const u8,
             cancellation: db_mod.types.CancellationToken,
         ) anyerror!?db_mod.types.GraphMetricStatus = null,
+        sql_maintenance_group: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, []const u8, db_mod.types.CancellationToken) anyerror!?[]u8 = null,
+        sql_maintenance_group_routed: ?*const fn (*anyopaque, std.mem.Allocator, @import("../metadata/catalog_route_contract.zig").CatalogRouteFence, u64, []const u8, []const u8, db_mod.types.CancellationToken) anyerror!?[]u8 = null,
+        sql_maintenance_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, @import("../metadata/catalog_route_contract.zig").CatalogRouteFence, u64, []const u8, []const u8, db_mod.types.CancellationToken) anyerror!?[]u8 = null,
+        sql_maintenance_group_local: ?*const fn (*anyopaque, std.mem.Allocator, u64, []const u8, []const u8) anyerror!?[]u8 = null,
         graph_metric_maintenance_group_local: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -292,6 +325,7 @@ pub const TableWriteSource = struct {
             table_name: []const u8,
             req: db_mod.types.BatchRequest,
         ) anyerror!?void = null,
+        batch_group_local_routed: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence) anyerror!?void = null,
         txn_begin_group_local: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -359,7 +393,7 @@ pub const TableWriteSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             artifact_name: []const u8,
-        ) anyerror!?bool = null,
+        ) anyerror!?db_mod.types.DocumentArtifactReprocessAcceptance = null,
         reprocess_document_artifact_range: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -410,7 +444,7 @@ pub const TableWriteSource = struct {
             table_name: []const u8,
             doc_key: []const u8,
             artifact_name: []const u8,
-        ) anyerror!?bool = null,
+        ) anyerror!?db_mod.types.DocumentArtifactReprocessAcceptance = null,
         reprocess_document_artifact_range_group_local: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -645,6 +679,51 @@ pub const TableWriteSource = struct {
             index_json: ?[]const u8,
             stamp: metadata_api.CatalogMutationStamp,
         ) anyerror!?void = null,
+        /// Structured tail capability; external authority must never fall back
+        /// to an older positional resolver that cannot carry its admission.
+        txn_resolve_group_local_with_request: ?*const fn (
+            *anyopaque,
+            std.mem.Allocator,
+            u64,
+            []const u8,
+            distributed_txn.TxnResolveRequest,
+            db_mod.types.CancellationToken,
+        ) anyerror!?void = null,
+        /// Missing capability is unsupported; a null result means the original
+        /// destination has authoritatively found no admission.
+        admit_source_transaction: ?*const fn (*anyopaque, std.mem.Allocator, distributed_txn.TableCommitRequest, db_mod.types.CancellationToken) anyerror!distributed_txn.CommitOutcome = null,
+        native_source_admission_namespace: ?*const fn (*anyopaque) anyerror![24]u8 = null,
+        resolve_source_admission: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("../storage/source_admission.zig").Command, db_mod.types.SyncLevel, db_mod.types.CancellationToken) anyerror!?distributed_txn.CommitOutcome = null,
+        release_source_admission: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, @import("../storage/source_admission.zig").Command) anyerror!void = null,
+        retire_source_attempt: ?*const fn (*anyopaque, @import("../storage/source_admission.zig").Command) anyerror![@import("../storage/source_admission.zig").fence_size]u8 = null,
+        /// Private native owner capabilities. Appended to preserve callback
+        /// offsets for existing consumers; missing capability is unsupported.
+        native_history_consumer_control: ?*const fn (*anyopaque, history_consumer.Command) anyerror!history_consumer.Result = null,
+        native_history_page: ?*const fn (*anyopaque, std.mem.Allocator, history_page.Request) anyerror!history_page.Page = null,
+        commit_transaction_with_fresh_id: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            txn_id: db_mod.types.TxnId,
+            begin_timestamp: u64,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: db_mod.types.CancellationToken,
+        ) anyerror!?distributed_txn.CommitOutcome = null,
+        /// Immutable publication only. Never opens an owner or asks storage to refresh.
+        published_runtime_statuses: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+        ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
+
+        commit_identified_batch: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            tables: []const distributed_txn.TableCommitRequest,
+            sync_level: db_mod.types.SyncLevel,
+            cancellation: db_mod.types.CancellationToken,
+            identity: ShardWriteIdentity,
+        ) anyerror!distributed_txn.CommitOutcome = null,
     };
 
     pub fn activateRangeTracking(self: TableWriteSource, alloc: std.mem.Allocator, table: []const u8, context: @import("operation.zig").RequestContext) !void {
@@ -652,6 +731,42 @@ pub const TableWriteSource = struct {
         return BoundaryAbi.call("activate_range_tracking", self.boundary_dispatch, callback, .{ self.ptr, alloc, table, context });
     }
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
+
+    pub fn admitSourceTransaction(self: TableWriteSource, alloc: std.mem.Allocator, table: distributed_txn.TableCommitRequest, cancellation: db_mod.types.CancellationToken) !distributed_txn.CommitOutcome {
+        if (table.source_producer != .unlabelled) return error.SourceTransactionIdentityConflict;
+        const callback = self.vtable.admit_source_transaction orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("admit_source_transaction", self.boundary_dispatch, callback, .{ self.ptr, alloc, table, cancellation });
+    }
+
+    pub fn retireSourceAttempt(self: TableWriteSource, command: @import("../storage/source_admission.zig").Command) ![@import("../storage/source_admission.zig").fence_size]u8 {
+        const callback = self.vtable.retire_source_attempt orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("retire_source_attempt", self.boundary_dispatch, callback, .{ self.ptr, command });
+    }
+
+    pub fn nativeHistoryConsumerControl(self: TableWriteSource, command: history_consumer.Command) !history_consumer.Result {
+        const callback = self.vtable.native_history_consumer_control orelse return error.ChangefeedCapabilityUnsupported;
+        return BoundaryAbi.call("native_history_consumer_control", self.boundary_dispatch, callback, .{ self.ptr, command });
+    }
+
+    pub fn nativeHistoryPage(self: TableWriteSource, allocator: std.mem.Allocator, request: history_page.Request) !history_page.Page {
+        const callback = self.vtable.native_history_page orelse return error.ChangefeedCapabilityUnsupported;
+        return BoundaryAbi.call("native_history_page", self.boundary_dispatch, callback, .{ self.ptr, allocator, request });
+    }
+
+    pub fn nativeSourceAdmissionNamespace(self: TableWriteSource) ![24]u8 {
+        const callback = self.vtable.native_source_admission_namespace orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("native_source_admission_namespace", self.boundary_dispatch, callback, .{self.ptr});
+    }
+
+    pub fn resolveSourceAdmission(self: TableWriteSource, alloc: std.mem.Allocator, original_table_name: []const u8, command: @import("../storage/source_admission.zig").Command, sync_level: db_mod.types.SyncLevel, cancellation: db_mod.types.CancellationToken) !?distributed_txn.CommitOutcome {
+        const callback = self.vtable.resolve_source_admission orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("resolve_source_admission", self.boundary_dispatch, callback, .{ self.ptr, alloc, original_table_name, command, sync_level, cancellation });
+    }
+
+    pub fn releaseSourceAdmission(self: TableWriteSource, alloc: std.mem.Allocator, original_table_name: []const u8, command: @import("../storage/source_admission.zig").Command) !void {
+        const callback = self.vtable.release_source_admission orelse return error.UnsupportedOperation;
+        return BoundaryAbi.call("release_source_admission", self.boundary_dispatch, callback, .{ self.ptr, alloc, original_table_name, command });
+    }
 
     pub fn batch(
         self: TableWriteSource,
@@ -799,6 +914,24 @@ pub const TableWriteSource = struct {
         return try BoundaryAbi.call("graph_metric_action_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, index_name, metric_name, action, cancellation });
     }
 
+    pub fn sqlMaintenanceGroup(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const callback = self.vtable.sql_maintenance_group orelse return null;
+        return BoundaryAbi.call("sql_maintenance_group", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table_name, body, cancellation });
+    }
+    pub fn sqlMaintenanceGroupRouted(self: TableWriteSource, alloc: std.mem.Allocator, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const callback = self.vtable.sql_maintenance_group_routed orelse return error.CatalogRouteFenceUnsupported;
+        return BoundaryAbi.call("sql_maintenance_group_routed", self.boundary_dispatch, callback, .{ self.ptr, alloc, route, group_id, table_name, body, cancellation });
+    }
+    pub fn sqlMaintenanceGroupLocalRouted(self: TableWriteSource, alloc: std.mem.Allocator, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const callback = self.vtable.sql_maintenance_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
+        return BoundaryAbi.call("sql_maintenance_group_local_routed", self.boundary_dispatch, callback, .{ self.ptr, alloc, route, group_id, table_name, body, cancellation });
+    }
+
+    pub fn sqlMaintenanceGroupLocal(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8) !?[]u8 {
+        const callback = self.vtable.sql_maintenance_group_local orelse return null;
+        return BoundaryAbi.call("sql_maintenance_group_local", self.boundary_dispatch, callback, .{ self.ptr, alloc, group_id, table_name, body });
+    }
+
     pub fn graphMetricMaintenanceGroupLocal(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
@@ -919,14 +1052,26 @@ pub const TableWriteSource = struct {
         fn_ptr(self.ptr, table_name);
     }
 
+    fn transactionProducer(self: TableWriteSource, tables: []const distributed_txn.TableCommitRequest) !@FieldType(db_mod.types.BatchRequest, "source_producer") {
+        const producer = try distributed_txn.transactionProducer(tables);
+        if (producer != .unlabelled and !self.supports_transaction_producers) return error.ChangefeedCapabilityUnsupported;
+        return producer;
+    }
+
+    fn producerOutcome(producer: @FieldType(db_mod.types.BatchRequest, "source_producer"), outcome: ?distributed_txn.CommitOutcome) !?distributed_txn.CommitOutcome {
+        if (producer != .unlabelled and outcome == null) return error.ChangefeedCapabilityUnsupported;
+        return outcome;
+    }
+
     pub fn commitTransaction(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
     ) !?distributed_txn.CommitOutcome {
-        const fn_ptr = self.vtable.commit_transaction orelse return null;
-        return try BoundaryAbi.call("commit_transaction", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level });
+        const producer = try self.transactionProducer(tables);
+        const fn_ptr = self.vtable.commit_transaction orelse return producerOutcome(producer, null);
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level }));
     }
 
     pub fn commitTransactionWithCancellation(
@@ -936,9 +1081,10 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
         const fn_ptr = self.vtable.commit_transaction_with_cancellation orelse
             return try self.commitTransaction(alloc, tables, sync_level);
-        return try BoundaryAbi.call("commit_transaction_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation });
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
     }
 
     pub fn commitBatch(
@@ -947,8 +1093,9 @@ pub const TableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
     ) !?distributed_txn.CommitOutcome {
-        const fn_ptr = self.vtable.commit_batch orelse self.vtable.commit_transaction orelse return null;
-        return try BoundaryAbi.call("commit_batch", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level });
+        const producer = try self.transactionProducer(tables);
+        const fn_ptr = self.vtable.commit_batch orelse self.vtable.commit_transaction orelse return producerOutcome(producer, null);
+        return producerOutcome(producer, try BoundaryAbi.call("commit_batch", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level }));
     }
 
     pub fn commitBatchWithCancellation(
@@ -958,9 +1105,26 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
         const fn_ptr = self.vtable.commit_batch_with_cancellation orelse
             return try self.commitBatch(alloc, tables, sync_level);
-        return try BoundaryAbi.call("commit_batch_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation });
+        return producerOutcome(producer, try BoundaryAbi.call("commit_batch_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitIdentifiedBatch(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        cancellation: db_mod.types.CancellationToken,
+        identity: ShardWriteIdentity,
+    ) !distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
+        if (producer != .ordinary and producer != .unlabelled) return error.IdentifiedBatchUnsupported;
+        const fn_ptr = self.vtable.commit_identified_batch orelse return error.IdentifiedBatchUnsupported;
+        return BoundaryAbi.call("commit_identified_batch", self.boundary_dispatch, fn_ptr, .{
+            self.ptr, alloc, tables, sync_level, cancellation, identity,
+        });
     }
 
     pub fn commitTransactionWithId(
@@ -971,8 +1135,9 @@ pub const TableWriteSource = struct {
         tables: []const distributed_txn.TableCommitRequest,
         sync_level: db_mod.types.SyncLevel,
     ) !?distributed_txn.CommitOutcome {
-        const fn_ptr = self.vtable.commit_transaction_with_id orelse return null;
-        return try BoundaryAbi.call("commit_transaction_with_id", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level });
+        const producer = try self.transactionProducer(tables);
+        const fn_ptr = self.vtable.commit_transaction_with_id orelse return producerOutcome(producer, null);
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_id", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level }));
     }
 
     pub fn commitTransactionWithIdAndCancellation(
@@ -984,9 +1149,25 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?distributed_txn.CommitOutcome {
+        const producer = try self.transactionProducer(tables);
         const fn_ptr = self.vtable.commit_transaction_with_id_with_cancellation orelse
             return try self.commitTransactionWithId(alloc, txn_id, begin_timestamp, tables, sync_level);
-        return try BoundaryAbi.call("commit_transaction_with_id_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level, cancellation });
+        return producerOutcome(producer, try BoundaryAbi.call("commit_transaction_with_id_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level, cancellation }));
+    }
+
+    pub fn commitTransactionAttempt(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        txn_id: db_mod.types.TxnId,
+        begin_timestamp: u64,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        first_attempt: bool,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?distributed_txn.CommitOutcome {
+        if (first_attempt) if (self.vtable.commit_transaction_with_fresh_id) |call|
+            return BoundaryAbi.call("commit_transaction_with_fresh_id", self.boundary_dispatch, call, .{ self.ptr, alloc, txn_id, begin_timestamp, tables, sync_level, cancellation });
+        return self.commitTransactionWithIdAndCancellation(alloc, txn_id, begin_timestamp, tables, sync_level, cancellation);
     }
 
     pub fn acknowledgeTransactionCommit(
@@ -1026,6 +1207,12 @@ pub const TableWriteSource = struct {
         return try BoundaryAbi.call("batch_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req });
     }
 
+    pub fn batchGroupLocalRouted(self: TableWriteSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, route: @import("../metadata/catalog_route_contract.zig").CatalogRouteFence) !?void {
+        if (self.vtable.batch_group_local_routed) |apply| return apply(self.ptr, alloc, group_id, table_name, req, route);
+        if (route.route.execution == .native_local) return error.StorageKernelOwnerUnavailable;
+        return self.batchGroupLocal(alloc, group_id, table_name, req);
+    }
+
     pub fn txnBeginGroupLocal(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
@@ -1050,6 +1237,7 @@ pub const TableWriteSource = struct {
         topology_epoch: u64,
         req: db_mod.types.TransactionIntentRequest,
     ) !?void {
+        if ((req.completion_ordinary_producer or req.completion_legacy_producer) and !self.supports_transaction_producer_phases) return error.ChangefeedCapabilityUnsupported;
         const fn_ptr = self.vtable.txn_prepare_group_local orelse return null;
         return try BoundaryAbi.call("txn_prepare_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, topology_epoch, req });
     }
@@ -1066,8 +1254,13 @@ pub const TableWriteSource = struct {
         participants: []const []const u8,
         context: distributed_txn.PreDecisionContext,
     ) !?void {
-        const fn_ptr = self.vtable.txn_begin_group_local_with_pre_decision_context orelse
+        if (context.external_decision_owner != null and self.vtable.txn_begin_group_local_with_pre_decision_context == null) return error.ExternalTransactionDecisionRequired;
+        if (context.source_producer == .scoped_source) return error.InvalidSourceAdmission;
+        if (context.source_producer != .unlabelled and (!self.supports_transaction_producer_phases or self.vtable.txn_begin_group_local_with_pre_decision_context == null)) return error.ChangefeedCapabilityUnsupported;
+        const fn_ptr = self.vtable.txn_begin_group_local_with_pre_decision_context orelse {
+            if (context.requiresAwareCallback()) return error.UnsupportedOperation;
             return try self.txnBeginGroupLocal(alloc, group_id, table_name, txn_id, begin_timestamp, topology_epoch, retain_terminal, participants);
+        };
         return try BoundaryAbi.call("txn_begin_group_local_with_pre_decision_context", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, begin_timestamp, topology_epoch, retain_terminal, participants, context });
     }
 
@@ -1081,10 +1274,13 @@ pub const TableWriteSource = struct {
         req: db_mod.types.TransactionIntentRequest,
         context: distributed_txn.PreDecisionContext,
     ) !?void {
+        if ((req.completion_ordinary_producer or req.completion_legacy_producer) and !self.supports_transaction_producer_phases) return error.ChangefeedCapabilityUnsupported;
         if (req.range_guards.len != 0 and context.route_fence == null) return error.CatalogRouteFenceRequired;
         if (context.route_fence != null and self.vtable.txn_prepare_group_local_with_pre_decision_context == null) return error.CatalogRouteFenceUnsupported;
-        const fn_ptr = self.vtable.txn_prepare_group_local_with_pre_decision_context orelse
+        const fn_ptr = self.vtable.txn_prepare_group_local_with_pre_decision_context orelse {
+            if (context.requiresAwareCallback()) return error.UnsupportedOperation;
             return try self.txnPrepareGroupLocal(alloc, group_id, table_name, txn_id, topology_epoch, req);
+        };
         return try BoundaryAbi.call("txn_prepare_group_local_with_pre_decision_context", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, topology_epoch, req, context });
     }
 
@@ -1103,6 +1299,15 @@ pub const TableWriteSource = struct {
         return try BoundaryAbi.call("txn_resolve_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, status, commit_version, topology_epoch, sync_level });
     }
 
+    pub fn txnResolveGroupLocalWithRequest(self: TableWriteSource, alloc: std.mem.Allocator, group: u64, table: []const u8, req: distributed_txn.TxnResolveRequest, cancellation: db_mod.types.CancellationToken) !?void {
+        try cancellation.check();
+        if (self.vtable.txn_resolve_group_local_with_request) |callback|
+            return try BoundaryAbi.call("txn_resolve_group_local_with_request", self.boundary_dispatch, callback, .{ self.ptr, alloc, group, table, req, cancellation });
+        if (req.external_decision_owner != null) return error.ExternalTransactionDecisionRequired;
+        if (req.restore_staging_scope != null or req.restore_staging_plan_id != null) return error.InvalidBatchRequest;
+        return self.txnResolveGroupLocalWithCancellation(alloc, group, table, req.txn_id, req.status, req.commit_version, req.topology_epoch, req.sync_level, cancellation);
+    }
+
     pub fn txnResolveGroupLocalWithCancellation(
         self: TableWriteSource,
         alloc: std.mem.Allocator,
@@ -1115,8 +1320,10 @@ pub const TableWriteSource = struct {
         sync_level: db_mod.types.SyncLevel,
         cancellation: db_mod.types.CancellationToken,
     ) !?void {
-        const fn_ptr = self.vtable.txn_resolve_group_local_with_cancellation orelse
+        const fn_ptr = self.vtable.txn_resolve_group_local_with_cancellation orelse {
+            try cancellation.check();
             return try self.txnResolveGroupLocal(alloc, group_id, table_name, txn_id, status, commit_version, topology_epoch, sync_level);
+        };
         return try BoundaryAbi.call("txn_resolve_group_local_with_cancellation", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, txn_id, status, commit_version, topology_epoch, sync_level, cancellation });
     }
 
@@ -1236,7 +1443,7 @@ pub const TableWriteSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         artifact_name: []const u8,
-    ) !?bool {
+    ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const fn_ptr = self.vtable.reprocess_document_artifact orelse return null;
         return try BoundaryAbi.call("reprocess_document_artifact", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, doc_key, artifact_name });
     }
@@ -1248,7 +1455,7 @@ pub const TableWriteSource = struct {
         table_name: []const u8,
         doc_key: []const u8,
         artifact_name: []const u8,
-    ) !?bool {
+    ) !?db_mod.types.DocumentArtifactReprocessAcceptance {
         const fn_ptr = self.vtable.reprocess_document_artifact_group_local orelse return null;
         return try BoundaryAbi.call("reprocess_document_artifact_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, artifact_name });
     }
@@ -1401,6 +1608,15 @@ pub const TableWriteSource = struct {
     ) !?u64 {
         const fn_ptr = self.vtable.apply_document_artifact_child_range_batch_group_local orelse return null;
         return try BoundaryAbi.call("apply_document_artifact_child_range_batch_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, doc_key, artifact_name, child_batch });
+    }
+
+    pub fn publishedRuntimeStatuses(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+    ) !?runtime_status.LocalTableRuntimeStatuses {
+        const fn_ptr = self.vtable.published_runtime_statuses orelse return null;
+        return try BoundaryAbi.call("published_runtime_statuses", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
     }
 
     pub fn localRuntimeStatuses(
@@ -1575,6 +1791,91 @@ fn consumerTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "implementation_tests_only") and test_owner_root.implementation_tests_only) return struct {};
     const Suite = struct {
+        test "compiled table write boundary never discards pre-decision fences in legacy fallback" {
+            const Fake = struct {
+                legacy_calls: usize = 0,
+                aware_calls: usize = 0,
+                expected: distributed_txn.PreDecisionContext = .{},
+                fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_mod.types.BatchRequest) anyerror!?void {
+                    return null;
+                }
+                fn begin(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8) anyerror!?void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.legacy_calls += 1;
+                    return {};
+                }
+                fn prepare(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest) anyerror!?void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.legacy_calls += 1;
+                    return {};
+                }
+                fn beginAware(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: u64, _: bool, _: []const []const u8, context: distributed_txn.PreDecisionContext) anyerror!?void {
+                    return aware(raw, context);
+                }
+                fn prepareAware(raw: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64, _: db_mod.types.TransactionIntentRequest, context: distributed_txn.PreDecisionContext) anyerror!?void {
+                    return aware(raw, context);
+                }
+                fn aware(raw: *anyopaque, context: distributed_txn.PreDecisionContext) anyerror!?void {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.aware_calls += 1;
+                    try std.testing.expectEqualDeep(self.expected, context);
+                    try context.cancellation.check();
+                    return {};
+                }
+                fn fence(_: *const anyopaque) anyerror!void {
+                    return error.DeadlineExceeded;
+                }
+                fn foreignDispatch(contract: *const runtime_native_abi.CallContract, callback: *const anyopaque, args: *const anyopaque, output: ?*anyopaque) callconv(.c) runtime_error_abi.Status {
+                    return TableWriteSource.BoundaryAbi.local_dispatch(contract, callback, args, output);
+                }
+            };
+            var fake: Fake = .{};
+            var canceled = std.atomic.Value(bool).init(false);
+            const io = std.testing.io;
+            const clock = runtime_native_abi.IoBorrow.init(&io);
+            const contexts = [_]distributed_txn.PreDecisionContext{
+                .{ .deadline_ns = 123 },
+                .{ .deadline_io = clock },
+                .{ .cancellation = db_mod.types.CancellationToken.fromAtomic(&canceled) },
+                .{ .cancellation = .{ .ptr = &canceled } },
+                .{ .cancellation = .{ .check_fn = Fake.fence } },
+                .{ .cancellation = .{ .ptr = &canceled, .check_fn = Fake.fence } },
+                .{ .restore_staging_scope = @splat(1) },
+                .{ .restore_staging_plan_id = @splat(2) },
+                .{ .document_revision_scope = .{ .metadata_incarnation = @splat(1), .transaction_id = @splat(2), .principal_digest = @splat(3), .begin_timestamp = 1, .table_id = 2, .shard_id = 3, .range_id = 4 } },
+            };
+            const id = std.mem.zeroes(db_mod.types.TxnId);
+            inline for (.{ TableWriteSource.BoundaryAbi.local_dispatch, Fake.foreignDispatch }) |dispatch| {
+                var source: TableWriteSource = .{ .ptr = &fake, .boundary_dispatch = dispatch, .vtable = &.{ .batch = Fake.batch, .txn_begin_group_local = Fake.begin, .txn_prepare_group_local = Fake.prepare } };
+                const before = fake.legacy_calls;
+                for (contexts) |context| {
+                    try std.testing.expectError(error.UnsupportedOperation, source.txnBeginGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 1, 2, false, &.{}, context));
+                    try std.testing.expectError(error.UnsupportedOperation, source.txnPrepareGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 2, .{}, context));
+                }
+                try std.testing.expectEqual(before, fake.legacy_calls);
+                _ = try source.txnBeginGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 1, 2, false, &.{}, .{});
+                _ = try source.txnPrepareGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 2, .{}, .{});
+                try std.testing.expectEqual(before + 2, fake.legacy_calls);
+                source.vtable = &.{ .batch = Fake.batch, .txn_begin_group_local = Fake.begin, .txn_prepare_group_local = Fake.prepare, .txn_begin_group_local_with_pre_decision_context = Fake.beginAware, .txn_prepare_group_local_with_pre_decision_context = Fake.prepareAware };
+                for (contexts) |context| {
+                    fake.expected = context;
+                    if (context.cancellation.ptr != null and context.cancellation.check_fn != null) {
+                        try std.testing.expectError(error.DeadlineExceeded, source.txnBeginGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 1, 2, false, &.{}, context));
+                        try std.testing.expectError(error.DeadlineExceeded, source.txnPrepareGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 2, .{}, context));
+                    } else {
+                        _ = try source.txnBeginGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 1, 2, false, &.{}, context);
+                        _ = try source.txnPrepareGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 2, .{}, context);
+                    }
+                }
+                canceled.store(true, .release);
+                fake.expected = .{ .cancellation = db_mod.types.CancellationToken.fromAtomic(&canceled) };
+                try std.testing.expectError(error.Canceled, source.txnBeginGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 1, 2, false, &.{}, fake.expected));
+                try std.testing.expectError(error.Canceled, source.txnPrepareGroupLocalWithPreDecisionContext(std.testing.allocator, 7, "docs", id, 2, .{}, fake.expected));
+                canceled.store(false, .release);
+            }
+            try std.testing.expectEqual(@as(usize, (contexts.len + 1) * 4), fake.aware_calls);
+        }
+
         test "compiled table write boundary transports cancellation and committed failure identity" {
             const Fake = struct {
                 calls: usize = 0,

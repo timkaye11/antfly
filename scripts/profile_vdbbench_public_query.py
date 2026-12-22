@@ -39,6 +39,7 @@ PROFILE_FIELDS = (
     "hbc_runtime_txn_ns",
     "hbc_admission_wait_ns",
     "hbc_scan_admission_wait_ns",
+    "hbc_scan_bandwidth_queue_ns",
     "hbc_rerank_admission_wait_ns",
     "hbc_native_leaf_lookup_ns",
     "hbc_subgroup_routing_ns",
@@ -54,11 +55,16 @@ PROFILE_FIELDS = (
     "hbc_rerank_distance_ns",
     "doc_key_resolve_ns",
     "doc_ordinal_lookup_ns",
+    "db_request_ns",
+    "db_access_wait_ns",
+    "request_prepare_ns",
+    "result_finalize_ns",
     "load_projected_document_ns",
     "postprocess_ns",
 )
 
 COUNT_PROFILE_FIELDS = (
+    "projected_document_batches",
     "hbc_admission_estimated_scan_bytes",
     "hbc_admission_selected_scan_bytes",
     "hbc_admission_peak_reserved_bytes",
@@ -73,6 +79,7 @@ COUNT_PROFILE_FIELDS = (
     "hbc_leaf_payload_missing",
     "hbc_native_leaf_scan_hits",
     "hbc_native_leaf_scan_fallbacks",
+    "hbc_fallback_leaf_score_ns",
     "hbc_subgroup_leaves_scored",
     "hbc_subgroup_vectors_skipped",
     "hbc_subgroup_compact_groups_scored",

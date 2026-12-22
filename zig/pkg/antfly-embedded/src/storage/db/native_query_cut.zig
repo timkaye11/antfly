@@ -69,11 +69,63 @@ pub fn finishWithReuseDigest(a: A, io: std.Io, root: []const u8, request: Reques
         if (std.mem.eql(u8, file.path, "query-cut.json") or std.mem.eql(u8, file.path, "query-remote.json")) continue;
         try files.append(pa, file);
     }
-    const bytes = try std.json.Stringify.valueAlloc(pa, Manifest{ .request = request, .namespace = namespace, .sequence = sequence, .files = files.items, .reuse_digest = reuse_digest }, .{});
+    try writeManifest(pa, io, root, .{ .request = request, .namespace = namespace, .sequence = sequence, .files = files.items, .reuse_digest = reuse_digest });
+}
+
+/// The caller supplies an arena and the immutable extents of the checkpoint.
+/// Lite keeps mutable reader registration files beside its sealed image.
+pub fn writeManifest(pa: A, io: std.Io, root: []const u8, manifest: Manifest) !void {
+    const bytes = try std.json.Stringify.valueAlloc(pa, manifest, .{});
     if (bytes.len > backup.max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
     _ = try backup.writeFileDurable(io, try std.fmt.allocPrint(pa, "{s}/query-cut.json", .{root}), bytes);
     try fs_paths.syncDirPortable(io, root);
 }
+/// Extend only an unpublished local warm hint. Call under the parent guard;
+/// foreground bindings are immutable and never pass through this operation.
+pub fn renewWarm(allocator: A, io: std.Io, root: []const u8, previous: Request, request: Request, namespace: Namespace, cancellation: Cancellation) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Expiry is optional hint metadata. Validate its original binding without
+    // requiring that its old deadline still be current.
+    const path = try std.fs.path.join(a, &.{ root, "query-cut.json" });
+    const bytes = try backup.readFileAlloc(a, io, path, backup.max_manifest_bytes);
+    var manifest = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
+    try validateManifestBinding(manifest, previous, namespace);
+    try cancellation.check();
+    manifest.request = request;
+    _ = try backup.writeFileDurable(io, path, try std.json.Stringify.valueAlloc(a, manifest, .{}));
+    try fs_paths.syncDirPortable(io, root);
+}
+
+/// Clone an already sealed local checkpoint under the parent publication
+/// guard. The new manifest binds its own cursor expiry; no live read is reused.
+pub fn clone(allocator: A, io: std.Io, source: []const u8, target: []const u8, previous: Request, request: Request, namespace: Namespace, cancellation: Cancellation) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try validate(a, io, source, previous, namespace, cancellation);
+    const bytes = try backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ source, "query-cut.json" }), backup.max_manifest_bytes);
+    const manifest = try std.json.parseFromSliceLeaky(Manifest, a, bytes, .{});
+    const staging = try std.fmt.allocPrint(a, "{s}.staging", .{target});
+    try std.Io.Dir.cwd().deleteTree(io, staging);
+    try fs_paths.createDirPathPortable(io, staging);
+    errdefer std.Io.Dir.cwd().deleteTree(io, staging) catch {};
+    for (manifest.files) |file| {
+        try cancellation.check();
+        const from = try std.fs.path.join(a, &.{ source, file.path });
+        const to = try std.fs.path.join(a, &.{ staging, file.path });
+        try fs_paths.createDirPathPortable(io, std.fs.path.dirname(to).?);
+        try std.Io.Dir.cwd().hardLink(from, .cwd(), to, io, .{});
+    }
+    const rebound = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = manifest.sequence, .files = manifest.files, .reuse_digest = manifest.reuse_digest }, .{});
+    _ = try backup.writeFileDurable(io, try std.fs.path.join(a, &.{ staging, "query-cut.json" }), rebound);
+    _ = try seal.inventoryAlloc(a, io, staging, cancellation);
+    try fs_paths.syncDirPortable(io, staging);
+    try std.Io.Dir.rename(.cwd(), staging, .cwd(), target, io);
+    try fs_paths.syncDirPortable(io, std.fs.path.dirname(target).?);
+}
+
 pub fn validate(a: A, io: std.Io, root: []const u8, request: Request, namespace: Namespace, cancellation: Cancellation) !void {
     _ = try validateWithSourceProof(a, io, root, request, namespace, cancellation);
 }
@@ -89,7 +141,16 @@ pub fn validateManifestBinding(manifest: Manifest, request: Request, namespace: 
 /// Return the already-fenced owner proof only after validating this cut's
 /// complete physical manifest. Legacy cuts deliberately return null.
 pub fn validateWithSourceProof(a: A, io: std.Io, root: []const u8, request: Request, namespace: Namespace, cancellation: Cancellation) !?[32]u8 {
-    try request.validate(nowMs());
+    return validateRetainedWithSourceProof(a, io, root, request, namespace, request.expires_ms, cancellation);
+}
+
+/// Validate a physical generation that an alias keeps readable until
+/// `retained_until_ms`, possibly past the generation's own expiry. The binding
+/// still names the generation's original request.
+pub fn validateRetainedWithSourceProof(a: A, io: std.Io, root: []const u8, request: Request, namespace: Namespace, retained_until_ms: u64, cancellation: Cancellation) !?[32]u8 {
+    var horizon = request;
+    horizon.expires_ms = @max(request.expires_ms, retained_until_ms);
+    try horizon.validate(nowMs());
     const path = try std.fmt.allocPrint(a, "{s}/query-cut.json", .{root});
     defer a.free(path);
     const bytes = backup.readFileAlloc(a, io, path, backup.max_manifest_bytes) catch |err| switch (err) {
@@ -131,6 +192,9 @@ pub const Guard = struct {
 pub fn readLease(a: A, io: std.Io, db_path: []const u8, id: []const u8, cancellation: Cancellation) !Guard {
     const path = try std.fmt.allocPrint(a, "{s}.query-pins/{s}.lease", .{ db_path, id });
     defer a.free(path);
+    return readLeasePath(io, path, cancellation);
+}
+fn readLeasePath(io: std.Io, path: []const u8, cancellation: Cancellation) !Guard {
     const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
     errdefer file.close(io);
     while (!try file.tryLock(io, .shared)) {
@@ -152,9 +216,17 @@ const ReadLeaseOwner = struct {
 };
 pub fn readLeaseOwned(a: A, io: std.Io, db_path: []const u8, id: []const u8, cancellation: Cancellation) !@import("native_query_cut_contract.zig").ReadLease {
     var guard = try readLease(a, io, db_path, id, cancellation);
+    return ownReadLease(a, &guard);
+}
+/// Shared reader exclusion for a durable generation outside query-cache GC.
+pub fn readLeaseAtPathOwned(a: A, io: std.Io, path: []const u8, cancellation: Cancellation) !@import("native_query_cut_contract.zig").ReadLease {
+    var guard = try readLeasePath(io, path, cancellation);
+    return ownReadLease(a, &guard);
+}
+fn ownReadLease(a: A, guard: *Guard) !@import("native_query_cut_contract.zig").ReadLease {
     errdefer guard.deinit();
     const owner = try a.create(ReadLeaseOwner);
-    owner.* = .{ .allocator = a, .guard = guard };
+    owner.* = .{ .allocator = a, .guard = guard.* };
     return .{ .context = owner, .release = ReadLeaseOwner.release };
 }
 
@@ -243,12 +315,17 @@ pub fn admit(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
     return admitWithDurability(a, io, db_path, id, limits, cancellation, null);
 }
 pub fn admitWithDurability(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !void {
+    _ = try admitAvailable(a, io, db_path, id, limits, cancellation, durability);
+}
+
+/// The publication lock keeps this byte allowance valid until the caller publishes.
+pub fn admitAvailable(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !u64 {
     while (true) {
         try cancellation.check();
-        if (try admitPass(a, io, db_path, id, limits, cancellation, durability)) return;
+        if (try admitPass(a, io, db_path, id, limits, cancellation, durability)) |bytes| return bytes;
     }
 }
-fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !bool {
+fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limits, cancellation: Cancellation, durability: ?Durability) !?u64 {
     const parent = try std.fmt.allocPrint(a, "{s}.query-pins", .{db_path});
     defer a.free(parent);
     var dir = try std.Io.Dir.cwd().openDir(io, parent, .{ .iterate = true });
@@ -313,6 +390,18 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
                 continue;
             }
         }
+        const warm_marker = try std.fs.path.join(a, &.{ root, ".local-warm" });
+        defer a.free(warm_marker);
+        const local_warm = exists: {
+            std.Io.Dir.cwd().access(io, warm_marker, .{}) catch |err| switch (err) {
+                error.FileNotFound => break :exists false,
+                else => return err,
+            };
+            break :exists true;
+        };
+        // One unpublished slot has its own byte budget. It must never consume
+        // a foreground cursor slot or evict a retained reader's local cache.
+        if (local_warm) continue;
         retained += 1;
         if (durability != null and !std.mem.eql(u8, entry.name, id)) {
             try candidates.append(a, .{ .id = entry.name[0..64].*, .expires_ms = parsed.value.request.expires_ms });
@@ -327,7 +416,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
             bytes_retained = std.math.add(u64, bytes_retained, file.size) catch return error.QueryCandidateBudgetExceeded;
         }
     }
-    if (bytes_retained <= limits.max_bytes and retained <= limits.max_cuts and (existing or retained < limits.max_cuts)) return true;
+    if (bytes_retained <= limits.max_bytes and retained <= limits.max_cuts and (existing or retained < limits.max_cuts)) return limits.max_bytes - bytes_retained;
     const proof = durability orelse return error.QueryCandidateBudgetExceeded;
     // Evict only idle local copies with a matching durable generation. A cursor
     // retains its remote authority and can reopen it without materializing files.
@@ -358,7 +447,7 @@ fn admitPass(a: A, io: std.Io, db_path: []const u8, id: []const u8, limits: Limi
         try cancellation.check();
         try std.Io.Dir.cwd().deleteTree(io, root);
         try std.Io.Dir.cwd().deleteFile(io, lease_path);
-        return false; // Recompute shared-extent accounting after deletion.
+        return null; // Recompute shared-extent accounting after deletion.
     }
     return error.QueryCandidateBudgetExceeded;
 }
@@ -464,6 +553,8 @@ test "external lake native cache recomputes shared extent bytes after idle evict
     var calls: usize = 0;
     var guard = try lock(a, io, db_path, .none);
     defer guard.deinit();
+    const next_id: [64]u8 = @splat('d');
+    try std.testing.expectEqual(@as(u64, 4), try admitAvailable(a, io, db_path, &next_id, .{ .max_bytes = 20 }, .none, null));
     try admitWithDurability(a, io, db_path, &ids[2], .{ .max_cuts = 3, .max_bytes = 8 }, .none, .{ .ptr = &calls, .confirm = Proof.confirm });
     // Removing one of two links cannot release their shared extent's budget.
     try std.testing.expectEqual(@as(usize, 2), calls);
@@ -540,4 +631,78 @@ test "time series manifest binds indexes independently of transport deadline" {
     try std.testing.expectError(error.CatalogGenerationChanged, validateManifestBinding(manifest, retry, namespace));
     retry.indexes = &.{ "b", "a" };
     try std.testing.expectError(error.CatalogGenerationChanged, validateManifestBinding(manifest, retry, namespace));
+}
+
+test "external lake native private GC expires idle cuts but preserves active reader leases" {
+    const cut = @This();
+    const fs = fs_paths;
+    const Collector = @import("native_query_cut_gc.zig").Collector;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var directory = try @import("../../common/test_directory.zig").TestDirectory.init("private-expiry");
+    defer directory.cleanup();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const db = directory.path();
+    const namespace = @import("doc_identity_namespace.zig").Namespace{ .table_id = 7, .shard_id = 1, .range_id = 1 };
+    const now = cut.nowMs();
+    const old: cut.Request = .{ .id = &@as([64]u8, @splat('a')), .table_id = 7, .expires_ms = now -| 60_000 };
+    const fresh: cut.Request = .{ .id = &@as([64]u8, @splat('b')), .table_id = 7, .expires_ms = now + 300_000 };
+    for ([_]cut.Request{ old, fresh }) |request| {
+        const root = try cut.pathAlloc(scratch, db, request.id);
+        try fs.createDirPathPortable(io, root);
+        _ = try backup.writeFileDurable(io, try std.fs.path.join(scratch, &.{ root, "payload" }), "retained");
+        try cut.finish(a, io, root, request, namespace, 1, .none);
+    }
+    const old_root = try cut.pathAlloc(scratch, db, old.id);
+    const new_root = try cut.pathAlloc(scratch, db, fresh.id);
+    var lease = try cut.readLease(a, io, db, old.id, .none);
+    var lease_open = true;
+    defer if (lease_open) lease.deinit();
+    var collector: Collector = .{ .a = a };
+    defer collector.deinit(io);
+    for (0..256) |_| {
+        if (try collector.step(io, db, now, 1, .none)) break;
+    }
+    try std.Io.Dir.cwd().access(io, old_root, .{});
+    try std.Io.Dir.cwd().access(io, new_root, .{});
+    lease.deinit();
+    lease_open = false;
+    var complete = false;
+    for (0..256) |_| {
+        if (try collector.step(io, db, now, 1, .none)) {
+            complete = true;
+            break;
+        }
+    }
+    try std.testing.expect(complete);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, old_root, .{}));
+    try std.Io.Dir.cwd().access(io, new_root, .{});
+    const staging = try std.fmt.allocPrint(scratch, "{s}.staging", .{old_root});
+    try fs.createDirPathPortable(io, staging);
+    _ = try backup.writeFileDurable(io, try std.fs.path.join(scratch, &.{ staging, "partial" }), "partial");
+    var retired = false;
+    for (0..256) |_| {
+        _ = try collector.step(io, db, now, 1, .none);
+        if (collector.reaper != null) {
+            retired = true;
+            break;
+        }
+    }
+    try std.testing.expect(retired);
+    collector.deinit(io);
+    const expired_cache = try std.fmt.allocPrint(scratch, "{s}.query-pins/.chunk-cache/1", .{db});
+    try fs.createDirPathPortable(io, expired_cache);
+    _ = try backup.writeFileDurable(io, try std.fs.path.join(scratch, &.{ expired_cache, "extent.json" }), "{}");
+    complete = false;
+    for (0..256) |_| {
+        if (try collector.step(io, db, now, 1, .none)) {
+            complete = true;
+            break;
+        }
+    }
+    try std.testing.expect(complete);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, staging, .{}));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, expired_cache, .{}));
 }

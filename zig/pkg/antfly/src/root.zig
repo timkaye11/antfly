@@ -132,6 +132,8 @@ pub const http_disconnect_vopr = @import("vopr/http_disconnect.zig");
 
 // Raft integration
 pub const raft = @import("raft/mod.zig");
+pub const quepaxa = @import("quepaxa/mod.zig");
+pub const replication = @import("replication/mod.zig");
 pub const raft_vopr = @import("raft/vopr.zig");
 pub const admin = @import("admin/mod.zig");
 pub const extensions = @import("extensions/mod.zig");
@@ -221,7 +223,11 @@ pub const index_manager_vopr = @import("storage/index_manager_vopr.zig");
 pub const db_split_vopr = @import("storage/db_split_vopr.zig");
 
 test {
+    // Explicit discovery for the metadata graph/logical contract gate.
+    _ = @import("system_catalog/graph_preparation.zig");
+    _ = @import("antfly_local_sources").sql_catalog.trigger_preparation;
     _ = @import("system_catalog/server_call.zig");
+    _ = @import("system_catalog/operations.zig");
     _ = @import("vopr/index_maintenance.zig");
     _ = @import("cmd/serverless.zig");
     // Storage shard builds compile this authoritative discovery root and then

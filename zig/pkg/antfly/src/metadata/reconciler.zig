@@ -51,16 +51,22 @@ test "native restore publication waits for every target store capability" {
     };
     var stores = [_]table_manager.StoreRecord{
         .{ .store_id = 101, .node_id = 11, .native_generation_restore_version = table_manager.native_generation_restore_protocol_version },
-        .{ .store_id = 102, .node_id = 12 },
+        .{ .store_id = 102, .node_id = 12, .native_generation_restore_version = 1 },
     };
 
-    var capabilities = try NativeRestoreCapabilityIndex.init(std.testing.allocator, &stores, &.{range}, &placements);
+    // Historical plans continue to work with v1 readers during rolling upgrades.
+    var legacy = try NativeRestoreCapabilityIndex.init(std.testing.allocator, &stores, &.{range}, &placements, &.{});
+    defer legacy.deinit();
+    try std.testing.expect(legacy.rangeTargetsCapable(range));
+    try std.testing.expect(legacy.placementTargetCapable(placements[1]));
+
+    var capabilities = try NativeRestoreCapabilityIndex.init(std.testing.allocator, &stores, &.{range}, &placements, &.{77});
     defer capabilities.deinit();
     try std.testing.expect(!capabilities.rangeTargetsCapable(range));
     try std.testing.expect(!capabilities.placementTargetCapable(placements[1]));
     capabilities.deinit();
     stores[1].native_generation_restore_version = table_manager.native_generation_restore_protocol_version;
-    capabilities = try NativeRestoreCapabilityIndex.init(std.testing.allocator, &stores, &.{range}, &placements);
+    capabilities = try NativeRestoreCapabilityIndex.init(std.testing.allocator, &stores, &.{range}, &placements, &.{77});
     try std.testing.expect(capabilities.rangeTargetsCapable(range));
     try std.testing.expect(capabilities.placementTargetCapable(placements[1]));
 }
@@ -89,6 +95,7 @@ pub const CurrentMetadataState = struct {
     /// Plan-bound hidden initial child groups from the private provisioning
     /// projection. Never upsert these tables/ranges into the public catalog.
     initial_fk_owner_group_ids: []const u64 = &.{},
+    admission_reader_group_ids: []const u64 = &.{},
     stores: []const table_manager.StoreRecord = &.{},
     merged_group_statuses: []const MergedGroupStatus = &.{},
     restore_progresses: []const table_manager.RestoreProgressRecord = &.{},
@@ -295,6 +302,7 @@ pub const Reconciler = struct {
     alloc: std.mem.Allocator,
     config: Config,
     shard_cooldowns: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    completed_split_attempts: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     pub const Config = struct {
         max_shard_size_bytes: u64 = 0,
@@ -309,6 +317,7 @@ pub const Reconciler = struct {
         shard_cooldown_millis: u64 = 60 * std.time.ms_per_s,
         min_shard_merge_age_millis: u64 = 5 * 60 * std.time.ms_per_s,
         median_key_lookup: ?MedianKeyLookup = null,
+        automatic_split_backend: enum { raft, quepaxa } = .raft,
         clock: platform_clock.Clock = platform_clock.Clock.real(),
         /// Cooldowns use elapsed time independently of wall-clock corrections.
         /// Borrow the deployment clock when running on an injected runtime.
@@ -332,6 +341,7 @@ pub const Reconciler = struct {
 
     pub fn deinit(self: *Reconciler) void {
         self.shard_cooldowns.deinit(self.alloc);
+        self.completed_split_attempts.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -432,22 +442,8 @@ pub const Reconciler = struct {
             current.merge_transitions.len == 0;
         const candidate_domains = try self.alloc.alloc(placement_planner.CandidateDomain, placement_candidate_info.len);
         defer self.alloc.free(candidate_domains);
-        for (placement_candidate_info, 0..) |candidate, i| {
-            candidate_domains[i] = .{
-                .node_id = candidate.node_id,
-                .store_id = candidate.store_id,
-                .role = candidate.role,
-                .failure_domain = candidate.failure_domain,
-                .priority = candidate.priority,
-                .status_tag = candidate.status_tag,
-                .available_bytes = candidate.available_bytes,
-                .lease_pressure = candidate.lease_pressure,
-                .read_load = candidate.read_load,
-                .write_load = candidate.write_load,
-                .retain_current = if (force_placement_reallocation) false else candidate.retain_current,
-                .force_reallocate = force_placement_reallocation,
-            };
-        }
+        for (placement_candidate_info, candidate_domains) |candidate, *domain|
+            domain.* = candidate.placementDomain(force_placement_reallocation);
         const protected_placement_groups = try allocUnconvergedPlacementGroups(
             self.alloc,
             current,
@@ -475,6 +471,7 @@ pub const Reconciler = struct {
             current.stores,
             desired_ranges,
             desired_placements,
+            current.admission_reader_group_ids,
         );
         defer native_restore_capabilities.deinit();
         var membership_index = try MembershipTransitionIndex.init(self.alloc, current, desired_placements, &evidence);
@@ -1000,7 +997,8 @@ pub const Reconciler = struct {
         const per_table_limit = @max(self.config.auto_range_transition_per_table_limit, 1);
         const cluster_limit = @max(self.config.auto_range_transition_cluster_limit, 1);
         var remaining_cluster_budget = cluster_limit;
-        const active_cluster = activeRangeTransitionCount(current);
+        const retain_completed_splits = self.config.automatic_split_backend == .quepaxa;
+        const active_cluster = activeRangeTransitionCount(current, retain_completed_splits);
         if (active_cluster >= remaining_cluster_budget) {
             remaining_cluster_budget = 0;
         } else {
@@ -1020,6 +1018,7 @@ pub const Reconciler = struct {
             self.alloc,
             current,
             sorted_ranges,
+            retain_completed_splits,
         );
         defer planning_index.deinit();
 
@@ -1037,6 +1036,7 @@ pub const Reconciler = struct {
         var planning_conclusive = true;
 
         for (current.tables) |table| {
+            if (table.sql_persistence != null) continue;
             if (remaining_cluster_budget == 0) break;
 
             var table_budget = per_table_limit;
@@ -1050,7 +1050,9 @@ pub const Reconciler = struct {
                 continue;
             };
 
-            if (planned_shards > min_shards_per_table and table_budget > 0 and remaining_cluster_budget > 0) {
+            if (self.config.automatic_split_backend == .raft and
+                planned_shards > min_shards_per_table and table_budget > 0 and remaining_cluster_budget > 0)
+            {
                 var i: usize = 0;
                 while (i + 1 < table_ranges.len and table_budget > 0 and remaining_cluster_budget > 0) : (i += 1) {
                     const left = table_ranges[i];
@@ -1150,7 +1152,11 @@ pub const Reconciler = struct {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 };
-                if (!evidence.hasFullHealthyPlacement(range.group_id, status)) {
+                const placement_ready = switch (self.config.automatic_split_backend) {
+                    .raft => evidence.hasFullHealthyPlacement(range.group_id, status),
+                    .quepaxa => evidence.hasFreshQuePaxaPlacement(range.group_id, self.config, now_realtime_ms),
+                };
+                if (!placement_ready) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1164,7 +1170,11 @@ pub const Reconciler = struct {
                     planning_conclusive = false;
                     continue;
                 }
-                if (!groupStatusReadyForAutomaticPlanning(status)) {
+                const status_ready = switch (self.config.automatic_split_backend) {
+                    .raft => groupStatusReadyForAutomaticPlanning(status),
+                    .quepaxa => groupStatusStableForAutomaticPlanning(status),
+                };
+                if (!status_ready) {
                     if (require_conclusive_scan) planning_conclusive = false;
                     continue;
                 }
@@ -1282,6 +1292,16 @@ pub const Reconciler = struct {
         const cooldown_end_ms = now_ms + self.cooldownDurationMillis();
 
         for (current.split_transitions) |record| {
+            if (self.config.automatic_split_backend == .quepaxa) {
+                if (!splitTerminal(record)) continue;
+                const entry = try self.completed_split_attempts.getOrPut(self.alloc, record.source_group_id);
+                if (!entry.found_existing) entry.value_ptr.* = 0;
+                if (record.attempt_epoch <= entry.value_ptr.*) continue;
+                try self.shard_cooldowns.put(self.alloc, record.source_group_id, cooldown_end_ms);
+                try self.shard_cooldowns.put(self.alloc, record.destination_group_id, cooldown_end_ms);
+                entry.value_ptr.* = record.attempt_epoch;
+                continue;
+            }
             const observation = findSplitObservation(current.split_observations, record.transition_id) orelse continue;
             switch (observation.status.phase) {
                 .finalized, .rolled_back => {
@@ -1447,11 +1467,12 @@ fn rangeCarriesNativeRestoreIdentity(range: table_manager.RangeRecord) bool {
 
 const NativeRestoreCapabilityIndex = struct {
     alloc: std.mem.Allocator,
-    capable_store_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    capable_node_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    capable_store_ids: std.AutoHashMapUnmanaged(u64, u16) = .empty,
+    capable_node_ids: std.AutoHashMapUnmanaged(u64, u16) = .empty,
     groups: std.AutoHashMapUnmanaged(u64, GroupTargets) = .empty,
 
     const GroupTargets = struct {
+        required_version: u16 = 1,
         count: usize = 0,
         all_capable: bool = true,
     };
@@ -1461,18 +1482,23 @@ const NativeRestoreCapabilityIndex = struct {
         stores: []const table_manager.StoreRecord,
         ranges: []const table_manager.RangeRecord,
         placements: []const raft_reconciler.PlacementIntent,
+        admission_groups: []const u64,
     ) !NativeRestoreCapabilityIndex {
         var index = NativeRestoreCapabilityIndex{ .alloc = alloc };
         errdefer index.deinit();
         for (stores) |store| {
-            if (store.native_generation_restore_version <
-                table_manager.native_generation_restore_protocol_version) continue;
-            try index.capable_store_ids.put(alloc, store.store_id, {});
-            try index.capable_node_ids.put(alloc, store.node_id, {});
+            try index.capable_store_ids.put(alloc, store.store_id, store.native_generation_restore_version);
+            const previous = index.capable_node_ids.get(store.node_id) orelse 0;
+            try index.capable_node_ids.put(alloc, store.node_id, @max(previous, store.native_generation_restore_version));
         }
         for (ranges) |range| {
             if (rangeCarriesNativeRestoreIdentity(range))
                 try index.groups.put(alloc, range.group_id, .{});
+        }
+        for (admission_groups) |group_id| {
+            const group = try index.groups.getOrPut(alloc, group_id);
+            if (!group.found_existing) group.value_ptr.* = .{};
+            group.value_ptr.required_version = table_manager.native_generation_restore_protocol_version;
         }
         for (placements) |intent| {
             const targets = index.groups.getPtr(intent.record.group_id) orelse continue;
@@ -1490,8 +1516,9 @@ const NativeRestoreCapabilityIndex = struct {
     }
 
     fn targetCapable(self: *const NativeRestoreCapabilityIndex, intent: raft_reconciler.PlacementIntent) bool {
-        if (intent.store_id != 0) return self.capable_store_ids.contains(intent.store_id);
-        return self.capable_node_ids.contains(intent.record.local_node_id);
+        const required = (self.groups.get(intent.record.group_id) orelse return true).required_version;
+        if (intent.store_id != 0) return (self.capable_store_ids.get(intent.store_id) orelse 0) >= required;
+        return (self.capable_node_ids.get(intent.record.local_node_id) orelse 0) >= required;
     }
 
     fn placementTargetCapable(self: *const NativeRestoreCapabilityIndex, intent: raft_reconciler.PlacementIntent) bool {
@@ -1500,8 +1527,7 @@ const NativeRestoreCapabilityIndex = struct {
     }
 
     fn rangeTargetsCapable(self: *const NativeRestoreCapabilityIndex, range: table_manager.RangeRecord) bool {
-        if (!rangeCarriesNativeRestoreIdentity(range)) return true;
-        const targets = self.groups.get(range.group_id) orelse return false;
+        const targets = self.groups.get(range.group_id) orelse return !rangeCarriesNativeRestoreIdentity(range);
         // Never publish a native identity before an explicit owner generation
         // exists and every owner can consume it.
         return targets.count != 0 and targets.all_capable;
@@ -1701,6 +1727,7 @@ const StoreEvidenceIndex = struct {
 
     const PlacementTopology = struct {
         member_count: usize = 0,
+        quepaxa_nodes: [3]u64 = @splat(0),
         voter_count: usize = 0,
         voter_set_fingerprint: table_manager.VoterSetFingerprint = @as([table_manager.voter_set_fingerprint_len]u8, @splat(0)),
         initialized: bool = false,
@@ -1764,6 +1791,12 @@ const StoreEvidenceIndex = struct {
             );
             if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (topology.member_count < topology.quepaxa_nodes.len and
+                intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
+                intent.store_id != 0 and intent.record.metadata_version != 0 and intent.learner_node_ids.len == 0)
+            {
+                topology.quepaxa_nodes[topology.member_count] = intent.record.local_node_id;
+            }
             topology.member_count += 1;
             if (member.found_existing) topology.ambiguous = true;
             const voter_count = table_manager.normalizedVoterCount(
@@ -1878,6 +1911,30 @@ const StoreEvidenceIndex = struct {
                 &status.voter_set_fingerprint,
                 &topology.voter_set_fingerprint,
             );
+    }
+
+    fn hasFreshQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64) bool {
+        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const nodes = topology.quepaxa_nodes;
+        if (topology.ambiguous or topology.member_count != nodes.len or topology.voter_count != nodes.len)
+            return false;
+        const fingerprint = table_manager.voterSetFingerprint(&nodes, null);
+        if (!std.mem.eql(u8, &fingerprint, &topology.voter_set_fingerprint)) return false;
+        for (nodes) |node_id| {
+            if (node_id == 0) return false;
+            const intent = self.placementForMember(group_id, node_id) orelse return false;
+            const store = self.storeForIntent(intent) orelse return false;
+            if (!healthyStore(store.*) or store.drain_requested) return false;
+            const report = self.statusForStore(group_id, store.store_id) orelse return false;
+            if (report.relocation_generation != intent.relocation_generation or report.local_leader or
+                report.raft_term != 0 or !report.local_voter or !report.voter_set_known or
+                report.voter_count != nodes.len or !std.mem.eql(u8, &report.voter_set_fingerprint, &fingerprint) or
+                !observationFresh(config, report.updated_at_millis, now_ms))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     /// A forced scan may only consume its level-trigger after every placed
@@ -2645,8 +2702,16 @@ fn automaticMergeIntentStillValid(manager: *table_manager.TableManager, intent: 
     return rangesAdjacent(donor, receiver);
 }
 
-fn activeRangeTransitionCount(current: CurrentMetadataState) u32 {
-    const total = current.split_transitions.len +| current.merge_transitions.len;
+fn splitTerminal(record: transition_state.SplitTransitionRecord) bool {
+    return record.phase == .finalized or record.phase == .rolled_back;
+}
+
+fn activeRangeTransitionCount(current: CurrentMetadataState, retain_completed_splits: bool) u32 {
+    var total = current.merge_transitions.len;
+    for (current.split_transitions) |record| {
+        if (retain_completed_splits and splitTerminal(record)) continue;
+        total +|= 1;
+    }
     return std.math.cast(u32, total) orelse std.math.maxInt(u32);
 }
 
@@ -2668,6 +2733,7 @@ const AutomaticPlanningIndex = struct {
         alloc: std.mem.Allocator,
         current: CurrentMetadataState,
         sorted_ranges: []const table_manager.RangeRecord,
+        retain_completed_splits: bool,
     ) !AutomaticPlanningIndex {
         var self: AutomaticPlanningIndex = .{
             .alloc = alloc,
@@ -2701,6 +2767,12 @@ const AutomaticPlanningIndex = struct {
         }
 
         for (current.split_transitions) |record| {
+            if (retain_completed_splits and splitTerminal(record)) {
+                // QuePaxa retains terminal records and the destination's
+                // genesis reservation even after the work slot is free.
+                try self.occupied_group_ids.put(alloc, record.destination_group_id, {});
+                continue;
+            }
             try self.markExistingTransition(
                 record.source_group_id,
                 record.destination_group_id,
@@ -3340,11 +3412,15 @@ fn groupStatusFresh(
     status: MergedGroupStatus,
     now_ms: u64,
 ) bool {
-    if (status.updated_at_millis == 0) return false;
-    if (now_ms < status.updated_at_millis) {
-        return status.updated_at_millis - now_ms <= config.stats_clock_skew_millis;
+    return observationFresh(config, status.updated_at_millis, now_ms);
+}
+
+fn observationFresh(config: Reconciler.Config, updated_at_millis: u64, now_ms: u64) bool {
+    if (updated_at_millis == 0) return false;
+    if (now_ms < updated_at_millis) {
+        return updated_at_millis - now_ms <= config.stats_clock_skew_millis;
     }
-    return now_ms - status.updated_at_millis <= config.stats_stale_after_millis;
+    return now_ms - updated_at_millis <= config.stats_stale_after_millis;
 }
 
 test "metadata reconciler bounds future-skewed group status freshness" {
@@ -3374,7 +3450,11 @@ fn groupStatusReadyForAutomaticPlanning(status: MergedGroupStatus) bool {
         status.readiness_from_leader and
         status.voter_count_known and
         status.voter_set_known and
-        !status.joint_consensus and
+        groupStatusStableForAutomaticPlanning(status);
+}
+
+fn groupStatusStableForAutomaticPlanning(status: MergedGroupStatus) bool {
+    return !status.joint_consensus and
         !status.transition_pending and
         !status.replay_required and
         !status.replay_caught_up and
@@ -3995,6 +4075,7 @@ fn rangeRecordsEqual(a: table_manager.RangeRecord, b: table_manager.RangeRecord)
         std.mem.eql(u8, a.restore_artifact_sha256, b.restore_artifact_sha256) and
         a.restore_native_manifest_size_bytes == b.restore_native_manifest_size_bytes and
         std.mem.eql(u8, a.restore_native_manifest_sha256, b.restore_native_manifest_sha256) and
+        std.mem.eql(u8, &a.restore_admission_fingerprint, &b.restore_admission_fingerprint) and
         std.mem.eql(
             u8,
             &a.completed_restore_fingerprint,
@@ -6912,6 +6993,84 @@ test "metadata reconciler plans an automatic split from fresh group status" {
     try std.testing.expectEqual(@as(u64, 4001), plan.split_admissions[0].record.source_group_id);
     try std.testing.expect(plan.split_admissions[0].record.destination_group_id != 0);
     try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+}
+
+test "metadata reconciler requires fresh matching QuePaxa voters for automatic splits" {
+    const a = std.testing.allocator;
+    const tables = [_]table_manager.TableRecord{.{ .table_id = 40, .name = "docs" }};
+    const ranges = [_]table_manager.RangeRecord{.{ .group_id = 4001, .table_id = 40, .start_key = "doc:a", .end_key = "doc:z" }};
+    const nodes = [_]u64{ 1, 2, 3 };
+    const now_ms = platform_clock.Clock.real().nowRealtimeMs();
+    var placements: [nodes.len]raft_reconciler.PlacementIntent = undefined;
+    var reports: [nodes.len]table_manager.GroupStatusReport = undefined;
+    var voters: [nodes.len]table_manager.StoreRecord = undefined;
+    for (nodes, &placements, &reports, &voters, 0..) |node, *intent, *report, *store, index| {
+        intent.* = .{
+            .record = .{ .group_id = 4001, .replica_id = node, .local_node_id = node, .bootstrap_mode = .quepaxa_genesis, .metadata_version = 1 },
+            .store_id = node,
+            .peer_node_ids = &nodes,
+        };
+        report.* = .{
+            .group_id = 4001,
+            .doc_count = 200,
+            .disk_bytes = 200,
+            .disk_bytes_known = true,
+            .empty = false,
+            .updated_at_millis = now_ms,
+            .local_voter = true,
+            .voter_count = nodes.len,
+            .voter_set_known = true,
+            .voter_set_fingerprint = table_manager.voterSetFingerprint(&nodes, null),
+        };
+        store.* = .{ .store_id = node, .node_id = node, .role = "data", .health_class = "healthy", .live = true, .group_statuses = reports[index..][0..1] };
+    }
+
+    const original_report = reports[0];
+    var lookup = TestMedianKeyLookup{ .median_key = "doc:m" };
+    const Case = enum { stale, wrong_roster, original, replacement, unversioned };
+    for ([_]Case{ .stale, .wrong_roster, .original, .replacement, .unversioned }) |case| {
+        reports[0] = original_report;
+        for (&placements, 0..) |*intent, index| {
+            intent.record.metadata_version = switch (case) {
+                // Placement versions are per node and can differ within a roster.
+                .replacement => 2 + @as(u64, @intCast(index)),
+                .unversioned => if (index == 0) 0 else 1,
+                else => 1,
+            };
+        }
+        switch (case) {
+            .stale => reports[0].updated_at_millis = now_ms -| 120_000,
+            .wrong_roster => reports[0].voter_set_fingerprint = table_manager.voterSetFingerprint(&.{ 1, 2, 4 }, null),
+            .original, .replacement, .unversioned => {},
+        }
+        var manager = table_manager.TableManager.init(a);
+        defer manager.deinit();
+        try manager.upsertTable(tables[0]);
+        try manager.upsertRange(ranges[0]);
+        var reconciler = Reconciler.initWithConfig(a, .{
+            .max_shard_size_bytes = 100,
+            .median_key_lookup = lookup.iface(),
+            .automatic_split_backend = .quepaxa,
+        });
+        defer reconciler.deinit();
+        var plan = try reconciler.computePlan(&manager, &.{}, &.{}, .{
+            .tables = &tables,
+            .ranges = &ranges,
+            .placement_intents = &placements,
+            .stores = &voters,
+            .split_transitions = &.{.{
+                .transition_id = 90,
+                .attempt_epoch = 1,
+                .source_group_id = 9001,
+                .destination_group_id = 9002,
+                .phase = .finalized,
+            }},
+        });
+        defer plan.deinit(a);
+        const expected = case == .original or case == .replacement;
+        try std.testing.expectEqual(@as(usize, if (expected) 1 else 0), plan.split_admissions.len);
+        if (expected) try std.testing.expectEqualStrings("doc:m", plan.split_admissions[0].record.split_key.?);
+    }
 }
 
 test "metadata reconciler automatic split planning cleans up every allocation failure" {

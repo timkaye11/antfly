@@ -55,15 +55,13 @@ const antfly_tests_build = @import("pkg/antfly/build/tests.zig");
 const inference_runtime_build = @import("pkg/inference/build/runtime.zig");
 const platform_build = @import("antfly_platform");
 
-const LmdbBackend = antfly_storage_build.LmdbBackend;
-const makeLmdbBuildOptions = antfly_storage_build.makeLmdbBuildOptions;
-const makeLmdbEngineModule = antfly_storage_build.makeLmdbEngineModule;
 const makeRootBuildOptions = antfly_storage_build.makeRootBuildOptions;
 const selectTestFilters = antfly_tests_build.selectTestFilters;
 
 pub fn build(b: *std.Build) void {
     if (b.option(bool, "grep-only", "Compose only the standalone native grep CLI") orelse false) {
-        @import("pkg/antfly-grep/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
+        defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
+        @import("pkg/grepaf/build.zig").add(b, b.standardTargetOptions(.{}), b.standardOptimizeOption(.{}));
         return;
     }
     if (b.option(bool, "embedded-only", "Compose only the Apache embedded products") orelse false) {
@@ -125,8 +123,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     @import("antfly_video").support.addTests(b, b.path("lib/video"), target, optimize);
     const vopr_mod = shared.vopr_mod;
     const strip = shared.strip;
-    const lmdb_backend = shared.lmdb_backend;
-    const lmdb_evented_async_io = shared.lmdb_evented_async_io;
     const with_tla = shared.with_tla;
     const link_libc = shared.link_libc;
     const sanitize_thread = shared.sanitize_thread;
@@ -137,7 +133,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.modules.put(b.allocator, "antfly-inference", shared.inference_graph.inference_mod) catch @panic("OOM");
     const platform_test_step = shared.platform_test_step;
     const standalone_runtime_build_options = shared.standalone_runtime_build_options;
-    const lmdb_engine_mod = shared.lmdb_engine_mod;
     const raft_engine_mod = shared.raft_engine_mod;
     const json_mod = shared.json_mod;
     const httpx_mod = shared.httpx_mod;
@@ -160,7 +155,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     const usermgr_mod = shared.usermgr_mod;
     const fst_mod = shared.fst_mod;
     const regex_mod = shared.regex_mod;
-    @import("pkg/antfly-grep/build.zig").addConfigured(b, target, optimize, @import("pkg/antfly-grep/build.zig").releaseVersion(b), strip);
+    @import("pkg/grepaf/build.zig").addConfigured(b, target, optimize, @import("pkg/grepaf/build.zig").releaseVersion(b), strip);
     const jsonschema_mod = shared.jsonschema_mod;
     const toon_mod = shared.toon_mod;
     const mcp_mod = shared.mcp_mod;
@@ -199,11 +194,9 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("apple-bridge-loader-test", "Test Apple bridge OS gating, ABI, concurrency, and relocated CLI/Lite layouts").dependOn(&loader_tests.step);
 
     production_antfly_imports = @import("build_support/antfly/dependencies.zig").finalizeMediaClients(b, production_antfly_imports);
-    @import("pkg/antfly/build/lake_execution_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod, lmdb_engine_mod);
-    @import("pkg/antfly/build/read_session_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod, lmdb_engine_mod);
+    @import("pkg/antfly/build/lake_execution_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod);
+    @import("pkg/antfly/build/read_session_tests.zig").add(b, target, optimize, antfly_imports, vopr_mod);
 
-    // The public package has the same storage boundary as the linked server:
-    // LMDB is retained only by explicitly configured test/benchmark modules.
     const antfly_mod = b.addModule("antfly-zig", .{
         .root_source_file = b.path("pkg/antfly/src/root.zig"),
         .target = target,
@@ -223,7 +216,6 @@ pub fn create(b: *std.Build) ?Artifacts {
     const embedded = antfly_embedded_build.addEmbedded(b, .{
         .version = shared.antfly_version,
         .server_integration_tests = true,
-        .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
         .optimize = optimize,
         .strip = strip,
@@ -251,16 +243,17 @@ pub fn create(b: *std.Build) ?Artifacts {
     const run_capi_tests = embedded.run_capi_tests;
 
     const lib_regex_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = regex_mod,
     });
     const run_lib_regex_tests = b.addRunArtifact(lib_regex_tests);
     const lib_regex_test_step = b.step("lib-regex-test", "Run standalone lib/regex tests");
     lib_regex_test_step.dependOn(&run_lib_regex_tests.step);
-    const capture_regex_tests = b.addTest(.{ .root_module = regex_mod.import_table.get("antfly_capture_regex").? });
+    const capture_regex_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = regex_mod.import_table.get("antfly_capture_regex").? });
     const run_capture_regex_tests = b.addRunArtifact(capture_regex_tests);
     lib_regex_test_step.dependOn(&run_capture_regex_tests.step);
 
-    const sql_regex_tests = b.addTest(.{ .root_module = @import("lib/sql_regex/build.zig").createModule(b, target, optimize, b.path("lib/sql_regex")) });
+    const sql_regex_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = @import("lib/sql_regex/build.zig").createModule(b, target, optimize, b.path("lib/sql_regex")) });
     const run_sql_regex_tests = b.addRunArtifact(sql_regex_tests);
     b.step("sql-regex-test", "Run native PostgreSQL-compatible regex ownership and span contracts").dependOn(&run_sql_regex_tests.step);
     b.step("sql-regex-check", "Compile PostgreSQL ARE backend contracts for the selected target").dependOn(&sql_regex_tests.step);
@@ -277,7 +270,20 @@ pub fn create(b: *std.Build) ?Artifacts {
     const run_numeric_tests = @import("build_support/antfly/test_support.zig").addFilteredTestRunArtifact(b, numeric_tests);
     b.step("sql-numeric-test", "Run isolated exact NUMERIC arithmetic row and key contracts").dependOn(&run_numeric_tests.step);
 
+    const temporal_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/temporal_test_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+        .filters = selectTestFilters(b, &.{}),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const run_temporal_tests = @import("build_support/antfly/test_support.zig").addFilteredTestRunArtifact(b, temporal_tests);
+    b.step("sql-temporal-test", "Verify native typed temporal domains and PostgreSQL binary precision").dependOn(&run_temporal_tests.step);
+
     const exact_float_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = b.createModule(.{
             .root_source_file = b.path("pkg/antfly-embedded/src/common/json_float_decimal.zig"),
             .target = target,
@@ -289,6 +295,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .dependOn(&run_exact_float_tests.step);
 
     const lib_scraping_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = scraping_mod,
     });
     const run_lib_scraping_tests = b.addRunArtifact(lib_scraping_tests);
@@ -296,6 +303,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_scraping_test_step.dependOn(&run_lib_scraping_tests.step);
 
     const lib_jsonschema_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = jsonschema_mod,
     });
     const run_lib_jsonschema_tests = b.addRunArtifact(lib_jsonschema_tests);
@@ -303,18 +311,20 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_jsonschema_test_step.dependOn(&run_lib_jsonschema_tests.step);
 
     const lib_json_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = json_mod,
     });
     const run_lib_json_tests = b.addRunArtifact(lib_json_tests);
     const lib_json_test_step = b.step("lib-json-test", "Run standalone lib/json tests");
     lib_json_test_step.dependOn(&run_lib_json_tests.step);
 
-    const lib_ml_tests = b.addTest(.{ .root_module = inference_ml_mod });
+    const lib_ml_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = inference_ml_mod });
     const run_lib_ml_tests = b.addRunArtifact(lib_ml_tests);
     const lib_ml_test_step = b.step("lib-ml-test", "Run standalone lib/ml graph and optimizer tests");
     lib_ml_test_step.dependOn(&run_lib_ml_tests.step);
 
     const lib_ml_tabular_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = ml_tabular_mod,
     });
     const run_lib_ml_tabular_tests = b.addRunArtifact(lib_ml_tabular_tests);
@@ -342,6 +352,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     fuzz_tabular_loader_step.dependOn(&run_fuzz_tabular_loader.step);
 
     const lib_toon_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = toon_mod,
     });
     const run_lib_toon_tests = b.addRunArtifact(lib_toon_tests);
@@ -349,6 +360,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_toon_test_step.dependOn(&run_lib_toon_tests.step);
 
     const lib_mcp_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = mcp_mod,
     });
     const run_lib_mcp_tests = b.addRunArtifact(lib_mcp_tests);
@@ -356,6 +368,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_mcp_test_step.dependOn(&run_lib_mcp_tests.step);
 
     const lib_a2a_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = a2a_mod,
     });
     const run_lib_a2a_tests = b.addRunArtifact(lib_a2a_tests);
@@ -363,6 +376,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_a2a_test_step.dependOn(&run_lib_a2a_tests.step);
 
     const lib_matcher_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = matcher_mod,
     });
     const run_lib_matcher_tests = b.addRunArtifact(lib_matcher_tests);
@@ -370,6 +384,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_matcher_test_step.dependOn(&run_lib_matcher_tests.step);
 
     const lib_resolver_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = resolver_mod,
     });
     const run_lib_resolver_tests = b.addRunArtifact(lib_resolver_tests);
@@ -399,6 +414,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     });
     httpx_json_test_mod.addImport("antfly-json", json_mod);
     const httpx_json_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_json_test_mod,
     });
     const run_httpx_json_tests = b.addRunArtifact(httpx_json_tests);
@@ -406,6 +422,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_httpx_json_test_step.dependOn(&run_httpx_json_tests.step);
 
     const httpx_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_mod,
         .filters = selectTestFilters(b, &.{}),
     });
@@ -414,6 +431,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_httpx_test_step.dependOn(&run_httpx_tests.step);
 
     const httpx_client_lifecycle_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = b.createModule(.{
             .root_source_file = b.path("lib/httpx/src/client_test_root.zig"),
             .target = target,
@@ -427,6 +445,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     // The complete HTTP library artifact already owns these lifecycle tests.
 
     const objectstore_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = objectstore_mod,
         .filters = selectTestFilters(b, &.{}),
     });
@@ -435,6 +454,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_objectstore_test_step.dependOn(&run_objectstore_tests.step);
 
     const httpx_transport_regression_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = httpx_mod,
         .filters = &.{
             "H2 response serialization strips connection-specific headers",
@@ -443,14 +463,14 @@ pub fn create(b: *std.Build) ?Artifacts {
     });
     const run_httpx_transport_regression_tests = b.addRunArtifact(httpx_transport_regression_tests);
 
-    const group_source_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/group_sources.zig"), .target = target, .optimize = optimize }) });
+    const group_source_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/group_sources_test_root.zig"), .target = target, .optimize = optimize }) });
     group_source_tests.root_module.addImport("antfly-json", json_mod);
     const run_group_source_tests = b.addRunArtifact(group_source_tests);
     b.step("group-sources-test", "Run durable grouped-source membership and fencing tests").dependOn(&run_group_source_tests.step);
     const structured_test_module = b.createModule(.{ .root_source_file = b.path("lib/structured/root.zig"), .target = target, .optimize = optimize });
     var structured_imports = b.modules.get("antfly_structured").?.import_table.iterator();
     while (structured_imports.next()) |entry| structured_test_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
-    const structured_tests = b.addTest(.{ .root_module = structured_test_module });
+    const structured_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = structured_test_module });
     const run_structured_tests = b.addRunArtifact(structured_tests);
     b.step("lib-structured-test", "Run constrained output, evidence and generated extraction tests").dependOn(&run_structured_tests.step);
     const decisions_test_module = b.createModule(.{ .root_source_file = b.path("lib/decisions/root.zig"), .target = target, .optimize = optimize });
@@ -470,10 +490,15 @@ pub fn create(b: *std.Build) ?Artifacts {
     const cloudflare_test_module = b.createModule(.{ .root_source_file = b.path("lib/cloudflare/root.zig"), .target = target, .optimize = optimize });
     var cloudflare_imports = b.modules.get("antfly_cloudflare").?.import_table.iterator();
     while (cloudflare_imports.next()) |entry| cloudflare_test_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
-    const cloudflare_tests = b.addTest(.{ .root_module = cloudflare_test_module });
+    const cloudflare_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = cloudflare_test_module });
     b.step("lib-cloudflare-test", "Run Cloudflare wire and response validation tests").dependOn(&b.addRunArtifact(cloudflare_tests).step);
 
+    const chat_context_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{ .root_source_file = b.path("lib/chat_context/root.zig"), .target = target, .optimize = optimize }) });
+    const run_chat_context_tests = b.addRunArtifact(chat_context_tests);
+    b.step("lib-chat-context-test", "Run provider-neutral context planning and transactional preparation tests").dependOn(&run_chat_context_tests.step);
+
     const lib_generating_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = generating_mod,
     });
     const run_lib_generating_tests = b.addRunArtifact(lib_generating_tests);
@@ -485,6 +510,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_generating_test_step.dependOn(&run_lib_generating_tests.step);
 
     const lib_embeddings_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = embeddings_mod,
     });
     const run_lib_embeddings_tests = b.addRunArtifact(lib_embeddings_tests);
@@ -492,6 +518,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_embeddings_test_step.dependOn(&run_lib_embeddings_tests.step);
 
     const lib_hash_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = hash_mod,
         .filters = buildArguments(b) orelse &.{},
     });
@@ -499,7 +526,12 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_hash_test_step = b.step("lib-hash-test", "Run standalone lib/hash tests");
     lib_hash_test_step.dependOn(&run_lib_hash_tests.step);
 
+    const lib_compress_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = antfly_imports.compress });
+    const run_lib_compress_tests = b.addRunArtifact(lib_compress_tests);
+    b.step("lib-compress-test", "Run bounded native compression and differential decoder tests").dependOn(&run_lib_compress_tests.step);
+
     const lib_vectorindex_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = vectorindex_mod,
         .filters = buildArguments(b) orelse &.{},
     });
@@ -507,9 +539,40 @@ pub fn create(b: *std.Build) ?Artifacts {
     const lib_vectorindex_test_step = b.step("lib-vectorindex-test", "Run standalone lib/vectorindex tests");
     lib_vectorindex_test_step.dependOn(&run_lib_vectorindex_tests.step);
 
+    const shared_tile_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("lib/tile/src/tests.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("lib-tile-test", "Run shared portable Tile operation tests").dependOn(&b.addRunArtifact(shared_tile_tests).step);
+    const leann_storage_mod = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/leann_store.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    leann_storage_mod.addImport("antfly_vector", vector_mod);
+    leann_storage_mod.addImport("antfly_vectorindex", vectorindex_mod);
+    leann_storage_mod.addImport("antfly_hash", hash_mod);
+    leann_storage_mod.addImport("antfly_runtime_fs", antfly_imports.runtime_fs);
+    const leann_storage_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = leann_storage_mod });
+    b.step("leann-storage-test", "Run local and replicated LEANN storage tests")
+        .dependOn(&b.addRunArtifact(leann_storage_tests).step);
+
+    const leann_bench_mod = b.createModule(.{
+        .root_source_file = b.path("lib/vectorindex/src/leann_bench.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    leann_bench_mod.addImport("antfly_vector", vector_mod);
+    leann_bench_mod.addImport("antfly_hash", hash_mod);
+    const leann_bench = b.addExecutable(.{ .name = "leann_bench", .root_module = leann_bench_mod });
+    b.step("leann-bench", "Build the LEANN search and churn benchmark")
+        .dependOn(&b.addInstallArtifact(leann_bench, .{}).step);
+
     const vector_kernel_mod = b.createModule(.{ .root_source_file = b.path("lib/vector/src/quantizer.zig"), .target = target, .optimize = optimize });
     vector_kernel_mod.addImport("protobuf", protobuf_mod);
-    const vector_kernel_tests = b.addTest(.{ .root_module = vector_kernel_mod, .filters = buildArguments(b) orelse &.{} });
+    vector_kernel_mod.addImport("antfly_tile", shared.tile_mod);
+    const vector_kernel_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = vector_kernel_mod, .filters = buildArguments(b) orelse &.{} });
     const run_vector_kernel_tests = b.addRunArtifact(vector_kernel_tests);
     b.step("lib-vector-kernel-test", "Run standalone quantizer kernel tests (no external recall fixtures)").dependOn(&run_vector_kernel_tests.step);
 
@@ -535,6 +598,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     vector_projection_bounds_mod.addImport("antfly_vector", vector_mod);
     vector_projection_bounds_mod.addImport("antfly_vector_index", vectorindex_mod);
     vector_projection_bounds_mod.addImport("antfly_platform", platform_mod);
+    vector_projection_bounds_mod.addImport("antfly_hash", hash_mod);
     const vector_projection_bounds_bench = b.addExecutable(.{
         .name = "vector_projection_bounds_bench",
         .root_module = vector_projection_bounds_mod,
@@ -543,6 +607,7 @@ pub fn create(b: *std.Build) ?Artifacts {
         .dependOn(&b.addInstallArtifact(vector_projection_bounds_bench, .{}).step);
 
     const vector_cancellation_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = vector_mod,
         .filters = &.{"RaBitQuantizer checks cancellation inside distance scans"},
     });
@@ -551,6 +616,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     vector_cancellation_test_step.dependOn(&run_vector_cancellation_tests.step);
 
     const lib_chunking_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = chunking_mod,
     });
     const run_lib_chunking_tests = b.addRunArtifact(lib_chunking_tests);
@@ -558,6 +624,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_chunking_test_step.dependOn(&run_lib_chunking_tests.step);
 
     const lib_readers_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = readers_mod,
     });
     const run_lib_readers_tests = b.addRunArtifact(lib_readers_tests);
@@ -566,6 +633,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("lib-readers-check", "Compile reader tests without executing them").dependOn(&lib_readers_tests.step);
 
     const lib_extracting_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = extracting_mod,
     });
     const run_lib_extracting_tests = b.addRunArtifact(lib_extracting_tests);
@@ -605,9 +673,11 @@ pub fn create(b: *std.Build) ?Artifacts {
         .pdf_standard_fonts_mod = pdf_standard_fonts_mod,
         .font_mod = font_mod,
         .platform_mod = platform_mod,
+        .filters = buildArguments(b) orelse &.{},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const run_lib_pdf_tests = pdf_tests.run_lib_pdf_tests;
-    const documents_tests = b.addTest(.{ .root_module = inference_runtime_build.sourceDocumentsModule(b, b.modules.get("antfly_documents").?, shared.pdf_mod) });
+    const documents_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = inference_runtime_build.sourceDocumentsModule(b, b.modules.get("antfly_documents").?, shared.pdf_mod) });
     const run_documents_tests = b.addRunArtifact(documents_tests);
     b.step("lib-documents-test", "Run checked OOXML, DrawingML, slide and layout tests without inference").dependOn(&run_documents_tests.step);
     const pdf_integration = antfly_tests_build.createPdfIntegration(b, .{
@@ -634,6 +704,19 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("lib-image-bench", "Build and install lib-image-bench").dependOn(&b.addInstallArtifact(image_benchmark, .{}).step);
     const webp_bench = image_build.addWebpBenchmark(b, b.path("lib/image"), target);
     b.step("lib-image-webp-bench", "Build the bounded WebP decode batch benchmark").dependOn(&b.addInstallArtifact(webp_bench, .{}).step);
+
+    // libwebp is an optional qualification dependency of this executable only.
+    const codec_module = b.createModule(.{
+        .root_source_file = b.path("lib/image/src/ocr_encode_bench.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    });
+    codec_module.addImport("antfly_image", image_build.createModule(b, b.path("lib/image"), target, .fast, hash_bench_mod));
+    codec_module.addCSourceFile(.{ .file = b.path("lib/image/src/ocr_webp_bench.c") });
+    codec_module.linkSystemLibrary("webp", .{ .use_pkg_config = .force });
+    const codec_bench = b.addExecutable(.{ .name = "ocr-encode-bench", .root_module = codec_module });
+    b.step("ocr-encode-bench", "Compare raster encoders for OCR transport (requires libwebp)").dependOn(&b.addInstallArtifact(codec_bench, .{}).step);
 
     const pdf_bench_optimize = b.option(std.lang.Optimize, "pdf-optimize", "Optimization for the isolated PDF executable") orelse .fast;
     const pdf_bench_hash = if (pdf_bench_optimize == .fast) hash_bench_mod else if (pdf_bench_optimize == optimize) hash_mod else b.createModule(.{
@@ -682,12 +765,13 @@ pub fn create(b: *std.Build) ?Artifacts {
     b.step("image-jpeg-seed-corpora-e2e", "Build the lib/image upstream JPEG seed-corpora e2e runner").dependOn(&b.addInstallArtifact(image_conformance.jpeg_seed_corpora, .{}).step);
     b.step("image-jpeg2000-fuzz", "Build the JPEG 2000 fuzz runner").dependOn(&b.addInstallArtifact(image_conformance.jpeg2000_fuzz, .{}).step);
 
-    const lib_google_tests = b.addTest(.{ .root_module = google_mod });
+    const lib_google_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = google_mod });
     const run_lib_google_tests = addFilteredTestRunArtifact(b, lib_google_tests);
     const lib_google_test_step = b.step("lib-google-test", "Run Google credential cache and transport tests");
     lib_google_test_step.dependOn(&run_lib_google_tests.step);
 
     const lib_reranking_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = reranking_mod,
     });
     const run_lib_reranking_tests = b.addRunArtifact(lib_reranking_tests);
@@ -695,6 +779,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_reranking_test_step.dependOn(&run_lib_reranking_tests.step);
 
     const lib_casbin_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = casbin_mod,
     });
     const run_lib_casbin_tests = b.addRunArtifact(lib_casbin_tests);
@@ -702,6 +787,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_casbin_test_step.dependOn(&run_lib_casbin_tests.step);
 
     const raft_library_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = raft_engine_mod,
         .filters = selectTestFilters(b, &.{}),
     });
@@ -709,13 +795,15 @@ pub fn create(b: *std.Build) ?Artifacts {
     const raft_library_test_step = b.step("lib-raft-test", "Run standalone raft library tests");
     raft_library_test_step.dependOn(&run_raft_library_tests.step);
 
+    const quepaxa_mod = antfly_imports.quepaxa;
     const owner_tests = antfly_tests_build.addTests(b, .{
+        .quepaxa = quepaxa_mod,
+        .native_inference = embedded.native_inference,
+        .strip = strip,
+        .inference_enable_cuda = inference_enable_cuda,
         .apple_bridge = if (install_apple_bridge) |install| install.source else null,
-        .lmdb_engine = lmdb_engine_mod,
         .vopr = vopr_mod,
         .optimize = optimize,
-        .lmdb_backend = lmdb_backend,
-        .lmdb_evented_async_io = lmdb_evented_async_io,
         .standalone_runtime_build_options = standalone_runtime_build_options,
         .openapi_root_check = openapi_root_check,
         .usermgr_mod = usermgr_mod,
@@ -736,30 +824,45 @@ pub fn create(b: *std.Build) ?Artifacts {
     });
     const antfly_test_mod = owner_tests.antfly_test_mod;
     const model_chunk_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{ "model aware media", "model chunk artifact", "chunked dense", "ordered artifact inventory chunk vector callback" },
     });
     const model_chunk_step = b.step("antfly-media-chunking-test", "Qualify typed chunk provider ownership, artifact recipes and incomplete coverage");
     model_chunk_step.dependOn(&b.addRunArtifact(model_chunk_tests).step);
-    const output_recipe_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("lib/chunker/src/outputs.zig"), .target = target, .optimize = optimize }) });
+    const output_recipe_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{ .root_source_file = b.path("lib/chunker/src/outputs.zig"), .target = target, .optimize = optimize }) });
     model_chunk_step.dependOn(&b.addRunArtifact(output_recipe_tests).step);
     const chunk_capability_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("antfly_inference_remote_capabilities").?,
         .filters = &.{"model aware media remote capability"},
     });
     const remote_capability_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("antfly_inference_remote_capabilities").?,
     });
     b.step("antfly-remote-capabilities-test", "Verify remote capability discovery, caching and execution lease revocation")
         .dependOn(&b.addRunArtifact(remote_capability_tests).step);
     model_chunk_step.dependOn(&b.addRunArtifact(chunk_capability_tests).step);
     const chunk_error_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("storage_engine_errors").?,
     });
     const chunk_error_run = b.addRunArtifact(chunk_error_tests);
     model_chunk_step.dependOn(&chunk_error_run.step);
     const error_identity_step = b.step("runtime-error-identities-test", "Validate native error names and model-aware chunk failure transport");
     error_identity_step.dependOn(&chunk_error_run.step);
+    const storage_status_run = b.addRunArtifact(b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = production_antfly_imports.storage_boundary.failure,
+    }));
+    error_identity_step.dependOn(&storage_status_run.step);
+    const storage_identity_run = b.addRunArtifact(b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = production_antfly_imports.storage_boundary.identity,
+    }));
+    error_identity_step.dependOn(&storage_identity_run.step);
+    model_chunk_step.dependOn(&storage_status_run.step);
     const error_provider = b.addLibrary(.{ .name = "chunk-error-test-provider", .root_module = b.createModule(.{
         .root_source_file = b.path("lib/runtime/src/runtime_chunk_error_roundtrip_test.zig"),
         .target = target,
@@ -785,12 +888,12 @@ pub fn create(b: *std.Build) ?Artifacts {
     const graph_reply_consumer = b.createModule(.{ .root_source_file = b.path("lib/runtime/src/runtime_graph_reply_roundtrip_test.zig"), .target = target, .optimize = optimize, .link_libc = link_libc });
     graph_reply_consumer.addImport("cypher", antfly_test_mod.import_table.get("cypher").?);
     graph_reply_consumer.linkLibrary(graph_reply_provider);
-    const graph_reply_test = b.addRunArtifact(b.addTest(.{ .root_module = graph_reply_consumer, .filters = &.{"typed graph callback preserves"} }));
+    const graph_reply_test = b.addRunArtifact(b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = graph_reply_consumer, .filters = &.{"typed graph callback preserves"} }));
     b.step("cypher-callback-abi-test", "Verify typed graph callbacks across independent native runtimes").dependOn(&graph_reply_test.step);
     error_identity_step.dependOn(&graph_reply_test.step);
     error_identity_step.dependOn(&error_roundtrip.step);
     model_chunk_step.dependOn(&error_roundtrip.step);
-    const error_status_run = b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
+    const error_status_run = b.addRunArtifact(b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("lib/runtime/src/runtime_error_abi.zig"),
         .target = target,
         .optimize = optimize,
@@ -798,6 +901,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     }) }));
     error_identity_step.dependOn(&error_status_run.step);
     const provider_failure_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod.import_table.get("antfly_inference_provider_failure").?,
     });
     error_identity_step.dependOn(&b.addRunArtifact(provider_failure_tests).step);
@@ -809,9 +913,12 @@ pub fn create(b: *std.Build) ?Artifacts {
     const run_lib_ha_compat_tests = owner_tests.run_lib_ha_compat_tests;
     const antfly_test_step = owner_tests.antfly_test_step;
     const unit_test_step = owner_tests.unit_test_step;
+    unit_test_step.dependOn(&@import("build_support/focused_tests.zig").addDagTests(b, target, optimize).step);
+    @import("build_support/focused_tests.zig").addDagBench(b, target, optimize);
     unit_test_step.dependOn(&run_documents_tests.step);
     unit_test_step.dependOn(&b.addRunArtifact(openapi_docs_test).step);
     unit_test_step.dependOn(&run_sql_tests.step);
+    unit_test_step.dependOn(&run_temporal_tests.step);
     unit_test_step.dependOn(&run_exact_float_tests.step);
     unit_test_step.dependOn(&run_capture_regex_tests.step);
     unit_test_step.dependOn(&run_sql_regex_tests.step);
@@ -837,12 +944,14 @@ pub fn create(b: *std.Build) ?Artifacts {
     lib_test_step.dependOn(&run_raft_library_tests.step);
     lib_test_step.dependOn(&run_lib_jsonschema_tests.step);
     lib_test_step.dependOn(&run_lib_generating_tests.step);
+    lib_test_step.dependOn(&run_chat_context_tests.step);
     lib_test_step.dependOn(&run_structured_tests.step);
     lib_test_step.dependOn(&run_group_source_tests.step);
     lib_test_step.dependOn(&run_decisions_unit_tests.step);
     lib_test_step.dependOn(&run_lib_embeddings_tests.step);
     lib_test_step.dependOn(&run_lib_vectorindex_tests.step);
     lib_test_step.dependOn(&run_lib_hash_tests.step);
+    lib_test_step.dependOn(&run_lib_compress_tests.step);
     lib_test_step.dependOn(&run_lib_resolver_tests.step);
     lib_test_step.dependOn(&run_vector_cancellation_tests.step);
     lib_test_step.dependOn(&run_lib_chunking_tests.step);
@@ -873,6 +982,7 @@ pub fn create(b: *std.Build) ?Artifacts {
     soak_test_step.dependOn(owner_tests.vopr_soak_test_step);
     soak_test_step.dependOn(owner_tests.storage_workload_soak_step);
     const lib_transcribing_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = transcribing_mod,
     });
     const run_lib_transcribing_tests = b.addRunArtifact(lib_transcribing_tests);
@@ -956,12 +1066,10 @@ pub fn create(b: *std.Build) ?Artifacts {
     tokenizer_bench_step.dependOn(&b.addInstallArtifact(tokenizer_bench, .{}).step);
 
     const benchmarks = antfly_benches_build.addBenchmarks(b, .{
+        .quepaxa = quepaxa_mod,
         .vopr = vopr_mod,
-        .lmdb_engine = lmdb_engine_mod,
         .api_bench_standalone = api_bench_standalone,
         .optimize = optimize,
-        .lmdb_backend = lmdb_backend,
-        .lmdb_evented_async_io = lmdb_evented_async_io,
         .with_tla = with_tla,
         .antfly_imports = antfly_imports,
         .antfly_mod = antfly_mod,
@@ -1023,7 +1131,77 @@ pub fn create(b: *std.Build) ?Artifacts {
         standalone_initial_fk_tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
     const run_standalone_initial_fk_tests = antfly_tests_build.addFilteredTestRunArtifact(b, standalone_initial_fk_tests);
     b.step("antfly-standalone-initial-fk-test", "Run linked native standalone initial-FK owner publication tests").dependOn(&run_standalone_initial_fk_tests.step);
-    const graph_transfer_tests = b.addTest(.{ .filters = &.{ "online graph transfer", "ordered artifact inventory graph mutation", "physical artifact catalog view", "source artifact batch", "source artifact descriptors", "ordered artifact inventory source layout cache" }, .root_module = b.createModule(.{
+    const sql_connection_admission_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly/src/api/sql/session/connection_admission.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("antfly-sql-connection-admission-test", "Verify bounded per-connection execution and safe lease reuse").dependOn(&b.addRunArtifact(sql_connection_admission_tests).step);
+    const pessimistic_lock_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/pessimistic_lock/contract.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("antfly-pessimistic-lock-contract-test", "Verify PostgreSQL lock modes, reentrance and savepoint-owned grants").dependOn(&b.addRunArtifact(pessimistic_lock_tests).step);
+    const pessimistic_authority_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/pessimistic_lock_authority_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("antfly-pessimistic-lock-authority-test", "Verify native command namespaces and lock authority contracts").dependOn(&b.addRunArtifact(pessimistic_authority_tests).step);
+    const pessimistic_ledger_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/storage/pessimistic_lock/ledger.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    b.step("antfly-pessimistic-lock-ledger-test", "Verify exact lock effects, atomic ownership and bounded receipts").dependOn(&b.addRunArtifact(pessimistic_ledger_tests).step);
+
+    const retained_graph_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph "}, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    production_antfly_imports.configureStorage(b, retained_graph_tests.root_module, true);
+    production_antfly_imports.storage_boundary.configureSources(retained_graph_tests.root_module, false, false);
+    b.step("antfly-retained-graph-test", "Verify immutable graph cuts retain backing stores across index retirement").dependOn(&b.addRunArtifact(retained_graph_tests).step);
+
+    const retained_graph_db_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{"retained graph statement cut"}, .root_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/retained_graph_db_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    production_antfly_imports.configureStorage(b, retained_graph_db_tests.root_module, true);
+    production_antfly_imports.storage_boundary.configureSources(retained_graph_db_tests.root_module, false, false);
+    b.step("antfly-retained-graph-db-test", "Verify primary and graph snapshots share one completed replay cut").dependOn(&b.addRunArtifact(retained_graph_db_tests).step);
+
+    const native_fk_generation_tests = b.addTest(.{
+        .filters = &.{ "SQL relation lifetime native missing BEGIN retention snapshots", "SQL relation lifetime native completed ordinary close history", "row-policy coupled schema", "storage.db snapshot mutation move releases its sole reader before capture", "db native checked atomic intent commits rows and unique effects once without participant records", "db native checked atomic providers", "db SQL relation lifetime FK receipt positions", "SQL relation lifetime applied FK receipt", "db owner reopen pins old child schema", "db native FK generation receipts survive restart", "db native lost-image target", "db native schema-only snapshot target", "db native unpublished empty image replacement", "native empty origins", "native empty attempt marker", "native lost-image", "db native never acknowledged", "db native source retirement", "SQL relation lifetime abandoned private group", "UNLOGGED schema only", "UNLOGGED portable logical manifest" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("pkg/antfly-embedded/src/native_fk_generation_test_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    production_antfly_imports.configureStorage(b, native_fk_generation_tests.root_module, true);
+    production_antfly_imports.storage_boundary.configureSources(native_fk_generation_tests.root_module, false, false);
+    @import("build_support/antfly/test_support.zig").addTestCheckStep(b, native_fk_generation_tests, "antfly-native-fk-generation-check", "Type-check the owning native generation tests without emitting their binary");
+    const native_fk_generation_run = b.addRunArtifact(native_fk_generation_tests);
+    native_fk_generation_run.addArg("--require-no-skips");
+    b.step("antfly-native-fk-generation-test", "Verify native FK control and schema receipts commit atomically and survive replay/restart").dependOn(&native_fk_generation_run.step);
+
+    const native_graph_contract = b.addTest(.{
+        .filters = &.{ "db graph transaction effects", "db graph schema NONE", "prepared graph", "graph intent reader fence", "graph preparation native absence", "graph preparation schema NONE", "shared mutation coalescing", "SQL trigger frame uses stable logical identity", "trigger absence layout accepts opaque unsigned identity" },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        .root_module = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/graph_transaction_test_root.zig"), .target = target, .optimize = optimize }),
+    });
+    production_antfly_imports.configureStorage(b, native_graph_contract.root_module, true);
+    production_antfly_imports.storage_boundary.configureSources(native_graph_contract.root_module, false, false);
+    const native_graph_contract_run = b.addRunArtifact(native_graph_contract);
+    native_graph_contract_run.addArg("--require-no-skips");
+    b.step("antfly-native-graph-transaction-test", "Qualify real graph intent vote atomic commit abort and cold replay").dependOn(&native_graph_contract_run.step);
+
+    const graph_transfer_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .filters = &.{ "online graph transfer", "ordered artifact inventory graph mutation", "physical artifact catalog view", "source artifact batch", "source artifact descriptors", "ordered artifact inventory source layout cache" }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly/src/graph_transfer_test.zig"),
         .target = target,
         .optimize = optimize,
@@ -1068,7 +1246,9 @@ pub fn create(b: *std.Build) ?Artifacts {
             tests.root_module.linkLibrary(runtime_library_artifacts[@backingInt(@as(@import("pkg/antfly/build/runtime.zig").RuntimeLibraryUnit, unit))].?);
     }
 
-    const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, lmdb_engine_mod, runtime_library_artifacts);
+    const storage_owner_runs = @import("pkg/antfly/build/storage_owner_tests.zig").add(b, target, optimize, production_antfly_imports, vopr_mod, runtime_library_artifacts);
+    const storage_failure_identity_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = production_antfly_imports.storage_boundary.identity });
+    storage_owner_runs.runs[0].step.dependOn(&b.addRunArtifact(storage_failure_identity_tests).step);
     b.step("antfly-storage-owner-test", "Run real compiled storage owner ABI regressions").dependOn(&storage_owner_runs.runs[0].step);
     b.step("antfly-storage-owner-source-test", "Run compiled owner source and callback regressions").dependOn(&storage_owner_runs.runs[1].step);
     owner_tests.storage_test_step.dependOn(&b.top_level_steps.get("local-query-contract-test").?.step);
@@ -1097,7 +1277,6 @@ pub fn create(b: *std.Build) ?Artifacts {
         .optimize = optimize,
     });
     antfly_imports.configure(b, maintenance_process_mod, link_libc);
-    @import("build_support/embedded/storage.zig").configureLmdb(b, maintenance_process_mod, lmdb_engine_mod, true);
     maintenance_process_mod.addImport("vopr", vopr_mod);
     maintenance_process_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     maintenance_process_mod.addImport("antfly_platform", platform_mod);
@@ -1130,18 +1309,36 @@ pub fn create(b: *std.Build) ?Artifacts {
         6 * 1024 * 1024 * 1024,
     );
 
-    const install_antfly = b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name });
-    if (install_apple_bridge) |install| install_antfly.step.dependOn(&install.step);
+    const install_antfly: *std.Build.Step = if (target.result.os.tag == .macos and optimize == .debug and target.result.cpu.arch == b.graph.host.result.cpu.arch) native_debug: {
+        // The large Debug server exceeds Zig's Mach-O relocation range. Use
+        // the same native final linker as checked owners and storage probes.
+        const native = @import("build_support/embedded/shared_library.zig");
+        // Provider archives own these C/ObjC implementations. A relocatable
+        // entry must import only their declarations: bundling them again
+        // corrupts selector references during the final Mach-O link.
+        @import("build_support/embedded/source_owner.zig").finalizeExecutableLinks(b, antfly_main);
+        const entry_module = native.nativeExecutableEntryModule(b, antfly_main.root_module);
+        const object = b.addObject(.{ .name = "antfly-debug-entry", .root_module = entry_module, .use_llvm = true });
+        object.entry = .enabled;
+        object.bundle_compiler_rt = false;
+        object.bundle_ubsan_rt = false;
+        const image = native.nativeExecutableLink(b, object, "antfly");
+        // Lite CLI commands open storage on the main thread. Match the 32 MiB
+        // Debug stack used by embedded runtime-open workers for dense indexes.
+        image.link.addArgs(&.{ "-stack_size", "0x2000000" });
+        native.addNativeExecutableLinks(b, image, object, antfly_main.root_module);
+        break :native_debug &b.addInstallFileWithDir(image.binary, .bin, antfly_bin_name).step;
+    } else &b.addInstallArtifact(antfly_main, .{ .dest_sub_path = antfly_bin_name }).step;
+    if (install_apple_bridge) |install| install_antfly.dependOn(&install.step);
     const install_antfarm_assets = b.addInstallDirectory(.{
         .source_dir = b.path("pkg/antfly/antfarm"),
         .install_dir = .prefix,
         .install_subdir = "share/antfly/antfarm",
     });
-    b.getInstallStep().dependOn(&install_antfly.step);
+    b.getInstallStep().dependOn(install_antfly);
     b.getInstallStep().dependOn(&install_antfarm_assets.step);
     const antfly_step = b.step("antfly", "Build and install the top-level Antfly CLI");
-    antfly_step.dependOn(&install_antfly.step);
-    if (install_apple_bridge) |install| antfly_step.dependOn(&install.step);
+    antfly_step.dependOn(install_antfly);
     antfly_step.dependOn(&install_antfarm_assets.step);
     const cli_licenses = @import("lib/product_licenses/build.zig").installApache(b, b.path(".."), "antfly", "share/licenses/antfly");
     antfly_step.dependOn(cli_licenses);
@@ -1272,12 +1469,15 @@ pub fn create(b: *std.Build) ?Artifacts {
         &b.top_level_steps.get("inference-test").?.step,
         &b.top_level_steps.get("inference-finetune-test").?.step,
     });
-    const unit_gate = b.step("unit-test", "Run and audit all four unit ownership gates");
-    for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory" }) |name|
+    const unit_gate = b.step("unit-test", "Run unit ownership gates and mandatory SQL extension contracts");
+    // Keep the exact audited extension owners in this same build DAG. Cache
+    // release below must see their shared compiler/linker/runtime consumers.
+    for ([_][]const u8{ "lib-test", "antfly-unit-test", "inference-test", "inference-finetune-test", "unit-test-inventory", "antfly-api-sql-extension-originals-test", "antfly-metadata-sql-extension-test", "sql-package-callable-test" }) |name|
         unit_gate.dependOn(&b.top_level_steps.get(name).?.step);
     if (strip) @import("pkg/antfly/build/runtime.zig").stripBuildGraph(b);
     @import("pkg/antfly/build/linked_tests.zig").finalizeNativeLinks(b);
     @import("build_support/antfly/test_cache_lifetime.zig").add(b, unit_gate);
+    @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     return .{ .runtime = runtime, .inference = inference_graph, .wasm = wasm.artifact, .inference_steps = inference_steps };
 }
 

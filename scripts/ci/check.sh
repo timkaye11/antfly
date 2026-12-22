@@ -57,11 +57,12 @@ check_typescript() {
 
 check_memory() {
   section "Checking native memory"
-  (cd "$repo_root/zig" && zig build memory-test --cache-dir .zig-cache)
+  (cd "$repo_root/zig" && zig build memory-test "-Dstrip=${ANTFLY_CI_ZIG_STRIP:-false}" --cache-dir .zig-cache)
 }
 
 check_sources() {
-  python3 "$repo_root/scripts/ci/check_source_native.py"
+  # Native source integration consumes the shared E2E executable in
+  # source-sdk-native. Keep this lane limited to portable Go checks.
   section "Checking portable source ingestion"
   (
     cd "$repo_root/go/pkg/sources"

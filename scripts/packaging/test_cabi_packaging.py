@@ -128,6 +128,7 @@ class CAbiPackagingTests(unittest.TestCase):
             REPO_ROOT / ".github" / "workflows" / "antfly-artifact-build.yml"
         ).read_text()
         job = workflow_job(workflow, "test-macos-homebrew")
+        self.assertIn("needs.release-plan.outputs.publish_homebrew == 'true'", job)
         self.assertIn("runs-on: macos-15", job)
         self.assertIn("scripts/packaging/test_homebrew_install.sh", job)
         self.assertIn(
@@ -149,6 +150,7 @@ class CAbiPackagingTests(unittest.TestCase):
         self.assertIn("nix-build '<nixpkgs>' -A " + '"$ZIG_NIX_ATTRIBUTE"', bootstrap)
         self.assertIn('echo "$zig_path/bin" >> "$GITHUB_PATH"', bootstrap)
         self.assertIn("grep -q 'dynamically linked'", bootstrap)
+        self.assertRegex(bootstrap, r"apt-get install[^\n]*\bgcc\b[^\n]*\blibc6-dev\b")
 
     def test_linux_abi_release_contract_stays_consistent(self) -> None:
         installer = (REPO_ROOT / "scripts" / "install.sh").read_text()
@@ -290,13 +292,22 @@ class CAbiPackagingTests(unittest.TestCase):
         )
         self.assertIn("permissions:\n  contents: read", artifact_build_workflow)
         self.assertNotIn("contents: write", artifact_build_workflow)
-        # Only archive builders need keyless, read-only dependency-mirror access.
-        before_archives, archives = artifact_build_workflow.split(
-            "\n  build-zig-runtime-archives:\n", 1
-        )
-        archives, after_archives = archives.split("\n  test-macos-homebrew:\n", 1)
-        self.assertNotIn("id-token: write", before_archives + after_archives)
-        self.assertEqual(archives.count("id-token: write"), 1)
+        # OIDC is job-scoped: archive builders read the dependency mirror;
+        # package jobs exchange immutable build outputs through the CI bucket.
+        # Registry/release publication remains in the protected publisher.
+        oidc_jobs = {
+            "build-zig-runtime-archives": "uses: ./release-controller/.github/actions/prepare-zig-dependencies",
+            "package-cli-artifacts": "uses: ./.github/workflows/cli-package.yml",
+            "package-embedded-zig-source": "uses: ./.github/actions/upload-ci-artifact",
+        }
+        remaining = artifact_build_workflow
+        for name, purpose in oidc_jobs.items():
+            job = workflow_job(artifact_build_workflow, name)
+            self.assertEqual(job.count("id-token: write"), 1, name)
+            self.assertIn("contents: read", job, name)
+            self.assertIn(purpose, job, name)
+            remaining = remaining.replace(job, "")
+        self.assertNotIn("id-token: write", remaining)
         self.assertNotIn("environment:", artifact_build_workflow)
         self.assertNotIn("publish_objectstorage.py", artifact_build_workflow)
         self.assertNotIn("workflow_dispatch:", release_workflow)
@@ -344,7 +355,15 @@ class CAbiPackagingTests(unittest.TestCase):
         self.assertIn("sha256sum --check --status", github_cli_action)
         self.assertIn('case "$RUNNER_ARCH" in', github_cli_action)
         self.assertIn("--content-addressed-prefix", release_workflow)
-        self.assertEqual(release_workflow.count("--exact-prefix"), 2)
+        for name, expected in (
+            ("prepare-release-promotion", 2),
+            ("promote-channel-aliases", 1),
+        ):
+            # Initial upload, sealed-object recovery and alias promotion each
+            # require the complete asset set; recovery adds no weaker path.
+            self.assertEqual(
+                workflow_job(release_workflow, name).count("--exact-prefix"), expected
+            )
         self.assertIn("--signer-workflow", release_workflow)
         self.assertIn("prepare_pypi_promotion.py", release_workflow)
         self.assertNotIn("--replace-assets", release_workflow)
@@ -356,7 +375,12 @@ class CAbiPackagingTests(unittest.TestCase):
         self.assertNotIn("release:\n", container_workflow)
         self.assertIn("workflow_call:", container_workflow)
         self.assertIn("workflow_run|repository_dispatch", container_workflow)
-        self.assertIn("antfly-release-runtime-archives", container_workflow)
+        restore_runtime = container_workflow.split(
+            "uses: ./.github/actions/restore-release-scope", 1
+        )[1].split("      - name:", 1)[0]
+        self.assertIn("scope: runtime", restore_runtime)
+        self.assertIn("ledger-sha256: ${{ inputs.ledger_sha256 }}", restore_runtime)
+        self.assertIn("commit: ${{ inputs.source_commit }}", restore_runtime)
         self.assertIn("consumer-matrix container", container_workflow)
         self.assertIn("registryctl.py container-digest", container_workflow)
         self.assertIn("registryctl.py container-lookup", container_workflow)
@@ -376,9 +400,7 @@ class CAbiPackagingTests(unittest.TestCase):
         self.assertNotIn(
             'crane digest "$destination" 2>/dev/null || true', container_workflow
         )
-        self.assertIn(
-            "ref: ${{ inputs.promotion_controller_commit }}", container_workflow
-        )
+        self.assertIn("ref: ${{ github.sha }}", container_workflow)
         self.assertNotIn("ref: ${{ inputs.source_commit }}", container_workflow)
         self.assertIn("release-build-${{ github.run_id }}", container_workflow)
         self.assertNotIn("Commit stable container aliases last", container_workflow)
@@ -477,7 +499,9 @@ class CAbiPackagingTests(unittest.TestCase):
         )
 
         channels = channel_policy["channels"]
-        self.assertEqual(set(channels), {"stable", "next", "nightly"})
+        self.assertEqual(
+            set(channels), {"stable", "next", "nightly", "v0-3", "v0-3-next"}
+        )
         self.assertEqual(channels["stable"]["npm_tag"], "latest")
         self.assertTrue(channels["stable"]["publish_npm"])
         self.assertEqual(channels["next"]["container_alias"], "next")

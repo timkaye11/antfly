@@ -124,6 +124,12 @@ pub const Stats = struct {
     unreferenced_payload_bytes_at_collection: u64 = 0,
     checkpoint_bytes_read: u64 = 0,
     checkpoint_bytes_written: u64 = 0,
+    sharing_rows: u64 = 0,
+    sharing_matches: u64 = 0,
+    sharing_directory_bytes: u64 = 0,
+    sharing_peak_scratch_bytes: u64 = 0,
+    sharing_bind_ns: u64 = 0,
+    sharing_pressure_events: u64 = 0,
 };
 
 pub const magic = "AFVREF01";
@@ -234,6 +240,22 @@ pub const Reference = struct {
     }
 
     /// Validate the exact artifact identity without allocating its envelope.
+    /// Try both encodings of unsourced inputs without inferring authorship.
+    /// A different origin, key or payload must fall back to the actual row.
+    pub fn matchesUnsourced(key: []const u8, digest: Digest, vector: []const f32) bool {
+        if (vector.len == 0 or vector.len > (std.math.maxInt(u32) - 4) / 4) return false;
+        for ([_]bool{ true, false }) |authored| {
+            const candidate: Reference = .{
+                .header = codec.denseHeaderBytes(null, authored, false, @intCast(4 + 4 * vector.len)),
+                .dims = @intCast(vector.len),
+                .digest = digest,
+            };
+            candidate.validateVector(key, vector) catch continue;
+            return true;
+        }
+        return false;
+    }
+
     pub fn validateVector(self: Reference, key: []const u8, vector: []const f32) !void {
         if (vector.len != self.dims) return error.VectorReferenceIdentityMismatch;
         var hasher = @import("antfly_hash").Sha256.init(.{});
@@ -317,6 +339,7 @@ pub const Store = struct {
         retain: *const fn (*anyopaque) void,
         release: *const fn (*anyopaque) void,
         prepare: *const fn (*anyopaque, []const Prepared) anyerror!void,
+        prepare_without_checkpoint: ?*const fn (*anyopaque, []const Prepared) anyerror!void = null,
         resolve: *const fn (*anyopaque, Allocator, []const u8, Reference) anyerror![]u8,
         resolve_dense_batch: ?*const fn (*anyopaque, []const DenseRead, usize, []f32, ?std.Io) anyerror!DenseReadStats = null,
         unresolved_commit: ?*const fn (*anyopaque) void = null,
@@ -496,8 +519,22 @@ pub const Session = struct {
         return stats;
     }
     pub fn prepareCommit(self: *Session) !void {
+        return self.prepareCommitWithAdmission(null);
+    }
+
+    pub fn prepareCommitWithAdmission(self: *Session, deferred: ?*?*Session) !void {
         if (self.durable or self.prepared.count() == 0) return;
-        try self.store.vtable.prepare(self.store.ptr, self.prepared.keys());
+        const prepare = if (deferred != null)
+            self.store.vtable.prepare_without_checkpoint orelse self.store.vtable.prepare
+        else
+            self.store.vtable.prepare;
+        prepare(self.store.ptr, self.prepared.keys()) catch |err| {
+            if (err == error.VectorPayloadAdmissionPending) if (deferred) |pending| {
+                self.retain();
+                pending.* = self;
+            };
+            return err;
+        };
         self.durable = true;
         self.prepared_once = true;
     }

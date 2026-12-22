@@ -24,12 +24,26 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
 
 // Publisher writes the ordinary Antfly table API. It installs no new database
 // routes and never treats a local catalog as server-side authorization.
+// ResponseBudgetError identifies a bounded response without conflating it with
+// provider outages or malformed successful responses. Callers may split reads.
+type ResponseBudgetError struct{ LimitBytes int64 }
+
+func (e *ResponseBudgetError) Error() string {
+	return fmt.Sprintf("Antfly response exceeds budget (%d bytes)", e.LimitBytes)
+}
+func (*ResponseBudgetError) AntflyResponseBudgetExceeded() bool { return true }
+
+const maxPublisherResponseBytes = 8 << 20
+
+type responseLimitKey struct{}
+
 type Publisher struct {
 	Endpoint, Token string
 	Client          *http.Client
@@ -91,15 +105,19 @@ func (p *Publisher) callContentType(ctx context.Context, method, path string, bo
 		return nil, err
 	}
 	defer response.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(response.Body, 8<<20+1))
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+	}
+	limit := maxPublisherResponseBytes
+	if requested, ok := ctx.Value(responseLimitKey{}).(int); ok && requested > 0 && requested < limit {
+		limit = requested
+	}
+	data, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > 8<<20 {
-		return nil, fmt.Errorf("Antfly response exceeds budget")
-	}
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, &PublishHTTPError{Status: response.StatusCode, RetryAt: providerRetryAt(response.Header.Get("Retry-After"), time.Now())}
+	if len(data) > limit {
+		return nil, &ResponseBudgetError{LimitBytes: int64(limit)}
 	}
 	if scope, ok := ctx.Value(searchScopeKey{}).(*searchScope); ok {
 		if err := scope.observe(response.Header); err != nil {
@@ -119,6 +137,18 @@ func (e *PublishHTTPError) Error() string {
 }
 func tablePath(table string) string { return "/tables/" + url.PathEscape(table) }
 func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
+	return p.EnsureProcessingTable(ctx, table, nil)
+}
+
+// EnsureProcessingTable installs the declared field mappings when creating a table.
+// Existing tables are checked before processing indexes can be reconciled.
+func (p *Publisher) EnsureProcessingTable(ctx context.Context, table string, plan *ProcessingDeclaration) error {
+	return p.EnsureProfileTable(ctx, table, []Source{{Table: table, Processing: plan}})
+}
+
+// EnsureProfileTable collects all known owners' field requirements before the
+// first source creates a shared table. Existing tables require explicit migration.
+func (p *Publisher) EnsureProfileTable(ctx context.Context, table string, sources []Source) error {
 	_, err := p.call(ctx, "GET", tablePath(table), nil)
 	if err == nil {
 		return nil
@@ -126,8 +156,43 @@ func (p *Publisher) EnsureTable(ctx context.Context, table string) error {
 	if status, ok := err.(*PublishHTTPError); !ok || status.Status != 404 {
 		return err
 	}
-	_, err = p.call(ctx, "POST", tablePath(table), SourceTableConfig())
+	config, err := SourceTableConfigForSources(table, sources)
+	if err != nil {
+		return err
+	}
+	_, err = p.call(ctx, "POST", tablePath(table), config)
+	if status, ok := err.(*PublishHTTPError); ok && status.Status == http.StatusConflict {
+		// A concurrent creator may have won. Reconciliation checks its schema.
+		_, err = p.call(ctx, "GET", tablePath(table), nil)
+	}
 	return err
+}
+
+// SourceTableConfigForSources combines known field requirements for a shared destination.
+func SourceTableConfigForSources(table string, sources []Source) (map[string]any, error) {
+	var fields []string
+	for _, source := range sources {
+		if source.Table != table || source.Processing == nil {
+			continue
+		}
+		if err := ValidateProcessing(source.Processing); err != nil {
+			return nil, err
+		}
+		fields = append(fields, source.Processing.SubstringFields...)
+	}
+	config := SourceTableConfig()
+	if len(fields) > 0 {
+		slices.Sort(fields)
+		fields = slices.Compact(fields)
+		schema, err := planSubstringSchema(config["schema"].(map[string]any), fields)
+		if err != nil {
+			return nil, err
+		}
+		if schema.Schema != nil {
+			config["schema"] = schema.Schema
+		}
+	}
+	return config, nil
 }
 func (p *Publisher) Batch(ctx context.Context, table string, inserts map[string]any, deletes []string) error {
 	// Catalog publication and retirement use live queries on Lite. An index

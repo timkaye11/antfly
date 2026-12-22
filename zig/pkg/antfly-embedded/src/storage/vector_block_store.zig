@@ -21,6 +21,11 @@
 //! reopened, preventing duplicate commits after a failed fsync.
 
 const std = @import("std");
+
+pub const recovery = @import("vector_block_recovery.zig");
+
+/// Test-only count at the corpus-work boundary, including failed builds.
+pub var test_native_base_build_attempts: std.atomic.Value(usize) = .init(0);
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const lsm_backend = @import("lsm_backend/mod.zig");
@@ -33,6 +38,7 @@ const wal_view = @import("vector_wal_view.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const internal_keys = @import("internal_keys.zig");
 const artifact_codec = @import("db/enrichment/artifact_codec.zig");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const Encoding = vector_block.Encoding;
 
@@ -79,10 +85,7 @@ pub fn checkpointWalPathAlloc(alloc: Allocator, root_dir: []const u8, generation
 pub const RetainedBlock = struct {
     shared: *Shared,
 
-    const MappedPayload = struct {
-        bytes: []align(std.heap.page_size_min) u8,
-        fd: std.posix.fd_t,
-    };
+    const MappedPayload = @import("../segment_source.zig").MappedArtifact;
 
     const Payload = union(enum) {
         mapped: MappedPayload,
@@ -94,6 +97,10 @@ pub const RetainedBlock = struct {
         refs: @import("antfly_platform").atomic.Value(u64) = .init(1),
         identity: u64,
         payload: Payload,
+        directory: ?RetainedBlock = null,
+        image: []const u8 = &.{},
+        representatives: []const u8 = &.{},
+        metadata_charge: usize = 0,
     };
 
     fn init(alloc: Allocator, payload: Payload) !RetainedBlock {
@@ -122,38 +129,25 @@ pub const RetainedBlock = struct {
                 if (offset > bytes_value.len or out.len > bytes_value.len - offset) return error.EndOfStream;
                 @memcpy(out, bytes_value[offset..][0..out.len]);
             },
-            .mapped => |value| {
-                if (comptime builtin.os.tag == .freestanding) {
-                    return error.UnsupportedPlatform;
-                } else {
-                    var read_len: usize = 0;
-                    while (read_len < out.len) {
-                        const rc = std.posix.system.pread(value.fd, out.ptr + read_len, out.len - read_len, @intCast(offset + read_len));
-                        switch (std.posix.errno(rc)) {
-                            .SUCCESS => {
-                                const n: usize = @intCast(rc);
-                                if (n == 0) return error.EndOfStream;
-                                read_len += n;
-                            },
-                            .INTR => continue,
-                            else => |err| return std.posix.unexpectedErrno(err),
-                        }
-                    }
-                }
-            },
+            .mapped => |value| try value.readAllAt(out, offset),
         }
     }
 
-    /// Release clean pages after a sequential maintenance scan. The immutable
-    /// mapping and every generation lease remain valid; a concurrent or later
-    /// query can fault the page back without observing different bytes. Heap
-    /// test/fallback blocks are allocator demand and must not be discarded.
+    /// Compaction clones the serving generation. Discarding pages in a
+    /// shared mapping also drops the serving owner's resident translations.
+    /// Leave shared clean pages to the kernel's normal memory-pressure policy.
+    fn exclusiveMappedPages(self: RetainedBlock) ?[]align(std.heap.page_size_min) u8 {
+        if (self.shared.refs.load(.acquire) != 1) return null;
+        return switch (self.shared.payload) {
+            .mapped => |mapped| mapped.bytes,
+            .heap => null,
+        };
+    }
+
     fn discardResidentPages(self: RetainedBlock) void {
         if (comptime builtin.os.tag != .freestanding) {
-            switch (self.shared.payload) {
-                .mapped => |mapped| std.posix.madvise(mapped.bytes.ptr, mapped.bytes.len, std.posix.MADV.DONTNEED) catch {},
-                .heap => {},
-            }
+            const pages = self.exclusiveMappedPages() orelse return;
+            std.posix.madvise(pages.ptr, pages.len, std.posix.MADV.DONTNEED) catch {};
         }
     }
 
@@ -161,13 +155,18 @@ pub const RetainedBlock = struct {
         const shared = self.shared;
         self.* = undefined;
         if (shared.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (shared.directory) |*pinned| pinned.deinit(shared.alloc);
+        const metadata_charge = shared.metadata_charge;
+        defer if (metadata_charge != 0) {
+            _ = metadata_used.fetchSub(metadata_charge, .acq_rel);
+        };
         switch (shared.payload) {
             .mapped => |mapped| {
                 if (comptime builtin.os.tag == .freestanding) {
                     unreachable;
                 } else {
-                    std.posix.munmap(mapped.bytes);
-                    _ = std.posix.system.close(mapped.fd);
+                    var owned = mapped;
+                    owned.deinit();
                 }
             },
             .heap => |heap| shared.alloc.free(heap),
@@ -209,6 +208,60 @@ pub const StagedBlock = struct {
     admission_checksum: u32,
     encoding: Encoding,
     score_precision: vector_manifest.ScorePrecision,
+};
+
+/// A durable block awaiting readback. Only verified receipts may be published.
+pub const SealedBlock = struct {
+    receipt: StagedBlock,
+    expected_hash: u64,
+
+    pub fn verify(self: SealedBlock, store: *const Store, cancellation: CancellationToken) !StagedBlock {
+        return store.verifyStagedReceipt(self.receipt, self.expected_hash, cancellation);
+    }
+
+    pub fn discard(self: SealedBlock, store: *const Store) void {
+        store.discardStagedBlocks(&.{self.receipt});
+    }
+};
+
+// At most eight inode syncs per builder. Manifest publication accepts only
+// the receipts verified after the original writer descriptors have synced.
+const CheckpointSyncBatch = struct {
+    const Pending = struct { sink: lsm_backend.storage_io.AtomicWriteSink, sealed: SealedBlock };
+    entries: [8]Pending = undefined,
+    len: usize = 0,
+
+    fn append(self: *@This(), sink: lsm_backend.storage_io.AtomicWriteSink, sealed: SealedBlock) void {
+        self.entries[self.len] = .{ .sink = sink, .sealed = sealed };
+        self.len += 1;
+    }
+
+    fn full(self: *const @This()) bool {
+        return self.len == self.entries.len;
+    }
+
+    fn abort(self: *@This()) void {
+        for (self.entries[0..self.len]) |*entry| entry.sink.abort();
+        self.len = 0;
+    }
+
+    fn finish(self: *@This(), store: *Store, staged: *std.ArrayListUnmanaged(StagedBlock), parent_pending: *bool, profile: bool, seal_ns: *u64, verify_ns: *u64) !void {
+        try staged.ensureUnusedCapacity(store.alloc, self.len);
+        const entries = self.entries[0..self.len];
+        self.len = 0;
+        for (entries, 0..) |*entry, i| {
+            errdefer for (entries[i + 1 ..]) |*remaining| remaining.sink.abort();
+            const clock = @import("antfly_platform").time.monotonicNs;
+            const begin = if (profile) clock() else 0;
+            if (try entry.sink.finishBeforeParentSync()) parent_pending.* = true;
+            const durable = if (profile) clock() else 0;
+            staged.appendAssumeCapacity(try entry.sealed.verify(store, .none));
+            if (profile) {
+                seal_ns.* += durable -| begin;
+                verify_ns.* += clock() -| durable;
+            }
+        }
+    }
 };
 
 /// A projection consumes one vector space within an artifact family. Names
@@ -678,6 +731,35 @@ pub const Store = struct {
         );
     }
 
+    /// Both the manifest and the requested scope hashes are sorted.
+    pub fn hasArtifactScopes(self: *const Store, scope_hashes: []const u64) bool {
+        const manifest = self.manifest orelse return false;
+        var requested: usize = 0;
+        for (manifest.coverages) |coverage| {
+            if (requested == scope_hashes.len) return true;
+            if (coverage.scope_hash == scope_hashes[requested]) requested += 1;
+        }
+        return requested == scope_hashes.len;
+    }
+
+    pub fn artifactScopesMatch(self: *const Store, other: *const Store) bool {
+        const ours = self.manifest orelse return false;
+        const theirs = other.manifest orelse return false;
+        if (ours.coverages.len != theirs.coverages.len) return false;
+        for (ours.coverages, theirs.coverages) |left, right| {
+            if (!std.meta.eql(left, right)) return false;
+        }
+        return true;
+    }
+
+    /// Resolve an already-visible control file before installing a recovered view.
+    pub fn fenceCurrent(self: *const Store) !void {
+        const path = try self.currentPathAlloc();
+        defer self.alloc.free(path);
+        try self.storage.syncFileContentsAbsolute(path);
+        try self.storage.syncParentAbsolute(path);
+    }
+
     /// Adds logical artifact scopes to an already-authoritative generation.
     /// Scope declaration is a checksummed CURRENT-only transaction: immutable
     /// blocks and the committed WAL prefix do not change, so existing query
@@ -733,7 +815,10 @@ pub const Store = struct {
             self.alloc.free(merged);
             return false;
         }
-        const owned = try self.alloc.realloc(merged, merged_count);
+        const owned = self.alloc.realloc(merged, merged_count) catch |err| {
+            self.alloc.free(merged);
+            return err;
+        };
         errdefer self.alloc.free(owned);
         var next = manifest;
         next.coverages = owned;
@@ -759,8 +844,9 @@ pub const Store = struct {
         if (next_bytes > max_wal_bytes) return error.VectorWalTooLarge;
         const path = try self.walPathAlloc(self.wal_generation);
         defer self.alloc.free(path);
-        self.storage.appendFileAbsolute(self.alloc, path, bytes, options.sync) catch |err| {
-            self.poisoned = true;
+        var may_have_appended: bool = undefined;
+        self.storage.appendFileAbsoluteChecked(self.alloc, path, bytes, options.sync, &may_have_appended) catch |err| {
+            self.poisoned = may_have_appended;
             return err;
         };
         self.wal_committed_bytes = next_bytes;
@@ -793,6 +879,12 @@ pub const Store = struct {
         try self.publishStagedGeneration(generation, covered_source_sequence, receipts, replace_base);
     }
 
+    fn checkNewGeneration(self: *const Store, generation: u64) !void {
+        if (self.manifest) |manifest| {
+            if (generation <= manifest.latest_generation) return error.OutOfOrderVectorBlockGeneration;
+        }
+    }
+
     /// Makes one immutable block durable without publishing it. Callers can
     /// build, stage, and release one shard at a time, keeping a 3+ GiB corpus
     /// out of process heap during base construction.
@@ -804,16 +896,18 @@ pub const Store = struct {
         bytes: []const u8,
     ) !StagedBlock {
         if (self.poisoned) return error.VectorBlockStoreRequiresReopen;
+        try self.checkNewGeneration(generation);
         const reader = try vector_block.Reader.init(bytes);
         if (reader.generation != generation or reader.shard_id != shard_id or
             reader.covered_source_sequence != covered_source_sequence)
         {
             return error.InvalidVectorBlockGeneration;
         }
+        for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
         try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
-        return .{
+        return self.verifyStagedReceipt(.{
             .generation = generation,
             .covered_source_sequence = covered_source_sequence,
             .shard_id = shard_id,
@@ -829,7 +923,53 @@ pub const Store = struct {
                 else
                     .bounded_float16,
             },
+        }, std.hash.XxHash64.hash(0, bytes), .none);
+    }
+
+    // Verify the file that CURRENT would name before releasing its WAL or
+    // predecessor. A fresh mapping avoids validating a cached previous inode
+    // when an unpublished generation number is reused after a failed attempt.
+    fn verifyStagedReceipt(self: *const Store, receipt: StagedBlock, expected_hash: u64, cancellation: CancellationToken) !StagedBlock {
+        const path = try self.blockPathAlloc(receipt.generation, receipt.shard_id);
+        defer self.alloc.free(path);
+        errdefer self.storage.deleteFileAbsolute(path) catch {};
+        try cancellation.check();
+        if (try self.storage.fileSize(path) != receipt.bytes) return error.VectorBlockDescriptorMismatch;
+        var mapped = self.storage.mapFreshImmutableArtifact(self.alloc, path, .preserve_cached) catch |err| switch (err) {
+            error.MappedArtifactUnsupported, error.MappedArtifactUnavailable => null,
+            else => return err,
         };
+        defer if (mapped) |*artifact| artifact.deinit();
+        if (mapped) |artifact| if (artifact.bytes.len != receipt.bytes) return error.VectorBlockDescriptorMismatch;
+        const window = 256 * 1024;
+        const size: usize = @intCast(receipt.bytes);
+        const scratch = if (mapped == null) try self.alloc.alloc(u8, @min(size, window)) else null;
+        defer if (scratch) |buf| self.alloc.free(buf);
+        var hash = std.hash.XxHash64.init(0);
+        var offset: usize = 0;
+        while (offset < size) {
+            try cancellation.check();
+            const len = @min(size - offset, window);
+            const bytes = if (mapped) |artifact| artifact.bytes[offset..][0..len] else blk: {
+                const buf = scratch.?[0..len];
+                try self.storage.readFileRangeInto(self.alloc, path, offset, buf);
+                break :blk buf;
+            };
+            hash.update(bytes);
+            // The fresh mapping has no readers. Keep verification from
+            // accumulating resident pages across a large shard on Linux.
+            if (comptime builtin.os.tag == .linux) {
+                if (mapped != null and offset + len < size) {
+                    std.posix.madvise(@alignCast(bytes.ptr), len, std.posix.MADV.DONTNEED) catch {};
+                }
+            }
+            offset += len;
+        }
+        if (hash.final() != expected_hash) {
+            std.log.warn("staged vector readback mismatch generation={d} shard={d}", .{ receipt.generation, receipt.shard_id });
+            return error.VectorBlockDescriptorMismatch;
+        }
+        return receipt;
     }
 
     /// Removes an unpublished build reservation. Staged block names are never
@@ -840,6 +980,7 @@ pub const Store = struct {
     }
 
     pub const StreamingBlock = struct {
+        store: *const Store,
         sink: lsm_backend.storage_io.AtomicWriteSink,
         writer: vector_block.StreamingWriter,
         active: bool = true,
@@ -852,33 +993,68 @@ pub const Store = struct {
             try self.writer.flushIfNeeded(&self.sink);
         }
         pub fn finish(self: *StreamingBlock) !StagedBlock {
-            const result = try self.writer.finish(&self.sink);
+            return self.finishWithCancellation(.none);
+        }
+        fn finishWithCancellation(self: *StreamingBlock, cancellation: CancellationToken) !StagedBlock {
+            try cancellation.check();
+            return (try self.seal()).verify(self.store, cancellation);
+        }
+
+        pub fn seal(self: *StreamingBlock) !SealedBlock {
+            return self.sealForGeneration(null);
+        }
+
+        fn sealForGeneration(self: *StreamingBlock, pending_parent: ?*bool) !SealedBlock {
+            const sealed = try self.encodeReceipt();
             self.active = false; // finish consumes the sink on failure as well
-            try self.sink.finish();
+            if (pending_parent) |pending| {
+                if (try self.sink.finishBeforeParentSync()) pending.* = true;
+            } else try self.sink.finish();
+            return sealed;
+        }
+
+        fn encodeReceipt(self: *StreamingBlock) !SealedBlock {
+            const result = try self.writer.finish(&self.sink);
             const page = &self.writer.page;
             return .{
-                .generation = page.generation,
-                .covered_source_sequence = page.covered_source_sequence,
-                .shard_id = page.shard_id,
-                .shard_count = page.shard_count,
-                .bytes = result.bytes,
-                .admission_checksum = result.admission_checksum,
-                .encoding = page.encoding,
-                .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
+                .receipt = .{
+                    .generation = page.generation,
+                    .covered_source_sequence = page.covered_source_sequence,
+                    .shard_id = page.shard_id,
+                    .shard_count = page.shard_count,
+                    .bytes = result.bytes,
+                    .admission_checksum = result.admission_checksum,
+                    .encoding = page.encoding,
+                    .score_precision = if (page.encoding == .artifact_reference) .artifact_reference else if (page.encoding == .float32) .authoritative_float32 else if (result.exact_residuals) .authoritative_float32_with_bounded_float16 else .bounded_float16,
+                },
+                .expected_hash = self.writer.file_hash.final(),
             };
         }
     };
 
     pub fn beginStreamingBlock(self: *Store, generation: u64, sequence: u64, shard: u32, shards: u32, encoding: Encoding) !StreamingBlock {
+        return self.beginStreamingBlockWithCacheIntent(generation, sequence, shard, shards, encoding, .cold_sequential);
+    }
+
+    fn beginStreamingBlockWithCacheIntent(
+        self: *Store,
+        generation: u64,
+        sequence: u64,
+        shard: u32,
+        shards: u32,
+        encoding: Encoding,
+        cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+    ) !StreamingBlock {
         if (self.poisoned) return error.VectorBlockStoreRequiresReopen;
+        try self.checkNewGeneration(generation);
         const path = try self.blockPathAlloc(generation, shard);
         defer self.alloc.free(path);
         var sink = try self.storage.beginAtomicWrite(self.alloc, path);
         errdefer sink.abort();
-        sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else .cold_sequential);
+        sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else cache_intent);
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
-        return .{ .sink = sink, .writer = writer };
+        return .{ .store = self, .sink = sink, .writer = writer };
     }
 
     pub fn publishStagedGeneration(
@@ -982,15 +1158,16 @@ pub const Store = struct {
         replace_deltas,
         replace_selected: []const vector_manifest.Segment,
 
-        fn retains(self: @This(), segment: vector_manifest.Segment, base: u64) bool {
+        fn identity(segment: vector_manifest.Segment) u128 {
+            return (@as(u128, segment.generation) << 32) | segment.shard_id;
+        }
+
+        fn retains(self: @This(), segment: vector_manifest.Segment, base: u64, removed: *const std.AutoHashMapUnmanaged(u128, void)) bool {
             return switch (self) {
                 .replace_base => false,
                 .append_delta => true,
                 .replace_deltas => segment.generation == base,
-                .replace_selected => |selected| blk: {
-                    for (selected) |removed| if (removed.generation == segment.generation and removed.shard_id == segment.shard_id) break :blk false;
-                    break :blk true;
-                },
+                .replace_selected => !removed.contains(identity(segment)),
             };
         }
     };
@@ -1190,8 +1367,8 @@ pub const Store = struct {
             scorePrecisionForEncoding(empty_base_layout.?.encoding);
         if (replace_base and staged.len != 0 and staged.len != shard_count) return error.IncompleteVectorBlockBase;
         if (!replace_base and self.manifest == null) return error.MissingVectorBlockManifest;
+        try self.checkNewGeneration(generation);
         if (self.manifest) |manifest| {
-            if (generation <= manifest.latest_generation) return error.OutOfOrderVectorBlockGeneration;
             // A complete snapshot with no committed WAL tail represents every
             // key at one pinned source boundary, so it may also replace the
             // physical shard layout atomically. Deltas and WAL-backed
@@ -1215,17 +1392,22 @@ pub const Store = struct {
             previous_shard = receipt.shard_id;
         }
 
+        var removed: std.AutoHashMapUnmanaged(u128, void) = .empty;
+        defer removed.deinit(self.alloc);
+        if (mode == .replace_selected) {
+            for (mode.replace_selected) |segment| try removed.put(self.alloc, PublicationMode.identity(segment), {});
+        }
         var retained_count: usize = 0;
         const old_base = if (self.manifest) |manifest| manifest.base_generation else 0;
         for (self.manifest_segments) |segment| {
-            if (mode.retains(segment, old_base)) retained_count += 1;
+            if (mode.retains(segment, old_base, &removed)) retained_count += 1;
         }
         const next_count = retained_count + staged.len;
         const next_segments = try self.alloc.alloc(vector_manifest.Segment, next_count);
         errdefer self.alloc.free(next_segments);
         var retained_pos: usize = 0;
         for (self.manifest_segments) |segment| {
-            if (!mode.retains(segment, old_base)) continue;
+            if (!mode.retains(segment, old_base, &removed)) continue;
             next_segments[retained_pos] = segment;
             retained_pos += 1;
         }
@@ -1346,7 +1528,7 @@ pub const Store = struct {
 
         try obsolete_paths.ensureTotalCapacity(self.alloc, self.manifest_segments.len - retained_count + 1 + vector_manifest.wal_extents.max_extents);
         for (self.manifest_segments) |descriptor| {
-            if (mode.retains(descriptor, old_base)) continue;
+            if (mode.retains(descriptor, old_base, &removed)) continue;
             obsolete_paths.appendAssumeCapacity(try self.blockPathAlloc(descriptor.generation, descriptor.shard_id));
         }
         if (retained_wals == null) obsolete_paths.appendAssumeCapacity(try self.walPathAlloc(self.wal_generation));
@@ -1356,6 +1538,15 @@ pub const Store = struct {
                 if (live.generation == extent.generation) retained = true;
             };
             if (!retained) obsolete_paths.appendAssumeCapacity(try self.walPathAlloc(extent.generation));
+        };
+        // Retire a directory only when its last shard leaves the manifest.
+        var last: ?u64 = null;
+        if (metadataEnabled()) for (self.manifest_segments) |segment| {
+            if (last == segment.generation) continue;
+            last = segment.generation;
+            if (hasGeneration(next_segments, segment.generation)) continue;
+            try obsolete_paths.ensureUnusedCapacity(self.alloc, 1);
+            obsolete_paths.appendAssumeCapacity(try metadataPath(self, segment.generation));
         };
         return .{
             .next = .{
@@ -1393,17 +1584,28 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// block builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(false);
+    }
+
+    /// The exclusive startup owner can also reclaim unpublished temporary files.
+    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(true);
+    }
+
+    fn reclaimFiles(self: *const Store, include_temporary: bool) !ReclaimStats {
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            if (!isManagedArtifactName(name) or self.artifactNameIsLive(name)) continue;
+            const temporary = include_temporary and isTemporaryArtifactName(name);
+            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => {
+                else => |cause| {
+                    if (temporary) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -1428,6 +1630,9 @@ pub const Store = struct {
     }
 
     fn artifactNameIsLive(self: *const Store, name: []const u8) bool {
+        if (parseMetadataGeneration(name)) |generation| {
+            return hasGeneration(self.manifest_segments, generation);
+        }
         if (parseWalGeneration(name)) |generation| {
             if (generation == self.wal_generation) return true;
             if (self.manifest) |manifest| for (manifest.sealed_wals.slice()) |extent| {
@@ -1436,11 +1641,8 @@ pub const Store = struct {
             return false;
         }
         const identity = parseBlockIdentity(name) orelse return false;
-        for (self.manifest_segments) |descriptor| {
-            if (descriptor.generation == identity.generation and descriptor.shard_id == identity.shard_id)
-                return true;
-        }
-        return false;
+        // Manifest validation and publication both enforce generation/shard order.
+        return std.sort.binarySearch(vector_manifest.Segment, self.manifest_segments, identity, BlockIdentity.compare) != null;
     }
 
     /// Builds a complete shared base from authoritative embedding artifacts
@@ -1785,19 +1987,17 @@ pub const Store = struct {
     }
 
     fn recoverWal(self: *const Store) !RecoveredWal {
-        const bytes = try self.readWalBytes(false);
-        errdefer self.alloc.free(bytes);
-        var replay = try vector_wal.Replay.parse(self.alloc, bytes);
-        errdefer replay.deinit();
-        if (replay.committed_bytes != bytes.len) return error.InvalidVectorBlockPublicationBoundary;
-        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
+        var recovered = try self.readWal(false);
+        errdefer recovered.deinit();
+        if (recovered.replay.committed_bytes != recovered.bytes.len) return error.InvalidVectorBlockPublicationBoundary;
+        return recovered;
     }
 
     /// Recovery assembles immutable committed extents plus the active file.
     /// Only startup reads beyond CURRENT's committed byte count; checkpoint
     /// preparation reads the exact captured prefix. Sealed files must match
     /// their transaction receipts, including coverage-only commits.
-    fn readWalBytes(self: *const Store, recover_active: bool) ![]u8 {
+    fn readWal(self: *const Store, recover_active: bool) !RecoveredWal {
         const extents = if (self.manifest) |manifest| manifest.sealed_wals else vector_manifest.wal_extents.Set{};
         const sealed_bytes = try extents.bytes();
         if (sealed_bytes > self.wal_committed_bytes or self.wal_committed_bytes > max_wal_bytes) return error.VectorWalTooLarge;
@@ -1810,32 +2010,37 @@ pub const Store = struct {
             }
         else
             try self.storage.readFileRangeAlloc(self.alloc, active_path, 0, @intCast(self.wal_committed_bytes - sealed_bytes));
-        if (extents.count == 0) return active;
+        if (extents.count == 0) {
+            errdefer self.alloc.free(active);
+            return .{ .alloc = self.alloc, .bytes = active, .replay = try vector_wal.Replay.parse(self.alloc, active) };
+        }
         defer self.alloc.free(active);
         const bytes = try self.alloc.alloc(u8, try std.math.add(usize, @intCast(sealed_bytes), active.len));
         errdefer self.alloc.free(bytes);
+        var replay: vector_wal.Replay = .{ .alloc = self.alloc };
+        errdefer replay.deinit();
         var pos: usize = 0;
         for (extents.slice()) |extent| {
             const path = try self.walPathAlloc(extent.generation);
             defer self.alloc.free(path);
             if (try self.storage.fileSize(path) != extent.committed_bytes) return error.InvalidVectorWalExtent;
-            const chunk = try self.storage.readFileRangeAlloc(self.alloc, path, 0, @intCast(extent.committed_bytes));
-            defer self.alloc.free(chunk);
-            var replay = try vector_wal.Replay.parse(self.alloc, chunk);
-            defer replay.deinit();
-            if (replay.committed_bytes != extent.committed_bytes or
+            const chunk = bytes[pos..][0..@intCast(extent.committed_bytes)];
+            try self.storage.readFileRangeInto(self.alloc, path, 0, chunk);
+            const first_record = replay.records.items.len;
+            try replay.appendExtent(chunk);
+            if (replay.committed_bytes != pos + chunk.len or
                 replay.covered_source_sequence != extent.covered_source_sequence or
                 replay.last_committed_batch != extent.last_batch) return error.InvalidVectorWalExtent;
             var min_sequence: ?u64 = null;
-            for (replay.records.items) |record| if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
+            for (replay.records.items[first_record..]) |record| if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
                 min_sequence = @min(min_sequence orelse record.source_sequence, record.source_sequence);
             };
             if (min_sequence != extent.min_mutation_sequence) return error.InvalidVectorWalExtent;
-            @memcpy(bytes[pos..][0..chunk.len], chunk);
             pos += chunk.len;
         }
         @memcpy(bytes[pos..], active);
-        return bytes;
+        try replay.appendExtent(bytes[pos..]);
+        return .{ .alloc = self.alloc, .bytes = bytes, .replay = replay };
     }
 };
 
@@ -1875,6 +2080,70 @@ pub const LocatedValue = union(enum) {
         };
     }
 };
+
+/// Temporary locator plane for the read-only frozen DB benchmark.
+pub const FrozenPayloadAliases = struct {
+    const planes = @import("benchmark_payload_aliases.zig");
+    const File = struct { generation: u64, shard: u32 };
+
+    root: []const u8,
+    aliases: planes.Aliases,
+    identities: std.AutoHashMapUnmanaged(File, u32),
+    enabled: bool,
+    redirects: std.atomic.Value(u64) = .init(0),
+
+    pub fn build(alloc: Allocator, root: []const u8, enabled: bool) !FrozenPayloadAliases {
+        var disk = try lsm_backend.NativeStorage.init(alloc, .threaded);
+        defer disk.deinit();
+        var opened = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), root);
+        defer opened.deinit();
+        var builder: planes.Builder = .{};
+        defer builder.deinit(alloc);
+        var identities: std.AutoHashMapUnmanaged(File, u32) = .empty;
+        errdefer identities.deinit(alloc);
+        for (opened.readers, opened.blocks) |reader, block| {
+            if (reader.encoding != .float32) continue;
+            // These private construction mappings close before query eviction.
+            if (block.exclusiveMappedPages()) |mapping| planes.prepareScan(mapping);
+            try identities.putNoClobber(alloc, .{ .generation = reader.generation, .shard = reader.shard_id }, reader.admissionChecksum());
+            for (0..reader.count) |row| {
+                const lookup = try reader.locationAt(row);
+                if (lookup != .vector) continue;
+                const loc = lookup.vector;
+                const bytes = reader.data[loc.vector_offset..][0..loc.vector_len];
+                _ = try loc.projectionValueFromPayload(bytes);
+                try builder.add(alloc, .{ .generation = reader.generation, .shard = reader.shard_id, .row = @intCast(row) }, bytes);
+            }
+        }
+        const aliases = builder.aliases;
+        builder.aliases = .empty;
+        return .{ .root = root, .aliases = aliases, .identities = identities, .enabled = enabled };
+    }
+
+    pub fn deinit(self: *FrozenPayloadAliases, alloc: Allocator) void {
+        self.aliases.deinit(alloc);
+        self.identities.deinit(alloc);
+    }
+
+    fn bind(self: *FrozenPayloadAliases, source: *const Opened, original: LocatedValue) !LocatedValue {
+        if (!self.enabled or original != .block or !std.mem.eql(u8, source.store.root_dir, self.root)) return original;
+        const b = original.block;
+        const target = self.aliases.get(.{ .generation = b.reader_generation, .shard = b.reader_shard_id, .row = std.math.cast(u32, b.location.index_row) orelse return original }) orelse return original;
+        const i = source.readerIndexForGenerationShard(target.generation, target.shard) orelse return original;
+        const reader = source.readers[i];
+        if (source.readers[b.reader_index].admissionChecksum() != self.identities.get(.{ .generation = b.reader_generation, .shard = b.reader_shard_id }).? or
+            reader.admissionChecksum() != self.identities.get(.{ .generation = target.generation, .shard = target.shard }).?) return error.FrozenSourceChanged;
+        const lookup = try reader.locationAt(target.row);
+        if (lookup != .vector or lookup.vector.encoding != .float32 or lookup.vector.dims != b.location.dims or
+            lookup.vector.vector_checksum != b.location.vector_checksum) return error.FrozenPayloadAliasMismatch;
+        var loc = lookup.vector;
+        loc.source_sequence = b.location.source_sequence;
+        loc.revision = b.location.revision;
+        _ = self.redirects.fetchAdd(1, .monotonic);
+        return .{ .block = .{ .owner = source, .reader_index = i, .reader_generation = target.generation, .reader_shard_id = target.shard, .location = loc } };
+    }
+};
+pub var frozen_payload_aliases: ?*FrozenPayloadAliases = null;
 
 pub const LocatedLookup = union(enum) {
     missing,
@@ -2143,6 +2412,7 @@ pub const Opened = struct {
     source_directory: ?*@import("source_location_directory.zig").Directory = null,
 
     const SegmentCatalog = struct {
+        membership: ?@import("vector_segment_membership.zig").Membership = null,
         refs: std.atomic.Value(usize) = .init(1),
         alloc: Allocator,
         blocks: []RetainedBlock,
@@ -2158,6 +2428,7 @@ pub const Opened = struct {
             if (self.refs.fetchSub(1, .acq_rel) != 1) return;
             const alloc = self.alloc;
             for (self.blocks) |*block| block.deinit(alloc);
+            if (self.membership) |*membership| membership.deinit(alloc);
             alloc.free(self.blocks);
             alloc.free(self.readers);
             alloc.free(self.reader_order);
@@ -2177,8 +2448,73 @@ pub const Opened = struct {
         self.shared_catalog = catalog;
     }
 
+    /// Called under exclusive ownership before publishing the first reader.
+    /// Recovered source payloads and their lookup tree then have one owner
+    /// shared by subsequent leases, checkpoint cuts, and the next append.
+    pub fn shareRecoveredWal(self: *Opened) !void {
+        if (self.wal_tree_initialized) return;
+        const alloc = self.store.alloc;
+        self.wal_tree = try wal_view.adoptReplay(alloc, &self.wal_bytes, self.wal.records.items, self.wal_order.items);
+        self.wal.deinit();
+        self.wal = .{ .alloc = alloc };
+        self.wal_order.deinit(alloc);
+        self.wal_order = .empty;
+        self.wal_tree_initialized = true;
+    }
+
+    /// Populate before publishing this catalog to other readers. WAL-only
+    /// successors share the catalog. A new segment inventory starts unfiltered.
+    fn buildSegmentMembership(self: *Opened, budget: usize) !bool {
+        try self.shareSegmentCatalog();
+        const catalog = self.shared_catalog.?;
+        std.debug.assert(catalog.refs.load(.acquire) == 1);
+        if (catalog.membership == null) {
+            catalog.membership = try @import("vector_segment_membership.zig").Membership.build(catalog.alloc, catalog.readers, budget);
+        }
+        return catalog.membership != null;
+    }
+
+    /// Source-store admission is the last point at which newly validated
+    /// index pages are known to be hot. WAL successors already own this exact
+    /// catalog. A checkpoint can reuse unchanged blocks without faulting them.
+    pub fn prepareSourceSegmentCatalog(self: *Opened, previous: ?*const Opened) !void {
+        if (self.shared_catalog != null) return;
+        try self.shareSegmentCatalog();
+        const manifest = self.store.manifest orelse return;
+        if (self.readers.len <= manifest.shard_count) return;
+        const Reuse = struct {
+            before: ?*const Opened,
+            after: *const Opened,
+            pub fn copy(reuse: @This(), i: usize, dest: []u64) bool {
+                const old = reuse.before orelse return false;
+                const reader = reuse.after.readers[i];
+                const index = old.readerIndexForGenerationShard(reader.generation, reader.shard_id) orelse return false;
+                if (old.blocks[index].shared != reuse.after.blocks[i].shared) return false;
+                if (old.shared_catalog) |catalog| if (catalog.membership) |membership| {
+                    @memcpy(dest, membership.words[membership.offsets[index]..membership.offsets[index + 1]]);
+                    return true;
+                };
+                // This retained block predates the filter. Leave it searchable
+                // without scanning cold index pages on the checkpoint path.
+                @memset(dest, std.math.maxInt(u64));
+                return true;
+            }
+        };
+        const catalog = self.shared_catalog.?;
+        catalog.membership = @import("vector_segment_membership.zig").Membership.buildReusing(
+            catalog.alloc,
+            catalog.readers,
+            4 * 1024 * 1024,
+            Reuse{ .before = previous, .after = self },
+        ) catch null;
+    }
+
     pub fn catalogMetadataBytes(self: *const Opened) u64 {
-        return self.blocks.len * @sizeOf(RetainedBlock) + self.readers.len * @sizeOf(vector_block.Reader) +
+        const membership_bytes = if (self.shared_catalog) |catalog|
+            if (catalog.membership) |membership| membership.bytes() else 0
+        else
+            0;
+        return membership_bytes + self.blocks.len * @sizeOf(RetainedBlock) + self.readers.len * @sizeOf(vector_block.Reader) +
             (self.reader_order.len + self.shard_offsets.len) * @sizeOf(usize) +
             self.store.manifest_segments.len * @sizeOf(vector_manifest.Segment) +
             self.store.manifest_coverages.len * @sizeOf(vector_manifest.Coverage);
@@ -2547,17 +2883,49 @@ pub const Opened = struct {
         target_shard_count: u32,
         spool_buffer_bytes: usize,
     ) !?StagedBaseBuild {
+        return self.stageDeltasToBaseCancellable(target_shard_count, spool_buffer_bytes, .none);
+    }
+
+    pub fn stageDeltasToBaseCancellable(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+    ) !?StagedBaseBuild {
+        return self.stageDeltasToBaseWithCacheIntent(target_shard_count, spool_buffer_bytes, cancellation, .cold_sequential);
+    }
+
+    pub fn stageDeltasToBaseWithCacheIntent(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+    ) !?StagedBaseBuild {
+        return self.stageBaseCapturing(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent, null);
+    }
+
+    pub fn stageBaseCapturing(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+        capture: ?*CheckpointSharing,
+    ) !?StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (target_shard_count == 0 or target_shard_count > vector_manifest.max_shards or
             !std.math.isPowerOfTwo(target_shard_count) or spool_buffer_bytes == 0)
         {
             return error.InvalidVectorBlockBuildOptions;
         }
+        try cancellation.check();
         if (target_shard_count != manifest.shard_count) {
-            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes);
+            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent, capture);
         }
         const shard_count: usize = @intCast(manifest.shard_count);
         if (!self.store.wal_has_mutations and manifest.segments.len == baseSegmentCount(manifest)) return null;
+        if (builtin.is_test) _ = test_native_base_build_attempts.fetchAdd(1, .monotonic);
         const flattened_wal = if (self.store.wal_has_mutations)
             self.store.walPrefixBoundary()
         else
@@ -2587,31 +2955,36 @@ pub const Opened = struct {
         if (flattened_wal != null) try self.collectLatestWalByShard(wal_by_shard);
 
         for (0..shard_count) |shard| {
+            try cancellation.check();
             var merge = try CompactionMerge.init(self, shard, wal_by_shard[shard].items, generation);
             defer merge.deinit();
 
-            var output = try self.store.beginStreamingBlock(
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 manifest.shard_count,
                 encoding,
+                output_cache_intent,
             );
             defer output.deinit();
-            while (try merge.next()) |latest| {
+            var records: usize = 0;
+            while (try merge.next()) |latest| : (records += 1) {
+                if (records % 1024 == 0) try cancellation.check();
                 if (latest.isLive()) noteCoverage(coverages, latest.key, latest.dimensions());
                 switch (latest.payload) {
                     .wal_vector => try latest.appendTo(&output.writer.page, self.store.alloc, &scratch),
                     .block_vector, .tombstone => try latest.appendLiveBlockVectorTo(&output.writer.page, encoding),
                 }
+                if (capture) |c| if (latest.isLive()) c.observe(&output.writer, latest.dimensions());
                 try output.flushIfNeeded();
             }
-            staged[staged_count] = try output.finish();
+            staged[staged_count] = try output.finishWithCancellation(cancellation);
             staged_count += 1;
             // The next shard cannot reference these immutable input pages.
             // Drop only residency, not the mmap lease, so compaction does not
             // accumulate a corpus-sized RSS high-water.
-            self.discardShardResidentPages(shard, true);
+            self.discardShardResidentPages(shard, .all);
         }
         return .{
             .alloc = self.store.alloc,
@@ -2631,8 +3004,12 @@ pub const Opened = struct {
         self: *Opened,
         target_shard_count: u32,
         spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+        capture: ?*CheckpointSharing,
     ) !StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
+        if (builtin.is_test) _ = test_native_base_build_attempts.fetchAdd(1, .monotonic);
         const flattened_wal = if (self.store.wal_has_mutations)
             self.store.walPrefixBoundary()
         else
@@ -2796,17 +3173,21 @@ pub const Opened = struct {
         defer for (wal_by_shard) |*items| items.deinit(self.store.alloc);
         if (flattened_wal != null) try self.collectLatestWalByShard(wal_by_shard);
         for (0..source_shard_count) |source_shard| {
+            try cancellation.check();
             var merge = try CompactionMerge.init(self, source_shard, wal_by_shard[source_shard].items, generation);
             defer merge.deinit();
-            while (try merge.next()) |latest| {
+            var records: usize = 0;
+            while (try merge.next()) |latest| : (records += 1) {
+                if (records % 1024 == 0) try cancellation.check();
                 if (latest.isLive()) {
                     noteCoverage(coverages, latest.key, latest.dimensions());
                     try spool.append(latest);
                 }
             }
-            self.discardShardResidentPages(source_shard, true);
+            self.discardShardResidentPages(source_shard, .all);
         }
         for (0..destination_count) |shard| {
+            try cancellation.check();
             try spool.flush(shard);
             if (spool_initialized[shard]) try self.store.storage.syncFileContentsAbsolute(spool_paths[shard]);
             buffers[shard].deinit(self.store.alloc);
@@ -2818,6 +3199,7 @@ pub const Opened = struct {
         var staged_count: usize = 0;
         errdefer self.store.discardStagedBlocks(staged[0..staged_count]);
         for (0..destination_count) |shard| {
+            try cancellation.check();
             const spool_bytes = if (spool_initialized[shard])
                 try self.store.storage.readFileAlloc(self.store.alloc, spool_paths[shard], boundedReadLimit(max_block_bytes))
             else
@@ -2826,16 +3208,18 @@ pub const Opened = struct {
             var entries = try parseSpoolEntries(self.store.alloc, spool_bytes, encoding);
             defer entries.deinit(self.store.alloc);
             std.mem.sortUnstable(SpoolEntry, entries.items, {}, SpoolEntry.lessThan);
-            var output = try self.store.beginStreamingBlock(
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 target_shard_count,
                 encoding,
+                output_cache_intent,
             );
             defer output.deinit();
             const writer = &output.writer.page;
-            for (entries.items) |entry| {
+            for (entries.items, 0..) |entry, i| {
+                if (i % 1024 == 0) try cancellation.check();
                 if (entry.exact_residual) |residual| {
                     try writer.appendEncodedVectorWithStatsAndResidual(
                         entry.key,
@@ -2858,9 +3242,10 @@ pub const Opened = struct {
                         entry.quantization,
                     );
                 }
+                if (capture) |c| c.observe(&output.writer, entry.dims);
                 try output.flushIfNeeded();
             }
-            staged[staged_count] = try output.finish();
+            staged[staged_count] = try output.finishWithCancellation(cancellation);
             staged_count += 1;
         }
         return .{
@@ -2901,6 +3286,10 @@ pub const Opened = struct {
     }
 
     pub fn stageWalToDeltaWithPolicy(self: *Opened, force: bool, append_only: bool) !?StagedWalCheckpoint {
+        return self.stageWalCapturing(force, append_only, null);
+    }
+
+    pub fn stageWalCapturing(self: *Opened, force: bool, append_only: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
         if (!self.store.wal_has_mutations) return null;
         var bounded = false;
         if (!append_only) if (self.store.manifest) |manifest| {
@@ -2917,10 +3306,14 @@ pub const Opened = struct {
             bounded = checkpointNeedsBound(delta_bytes, self.store.wal_committed_bytes, generations, limit);
         };
         const tiered = bounded or @import("dense_perf_experiments.zig").enabled("ANTFLY_SOURCE_VECTOR_TIERED_CHECKPOINT");
-        return self.stageWalToDeltaWithTiers(force, append_only, tiered);
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, capture);
     }
 
     fn stageWalToDeltaWithTiers(self: *Opened, force: bool, append_only: bool, tiered: bool) !?StagedWalCheckpoint {
+        return self.stageWalWithTiersCapturing(force, append_only, tiered, null);
+    }
+
+    fn stageWalWithTiersCapturing(self: *Opened, force: bool, append_only: bool, tiered: bool, capture: ?*CheckpointSharing) !?StagedWalCheckpoint {
         if (!self.store.wal_has_mutations) return null;
         if (!force and !self.store.shouldCheckpointWal()) return null;
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
@@ -2956,22 +3349,38 @@ pub const Opened = struct {
         var scratch = std.ArrayListUnmanaged(f32).empty;
         defer scratch.deinit(self.store.alloc);
 
+        // Tier selection always includes every non-base segment from the
+        // first selected generation through the newest one. Keep the exact
+        // segment receipts for publication, and use their cutoff for readers.
+        const input_selection: CompactionMerge.Selection = if (selected) |segments|
+            .{ .suffix_start = segments[0].generation }
+        else if (compact_existing) .deltas else .none;
+        // Time whole shards so opt-in tracing never reads the clock per vector.
+        const profile = @import("db/write_stall_trace.zig").enabled();
+        const clock = @import("antfly_platform").time.monotonicNs;
+        var encode_ns: u64 = 0;
+        var seal_ns: u64 = 0;
+        var verify_ns: u64 = 0;
+        var parent_pending = false;
+        const serial_control = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_SERIAL_CHECKPOINT_SYNC");
+        var syncing: CheckpointSyncBatch = .{};
+        defer syncing.abort();
         for (0..shard_count) |shard| {
-            var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, if (selected) |segments|
-                .{ .selected = segments }
-            else if (compact_existing)
-                .deltas
-            else
-                .none);
+            const begin = if (profile) clock() else 0;
+            var merge = try CompactionMerge.initSelected(self, shard, wal_by_shard[shard].items, generation, input_selection);
             defer merge.deinit();
             if (merge.heap.count() == 0) continue;
 
-            var output = try self.store.beginStreamingBlock(
+            // The verifier immediately reads every output byte from the new
+            // inode. Keep clean pages reusable while retaining bounded dirty
+            // writeback, including for tier merges over an established base.
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 manifest.shard_count,
                 encoding,
+                .cached_sequential,
             );
             if (!compact_existing and warmVectorWritePolicy("wal")) output.sink.setCacheIntent(.normal);
             defer output.deinit();
@@ -2979,12 +3388,46 @@ pub const Opened = struct {
                 // A partial merge must keep tombstones against the base and
                 // unselected runs. Compatible values keep their encoded bytes.
                 try latest.appendTo(&output.writer.page, self.store.alloc, &scratch);
+                if (capture) |c| if (latest.isLive()) c.observe(&output.writer, latest.dimensions());
                 try output.flushIfNeeded();
             }
-            try staged.ensureUnusedCapacity(self.store.alloc, 1);
-            staged.appendAssumeCapacity(try output.finish());
-            if (compact_existing) self.discardShardResidentPages(shard, false);
+            const encoded = if (profile) clock() else 0;
+            if (profile) encode_ns += encoded -| begin;
+            if (!serial_control and self.store.storage.vtable.sync_parent_absolute != null and
+                output.sink.vtable.start_file_sync != null and output.sink.vtable.finish_before_parent_sync != null)
+            {
+                const receipt = try output.encodeReceipt();
+                try output.sink.startFileSync();
+                syncing.append(output.sink, receipt);
+                output.active = false;
+                if (profile) seal_ns += clock() -| encoded;
+                if (syncing.full()) try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+            } else {
+                // A provider may choose a different sink per file. Preserve
+                // manifest shard order when switching back to serial output.
+                try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+                try staged.ensureUnusedCapacity(self.store.alloc, 1);
+                const sealed = try output.sealForGeneration(if (self.store.storage.vtable.sync_parent_absolute != null) &parent_pending else null);
+                const durable = if (profile) clock() else 0;
+                staged.appendAssumeCapacity(try sealed.verify(&self.store, .none));
+                if (profile) {
+                    seal_ns += durable -| encoded;
+                    verify_ns += clock() -| durable;
+                }
+            }
+            if (compact_existing) self.discardShardResidentPages(shard, input_selection);
         }
+        try syncing.finish(&self.store, &staged, &parent_pending, profile, &seal_ns, &verify_ns);
+        // Every shard file is verified and data-synced. Persist all its names
+        // in the common block directory before a caller can publish CURRENT.
+        if (parent_pending) {
+            const path = try self.store.blockPathAlloc(generation, staged.items[0].shard_id);
+            defer self.store.alloc.free(path);
+            try self.store.storage.syncParentAbsolute(path);
+        }
+        if (profile) std.log.info("antfly_stall_wal_blocks generation={d} files={d} encode_flush_ns={d} finish_sync_ns={d} verify_ns={d}", .{
+            generation, staged.items.len, encode_ns, seal_ns, verify_ns,
+        });
         if (staged.items.len == 0) return error.EmptyVectorBlockGeneration;
         const root = try self.store.alloc.dupe(u8, self.store.root_dir);
         errdefer self.store.alloc.free(root);
@@ -3058,12 +3501,12 @@ pub const Opened = struct {
         return try selected.toOwnedSlice(self.store.alloc);
     }
 
-    fn discardShardResidentPages(self: *const Opened, shard: usize, include_base: bool) void {
+    fn discardShardResidentPages(self: *const Opened, shard: usize, selection: CompactionMerge.Selection) void {
         const manifest = self.store.manifest orelse return;
         const start = self.shard_offsets[shard];
         const end = self.shard_offsets[shard + 1];
         for (self.reader_order[start..end]) |reader_index| {
-            if (!include_base and self.readers[reader_index].generation == manifest.base_generation) continue;
+            if (!selection.includes(self.readers[reader_index], manifest.base_generation)) continue;
             self.blocks[reader_index].discardResidentPages();
         }
     }
@@ -3135,9 +3578,11 @@ pub const Opened = struct {
         const target_shard: u32 = @intCast(hash & (@as(u64, manifest.shard_count) - 1));
         const shard_start = self.shard_offsets[target_shard];
         var order_pos = self.shard_offsets[target_shard + 1];
+        const membership = if (self.shared_catalog) |c| c.membership else null;
         while (order_pos > shard_start) {
             order_pos -= 1;
             const reader_index = self.reader_order[order_pos];
+            if (membership) |filter| if (!filter.mayContain(reader_index, hash)) continue;
             const reader = self.readers[reader_index];
             const found = try reader.getHashed(key, hash, max_source_sequence, null);
             switch (found) {
@@ -3178,6 +3623,35 @@ pub const Opened = struct {
     /// The returned location is valid only while this Opened generation is
     /// retained; read methods reject accidental use with a different reader.
     pub fn locateHashed(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64) !LocatedLookup {
+        return self.locatePayload(key, hash, max_source_sequence, expected_revision, true, null, null);
+    }
+
+    /// For a lagging posting reader, return only a current vector proven
+    /// unchanged since that cut. Never perform a historical lookup here:
+    /// it could step past a newer tombstone or an overwritten payload.
+    pub fn locateUnchanged(self: *const Opened, key: []const u8, hash: u64, posting_sequence: u64, primary_sequence: u64) !?LocatedValue {
+        if (posting_sequence == 0 or posting_sequence >= primary_sequence or
+            self.store.covered_source_sequence != primary_sequence) return null;
+        const latest = try self.locateHashed(key, hash, primary_sequence, null);
+        if (latest != .vector) return null;
+        const modified = switch (latest.vector) {
+            .wal => |v| v.source_sequence,
+            .block => |b| b.location.source_sequence,
+        };
+        if (modified == 0 or modified > posting_sequence) return null;
+        return latest.vector;
+    }
+
+    pub fn locateMatrixPayload(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize) !LocatedLookup {
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, null);
+    }
+
+    pub fn locateMatrixWithDigest(self: *const Opened, key: []const u8, hash: u64, redirects: ?*usize, digest: *?[32]u8) !LocatedLookup {
+        return self.locatePayload(key, hash, self.store.covered_source_sequence, null, true, redirects, digest);
+    }
+
+    fn locatePayload(self: *const Opened, key: []const u8, hash: u64, max_source_sequence: u64, expected_revision: ?u64, comptime redirect: bool, redirects: ?*usize, digest: ?*?[32]u8) !LocatedLookup {
+        if (digest) |out| out.* = null;
         const found = try self.locateRawHashed(key, hash, max_source_sequence, expected_revision);
         if (found != .vector or self.external_payloads == null) return found;
         const encoding = switch (found.vector) {
@@ -3214,6 +3688,19 @@ pub const Opened = struct {
                 block.location.revision = ref.revision;
             },
         }
+        if (redirect) target.vector = source.sharedPayload(target.vector, redirects);
+        if (builtin.is_test) if (frozen_payload_aliases) |aliases| {
+            target.vector = try aliases.bind(source, target.vector);
+        };
+        // Only a resolved immutable float32 payload can lend bytes for
+        // the lifetime of this generation. Never lend WAL or decoder scratch.
+        if (digest) |out| {
+            if (target.vector == .block) {
+                const loc = target.vector.block.location;
+                if (loc.encoding == .float32 and loc.scale == 1 and loc.dims == ref.dims)
+                    out.* = ref.bytes[0..32].*;
+            }
+        }
         return target;
     }
 
@@ -3240,11 +3727,46 @@ pub const Opened = struct {
         var location = found.vector;
         location.source_sequence = row.source_sequence;
         location.revision = row.revision;
-        return .{ .block = .{
+        const value: LocatedValue = .{ .block = .{
             .owner = source,
             .reader_index = row.reader,
             .reader_generation = reader.generation,
             .reader_shard_id = reader.shard_id,
+            .location = location,
+        } };
+        if (builtin.is_test) if (frozen_payload_aliases) |aliases| return aliases.bind(source, value);
+        return source.sharedPayload(value, null);
+    }
+
+    // Only redirect after resolving the logical row and its visibility.
+    // Both blocks must have been admitted from the very same image lease.
+    // A removed representative (partial compaction) costs a native read.
+    fn sharedPayload(self: *const Opened, original: LocatedValue, redirects: ?*usize) LocatedValue {
+        if (original != .block) return original;
+        const b = original.block;
+        const shared = self.blocks[b.reader_index].shared;
+        const rows = shared.representatives;
+        if (b.location.index_row >= rows.len / 8 or b.location.encoding != .float32) return original;
+        const slot = rows[b.location.index_row * 8 ..][0..8];
+        const one_based = std.mem.readInt(u32, slot[4..8], .little);
+        if (one_based == 0) return original;
+        const shard = std.mem.readInt(u32, slot[0..4], .little);
+        const i = self.readerIndexForGenerationShard(b.reader_generation, shard) orelse return original;
+        const pinned = shared.directory orelse return original;
+        const other = self.blocks[i].shared.directory orelse return original;
+        if (other.shared != pinned.shared) return original;
+        const found = self.readers[i].locationAt(one_based - 1) catch return original;
+        if (found != .vector or found.vector.encoding != .float32 or
+            found.vector.dims != b.location.dims or found.vector.vector_checksum != b.location.vector_checksum) return original;
+        var location = found.vector;
+        location.source_sequence = b.location.source_sequence;
+        location.revision = b.location.revision;
+        if (redirects) |count| count.* += 1;
+        return .{ .block = .{
+            .owner = b.owner,
+            .reader_index = i,
+            .reader_generation = b.reader_generation,
+            .reader_shard_id = shard,
             .location = location,
         } };
     }
@@ -3291,9 +3813,11 @@ pub const Opened = struct {
         const target_shard: u32 = @intCast(hash & (@as(u64, manifest.shard_count) - 1));
         const shard_start = self.shard_offsets[target_shard];
         var order_pos = self.shard_offsets[target_shard + 1];
+        const membership = if (self.shared_catalog) |c| c.membership else null;
         while (order_pos > shard_start) {
             order_pos -= 1;
             const reader_index = self.reader_order[order_pos];
+            if (membership) |filter| if (!filter.mayContain(reader_index, hash)) continue;
             const reader = self.readers[reader_index];
             const found = try reader.locateHashed(key, hash, max_source_sequence, null);
             switch (found) {
@@ -3564,14 +4088,6 @@ pub const Opened = struct {
         return total;
     }
 
-    /// Releases clean immutable pages accumulated by a one-pass projection
-    /// build while retaining every mmap and generation lease. This is not a
-    /// query-cache eviction policy: callers use it only after copying the
-    /// requested projection bytes into a different immutable generation.
-    pub fn discardResidentPagesAfterMaintenanceScan(self: *const Opened) void {
-        for (self.blocks) |block| block.discardResidentPages();
-    }
-
     /// Returns a zero-copy generation-leased compact view for latency-critical
     /// query scoring. Mapped blocks were admitted with MADV_RANDOM, so this
     /// faults only the vector pages selected by the ANN candidate shell and
@@ -3787,6 +4303,50 @@ pub const Opened = struct {
         return manager.dense_exact_mapped and located == .block and located.block.location.encoding == .float32;
     }
 
+    // Mapped float32 batches can range from already resident to one fault per
+    // vector. Let the dispatcher measure the first reads before adding workers.
+    fn adaptiveMappedExactReads(self: *const Opened, requests: []const ExactReadRequest) bool {
+        if (requests.len < 2) return false;
+        var mapped: usize = 0;
+        for (requests) |request| {
+            // WAL records already borrow resident bytes from this read view.
+            // Their presence must not disable cold-page detection and advice
+            // for the mapped portion of a mixed rerank wave.
+            if (request.located == .wal) continue;
+            if (!self.exactMappedEnabled(request.located)) return false;
+            mapped += 1;
+        }
+        return mapped >= 2;
+    }
+
+    fn adviseColdExactReads(self: *const Opened, requests: []const ExactReadRequest) void {
+        const manager = self.resource_manager orelse return;
+        if (manager.dense_exact_mapped) self.adviseMappedFloat32Reads(requests);
+    }
+
+    fn adviseMappedFloat32Reads(self: *const Opened, requests: anytype) void {
+        if (comptime builtin.os.tag != .linux) return;
+        const page_size = std.heap.pageSize();
+        var pending: ?ExactAdviceExtent = null;
+        defer if (pending) |extent| extent.submit();
+        for (requests) |*request| {
+            if (request.located != .block or request.located.block.location.encoding != .float32) continue;
+            const block = request.located.block;
+            const owner = block.owner orelse self;
+            _ = owner.readerForLocated(block.reader_index, block.reader_generation, block.reader_shard_id) catch continue;
+            const retained = owner.blocks[block.reader_index];
+            if (retained.shared.payload != .mapped) continue;
+            const mapping = retained.shared.payload.mapped.bytes;
+            const range = exactReadAdviceRange(mapping.len, block.location.vector_offset, block.location.vector_len, page_size) orelse continue;
+            const next: ExactAdviceExtent = .{ .base = mapping.ptr, .start = range.start, .end = @min(mapping.len, std.mem.alignForward(usize, range.end, page_size)) };
+            if (pending) |*extent| {
+                if (extent.merge(next)) continue;
+                extent.submit();
+            }
+            pending = next;
+        }
+    }
+
     /// Sort complete requests, including their destinations, by retained file
     /// and offset. No payload copy or persistent physical address is introduced.
     pub fn orderExactReadsByLocation(self: *const Opened, requests: []ExactReadRequest) void {
@@ -3797,7 +4357,7 @@ pub const Opened = struct {
         self.orderPayloadReadsByLocation(ProjectionReadRequest, requests);
     }
 
-    fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
+    pub fn orderPayloadReadsByLocation(self: *const Opened, comptime Request: type, requests: []Request) void {
         const Order = struct {
             fn lessThan(opened: *const Opened, a: Request, b: Request) bool {
                 if (a.located == .wal) return b.located != .wal;
@@ -3961,6 +4521,522 @@ fn runPositionalReadBatch(
     return runPositionalReadBatchProfiled(Request, context, maybe_io, requests, run, resource_manager, null);
 }
 
+// Limit speculative I/O to the requested float32 payload and at most two
+// OS pages per candidate. All bounds and checksums are rechecked by viewExact.
+// Coalesce only pages already requested within the dispatched 16-vector
+// wave. In particular, never bridge a sparse gap or a mapping boundary.
+/// Time bounded groups of already located exact payload reads. Keep a warm
+/// wave inline and issue advice only after a slow group with useful work left.
+/// Construct a new window after sorting each wave, excluding location and sort.
+pub const MappedPayloadWindow = struct {
+    last_start_ns: u64 = 0,
+    last_count: usize = 0,
+    advised_windows: usize = 0,
+
+    pub fn end(self: *@This(), opened: *const Opened, requests: anytype, start: usize) usize {
+        if (comptime builtin.os.tag != .linux) return requests.len;
+        if (opened.resource_manager) |manager| if (!manager.dense_read_cold_advice) return requests.len;
+        const remaining = requests.len - start;
+        if (remaining <= 2) return requests.len;
+        const next = self.plan(remaining, readWindowClock({}));
+        if (next.advise) opened.adviseMappedFloat32Reads(requests[start..][0..next.count]);
+        return start + next.count;
+    }
+
+    fn plan(self: *@This(), remaining: usize, now: u64) struct { count: usize, advise: bool } {
+        const cold = self.advised_windows > 0 or (self.last_count != 0 and
+            adaptiveReadWorkers(remaining, (now -| self.last_start_ns) / self.last_count) > 1);
+        const count = @min(remaining, if (self.last_count == 0) @as(usize, 2) else 16);
+        if (cold) self.advised_windows += 1;
+        self.last_start_ns = now;
+        self.last_count = count;
+        return .{ .count = count, .advise = cold };
+    }
+};
+
+// Experimental bulk split planner. Never change a mapping's policy for
+// other readers. Advice covers only small reference files, on repeated
+// cold matrix lookups, bounded per wave and per apply.
+pub const SplitReferenceAdvice = struct {
+    const wave_limit = 8 * 1024 * 1024;
+    const apply_limit = 256 * 1024 * 1024;
+    next: usize = 0,
+    issued: usize = 0,
+    cold_rows: usize = 0,
+
+    pub fn observe(self: *@This(), count: usize, elapsed: u64) void {
+        if (count != 0 and elapsed / count >= 100 * std.time.ns_per_us) self.cold_rows +|= count;
+    }
+
+    fn allowance(self: @This()) usize {
+        if (self.cold_rows < 512) return 0;
+        return @min(wave_limit, apply_limit - self.issued);
+    }
+
+    pub fn submit(self: *@This(), refs: *const Opened) void {
+        if (comptime builtin.os.tag != .linux) return;
+        if (refs.resource_manager) |manager| if (!manager.dense_read_cold_advice) return;
+        var left = self.allowance();
+        // Keep only a numeric cursor. Use the current lease for every
+        // lookup and never retain a mapping beyond the load.
+        const end = @min(refs.blocks.len, self.next +| 128);
+        while (left > 0 and self.next < end) : (self.next += 1) {
+            if (refs.readers[self.next].encoding != .artifact_reference) continue;
+            const payload = refs.blocks[self.next].shared.payload;
+            if (payload != .mapped) continue;
+            const map = payload.mapped.bytes;
+            const size = std.mem.alignForward(usize, map.len, std.heap.pageSize());
+            if (size > wave_limit) continue;
+            if (size > left) break;
+            std.posix.madvise(map.ptr, map.len, std.posix.MADV.WILLNEED) catch continue;
+            self.issued += size;
+            left -= size;
+        }
+    }
+};
+
+test "retained split matrix native lookup benchmark limits speculative reference reads" {
+    var advice: SplitReferenceAdvice = .{};
+    advice.observe(11717, 24 * std.time.ns_per_ms);
+    advice.observe(166, 5 * std.time.ns_per_s);
+    try std.testing.expectEqual(0, advice.allowance());
+    advice.observe(346, std.time.ns_per_s);
+    try std.testing.expectEqual(SplitReferenceAdvice.wave_limit, advice.allowance());
+    advice.issued = SplitReferenceAdvice.apply_limit - 4096;
+    try std.testing.expectEqual(4096, advice.allowance());
+    advice.issued += 4096;
+    try std.testing.expectEqual(0, advice.allowance());
+}
+
+test "retained split matrix native lookup benchmark activates advice after a warm prefix" {
+    var state: MappedPayloadWindow = .{};
+    const probe = state.plan(64, 100);
+    try std.testing.expectEqual(@as(usize, 2), probe.count);
+    try std.testing.expect(!probe.advise);
+    try std.testing.expect(!state.plan(62, 2_100).advise);
+    const cold = state.plan(46, 162_100);
+    try std.testing.expect(cold.advise);
+    try std.testing.expectEqual(@as(usize, 16), cold.count);
+    try std.testing.expect(state.plan(30, 163_100).advise);
+    try std.testing.expectEqual(@as(usize, 14), state.plan(14, 164_100).count);
+    try std.testing.expectEqual(@as(usize, 3), state.advised_windows);
+}
+
+const ExactAdviceExtent = struct {
+    base: [*]const u8,
+    start: usize,
+    end: usize,
+
+    fn merge(self: *@This(), next: @This()) bool {
+        if (self.base != next.base or next.start > self.end or next.end < self.start) return false;
+        self.start = @min(self.start, next.start);
+        self.end = @max(self.end, next.end);
+        return true;
+    }
+
+    fn submit(self: @This()) void {
+        std.posix.madvise(@alignCast(@constCast(self.base + self.start)), self.end - self.start, std.posix.MADV.WILLNEED) catch {};
+    }
+};
+
+test "cold exact advice merges adjacent pages without reading gaps or crossing files" {
+    const base = "first".ptr;
+    var extent: ExactAdviceExtent = .{ .base = base, .start = 4096, .end = 8192 };
+    try std.testing.expect(extent.merge(.{ .base = base, .start = 8192, .end = 12288 }));
+    try std.testing.expect(extent.merge(.{ .base = base, .start = 0, .end = 8192 }));
+    try std.testing.expect(!extent.merge(.{ .base = base, .start = 16384, .end = 20480 }));
+    try std.testing.expect(!extent.merge(.{ .base = "second".ptr, .start = 4096, .end = 8192 }));
+    try std.testing.expectEqual(@as(usize, 0), extent.start);
+    try std.testing.expectEqual(@as(usize, 12288), extent.end);
+}
+
+fn exactReadAdviceRange(bytes: usize, offset: usize, len: usize, page_size: usize) ?struct { start: usize, end: usize } {
+    if (len == 0 or offset > bytes or len > bytes - offset) return null;
+    const start = std.mem.alignBackward(usize, offset, page_size);
+    const end = offset + len;
+    if (end - start > 2 * page_size) return null;
+    return .{ .start = start, .end = end };
+}
+
+test {
+    _ = @import("posting_directory_reads_bench.zig");
+}
+
+test "cold mapped exact candidate latency benchmark" {
+    if (comptime builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!@import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_READS")) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var disk = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    const rows = 16384;
+    const Directory = @import("vector_member_directory.zig").Directory;
+    const locality = if (std.c.getenv("ANTFLY_BENCH_DENSE_LOCALITY")) |name| std.mem.span(name) else "";
+    const posting_order = std.mem.eql(u8, locality, "posting");
+    if (locality.len != 0 and !posting_order and !std.mem.eql(u8, locality, "member")) return error.InvalidBenchmarkLayout;
+    const Layout = struct {
+        // 128 lists of 128 members. Transposition is its own inverse.
+        fn transpose(row: usize) usize {
+            return row % 128 * 128 + row / 128;
+        }
+    };
+    const build_start = readWindowClock({});
+    {
+        var store = try Store.open(a, disk.storage(), path);
+        defer store.deinit();
+        var writer = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, rows, .float32);
+        defer writer.deinit();
+        var coords: [768]f32 = undefined;
+        for (0..rows) |i| {
+            const member = if (posting_order) Layout.transpose(i) else i;
+            for (&coords, 0..) |*v, j| v.* = @floatFromInt(member + j);
+            try writer.appendVector("candidate", i + 1, member + 1, &coords);
+        }
+        const bytes = try writer.build();
+        defer a.free(bytes);
+        store.covered_source_sequence = rows;
+        try store.publishGeneration(1, rows, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+    }
+    const build_ns = readWindowClock({}) - build_start;
+    const open_start = readWindowClock({});
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    manager.dense_exact_mapped = true;
+    var opened = try Store.openWithBlocks(a, disk.storage(), path);
+    defer opened.deinit();
+    opened.resource_manager = &manager;
+    var runtime = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(4) });
+    defer runtime.deinit();
+    const file_path = try opened.store.blockPathAlloc(1, 0);
+    defer a.free(file_path);
+    const file = try std.Io.Dir.cwd().openFile(io, file_path, .{});
+    defer file.close(io);
+    const open_ns = readWindowClock({}) - open_start;
+    const concurrent = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COLD_CONCURRENT");
+    const clients: usize = if (concurrent) 8 else 1;
+    // Fixture-only comparison of persisted member references in the candidate
+    // stream versus a second immutable, ID-keyed metadata lookup. Both read
+    // real exact vectors and group each wave by physical block location.
+    const ReferenceFile = struct {
+        file: std.Io.File,
+        map: []align(std.heap.page_size_min) u8,
+        fn create(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !@This() {
+            const f = try dir.createFile(std.testing.io, name, .{ .read = true });
+            errdefer f.close(std.testing.io);
+            try f.writeStreamingAll(std.testing.io, bytes);
+            try f.sync(std.testing.io);
+            const m = try std.posix.mmap(null, bytes.len, .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+            return .{ .file = f, .map = m };
+        }
+        fn evict(self: @This()) !void {
+            try std.posix.madvise(self.map.ptr, self.map.len, std.posix.MADV.DONTNEED);
+            try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(self.file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        }
+        fn close(self: @This()) void {
+            std.posix.munmap(self.map);
+            self.file.close(std.testing.io);
+        }
+        fn record(row: usize, physical: usize) [24]u8 {
+            var r: [24]u8 = undefined;
+            std.mem.writeInt(u64, r[0..8], row + 1, .little);
+            std.mem.writeInt(u64, r[8..16], 1, .little);
+            std.mem.writeInt(u32, r[16..20], 0, .little);
+            std.mem.writeInt(u32, r[20..24], @intCast(physical), .little);
+            return r;
+        }
+    };
+    const Query = struct {
+        requests: [709]ExactReadRequest,
+        candidate_bytes: []const u8 = &.{},
+        separate: ?*vectorindex.hbc_vector_directory.Reader = null,
+        compact: ?Directory = null,
+        count: usize = 709,
+        elapsed_ns: u64 = 0,
+        failure: ?anyerror = null,
+
+        fn run(self: *@This(), snapshot: *const Opened, read_io: std.Io, gate: *std.Io.Event, ready: *std.atomic.Value(usize), dispatch_io: std.Io) void {
+            _ = ready.fetchAdd(1, .release);
+            gate.waitUncancelable(dispatch_io);
+            self.execute(snapshot, read_io);
+        }
+
+        fn execute(self: *@This(), snapshot: *const Opened, read_io: std.Io) void {
+            const start = readWindowClock({});
+            self.read(snapshot, read_io) catch |err| {
+                self.failure = err;
+            };
+            self.elapsed_ns = readWindowClock({}) - start;
+        }
+
+        fn read(self: *@This(), snapshot: *const Opened, read_io: std.Io) !void {
+            var count: usize = 0;
+            while (count < self.count) {
+                const end = @min(count + 128, self.count);
+                if (self.candidate_bytes.len != 0) {
+                    // Use the sorted batch resolver used by production for misses.
+                    const Order = struct {
+                        member: u64,
+                        slot: usize,
+                        fn less(_: void, lhs: @This(), rhs: @This()) bool {
+                            return lhs.member < rhs.member;
+                        }
+                    };
+                    var restored: [128]?[]const u8 = undefined;
+                    if (self.separate) |directory| {
+                        var order: [128]Order = undefined;
+                        const n = end - count;
+                        for (order[0..n], 0..) |*row, i| row.* = .{
+                            .member = std.mem.readInt(u64, self.candidate_bytes[(count + i) * 8 ..][0..8], .little),
+                            .slot = i,
+                        };
+                        std.mem.sort(Order, order[0..n], {}, Order.less);
+                        var ids: [128]u64 = undefined;
+                        var values: [128]?[]const u8 = undefined;
+                        for (order[0..n], 0..) |row, i| ids[i] = row.member;
+                        try directory.getManySorted(.metadata, ids[0..n], values[0..n]);
+                        for (order[0..n], values[0..n]) |row, value| restored[row.slot] = value;
+                    }
+                    for (self.requests[count..end], count..) |*request, i| {
+                        const stride: usize = if (self.separate == null and self.compact == null) 24 else 8;
+                        const candidate = self.candidate_bytes[i * stride ..][0..stride];
+                        const member = std.mem.readInt(u64, candidate[0..8], .little);
+                        const row = if (self.compact) |plane| compact: {
+                            const loc = plane.lookup(1, snapshot.readers[0].generation, member) orelse return error.MissingCandidate;
+                            if (loc.reader != 0) return error.StaleCandidateReference;
+                            break :compact loc.row;
+                        } else ref_row: {
+                            const ref = if (self.separate != null) restored[i - count] orelse return error.MissingCandidate else candidate;
+                            if (ref.len != 24 or std.mem.readInt(u64, ref[0..8], .little) != member or
+                                std.mem.readInt(u64, ref[8..16], .little) != snapshot.readers[0].generation or
+                                std.mem.readInt(u32, ref[16..20], .little) != snapshot.readers[0].shard_id) return error.StaleCandidateReference;
+                            break :ref_row std.mem.readInt(u32, ref[20..24], .little);
+                        };
+                        const found = try snapshot.readers[0].locationAt(row);
+                        if (found != .vector or found.vector.revision != member) return error.WrongCandidateReference;
+                        request.* = .{ .located = .{ .block = .{ .reader_index = 0, .reader_generation = snapshot.readers[0].generation, .reader_shard_id = snapshot.readers[0].shard_id, .location = found.vector } }, .result_position = member - 1, .scratch = &.{} };
+                    }
+                }
+                if (self.candidate_bytes.len != 0) snapshot.orderExactReadsByLocation(self.requests[count..end]);
+                _ = try snapshot.readExactIntoBatch(read_io, self.requests[count..end]);
+                count = end;
+            }
+        }
+    };
+    const queries = try a.alloc(Query, clients);
+    defer a.free(queries);
+    const mixed = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_MIXED_WAL");
+    const wal_stride = 25;
+    const wal_rows = if (mixed) queries.len * ((709 + wal_stride - 1) / wal_stride) else 0;
+    const resident = try a.alloc([768]f32, wal_rows);
+    defer a.free(resident);
+    var wal_index: usize = 0;
+    var rng: u32 = 41295;
+    for (queries, 0..) |*query, client| {
+        query.* = .{ .requests = undefined };
+        for (&query.requests, 0..) |*request, i| {
+            rng = rng *% 1664525 +% 1013904223;
+            // Six nearby lists per caller, with overlap between neighboring callers.
+            const row = if (locality.len == 0) (rng >> 8) % rows else Layout.transpose((client * 512 + i) % rows);
+            const physical = if (posting_order) Layout.transpose(row) else row;
+            if (mixed and i % wal_stride == 0) {
+                const components = &resident[wal_index];
+                wal_index += 1;
+                for (components, 0..) |*component, column| component.* = @floatFromInt(row + column);
+                request.* = .{ .located = .{ .wal = .{
+                    .source_sequence = row + 1,
+                    .revision = row + 1,
+                    .dims = 768,
+                    .bytes = std.mem.sliceAsBytes(components),
+                } }, .result_position = row, .scratch = &.{} };
+                continue;
+            }
+            request.* = .{ .located = .{ .block = .{
+                .reader_index = 0,
+                .reader_generation = 1,
+                .reader_shard_id = 0,
+                .location = (try opened.readers[0].locationAt(physical)).vector,
+            } }, .result_position = row, .scratch = &.{} };
+        }
+        if (mixed) {
+            var start: usize = 0;
+            while (start < query.requests.len) : (start += 128)
+                opened.orderExactReadsByLocation(query.requests[start..@min(start + 128, query.requests.len)]);
+        }
+    }
+    const reference_mode = if (std.c.getenv("ANTFLY_BENCH_DENSE_REFERENCE_LAYOUT")) |name| std.mem.span(name) else "";
+    const embedded = std.mem.eql(u8, reference_mode, "embedded");
+    var candidates: ?ReferenceFile = null;
+    defer if (candidates) |f| f.close();
+    var directory: ?ReferenceFile = null;
+    defer if (directory) |f| f.close();
+    var metadata: ?vectorindex.hbc_vector_directory.Reader = null;
+    defer if (metadata) |*m| m.deinit();
+    const compact = std.mem.eql(u8, reference_mode, "compact");
+    const plane = try a.alloc(Directory.Location, if (compact) rows else 0);
+    defer a.free(plane);
+    var locator_open_ns: u64 = 0;
+    const directory_start = readWindowClock({});
+    if (reference_mode.len != 0) {
+        if (mixed or (!embedded and !compact and !std.mem.eql(u8, reference_mode, "separate"))) return error.InvalidBenchmarkLayout;
+        if (!embedded and !compact) {
+            var writer = try vectorindex.hbc_vector_directory.Writer.init(a);
+            defer writer.deinit();
+            for (0..rows) |i| try writer.appendRow(i + 1, null, &ReferenceFile.record(i, if (posting_order) Layout.transpose(i) else i));
+            const bytes = try writer.build();
+            defer a.free(bytes);
+            directory = try ReferenceFile.create(tmp.dir, "metadata", bytes);
+            metadata = try vectorindex.hbc_vector_directory.Reader.init(a, directory.?.map);
+            metadata.?.mapped_checksum_reads = true;
+        }
+        if (compact) {
+            // The publisher emits the member-to-row directory as it assigns
+            // physical rows. Charge cold reading and verifying those bytes to
+            // opening, before measuring the first query.
+            for (0..rows) |physical| {
+                const member = if (posting_order) Layout.transpose(physical) else physical;
+                plane[member] = .{ .reader = 0, .row = @intCast(physical) };
+            }
+            const data = std.mem.sliceAsBytes(plane);
+            const expected = std.hash.Wyhash.hash(1, data);
+            const persisted = try ReferenceFile.create(tmp.dir, "locator", data);
+            defer persisted.close();
+            try persisted.evict();
+            const restore_start = readWindowClock({});
+            @memcpy(data, persisted.map);
+            if (std.hash.Wyhash.hash(1, data) != expected) return error.InvalidLocatorDirectory;
+            locator_open_ns = readWindowClock({}) - restore_start;
+        }
+        const stride: usize = if (embedded) 24 else 8;
+        var records: std.ArrayList(u8) = .empty;
+        defer records.deinit(a);
+        const sparse = @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_REFERENCE_SPARSE");
+        for (queries) |*query| {
+            if (sparse) query.count = 1;
+            for (query.requests[0..query.count]) |request| try records.appendSlice(a, ReferenceFile.record(request.result_position, if (posting_order) Layout.transpose(request.result_position) else request.result_position)[0..stride]);
+        }
+        candidates = try ReferenceFile.create(tmp.dir, "candidates", records.items);
+        for (queries, 0..) |*query, i| {
+            const length = query.count * stride;
+            query.candidate_bytes = candidates.?.map[i * length ..][0..length];
+            if (compact) query.compact = Directory.init(1, 1, 1, plane, 128 * 1024) orelse return error.DirectoryBudgetExceeded;
+            query.separate = if (metadata) |*m| m else null;
+        }
+    }
+    std.debug.print("DENSE_LAYOUT locality={s} references={s} vector_file_bytes={d} build_ns={d} open_ns={d} locator_and_candidate_build_ns={d} resident_locator_bytes={d} cold_locator_open_ns={d} metadata_file_bytes={d}\n", .{ locality, reference_mode, opened.blocks[0].shared.payload.mapped.bytes.len, build_ns, open_ns, readWindowClock({}) - directory_start, plane.len * @sizeOf(Directory.Location), locator_open_ns, if (directory) |f| f.map.len else plane.len * @sizeOf(Directory.Location) });
+    // Separate query callers share the same production helper budget, as
+    // concurrent requests to one index do. Only the fixture's mapping is evicted.
+    var callers = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(clients) });
+    defer callers.deinit();
+    const dispatch_io = callers.io();
+    const mapping = opened.blocks[0].shared.payload.mapped.bytes;
+    const page_size = std.heap.pageSize();
+    const page_users = try a.alloc(u8, std.math.divCeil(usize, mapping.len, page_size) catch unreachable);
+    defer a.free(page_users);
+    @memset(page_users, 0);
+    for (queries, 0..) |*query, qi| {
+        for (query.requests[0..query.count]) |*request| {
+            if (request.located == .wal) continue;
+            const loc = request.located.block.location;
+            const first_page = loc.vector_offset / page_size;
+            const last_page = (loc.vector_offset + loc.vector_len - 1) / page_size;
+            for (page_users[first_page .. last_page + 1]) |*mask| mask.* |= @as(u8, 1) << @intCast(qi);
+        }
+    }
+    var unique_pages: usize = 0;
+    var shared_pages: usize = 0;
+    var client_pages: usize = 0;
+    for (page_users) |mask| {
+        const uses = @popCount(mask);
+        unique_pages += @intFromBool(uses != 0);
+        shared_pages += @intFromBool(uses > 1);
+        client_pages += uses;
+    }
+    std.debug.print("DENSE_FOOTPRINT page_bytes={d} unique_pages={d} shared_by_multiple_clients={d} sum_client_unique_pages={d}\n", .{ page_size, unique_pages, shared_pages, client_pages });
+    const Device = @import("benchmark_device_io.zig").Device;
+    const paired = concurrent and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_CALLERS");
+    const serial_modes: []const bool = if (paired) &.{ true, false } else &.{false};
+    const compare = !concurrent or @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_DENSE_COMPARE_ADVICE");
+    const modes: []const bool = if (compare) &.{ false, true, true, false } else &.{true};
+    for (modes) |advice| for (serial_modes) |serial| {
+        // The original all-mapped policy disabled both adaptive dispatch and
+        // advice for each mixed batch. Compare it on the exact same requests.
+        manager.dense_read_adaptive = if (mixed and !advice) false else null;
+        manager.dense_read_cold_advice = advice;
+        try std.posix.madvise(mapping.ptr, mapping.len, std.posix.MADV.DONTNEED);
+        try std.testing.expectEqual(@as(usize, 0), std.os.linux.fadvise(file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED));
+        if (candidates) |f| try f.evict();
+        if (directory) |f| try f.evict();
+        for ([_]bool{ false, true }) |warm| {
+            var ready = std.atomic.Value(usize).init(0);
+            var gate: std.Io.Event = .unset;
+            var threads: [8]std.Io.Future(void) = undefined;
+            var started: usize = 0;
+            {
+                defer {
+                    gate.set(dispatch_io);
+                    for (threads[0..started]) |*task| task.await(dispatch_io);
+                }
+                if (!serial) for (queries) |*query| {
+                    threads[started] = try dispatch_io.concurrent(Query.run, .{ query, &opened, runtime.io(), &gate, &ready, dispatch_io });
+                    started += 1;
+                };
+                while (ready.load(.acquire) != started) try dispatch_io.sleep(.fromMilliseconds(1), .awake);
+                const device_before = try Device.sample();
+                const before = std.posix.getrusage(std.posix.rusage.SELF);
+                const wave_start = readWindowClock({});
+                gate.set(dispatch_io);
+                if (serial) for (queries) |*query| query.execute(&opened, runtime.io());
+                for (threads[0..started]) |*task| task.await(dispatch_io);
+                const wave_ns = readWindowClock({}) - wave_start;
+                started = 0;
+                const after = std.posix.getrusage(std.posix.rusage.SELF);
+                if (device_before) |prev| {
+                    const next = (try Device.sample()).?;
+                    std.debug.print("DENSE_DEVICE serial={} advice={} warm={} reads={d} bytes={d}\n", .{ serial, advice, warm, next.reads - prev.reads, next.bytes - prev.bytes });
+                }
+                var fastest: u64 = std.math.maxInt(u64);
+                var slowest: u64 = 0;
+                for (queries, 0..) |*query, query_index| {
+                    if (query.failure) |err| return err;
+                    fastest = @min(fastest, query.elapsed_ns);
+                    slowest = @max(slowest, query.elapsed_ns);
+                    for (query.requests[0..query.count]) |*request| {
+                        if (request.err) |err| return err;
+                        const vector = request.value.?.vectorView().?;
+                        try std.testing.expectEqual(@as(usize, 768), vector.len);
+                        const target_row = query_index * 512 + 3;
+                        var squared_distance: f64 = 0;
+                        for (vector, 0..) |component, column| {
+                            try std.testing.expectEqual(@as(f32, @floatFromInt(request.result_position + column)), component);
+                            const delta = @as(f64, component) - @as(f64, @floatFromInt(target_row + column));
+                            squared_distance += delta * delta;
+                        }
+                        // Every exact L2 score, including ties, must match the
+                        // closed-form oracle for this frozen destination slot.
+                        const delta = @as(f64, @floatFromInt(request.result_position)) - @as(f64, @floatFromInt(target_row));
+                        try std.testing.expectEqual(768 * delta * delta, squared_distance);
+                    }
+                }
+                std.debug.print("DENSE_RESULT advice={} warm={} candidates={d} ns={d} major_faults={d} clients={d} fastest_ns={d} input_blocks={d} serial={} wave_ns={d}\n", .{ advice, warm, queries[0].count, slowest, after.majflt - before.majflt, clients, fastest, after.inblock - before.inblock, serial, wave_ns });
+            }
+        }
+    };
+}
+
+test "storage.vector_block_store adaptive reads detect cold pages with bounded exact payload advice" {
+    const page = 4096;
+    const range = exactReadAdviceRange(3 * page, page - 20, 3072, page).?;
+    try std.testing.expectEqual(@as(usize, 0), range.start);
+    try std.testing.expectEqual(@as(usize, page - 20 + 3072), range.end);
+    try std.testing.expect(exactReadAdviceRange(page, page - 1, 2, page) == null);
+    try std.testing.expect(exactReadAdviceRange(3 * page, 0, 2 * page + 1, page) == null);
+    try std.testing.expect(exactReadAdviceRange(page, 0, 0, page) == null);
+}
+
 fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
     // Dispatch has a fixed cost; require both expensive individual reads and
     // enough remaining work to amortize it. The resource manager still admits
@@ -3970,6 +5046,32 @@ fn adaptiveReadWorkers(remaining: usize, per_read_ns: u64) usize {
         @min(remaining, Opened.positional_read_wave)
     else
         1;
+}
+
+// Time every completed window: two resident reads can precede page faults
+// elsewhere in a physically ordered batch. Keep the hot path amortized.
+fn adaptiveReadPrefix(context: anytype, requests: anytype, comptime run: anytype, comptime now: anytype, stats: ?*ReadDispatchStats) !usize {
+    var completed: usize = 0;
+    var window: usize = 2;
+    while (completed < requests.len) {
+        const end = @min(requests.len, completed + window);
+        const start = now(context);
+        for (requests[completed..end]) |*request| try run(context, request);
+        const elapsed = now(context) -| start;
+        const count = end - completed;
+        completed = end;
+        if (stats) |p| {
+            p.adaptive_probe_ns += elapsed;
+            p.caller_ns += elapsed;
+        }
+        if (adaptiveReadWorkers(requests.len - completed, elapsed / count) > 1) break;
+        window = 16;
+    }
+    return completed;
+}
+
+fn readWindowClock(_: anytype) u64 {
+    return @import("antfly_platform").time.monotonicNs();
 }
 
 fn runPositionalReadBatchProfiled(
@@ -4004,37 +5106,20 @@ fn runPositionalReadBatchProfiled(
         return;
     }
 
-    // Sample actual reads again in every bounded batch. A previously warm
-    // generation can be evicted; its age is not a residency signal. Reprobe
-    // every 32 entries so a warm prefix cannot serialize a large cold suffix.
-    var completed: usize = 0;
-    const adaptive = if (resource_manager) |m| m.dense_read_adaptive else false;
+    const adaptive = if (resource_manager) |m|
+        m.dense_read_adaptive orelse (Request == ExactReadRequest and context.adaptiveMappedExactReads(requests))
+    else
+        false;
+    const completed = if (adaptive)
+        try adaptiveReadPrefix(context, requests, run, readWindowClock, stats)
+    else
+        0;
     if (adaptive) {
-        while (completed < requests.len) {
-            const end = @min(requests.len, completed + 2);
-            const probe_start = time.monotonicNs();
-            for (requests[completed..end]) |*request| try run(context, request);
-            const elapsed = time.monotonicNs() -| probe_start;
-            const measured = end - completed;
-            completed = end;
-            if (stats) |p| {
-                p.adaptive_probe_ns += elapsed;
-                p.caller_ns += elapsed;
-            }
-            if (adaptiveReadWorkers(requests.len - completed, elapsed / measured) > 1) {
-                if (stats) |p| p.adaptive_wide_batches += 1;
-                break;
-            }
-            const inline_end = @min(requests.len, completed + 30);
-            const inline_start = if (stats != null) time.monotonicNs() else 0;
-            for (requests[completed..inline_end]) |*request| try run(context, request);
-            if (stats) |p| p.caller_ns += time.monotonicNs() -| inline_start;
-            completed = inline_end;
-        }
         if (completed == requests.len) {
             if (stats) |p| p.adaptive_inline_batches += 1;
             return;
         }
+        if (stats) |p| p.adaptive_wide_batches += 1;
     }
 
     // Keep the same bounded physical concurrency without allocating a task
@@ -4046,6 +5131,7 @@ fn runPositionalReadBatchProfiled(
         next: std.atomic.Value(usize) = .init(0),
         manager: ?*resource_manager_mod.ResourceManager,
         profiled: bool,
+        cold_mapped: bool,
         worker_wall_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
         worker_start_delay_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
@@ -4063,11 +5149,17 @@ fn runPositionalReadBatchProfiled(
             while (true) {
                 const index = work.next.fetchAdd(1, .monotonic);
                 if (index >= work.requests.len) return;
+                if (comptime builtin.os.tag == .linux and Request == ExactReadRequest and @TypeOf(context) == *const Opened) {
+                    // Only hint after real reads crossed the adaptive latency
+                    // threshold. Hot batches finish inline without system calls.
+                    if (work.cold_mapped and index % 16 == 0)
+                        work.context.adviseColdExactReads(work.requests[index..][0..@min(16, work.requests.len - index)]);
+                }
                 try run(work.context, &work.requests[index]);
             }
         }
     };
-    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null };
+    var work: Work = .{ .context = context, .requests = requests[completed..], .manager = resource_manager, .profiled = stats != null, .cold_mapped = adaptive and completed != 0 and resource_manager.?.dense_read_cold_advice };
     var group = std.Io.Group.init;
     // Drain all tasks even if the caller is cancelled while doing its share:
     // request buffers and the stack-owned queue must never escape this call.
@@ -4122,6 +5214,13 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     opened.resource_manager = &manager;
     const located = (try opened.locateHashed("a", vector_block.keyHash("a"), 1, 1)).vector;
     var requests = [_]ExactReadRequest{.{ .located = located, .scratch = &.{} }};
+    const mapped_pair = [_]ExactReadRequest{ requests[0], requests[0] };
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&requests));
+    try std.testing.expect(opened.adaptiveMappedExactReads(&mapped_pair));
+    const resident = ExactReadRequest{ .located = .{ .wal = .{ .source_sequence = 1, .revision = 1, .bytes = "", .dims = 0 } }, .scratch = &.{} };
+    try std.testing.expect(opened.adaptiveMappedExactReads(&.{ resident, requests[0], requests[0] }));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&.{ resident, requests[0] }));
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&.{ resident, resident }));
     const stats = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(@as(u64, 0), stats.physical_reads);
     try std.testing.expectEqual(@as(u64, 1), stats.dispatch.mapped_requests);
@@ -4138,6 +5237,7 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
     manager.dense_exact_mapped = false;
+    try std.testing.expect(!opened.adaptiveMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);
@@ -4220,7 +5320,8 @@ test "storage.vector_block_store governed read workers release permits on comple
 /// oversized value/residual pair, independent of the vectors in a shard.
 const CompactionMerge = struct {
     // Read-ahead is bounded across all selected inputs and allocated only for
-    // winning payloads. Retained inode descriptors require no new fd permits.
+    // winning payloads. Mapped reads use nonblocking descriptor admission and
+    // fall back to the pinned mapping, so output permits cannot deadlock reads.
     const ReadWindow = struct {
         bytes: []u8 = &.{},
         identity: u64 = 0,
@@ -4253,19 +5354,14 @@ const CompactionMerge = struct {
         all,
         none,
         deltas,
-        selected: []const vector_manifest.Segment,
+        suffix_start: u64,
 
         fn includes(self: Selection, reader: vector_block.Reader, base: u64) bool {
             return switch (self) {
                 .all => true,
                 .none => false,
                 .deltas => reader.generation != base,
-                .selected => |segments| blk: {
-                    for (segments) |segment| {
-                        if (segment.generation == reader.generation and segment.shard_id == reader.shard_id) break :blk true;
-                    }
-                    break :blk false;
-                },
+                .suffix_start => |start| reader.generation != base and reader.generation >= start,
             };
         }
     };
@@ -4656,7 +5752,11 @@ fn openInternalWithState(
     }
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
-    if (retain_blocks) for (store.manifest_segments) |descriptor| {
+    if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
+        if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
+    }
+    var next_validated: usize = 0;
+    if (retain_blocks and block_count == 0) for (store.manifest_segments) |descriptor| {
         if (previous) |old| {
             if (reusableBlockIndex(old, descriptor)) |old_index| {
                 blocks[block_count] = old.blocks[old_index].retain();
@@ -4666,10 +5766,17 @@ fn openInternalWithState(
             }
         }
         var found: ?ValidatedBlock = null;
-        for (validated) |item| if (item.matches(descriptor)) {
+        if (next_validated < validated.len and validated[next_validated].matches(descriptor)) {
+            const item = validated[next_validated];
             found = .{ .block = item.block.retain(), .reader = item.reader };
-            break;
-        };
+            next_validated += 1;
+        } else {
+            // Callers can supply partial or unordered validated leases.
+            for (validated) |item| if (item.matches(descriptor)) {
+                found = .{ .block = item.block.retain(), .reader = item.reader };
+                break;
+            };
+        }
         const item = found orelse try readBlockValidated(&store, descriptor);
         blocks[block_count] = item.block;
         readers[block_count] = item.reader;
@@ -4713,32 +5820,46 @@ fn openInternalWithState(
     }
     const wal_path = try store.walPathAlloc(store.wal_generation);
     defer alloc.free(wal_path);
-    var wal_bytes = try store.readWalBytes(true);
+    const recovered = try store.readWal(true);
+    var wal_bytes = recovered.bytes;
     errdefer alloc.free(wal_bytes);
-    var wal = try vector_wal.Replay.parse(alloc, wal_bytes);
-    errdefer wal.deinit();
+    var wal = recovered.replay;
+    var wal_owned = true;
+    errdefer if (wal_owned) wal.deinit();
     if (wal.committed_bytes < store.wal_committed_bytes) return error.VectorWalShorterThanManifest;
+    const sealed = if (store.manifest) |*manifest| manifest.sealed_wals.slice() else &.{};
     const sealed_bytes: usize = @intCast(if (store.manifest) |manifest| try manifest.sealed_wals.bytes() else 0);
-    var active_replay = try vector_wal.Replay.parse(alloc, wal_bytes[sealed_bytes..]);
-    defer active_replay.deinit();
+    const last_sealed_batch = if (sealed.len == 0) null else sealed[sealed.len - 1].last_batch;
     store.active_wal_min_mutation_sequence = null;
-    for (active_replay.records.items) |record| if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
-        store.active_wal_min_mutation_sequence = @min(store.active_wal_min_mutation_sequence orelse record.source_sequence, record.source_sequence);
-    };
     for (wal.records.items) |record| {
         if (record.kind != .coverage and record.source_sequence < store.segment_covered_source_sequence) return error.VectorWalOverlapsCheckpoint;
         if (record.kind == .upsert or record.kind == .reference or record.kind == .tombstone) {
             store.wal_has_mutations = true;
             store.wal_latest_mutation_sequence = @max(store.wal_latest_mutation_sequence, record.source_sequence);
+            if (last_sealed_batch == null or record.batch_id > last_sealed_batch.?) {
+                store.active_wal_min_mutation_sequence = @min(store.active_wal_min_mutation_sequence orelse record.source_sequence, record.source_sequence);
+            }
         }
     }
     if (wal_bytes.len != wal.committed_bytes) {
-        const committed = try alloc.dupe(u8, wal_bytes[0..wal.committed_bytes]);
-        alloc.free(wal_bytes);
-        wal_bytes = committed;
+        const len = wal.committed_bytes;
+        if (alloc.resize(wal_bytes, len)) {
+            wal_bytes = if (len == 0) &.{} else wal_bytes[0..len];
+            wal.valid_bytes = len;
+        } else {
+            wal.deinit();
+            wal_owned = false;
+            const committed = try alloc.dupe(u8, wal_bytes[0..len]);
+            alloc.free(wal_bytes);
+            wal_bytes = committed;
+            wal = try vector_wal.Replay.parse(alloc, wal_bytes);
+            wal_owned = true;
+        }
         if (!read_only) try atomicReplace(alloc, storage, wal_path, wal_bytes[sealed_bytes..]);
-        wal.deinit();
-        wal = try vector_wal.Replay.parse(alloc, wal_bytes);
+    } else if (prepared == null and !read_only and wal.committed_bytes > sealed_bytes) {
+        // A complete frame may still be in the page cache after failed sync.
+        // Establish durability before a writable owner can reuse that payload.
+        try storage.syncFileContentsAbsolute(wal_path);
     }
     store.wal_committed_bytes = wal.committed_bytes;
     store.last_committed_batch = wal.last_committed_batch;
@@ -4762,10 +5883,15 @@ fn openInternalWithState(
 const BlockIdentity = struct {
     generation: u64,
     shard_id: u32,
+
+    fn compare(self: BlockIdentity, segment: vector_manifest.Segment) std.math.Order {
+        const by_generation = std.math.order(self.generation, segment.generation);
+        return if (by_generation == .eq) std.math.order(self.shard_id, segment.shard_id) else by_generation;
+    }
 };
 
 fn isManagedArtifactName(name: []const u8) bool {
-    return parseWalGeneration(name) != null or parseBlockIdentity(name) != null;
+    return parseWalGeneration(name) != null or parseBlockIdentity(name) != null or parseMetadataGeneration(name) != null;
 }
 
 /// Only a startup owner with no active builders may remove these names.
@@ -4814,6 +5940,7 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try storage.writeFileAbsolute("/vector-gc/wal-99.afvw", "orphan");
     try storage.writeFileAbsolute("/vector-gc/unmanaged", "keep");
 
+    try storage.writeFileAbsolute("/vector-gc/block-88-0.afvb.tmp-7", "staged");
     var store = try Store.open(alloc, storage, "/vector-gc");
     defer store.deinit();
     try std.testing.expectEqual(@as(u64, "orphan".len), try storage.fileSize("/vector-gc/block-99-0.afvb"));
@@ -4822,20 +5949,19 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/wal-99.afvw"));
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/vector-gc/wal-1.afvw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/vector-gc/unmanaged"));
+    try std.testing.expectEqual(@as(u64, "staged".len), try storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
+    _ = try store.reclaimStartupFiles();
+    try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
 }
 
 fn reusableBlockIndex(previous: *const Opened, descriptor: vector_manifest.Segment) ?usize {
-    for (previous.readers, 0..) |reader, index| {
-        if (reader.generation == descriptor.generation and
-            reader.covered_source_sequence == descriptor.covered_source_sequence and
-            reader.shard_id == descriptor.shard_id and
-            previous.blocks[index].bytes().len == descriptor.bytes and
-            reader.admissionChecksum() == descriptor.admission_checksum)
-        {
-            return index;
-        }
-    }
-    return null;
+    if (previous.readers.len == 0) return null;
+    const index = previous.readerIndexForGenerationShard(descriptor.generation, descriptor.shard_id) orelse return null;
+    const reader = previous.readers[index];
+    if (reader.covered_source_sequence != descriptor.covered_source_sequence or
+        previous.blocks[index].bytes().len != descriptor.bytes or
+        reader.admissionChecksum() != descriptor.admission_checksum) return null;
+    return index;
 }
 
 fn walRecordLessThan(replay: *vector_wal.Replay, lhs_index: usize, rhs_index: usize) bool {
@@ -4964,60 +6090,630 @@ pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedB
     return readBlockValidated(store, stagedDescriptor(staged));
 }
 
+// This optional cache has no authority over CURRENT or WAL replay. One
+// generation is rebuilt from its already validated source checkpoint.
+// Missing, partial and relocated generations use the native validation path.
+const image_limit = 16 * 1024 * 1024;
+const catalog_limit = 192 * 1024 * 1024;
+// Count the full image once per mapping, including retired generations
+// pinned by readers. A denied reservation uses native block validation.
+const aggregate_limit = 2 * catalog_limit;
+var metadata_used = std.atomic.Value(usize).init(0);
+
+fn reserveMetadata(counter: *std.atomic.Value(usize), bytes: usize) bool {
+    return reserveWithin(counter, bytes, aggregate_limit);
+}
+
+fn reserveWithin(counter: *std.atomic.Value(usize), bytes: usize, cap: usize) bool {
+    var used = counter.load(.acquire);
+    while (bytes <= cap - used) {
+        used = counter.cmpxchgWeak(used, used + bytes, .acq_rel, .acquire) orelse return true;
+    }
+    return false;
+}
+const image_magic = "AFVMETA1";
+const sharing_magic = "AFVMETA2";
+pub threadlocal var test_share_payloads: bool = false;
+
+fn sharingEnabled() bool {
+    return (builtin.is_test and test_share_payloads) or @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SOURCE_SHARING");
+}
+
+// The existing CRC only selects a possible representative. Compare
+// actual bytes before recording a reference, including signed zeros.
+// Limit the scratch table even for very large generation builds.
+const PayloadBuilder = struct {
+    const Slot = struct { block: u32, row: u32 };
+    seen: std.AutoHashMapUnmanaged(u32, Slot) = .empty,
+
+    fn append(self: *@This(), alloc: Allocator, out: *std.ArrayList(u8), batch: []const ValidatedBlock, index: usize) !void {
+        const reader = batch[index].reader;
+        if (reader.encoding != .float32) return;
+        const start = out.items.len;
+        if (reader.count > (image_limit - 32 - start) / 8) return error.MetadataTooLarge;
+        try out.appendNTimes(alloc, 0, reader.count * 8);
+        for (0..reader.count) |row| {
+            const current = try reader.locationAt(row);
+            if (current != .vector) continue;
+            const loc = current.vector;
+            const prior = self.seen.get(loc.vector_checksum) orelse {
+                if (self.seen.count() < 131072) try self.seen.put(alloc, loc.vector_checksum, .{ .block = @intCast(index), .row = @intCast(row) });
+                continue;
+            };
+            const other = batch[prior.block].reader;
+            const prev = (try other.locationAt(prior.row)).vector;
+            if (prev.dims != loc.dims) continue;
+            const a = reader.data[loc.vector_offset..][0..loc.vector_len];
+            const b = other.data[prev.vector_offset..][0..prev.vector_len];
+            if (!std.mem.eql(u8, a, b)) continue;
+            _ = try loc.projectionValueFromPayload(a);
+            const dst = out.items[start + row * 8 ..][0..8];
+            std.mem.writeInt(u32, dst[0..4], other.shard_id, .little);
+            std.mem.writeInt(u32, dst[4..8], prior.row + 1, .little);
+        }
+    }
+};
+const image_hash = std.crypto.hash.sha2.Sha256;
+const frame_size = 32 + 4 + 4;
+pub threadlocal var test_use_metadata: bool = false;
+
+pub fn metadataEnabled() bool {
+    return (builtin.is_test and test_use_metadata) or @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_METADATA");
+}
+
+fn parseMetadataGeneration(name: []const u8) ?u64 {
+    return parseSingleNumberName(name, "metadata-", ".afvmeta");
+}
+fn metadataPath(store: *const Store, generation: u64) ![]u8 {
+    const name = try std.fmt.allocPrint(store.alloc, "metadata-{d}.afvmeta", .{generation});
+    defer store.alloc.free(name);
+    return std.fs.path.join(store.alloc, &.{ store.root_dir, name });
+}
+fn hasGeneration(segments: []const vector_manifest.Segment, generation: u64) bool {
+    var lo: usize = 0;
+    var hi = segments.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        const g = segments[mid].generation;
+        if (g == generation) return true;
+        if (g < generation) lo = mid + 1 else hi = mid;
+    }
+    return false;
+}
+
+// One ephemeral collector per checkpoint. Borrow only the current writer
+// page. Retain bounded copies for equality checks and sparse hits for
+// publication. Scratch exhaustion disables sharing, never the checkpoint.
+pub const CheckpointSharing = struct {
+    // Bound charged payload, hash table and hit allocations across concurrent builders independently
+    // of serving mappings. Exhaustion only reduces deduplication coverage.
+    const sample_limit = 96 * 1024 * 1024;
+    var sample_bytes = std.atomic.Value(usize).init(0);
+    const Row = struct { shard: u32, row: u32 };
+    const hit_limit = 131072;
+    const Sample = struct { from: Row, bytes: []const u8, repeated: bool = false };
+    const Hit = struct { at: Row, from: Row };
+    alloc: Allocator,
+    budget: *std.atomic.Value(usize) = &sample_bytes,
+    samples: std.AutoHashMapUnmanaged(u32, Sample) = .empty,
+    repeated_samples: usize = 0,
+    hits: std.ArrayList(Hit) = .empty,
+    copied: usize = 0,
+    live: usize = 0,
+    matched_bytes: usize = 0,
+    outstanding: usize = 0,
+    peak: usize = 0,
+    pressure: bool = false,
+    stopped: bool = false,
+    disabled: bool = false,
+
+    // Include both buffers during growth and a conservative allowance for
+    // alignment and allocator bookkeeping. No in-place growth bypasses admission.
+    fn charge(n: usize) usize {
+        return std.mem.alignForward(usize, n, 64) + 64;
+    }
+
+    fn allocate(ptr: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const size = charge(n);
+        if (!reserveWithin(self.budget, size, sample_limit)) {
+            self.pressure = true;
+            return null;
+        }
+        const mem = self.alloc.rawAlloc(n, alignment, ra) orelse {
+            _ = self.budget.fetchSub(size, .acq_rel);
+            return null;
+        };
+        self.outstanding += size;
+        self.peak = @max(self.peak, self.outstanding);
+        return mem;
+    }
+
+    fn free(ptr: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const size = charge(mem.len);
+        self.alloc.rawFree(mem, alignment, ra);
+        self.outstanding -= size;
+        _ = self.budget.fetchSub(size, .acq_rel);
+    }
+
+    fn scratch(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocate, .free = free, .resize = Allocator.noResize, .remap = Allocator.noRemap } };
+    }
+
+    pub fn init(alloc: Allocator) ?CheckpointSharing {
+        return if (metadataEnabled() and sharingEnabled()) .{ .alloc = alloc } else null;
+    }
+
+    pub fn releaseSamples(self: *@This()) void {
+        var iter = self.samples.valueIterator();
+        while (iter.next()) |sample| self.scratch().free(sample.bytes);
+        self.samples.deinit(self.scratch());
+        self.samples = .empty;
+        self.copied = 0;
+    }
+
+    pub fn deinit(self: *@This()) void {
+        self.releaseSamples();
+        self.hits.deinit(self.scratch());
+        std.debug.assert(self.outstanding == 0);
+    }
+
+    fn observe(self: *@This(), writer: *const vector_block.StreamingWriter, dims: u32) void {
+        if (self.disabled or writer.page.encoding != .float32) return;
+        const bytes = writer.page.vector_data.items;
+        const n = @as(usize, dims) * 4;
+        const index = writer.count + writer.page.count - 1;
+        if (index >= std.math.maxInt(u32) or n == 0 or n > bytes.len) return;
+        self.recordChecksum(.{ .shard = writer.page.shard_id, .row = @intCast(index) }, writer.page.lastVectorChecksum(), bytes[bytes.len - n ..]) catch {
+            self.disabled = true;
+            self.releaseSamples();
+        };
+    }
+
+    fn record(self: *@This(), at: Row, bytes: []const u8) !void {
+        return self.recordChecksum(at, @import("antfly_hash").Crc32.hash(bytes), bytes);
+    }
+
+    fn recordChecksum(self: *@This(), at: Row, checksum: u32, bytes: []const u8) !void {
+        self.live += 1;
+        if (self.stopped or self.hits.items.len == hit_limit) return;
+        // Give late repeats a chance, then stop hashing a unique stream.
+        if (self.live == 2049 and self.hits.items.len < 32) {
+            self.stopped = true;
+            self.releaseSamples();
+            return;
+        }
+        // Use the writer's CRC only to select a candidate. A collision
+        // keeps the original row independent and earns no sampling credit.
+        if (self.samples.getPtr(checksum)) |sample| {
+            if (!std.mem.eql(u8, sample.bytes, bytes)) return;
+            if (!sample.repeated) {
+                sample.repeated = true;
+                self.repeated_samples += 1;
+            }
+            try self.hits.append(self.scratch(), .{ .at = at, .from = sample.from });
+            self.matched_bytes +|= bytes.len;
+            // The retained hit list is sufficient for publication. Later
+            // rows still count toward the minimum useful match fraction.
+            if (self.hits.items.len == hit_limit) self.releaseSamples();
+            return;
+        }
+        // A hot value justifies one expansion, regardless of its frequency.
+        // Otherwise a few common vectors retain an unrelated unique tail.
+        // Once several distinct payloads recur, admit a larger sample
+        // before the early-stop check. Frequency alone earns no credit.
+        const credit: usize = if (self.repeated_samples < 3) 8 else 128;
+        const limit = @min(@as(usize, 65536), 256 + self.repeated_samples * credit);
+        if (self.samples.count() >= limit) return;
+        // Leave room for hit-list growth even when payloads fill the budget.
+        if (self.budget.load(.monotonic) >= sample_limit - 8 * 1024 * 1024) {
+            self.pressure = true;
+            return;
+        }
+        const owned = try self.scratch().dupe(u8, bytes);
+        errdefer self.scratch().free(owned);
+        try self.samples.putNoClobber(self.scratch(), checksum, .{ .from = at, .bytes = owned });
+        self.copied += bytes.len;
+    }
+
+    fn useful(self: *const @This()) bool {
+        return !self.disabled and !self.stopped and self.hits.items.len > 0 and self.hits.items.len * 64 >= self.live;
+    }
+
+    // Require at least twice the incremental directory cost in potential
+    // payload savings. This is an upper bound on reuse, not a device counter.
+    fn worthwhile(self: *const @This(), blocks: []const ValidatedBlock) bool {
+        if (!self.useful()) return false;
+        var extra: usize = 0;
+        for (blocks) |b| extra +|= 4 +| b.reader.count *| 8;
+        return extra != 0 and self.matched_bytes / 2 >= extra;
+    }
+
+    /// Bind private staged blocks before publication. They are never mutated
+    /// after readers can pin them. No disk sidecar or new I/O is required.
+    pub fn attach(self: *const @This(), blocks: []const ValidatedBlock, previous: *const Opened, replacing: bool) !usize {
+        if (!self.worthwhile(blocks)) return 0;
+        var bytes: usize = 0;
+        for (blocks) |b| {
+            if (b.reader.generation != blocks[0].reader.generation or b.block.shared.directory != null or
+                b.block.shared.refs.load(.acquire) != 1) return 0;
+            bytes +|= b.reader.count *| 8;
+        }
+        if (bytes == 0 or bytes > image_limit) return 0;
+        var remaining: usize = catalog_limit;
+        if (!replacing) {
+            var last: ?*RetainedBlock.Shared = null;
+            for (previous.blocks) |b| if (b.shared.directory) |dir| {
+                if (last != dir.shared) remaining -|= dir.shared.metadata_charge;
+                last = dir.shared;
+            };
+        }
+        if (bytes > remaining or !reserveMetadata(&metadata_used, bytes)) return 0;
+        var owner = create: {
+            errdefer _ = metadata_used.fetchSub(bytes, .acq_rel);
+            const data = try self.alloc.alloc(u8, bytes);
+            errdefer self.alloc.free(data);
+            break :create try RetainedBlock.init(self.alloc, .{ .heap = data });
+        };
+        owner.shared.metadata_charge = bytes;
+        defer owner.deinit(self.alloc);
+        const data = owner.shared.payload.heap;
+        @memset(data, 0);
+        var cursor: usize = 0;
+        var offset: usize = 0;
+        for (blocks) |b| {
+            while (cursor < self.hits.items.len and self.hits.items[cursor].at.shard == b.reader.shard_id) : (cursor += 1) {
+                const hit = self.hits.items[cursor];
+                if (hit.at.row >= b.reader.count) return error.InvalidVectorReference;
+                writeSlot(data[offset..], hit);
+            }
+            offset += b.reader.count * 8;
+        }
+        if (cursor != self.hits.items.len) return error.InvalidVectorReference;
+        offset = 0;
+        for (blocks) |b| {
+            const size = b.reader.count * 8;
+            b.block.shared.directory = owner.retain();
+            b.block.shared.representatives = data[offset..][0..size];
+            offset += size;
+        }
+        return bytes;
+    }
+
+    fn writeSlot(rows: []u8, hit: Hit) void {
+        const dst = rows[@as(usize, hit.at.row) * 8 ..][0..8];
+        std.mem.writeInt(u32, dst[0..4], hit.from.shard, .little);
+        std.mem.writeInt(u32, dst[4..8], hit.from.row + 1, .little);
+    }
+
+    fn append(self: *const @This(), cursor: *usize, alloc: Allocator, out: *std.ArrayList(u8), reader: vector_block.Reader) !void {
+        const hits = self.hits.items;
+        if (cursor.* == hits.len or hits[cursor.*].at.shard != reader.shard_id) return;
+        const start = out.items.len;
+        if (reader.count > (image_limit - 32 - start) / 8) return error.MetadataTooLarge;
+        try out.appendNTimes(alloc, 0, reader.count * 8);
+        while (cursor.* < hits.len and hits[cursor.*].at.shard == reader.shard_id) : (cursor.* += 1) {
+            const hit = hits[cursor.*];
+            if (hit.at.row >= reader.count) return error.InvalidVectorReference;
+            writeSlot(out.items[start..], hit);
+        }
+    }
+};
+
+pub fn cacheCheckpoint(store: *const Store, validated: []const ValidatedBlock, capture: ?*const CheckpointSharing) !void {
+    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (capture) |c| if (c.worthwhile(validated)) {
+        writeMetadata(store, validated, true, c) catch |err| switch (err) {
+            error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
+            else => return err,
+        };
+        return;
+    };
+    return writeMetadata(store, validated, false, null);
+}
+
+// Offline retrofit only. Live checkpoints must never rescan cold payloads.
+pub fn cacheValidatedGeneration(store: *const Store, validated: []const ValidatedBlock) !void {
+    if (validated.len == 0 or !store.storage.vtable.direct_immutable_mapping) return;
+    if (sharingEnabled()) {
+        writeMetadata(store, validated, true, null) catch |err| switch (err) {
+            error.MetadataTooLarge => return writeMetadata(store, validated, false, null),
+            else => return err,
+        };
+        return;
+    }
+    return writeMetadata(store, validated, false, null);
+}
+
+fn writeMetadata(store: *const Store, validated: []const ValidatedBlock, sharing: bool, capture: ?*const CheckpointSharing) !void {
+    var cursor: usize = 0;
+    const generation = validated[0].reader.generation;
+    var builder: PayloadBuilder = .{};
+    defer builder.seen.deinit(store.alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(store.alloc);
+    try out.appendSlice(store.alloc, if (sharing) sharing_magic else image_magic);
+    for (validated, 0..) |item, index| {
+        if (item.reader.generation != generation or item.block.shared.payload != .mapped) return;
+        const stamp = item.block.shared.payload.mapped.file_stamp orelse return;
+        const pos = out.items.len;
+        if (frame_size + 32 + @as(usize, if (sharing) 4 else 0) > image_limit - pos) return error.MetadataTooLarge;
+        try out.appendSlice(store.alloc, &stamp);
+        try out.appendNTimes(store.alloc, 0, if (sharing) 12 else 8);
+        try item.reader.appendMetadata(store.alloc, &out, image_limit - 32);
+        std.mem.writeInt(u32, out.items[pos + 32 ..][0..4], item.reader.shard_id, .little);
+        const end = out.items.len;
+        if (sharing) {
+            if (capture) |c| {
+                try c.append(&cursor, store.alloc, &out, item.reader);
+            } else try builder.append(store.alloc, &out, validated, index);
+            std.mem.writeInt(u32, out.items[pos + 40 ..][0..4], @intCast(out.items.len - end), .little);
+        }
+        std.mem.writeInt(u32, out.items[pos + 36 ..][0..4], @intCast(out.items.len - pos - frame_size - @as(usize, if (sharing) 4 else 0)), .little);
+    }
+    var digest: [32]u8 = undefined;
+    if (capture) |c| if (cursor != c.hits.items.len) return error.InvalidVectorReference;
+    image_hash.hash(out.items, &digest, .{});
+    try out.appendSlice(store.alloc, &digest);
+    const path = try metadataPath(store, generation);
+    defer store.alloc.free(path);
+    try atomicReplace(store.alloc, store.storage, path, out.items);
+}
+
+fn attachMetadata(store: *Store, blocks: []RetainedBlock) void {
+    var start: usize = 0;
+    var budget: usize = catalog_limit;
+    var buffer: ?[]u8 = null;
+    defer if (buffer) |scratch| store.alloc.free(scratch);
+    while (start < blocks.len and budget > 0) {
+        const generation = store.manifest_segments[start].generation;
+        var end = start + 1;
+        while (end < blocks.len and store.manifest_segments[end].generation == generation) end += 1;
+        budget -= attachGeneration(store, store.manifest_segments[start..end], blocks[start..end], budget, &buffer) catch 0;
+        start = end;
+    }
+}
+
+fn coldMetadata(mapping: RetainedBlock.MappedPayload, alloc: Allocator, buffer: *?[]u8) !?[]u8 {
+    if (comptime builtin.os.tag != .linux) return null;
+    if (mapping.bytes.len < 256 * 1024 or mapping.try_read_into == null) return null;
+    var pages: [image_limit / std.heap.page_size_min]u8 = undefined;
+    const count = try std.math.divCeil(usize, mapping.bytes.len, std.heap.pageSize());
+    if (std.os.linux.mincore(mapping.bytes.ptr, mapping.bytes.len, &pages) == 0) {
+        for (pages[0..count]) |state| {
+            if (state & 1 == 0) break;
+        } else return null;
+    }
+    if (buffer.* == null) buffer.* = try alloc.alloc(u8, 1024 * 1024);
+    return buffer.*;
+}
+
+fn attachGeneration(store: *Store, segments: []const vector_manifest.Segment, blocks: []RetainedBlock, budget: usize, buffer: *?[]u8) !usize {
+    const path = try metadataPath(store, segments[0].generation);
+    defer store.alloc.free(path);
+    var mapping = try store.storage.mapFreshImmutableArtifact(store.alloc, path, .preserve_cached);
+    var pinned = RetainedBlock.init(store.alloc, .{ .mapped = mapping }) catch |err| {
+        mapping.deinit();
+        return err;
+    };
+    defer pinned.deinit(store.alloc);
+    const bytes = mapping.bytes;
+    if (bytes.len > @min(budget, image_limit) or bytes.len < image_magic.len + 32) return 0;
+
+    if (!reserveMetadata(&metadata_used, bytes.len)) return 0;
+    pinned.shared.metadata_charge = bytes.len;
+    const body = bytes[0 .. bytes.len - 32];
+    // The digest consumes every byte. Avoid triggering a mapped fault on
+    // the first page before the sequential reads have populated the cache.
+    var digest: [32]u8 = undefined;
+    if (try coldMetadata(mapping, store.alloc, buffer)) |scratch| {
+        var hash = image_hash.init(.{});
+        var pos: usize = 0;
+        while (pos < bytes.len) {
+            const dst = scratch[0..@min(scratch.len, bytes.len - pos)];
+            try mapping.readAllAt(dst, pos);
+            hash.update(dst[0..@min(dst.len, body.len -| pos)]);
+            pos += dst.len;
+        }
+        hash.final(&digest);
+    } else image_hash.hash(body, &digest, .{});
+    if (!std.mem.eql(u8, &digest, bytes[body.len..])) return 0;
+    const extended = std.mem.startsWith(u8, body, sharing_magic);
+    if (!extended and !std.mem.startsWith(u8, body, image_magic)) return 0;
+    const header: usize = if (extended) frame_size + 4 else frame_size;
+    // The paired replay admits the same metadata in both arms. Only the
+    // control ignores on-disk redirects. Live writers remain identical.
+    const ignore_redirects = builtin.is_test and @import("dense_perf_experiments.zig").enabled("ANTFLY_BENCH_IGNORE_IMAGE_REDIRECTS");
+    const use_representatives = extended and sharingEnabled() and !ignore_redirects;
+    var rest: []const u8 = body[image_magic.len..];
+    // Validate all framing before attaching any leases. Partial generation
+    // compaction may leave gaps in the active shard sequence.
+    var which: usize = 0;
+    var last: ?u32 = null;
+    while (rest.len != 0) {
+        if (rest.len < header) return 0;
+        const shard = std.mem.readInt(u32, rest[32..36], .little);
+        const size = std.mem.readInt(u32, rest[36..40], .little);
+        if (size == 0 or size > rest.len - header) return 0;
+        if (extended) {
+            const extra = std.mem.readInt(u32, rest[40..44], .little);
+            if (extra >= size or extra % 8 != 0) return 0;
+        }
+        if (last) |prev| if (shard <= prev) return 0;
+        last = shard;
+        if (which < segments.len and shard == segments[which].shard_id) {
+            const stamp = blocks[which].shared.payload.mapped.file_stamp orelse return 0;
+            if (!std.mem.eql(u8, &stamp, rest[0..32])) return 0;
+            which += 1;
+        }
+        rest = rest[header..][size..];
+    }
+    if (which != segments.len) return 0;
+    rest = body[image_magic.len..];
+    which = 0;
+    while (which < segments.len) {
+        const shard = std.mem.readInt(u32, rest[32..36], .little);
+        const size = std.mem.readInt(u32, rest[36..40], .little);
+        if (shard == segments[which].shard_id) {
+            const shared = blocks[which].shared;
+            shared.directory = pinned.retain();
+            const extra = if (extended) std.mem.readInt(u32, rest[40..44], .little) else 0;
+            shared.image = rest[header..][0 .. size - extra];
+            if (use_representatives) shared.representatives = rest[header..][size - extra .. size];
+            which += 1;
+        }
+        rest = rest[header..][size..];
+    }
+    return bytes.len;
+}
+
+fn validateCompact(bytes: []const u8, image: []const u8, d: vector_manifest.Segment) !vector_block.Reader {
+    if (bytes.len != d.bytes) return error.VectorBlockDescriptorMismatch;
+    const r = try vector_block.Reader.initWithMetadata(bytes, image, d.admission_checksum);
+    if (r.generation != d.generation or r.shard_id != d.shard_id or r.covered_source_sequence != d.covered_source_sequence) return error.VectorBlockDescriptorMismatch;
+    return r;
+}
+
+// The validation lanes cannot share the store allocator. Each optional
+// image has a private page allocation and the same lifetime as its native
+// block. Charge both the image and the page holding its lease.
+fn retainDigestMetadata(block: RetainedBlock, reader: *vector_block.Reader, used: *std.atomic.Value(usize)) !void {
+    if (block.shared.directory != null or reader.compact.len != 0) return;
+    const size = reader.digestMetadataSize() orelse return;
+    if (size > image_limit) return;
+    const page = std.heap.pageSize();
+    const charge = std.mem.alignForward(usize, size, page) + std.mem.alignForward(usize, @sizeOf(RetainedBlock.Shared), page);
+    if (!reserveWithin(used, charge, catalog_limit)) return;
+    errdefer _ = used.fetchSub(charge, .acq_rel);
+    if (!reserveMetadata(&metadata_used, charge)) return error.MetadataBudgetExhausted;
+    errdefer _ = metadata_used.fetchSub(charge, .acq_rel);
+    const allocator = std.heap.page_allocator;
+    const bytes = try allocator.alloc(u8, size);
+    errdefer allocator.free(bytes);
+    const compact = try reader.withDigestMetadata(bytes);
+    const owner = try RetainedBlock.init(allocator, .{ .heap = bytes });
+    owner.shared.metadata_charge = charge;
+    block.shared.directory = owner;
+    reader.* = compact;
+}
+
+/// Map on the owning thread so storage and allocator lifetimes are unchanged.
+/// Workers own disjoint reader slots and optional private digest images.
+/// A stale descriptor or unavailable mapping takes the normal refresh/read path.
+fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
+    var mapped: usize = 0;
+    var admitted = false;
+    const use_metadata = metadataEnabled();
+    defer if (!admitted) {
+        for (blocks[0..mapped]) |*block| block.deinit(store.alloc);
+    };
+    for (store.manifest_segments, blocks) |descriptor, *block| {
+        const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
+        defer store.alloc.free(path);
+        // A cached fd can refer to an older inode with the same name.
+        var mapping = if (use_metadata)
+            store.storage.mapFreshImmutableArtifact(store.alloc, path, .preserve_cached) catch return false
+        else
+            store.storage.mapDirectImmutableArtifact(store.alloc, path) catch return false;
+        errdefer mapping.deinit();
+        block.* = try RetainedBlock.init(store.alloc, .{ .mapped = mapping });
+        mapped += 1;
+    }
+    if (use_metadata) attachMetadata(store, blocks);
+    const resident = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA");
+    const Validation = struct {
+        resident: bool,
+        used: std.atomic.Value(usize) = .init(0),
+        descriptors: []const vector_manifest.Segment,
+        blocks: []const RetainedBlock,
+        readers: []vector_block.Reader,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
+            const from = self.blocks.len * lane / lanes;
+            const to = self.blocks.len * (lane + 1) / lanes;
+            for (from..to) |i| {
+                const shared = self.blocks[i].shared;
+                if (shared.directory != null) {
+                    if (validateCompact(shared.payload.mapped.bytes, shared.image, self.descriptors[i])) |reader| {
+                        if (shared.representatives.len / 8 != reader.count) shared.representatives = &.{};
+                        self.readers[i] = reader;
+                        continue;
+                    } else |_| {}
+                }
+                self.readers[i] = validateColdMappedBlock(shared.payload.mapped.bytes, self.descriptors[i]) catch {
+                    self.failed.store(true, .monotonic);
+                    return;
+                };
+                if (self.resident) retainDigestMetadata(self.blocks[i], &self.readers[i], &self.used) catch {};
+            }
+        }
+    };
+    var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers, .resident = resident };
+    if (resident and use_metadata) {
+        var last: ?*RetainedBlock.Shared = null;
+        for (blocks) |block| if (block.shared.directory) |dir| {
+            if (last != dir.shared) _ = validation.used.fetchAdd(dir.shared.metadata_charge, .monotonic);
+            last = dir.shared;
+        };
+    }
+    @import("cold_recovery.zig").run(&validation);
+    admitted = !validation.failed.load(.monotonic);
+    // Workers never free mappings through a caller-owned allocator.
+    if (admitted and use_metadata) for (blocks, readers) |block, reader| {
+        const shared = block.shared;
+        if (reader.compact.len == 0 and reader.residentDigestBytes() == 0) if (shared.directory) |*dir| {
+            dir.deinit(shared.alloc);
+            shared.directory = null;
+            shared.image = &.{};
+            shared.representatives = &.{};
+        };
+    };
+    return admitted;
+}
+
 fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) !ValidatedBlock {
     const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
     defer store.alloc.free(path);
-    if (comptime builtin.os.tag != .freestanding) {
-        if (mapBlockFile(path)) |mapped| {
-            if (mapped.bytes.len == descriptor.bytes) {
-                if (vector_block.Reader.init(mapped.bytes)) |reader| {
-                    if (reader.generation == descriptor.generation and reader.shard_id == descriptor.shard_id and
-                        reader.covered_source_sequence == descriptor.covered_source_sequence and reader.admissionChecksum() == descriptor.admission_checksum)
-                    {
-                        const retained = RetainedBlock.init(store.alloc, .{ .mapped = mapped }) catch |err| {
-                            std.posix.munmap(mapped.bytes);
-                            _ = std.posix.system.close(mapped.fd);
-                            return err;
-                        };
-                        return .{ .block = retained, .reader = reader };
-                    }
-                } else |_| {}
-            }
-            std.posix.munmap(mapped.bytes);
-            _ = std.posix.system.close(mapped.fd);
-        } else |_| {}
+    const mapped = store.storage.mapValidatedImmutableArtifact(store.alloc, path, false, descriptor, vector_block.Reader, validateBlockBytes) catch |err| switch (err) {
+        error.FileNotFound => return error.MissingVectorBlock,
+        error.EmptySegment => return error.VectorBlockDescriptorMismatch,
+        else => return err,
+    };
+    if (mapped) |validated| {
+        var owned = validated.artifact;
+        errdefer owned.deinit();
+        return .{ .block = try RetainedBlock.init(store.alloc, .{ .mapped = owned }), .reader = validated.reader };
     }
     const bytes = store.storage.readFileAlloc(store.alloc, path, boundedReadLimit(max_block_bytes)) catch |err| switch (err) {
         error.FileNotFound => return error.MissingVectorBlock,
         else => return err,
     };
     errdefer store.alloc.free(bytes);
+    const reader = try validateBlockBytes(bytes, descriptor);
+    return .{ .block = try RetainedBlock.init(store.alloc, .{ .heap = bytes }), .reader = reader };
+}
+
+// Native serving mappings use MADV_RANDOM for point reads. During cold
+// admission the reader walks the key and index regions in order. Allow normal
+// fault-driven readahead for that scan; never prefetch the entire vector arena.
+fn validateColdMappedBlock(bytes: []align(std.heap.page_size_min) u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
+    if (comptime builtin.os.tag != .linux) return validateBlockBytes(bytes, descriptor);
+    std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.NORMAL) catch return validateBlockBytes(bytes, descriptor);
+    defer if (!@import("dense_perf_experiments.zig").FrozenMappingAdvice.normal(.vector)) {
+        std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+    };
+    return validateBlockBytes(bytes, descriptor);
+}
+
+fn validateBlockBytes(bytes: []const u8, descriptor: vector_manifest.Segment) !vector_block.Reader {
     if (bytes.len != descriptor.bytes) return error.VectorBlockDescriptorMismatch;
     const reader = try vector_block.Reader.init(bytes);
     if (reader.generation != descriptor.generation or reader.shard_id != descriptor.shard_id or
         reader.covered_source_sequence != descriptor.covered_source_sequence or reader.admissionChecksum() != descriptor.admission_checksum)
-    {
         return error.VectorBlockDescriptorMismatch;
-    }
-    return .{ .block = try RetainedBlock.init(store.alloc, .{ .heap = bytes }), .reader = reader };
-}
-
-fn mapBlockFile(path: []const u8) !RetainedBlock.MappedPayload {
-    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows or builtin.os.tag == .wasi) {
-        return error.UnsupportedPlatform;
-    } else {
-        const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-        errdefer _ = std.posix.system.close(fd);
-        const size_raw = std.posix.system.lseek(fd, 0, std.posix.SEEK.END);
-        if (size_raw <= 0) return error.EmptyVectorBlock;
-        const size = std.math.cast(usize, size_raw) orelse return error.VectorBlockTooLarge;
-        const mapped = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
-        // Vector point reads are physically sorted within a request but sparse
-        // across the corpus. Disable broad kernel read-ahead so a recall-parity
-        // workload does not pull the complete multi-GiB projection into RSS.
-        std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.RANDOM) catch {};
-        return .{ .bytes = mapped, .fd = fd };
-    }
+    return reader;
 }
 
 fn boundedReadLimit(max_bytes: usize) usize {
@@ -5026,6 +6722,267 @@ fn boundedReadLimit(max_bytes: usize) usize {
 
 fn atomicReplace(alloc: Allocator, storage: lsm_backend.Storage, path: []const u8, contents: []const u8) !void {
     try generation_publication.replaceImmutable(alloc, storage, path, contents);
+}
+
+test "vector block store remaps stale descriptors after cross-view replacement" {
+    if (builtin.os.tag != .linux and (builtin.os.tag != .macos or !builtin.link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("vector-remap");
+    defer directory.cleanup();
+    const root = directory.path();
+    var reader_storage = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer reader_storage.deinit();
+    var writer_storage = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer writer_storage.deinit();
+
+    var store = try Store.open(alloc, writer_storage.storage(), root);
+    defer store.deinit();
+    const path = try store.blockPathAlloc(1, 0);
+    defer alloc.free(path);
+    try writer_storage.storage().writeFileAbsolute(path, "stale");
+    _ = try reader_storage.storage().fileSize(path);
+
+    var block_writer = try vector_block.Writer.init(alloc, 1, 0, 1, 0);
+    defer block_writer.deinit();
+    try block_writer.appendVector("artifact-a", 0, 1, &.{ 1.0, 2.0 });
+    const bytes = try block_writer.build();
+    defer alloc.free(bytes);
+    try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+
+    var opened = try Store.openWithBlocks(alloc, reader_storage.storage(), root);
+    defer opened.deinit();
+    try std.testing.expect(opened.blocks[0].shared.payload == .mapped);
+    const vector = (try opened.get("artifact-a", 0, 1)).vector;
+    var decoded: [2]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{ 1.0, 2.0 }, try vector.decodeExactInto(&decoded));
+}
+
+test "cold mapped vector blocks retain digest metadata without changing export or version fences" {
+    const a = std.testing.allocator;
+    const seq = @as(u64, 1) << 40;
+    var writer = try vector_block.Writer.init(a, 1, 0, 1, seq + 20);
+    defer writer.deinit();
+    var keys: [9][32]u8 = undefined;
+    for (&keys, 0..) |*key, i| key.* = @splat(@intCast(i));
+    std.mem.sort([32]u8, &keys, {}, struct {
+        fn less(_: void, lhs: [32]u8, rhs: [32]u8) bool {
+            return vector_block.keyHash(&lhs) < vector_block.keyHash(&rhs);
+        }
+    }.less);
+    for (&keys, 0..) |*key, i| {
+        try writer.appendVector(key, seq + i, seq + 9 - i, if (i % 2 == 0) &.{ 2, -3 } else &.{ 1, 2, 3 });
+    }
+    const data = try writer.build();
+    defer a.free(data);
+    const native = try vector_block.Reader.init(data);
+    const rows = try a.alloc(u8, native.digestMetadataSize().?);
+    defer a.free(rows);
+    try std.testing.expectError(error.InvalidMetadataSize, native.withDigestMetadata(rows[1..]));
+    const resident = try native.withDigestMetadata(rows);
+    for (&keys, 0..) |*key, i| {
+        const hash = vector_block.keyHash(key);
+        try std.testing.expectEqual(i, resident.sourceIndex(key, hash).?);
+        try std.testing.expectEqualDeep(try native.locationAt(i), try resident.locateHashed(key, hash, seq + i, seq + 9 - i));
+        try std.testing.expect((try resident.locateHashed(key, hash, seq + i - 1, null)) == .missing);
+    }
+    var original: std.ArrayList(u8) = .empty;
+    defer original.deinit(a);
+    var exported: std.ArrayList(u8) = .empty;
+    defer exported.deinit(a);
+    try native.appendMetadata(a, &original, 4096);
+    try resident.appendMetadata(a, &exported, 4096);
+    try std.testing.expectEqualSlices(u8, original.items, exported.items);
+}
+
+test "cold mapped vector blocks retain digest metadata through an old lease and preserve payload checks" {
+    const a = std.testing.allocator;
+    const before = metadata_used.load(.acquire);
+    {
+        var writer = try vector_block.Writer.init(a, 1, 0, 1, 42);
+        defer writer.deinit();
+        const key: [32]u8 = @splat(37);
+        try writer.appendVector(&key, 42, 3, &.{ 1, 2 });
+        const bytes = try writer.build();
+        var native = try vector_block.Reader.init(bytes);
+        var block = try RetainedBlock.init(a, .{ .heap = bytes });
+        var owner = true;
+        defer if (owner) block.deinit(a);
+        var budget = std.atomic.Value(usize).init(catalog_limit);
+        try retainDigestMetadata(block, &native, &budget);
+        try std.testing.expectEqual(0, native.residentDigestBytes());
+        try std.testing.expect((try native.get(&key, 42, 3)) == .vector);
+        budget.store(0, .monotonic);
+        try retainDigestMetadata(block, &native, &budget);
+        try std.testing.expectEqual(72, native.residentDigestBytes());
+        const original = try vector_block.Reader.init(bytes);
+        try std.testing.expectEqualDeep(try original.locationAt(0), try native.locationAt(0));
+        try std.testing.expectEqualDeep(original.sourceIdentityAt(0), native.sourceIdentityAt(0));
+        const hash = original.indexHashAt(0);
+        try std.testing.expectEqual(hash, native.indexHashAt(0));
+        try std.testing.expectEqual(0, native.sourceIndex(&key, hash).?);
+        const other: [32]u8 = @splat(38);
+        try std.testing.expect(native.sourceIndex(&other, hash) == null);
+        try std.testing.expect((try native.locateHashed(&other, hash, 42, null)) == .missing);
+        try std.testing.expectError(error.VectorBlockRevisionMismatch, native.get(&key, 42, 4));
+        try std.testing.expectEqual(before + budget.load(.acquire), metadata_used.load(.acquire));
+        var lease = block.retain();
+        defer lease.deinit(a);
+        block.deinit(a);
+        owner = false;
+        try std.testing.expect((try native.get(&key, 41, null)) == .missing);
+        try std.testing.expect((try native.get(&key, 42, 3)) == .vector);
+        const offset = (try native.locationAt(0)).vector.vector_offset;
+        bytes[offset] ^= 1;
+        try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, native.get(&key, 42, 3));
+    }
+    try std.testing.expectEqual(before, metadata_used.load(.acquire));
+}
+
+test "cold mapped vector blocks validate every shard before admission" {
+    if (builtin.os.tag != .linux and (builtin.os.tag != .macos or !builtin.link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("vector-cold-open");
+    defer directory.cleanup();
+    var native = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var store = try Store.open(alloc, storage, directory.path());
+    defer store.deinit();
+    var inputs: [64]ShardBlock = undefined;
+    var count: usize = 0;
+    defer for (inputs[0..count]) |input| alloc.free(input.bytes);
+    for (&inputs, 0..) |*input, i| {
+        var writer = try vector_block.Writer.init(alloc, 1, @intCast(i), inputs.len, 0);
+        defer writer.deinit();
+        // Use live rows so admission traverses both key bytes and the index.
+        var k: u64 = 0;
+        var key: [8]u8 = undefined;
+        while (true) : (k += 1) {
+            std.mem.writeInt(u64, &key, k, .little);
+            if (try vector_block.shardForKey(&key, inputs.len) == i) break;
+        }
+        // Two distinct float32 pairs with equal IEEE CRC32.
+        const vector: []const f32 = switch (i) {
+            1 => &.{ 585137, 716253 },
+            2 => &.{ 566405, 537700 },
+            else => &.{ 1, 2 },
+        };
+        try writer.appendVector(&key, 0, 1, vector);
+        input.* = .{ .shard_id = @intCast(i), .bytes = try writer.build() };
+        count += 1;
+    }
+    test_use_metadata = true;
+    defer test_use_metadata = false;
+    try store.publishGeneration(1, 0, &inputs, true);
+    const cache_path = try metadataPath(&store, 1);
+    defer alloc.free(cache_path);
+    {
+        var opened = try Store.openWithBlocks(alloc, storage, directory.path());
+        defer opened.deinit();
+        var validated: [64]ValidatedBlock = undefined;
+        for (opened.readers, 0..) |reader, i| {
+            try std.testing.expectEqual(i, reader.shard_id);
+            try std.testing.expectEqual(0, reader.compact.len);
+            validated[i] = .{ .reader = reader, .block = opened.blocks[i] };
+        }
+        try cacheValidatedGeneration(&store, &validated);
+        // A v1 image has no representatives even when the new reader opts in.
+        test_share_payloads = true;
+        defer test_share_payloads = false;
+        var v1 = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer v1.deinit();
+        try std.testing.expect(v1.readers[63].compact.len != 0);
+        try std.testing.expectEqual(0, v1.blocks[63].shared.representatives.len);
+        try cacheValidatedGeneration(&store, &validated);
+    }
+    // A v2 image remains useful to an opted-out reader.
+    {
+        var disabled = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer disabled.deinit();
+        try std.testing.expect(disabled.readers[63].compact.len != 0);
+        try std.testing.expectEqual(0, disabled.blocks[63].shared.representatives.len);
+    }
+    test_share_payloads = true;
+    defer test_share_payloads = false;
+    var lease = blk: {
+        var opened = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer opened.deinit();
+        for (opened.readers) |reader| try std.testing.expect(reader.compact.len > 0);
+        try opened.shareSegmentCatalog();
+        const view = try opened.clone(alloc);
+        try std.testing.expectEqual(opened.shared_catalog, view.shared_catalog);
+        break :blk view;
+    };
+    defer lease.deinit();
+    const first = (try lease.readers[1].locationAt(0)).vector;
+    const collision = (try lease.readers[2].locationAt(0)).vector;
+    try std.testing.expectEqual(first.vector_checksum, collision.vector_checksum);
+    try std.testing.expectEqual(2, lease.sharedPayload(.{ .block = .{ .reader_index = 2, .reader_generation = 1, .reader_shard_id = 2, .location = collision } }, null).block.reader_shard_id);
+    const source_location = (try lease.readers[63].locationAt(0)).vector;
+    var logical: LocatedValue = .{ .block = .{ .reader_index = 63, .reader_generation = 1, .reader_shard_id = 63, .location = source_location } };
+    logical.block.location.revision = 42;
+    logical.block.location.source_sequence = 17;
+    const redirected = lease.sharedPayload(logical, null);
+    try std.testing.expectEqual(0, redirected.block.reader_shard_id);
+    const result = try lease.viewExact(redirected);
+    try std.testing.expectEqual(42, result.revision);
+    try std.testing.expectEqual(17, result.source_sequence);
+    var decoded: [2]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, try result.decodeExactInto(&decoded));
+    // Simulate retirement of the representative or rejection of its image.
+    const representative = lease.blocks[0].shared;
+    const saved = representative.directory;
+    representative.directory = null;
+    const fallback_row = lease.sharedPayload(logical, null);
+    representative.directory = saved;
+    try std.testing.expectEqual(63, fallback_row.block.reader_shard_id);
+    const original = try storage.readFileAlloc(alloc, cache_path, image_limit);
+    defer alloc.free(original);
+    original[image_magic.len] ^= 1;
+    try atomicReplace(alloc, storage, cache_path, original);
+    {
+        var fallback = try Store.openReadOnlyWithBlocks(alloc, storage, directory.path());
+        defer fallback.deinit();
+        for (fallback.readers) |reader| try std.testing.expectEqual(0, reader.compact.len);
+    }
+    original[image_magic.len] ^= 1;
+    try atomicReplace(alloc, storage, cache_path, original);
+    const orphan = try metadataPath(&store, 99);
+    defer alloc.free(orphan);
+    try atomicReplace(alloc, storage, orphan, original);
+    _ = try store.reclaimStartupFiles();
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(orphan));
+    try std.testing.expectEqual(original.len, try storage.fileSize(cache_path));
+    const path = try store.blockPathAlloc(1, 63);
+    defer alloc.free(path);
+    const corrupt = try alloc.dupe(u8, inputs[63].bytes);
+    defer alloc.free(corrupt);
+    // Corrupt a key while preserving the header, footer and index checksum.
+    const key = (try (try vector_block.Reader.init(inputs[63].bytes)).entryAt(0)).key;
+    const offset = @intFromPtr(key.ptr) - @intFromPtr(inputs[63].bytes.ptr);
+    corrupt[offset] ^= 1;
+    try atomicReplace(alloc, storage, path, corrupt);
+    try std.testing.expectError(error.VectorBlockKeyChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
+    corrupt[offset] ^= 1;
+    corrupt[36] ^= 1;
+    try atomicReplace(alloc, storage, path, corrupt);
+    try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
+    // A fresh open must reject corrupted native metadata despite the valid
+    // directory. The retained view still owns both old inodes.
+    try std.testing.expect((try lease.get(key, 0, 1)) == .vector);
+    try atomicReplace(alloc, storage, path, inputs[63].bytes);
+    var replacement = try vector_block.Writer.init(alloc, 2, 0, 1, 0);
+    defer replacement.deinit();
+    try replacement.appendVector(key, 0, 2, &.{ 3, 4 });
+    const fresh = try replacement.build();
+    defer alloc.free(fresh);
+    try store.publishGeneration(2, 0, &.{.{ .shard_id = 0, .bytes = fresh }}, true);
+    try std.testing.expectError(error.FileNotFound, storage.fileSize(cache_path));
+    var next = try Store.openWithBlocks(alloc, storage, directory.path());
+    defer next.deinit();
+    try std.testing.expectEqual(2, (try next.get(key, 0, 2)).vector.revision);
+    try std.testing.expectEqual(1, (try lease.get(key, 0, 1)).vector.revision);
+    try std.testing.expectEqual(42, (try lease.viewExact(lease.sharedPayload(logical, null))).revision);
 }
 
 test "vector block store publishes base and replays committed WAL" {
@@ -5270,7 +7227,7 @@ test "grouped projection queue includes oversized fallbacks and unavailable help
     }
 }
 
-test "vector block positional lookup reads mmap payload through retained descriptor" {
+test "vector block positional lookup reads mmap payload through admitted descriptor cache" {
     if (builtin.os.tag == .freestanding or builtin.os.tag == .windows or builtin.os.tag == .wasi)
         return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5723,7 +7680,19 @@ fn testNativeCompactionSuffix(sealed: bool) !void {
     var old_query = try Store.openWithBlocks(alloc, memory.storage(), root);
     defer old_query.deinit();
     const prefix = old_query.store.walPrefixBoundary();
+    const attempts_before = test_native_base_build_attempts.load(.acquire);
+    {
+        // Allocation failure happens after admission to corpus staging and
+        // must remain visible in the work budget even without a staged result.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        const original = old_query.store.alloc;
+        old_query.store.alloc = failing.allocator();
+        defer old_query.store.alloc = original;
+        try std.testing.expectError(error.OutOfMemory, old_query.stageDeltasToBaseWithShardCount(1, 4096));
+        try std.testing.expectEqual(attempts_before + 1, test_native_base_build_attempts.load(.acquire));
+    }
     var staged = (try old_query.stageDeltasToBaseWithShardCount(1, 4096)).?;
+    try std.testing.expectEqual(attempts_before + 2, test_native_base_build_attempts.load(.acquire));
     defer staged.deinit();
     try std.testing.expectEqual(@as(u64, 1), store.manifest.?.latest_generation);
     // These source effects commit after the encoder selected its immutable
@@ -5836,6 +7805,39 @@ test "sealed vector WAL recovers multiple extents and trims only active torn suf
     try std.testing.expectEqual(store.manifest.?.sealed_wals.items[0].committed_bytes, try memory.storage().fileSize(sealed_path));
     try memory.storage().appendFileAbsolute(alloc, sealed_path, "torn", false);
     try std.testing.expectError(error.InvalidVectorWalExtent, Store.openWithBlocks(alloc, memory.storage(), root));
+}
+
+test "vector WAL tail repair unwinds allocation failures" {
+    const Fixture = struct {
+        fn run(recovery_alloc: Allocator) !void {
+            const alloc = std.testing.allocator;
+            const root = "/vector-repair-allocation";
+            var memory = lsm_backend.MemoryStorage.init(alloc);
+            defer memory.deinit();
+            var store = try Store.open(alloc, memory.storage(), root);
+            defer store.deinit();
+            try store.publishEmptyBase(1, 0, .{ .shard_count = 1 });
+            try store.appendBatch(try store.nextBatchId(), &.{.{
+                .kind = .upsert,
+                .key = "a",
+                .source_sequence = 1,
+                .revision = 1,
+                .vector = &.{2.0},
+            }}, 1, .{});
+            const path = try store.walPathAlloc(store.wal_generation);
+            defer alloc.free(path);
+            try memory.storage().appendFileAbsolute(alloc, path, "torn", false);
+
+            // Force the copy fallback so allocation injection covers its
+            // replacement parser even on allocators that can shrink in place.
+            var no_resize = std.testing.FailingAllocator.init(recovery_alloc, .{ .resize_fail_index = 0 });
+            var recovered = try Store.openWithBlocks(no_resize.allocator(), memory.storage(), root);
+            defer recovered.deinit();
+            try std.testing.expectEqual(store.wal_committed_bytes, try memory.storage().fileSize(path));
+            try std.testing.expectEqualSlices(f32, &.{2.0}, (try recovered.get("a", 1, 1)).vector.vectorView().?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }
 
 test "sealed vector WAL poisons ambiguous append-target publication" {
@@ -6601,6 +8603,7 @@ test "vector block store staged WAL checkpoint preserves concurrent updates tomb
         try store.appendBatch(1, &.{
             .{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{1} },
             .{ .kind = .upsert, .key = "b", .source_sequence = 1, .revision = 1, .vector = &.{2} },
+            .{ .kind = .upsert, .key = "stable", .source_sequence = 1, .revision = 1, .vector = &.{5} },
         }, 1, .{});
         if (sealed) try std.testing.expect(try store.sealWal());
         var old = try Store.openWithBlocks(alloc, memory.storage(), "/staged-wal-suffix");
@@ -6625,6 +8628,13 @@ test "vector block store staged WAL checkpoint preserves concurrent updates tomb
         for (0..2) |_| {
             var reopened = try Store.openWithBlocks(alloc, memory.storage(), "/staged-wal-suffix");
             defer reopened.deinit();
+            for ([_][]const u8{ "a", "b", "c", "absent" }) |key|
+                try std.testing.expect(try reopened.locateUnchanged(key, vector_block.keyHash(key), 1, 3) == null);
+            const hash = vector_block.keyHash("stable");
+            try std.testing.expect(try reopened.locateUnchanged("stable", hash, 1, 4) == null);
+            try std.testing.expect(try reopened.locateUnchanged("stable", hash, 0, 3) == null);
+            const stable = (try reopened.locateUnchanged("stable", hash, 1, 3)).?;
+            try std.testing.expectEqualSlices(f32, &.{5}, (try reopened.viewExact(stable)).vectorView().?);
             try std.testing.expectEqualSlices(f32, &.{3}, (try reopened.get("a", 3, 2)).vector.vectorView().?);
             try std.testing.expect((try reopened.get("b", 3, 2)) == .tombstone);
             try std.testing.expectEqualSlices(f32, &.{4}, (try reopened.get("c", 3, 1)).vector.vectorView().?);
@@ -6636,6 +8646,159 @@ fn warmVectorWritePolicy(policy: []const u8) bool {
     if (comptime !builtin.link_libc) return false;
     const value = std.c.getenv("ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE") orelse return false;
     return std.mem.eql(u8, std.mem.span(value), policy);
+}
+
+test "vector block tiered checkpoints preserve descriptor progress before joining file sync" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    const name = try std.fs.path.join(a, &.{ path, "unpublished" });
+    defer a.free(name);
+
+    var pool = lsm_backend.storage_io.NativeStoragePool.initWithCapacityForTest(a, 2);
+    defer pool.deinit();
+    var native = try lsm_backend.NativeStorage.initWithPool(a, .threaded, &pool);
+    defer native.deinit();
+    for ([_]bool{ true, false }) |abandon| {
+        var sink = try native.storage().beginAtomicWrite(a, name);
+        var owned = true;
+        defer if (owned) sink.abort();
+        try sink.appendSlice("durable payload");
+        try sink.startFileSync();
+        // A builder can need a descriptor before it drains its pending wave.
+        // Completion must release the permit even if nobody has joined yet.
+        for (0..5000) |_| {
+            if (pool.snapshotStats().fd_admitted_descriptors == 0) break;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+        try std.testing.expectError(error.FileNotFound, native.storage().fileSize(name));
+        if (abandon) continue;
+        owned = false;
+        try std.testing.expect(try sink.finishBeforeParentSync());
+        try native.storage().syncParentAbsolute(name);
+        const file = try tmp.dir.openFile(io, "unpublished", .{});
+        defer file.close(io);
+        var buf: [15]u8 = undefined;
+        try std.testing.expectEqual(buf.len, try file.readPositionalAll(io, &buf, 0));
+        try std.testing.expectEqualStrings("durable payload", &buf);
+    }
+}
+
+test "vector block tiered checkpoints preserve WAL authority on shared directory sync failure" {
+    const a = std.testing.allocator;
+    const Probe = struct {
+        const Sink = lsm_backend.storage_io.AtomicWriteSink;
+        var vtable: Sink.VTable = undefined;
+        var sealed: usize = 0;
+        var barriers: usize = 0;
+        var fail_parent: bool = true;
+        var fail_file: ?usize = null;
+        var started: usize = 0;
+        var aborted: usize = 0;
+        var base_abort: *const fn (*anyopaque) void = undefined;
+
+        fn start(_: *anyopaque) void {
+            started += 1;
+        }
+        fn abortPending(ptr: *anyopaque) void {
+            aborted += 1;
+            base_abort(ptr);
+        }
+        fn begin(ptr: *anyopaque, alloc: Allocator, path: []const u8) !Sink {
+            const memory: *lsm_backend.MemoryStorage = @ptrCast(@alignCast(ptr));
+            var sink = try memory.storage().beginAtomicWrite(alloc, path);
+            if (std.mem.endsWith(u8, path, ".afvb")) {
+                vtable = sink.vtable.*;
+                base_abort = vtable.abort;
+                vtable.abort = abortPending;
+                vtable.start_file_sync = start;
+                vtable.finish_before_parent_sync = finish;
+                sink.vtable = &vtable;
+            }
+            return sink;
+        }
+        fn finish(ptr: *anyopaque) !void {
+            const index = sealed;
+            sealed += 1;
+            if (fail_file == index) {
+                base_abort(ptr);
+                return error.InjectedFileSyncFailure;
+            }
+            try vtable.finish(ptr);
+        }
+        fn syncParent(ptr: *anyopaque, path: []const u8) !void {
+            if (std.mem.endsWith(u8, path, ".afvb")) {
+                barriers += 1;
+                try std.testing.expectEqual(@as(usize, 2), sealed);
+                if (fail_parent) return error.InjectedDirectorySyncFailure;
+            }
+            const memory: *lsm_backend.MemoryStorage = @ptrCast(@alignCast(ptr));
+            try memory.storage().syncParentAbsolute(path);
+        }
+    };
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    const root = "/group-directory-sync";
+    const first = "a";
+    const second = for ([_][]const u8{ "b", "c", "d", "e", "f" }) |key| {
+        if ((vector_block.keyHash(first) ^ vector_block.keyHash(key)) & 1 != 0) break key;
+    } else return error.TestUnexpectedResult;
+    {
+        var writer = try Store.open(a, memory.storage(), root);
+        defer writer.deinit();
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .float32 });
+        try writer.appendBatch(1, &.{
+            .{ .kind = .upsert, .key = first, .source_sequence = 1, .revision = 1, .vector = &.{1} },
+            .{ .kind = .upsert, .key = second, .source_sequence = 1, .revision = 1, .vector = &.{2} },
+        }, 1, .{});
+    }
+    for ([_]?usize{ 0, 1, null, null }, [_]bool{ false, false, true, false }) |fail_file, fail_parent| {
+        var storage = memory.storage();
+        var vtable = storage.vtable.*;
+        vtable.begin_atomic_write = Probe.begin;
+        vtable.sync_parent_absolute = Probe.syncParent;
+        storage.vtable = &vtable;
+        var opened = try Store.openWithBlocks(a, storage, root);
+        defer opened.deinit();
+        try std.testing.expectEqual(@as(u64, 1), opened.store.manifest.?.latest_generation);
+        Probe.fail_file = fail_file;
+        Probe.fail_parent = fail_parent;
+        Probe.started = 0;
+        Probe.aborted = 0;
+        Probe.sealed = 0;
+        Probe.barriers = 0;
+        if (fail_file) |index| {
+            try std.testing.expectError(error.InjectedFileSyncFailure, opened.checkpointWalToDelta(true));
+            try std.testing.expectEqual(1 - index, Probe.aborted);
+            try std.testing.expectEqual(@as(usize, 0), Probe.barriers);
+        } else if (fail_parent) {
+            try std.testing.expectError(error.InjectedDirectorySyncFailure, opened.checkpointWalToDelta(true));
+        } else try std.testing.expect(try opened.checkpointWalToDelta(true));
+        try std.testing.expectEqual(@as(usize, 2), Probe.started);
+        if (fail_file == null) try std.testing.expectEqual(@as(usize, 1), Probe.barriers);
+        if (fail_parent or fail_file != null) {
+            var recovered = try Store.openWithBlocks(a, memory.storage(), root);
+            defer recovered.deinit();
+            try std.testing.expectEqual(@as(u64, 1), recovered.store.manifest.?.latest_generation);
+            try std.testing.expectEqualSlices(f32, &.{1}, (try recovered.get(first, 1, 1)).vector.vectorView().?);
+            try std.testing.expectEqualSlices(f32, &.{2}, (try recovered.get(second, 1, 1)).vector.vectorView().?);
+            for (0..2) |shard| {
+                const path = try recovered.store.blockPathAlloc(2, @intCast(shard));
+                defer a.free(path);
+                try std.testing.expectError(error.FileNotFound, memory.storage().fileSize(path));
+            }
+        }
+    }
+    var reopened = try Store.openWithBlocks(a, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 2), reopened.store.manifest.?.latest_generation);
+    try std.testing.expectEqualSlices(f32, &.{1}, (try reopened.get(first, 1, 1)).vector.vectorView().?);
+    try std.testing.expectEqualSlices(f32, &.{2}, (try reopened.get(second, 1, 1)).vector.vectorView().?);
 }
 
 test "vector block tiered checkpoints preserve updates tombstones suffix and repeated reopen" {
@@ -6782,6 +8945,42 @@ test "vector block merge read windows bind reused offsets to retained inode iden
     try std.testing.expectError(error.EndOfStream, window.read(a, first, 8190, 4, 4096));
 }
 
+test "storage.vector_block_store adaptive reads detect cold pages without evicting a serving generation" {
+    var bytes: [64]u8 align(std.heap.page_size_min) = @splat(7);
+    var shared: RetainedBlock.Shared = .{ .alloc = std.testing.allocator, .identity = 1, .payload = .{ .mapped = .{ .bytes = &bytes } } };
+    const serving: RetainedBlock = .{ .shared = &shared };
+    var checkpoint = serving.retain();
+    // Cloned checkpoint and foreground generation refer to the same mapping.
+    try std.testing.expect(checkpoint.exclusiveMappedPages() == null);
+    checkpoint.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u8, &bytes, serving.exclusiveMappedPages().?);
+}
+
+test "storage.vector_block_store adaptive reads detect cold pages after a warm prefix" {
+    const Clock = struct {
+        ns: u64 = 0,
+
+        fn now(self: *@This()) u64 {
+            return self.ns;
+        }
+
+        fn read(self: *@This(), cost: *u64) !void {
+            self.ns += cost.*;
+            cost.* = 0;
+        }
+    };
+    var clock: Clock = .{};
+    var costs: [128]u64 = @splat(100);
+    costs[2] = std.time.ns_per_ms;
+    var stats: ReadDispatchStats = .{};
+    const prefix = try adaptiveReadPrefix(&clock, costs[0..], Clock.read, Clock.now, &stats);
+    try std.testing.expectEqual(@as(usize, 18), prefix);
+    for (costs[0..prefix]) |cost| try std.testing.expectEqual(@as(u64, 0), cost);
+    for (costs[prefix..]) |cost| try std.testing.expectEqual(@as(u64, 100), cost);
+    try std.testing.expectEqual(clock.ns, stats.caller_ns);
+    try std.testing.expectEqual(costs.len - prefix, try adaptiveReadPrefix(&clock, costs[prefix..], Clock.read, Clock.now, null));
+}
+
 test "storage.vector_block_store adaptive read cost and available work gate helpers" {
     try std.testing.expectEqual(@as(usize, 1), adaptiveReadWorkers(200, 1000));
     try std.testing.expectEqual(@as(usize, 1), adaptiveReadWorkers(1, 100000));
@@ -6852,5 +9051,1168 @@ test "vector block scopes separate dimensions through rebuild and compaction" {
             try std.testing.expectEqual(@as(u64, if (round == 0) 0 else 1), compacted.baseOnlyCoverage(old_scope.coverageHash()).?.vector_count);
             try std.testing.expectEqual(@as(u64, if (round == 0) 2 else 1), compacted.baseOnlyCoverage(new_scope.coverageHash()).?.vector_count);
         }
+    }
+}
+
+// Keep this test runnable as an isolated child at RLIMIT_NOFILE=256/1024.
+fn descriptorCountForTest() !?usize {
+    if (comptime builtin.os.tag != .linux) return null;
+    var dir = try std.Io.Dir.openDirAbsolute(std.testing.io, "/proc/self/fd", .{ .iterate = true });
+    defer dir.close(std.testing.io);
+    var iterator = dir.iterate();
+    var count: usize = 0;
+    while (try iterator.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "vector block mapped descriptors stay bounded through publication reopen and active generations" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const baseline = try descriptorCountForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    var native_active = true;
+    defer if (native_active) native.deinit();
+    {
+        var store = try Store.open(a, native.storage(), root);
+        defer store.deinit();
+        const shard_count = 1024;
+        const blocks = try a.alloc(ShardBlock, shard_count);
+        defer a.free(blocks);
+        var built: usize = 0;
+        defer for (blocks[0..built]) |block| a.free(block.bytes);
+        const vector: [768]f32 = @splat(0.25);
+        for (blocks, 0..) |*block, i| {
+            var key_buf: [80]u8 = undefined;
+            var nonce: u64 = 0;
+            const key = while (true) : (nonce += 1) {
+                const candidate = try std.fmt.bufPrint(&key_buf, "vector-{d}-{d}", .{ i, nonce });
+                if (try vector_block.shardForKey(candidate, shard_count) == i) break candidate;
+            };
+            var writer = try vector_block.Writer.init(a, 1, @intCast(i), shard_count, 0);
+            defer writer.deinit();
+            try writer.appendVector(key, 0, 1, &vector);
+            block.* = .{ .shard_id = @intCast(i), .bytes = try writer.build() };
+            built += 1;
+        }
+        try store.publishGeneration(1, 0, blocks, true);
+        var first = try Store.openWithBlocks(a, native.storage(), root);
+        defer first.deinit();
+        var reopened = try Store.openWithBlocks(a, native.storage(), root);
+        defer reopened.deinit();
+        try std.testing.expectEqual(@as(usize, shard_count), first.blocks.len);
+        try std.testing.expectEqual(@as(usize, shard_count), reopened.blocks.len);
+        const Query = struct {
+            block: RetainedBlock,
+            expected: []const u8,
+            stop: std.atomic.Value(bool) = .init(false),
+            reads: std.atomic.Value(usize) = .init(0),
+            started: std.Io.Event = .unset,
+            failure: ?anyerror = null,
+            fn run(query_io: std.Io, self: *@This()) void {
+                defer self.started.set(query_io);
+                while (!self.stop.load(.acquire)) {
+                    var bytes: [64]u8 = undefined;
+                    self.block.readAllAt(&bytes, 0) catch |err| {
+                        self.failure = err;
+                        return;
+                    };
+                    if (!std.mem.eql(u8, self.expected, &bytes)) {
+                        self.failure = error.VectorBlockDescriptorMismatch;
+                        return;
+                    }
+                    _ = self.reads.fetchAdd(1, .monotonic);
+                    self.started.set(query_io);
+                    query_io.sleep(.fromMilliseconds(1), .awake) catch return;
+                }
+            }
+        };
+        var query = Query{ .block = first.blocks[0].retain(), .expected = blocks[0].bytes[0..64] };
+        defer query.block.deinit(a);
+        var query_runtime = std.Io.Threaded.init(a, .{ .concurrent_limit = .limited(2) });
+        defer query_runtime.deinit();
+        const query_io = query_runtime.io();
+        var task = try query_io.concurrent(Query.run, .{ query_io, &query });
+        var task_active = true;
+        defer if (task_active) {
+            query.stop.store(true, .release);
+            task.await(query_io);
+        };
+        query.started.waitUncancelable(query_io);
+        const stats = native.snapshotStats();
+        try std.testing.expect(stats.fd_cache_entries > 0);
+        try std.testing.expect(stats.fd_admitted_descriptors <= stats.fd_admission_capacity);
+        if (try descriptorCountForTest()) |count| {
+            try std.testing.expect(count <= baseline.? + stats.fd_admission_capacity + 8);
+            std.debug.print("vector FD qualification blocks={d} mappings={d} process_fds={d} storage_fds={d} capacity={d}\n", .{ shard_count, first.blocks.len + reopened.blocks.len, count, stats.fd_admitted_descriptors, stats.fd_admission_capacity });
+        }
+        // Publish a replacement while both old query generations remain live.
+        var replacement_writer = try vector_block.Writer.init(a, 2, 0, 1, 0);
+        defer replacement_writer.deinit();
+        try replacement_writer.appendVector("new-vector", 0, 2, &vector);
+        const replacement = try replacement_writer.build();
+        defer a.free(replacement);
+        try store.publishGeneration(2, 0, &.{.{ .shard_id = 0, .bytes = replacement }}, true);
+        var latest = try Store.openWithBlocks(a, native.storage(), root);
+        defer latest.deinit();
+        try std.testing.expectEqual(@as(u64, 2), latest.readers[0].generation);
+        const old_path = try store.blockPathAlloc(1, 0);
+        defer a.free(old_path);
+        native.storage().deleteFileAbsolute(old_path) catch |err| switch (err) {
+            error.FileNotFound => {}, // Publication may already retire the name.
+            else => return err,
+        };
+        var read_buf: [64]u8 = undefined;
+        try first.blocks[0].readAllAt(&read_buf, 0);
+        try std.testing.expectEqualSlices(u8, blocks[0].bytes[0..64], &read_buf);
+        // A different inode at the same name must never supply old-query bytes.
+        try native.storage().writeFileAbsolute(old_path, replacement);
+        try reopened.blocks[0].readAllAt(&read_buf, 0);
+        try std.testing.expectEqualSlices(u8, blocks[0].bytes[0..64], &read_buf);
+        const completed_before = query.reads.load(.acquire);
+        var attempts: usize = 0;
+        while (query.reads.load(.acquire) <= completed_before and attempts < 5000) : (attempts += 1)
+            try query_io.sleep(.fromMilliseconds(1), .awake);
+        try std.testing.expect(query.reads.load(.acquire) > completed_before);
+        query.stop.store(true, .release);
+        task.await(query_io);
+        task_active = false;
+        if (query.failure) |err| return err;
+        try std.testing.expect(query.reads.load(.acquire) > 0);
+    }
+    native.deinit();
+    native_active = false;
+    if (try descriptorCountForTest()) |count| try std.testing.expect(count <= baseline.? + 2);
+    // A fresh runtime must recover the replacement generation after shutdown.
+    var recovered_native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer recovered_native.deinit();
+    var recovered = try Store.openWithBlocks(a, recovered_native.storage(), root);
+    defer recovered.deinit();
+    try std.testing.expectEqual(@as(u64, 2), recovered.readers[0].generation);
+}
+
+test "vector block mapped descriptors preserve reads under combined pool pressure and owner shutdown" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const path = try std.fs.path.join(a, &.{ root, "immutable" });
+    defer a.free(path);
+    const storage_io = @import("lsm_backend/storage_io.zig");
+    var pool = storage_io.NativeStoragePool.initWithCapacityForTest(a, 2);
+    defer pool.deinit();
+    var native = try lsm_backend.NativeStorage.initWithPool(a, .threaded, &pool);
+    var native_active = true;
+    defer if (native_active) native.deinit();
+    try native.storage().writeFileAbsolute(path, "pinned inode bytes");
+    var mapped = try native.storage().mapImmutableArtifact(a, path);
+    var mapped_active = true;
+    defer if (mapped_active) mapped.deinit();
+    var buffer: [6]u8 = undefined;
+    try std.testing.expect(try mapped.try_read_into.?(mapped.context.?, 0, &buffer));
+    try std.testing.expectEqualStrings("pinned", &buffer);
+    // Evict the mapping's idle descriptor and occupy every transient permit.
+    // Positional reads must fall back rather than waiting on these permits.
+    var permits = try native.acquireFdPermits(2);
+    try std.testing.expectEqual(@as(usize, 2), pool.snapshotStats().fd_admitted_descriptors);
+    try std.testing.expect(!(try mapped.try_read_into.?(mapped.context.?, 0, &buffer)));
+    try mapped.readAllAt(&buffer, 0);
+    try std.testing.expectEqualStrings("pinned", &buffer);
+    permits.release();
+    try mapped.readAllAt(&buffer, 0);
+    try std.testing.expectEqualStrings("pinned", &buffer);
+    native.deinit();
+    native_active = false;
+    try mapped.readAllAt(&buffer, 0);
+    try std.testing.expectEqualStrings("pinned", &buffer);
+    try std.testing.expectError(error.EndOfStream, mapped.readAllAt(&buffer, mapped.bytes.len));
+    mapped.deinit();
+    mapped_active = false;
+    try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+}
+
+test "vector block mapped descriptors share process admission with foreign artifact files" {
+    if (builtin.os.tag != .linux and builtin.os.tag != .macos) return error.SkipZigTest;
+    const storage_io = @import("lsm_backend/storage_io.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var native = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    var pool = storage_io.NativeStoragePool.init(a);
+    defer pool.deinit();
+    const before = pool.snapshotStats();
+    var occupying = try native.acquireFdPermits(before.fd_admission_capacity - before.fd_persistent_reserve - before.fd_mapping_reserve);
+    defer occupying.release();
+    try std.testing.expectError(error.StorageDescriptorPressure, storage_io.ProcessNativeFdPermit.acquire(io));
+    occupying.release();
+    var foreign = try storage_io.ProcessNativeFdPermit.acquire(io);
+    defer foreign.release();
+    try std.testing.expectEqual(@as(usize, 1), pool.snapshotStats().fd_admitted_descriptors);
+    foreign.release();
+    try std.testing.expectEqual(@as(usize, 0), pool.snapshotStats().fd_admitted_descriptors);
+}
+
+test "vector block mapped descriptors propagate positional IO errors without mmap fallback" {
+    const Fault = struct {
+        fn read(_: *anyopaque, _: usize, _: []u8) !bool {
+            return error.InputOutput;
+        }
+    };
+    var bytes: [64]u8 align(std.heap.page_size_min) = @splat('m');
+    var context: u8 = 0;
+    const artifact = RetainedBlock.MappedPayload{ .bytes = &bytes, .context = &context, .try_read_into = Fault.read };
+    var out: [4]u8 = @splat('o');
+    try std.testing.expectError(error.InputOutput, artifact.readAllAt(&out, 0));
+    try std.testing.expectEqualStrings("oooo", &out);
+}
+
+test "storage.vector_block_store offline recovery requires the original artifact identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const input = try std.fs.path.join(a, &.{ dir, "damaged.afvb" });
+    defer a.free(input);
+    const output = try std.fs.path.join(a, &.{ dir, "recovered.afvb" });
+    defer a.free(output);
+    const vector = [_]f32{ 1, 2, 3 };
+    const codec = @import("db/enrichment/artifact_codec.zig");
+    const envelope = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &vector);
+    defer a.free(envelope);
+    const reference = try @import("artifact_payload.zig").Reference.forArtifact("original", envelope);
+    var source = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .float32);
+    defer source.deinit();
+    try source.appendVector(&reference.digest, 1, 1, &vector);
+    const good = try source.build();
+    defer a.free(good);
+    const broken = try a.dupe(u8, good);
+    defer a.free(broken);
+    const reader = try vector_block.Reader.init(broken);
+    broken[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.open(a, memory.storage(), "/damaged-input");
+    defer store.deinit();
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, store.stageBlock(1, 1, 0, broken));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = broken });
+    try tmp.dir.writeFile(io, .{ .sub_path = "donor.afvb", .data = good });
+
+    for ([_][]const u8{ "wrong", "original" }, 0..) |key, i| {
+        var refs = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .artifact_reference);
+        defer refs.deinit();
+        try refs.appendEncodedVector(key, 1, 1, vector.len, &reference.digest, 1);
+        const encoded = try refs.build();
+        defer a.free(encoded);
+        try tmp.dir.writeFile(io, .{ .sub_path = "refs.afvb", .data = encoded });
+        if (i == 0) {
+            try std.testing.expectError(error.NoAuthenticatedVectorDonor, recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "recovered.afvb", .{}));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), try recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.PathAlreadyExists, recovery.recover(a, io, input, dir, dir, output));
+        }
+    }
+    const repaired = try tmp.dir.readFileAlloc(io, "recovered.afvb", a, .unlimited);
+    defer a.free(repaired);
+    try std.testing.expectEqualSlices(u8, good, repaired);
+    const original = try tmp.dir.readFileAlloc(io, "damaged.afvb", a, .unlimited);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, broken, original);
+
+    // Inspecting an intact block needs no buffer proportional to file size.
+    var no_heap = std.heap.FixedBufferAllocator.init(&.{});
+    try std.testing.expectError(error.BlockAlreadyHealthy, recovery.recover(no_heap.allocator(), io, output, dir, dir, input));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = "" });
+    try std.testing.expectError(error.CorruptedVectorBlock, recovery.recover(a, io, input, dir, dir, output));
+}
+
+test "vector block streaming rejects damaged payload before replacing the committed WAL" {
+    const alloc = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(alloc);
+    defer memory.deinit();
+    const root = "/stream-integrity";
+    var store = try Store.open(alloc, memory.storage(), root);
+    defer store.deinit();
+    var base_writer = try vector_block.Writer.init(alloc, 1, 0, 1, 0);
+    defer base_writer.deinit();
+    try base_writer.appendVector("base", 0, 1, &.{2.0});
+    const base = try base_writer.build();
+    defer alloc.free(base);
+    try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = base }}, true);
+    try std.testing.expectError(error.OutOfOrderVectorBlockGeneration, store.stageBlock(1, 0, 0, base));
+    try std.testing.expectError(error.OutOfOrderVectorBlockGeneration, store.beginStreamingBlock(1, 0, 0, 1, .float32));
+    try store.appendBatch(1, &.{.{ .kind = .upsert, .key = "a", .source_sequence = 1, .revision = 1, .vector = &.{3.0} }}, 1, .{});
+
+    var output = try store.beginStreamingBlock(2, 1, 0, 1, .float32);
+    defer output.deinit();
+    try output.writer.page.appendVector("a", 1, 1, &.{3.0});
+    output.writer.page.vector_data.items[0] ^= 1;
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, output.finish());
+
+    var reopened = try Store.openWithBlocks(alloc, memory.storage(), root);
+    defer reopened.deinit();
+    try std.testing.expectEqual(@as(u64, 1), reopened.store.manifest.?.latest_generation);
+    var scratch: [1]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &.{3.0}, try (try reopened.get("a", 1, 1)).vector.decodeInto(&scratch));
+    try std.testing.expectEqualSlices(f32, &.{2.0}, try (try reopened.get("base", 1, 1)).vector.decodeInto(&scratch));
+}
+
+test "vector block readback yields and bounds memory without a mapping" {
+    const a = std.testing.allocator;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.open(a, memory.storage(), "/readback");
+    defer store.deinit();
+    const data = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(data);
+    @memset(data, 42);
+    const expected = std.hash.XxHash64.hash(0, data);
+    const receipt: StagedBlock = .{
+        .bytes = data.len,
+        .generation = 1,
+        .shard_id = 0,
+        .shard_count = 1,
+        .covered_source_sequence = 0,
+        .admission_checksum = 0,
+        .encoding = .float32,
+        .score_precision = .authoritative_float32,
+    };
+    const path = try store.blockPathAlloc(1, 0);
+    defer a.free(path);
+    try atomicReplace(a, store.storage, path, data);
+    const arena = try a.alloc(u8, 600 * 1024);
+    defer a.free(arena);
+    var fixed = std.heap.FixedBufferAllocator.init(arena);
+    var verifier = store;
+    verifier.alloc = fixed.allocator();
+    _ = try verifier.verifyStagedReceipt(receipt, expected, .none);
+    const Probe = struct {
+        polls: usize = 0,
+        fn stop(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            self.polls += 1;
+            return self.polls == 4;
+        }
+    };
+    var probe: Probe = .{};
+    fixed.reset();
+    try std.testing.expectError(error.Canceled, verifier.verifyStagedReceipt(receipt, expected, .{ .ptr = &probe, .is_cancelled_fn = Probe.stop }));
+    try std.testing.expectError(error.FileNotFound, store.storage.fileSize(path));
+    data[data.len - 1] ^= 1;
+    try atomicReplace(a, store.storage, path, data);
+    fixed.reset();
+    try std.testing.expectError(error.VectorBlockDescriptorMismatch, verifier.verifyStagedReceipt(receipt, expected, .none));
+}
+
+const SplitOracleRow = struct {
+    key: []const u8,
+    sha256: []const u8,
+    load: usize = 0,
+};
+
+fn splitOracleWidths(rows: []const SplitOracleRow, widths: []usize, expected: usize) ![]const usize {
+    if (rows.len == 834 and expected == 1334 and widths.len == 8) {
+        for (rows) |row| if (row.load != 0) return error.InvalidPlan;
+        return &.{ 166, 167, 167, 167, 167 };
+    }
+    // The caller supplies independent totals from the completed apply.
+    // Preserve each load boundary and the production shard/hash/key order.
+    if (rows.len != expected or widths.len == 0 or widths.len > expected) return error.InvalidPlan;
+    @memset(widths, 0);
+    var current: usize = 0;
+    for (rows) |row| {
+        if (row.load == 0 or row.load > widths.len or row.load < current or row.load > current + 1) return error.InvalidPlan;
+        current = row.load;
+        widths[current - 1] += 1;
+    }
+    if (current != widths.len) return error.InvalidPlan;
+    return widths;
+}
+
+test "retained split matrix native lookup benchmark rejects discontinuous capture" {
+    var rows: [1334]SplitOracleRow = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{ .load = i / 167 + 1, .key = "", .sha256 = "" };
+    var widths: [8]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{ 167, 167, 167, 167, 167, 167, 167, 165 }, try splitOracleWidths(&rows, &widths, 1334));
+    var many: [76]usize = undefined;
+    var full: [76]SplitOracleRow = undefined;
+    for (&full, 1..) |*row, load| row.* = .{ .load = load, .key = "", .sha256 = "" };
+    try std.testing.expectEqual(76, (try splitOracleWidths(&full, &many, full.len)).len);
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(full[0..75], &many, full.len));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&full, many[0..75], full.len));
+    rows[167].load = 3;
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths, 1334));
+    rows[167].load = 2;
+    rows[168].load = 1;
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(&rows, &widths, 1334));
+    try std.testing.expectError(error.InvalidPlan, splitOracleWidths(rows[0..834], &widths, 1334));
+}
+
+// Offline replay only. Write the same optional metadata as a streaming
+// checkpoint from an already populated, disposable benchmark copy.
+pub fn buildSplitBenchmarkImages(original: *const Opened, destination: *Store, writer_series: bool) !u64 {
+    if (!builtin.is_test or builtin.os.tag != .linux) return error.RequiresLinuxBenchmark;
+    const alloc = destination.alloc;
+    const storage = destination.storage;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    var peak: usize = 0;
+    var live: usize = 0;
+    var matches: usize = 0;
+    var size: u64 = 0;
+    var i: usize = 0;
+    while (i < original.readers.len) {
+        const gen = original.readers[i].generation;
+        var batch: std.ArrayList(ValidatedBlock) = .empty;
+        defer batch.deinit(alloc);
+        while (i < original.readers.len and original.readers[i].generation == gen) : (i += 1) {
+            const block = original.blocks[i];
+            if (block.exclusiveMappedPages()) |mapping| @import("benchmark_payload_aliases.zig").prepareScan(mapping);
+            try batch.append(alloc, .{ .reader = original.readers[i], .block = block });
+        }
+        if (writer_series) {
+            // Feed the same bounded collector in physical writer order.
+            // This offline scan estimates coverage only. Measure live
+            // checkpoint overhead using the incremental WAL fixture.
+            var capture: CheckpointSharing = .{ .alloc = alloc };
+            defer capture.deinit();
+            for (batch.items) |item| {
+                const block_reader = item.reader;
+                if (block_reader.encoding != .float32) continue;
+                for (0..block_reader.count) |row| {
+                    const found = try block_reader.locationAt(row);
+                    if (found != .vector) continue;
+                    const loc = found.vector;
+                    const bytes = block_reader.data[loc.vector_offset..][0..loc.vector_len];
+                    _ = try loc.projectionValueFromPayload(bytes);
+                    try capture.recordChecksum(.{ .shard = block_reader.shard_id, .row = @intCast(row) }, loc.vector_checksum, bytes);
+                }
+            }
+            peak = @max(peak, capture.peak);
+            live += capture.live;
+            matches += capture.hits.items.len;
+            capture.releaseSamples();
+            try cacheCheckpoint(destination, batch.items, &capture);
+        } else try cacheValidatedGeneration(destination, batch.items);
+        const image = try metadataPath(destination, gen);
+        defer alloc.free(image);
+        size += try storage.fileSize(image);
+        const f = try std.Io.Dir.cwd().openFile(io, image, .{});
+        defer f.close(io);
+        const map = try std.posix.mmap(null, @intCast(try storage.fileSize(image)), .{ .READ = true }, .{ .TYPE = .SHARED }, f.handle, 0);
+        defer std.posix.munmap(map);
+        if (destination == &original.store) {
+            _ = try bench.evictSyncedFixture(alloc, f, map);
+        } else _ = try bench.evictMappedFile(alloc, f, map);
+    }
+    if (destination == &original.store) {
+        // The private DB copy must not inherit warm payloads from reconstruction.
+        for (original.blocks, original.store.manifest_segments) |block, segment| {
+            if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+            const path = try checkpointBlockPathAlloc(alloc, original.store.root_dir, segment.generation, segment.shard_id);
+            defer alloc.free(path);
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            try file.sync(io);
+            _ = try bench.evictSyncedFixture(alloc, file, block.shared.payload.mapped.bytes);
+        }
+    }
+    if (writer_series) std.debug.print("split_writer live={} matches={} peak_bytes={}\n", .{ live, matches, peak });
+    return size;
+}
+
+test "retained split matrix native lookup benchmark" {
+    const plan_path = std.c.getenv("ANTFLY_BENCH_SPLIT_PLAN") orelse return error.SkipZigTest;
+    const table_path = std.c.getenv("ANTFLY_BENCH_SPLIT_TABLE") orelse return error.MissingTablePath;
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    const file = try std.Io.Dir.cwd().openFile(io, std.mem.span(plan_path), .{});
+    defer file.close(io);
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &read_buf);
+    const json = try reader.interface.allocRemaining(alloc, .limited(16 * 1024 * 1024));
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice([]SplitOracleRow, alloc, json, .{});
+    defer parsed.deinit();
+    const rows = parsed.value;
+    const count_arg = std.c.getenv("ANTFLY_BENCH_SPLIT_LOADS");
+    const members_arg = std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERS");
+    if ((count_arg == null) != (members_arg == null)) return error.InvalidPlan;
+    const count_arg_value = if (count_arg) |s| try std.fmt.parseInt(usize, std.mem.span(s), 10) else 8;
+    const expected_members = if (members_arg) |s| try std.fmt.parseInt(usize, std.mem.span(s), 10) else 1334;
+    if (count_arg_value > 4096 or rows.len > 65536 or (members_arg != null and rows.len != expected_members)) return error.InvalidPlan;
+    const widths = try alloc.alloc(usize, count_arg_value);
+    defer alloc.free(widths);
+    const loads = try splitOracleWidths(rows, widths, expected_members);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    for (rows) |*row| {
+        if (row.key.len == 0 or row.key.len % 2 != 0 or row.sha256.len != 64) return error.InvalidPlan;
+        row.key = try std.fmt.hexToBytes(try arena.allocator().alloc(u8, row.key.len / 2), row.key);
+    }
+    var disk = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer disk.deinit();
+    const table = std.mem.span(table_path);
+    const refs_path = try std.fs.path.join(alloc, &.{ table, "vector-blocks" });
+    defer alloc.free(refs_path);
+    const source_path = try std.fs.path.join(alloc, &.{ table, "source-vectors" });
+    defer alloc.free(source_path);
+    var refs = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), refs_path);
+    defer refs.deinit();
+    const prefetch_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_PREFETCH")) |raw| std.mem.span(raw) else "";
+    const writer_lookup_series = std.mem.eql(u8, prefetch_mode, "writer_lookup_series");
+    const writer_series = writer_lookup_series or std.mem.eql(u8, prefetch_mode, "writer_series");
+    const checkpoint_series = writer_series or std.mem.eql(u8, prefetch_mode, "checkpoint_series");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const prepared = if (checkpoint_series) try tmp.dir.realPathFileAlloc(io, ".", alloc) else null;
+    defer if (prepared) |path| alloc.free(path);
+    if (prepared) |path| {
+        test_share_payloads = true;
+        test_use_metadata = true;
+        const storage = disk.storage();
+        const names = try storage.listFileNamesAlloc(alloc, source_path);
+        defer lsm_backend.Storage.freeFileNames(alloc, names);
+        for (names) |name| {
+            if (!std.mem.eql(u8, name, current_name) and parseWalGeneration(name) == null and parseBlockIdentity(name) == null) continue;
+            const native = try std.fs.path.join(alloc, &.{ source_path, name });
+            defer alloc.free(native);
+            try tmp.dir.symLink(io, native, name, .{});
+        }
+        var original = try Store.openReadOnlyWithBlocks(alloc, storage, source_path);
+        defer original.deinit();
+        const before = try bench.Device.baseline() orelse return error.MissingBenchmarkDevice;
+        const started = readWindowClock({});
+        var destination: Store = .{ .alloc = alloc, .storage = storage, .root_dir = path };
+        const size = try buildSplitBenchmarkImages(&original, &destination, writer_series);
+        const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("split_checkpoint build_ns={} image_bytes={} reads={} bytes={}\n", .{ readWindowClock({}) - started, size, after.reads - before.reads, after.bytes - before.bytes });
+    }
+    defer if (checkpoint_series) {
+        test_share_payloads = false;
+        test_use_metadata = false;
+    };
+    const open_before = try bench.Device.baseline();
+    const opening = readWindowClock({});
+    var source = try Store.openReadOnlyWithBlocks(alloc, disk.storage(), prepared orelse source_path);
+    defer source.deinit();
+    const open_elapsed = readWindowClock({}) - opening;
+    if (open_before) |before| {
+        const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("split_source_open ns={} reads={} bytes={}\n", .{ open_elapsed, after.reads - before.reads, after.bytes - before.bytes });
+    }
+    if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA")) {
+        if (checkpoint_series or metadataEnabled()) return error.InvalidBenchmarkCombination;
+        var covered: usize = 0;
+        var charged: usize = 0;
+        for (source.blocks, source.readers) |b, r| {
+            if (r.residentDigestBytes() == 0) continue;
+            covered += 1;
+            charged += b.shared.directory.?.shared.metadata_charge;
+        }
+        if (covered == 0) return error.MissingResidentDirectory;
+        std.debug.print("split_resident_metadata open_ns={} blocks={} resident={} charged={}\n", .{ open_elapsed, source.blocks.len, covered, charged });
+    }
+    refs.external_payloads = &source;
+    if (checkpoint_series) {
+        var admitted: usize = 0;
+        for (source.blocks) |block| if (block.shared.representatives.len != 0) {
+            admitted += 1;
+        };
+        std.debug.print("split_checkpoint open_ns={} blocks={} admitted={}\n", .{ open_elapsed, source.blocks.len, admitted });
+        if (admitted == 0) return error.ExpectedSharingDirectory;
+    }
+    const share_series = std.mem.eql(u8, prefetch_mode, "share_series");
+    const series = checkpoint_series or share_series or std.mem.eql(u8, prefetch_mode, "series");
+    const wide_only = std.mem.eql(u8, prefetch_mode, "wide");
+    const adaptive = series or wide_only or std.mem.eql(u8, prefetch_mode, "adaptive");
+    const prefetch = std.mem.eql(u8, prefetch_mode, "1");
+    if (prefetch_mode.len != 0 and !adaptive and !prefetch) return error.InvalidPrefetchMode;
+    const sparse_payload = std.c.getenv("ANTFLY_BENCH_SPLIT_RANDOM_PAYLOAD") != null;
+    const normal_refs = std.c.getenv("ANTFLY_BENCH_SPLIT_NORMAL_REFS") != null;
+    const bulk_refs = std.c.getenv("ANTFLY_BENCH_SPLIT_BULK_REFS") != null;
+    if (normal_refs) {
+        if (refs.readers.len == 0) return error.ExpectedMappedFixture;
+        for (refs.readers) |r| if (r.encoding != .artifact_reference) return error.InvalidBenchmarkCombination;
+    }
+    const Directory = @import("source_location_directory.zig").Directory;
+    const hinted = std.c.getenv("ANTFLY_BENCH_SPLIT_SOURCE_DIRECTORY") != null;
+    var directory: ?*Directory = null;
+    defer if (directory) |d| {
+        source.source_directory = null;
+        d.deinit();
+    };
+    if (hinted) {
+        const started = readWindowClock({});
+        const d = try Directory.create(alloc);
+        directory = d;
+        try d.update(&source, true);
+        source.source_directory = d;
+        std.debug.print("split_directory build_ns={d} entries={d} capacity={d}\n", .{ readWindowClock({}) - started, d.entries.count(), d.entries.capacity() });
+    }
+    const membership_mode = if (std.c.getenv("ANTFLY_BENCH_SPLIT_MEMBERSHIP")) |raw| std.mem.span(raw) else "";
+    const cold_build = std.mem.eql(u8, membership_mode, "cold-build");
+    if (std.mem.eql(u8, membership_mode, "1")) {
+        const started = readWindowClock({});
+        try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
+        std.debug.print("split_membership build_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, source.shared_catalog.?.membership.?.bytes() });
+    } else if (std.mem.eql(u8, membership_mode, "admission")) {
+        const started = readWindowClock({});
+        try source.prepareSourceSegmentCatalog(null);
+        const filter = source.shared_catalog.?.membership orelse return error.ExpectedSegmentFilter;
+        std.debug.print("split_membership admission_ns={d} bytes={d}\n", .{ readWindowClock({}) - started, filter.bytes() });
+    } else if (membership_mode.len != 0 and !cold_build) return error.InvalidMembershipMode;
+    const require_control = std.c.getenv("ANTFLY_BENCH_SPLIT_REQUIRE_SLOW_CONTROL") != null;
+    if (require_control and (adaptive or prefetch or hinted or sparse_payload or membership_mode.len != 0)) return error.ExpectedUnoptimizedControl;
+    // Pin the immutable locations before eviction to isolate cold payload I/O
+    // from the page faults incurred while resolving metadata.
+    const payload_only = std.c.getenv("ANTFLY_BENCH_SPLIT_LOCATIONS_READY") != null;
+    if (payload_only and (require_control or cold_build or normal_refs)) return error.InvalidBenchmarkCombination;
+    if (normal_refs and require_control) return error.InvalidBenchmarkCombination;
+    if (bulk_refs and (normal_refs or require_control or payload_only)) return error.InvalidBenchmarkCombination;
+    if (normal_refs) std.debug.print("split_normal_refs blocks={d}\n", .{refs.readers.len});
+    if (series and payload_only == writer_lookup_series) return error.InvalidBenchmarkCombination;
+    const locations = if (payload_only) try alloc.alloc(LocatedValue, rows.len) else null;
+    defer if (locations) |values| alloc.free(values);
+    if (locations) |values| {
+        var wal_rows: usize = 0;
+        for (rows, values) |row, *location| {
+            const found = try refs.locatePayload(row.key, vector_block.keyHash(row.key), refs.store.covered_source_sequence, null, false, null, null);
+            if (found != .vector) return error.MissingOracleMember;
+            if (found.vector == .wal) {
+                if (row.load == 0) return error.ExpectedMappedFixture;
+                wal_rows += 1;
+            }
+            location.* = found.vector;
+        }
+        std.debug.print("split_locations mapped={d} wal={d}\n", .{ values.len - wal_rows, wal_rows });
+    }
+    // Isolate the best case for sharing within this captured workload.
+    // Never use oracle hashes to authorize a redirect. Compare the actual
+    // immutable payloads before eviction and retain each matrix destination.
+    const shared_slots = if (share_series) try alloc.alloc(usize, rows.len) else null;
+    defer if (shared_slots) |slots| alloc.free(slots);
+    if (shared_slots) |slots| {
+        const values = locations.?;
+        const before = try bench.Device.baseline() orelse return error.MissingBenchmarkDevice;
+        const started = readWindowClock({});
+        var unique: std.AutoHashMapUnmanaged([32]u8, usize) = .empty;
+        defer unique.deinit(alloc);
+        try unique.ensureTotalCapacity(alloc, @intCast(rows.len));
+        for ([_]bool{ true, false }) |wal_first| {
+            for (values, 0..) |location, slot| {
+                if ((location == .wal) != wal_first) continue;
+                const value = try refs.viewExact(location);
+                if (value.dims != 768 or value.bytes.len != 768 * 4) return error.InvalidVectorDimensions;
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(value.bytes, &digest, .{});
+                const item = unique.getOrPutAssumeCapacity(digest);
+                if (item.found_existing) {
+                    const previous = try refs.viewExact(values[item.value_ptr.*]);
+                    if (!std.mem.eql(u8, value.bytes, previous.bytes)) return error.InvalidPlan;
+                } else item.value_ptr.* = slot;
+                slots[slot] = item.value_ptr.*;
+            }
+        }
+        const elapsed = readWindowClock({}) - started;
+        const after = try bench.Device.sample() orelse return error.MissingBenchmarkDevice;
+        std.debug.print("split_share unique={d} prepare_ns={d} reads={d} bytes={d}\n", .{ unique.count(), elapsed, after.reads - before.reads, after.bytes - before.bytes });
+    }
+    var waves: [2]bench.SplitWave = undefined;
+    const matrix = try alloc.alloc([768]f32, rows.len);
+    defer alloc.free(matrix);
+    const Slot = struct {
+        slot: usize,
+        hash: u64,
+        pub fn less(shards: u32, a: @This(), b: @This()) bool {
+            const mask: u64 = shards - 1;
+            if ((a.hash & mask) != (b.hash & mask)) return (a.hash & mask) < (b.hash & mask);
+            return a.hash < b.hash;
+        }
+    };
+    const work = try alloc.alloc(Slot, std.mem.max(usize, loads));
+    defer alloc.free(work);
+    // Keep one pinned generation across ABBA. Drop and verify all
+    // mapped pages again before each cold arm, outside the timer.
+    var pages: usize = 0;
+    const trials: usize = if (series) 8 else 2;
+    for (0..trials) |iteration| {
+        const wave = iteration % 2;
+        const candidate = iteration >= 2 and iteration < 6;
+        const wide = if (series) !share_series and !checkpoint_series and candidate else wide_only;
+        const sharing = share_series and candidate;
+        const checkpoint = checkpoint_series and candidate;
+        var redirected: usize = 0;
+        if (wave == 0) {
+            pages = 0;
+            for ([_]*Opened{ &refs, &source }) |opened| {
+                for (opened.blocks, opened.store.manifest_segments) |block, segment| {
+                    if (block.shared.payload != .mapped) return error.ExpectedMappedFixture;
+                    const path = try checkpointBlockPathAlloc(alloc, opened.store.root_dir, segment.generation, segment.shard_id);
+                    defer alloc.free(path);
+                    const f = try std.Io.Dir.cwd().openFile(io, path, .{});
+                    defer f.close(io);
+                    const map = block.shared.payload.mapped.bytes;
+                    pages += try bench.evictMappedFile(alloc, f, map);
+                    if (normal_refs and opened == &refs) try std.posix.madvise(map.ptr, map.len, std.posix.MADV.NORMAL);
+                    if (sparse_payload and opened == &source) try std.posix.madvise(map.ptr, map.len, std.posix.MADV.RANDOM);
+                }
+            }
+            try std.testing.expect(pages > 0);
+        }
+        @memset(std.mem.sliceAsBytes(matrix), 0xff);
+        try bench.waveResidentMemory(wave == 1, false);
+        var advised_windows: usize = 0;
+        var location_ns: u64 = 0;
+        var payload_ns: u64 = 0;
+        var advice: SplitReferenceAdvice = .{};
+        var pos: usize = 0;
+        const before = try bench.Device.baseline();
+        const start = readWindowClock({});
+        if (wave == 0 and cold_build) {
+            try std.testing.expect(try source.buildSegmentMembership(4 * 1024 * 1024));
+            std.debug.print("split_membership cold_build_ns={d} bytes={d}\n", .{ readWindowClock({}) - start, source.shared_catalog.?.membership.?.bytes() });
+        }
+        for (loads) |members| {
+            var cold = false;
+            for (work[0..members], pos..) |*slot, n| slot.* = .{ .slot = n, .hash = vector_block.keyHash(rows[n].key) };
+            if (rows[0].load == 0) std.mem.sort(Slot, work[0..members], refs.store.manifest.?.shard_count, Slot.less);
+            var begin: usize = 0;
+            while (begin < members) {
+                const count = @min(64, members - begin);
+                const Located = struct { located: LocatedValue, slot: usize };
+                var reads: [64]Located = undefined;
+                const locating = readWindowClock({});
+                if (bulk_refs) advice.submit(&refs);
+                for (work[begin..][0..count], reads[0..count]) |w, *r| {
+                    if (locations) |values| {
+                        const original = values[if (sharing) shared_slots.?[w.slot] else w.slot];
+                        const located = if (checkpoint) source.sharedPayload(original, &redirected) else original;
+                        r.* = .{ .located = located, .slot = w.slot };
+                        continue;
+                    }
+                    // Both lookup arms retain the same compact image. Bind
+                    // each reference at its original place in the trace.
+                    const found = if (!writer_lookup_series)
+                        try refs.locateHashed(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null)
+                    else if (checkpoint)
+                        try refs.locateMatrixPayload(rows[w.slot].key, w.hash, &redirected)
+                    else
+                        try refs.locatePayload(rows[w.slot].key, w.hash, refs.store.covered_source_sequence, null, false, null, null);
+                    if (found != .vector) return error.MissingOracleMember;
+                    r.* = .{ .located = found.vector, .slot = w.slot };
+                }
+                const loading = readWindowClock({});
+                location_ns += loading - locating;
+                if (bulk_refs) advice.observe(count, loading - locating);
+                refs.orderPayloadReadsByLocation(Located, reads[0..count]);
+                var window: MappedPayloadWindow = .{};
+                var start_read: usize = 0;
+                while (start_read < count) {
+                    // The experimental arm keeps the production cold detector
+                    // but issues the rest of this wave at once after it trips.
+                    // Never carry the decision across a matrix boundary.
+                    const end_read = if (wide and (cold or window.advised_windows != 0)) blk: {
+                        refs.adviseMappedFloat32Reads(reads[start_read..count]);
+                        window.advised_windows += 1;
+                        break :blk count;
+                    } else if (adaptive) window.end(&refs, reads[0..count], start_read) else @min(count, start_read + 16);
+                    if (prefetch) refs.adviseMappedFloat32Reads(reads[start_read..end_read]);
+                    for (reads[start_read..end_read]) |r| {
+                        const value = try refs.viewExact(r.located);
+                        if (value.dims != 768) return error.InvalidVectorDimensions;
+                        const v = try value.decodeExactInto(&matrix[r.slot]);
+                        if (v.ptr != matrix[r.slot][0..].ptr) @memcpy(&matrix[r.slot], v);
+                    }
+                    start_read = end_read;
+                }
+                cold = cold or window.advised_windows != 0;
+                advised_windows += window.advised_windows;
+                payload_ns += readWindowClock({}) - loading;
+                begin += count;
+            }
+            pos += members;
+        }
+        const elapsed = readWindowClock({}) - start;
+        const after = try bench.Device.sample();
+        try bench.waveResidentMemory(wave == 1, true);
+        for (matrix, rows) |*v, row| {
+            var actual: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(v), &actual, .{});
+            var expected: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&expected, row.sha256);
+            try std.testing.expectEqualSlices(u8, &expected, &actual);
+        }
+        if (checkpoint and redirected == 0) return error.ExpectedRedirect;
+        if (bulk_refs) std.debug.print("split_bulk_refs wave={} cold_rows={} advised_bytes={}\n", .{ wave, advice.cold_rows, advice.issued });
+        std.debug.print("split_plan loads={d} wide={} sharing={} checkpoint={} redirects={}\n", .{ loads.len, wide, sharing, checkpoint, redirected });
+        std.debug.print("retained_split locations_ready={} source_directory={} random_payload={} prefetch={} adaptive={} adaptive_windows={d} wave={d} pages={d} members={d} elapsed_ns={d} location_ns={d} payload_ns={d}\n", .{ payload_only, hinted, sparse_payload, prefetch, adaptive, advised_windows, wave, pages, rows.len, elapsed, location_ns, payload_ns });
+        if (before) |first| {
+            const last = after orelse return error.MissingBenchmarkDevice;
+            waves[wave] = .{ .ns = elapsed, .io = .{ .reads = last.reads - first.reads, .bytes = last.bytes - first.bytes } };
+            std.debug.print("retained_split_io reads={d} bytes={d}\n", .{ last.reads - first.reads, last.bytes - first.bytes });
+        } else if (require_control or series) return error.MissingBenchmarkDevice;
+    }
+    if (require_control) try bench.SplitWave.verifyControl(waves[0], waves[1], rows.len * @sizeOf([768]f32));
+}
+
+test "retained split matrix native lookup benchmark checks filtered catalog succession" {
+    const a = std.testing.allocator;
+    var disk = lsm_backend.MemoryStorage.init(a);
+    defer disk.deinit();
+    const root = "/segment-membership";
+    var store = try Store.open(a, disk.storage(), root);
+    defer store.deinit();
+    var w = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 0, .float32);
+    defer w.deinit();
+    try w.appendVector("old", 0, 1, &.{1});
+    const bytes = try w.build();
+    defer a.free(bytes);
+    try store.publishGeneration(1, 0, &.{.{ .shard_id = 0, .bytes = bytes }}, true);
+    var first = try Store.openWithBlocks(a, disk.storage(), root);
+    defer first.deinit();
+    try first.prepareSourceSegmentCatalog(null);
+    try std.testing.expect(first.shared_catalog.?.membership == null);
+    try store.appendBatch(1, &.{
+        .{ .kind = .tombstone, .key = "old", .source_sequence = 1, .revision = 2 },
+        .{ .kind = .upsert, .key = "new", .source_sequence = 1, .revision = 1, .vector = &.{2} },
+    }, 1, .{});
+    {
+        var cp = try Store.openWithBlocks(a, disk.storage(), root);
+        defer cp.deinit();
+        try std.testing.expect(try cp.checkpointWalToDelta(true));
+    }
+    var second = try Store.openWithBlocksReusing(a, disk.storage(), root, &first);
+    defer second.deinit();
+    try second.prepareSourceSegmentCatalog(&first);
+    try std.testing.expect(second.shared_catalog.?.membership != null);
+    try std.testing.expect((try second.locateHashed("old", vector_block.keyHash("old"), 1, null)) == .tombstone);
+    try std.testing.expect((try second.get("old", 0, 1)) == .vector);
+    try std.testing.expect((try first.get("old", 1, null)) == .vector);
+    try std.testing.expect((try first.get("new", 1, null)) == .missing);
+    try std.testing.expect((try second.get("new", 1, null)) == .vector);
+    var same = try second.clone(a);
+    defer same.deinit();
+    try same.prepareSourceSegmentCatalog(&second);
+    try std.testing.expectEqual(second.shared_catalog, same.shared_catalog);
+    try second.store.appendBatch(2, &.{.{ .kind = .upsert, .key = "old", .source_sequence = 2, .revision = 3, .vector = &.{3} }}, 2, .{});
+    {
+        var cp = try Store.openWithBlocks(a, disk.storage(), root);
+        defer cp.deinit();
+        try std.testing.expect(try cp.checkpointWalToDelta(true));
+    }
+    var third = try Store.openWithBlocksReusing(a, disk.storage(), root, &second);
+    defer third.deinit();
+    try third.prepareSourceSegmentCatalog(&second);
+    try std.testing.expect(third.shared_catalog != second.shared_catalog);
+    try std.testing.expect((try third.get("old", 2, 3)) == .vector);
+    try std.testing.expect((try same.get("old", 2, null)) == .tombstone);
+    try std.testing.expect((try third.get("new", 2, null)) == .vector);
+}
+
+test "retained split matrix native lookup benchmark compact source reopen" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = std.mem.span(std.c.getenv("ANTFLY_BENCH_BLOCK_DIR") orelse return error.SkipZigTest);
+    if (!std.fs.path.isAbsolute(source)) return error.ExpectedAbsolutePath;
+    const a = std.heap.page_allocator;
+    const io = std.testing.io;
+    const bench = @import("benchmark_device_io.zig");
+    var disk = try lsm_backend.NativeStorage.init(a, .threaded);
+    defer disk.deinit();
+    const storage = disk.storage();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // For the bounded HTTP comparison the caller can request the verified
+    // images in a fresh directory on the disposable overlay. No authority
+    // files or symlinks are exported. Reject existing destinations.
+    const export_path = std.c.getenv("ANTFLY_BENCH_METADATA_EXPORT");
+    const root = if (export_path) |raw| blk: {
+        const target = std.mem.span(raw);
+        if (!std.fs.path.isAbsolute(target)) return error.ExpectedAbsolutePath;
+        try std.Io.Dir.cwd().createDir(io, target, .default_dir);
+        break :blk try a.dupe(u8, target);
+    } else try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    test_use_metadata = true;
+    defer test_use_metadata = false;
+    const start = readWindowClock({});
+    const before = (try bench.Device.baseline()) orelse return error.ExpectedDevice;
+    var image_bytes: u64 = 0;
+    var generations: usize = 0;
+    var expected_rows: usize = 0;
+    var expected_blocks: usize = 0;
+    var paths: std.ArrayList([]u8) = .empty;
+    defer {
+        for (paths.items) |path| a.free(path);
+        paths.deinit(a);
+    }
+    {
+        var opened = try Store.openReadOnlyWithBlocks(a, storage, source);
+        defer opened.deinit();
+        if (opened.readers.len < 64) return error.ExpectedMappedFixture;
+        expected_blocks = opened.readers.len;
+        try paths.ensureTotalCapacity(a, expected_blocks * 2);
+        for (opened.store.manifest_segments) |seg| paths.appendAssumeCapacity(try checkpointBlockPathAlloc(a, source, seg.generation, seg.shard_id));
+        if (export_path == null) {
+            const names = try storage.listFileNamesAlloc(a, source);
+            defer lsm_backend.Storage.freeFileNames(a, names);
+            for (names) |name| {
+                if (!std.mem.eql(u8, name, current_name) and parseWalGeneration(name) == null and parseBlockIdentity(name) == null) continue;
+                const path = try std.fs.path.join(a, &.{ source, name });
+                defer a.free(path);
+                try tmp.dir.symLink(io, path, name, .{});
+            }
+        }
+        // Only cache files go to the disposable directory. Neither arm
+        // writes to the stopped, read-only source volume.
+        var destination: Store = .{ .alloc = a, .storage = storage, .root_dir = root };
+        var i: usize = 0;
+        while (i < opened.readers.len) {
+            const gen = opened.readers[i].generation;
+            var batch: std.ArrayList(ValidatedBlock) = .empty;
+            defer batch.deinit(a);
+            while (i < opened.readers.len and opened.readers[i].generation == gen) : (i += 1) {
+                const r = opened.readers[i];
+                if (r.compact.len != 0) return error.ExpectedUncachedSource;
+                expected_rows += r.count;
+                try batch.append(a, .{ .block = opened.blocks[i], .reader = r });
+            }
+            try cacheValidatedGeneration(&destination, batch.items);
+            const path = try metadataPath(&destination, gen);
+            paths.appendAssumeCapacity(path);
+            image_bytes += try storage.fileSize(path);
+            generations += 1;
+        }
+    }
+    const prep = (try bench.Device.sample()).?;
+    std.debug.print("STORE_PREP blocks={} rows={} generations={} image={} ns={} reads={} bytes={}\n", .{ expected_blocks, expected_rows, generations, image_bytes, readWindowClock({}) - start, prep.reads - before.reads, prep.bytes - before.bytes });
+    try std.testing.expectEqual(expected_blocks + generations, paths.items.len);
+    for ([_]bool{ false, true, true, false }) |compact| {
+        test_use_metadata = compact;
+        var pages: usize = 0;
+        var files_checked: usize = 0;
+        for (paths.items) |path| {
+            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            defer file.close(io);
+            const size = (try file.stat(io)).size;
+            const map = try std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
+            defer std.posix.munmap(map);
+            pages += try bench.evictMappedFile(a, file, map);
+            files_checked += 1;
+        }
+        try std.testing.expectEqual(expected_blocks + generations, files_checked);
+        if (export_path != null) {
+            std.debug.print("STORE_EXPORT blocks={} generations={} pages={}\n", .{ expected_blocks, generations, pages });
+            return;
+        }
+        for ([_]bool{ false, true }) |warm| {
+            const initial = (try bench.Device.sample()).?;
+            const t = readWindowClock({});
+            var opened = try Store.openReadOnlyWithBlocks(a, storage, root);
+            defer opened.deinit();
+            try opened.prepareSourceSegmentCatalog(null);
+            const elapsed = readWindowClock({}) - t;
+            const after = (try bench.Device.sample()).?;
+            var rows: usize = 0;
+            try std.testing.expectEqual(expected_blocks, opened.readers.len);
+            for (opened.readers) |r| {
+                if ((r.compact.len != 0) != compact) return error.UnexpectedAdmissionPath;
+                for (0..r.count) |idx| {
+                    const id = r.sourceIdentityAt(idx);
+                    const found = try r.locateHashed(id.key, id.hash, id.source_sequence, id.revision);
+                    if (found != .vector or found.vector.index_row != idx) return error.LocationMismatch;
+                    rows += 1;
+                }
+            }
+            try std.testing.expectEqual(expected_rows, rows);
+            const check = (try bench.Device.sample()).?;
+            std.debug.print("STORE_OPEN compact={} warm={} pages={} ns={} reads={} bytes={} lookup_reads={}\n", .{ compact, warm, pages, elapsed, after.reads - initial.reads, after.bytes - initial.bytes, check.reads - after.reads });
+            if (!warm and after.reads == initial.reads) return error.ExpectedColdRead;
+        }
+    }
+}
+
+test "cold mapped vector blocks validate every shard checksum collision and saturated sharing" {
+    const a = std.testing.allocator;
+    var budget = std.atomic.Value(usize).init(0);
+    var c: CheckpointSharing = .{ .alloc = a, .budget = &budget };
+    defer c.deinit();
+    const checksum = 123;
+    try c.recordChecksum(.{ .shard = 1, .row = 0 }, checksum, &.{ 0, 0, 0, 0 });
+    try c.recordChecksum(.{ .shard = 1, .row = 1 }, checksum, &.{ 0, 0, 0, 128 });
+    try c.recordChecksum(.{ .shard = 1, .row = 2 }, checksum, &.{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    try std.testing.expectEqual(0, c.hits.items.len);
+    try std.testing.expectEqual(0, c.repeated_samples);
+    for (0..CheckpointSharing.hit_limit) |row| {
+        try c.recordChecksum(.{ .shard = 2, .row = @intCast(row) }, checksum, &.{ 0, 0, 0, 0 });
+    }
+    try std.testing.expect(c.useful());
+    try std.testing.expectEqual(CheckpointSharing.hit_limit, c.hits.items.len);
+    try std.testing.expectEqual(1, c.hits.items[0].from.shard);
+    try std.testing.expectEqual(0, c.samples.count());
+    try std.testing.expectEqual(0, c.copied);
+    try c.recordChecksum(.{ .shard = 3, .row = 0 }, 456, "free");
+    try std.testing.expectEqual(0, c.samples.count());
+    try std.testing.expectEqual(CheckpointSharing.hit_limit + 4, c.live);
+}
+
+test "cold mapped vector blocks validate every shard under an aggregate metadata cap" {
+    var budget = std.atomic.Value(usize).init(0);
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+    try std.testing.expect(!reserveMetadata(&budget, 1));
+    try std.testing.expectEqual(aggregate_limit, budget.load(.acquire));
+    _ = budget.fetchSub(catalog_limit, .acq_rel);
+    try std.testing.expect(reserveMetadata(&budget, catalog_limit));
+
+    // Leave room for one payload across two simultaneous builders.
+    const initial = CheckpointSharing.sample_limit - 8 * 1024 * 1024 - 4;
+    var scratch = std.atomic.Value(usize).init(initial);
+    const at = CheckpointSharing.Row{ .shard = 0, .row = 0 };
+    for (0..2) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = fail_index });
+        var broken: CheckpointSharing = .{ .alloc = failing.allocator(), .budget = &scratch };
+        defer broken.deinit();
+        try std.testing.expectError(error.OutOfMemory, broken.record(at, "abcd"));
+        try std.testing.expectEqual(initial, scratch.load(.acquire));
+    }
+    {
+        var first: CheckpointSharing = .{ .alloc = std.testing.allocator, .budget = &scratch };
+        defer first.deinit();
+        var second: CheckpointSharing = .{ .alloc = std.testing.allocator, .budget = &scratch };
+        defer second.deinit();
+        try first.record(at, "abcd");
+        try second.record(at, "efgh");
+        try std.testing.expectEqual(0, second.copied);
+        first.releaseSamples();
+        try second.record(.{ .shard = 0, .row = 1 }, "ijkl");
+        try std.testing.expectEqual(4, second.copied);
+    }
+    try std.testing.expectEqual(initial, scratch.load(.acquire));
+
+    // No matches means a small dictionary only, with no per-row side table.
+    var capture: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer capture.deinit();
+    for (0..1024) |row| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(row), .little);
+        try capture.record(.{ .shard = 0, .row = @intCast(row) }, &key);
+    }
+    try std.testing.expectEqual(256, capture.samples.count());
+    try std.testing.expect(!capture.useful());
+    for (0..16) |row| try capture.record(.{ .shard = 1, .row = @intCast(row) }, &.{ 0, 0, 0, 0 });
+    try std.testing.expect(!capture.useful());
+    try capture.record(.{ .shard = 1, .row = 16 }, &.{ 0, 0, 0, 0 });
+    try std.testing.expect(capture.useful());
+    capture.releaseSamples();
+    try std.testing.expectEqual(0, capture.samples.count());
+    try std.testing.expectEqual(17, capture.hits.items.len);
+
+    var unique: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer unique.deinit();
+    for (0..4096) |n| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, @intCast(n), .little);
+        try unique.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+    }
+    try std.testing.expect(unique.stopped and !unique.useful());
+    try std.testing.expectEqual(0, unique.outstanding);
+    try std.testing.expect(unique.peak > 256 * 4);
+    try std.testing.expectEqual(4096, unique.live);
+
+    // Repeatedly hitting one key must not pay for thousands of cold keys.
+    var mixed: CheckpointSharing = .{ .alloc = std.testing.allocator };
+    defer mixed.deinit();
+    for (0..8192) |n| {
+        var key: [4]u8 = undefined;
+        std.mem.writeInt(u32, &key, if (n % 4 == 0) 0 else @intCast(n), .little);
+        try mixed.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+    }
+    try std.testing.expectEqual(264, mixed.samples.count());
+    try std.testing.expectEqual(2047, mixed.hits.items.len);
+    for (mixed.hits.items) |hit| try std.testing.expectEqual(0, hit.from.row);
+
+    // A diverse repeated prefix can fund representatives beyond row 280.
+    {
+        var diverse: CheckpointSharing = .{ .alloc = std.testing.allocator };
+        defer diverse.deinit();
+        for (0..515) |n| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(if (n < 512) n else n - 512), .little);
+            try diverse.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+        }
+        for (515..644) |n| {
+            var key: [4]u8 = undefined;
+            std.mem.writeInt(u32, &key, @intCast(@min(n, 642)), .little);
+            try diverse.record(.{ .shard = 0, .row = @intCast(n) }, &key);
+        }
+        try std.testing.expectEqual(4, diverse.hits.items.len);
+        try std.testing.expectEqual(642, diverse.hits.items[3].from.row);
+    }
+
+    // Race four independent builders against the last 256 KiB of the
+    // sampling allowance. Hold them all until reservations have settled.
+    if (!builtin.single_threaded) {
+        const Worker = struct {
+            used: *std.atomic.Value(usize),
+            ready: std.atomic.Value(bool) = .init(false),
+            release: std.atomic.Value(bool) = .init(false),
+            failed: bool = false,
+            pressured: bool = false,
+            held: usize = 0,
+
+            fn run(w: *@This()) void {
+                var builder: CheckpointSharing = .{ .alloc = std.heap.smp_allocator, .budget = w.used };
+                defer builder.deinit();
+                var bytes: [3072]u8 = @splat(0);
+                for (0..256) |r| {
+                    std.mem.writeInt(u32, bytes[0..4], @intCast(r), .little);
+                    builder.record(.{ .shard = 0, .row = @intCast(r) }, &bytes) catch {
+                        w.failed = true;
+                        break;
+                    };
+                }
+                w.held = builder.outstanding;
+                w.pressured = builder.pressure;
+                w.ready.store(true, .release);
+                while (!w.release.load(.acquire)) @import("antfly_platform").time.yieldNow();
+            }
+        };
+        const reserved = CheckpointSharing.sample_limit - 8 * 1024 * 1024 - 256 * 1024;
+        var used = std.atomic.Value(usize).init(reserved);
+        var workers: [4]Worker = @splat(.{ .used = &used });
+        var threads: [4]std.Thread = undefined;
+        var started: usize = 0;
+        {
+            defer {
+                for (workers[0..started]) |*w| w.release.store(true, .release);
+                for (threads[0..started]) |thread| thread.join();
+            }
+            for (&workers, &threads) |*w, *thread| {
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+                started += 1;
+            }
+            var held: usize = 0;
+            for (&workers) |*w| {
+                while (!w.ready.load(.acquire)) @import("antfly_platform").time.yieldNow();
+                try std.testing.expect(!w.failed and w.pressured);
+                held += w.held;
+            }
+            try std.testing.expect(held > 0);
+            try std.testing.expectEqual(reserved + held, used.load(.acquire));
+            try std.testing.expect(used.load(.acquire) <= CheckpointSharing.sample_limit);
+        }
+        try std.testing.expectEqual(reserved, used.load(.acquire));
     }
 }

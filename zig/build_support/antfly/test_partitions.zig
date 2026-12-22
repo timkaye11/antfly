@@ -56,7 +56,11 @@ fn collect(step: *std.Build.Step, runs: *std.ArrayList(*std.Build.Step.Run), vis
     for (step.dependencies.items) |dependency| collect(dependency, runs, visited, allocator);
 }
 
-fn cloneModule(b: *std.Build, original: *std.Build.Module, copies: *std.AutoHashMap(*std.Build.Module, *std.Build.Module)) *std.Build.Module {
+/// Recursively clone a module graph, memoizing visited modules so cycles
+/// (e.g. a consumer root re-imported under another name through one of its
+/// own dependents) resolve to the same clone instead of a mix of clones and
+/// originals that would make the same source file the root of two modules.
+pub fn cloneModule(b: *std.Build, original: *std.Build.Module, copies: *std.AutoHashMap(*std.Build.Module, *std.Build.Module)) *std.Build.Module {
     if (copies.get(original)) |existing| return existing;
     const copy = source_owner.cloneModule(b, original);
     copy.import_table = .empty;
@@ -268,8 +272,17 @@ fn partition(b: *std.Build, executable: *std.Build.Step.Compile) ?*std.Build.Ste
         .root_module = root,
         .filters = tests.filters,
         .max_rss = partition_max_rss,
+        // The partition compiles the same sources as its consumer, so it must
+        // use the same backend: on ELF that is LLVM, because the self-hosted
+        // x86 backend cannot lower the 128-bit atomics in Lite's shared lock
+        // region ("genSetReg called with a value larger than dst_reg").
+        .use_llvm = tests.use_llvm orelse executable.use_llvm orelse
+            @import("../embedded/source_owner.zig").llvmBackend(tests.root_module.resolved_target.?.result),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
+    // The local partition executes on its own main thread. Preserve the
+    // consumer's stack reservation when moving tests into that executable.
+    artifact.stack_size = executable.stack_size orelse tests.stack_size;
     partitions.put(b.allocator, tests, artifact) catch @panic("OOM");
     return artifact;
 }

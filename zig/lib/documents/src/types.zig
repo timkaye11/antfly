@@ -58,6 +58,9 @@ pub const Transform = struct {
     }
 };
 pub const Region = struct {
+    font_size: ?f64 = null,
+    bold: ?bool = null,
+    italic: ?bool = null,
     id: usize,
     text: []const u8,
     bbox: ?[4]f64 = null,
@@ -65,6 +68,8 @@ pub const Region = struct {
     confidence: ?f64 = null,
     origin: Origin = .transcription,
     model: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
+    reader_evidence: []const ReaderEvidence = &.{},
     validated: bool = false,
     /// UTF-8 byte range in Page.text, shared by nested regions.
     text_start: ?usize = null,
@@ -73,13 +78,43 @@ pub const Region = struct {
     tables: []const Table = &.{},
     fields: ?std.json.Value = null,
 };
+fn writeGridObject(value: anytype, jw: *std.json.Stringify) !void {
+    try jw.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        const field = @field(value, name);
+        if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
+            try jw.objectField(name);
+            try jw.write(field);
+        }
+    }
+    try jw.endObject();
+}
+pub const MarkupBlock = struct {
+    kind: enum { heading, paragraph, list, table, code },
+    start: usize,
+    end: usize,
+    table_id: ?usize = null,
+    grounding_label: ?[]const u8 = null,
+    bbox_1000: ?[4]u16 = null,
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
+    }
+};
+
 pub const Cell = struct {
+    header: ?bool = null,
+    value: ?std.json.Value = null,
+    formula: ?[]const u8 = null,
+    shared_formula_id: ?u32 = null,
     row: usize,
     column: usize,
     row_span: usize = 1,
     column_span: usize = 1,
     text: []const u8,
     bbox: ?[4]f64 = null,
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
+    }
 };
 pub const Table = struct {
     id: usize,
@@ -97,9 +132,16 @@ pub const Table = struct {
     pub fn validate(self: Table) error{InvalidDocumentModelResult}!void {
         if (self.rows == 0 or self.columns == 0) return error.InvalidDocumentModelResult;
         for (self.cells) |cell| {
+            if (cell.value) |value| switch (value) {
+                .integer, .number_string, .float, .bool, .string => {},
+                else => return error.InvalidDocumentModelResult,
+            };
             if (cell.row >= self.rows or cell.column >= self.columns or cell.row_span == 0 or cell.column_span == 0 or
                 cell.row_span > self.rows - cell.row or cell.column_span > self.columns - cell.column) return error.InvalidDocumentModelResult;
         }
+    }
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
     }
 };
 pub const InheritedPart = struct {
@@ -115,10 +157,16 @@ pub const InheritedPart = struct {
 };
 /// Audio hints apply only to recognition. A language forces the decoder; omitted
 /// language is detected by backends that support detection. No cleanup is implied.
+/// Speaker diarization settings; present means diarize.
+pub const AudioDiarization = struct {
+    model: ?[]const u8 = null,
+    model_identity: ?[]const u8 = null,
+    max_speakers: ?i64 = null,
+};
 pub const AudioReadOptions = struct {
     language: ?[]const u8 = null,
     timestamps: ?bool = null,
-    diarization: ?bool = null,
+    diarization: ?AudioDiarization = null,
 
     pub fn withDefaults(self: @This(), defaults: @This()) @This() {
         return .{ .language = self.language orelse defaults.language, .timestamps = self.timestamps orelse defaults.timestamps, .diarization = self.diarization orelse defaults.diarization };
@@ -133,7 +181,10 @@ pub const AudioSegment = struct {
     /// Half-open UTF-8 byte range in the containing read result's text.
     text_start: usize,
     text_end: usize,
+    /// Dominant speaker of the segment.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the segment (overlapping speech).
+    speakers: ?[]const []const u8 = null,
 };
 pub const AudioMetadata = struct {
     /// Null when the recognizer cannot measure the recording duration.
@@ -143,6 +194,21 @@ pub const AudioMetadata = struct {
     /// Null means temporal alignment was not requested or is unavailable.
     segments: ?[]const AudioSegment = null,
     speakers: ?[]const []const u8 = null,
+    /// Diarization used every speaker slot; labels may be merged.
+    speakers_saturated: ?bool = null,
+};
+
+/// Identity of a model that supplied accepted text or corroborating evidence.
+pub const ReaderAttribution = struct {
+    model: []const u8,
+    revision: []const u8,
+    revision_source: enum { configured, verified_installation },
+};
+
+pub const ReaderEvidence = struct {
+    kind: enum { native_text, independent_reader },
+    reader_alias: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
 };
 
 pub const Page = struct {
@@ -158,6 +224,7 @@ pub const Page = struct {
     text: []const u8 = "",
     regions: []const Region = &.{},
     tables: []const Table = &.{},
+    blocks: []const MarkupBlock = &.{},
     fields: ?std.json.Value = null,
     status: Status = .unresolved,
     origin: Origin = .native,
@@ -166,6 +233,10 @@ pub const Page = struct {
     raster_to_source: ?Transform = null,
     findings: []const []const u8 = &.{},
     model: ?[]const u8 = null,
+    reader_attribution: ?ReaderAttribution = null,
+    /// Default attribution for text outside independently refined regions.
+    base_reader_attribution: ?ReaderAttribution = null,
+    reader_evidence: []const ReaderEvidence = &.{},
 };
 pub const Event = struct {
     phase: enum { source, native_text, reading, decision, verification, extracting, accepted, unresolved, complete },

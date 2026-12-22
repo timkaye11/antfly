@@ -20,7 +20,7 @@ There is no `onnx` backend. `.onnx` files are always loaded through
 `metal`, `cuda`, or `wasm`). The `onnx` backend name that previously selected
 ONNX Runtime is rejected:
 
-- `ANTFLY_INFERENCE_PREFERRED_BACKEND=onnx`, `TERMITE_PREFERRED_BACKEND=onnx`,
+- `ANTFLY_INFERENCE_PREFERRED_BACKEND=onnx`, `ANTFLY_PREFERRED_BACKEND=onnx`,
   and `ANTFLY_INFERENCE_REQUIRED_BACKEND=onnx` fail server startup with an
   explanation.
 - The public `ModelBackend` enum no longer offers `onnx`.
@@ -34,7 +34,7 @@ repository, which then runs on the native implementation.
 `ImportedOnnxSession` does not own an ONNX-specific graph runtime. Its job is to
 parse and convert ONNX into Antfly inference's graph IR, build input/output
 metadata, and delegate execution to the generic graph runtime described in
-[GRAPH.md](GRAPH.md). That runtime lives in `src/graph/runtime.zig`.
+[GRAPH.md](GRAPH.md). That runtime lives in `src/execution/graph_runtime.zig`.
 
 The default imported-ONNX path is interpreter-backed for correctness.
 Opt-in partitioned execution is available for validating the generic runtime
@@ -47,8 +47,8 @@ antfly inference embed ~/.antfly/inference/models/antflydb/clipclap --backend me
 That path routes the converted graph through the generic partition executor
 machinery. It is not yet a fully compiled Metal-resident graph because the
 generic Metal partition executor and full op coverage are still graph runtime
-work, not ONNX-specific work. `TERMITE_GRAPH_RUNTIME` and
-`TERMITE_ONNX_GRAPH_RUNTIME` remain compatibility/default fallbacks for
+work, not ONNX-specific work. `ANTFLY_GRAPH_RUNTIME` and
+`ANTFLY_ONNX_GRAPH_RUNTIME` remain compatibility/default fallbacks for
 imported-ONNX tests and local scripts.
 
 For benchmark and CI validation of imported resident paths, use the graph

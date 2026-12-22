@@ -22,6 +22,19 @@ const A = std.mem.Allocator;
 pub const max_value_bytes = 512 * 1024;
 pub const max_page_rows = 32;
 pub const max_active_per_owner: u64 = 16;
+pub const agent_key_prefix = "documents/agents:";
+pub fn isAgentStateKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, agent_key_prefix);
+}
+
+/// A compare-and-swap of a `documents/` row to this value deletes the row
+/// (`remove_job_state_if_matches`): backends translate it before proposing
+/// and never store it. Only inactive rows are removed, and only once every
+/// metadata voter decodes the command (`job_state_delete_version`).
+pub const delete_sentinel = "\x00";
+pub fn isDeletion(key: []const u8, value: []const u8) bool {
+    return std.mem.startsWith(u8, key, "documents/") and std.mem.eql(u8, value, delete_sentinel);
+}
 pub const Row = struct { key: []const u8, value: []const u8 };
 pub const Page = struct { rows: []const Row, next: ?[]const u8 = null };
 pub fn validateKey(key: []const u8) !void {
@@ -33,6 +46,64 @@ pub fn digest(bytes: []const u8) [32]u8 {
     std.crypto.hash.sha2.Sha256.hash(bytes, &result, .{});
     return result;
 }
+pub const WorkToken = @import("antfly_local_sources").api_operation.GroupWorkToken;
+
+/// Borrowed authority for the metadata group's agent job rows. The original
+/// token travels with every publication, including intermediate result chunks.
+pub const GroupWorkAuthority = struct {
+    ptr: *anyopaque,
+    methods: *const Methods,
+    pub const Methods = extern struct {
+        acquire: *const fn (*anyopaque, *WorkToken) callconv(.c) errors.Status,
+        publish: *const fn (*anyopaque, *const WorkToken, memory.Bytes, memory.Bytes, memory.Bytes, *u8) callconv(.c) errors.Status,
+    };
+    pub const Local = struct {
+        acquire: *const fn (*anyopaque) anyerror!WorkToken,
+        publish: *const fn (*anyopaque, WorkToken, []const u8, ?[]const u8, []const u8) anyerror!bool,
+    };
+    pub fn adapt(comptime local: Local) *const Methods {
+        const Adapter = struct {
+            fn acquire(ptr: *anyopaque, out: *WorkToken) callconv(.c) errors.Status {
+                out.* = local.acquire(ptr) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable);
+                return .ok;
+            }
+            fn publish(ptr: *anyopaque, token: *const WorkToken, key: memory.Bytes, expected: memory.Bytes, value: memory.Bytes, out: *u8) callconv(.c) errors.Status {
+                out.* = @intFromBool(local.publish(ptr, token.*, key.slice(), if (expected.len == 0) null else expected.slice(), value.slice()) catch |err| return errors.statusFromErrorWithFallback(err, error.RestoreJobPersistenceUnavailable));
+                return .ok;
+            }
+        };
+        return &.{ .acquire = Adapter.acquire, .publish = Adapter.publish };
+    }
+    pub fn acquire(self: GroupWorkAuthority) !WorkToken {
+        var token: WorkToken = undefined;
+        try check(self.methods.acquire(self.ptr, &token));
+        return token;
+    }
+    pub fn publish(self: GroupWorkAuthority, token: WorkToken, key: []const u8, expected: ?[]const u8, value: []const u8) !bool {
+        try validateMutation(key, expected, value);
+        if (!isAgentStateKey(key)) return error.InvalidDocumentCheckpoint;
+        var out: u8 = 0;
+        try check(self.methods.publish(self.ptr, &token, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), &out));
+        return out != 0;
+    }
+};
+
+/// A host-provisioned agent namespace. Both capabilities borrow the same
+/// serving group until the public API and its workers have drained.
+pub const FencedAgentGroup = extern struct {
+    persistence: Persistence,
+    work_methods: *const GroupWorkAuthority.Methods,
+
+    pub fn workAuthority(self: FencedAgentGroup) GroupWorkAuthority {
+        return .{ .ptr = self.persistence.context, .methods = self.work_methods };
+    }
+};
+
+fn validateMutation(key: []const u8, expected: ?[]const u8, value: []const u8) !void {
+    try validateKey(key);
+    if (value.len == 0 or value.len > max_value_bytes or (expected != null and expected.?.len != 32)) return error.InvalidDocumentCheckpoint;
+}
+
 /// No callbacks cross the native boundary with Zig allocator/error layouts.
 /// Context is borrowed until the API owner drains its maintenance registrations.
 pub const Persistence = extern struct {
@@ -94,10 +165,15 @@ pub const Persistence = extern struct {
         try check(self.scan_fn(self.context, &allocator, .fromSlice(after orelse ""), &out));
         return out.slice();
     }
+    /// Delete the row if it still hashes to `expected`. Returns true once the
+    /// row is gone. Fails with `error.TableTopologyProtocolUpgradeRequired`
+    /// while some metadata voter cannot decode deletions; callers defer.
+    pub fn remove(self: Persistence, key: []const u8, expected: *const [32]u8, term: u64) !bool {
+        return self.compareExchange(key, expected, delete_sentinel, term);
+    }
     pub fn compareExchange(self: Persistence, key: []const u8, expected: ?[]const u8, value: []const u8, term: u64) !bool {
         if (!self.valid()) return error.UnsupportedVersion;
-        try validateKey(key);
-        if (value.len == 0 or value.len > max_value_bytes or (expected != null and expected.?.len != 32)) return error.InvalidDocumentCheckpoint;
+        try validateMutation(key, expected, value);
         var out: u8 = 0;
         try check(self.cas_fn(self.context, .fromSlice(key), .fromSlice(expected orelse ""), .fromSlice(value), term, &out));
         return out != 0;
@@ -110,7 +186,10 @@ fn check(status: errors.Status) !void {
 
 pub const OwnerState = struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled }, expires_at_ms: u64 = 0, lease_until_ms: u64 = 0, created_at_ms: u64 = 0, not_before_ms: u64 = 0, maintenance_not_before_ms: u64 = 0 };
 pub fn ownerState(a: A, value: []const u8) !OwnerState {
-    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidDocumentCheckpoint;
+    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentCheckpoint,
+    };
     if (state.owner.len == 0 or state.owner.len > 4096) return error.InvalidDocumentCheckpoint;
     return state;
 }

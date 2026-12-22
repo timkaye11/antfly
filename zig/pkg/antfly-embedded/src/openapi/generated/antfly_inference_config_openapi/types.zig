@@ -39,6 +39,48 @@ pub const A4bResidencyMode = enum {
 
 pub const AudioChunkConfig = antfly_chunking_api_openapi.InferenceAudioChunkConfig;
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const AudioDiarizationOptions = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const AudioReadCapabilities = struct {
     forced_language: bool,
     detected_language: bool,
@@ -83,6 +125,8 @@ pub const AudioReadMetadata = struct {
     language_source: ?[]const u8 = null,
     segments: OpenApiOptionalNullable([]const AudioReadSegment) = .absent,
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
+    /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+    speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -91,6 +135,7 @@ pub const AudioReadMetadata = struct {
         .{ "language_source", "language_source", true },
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
+        .{ "speakers_saturated", "speakers_saturated", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -142,18 +187,29 @@ pub const AudioReadMetadata = struct {
                 try jw.write(value);
             },
         }
+        switch (self.speakers_saturated) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_saturated");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
         try jw.endObject();
     }
 };
 
-/// Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option.
+/// Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option.
 pub const AudioReadOptions = struct {
     /// Force recognition in this language (e.g. en). Omitted means detect language where supported; this is not a translation or cleanup request. Gemma does not support language control or detection metadata.
     language: ?[]const u8 = null,
     /// Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment.
     timestamps: ?bool = null,
-    /// Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding.
-    diarization: ?bool = null,
+    /// Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error.
+    diarization: ?AudioDiarizationOptions = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -200,8 +256,10 @@ pub const AudioReadSegment = struct {
     text_start: i64,
     /// Exclusive end UTF-8 byte offset in the containing read result text.
     text_end: i64,
-    /// Speaker label when diarization was requested and established.
+    /// Dominant speaker of the segment when diarization was requested and established.
     speaker: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
+    speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -234,6 +292,17 @@ pub const AudioReadSegment = struct {
             },
             .value => |value| {
                 try jw.objectField("speaker");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers");
                 try jw.write(value);
             },
         }
@@ -2708,43 +2777,8 @@ pub const RerankRequest = struct {
     model: []const u8,
     /// Search query for relevance scoring
     query: []const u8,
-    /// Documents to rerank. Each entry is a string or an array of text and image content parts. Exactly one of `documents` and `prompts` is required.
-    documents: ?[]const ChatMessageContent = null,
-    /// Deprecated text-only form of `documents`. Accepted so older clients keep working; send `documents` instead.
-    prompts: ?[]const []const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "model", "model", false },
-        .{ "query", "query", false },
-        .{ "documents", "documents", true },
-        .{ "prompts", "prompts", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("query");
-        try jw.write(self.query);
-        if (self.documents) |value| {
-            try jw.objectField("documents");
-            try jw.write(value);
-        }
-        if (self.prompts) |value| {
-            try jw.objectField("prompts");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
+    /// Documents to rerank. Each entry is a string or an array of text and image content parts. An empty array is invalid.
+    documents: []const ChatMessageContent,
 };
 
 pub const RerankResponse = struct {
@@ -2825,27 +2859,13 @@ pub const RuntimeConfig = struct {
     keep_alive: ?[]const u8 = null,
     /// Maximum total models loaded across all registry types (embedders, rerankers, generators, chunkers, etc.). When the limit is reached, the least-recently-used idle model from any registry is evicted to make room. Set to 0 for unlimited. Defaults to 10.
     max_loaded_models: ?i64 = null,
-    /// Legacy compatibility field. The current Zig inference runtime does not create per-model pipeline pools from this setting; configuring it has no effect.
-    pool_size: ?i64 = null,
     /// Native generator prompt KV cache settings.
     prompt_cache: ?PromptCacheConfig = null,
     kernel_jit: ?KernelJitConfig = null,
-    /// Legacy compatibility field. The current Zig inference runtime selects a backend from model metadata, explicit preload settings, and compiled capabilities; configuring this list has no effect.
-    backend_priority: ?[]const []const u8 = null,
-    /// Legacy Go-runtime queue setting. The current Zig runtime does not retain excess inference requests in memory and ignores this field.
-    max_queue_size: ?i64 = null,
-    /// Legacy Go-runtime queue/request timeout. The current Zig runtime ignores this field; its HTTP listener applies a separate fixed transport timeout.
-    request_timeout: ?[]const u8 = null,
     /// Models to preload and warm at startup. Generators run a tiny generation request so native/Metal weights, KV setup, and kernels use the same budgeted path as request-time generation. Other model kinds use the best available warm path for that kind. When runtime kernel JIT is enabled, every vision, audio, and projection session declared by a preloaded model is also loaded without running media inference. Runtime kernel JIT `required` mode rejects an empty preload list.
     preload: ?[]const ModelRef = null,
-    /// Legacy compatibility field. The current Zig runtime uses explicit host, backend, combined, KV, and scratch budgets instead and ignores this field.
-    max_memory_mb: ?i64 = null,
     /// Per-model loading strategy overrides. Maps model names to their loading strategy. Models not in this map load on demand. keep_alive controls their idle eviction; setting it to "0" disables idle eviction but does not preload or pin them. When a model has strategy "eager" in this map: - It is loaded at startup through the same startup warmup path - It is never unloaded, even when keep_alive>0 (pinned in memory) This allows mixing eager and lazy models in the same pool.
     model_strategies: ?std.json.ArrayHashMap([]const u8) = null,
-    /// Legacy compatibility field controlling whether dashboards show model download commands. It defaults to true for standalone deployments; managed deployments historically set it to false. Download-command availability is a build-time setting in the current Zig runtime, so configuring this field has no effect.
-    allow_downloads: ?bool = null,
-    /// Legacy inference-local logging field. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-    log: ?std.json.Value = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2861,17 +2881,10 @@ pub const RuntimeConfig = struct {
         .{ "generation_batching", "generation_batching", true },
         .{ "keep_alive", "keep_alive", true },
         .{ "max_loaded_models", "max_loaded_models", true },
-        .{ "pool_size", "pool_size", true },
         .{ "prompt_cache", "prompt_cache", true },
         .{ "kernel_jit", "kernel_jit", true },
-        .{ "backend_priority", "backend_priority", true },
-        .{ "max_queue_size", "max_queue_size", true },
-        .{ "request_timeout", "request_timeout", true },
         .{ "preload", "preload", true },
-        .{ "max_memory_mb", "max_memory_mb", true },
         .{ "model_strategies", "model_strategies", true },
-        .{ "allow_downloads", "allow_downloads", true },
-        .{ "log", "log", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2938,10 +2951,6 @@ pub const RuntimeConfig = struct {
             try jw.objectField("max_loaded_models");
             try jw.write(value);
         }
-        if (self.pool_size) |value| {
-            try jw.objectField("pool_size");
-            try jw.write(value);
-        }
         if (self.prompt_cache) |value| {
             try jw.objectField("prompt_cache");
             try jw.write(value);
@@ -2950,36 +2959,12 @@ pub const RuntimeConfig = struct {
             try jw.objectField("kernel_jit");
             try jw.write(value);
         }
-        if (self.backend_priority) |value| {
-            try jw.objectField("backend_priority");
-            try jw.write(value);
-        }
-        if (self.max_queue_size) |value| {
-            try jw.objectField("max_queue_size");
-            try jw.write(value);
-        }
-        if (self.request_timeout) |value| {
-            try jw.objectField("request_timeout");
-            try jw.write(value);
-        }
         if (self.preload) |value| {
             try jw.objectField("preload");
             try jw.write(value);
         }
-        if (self.max_memory_mb) |value| {
-            try jw.objectField("max_memory_mb");
-            try jw.write(value);
-        }
         if (self.model_strategies) |value| {
             try jw.objectField("model_strategies");
-            try jw.write(value);
-        }
-        if (self.allow_downloads) |value| {
-            try jw.objectField("allow_downloads");
-            try jw.write(value);
-        }
-        if (self.log) |value| {
-            try jw.objectField("log");
             try jw.write(value);
         }
         try jw.endObject();
@@ -3024,6 +3009,8 @@ pub const TextRegion = struct {
     confidence: ?f64 = null,
     /// Semantic label from layout analysis (e.g., text, title, table)
     label: ?[]const u8 = null,
+    /// Coordinate convention reported by the reader for this region of the supplied image.
+    coordinate_space: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -3038,6 +3025,7 @@ pub const TextRegion = struct {
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
+        .{ "coordinate_space", "coordinate_space", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3109,6 +3097,10 @@ pub const TextRegion = struct {
         }
         if (self.label) |value| {
             try jw.objectField("label");
+            try jw.write(value);
+        }
+        if (self.coordinate_space) |value| {
+            try jw.objectField("coordinate_space");
             try jw.write(value);
         }
         try jw.endObject();

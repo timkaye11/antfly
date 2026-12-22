@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+pub const read_session_source_path = "pkg/antfly-embedded/src/storage/read_session_source.zig";
 /// Independently compiled ELF owners and their callers share Zig callback ABI.
 pub fn llvmBackend(target: std.Target) ?bool {
     return if (target.ofmt == .elf) true else null;
@@ -147,6 +148,16 @@ pub fn localFor(consumer: *std.Build.Module) ?*std.Build.Module {
     return null;
 }
 
+/// Custom native link steps replace an executable's install edge. Finalize
+/// that executable explicitly before snapshotting its provider graph, since
+/// the normal top-level traversal can no longer reach the replaced artifact.
+pub fn finalizeExecutableLinks(b: *std.Build, artifact: *std.Build.Step.Compile) void {
+    if (storage_provider) |provider| {
+        var steps: std.AutoHashMap(*std.Build.Step, void) = .init(b.allocator);
+        attachStorageFinalLinks(b, &artifact.step, provider, &steps);
+    }
+}
+
 fn attachStorageFinalLinks(b: *std.Build, step: *std.Build.Step, provider: *std.Build.Step.Compile, seen: *std.AutoHashMap(*std.Build.Step, void)) void {
     if ((seen.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Compile)) |artifact| {
@@ -189,7 +200,8 @@ fn needsStorageProvider(b: *std.Build, module: *std.Build.Module, provider: *std
     if (isStorageIndependent(module)) return false;
     // One module can feed both a test object and a production archive. Its
     // builtin.is_test selection differs, so visit each compilation context.
-    if (module == provider.root_module or (seen.getOrPut(.{ .module = module, .testing = testing }) catch @panic("OOM")).found_existing) return false;
+    if (module == provider.root_module or module == provider.root_module.import_table.get("antfly_archive_source")) return false;
+    if ((seen.getOrPut(.{ .module = module, .testing = testing }) catch @panic("OOM")).found_existing) return false;
     if (!testing) if (module.root_source_file) |root| {
         if (@import("../antfly/source_paths.zig").authored(b, root)) |path| {
             if (usesSharedStorageEngine(module) and
@@ -260,9 +272,13 @@ const session_types_key = "read_session_types";
 pub fn configureReadSessionModules(module: *std.Build.Module) void {
     if (module.import_table.contains(session_backend_key)) return;
     const b = module.owner;
-    const file = b.addWriteFiles().add("read_session_unbound.zig", "pub const unbound = true;\n");
-    module.addImport(session_backend_key, b.createModule(.{ .root_source_file = file, .target = module.resolved_target, .optimize = module.optimize }));
-    module.addImport(session_types_key, b.createModule(.{ .root_source_file = file, .target = module.resolved_target, .optimize = module.optimize }));
+    // One file per marker: a file belongs to exactly one module, and a step
+    // whose graph never selects an owner keeps both markers.
+    const files = b.addWriteFiles();
+    const backend_file = files.add("read_session_backend_unbound.zig", "pub const unbound = true;\n");
+    const types_file = files.add("read_session_types_unbound.zig", "pub const unbound = true;\n");
+    module.addImport(session_backend_key, b.createModule(.{ .root_source_file = backend_file, .target = module.resolved_target, .optimize = module.optimize }));
+    module.addImport(session_types_key, b.createModule(.{ .root_source_file = types_file, .target = module.resolved_target, .optimize = module.optimize }));
 }
 
 const SessionCompileVisit = struct {
@@ -307,7 +323,7 @@ fn sessionTypesBridge(module: *std.Build.Module, canonical: *std.Build.Module, s
 fn createSessionBackend(module: *std.Build.Module, canonical: *std.Build.Module, source: bool) SessionBackend {
     const b = module.owner;
     const backend = b.createModule(.{
-        .root_source_file = b.path(if (source) "pkg/antfly-embedded/src/storage/read_session_source.zig" else "pkg/antfly-embedded/src/storage/read_session_client.zig"),
+        .root_source_file = b.path(if (source) read_session_source_path else "pkg/antfly-embedded/src/storage/read_session_client.zig"),
         .target = canonical.resolved_target,
         .optimize = canonical.optimize,
     });

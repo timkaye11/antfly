@@ -25,7 +25,6 @@ const wal = if (supports_native_derived_log) @import("../../wal.zig") else struc
         adaptive,
     };
     pub const StorageBackend = enum {
-        lmdb,
         lsm,
         lsm_memory,
     };
@@ -95,6 +94,10 @@ const UnsupportedDerivedLog = struct {
     entries: std.ArrayListUnmanaged(Entry) = .empty,
     next_sequence: u64 = 1,
     stats_value: wal.WalStats = .{},
+
+    pub fn sync(_: *DerivedLog, _: bool) !void {}
+
+    pub fn checkpointAfterDurableBoundary(_: *DerivedLog) !void {}
 
     pub fn open(_: [*:0]const u8, _: OpenOptions) !DerivedLog {
         return .{
@@ -192,6 +195,14 @@ const UnsupportedDerivedLog = struct {
 const PlatformDerivedLog = struct {
     wal_impl: wal.WAL,
 
+    pub fn sync(self: *DerivedLog, force: bool) !void {
+        try self.wal_impl.sync(force);
+    }
+
+    pub fn checkpointAfterDurableBoundary(self: *DerivedLog) !void {
+        try self.wal_impl.checkpointLsmWalAfterDurableBoundary();
+    }
+
     pub fn open(path: [*:0]const u8, opts: OpenOptions) !DerivedLog {
         return .{
             .wal_impl = try wal.WAL.open(path, .{
@@ -219,11 +230,11 @@ const PlatformDerivedLog = struct {
     }
 
     pub fn lastSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn - 1;
+        return self.wal_impl.lastLsn();
     }
 
     pub fn nextAppendSequence(self: *DerivedLog) u64 {
-        return self.wal_impl.next_lsn;
+        return self.wal_impl.nextLsn();
     }
 
     pub fn statsSnapshot(self: *DerivedLog) wal.WalStats {

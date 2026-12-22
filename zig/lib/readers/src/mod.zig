@@ -35,37 +35,96 @@ fn responseCapabilityStale(response: httpx.Response) bool {
 }
 
 fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
+    if (status == 429) return error.InferenceUpstreamRateLimited;
     if (status == 409 and capability_stale) return error.InferenceCapabilitiesStale;
-    return if (status == 408 or status == 409 or status == 425 or status == 429 or status >= 500)
+    return if (status == 408 or status == 409 or status == 425 or status >= 500)
         error.ReadTransientFailure
     else
         error.ReadRequestFailed;
 }
 
-fn readAntflyHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8) anyerror {
-    if (status == 400) {
+fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
+    return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
+}
+
+fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
+    if (capacity != null) return error.InferenceCapacityUnavailable;
+    if ((status >= 400 and status < 500 and !capability_stale and status != 429) or status == 507) {
         if (document_failure.recognized(alloc, body)) |failure| {
-            if (failure.cause) |cause|
-                if (cause == error.ReadOutputTruncated) return error.ReadOutputTruncated;
+            if (failure.cause) |cause| {
+                if (!failure.retryable and (status != 507 or cause == error.MemoryBudgetExceeded)) return cause;
+            }
         }
     }
+    if (status == 413) return error.ReaderRequestTooLarge;
+    if (status == 401 or status == 403) return error.InferenceEndpointAccessDenied;
     return readHttpStatusError(status, capability_stale);
+}
+
+pub fn recordAdmissionRetryAfter(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) void {
+    const out = retry_after_ms orelse return;
+    const header = response.headers.get("Retry-After") orelse return;
+    const now_ms: u64 = @intCast(@max(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms), 0));
+    if (@import("antfly_scraping").retryAfterMs(header, now_ms)) |delay| out.* = @max(out.* orelse 0, delay);
+}
+
+fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
+    var delay: ?u64 = null;
+    const body = response.body orelse "";
+    const capacity = document_failure.capacityReason(alloc, response.status.code, body, &delay);
+    const cause = readClassifiedHttpError(alloc, response.status.code, responseCapabilityStale(response), body, capacity);
+    return reportReaderResponseError(response, io, retry_after_ms, cause, capacity, delay);
+}
+
+fn reportReaderResponseError(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64, cause: anyerror, capacity: ?document_failure.CapacityReason, body_delay: ?u64) anyerror {
+    var delay = body_delay;
+    recordAdmissionRetryAfter(response, io, &delay);
+    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
+        if (retry_after_ms) |out| if (delay) |ms| {
+            out.* = @max(out.* orelse 0, ms);
+        };
+    }
+    // Bodies, URLs and arbitrary header values may contain private input.
+    // Restrict correlation to the two ID formats used by hosted ingress.
+    std.log.info("remote reader failure status={d} cause={s} capacity_reason={s} request_id={s} retry_after_ms={?d}", .{
+        response.status.code, @errorName(cause), if (capacity) |reason| @tagName(reason) else "-", readerRequestId(response.headers.get("X-Request-ID")), delay,
+    });
+    return cause;
+}
+
+fn readerRequestId(value: ?[]const u8) []const u8 {
+    const id = value orelse return "-";
+    if (id.len != 32 and id.len != 36) return "-";
+    for (id, 0..) |byte, i| {
+        if (id.len == 36 and (i == 8 or i == 13 or i == 18 or i == 23)) {
+            if (byte != '-') return "-";
+        } else if (!std.ascii.isHex(byte)) return "-";
+    }
+    return id;
+}
+
+test "reader logs only recognized request identifiers" {
+    for ([_][]const u8{ "12345678123456789abcdef012345678", "12345678-1234-5678-9abc-def012345678" }) |id|
+        try std.testing.expectEqualStrings(id, readerRequestId(id));
+    try std.testing.expectEqualStrings("-", readerRequestId("12345678123456789abcdef01234567\n"));
+    try std.testing.expectEqualStrings("-", readerRequestId(null));
 }
 
 test "reader preserves native OCR truncation across HTTP without accepting arbitrary errors" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "{\"error\":\"OUTPUT_TRUNCATED\"}", "{\"error\":\"ReadOutputTruncated\"}" }) |body| {
-        try std.testing.expectEqual(error.ReadOutputTruncated, readAntflyHttpError(a, 400, false, body));
-        try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, 503, false, body));
+        try std.testing.expectEqual(error.ReadOutputTruncated, readAntflyHttpError(a, null, 400, false, body));
+        try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, body));
     }
     for ([_][]const u8{ "invalid", "{}", "{\"error\":\"private error\"}", "{\"error\":\"OUTPUT_TRUNCATED\",\"error\":\"Timeout\"}" }) |body|
-        try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 400, false, body));
-    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 400, false, &@as([4097]u8, @splat(' '))));
-    try std.testing.expectEqual(error.InferenceCapabilitiesStale, readAntflyHttpError(a, 409, true, "{}"));
+        try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 400, false, body));
+    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 400, false, &@as([4097]u8, @splat(' '))));
+    try std.testing.expectEqual(error.InferenceCapabilitiesStale, readAntflyHttpError(a, null, 409, true, "{}"));
+    try std.testing.expectEqual(error.ReaderRequestTooLarge, readAntflyHttpError(a, null, 413, false, "{}"));
 }
 
 test "reader classifies retryable HTTP statuses" {
-    try std.testing.expect(readHttpStatusError(429, false) == error.ReadTransientFailure);
+    try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
     try std.testing.expect(readHttpStatusError(409, false) == error.ReadTransientFailure);
@@ -73,6 +132,14 @@ test "reader classifies retryable HTTP statuses" {
 }
 
 pub const Provider = config.Provider;
+
+pub fn defaultRemoteBaseUrl(provider: Provider) ?[]const u8 {
+    return switch (provider) {
+        .openai => "https://api.openai.com/v1",
+        .vertex => "https://aiplatform.googleapis.com/v1",
+        .antfly, .apple, .cloudflare => null,
+    };
+}
 pub const Config = config.Config;
 pub const max_output_tokens = config.max_output_tokens;
 pub const apple = @import("apple.zig");
@@ -84,16 +151,27 @@ pub fn mediaTypeEssence(value: []const u8) ![]const u8 {
     return data_uri.mediaTypeEssence(value);
 }
 
+/// An audio source normalized to a URL. `inline_data` is set for a data URI
+/// and is the evidence that its whole payload was validated here, once; the
+/// caller passes it on instead of validating the same bytes again.
+pub const AudioSource = struct {
+    url: []const u8,
+    inline_data: ?data_uri.Validated = null,
+};
+
 /// Normalize all audio transports to a source URL. Complete URLs are borrowed;
 /// a bare base64 recording is wrapped using the caller's invocation arena.
-pub fn audioSourceUrl(a: Allocator, value: []const u8) ![]const u8 {
+pub fn audioSource(a: Allocator, value: []const u8) !AudioSource {
     if (value.len == 0) return error.InvalidDocumentSource;
     const remote = std.ascii.startsWithIgnoreCase(value, "https://") or
         std.ascii.startsWithIgnoreCase(value, "http://") or
         std.ascii.startsWithIgnoreCase(value, "s3://");
     const url = if (data_uri.hasScheme(value) or remote) value else try std.fmt.allocPrint(a, "data:application/octet-stream;base64,{s}", .{value});
-    if (try data_uri.parse(url)) |parsed| _ = try parsed.decodedSize();
-    return url;
+    return .{ .url = url, .inline_data = if (data_uri.hasScheme(url)) try data_uri.validate(url) else null };
+}
+
+pub fn audioSourceUrl(a: Allocator, value: []const u8) ![]const u8 {
+    return (try audioSource(a, value)).url;
 }
 
 pub const InlineContentTrust = enum {
@@ -112,6 +190,8 @@ pub const DocumentSource = struct {
     include_hidden: bool = false,
 };
 pub const Request = struct {
+    /// Combining independent work requires a discovered per-item contract.
+    require_batch_contract: bool = false,
     /// Base64 or data URI audio (including audio tracks in video containers).
     audio: ?[]const u8 = null,
     audio_options: ?inference_api.AudioReadOptions = null,
@@ -143,6 +223,8 @@ pub const EncodedImage = struct {
 };
 
 pub const EncodedRequest = struct {
+    /// Combining independent work requires a discovered per-item contract.
+    require_batch_contract: bool = false,
     /// Composition may inspect incomplete output; ordinary callers keep strict behavior.
     allow_incomplete: bool = false,
     images: []const EncodedImage,
@@ -268,6 +350,24 @@ pub const BatchResult = struct {
     execution: BatchExecution,
     /// Provider-reported token counts, absent when the adapter has no usage.
     usage: ?inference_api.GenerateUsage = null,
+    /// Decoded HTTP response body bytes, when the adapter uses HTTP.
+    response_body_bytes: ?usize = null,
+
+    pub fn retainedPayloadBytes(self: BatchResult) usize {
+        var retained_bytes: usize = 0;
+        for (self.items) |item| {
+            retained_bytes +|= item.text.len +| item.item_id.len +|
+                (if (item.document_json) |value| value.len else 0) +|
+                (if (item.fields_json) |value| value.len else 0) +|
+                (if (item.regions_json) |value| value.len else 0) +|
+                (if (item.source_fingerprint) |value| value.len else 0);
+        }
+        return retained_bytes;
+    }
+
+    pub fn responseBytes(self: BatchResult) usize {
+        return @max(self.retainedPayloadBytes(), self.response_body_bytes orelse 0);
+    }
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         for (self.items) |*item| deinitResult(alloc, item);
@@ -425,7 +525,7 @@ pub const Registry = struct {
     }
 
     pub fn registerConfig(self: *Registry, name: []const u8, cfg: Config) !void {
-        try cfg.validate();
+        try cfg.validateForRegistry();
         const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
         const owned = try cloneConfig(self.allocator, cfg);
@@ -499,6 +599,14 @@ fn deinitConfigValue(alloc: Allocator, cfg: Config) void {
 }
 
 pub const RemoteOptions = struct {
+    /// Borrowed for this invocation. Receives the longest provider admission or rate-limit delay.
+    retry_after_ms: ?*?u64 = null,
+    image_first: bool = false,
+    json_size_hint: ?usize = null,
+    max_request_bytes: ?usize = null,
+    max_attachments: ?usize = null,
+    max_metadata_bytes: ?usize = null,
+    max_mime_bytes: ?usize = null,
     source_table: []const u8 = "",
     timeout_ms: ?u64 = null,
     cancellation: ?httpx.CancellationToken = null,
@@ -584,22 +692,117 @@ const AppleReaderState = struct {
     }
 };
 
-fn encodeReadRequestAlloc(alloc: Allocator, request: inference_api.ReadRequest) ![]u8 {
-    // Data URI bodies need one exact allocation: allocating-writer growth can
-    // exceed the invocation budget even when the complete request fits.
+pub const ReaderWireCost = struct {
+    json_bytes: usize = 0,
+    framed_bytes: usize = 0,
+    metadata_bytes: usize = 0,
+    mime_bytes: usize = 0,
+};
+
+pub fn measureReaderWire(alloc: Allocator, cfg: Config, request: anytype) !ReaderWireCost {
+    const encoded = @TypeOf(request) == EncodedRequest;
+    const images = try alloc.alloc(inference_api.ImageURL, request.images.len);
+    defer alloc.free(images);
+    var result: ReaderWireCost = .{};
+    var envelope: httpx.attachment_envelope.SizeAccumulator = .{};
+    var inline_json_bytes: usize = 0;
+    for (request.images, images) |image, *url| {
+        if (encoded) {
+            url.* = .{ .url = "" };
+            const mime_json_bytes = try readerJsonSize(image.mime_type);
+            inline_json_bytes +|= "data:;base64,".len +| (mime_json_bytes - 2) +| std.base64.standard.Encoder.calcSize(image.bytes.len);
+            try envelope.addAttachment(image.mime_type.len, image.bytes.len);
+            result.mime_bytes = @max(result.mime_bytes, image.mime_type.len);
+        } else {
+            if ((data_uri.parse(image) catch null)) |parsed| {
+                if (parsed.encoding == .base64) {
+                    // A valid base64 payload cannot require JSON escaping.
+                    // The serializer still checks its size hint on execution.
+                    url.* = .{ .url = "" };
+                    const header = image[0 .. image.len - parsed.payload.len];
+                    inline_json_bytes +|= (try readerJsonSize(header)) - 2 +| parsed.payload.len;
+                    continue;
+                }
+            }
+            url.* = .{ .url = image };
+        }
+    }
+    const query: inference_api.ReadRequest = .{
+        .model = cfg.model orelse "",
+        .images = images,
+        .prompt = request.prompt orelse cfg.prompt,
+        .max_tokens = request.max_tokens orelse cfg.max_tokens,
+    };
+    result.json_bytes = (try readerJsonSize(query)) +| inline_json_bytes;
+    if (encoded) {
+        const urls = try alloc.alloc([32]u8, images.len);
+        defer alloc.free(urls);
+        for (images, urls, 0..) |*url, *storage, index| {
+            url.url = try std.fmt.bufPrint(storage, "attachment:{d}", .{index});
+        }
+        result.metadata_bytes = try readerJsonSize(query);
+        result.framed_bytes = try envelope.total(result.metadata_bytes);
+    }
+    return result;
+}
+
+test "reader discovery wire cost includes JSON escapes and full framed metadata" {
+    const a = std.testing.allocator;
+    const cfg: Config = .{ .provider = .antfly, .model = "reader", .prompt = "describe\npage" };
+    const mime = "image/png";
+    const media = "abc";
+    const encoded: EncodedRequest = .{ .images = &.{.{ .mime_type = mime, .bytes = media }} };
+    const costs = try measureReaderWire(a, cfg, encoded);
+    const uri = "data:" ++ mime ++ ";base64,YWJj";
+    const json = try encodeReadRequestAlloc(a, .{ .model = "reader", .prompt = cfg.prompt, .images = &.{.{ .url = uri }} });
+    defer a.free(json);
+    try std.testing.expectEqual(json.len, costs.json_bytes);
+    for ([_]usize{ costs.json_bytes, costs.json_bytes - 1, costs.json_bytes + 1 }) |hint| {
+        const sized = try encodeReadRequestSized(a, .{ .model = "reader", .prompt = cfg.prompt, .images = &.{.{ .url = uri }} }, hint);
+        defer a.free(sized);
+        try std.testing.expectEqualStrings(json, sized);
+    }
+    const metadata = try httpx.json.Json.stringify(a, inference_api.ReadRequest{ .model = "reader", .prompt = cfg.prompt, .images = &.{.{ .url = "attachment:0" }} });
+    defer a.free(metadata);
+    try std.testing.expectEqual(metadata.len, costs.metadata_bytes);
+    try std.testing.expectEqual(try httpx.attachment_envelope.encodedSize(metadata, &.{.{ .mime_type = mime, .data = media }}), costs.framed_bytes);
+    try std.testing.expectEqual(mime.len, costs.mime_bytes);
+}
+
+fn readerJsonSize(request: anytype) !usize {
     var buffer: [256]u8 = undefined;
     var counter = std.Io.Writer.Discarding.init(&buffer);
     try std.json.Stringify.value(request, .{}, &counter.writer);
-    const size = std.math.cast(usize, counter.fullCount()) orelse return error.OutOfMemory;
+    return std.math.cast(usize, counter.fullCount()) orelse error.OutOfMemory;
+}
+
+fn encodeReadRequestAlloc(alloc: Allocator, request: inference_api.ReadRequest) ![]u8 {
+    return encodeReadRequestSized(alloc, request, null);
+}
+
+fn encodeReadRequestSized(alloc: Allocator, request: inference_api.ReadRequest, size_hint: ?usize) anyerror![]u8 {
+    // Data URI bodies need one exact allocation: allocating-writer growth can
+    // exceed the invocation budget even when the complete request fits.
+    const size = size_hint orelse try readerJsonSize(request);
     const body = try alloc.alloc(u8, size);
-    errdefer alloc.free(body);
+    var owns_body = true;
+    errdefer if (owns_body) alloc.free(body);
     var writer: std.Io.Writer = .fixed(body);
-    try std.json.Stringify.value(request, .{}, &writer);
-    std.debug.assert(writer.end == body.len);
+    std.json.Stringify.value(request, .{}, &writer) catch |err| {
+        if (size_hint != null and err == error.WriteFailed) {
+            alloc.free(body);
+            owns_body = false;
+            return encodeReadRequestSized(alloc, request, null);
+        }
+        return err;
+    };
+    if (writer.end != body.len) return try alloc.realloc(body, writer.end);
     return body;
 }
 
 const AntflyReaderState = struct {
+    /// Borrowed for this invocation. Receives the longest provider admission or rate-limit delay.
+    retry_after_ms: ?*?u64 = null,
     alloc: Allocator,
     http: *httpx.Client,
     api_url: []const u8,
@@ -611,6 +814,11 @@ const AntflyReaderState = struct {
     prompt: ?[]const u8 = null,
     max_tokens: ?i64 = null,
     timeout_ms: ?u64 = null,
+    max_request_bytes: ?usize = null,
+    json_size_hint: ?usize = null,
+    max_attachments: ?usize = null,
+    max_metadata_bytes: ?usize = null,
+    max_mime_bytes: ?usize = null,
     cancellation: ?httpx.CancellationToken = null,
 
     fn init(alloc: Allocator, http: *httpx.Client, cfg: Config, options: RemoteOptions) !Reader {
@@ -642,6 +850,12 @@ const AntflyReaderState = struct {
             .capability_revision = capability_revision,
             .source_table = source_table,
             .timeout_ms = options.timeout_ms,
+            .retry_after_ms = options.retry_after_ms,
+            .max_request_bytes = options.max_request_bytes,
+            .json_size_hint = options.json_size_hint,
+            .max_attachments = options.max_attachments,
+            .max_metadata_bytes = options.max_metadata_bytes,
+            .max_mime_bytes = options.max_mime_bytes,
             .cancellation = options.cancellation,
         };
         if (cfg.bearer_token orelse cfg.api_key) |token| {
@@ -684,6 +898,7 @@ const AntflyReaderState = struct {
                 .max_tokens = req.max_tokens orelse self.max_tokens,
             }, .{ .emit_null_optional_fields = false });
             defer alloc.free(body);
+            if (self.max_request_bytes) |limit| if (body.len > limit) return error.ReaderRequestTooLarge;
             const url = try std.fmt.allocPrint(alloc, "{s}/read", .{self.api_url});
             defer alloc.free(url);
             var headers: [5][2][]const u8 = undefined;
@@ -708,20 +923,27 @@ const AntflyReaderState = struct {
             defer wire_timer.finish();
             var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
             defer response.deinit();
-            if (!response.ok()) return readAntflyHttpError(alloc, response.status.code, responseCapabilityStale(response), response.body orelse "");
-            return documentBatchResult(alloc, response.body orelse return error.InvalidReadResultCount);
+            if (!response.ok()) return readAntflyResponseError(alloc, response, self.http.io, self.retry_after_ms);
+            const response_body = response.body orelse return error.InvalidReadResultCount;
+            var batch = try documentBatchResult(alloc, response_body);
+            batch.response_body_bytes = response_body.len;
+            return batch;
         }
         const images = try alloc.alloc(inference_api.ImageURL, req.images.len);
         defer alloc.free(images);
         for (req.images, 0..) |image, i| images[i] = .{ .url = image };
 
-        const body = try encodeReadRequestAlloc(alloc, inference_api.ReadRequest{
+        if (self.max_request_bytes) |limit| {
+            if (self.json_size_hint) |size| if (size > limit) return error.ReaderRequestTooLarge;
+        }
+        const body = try encodeReadRequestSized(alloc, inference_api.ReadRequest{
             .model = self.model,
             .images = images,
             .prompt = req.prompt orelse self.prompt,
             .max_tokens = req.max_tokens orelse self.max_tokens,
-        });
+        }, self.json_size_hint);
         defer alloc.free(body);
+        if (self.max_request_bytes) |limit| if (body.len > limit) return error.ReaderRequestTooLarge;
 
         const url = try std.fmt.allocPrint(alloc, "{s}/read", .{self.api_url});
         defer alloc.free(url);
@@ -755,13 +977,22 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
-        return decodeReadBatch(alloc, resp.body orelse return error.EmptyResponse, req.images.len);
+        const response_body = resp.body orelse return error.EmptyResponse;
+        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
+        batch.response_body_bytes = response_body.len;
+        return batch;
     }
 
     fn readEncodedReported(self: *AntflyReaderState, alloc: Allocator, req: EncodedRequest) !BatchResult {
         try validateEncodedRequest(req);
+        if (req.images.len > @min(self.max_attachments orelse std.math.maxInt(usize), (httpx.attachment_envelope.Limits{}).max_attachments))
+            return error.ReaderRequestTooLarge;
+        const mime_limit = @min(self.max_mime_bytes orelse std.math.maxInt(usize), (httpx.attachment_envelope.Limits{}).max_mime_bytes);
+        for (req.images) |image| {
+            if (image.mime_type.len > mime_limit) return error.ReaderAttachmentMimeTooLarge;
+        }
         const images = try alloc.alloc(inference_api.ImageURL, req.images.len);
         defer alloc.free(images);
         const attachment_urls = try alloc.alloc([]u8, req.images.len);
@@ -786,6 +1017,10 @@ const AntflyReaderState = struct {
             .max_tokens = req.max_tokens orelse self.max_tokens,
         });
         defer alloc.free(metadata);
+        if (metadata.len > @min(self.max_metadata_bytes orelse std.math.maxInt(usize), (httpx.attachment_envelope.Limits{}).max_metadata_bytes)) return error.ReaderRequestTooLarge;
+        if (self.max_request_bytes) |limit| {
+            if ((try httpx.attachment_envelope.encodedSize(metadata, attachments)) > limit) return error.ReaderRequestTooLarge;
+        }
         var body = try httpx.attachment_envelope.encodeSegmentsAlloc(alloc, metadata, attachments);
         defer body.deinit();
 
@@ -822,10 +1057,12 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
-        var batch = try decodeReadBatch(alloc, resp.body orelse return error.EmptyResponse, req.images.len);
+        const response_body = resp.body orelse return error.EmptyResponse;
+        var batch = try decodeReadBatch(alloc, response_body, req.images.len);
         errdefer batch.deinit(alloc);
+        batch.response_body_bytes = response_body.len;
         for (batch.items, req.images) |*item, original| {
             if (item.item_id.len > 0) alloc.free(@constCast(item.item_id));
             item.item_id = "";
@@ -931,11 +1168,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             state.* = .{ .alloc = alloc, .http = http, .options = options, .base_url = "", .model = "", .max_tokens = cfg.max_tokens };
             errdefer state.deinitState();
             state.gateway_id = try dupOpt(alloc, cfg.gateway_id);
-            state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse switch (provider) {
-                .openai => "https://api.openai.com/v1",
-                .vertex => "https://aiplatform.googleapis.com/v1",
-                else => unreachable,
-            });
+            state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse (if (provider == .openai) cfg.resolvedUrl() else null) orelse defaultRemoteBaseUrl(provider).?);
             state.model = try alloc.dupe(u8, cfg.model orelse switch (provider) {
                 .cloudflare => return error.InvalidReaderConfig,
                 .openai => "gpt-4.1-mini",
@@ -1024,8 +1257,11 @@ fn CloudReaderState(comptime provider: Provider) type {
                 for (content.items) |*item| deinitJsonValue(alloc, item);
                 content.deinit();
             }
-            try appendTextPart(alloc, &content, req.prompt orelse self.prompt orelse "Read the image and return the text.");
+            const prompt = req.prompt orelse self.prompt orelse "Read the image and return the text.";
+            const include_prompt = prompt.len > 0 or provider != .openai;
+            if (include_prompt and !self.options.image_first) try appendTextPart(alloc, &content, prompt);
             for (req.images) |image| try appendImageUrlPart(alloc, &content, image);
+            if (include_prompt and self.options.image_first) try appendTextPart(alloc, &content, prompt);
             const messages = [_]struct { role: []const u8, content: std.json.Value }{
                 .{ .role = "user", .content = .{ .array = content } },
             };
@@ -1040,7 +1276,7 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .max_tokens = req.max_tokens orelse self.max_tokens,
             });
             defer alloc.free(body);
-            const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{self.base_url});
+            const url = try std.fmt.allocPrint(alloc, "{s}/chat/completions", .{std.mem.trimEnd(u8, self.base_url, "/")});
             defer alloc.free(url);
             var headers = std.ArrayList([2][]const u8).empty;
             defer headers.deinit(alloc);
@@ -1059,8 +1295,11 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .cookies_enabled = false,
             });
             defer resp.deinit();
-            if (!resp.ok()) return readHttpStatusError(resp.status.code, responseCapabilityStale(resp));
-            return hosted.chat(alloc, resp.body orelse return error.EmptyResponse);
+            if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
+            const response_body = resp.body orelse return error.EmptyResponse;
+            var batch = try hosted.chat(alloc, response_body);
+            batch.response_body_bytes = response_body.len;
+            return batch;
         }
 
         fn readVertex(self: *Self, alloc: Allocator, req: Request) !BatchResult {
@@ -1107,8 +1346,11 @@ fn CloudReaderState(comptime provider: Provider) type {
                 .cookies_enabled = false,
             });
             defer resp.deinit();
-            if (!resp.ok()) return readHttpStatusError(resp.status.code, responseCapabilityStale(resp));
-            return hosted.vertex(alloc, resp.body orelse return error.EmptyResponse);
+            if (!resp.ok()) return reportReaderResponseError(resp, self.http.io, self.options.retry_after_ms, readHttpStatusError(resp.status.code, responseCapabilityStale(resp)), null, null);
+            const response_body = resp.body orelse return error.EmptyResponse;
+            var batch = try hosted.vertex(alloc, response_body);
+            batch.response_body_bytes = response_body.len;
+            return batch;
         }
     };
 }
@@ -1647,12 +1889,18 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     if (parsed.value != .object) return error.InvalidReadResultCount;
     const data = parsed.value.object.get("data") orelse return error.InvalidReadResultCount;
     if (data != .array or data.array.items.len > 10000) return error.InvalidReadResultCount;
+    const document = parsed.value.object.get("document");
+    const document_images = expected_images != null and document != null and document.? == .object;
     if (expected_images) |count| {
         if (data.array.items.len != count) return error.InvalidReadResultCount;
         const object = parsed.value.object.get("object") orelse return error.InvalidReadResultCount;
         const model = parsed.value.object.get("model") orelse return error.InvalidReadResultCount;
-        const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
-        if (object != .string or model != .string or counts != .object) return error.InvalidReadResultCount;
+        if (object != .string or model != .string) return error.InvalidReadResultCount;
+        if (document_images and !std.mem.eql(u8, object.string, "list")) return error.InvalidReadResultCount;
+        if (!document_images) {
+            const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
+            if (counts != .object) return error.InvalidReadResultCount;
+        }
     }
     const out = try a.alloc(Result, data.array.items.len);
     const assigned = a.alloc(bool, out.len) catch |err| {
@@ -1667,11 +1915,13 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     }
     for (data.array.items, 0..) |row, position| {
         if (row != .object) return error.InvalidReadResultCount;
-        if (expected_images != null) {
+        if (expected_images != null and !document_images) {
             const object = row.object.get("object") orelse return error.InvalidReadResultCount;
             if (object != .string) return error.InvalidReadResultCount;
         }
-        const index = if (expected_images != null)
+        const index = if (document_images)
+            try documentImageIndex(a, row.object)
+        else if (expected_images != null)
             try readUnsigned(usize, a, row.object.get("index") orelse return error.InvalidReadResultCount)
         else
             position;
@@ -1681,21 +1931,24 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
         if (text != .string) return error.InvalidReadResultCount;
         item.* = .{ .text = try a.dupe(u8, text.string) };
         assigned[index] = true;
-        if (row.object.get("status")) |status| if (status != .null) {
+        const status = row.object.get("status") orelse .null;
+        if (status != .null) {
             if (status != .string) return error.InvalidReadResultCount;
             item.completion = if (std.mem.eql(u8, status.string, "complete")) .complete else if (std.mem.eql(u8, status.string, "truncated")) .length else if (std.mem.eql(u8, status.string, "unresolved")) .unresolved else return error.InvalidReadResultCount;
-        };
-        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id"))
+        } else if (document_images) return error.InvalidReadResultCount;
+        if (expected_images == null or row.object.contains("status") or row.object.contains("source_id") or row.object.contains("reader_attribution"))
             item.document_json = try std.json.Stringify.valueAlloc(a, row, .{});
-        if (row.object.get("source_id")) |id| if (id != .null) {
-            if (id != .string) return error.InvalidReadResultCount;
-            item.item_id = try a.dupe(u8, id.string);
-        };
-        if (row.object.get("number")) |number| if (number != .null) {
-            const n = try readUnsigned(u32, a, number);
-            if (n == 0) return error.InvalidReadResultCount;
-            item.page_number = n;
-        };
+        if (!document_images) {
+            if (row.object.get("source_id")) |id| if (id != .null) {
+                if (id != .string) return error.InvalidReadResultCount;
+                item.item_id = try a.dupe(u8, id.string);
+            };
+            if (row.object.get("number")) |number| if (number != .null) {
+                const n = try readUnsigned(u32, a, number);
+                if (n == 0) return error.InvalidReadResultCount;
+                item.page_number = n;
+            };
+        }
         if (row.object.get("fields")) |value| if (value != .null) {
             item.fields_json = try std.json.Stringify.valueAlloc(a, value, .{});
         };
@@ -1721,6 +1974,20 @@ fn decodeReadBatch(a: Allocator, json: []const u8, expected_images: ?usize) !Bat
     return .{ .items = out, .usage = usage, .execution = execution };
 }
 
+/// Each document-reader image has one synthetic source ID and one page.
+fn documentImageIndex(a: Allocator, row: std.json.ObjectMap) !usize {
+    const source = row.get("source_id") orelse return error.InvalidReadResultCount;
+    if (source != .string or !std.mem.startsWith(u8, source.string, "image-"))
+        return error.InvalidReadResultCount;
+    const page = try readUnsigned(usize, a, row.get("number") orelse return error.InvalidReadResultCount);
+    if (page != 1) return error.InvalidReadResultCount;
+    const index = std.fmt.parseInt(usize, source.string["image-".len..], 10) catch return error.InvalidReadResultCount;
+    var canonical: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&canonical, "image-{d}", .{index}) catch return error.InvalidReadResultCount;
+    if (!std.mem.eql(u8, source.string, name)) return error.InvalidReadResultCount;
+    return index;
+}
+
 fn readUnsigned(comptime T: type, a: Allocator, value: std.json.Value) !T {
     if (value != .integer and value != .number_string) return error.InvalidReadResultCount;
     // Typed conversion keeps integer metadata (including exponent notation)
@@ -1730,12 +1997,16 @@ fn readUnsigned(comptime T: type, a: Allocator, value: std.json.Value) !T {
 
 /// Plain-text materialization cannot carry completion metadata. Refuse partial
 /// readings before ownership transfer or indexing; compositions opt in explicitly.
-pub fn requireComplete(items: []const Result) !void {
-    for (items) |item| switch (item.completion) {
-        .complete => {},
-        .length => return error.ReadOutputTruncated,
-        .unresolved => return error.DocumentUnresolved,
+pub fn completionError(item: Result) ?anyerror {
+    return switch (item.completion) {
+        .complete => null,
+        .length => error.ReadOutputTruncated,
+        .unresolved => error.DocumentUnresolved,
     };
+}
+
+pub fn requireComplete(items: []const Result) !void {
+    for (items) |item| if (completionError(item)) |err| return err;
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {
@@ -1809,6 +2080,25 @@ test "antfly reader URI and encoded transports retain composite completion and e
     }
 }
 
+test "composed reader binds reversed page results to original image positions" {
+    const a = std.testing.allocator;
+    var batch = try decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-1","number":1,"text":"candidate","status":"unresolved"},{"source_id":"image-0","number":1,"text":"searchable","status":"complete"}]}
+    , 2);
+    defer batch.deinit(a);
+    try std.testing.expectEqualStrings("searchable", batch.items[0].text);
+    try std.testing.expectEqual(error.DocumentUnresolved, completionError(batch.items[1]).?);
+    try std.testing.expectEqual(@as(usize, 2), batch.execution.requested_items);
+    try std.testing.expectEqualStrings("", batch.items[0].item_id);
+    try std.testing.expectEqual(@as(?u32, null), batch.items[0].page_number);
+    try std.testing.expectError(error.InvalidReadResultCount, decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-0","number":2,"text":"wrong page","status":"complete"}]}
+    , 1));
+    try std.testing.expectError(error.InvalidReadResultCount, decodeReadBatch(a,
+        \\{"object":"list","model":"composed","document":{},"data":[{"source_id":"image-0","number":1,"text":"missing outcome"}]}
+    , 1));
+}
+
 test "document reader decoding preserves completion and usage with allocation rollback" {
     const Case = struct {
         fn check(a: Allocator) !void {
@@ -1857,8 +2147,18 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
             server.handleOne() catch {};
         }
     };
+    const ImageOnly = struct {
+        fn inspect(req: httpx.testing_mod.RequestInfo) !void {
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, req.body, .{});
+            defer parsed.deinit();
+            const messages = parsed.value.object.get("messages").?.array.items;
+            const parts = messages[0].object.get("content").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), parts.len);
+            try std.testing.expectEqualStrings("image_url", parts[0].object.get("type").?.string);
+        }
+    };
     for ([_]Provider{ .cloudflare, .openai, .vertex }) |provider| {
-        for (0..4) |mode| {
+        for (0..5) |mode| {
             const body: []const u8 = if (provider == .vertex) switch (mode) {
                 0 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Receipt \"},{\"text\":\"12.50\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":2,\"totalTokenCount\":9}}",
                 1 => "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"MAX_TOKENS\"}]}",
@@ -1871,7 +2171,12 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 else => "{\"choices\":[{\"message\":{\"content\":\"partial\"}}]}",
             };
             const path = if (provider == .vertex) "/projects/project/locations/us-central1/publishers/google/models/reader:generateContent" else "/chat/completions";
-            var server = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = path, .respond = .{ .body = body } }});
+            var server = try httpx.TestServer.start(a, io, &.{.{
+                .method = .POST,
+                .path = path,
+                .assert_request = if (provider == .openai) ImageOnly.inspect else null,
+                .respond = .{ .status = if (mode == 4) 429 else 200, .body = body, .headers = &.{.{ .name = "Retry-After", .value = "12" }} },
+            }});
             defer server.deinit();
             var group = std.Io.Group.init;
             defer group.cancel(io);
@@ -1882,7 +2187,9 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 .provider = provider,
                 .account_id = if (provider == .cloudflare) "account" else null,
                 .model = if (provider == .cloudflare) "@cf/mistralai/mistral-small-3.1-24b-instruct" else "reader",
-                .base_url = server.baseUrl(),
+                .base_url = if (provider == .openai) null else server.baseUrl(),
+                .url = if (provider == .openai) server.baseUrl() else null,
+                .prompt = if (provider == .openai) "" else null,
                 .bearer_token = "fixture",
                 .project_id = "project",
             };
@@ -1895,6 +2202,10 @@ test "hosted reader transports enforce complete OCR and retain measured usage fo
                 // Hitting max_tokens alone never establishes truncation.
                 try std.testing.expectEqual(@as(usize, 2), result.items[0].completion_tokens.?);
                 try std.testing.expectEqual(@as(i64, 9), result.usage.?.total_tokens);
+            } else if (mode == 4) {
+                var delay: ?u64 = null;
+                try std.testing.expectError(error.InferenceUpstreamRateLimited, readWithConfigReported(a, &client, cfg, request, .{ .retry_after_ms = &delay }));
+                try std.testing.expectEqual(@as(?u64, 12_000), delay);
             } else {
                 const reader = try initReader(a, &client, cfg);
                 defer reader.deinit();
@@ -2004,4 +2315,62 @@ test "audio source URL schemes ignore case while signed paths and queries stay b
 
 test {
     _ = pipeline_metrics;
+}
+
+test "reader cold start is admission refusal while execution errors remain budgeted" {
+    const a = std.testing.allocator;
+    const body = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true}";
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, null, 503, false, body));
+    try std.testing.expectEqual(error.InferenceEndpointAccessDenied, readAntflyHttpError(a, null, 403, false, body));
+    for ([_]u16{ 400, 401, 403, 413 }) |status| {
+        const cause = readAntflyHttpError(a, null, status, false, "{}");
+        try std.testing.expect(!document_failure.fromError(cause).retryable);
+    }
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
+}
+
+test "weighted HTTP admission preserves Retry-After only for the refused invocation" {
+    const a = std.testing.allocator;
+    var response = httpx.Response.init(a, 503);
+    defer response.deinit();
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true,\"reason\":\"inference_admission\"}";
+    try response.headers.set("Retry-After", "12");
+    var delay: ?u64 = null;
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true}";
+    delay = null;
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, null), delay);
+    response.status.code = 429;
+    try std.testing.expectEqual(error.InferenceUpstreamRateLimited, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
+}
+
+test "audio source validates an inline recording once and carries the result" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const uri = "data:audio/wav;base64,AQIDBA==";
+    const inline_source = try audioSource(a, uri);
+    try std.testing.expectEqual(uri.ptr, inline_source.url.ptr);
+    try std.testing.expectEqual(@as(usize, 4), inline_source.inline_data.?.decoded_size);
+    try std.testing.expectEqualStrings("audio/wav", inline_source.inline_data.?.parsed.media_type_essence);
+
+    const wrapped = try audioSource(a, "AQIDBA==");
+    try std.testing.expectEqualStrings("data:application/octet-stream;base64,AQIDBA==", wrapped.url);
+    try std.testing.expectEqual(wrapped.url.ptr, wrapped.inline_data.?.uri.ptr);
+    try std.testing.expectEqual(@as(usize, 4), wrapped.inline_data.?.decoded_size);
+
+    inline for (.{ "https://example.com/a.wav", "HTTP://example.com/a.wav", "s3://bucket/a.wav" }) |remote| {
+        const source = try audioSource(a, remote);
+        try std.testing.expectEqual(@as([]const u8, remote).ptr, source.url.ptr);
+        try std.testing.expect(source.inline_data == null);
+    }
+    try std.testing.expectError(error.InvalidDocumentSource, audioSource(a, ""));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "data:audio/wav;base64,AQID*A=="));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "data:audio/wav;base64,AQIDBB=="));
+    try std.testing.expectError(error.InvalidBase64, audioSource(a, "not audio"));
+    try std.testing.expectError(error.InvalidDataUri, audioSource(a, "data:audio/wav"));
+    try std.testing.expectEqualStrings(uri, try audioSourceUrl(a, uri));
 }

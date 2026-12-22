@@ -442,12 +442,36 @@ pub const StreamingWriter = struct {
     }
 };
 
+fn updateSegmentChecksum(crc: *Crc32, bytes: []const u8, mapped: bool) void {
+    const advice = @import("mapped_checksum_read.zig");
+    if (!mapped or bytes.len < std.heap.page_size_min or @import("builtin").os.tag != .linux) {
+        crc.update(bytes);
+        return;
+    }
+    var rest = bytes;
+    while (rest.len != 0) {
+        const count = @min(advice.max_advice_bytes, rest.len);
+        var hint = advice.advise(rest[0..count]);
+        crc.update(rest[0..count]);
+        hint.release();
+        rest = rest[count..];
+    }
+}
+
 pub const Reader = struct {
     data: []const u8,
     index_offset: usize,
+    index_crc: Crc32,
     entry_count: usize,
 
+    mapped_checksums: bool = false,
+
     pub fn init(data: []const u8) !Reader {
+        return initWithMappedChecksums(data, false);
+    }
+
+    /// Set mapped only for pinned, immutable file-backed bytes.
+    pub fn initWithMappedChecksums(data: []const u8, mapped: bool) !Reader {
         if (data.len < footer_size) return error.CorruptedPostingSegment;
         const footer = data[data.len - footer_size ..];
         if (!std.mem.eql(u8, footer[footer_size - magic.len ..], &magic)) return error.BadPostingSegmentMagic;
@@ -465,10 +489,14 @@ pub const Reader = struct {
             entry_count_u64,
             index_entry_size,
         ) catch return error.CorruptedPostingSegment;
-        if (readU32(footer[16..20]) != Crc32.hash(index_region.slice(data))) return error.PostingSegmentChecksumMismatch;
+        var index_crc = Crc32.init();
+        updateSegmentChecksum(&index_crc, index_region.slice(data), mapped);
+        if (readU32(footer[16..20]) != index_crc.final()) return error.PostingSegmentChecksumMismatch;
         const reader: Reader = .{
             .data = data,
             .index_offset = index_region.offset,
+            .index_crc = index_crc,
+            .mapped_checksums = mapped,
             .entry_count = entry_count,
         };
         try reader.validateIndex();
@@ -516,7 +544,9 @@ pub const Reader = struct {
     /// opaque payload pages. `init` has already checked their shape and the
     /// index carries a checksum for every payload value.
     pub fn admissionChecksum(self: Reader) u32 {
-        return Crc32.hash(self.data[self.index_offset..]);
+        var crc = self.index_crc;
+        crc.update(self.data[self.data.len - footer_size ..]);
+        return crc.final();
     }
 
     pub fn deltas(self: Reader, posting_id: PostingId) DeltaIterator {
@@ -629,6 +659,31 @@ pub fn admissionChecksum(data: []const u8) !u32 {
     return reader.admissionChecksum();
 }
 
+/// Resolve immutable metadata newest first. Already resolved positions belong
+/// to a newer generation. A deletion resolves its position to null.
+pub fn resolveMetadataDeltas(deltas: []VerifiedReader, ids: []const u64, values: []?[]const u8, resolved: []bool) !void {
+    return resolveMetadataDeltasFiltered(deltas, ids, values, resolved, &.{}, null);
+}
+
+pub fn resolveMetadataDeltasFiltered(deltas: []VerifiedReader, ids: []const u64, values: []?[]const u8, resolved: []bool, hashes: []const u64, filter: anytype) !void {
+    if (@TypeOf(filter) != @TypeOf(null)) std.debug.assert(ids.len == hashes.len);
+    std.debug.assert(ids.len == values.len and ids.len == resolved.len);
+    var remaining = deltas.len;
+    while (remaining > 0) {
+        remaining -= 1;
+        for (ids, 0..) |id, i| {
+            if (resolved[i]) continue;
+            if (@TypeOf(filter) != @TypeOf(null) and !filter.mayContain(remaining, hashes[i])) continue;
+            if (try deltas[remaining].getValue(id, .vector_metadata)) |value| {
+                values[i] = value;
+            } else if (try deltas[remaining].getValue(id, .vector_metadata_tombstone)) |_| {
+                values[i] = null;
+            } else continue;
+            resolved[i] = true;
+        }
+    }
+}
+
 pub const VerifiedReader = struct {
     const Verification = std.atomic.Value(u8);
     const unknown: u8 = 0;
@@ -638,16 +693,28 @@ pub const VerifiedReader = struct {
     alloc: Allocator,
     reader: Reader,
     verification: []Verification,
+    owns_verification: bool = true,
 
     pub fn init(alloc: Allocator, data: []const u8) !VerifiedReader {
-        const reader = try Reader.init(data);
+        return initFromReader(alloc, try Reader.init(data));
+    }
+
+    /// The caller retains the immutable bytes backing the validated reader.
+    pub fn initFromReader(alloc: Allocator, reader: Reader) !VerifiedReader {
         const verification = try alloc.alloc(Verification, reader.entry_count);
         for (verification) |*state| state.* = Verification.init(unknown);
         return .{ .alloc = alloc, .reader = reader, .verification = verification };
     }
 
+    /// The owner must outlive every borrowed reader.
+    pub fn borrow(self: VerifiedReader) VerifiedReader {
+        var borrowed = self;
+        borrowed.owns_verification = false;
+        return borrowed;
+    }
+
     pub fn deinit(self: *VerifiedReader) void {
-        self.alloc.free(self.verification);
+        if (self.owns_verification) self.alloc.free(self.verification);
         self.* = undefined;
     }
 
@@ -682,6 +749,17 @@ pub const VerifiedReader = struct {
         return .{ .reader = self };
     }
 
+    /// Descending (posting ID, kind, sequence), newest version of each key first.
+    pub fn reverseKeys(self: *VerifiedReader) EntryKeyIterator {
+        return .{ .reader = self, .index = self.reader.entry_count, .order = .reverse };
+    }
+
+    /// One entry per (posting ID, kind), in forward key order with the
+    /// same version as a point lookup.
+    pub fn latestKeys(self: *VerifiedReader) EntryKeyIterator {
+        return .{ .reader = self, .order = .latest };
+    }
+
     /// Complete opaque payload region, excluding the hot authenticated index
     /// and footer. Generation owners may use this range to release clean mmap
     /// residency after a one-pass compaction scan without making subsequent
@@ -698,8 +776,17 @@ pub const VerifiedReader = struct {
     pub fn getNestedContainer(self: *VerifiedReader, id: PostingId, kind: EntryKind) !?[]const u8 {
         if (kind != .vector_directory and kind != .quantized_directory) return error.NotNestedPostingContainer;
         const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        return try self.nestedContainerAt(index);
+    }
+
+    pub fn nestedContainerAt(self: *VerifiedReader, index: usize) ![]const u8 {
         const entry = try self.reader.indexEntry(index);
-        return try entry.rawValue(self.reader.data);
+        if (entry.kind != .vector_directory and entry.kind != .quantized_directory) return error.NotNestedPostingContainer;
+        return entry.rawValue(self.reader.data);
+    }
+
+    pub fn valueAt(self: *VerifiedReader, index: usize) ![]const u8 {
+        return self.verifiedValue(index, try self.reader.indexEntry(index));
     }
 
     fn getLatest(self: *VerifiedReader, posting_id: PostingId, kind: EntryKind) !?SequencedValue {
@@ -715,7 +802,9 @@ pub const VerifiedReader = struct {
             corrupt => return error.PostingSegmentChecksumMismatch,
             else => {},
         }
-        if (Crc32.hash(bytes) != entry.checksum) {
+        var crc = Crc32.init();
+        updateSegmentChecksum(&crc, bytes, self.reader.mapped_checksums);
+        if (crc.final() != entry.checksum) {
             self.verification[index].store(corrupt, .release);
             return error.PostingSegmentChecksumMismatch;
         }
@@ -750,20 +839,41 @@ pub const VerifiedEntryIterator = struct {
 };
 
 pub const EntryKeyView = struct {
+    index: usize,
     id: PostingId,
     kind: EntryKind,
     sequence: u64,
+    payload_len: usize,
 };
 
 pub const EntryKeyIterator = struct {
     reader: *VerifiedReader,
     index: usize = 0,
+    order: enum { forward, reverse, latest } = .forward,
 
     pub fn next(self: *EntryKeyIterator) !?EntryKeyView {
-        if (self.index >= self.reader.reader.entry_count) return null;
-        const entry = try self.reader.reader.indexEntry(self.index);
-        self.index += 1;
-        return .{ .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence };
+        const reader = self.reader.reader;
+        if (self.order == .reverse) {
+            if (self.index == 0) return null;
+            self.index -= 1;
+        } else {
+            if (self.index >= reader.entry_count) return null;
+            if (self.order == .latest) {
+                // Adjacent versions share the encoded posting ID and kind.
+                const prefix_len = @sizeOf(PostingId) + 1;
+                var pos = reader.index_offset + self.index * index_entry_size;
+                while (self.index + 1 < reader.entry_count) {
+                    const next_pos = pos + index_entry_size;
+                    if (!std.mem.eql(u8, reader.data[pos..][0..prefix_len], reader.data[next_pos..][0..prefix_len])) break;
+                    self.index += 1;
+                    pos = next_pos;
+                }
+            }
+        }
+        const index = self.index;
+        const entry = try reader.indexEntry(index);
+        if (self.order != .reverse) self.index += 1;
+        return .{ .index = index, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
     }
 };
 
@@ -910,6 +1020,15 @@ pub fn testStoresPointAndOrderedDeltaValues() !void {
     try std.testing.expectEqualSlices(u8, posting_state, (try reader.getPostingState(7)).?);
     try std.testing.expect(try reader.getBase(8) == null);
 
+    var verified = try VerifiedReader.initFromReader(alloc, reader);
+    defer verified.deinit();
+    var keys = verified.reverseKeys();
+    for ([_]u64{ 12, 0, 0, 5, 4, 12, 10 }) |sequence| {
+        const key = (try keys.next()).?;
+        try std.testing.expectEqual(sequence, key.sequence);
+    }
+    try std.testing.expect((try keys.next()) == null);
+
     var iter = reader.deltas(7);
     const first = (try iter.next()).?;
     try std.testing.expectEqual(@as(u64, 4), first.sequence);
@@ -1012,9 +1131,11 @@ pub fn testVerifiedReaderMemoizesPayloadStatus() !void {
     defer corrupt_reader.deinit();
     var keys = corrupt_reader.keys();
     try std.testing.expectEqual(EntryKeyView{
+        .index = 0,
         .id = 1,
         .kind = .base,
         .sequence = 0,
+        .payload_len = "payload".len,
     }, (try keys.next()).?);
     try std.testing.expect((try keys.next()) == null);
     const corrupt_index = (try corrupt_reader.reader.latestIndex(1, .base)).?;
@@ -1120,4 +1241,47 @@ test "posting segment streaming writer is byte-compatible and admission-safe" {
     try std.testing.expectEqual(expected.len, finish.bytes);
     try std.testing.expectEqualSlices(u8, expected, sink.out.items);
     try std.testing.expectEqual(try admissionChecksum(expected), finish.admission_checksum);
+}
+
+test "immutable metadata overlays preserve deletion, resurrection and newer pinned values" {
+    const alloc = std.testing.allocator;
+    var first = Writer.init(alloc);
+    defer first.deinit();
+    try first.appendValueBorrowedAt(1, .vector_metadata, 1, "old");
+    try first.appendValueBorrowedAt(2, .vector_metadata_tombstone, 1, "");
+    var second = Writer.init(alloc);
+    defer second.deinit();
+    try second.appendValueBorrowedAt(1, .vector_metadata_tombstone, 2, "");
+    try second.appendValueBorrowedAt(2, .vector_metadata, 2, "new");
+    const older = try first.build();
+    defer alloc.free(older);
+    const newer = try second.build();
+    defer alloc.free(newer);
+    var readers: [2]VerifiedReader = undefined;
+    readers[0] = try VerifiedReader.init(alloc, older);
+    defer readers[0].deinit();
+    readers[1] = try VerifiedReader.init(alloc, newer);
+    defer readers[1].deinit();
+    const ids = [_]u64{ 1, 2, 2, 3, 4, 5 };
+    var values = [_]?[]const u8{ null, null, "wal", null, null, null };
+    var resolved = [_]bool{ false, false, true, false, true, false };
+    const original_values = values;
+    const original_resolved = resolved;
+    try resolveMetadataDeltas(&readers, &ids, &values, &resolved);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, true, false, true, false }, &resolved);
+    try std.testing.expect(values[0] == null and values[3] == null and values[4] == null);
+    try std.testing.expectEqualStrings("new", values[1].?);
+    try std.testing.expectEqualStrings("wal", values[2].?);
+    const Filter = struct {
+        pub fn mayContain(_: @This(), _: usize, id: u64) bool {
+            return id != 5; // Also reports a possible hit for missing ID 3.
+        }
+    };
+    var filtered_values = original_values;
+    var filtered_resolved = original_resolved;
+    try resolveMetadataDeltasFiltered(&readers, &ids, &filtered_values, &filtered_resolved, &ids, Filter{});
+    try std.testing.expectEqualSlices(bool, &resolved, &filtered_resolved);
+    for (values, filtered_values) |expected, actual| {
+        if (expected) |value| try std.testing.expectEqualStrings(value, actual.?) else try std.testing.expect(actual == null);
+    }
 }

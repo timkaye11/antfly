@@ -134,7 +134,7 @@ pub fn ImplementationFor(comptime D: type) type {
                 alloc: Allocator,
                 db: anytype,
                 doc_key: []const u8,
-                artifact_delete_keys: *std.ArrayListUnmanaged([]const u8),
+                artifact_delete_keys: anytype,
             ) !void {
                 for (self.groups.items) |group| {
                     const prefix = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "chunk", group.artifact_name);
@@ -249,10 +249,18 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const ensureDurableReplicationStartupBarrier = commit.ensureDurableReplicationStartupBarrier;
         pub const failIfIdentityOrdinalExhaustedForNewUpserts = commit.failIfIdentityOrdinalExhaustedForNewUpserts;
         pub const finalizePendingRowPolicyReceiptLocked = commit.finalizePendingRowPolicyReceiptLocked;
+        pub const finalizePendingRowPolicySchemaPairLocked = commit.finalizePendingRowPolicySchemaPairLocked;
         pub const flushDurableReplicationOutboxes = commit.flushDurableReplicationOutboxes;
         pub const flushDurableReplicationOutboxesLocked = commit.flushDurableReplicationOutboxesLocked;
         pub const flushTransactionReplicationOutbox = commit.flushTransactionReplicationOutbox;
         pub const generatedPrecomputeModeForSyncLevel = preparation.generatedPrecomputeModeForSyncLevel;
+        pub const capturePreparedEnrichments = preparation.capturePreparedEnrichments;
+        pub const captureSeedPreparation = preparation.captureSeedPreparation;
+        pub const validatePreparedEnrichments = preparation.validatePreparedEnrichments;
+        pub const restorePreparedEnrichments = preparation.restorePreparedEnrichments;
+        pub const restorePreparedEnrichmentsForRows = preparation.restorePreparedEnrichmentsForRows;
+        pub const restoreSeedPreparation = preparation.restoreSeedPreparation;
+        pub const generatedPrecomputeMode = preparation.generatedPrecomputeMode;
         pub const graphMutationIdentityEql = materialization.graphMutationIdentityEql;
         pub const hasConfiguredResolvers = materialization.hasConfiguredResolvers;
         pub const hasCoordinatedConstraints = commit.hasCoordinatedConstraints;
@@ -275,11 +283,16 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const notifyResolverReplayRuntimesForced = commit.notifyResolverReplayRuntimesForced;
         pub const pendingRowPolicyReceipt = commit.pendingRowPolicyReceipt;
         pub const preflightReplicationBatchSyncCommit = commit.preflightReplicationBatchSyncCommit;
+        pub const prepareLocalIntegrityDecision = commit.prepareLocalIntegrityDecision;
         pub const prepareMergeArtifactEffects = preparation.prepareMergeArtifactEffects;
         pub const projectedBatchLsmAdmissionBytes = preparation.projectedBatchLsmAdmissionBytes;
         pub const rememberBulkIngestAllNewIdentityUpserts = commit.rememberBulkIngestAllNewIdentityUpserts;
         pub const replicationMutationBarrier = commit.replicationMutationBarrier;
+        pub const resolveClosedLegacyTerminalInternal = commit.resolveClosedLegacyTerminalInternal;
+        pub const sealPreparedTransactionDagSource = commit.sealPreparedTransactionDagSource;
+        pub const resolveExternalTransactionIntents = commit.resolveExternalTransactionIntents;
         pub const resolveTransactionIntentsInternal = commit.resolveTransactionIntentsInternal;
+        pub const resolveTransactionIntentsInternalScoped = commit.resolveTransactionIntentsInternalScoped;
         pub const resolveTransactionIntentsPrepared = commit.resolveTransactionIntentsPrepared;
         pub const restoreStagingStatus = commit.restoreStagingStatus;
         pub const shouldApplySplitReplicationLocked = commit.shouldApplySplitReplicationLocked;
@@ -303,7 +316,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const addPrecomputeAssetProducerBytes = materialization.addPrecomputeAssetProducerBytes;
         pub const appendArtifactRepairSummaryDirtyForStore = materialization.appendArtifactRepairSummaryDirtyForStore;
         pub const appendArtifactRepairSummaryRebuildInvalidationForStore = materialization.appendArtifactRepairSummaryRebuildInvalidationForStore;
-        pub const appendArtifactSourceRevisionWritesFromReplay = materialization.appendArtifactSourceRevisionWritesFromReplay;
+        pub const appendSourceRevisionWritesForEffects = materialization.appendSourceRevisionWritesForEffects;
         pub const appendAssetArtifactSourceIndexDelete = materialization.appendAssetArtifactSourceIndexDelete;
         pub const appendAssetArtifactSourceIndexMutations = materialization.appendAssetArtifactSourceIndexMutations;
         pub const appendAssetArtifactSourceIndexWrite = materialization.appendAssetArtifactSourceIndexWrite;
@@ -359,8 +372,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const appendPrecomputedCoverageOutcomeMutations = materialization.appendPrecomputedCoverageOutcomeMutations;
         pub const appendPrecomputedEmbeddingCoverageOutcomes = materialization.appendPrecomputedEmbeddingCoverageOutcomes;
         pub const appendPreparedGraphEdgeArtifactWrite = materialization.appendPreparedGraphEdgeArtifactWrite;
-        pub const appendRelationItemsFromPath = materialization.appendRelationItemsFromPath;
-        pub const appendRelationValueItems = materialization.appendRelationValueItems;
         pub const appendReplicationBatchMutationCommitLockedContext = commit.appendReplicationBatchMutationCommitLockedContext;
         pub const appendReplicationEncodedBatchMutationCommitLockedContext = commit.appendReplicationEncodedBatchMutationCommitLockedContext;
         pub const appendReplicationEncodedBatchMutationCommitLockedContextStrict = commit.appendReplicationEncodedBatchMutationCommitLockedContextStrict;
@@ -386,6 +397,16 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const applyDerivedBatchTargetsProfiled = materialization.applyDerivedBatchTargetsProfiled;
         pub const applyDerivedBatchToIndexContext = materialization.applyDerivedBatchToIndexContext;
         pub const applyDerivedBatchToIndexContextProfiled = materialization.applyDerivedBatchToIndexContextProfiled;
+        pub const InlineTextPublication = materialization.InlineTextPublication;
+        pub const prepareInlineTextPublication = materialization.prepareInlineTextPublication;
+        pub const InlineGraphPublication = materialization.InlineGraphPublication;
+        pub const prepareInlineGraphPublication = materialization.prepareInlineGraphPublication;
+        pub const InlineSparsePublication = materialization.InlineSparsePublication;
+        pub const prepareInlineSparsePublication = materialization.prepareInlineSparsePublication;
+        pub const InlineDensePublication = materialization.InlineDensePublication;
+        pub const prepareInlineDensePublication = materialization.prepareInlineDensePublication;
+        pub const InlineAlgebraicPublication = materialization.InlineAlgebraicPublication;
+        pub const prepareInlineAlgebraicPublication = materialization.prepareInlineAlgebraicPublication;
         pub const applyGraphArtifactMutationPages = materialization.applyGraphArtifactMutationPages;
         pub const applyGraphDocClearsForIndex = materialization.applyGraphDocClearsForIndex;
         pub const applyPrecomputeAssetProducerOutput = materialization.applyPrecomputeAssetProducerOutput;
@@ -429,6 +450,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const clearGeneratedSparseMemoJobs = preparation.clearGeneratedSparseMemoJobs;
         pub const clearGraphArtifactStatePaged = materialization.clearGraphArtifactStatePaged;
         pub const clearPrecomputeAssetProducerBatchItems = materialization.clearPrecomputeAssetProducerBatchItems;
+        pub const applyAssetPublicationMetadataContext = materialization.applyAssetPublicationMetadataContext;
         pub const clearPublishedAssetArtifactRepairIssuesContext = materialization.clearPublishedAssetArtifactRepairIssuesContext;
         pub const clearPublishedEmbeddingArtifactRepairIssueContext = materialization.clearPublishedEmbeddingArtifactRepairIssueContext;
         pub const clearPublishedEmbeddingArtifactRepairIssuesContext = materialization.clearPublishedEmbeddingArtifactRepairIssuesContext;
@@ -440,7 +462,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const collectGraphDeletes = materialization.collectGraphDeletes;
         pub const collectGraphMutationsForArtifacts = materialization.collectGraphMutationsForArtifacts;
         pub const collectGraphWrites = materialization.collectGraphWrites;
-        pub const collectManagedIndexCandidates = materialization.collectManagedIndexCandidates;
         pub const collectManagedSyncTargetsForRecord = materialization.collectManagedSyncTargetsForRecord;
         pub const collectManagedSyncTargetsForRecordWithBatch = materialization.collectManagedSyncTargetsForRecordWithBatch;
         pub const collectManagedSyncTargetsWithGeneratedSource = materialization.collectManagedSyncTargetsWithGeneratedSource;
@@ -454,6 +475,15 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const computeDenseMaterializedChunkRequestImpl = materialization.computeDenseMaterializedChunkRequestImpl;
         pub const computeDenseRequestDerived = materialization.computeDenseRequestDerived;
         pub const computeDenseRequestImpl = materialization.computeDenseRequestImpl;
+        pub const computeSeededAssetRequestDerived = materialization.computeSeededAssetRequestDerived;
+        pub const computeSeededDenseRequestDerived = materialization.computeSeededDenseRequestDerived;
+        pub const computeSeededDenseChunkRequestDerived = materialization.computeSeededDenseChunkRequestDerived;
+        pub const installSeededChunks = materialization.installSeededChunks;
+        pub const recordStagedSeededChunkVectors = materialization.recordStagedSeededChunkVectors;
+        pub const installGeneratedChunks = materialization.installGeneratedChunks;
+        pub const ExtractionSeed = materialization.ExtractionSeed;
+        pub const computeSeededSparseRequestDerived = materialization.computeSeededSparseRequestDerived;
+        pub const computeSeededSparseChunkRequestDerived = materialization.computeSeededSparseChunkRequestDerived;
         pub const computeDocumentExtractionAssetRequestDerived = materialization.computeDocumentExtractionAssetRequestDerived;
         pub const computeSparseMaterializedChunkRequest = materialization.computeSparseMaterializedChunkRequest;
         pub const computeSparseRequestDerived = materialization.computeSparseRequestDerived;
@@ -485,7 +515,6 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const derivedCoverageOutcomeCounterValueForStore = materialization.derivedCoverageOutcomeCounterValueForStore;
         pub const directGraphNeighborContextHintsAlloc = materialization.directGraphNeighborContextHintsAlloc;
         pub const documentExtractionFailureManifestPayloadAlloc = materialization.documentExtractionFailureManifestPayloadAlloc;
-        pub const documentExtractionFingerprintAlloc = materialization.documentExtractionFingerprintAlloc;
         pub const documentExtractionKeyIndex = materialization.documentExtractionKeyIndex;
         pub const documentExtractionManifestGeneration = materialization.documentExtractionManifestGeneration;
         pub const documentExtractionManifestHasLastError = materialization.documentExtractionManifestHasLastError;
@@ -602,7 +631,9 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const loadSourceExtractionForResolution = materialization.loadSourceExtractionForResolution;
         pub const lockApply = commit.lockApply;
         pub const lockAtomicWithBackoff = commit.lockAtomicWithBackoff;
+        pub const lockAtomicWithBackoffIo = commit.lockAtomicWithBackoffIo;
         pub const lockAtomicWithBackoffProfiled = commit.lockAtomicWithBackoffProfiled;
+        pub const lockAtomicWithBackoffProfiledIo = commit.lockAtomicWithBackoffProfiledIo;
         pub const logSparseWriteProfileDelta = materialization.logSparseWriteProfileDelta;
         pub const makeChunkCacheKey = materialization.makeChunkCacheKey;
         pub const makeTimestampKey = preparation.makeTimestampKey;
@@ -615,6 +646,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const managedIndexRecordApplicability = materialization.managedIndexRecordApplicability;
         pub const managedIndexRecordServingSetEffect = materialization.managedIndexRecordServingSetEffect;
         pub const materializeGraphArtifactValuePaged = materialization.materializeGraphArtifactValuePaged;
+        pub const graphSourceHasLiveGroupUnit = materialization.graphSourceHasLiveGroupUnit;
         pub const materializeGraphSourceArtifactsForIndex = materialization.materializeGraphSourceArtifactsForIndex;
         pub const materializeMentionEdgesForResolutionKey = materialization.materializeMentionEdgesForResolutionKey;
         pub const mentionArtifactStateNameAlloc = materialization.mentionArtifactStateNameAlloc;
@@ -657,6 +689,7 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const reconcileSingleGraphStateContenders = materialization.reconcileSingleGraphStateContenders;
         pub const recordArtifactRepairIssueContext = materialization.recordArtifactRepairIssueContext;
         pub const recordArtifactRepairIssueContextDetailed = materialization.recordArtifactRepairIssueContextDetailed;
+        pub const recordArtifactRepairIssueContextDetailedGuarded = materialization.recordArtifactRepairIssueContextDetailedGuarded;
         pub const recordArtifactRepairIssueContextForIndexSource = materialization.recordArtifactRepairIssueContextForIndexSource;
         pub const recordArtifactRepairIssueForRefContext = materialization.recordArtifactRepairIssueForRefContext;
         pub const recordEmbeddingArtifactRepairIssueContext = materialization.recordEmbeddingArtifactRepairIssueContext;
@@ -755,6 +788,7 @@ pub fn ImplementationFor(comptime D: type) type {
         // actual owner. The synchronous worker never copies owned descriptors.
         pub const PreparedBatchOwner = struct {
             const NativeBoundary = @import("../named_callback.zig").Boundary(struct { get_fn: @FieldType(PreparedBatchOwner, "get_fn"), wait_fn: @FieldType(PreparedBatchOwner, "wait_fn"), resolved_wait_fn: @FieldType(PreparedBatchOwner, "resolved_wait_fn") });
+            preparation_context: ?@import("antfly_inference_execution_context").RequestContext = null,
             callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
             recovery: bool,
             context: *anyopaque,
@@ -823,6 +857,7 @@ pub fn ImplementationFor(comptime D: type) type {
             pub const ensureDurableReplicationStartupBarrier = Implementation.ensureDurableReplicationStartupBarrier;
             pub const failIfIdentityOrdinalExhaustedForNewUpserts = Implementation.failIfIdentityOrdinalExhaustedForNewUpserts;
             pub const finalizePendingRowPolicyReceiptLocked = Implementation.finalizePendingRowPolicyReceiptLocked;
+            pub const finalizePendingRowPolicySchemaPairLocked = Implementation.finalizePendingRowPolicySchemaPairLocked;
             pub const flushDurableReplicationOutboxes = Implementation.flushDurableReplicationOutboxes;
             pub const flushDurableReplicationOutboxesLocked = Implementation.flushDurableReplicationOutboxesLocked;
             pub const flushTransactionReplicationOutbox = Implementation.flushTransactionReplicationOutbox;
@@ -840,7 +875,9 @@ pub fn ImplementationFor(comptime D: type) type {
             pub const prepareMergeArtifactEffects = Implementation.prepareMergeArtifactEffects;
             pub const rememberBulkIngestAllNewIdentityUpserts = Implementation.rememberBulkIngestAllNewIdentityUpserts;
             pub const replicationMutationBarrier = Implementation.replicationMutationBarrier;
+            pub const resolveClosedLegacyTerminalInternal = Implementation.resolveClosedLegacyTerminalInternal;
             pub const resolveTransactionIntentsInternal = Implementation.resolveTransactionIntentsInternal;
+            pub const resolveTransactionIntentsInternalScoped = Implementation.resolveTransactionIntentsInternalScoped;
             pub const resolveTransactionIntentsPrepared = Implementation.resolveTransactionIntentsPrepared;
             pub const restoreStagingStatus = Implementation.restoreStagingStatus;
             pub const shouldApplySplitReplicationLocked = Implementation.shouldApplySplitReplicationLocked;
@@ -879,6 +916,7 @@ pub fn ImplementationFor(comptime D: type) type {
                 };
                 var view: PreparedBatchOwner = undefined;
                 inline for (@typeInfo(Execution).@"struct".field_names) |field| @field(view, field) = &@field(receiver, field);
+                view.preparation_context = null;
                 view.callback_dispatch = NativeBoundary.local_dispatch;
                 view.recovery = Receiver == *Execution;
                 view.context = @ptrCast(receiver);
@@ -980,6 +1018,7 @@ pub fn ImplementationFor(comptime D: type) type {
             pub const ensureDurableReplicationStartupBarrier = Implementation.ensureDurableReplicationStartupBarrier;
             pub const failIfIdentityOrdinalExhaustedForNewUpserts = Implementation.failIfIdentityOrdinalExhaustedForNewUpserts;
             pub const finalizePendingRowPolicyReceiptLocked = Implementation.finalizePendingRowPolicyReceiptLocked;
+            pub const finalizePendingRowPolicySchemaPairLocked = Implementation.finalizePendingRowPolicySchemaPairLocked;
             pub const flushDurableReplicationOutboxes = Implementation.flushDurableReplicationOutboxes;
             pub const flushDurableReplicationOutboxesLocked = Implementation.flushDurableReplicationOutboxesLocked;
             pub const flushTransactionReplicationOutbox = Implementation.flushTransactionReplicationOutbox;
@@ -997,7 +1036,9 @@ pub fn ImplementationFor(comptime D: type) type {
             pub const prepareMergeArtifactEffects = Implementation.prepareMergeArtifactEffects;
             pub const rememberBulkIngestAllNewIdentityUpserts = Implementation.rememberBulkIngestAllNewIdentityUpserts;
             pub const replicationMutationBarrier = Implementation.replicationMutationBarrier;
+            pub const resolveClosedLegacyTerminalInternal = Implementation.resolveClosedLegacyTerminalInternal;
             pub const resolveTransactionIntentsInternal = Implementation.resolveTransactionIntentsInternal;
+            pub const resolveTransactionIntentsInternalScoped = Implementation.resolveTransactionIntentsInternalScoped;
             pub const resolveTransactionIntentsPrepared = Implementation.resolveTransactionIntentsPrepared;
             pub const restoreStagingStatus = Implementation.restoreStagingStatus;
             pub const shouldApplySplitReplicationLocked = Implementation.shouldApplySplitReplicationLocked;
@@ -1014,7 +1055,7 @@ pub fn ImplementationFor(comptime D: type) type {
             pub fn scheduleDurableReplicationOutboxRecovery(_: *@This()) void {}
 
             pub fn resolveTransaction(self: *@This(), txn_id: transactions_mod.TxnId, status: transactions_mod.TxnStatus, commit_version: u64) !void {
-                try self.resolveTransactionIntentsInternal(txn_id, status, commit_version, .propose, .none, null, null);
+                try self.resolveTransactionIntentsInternal(txn_id, status, commit_version, .propose, .none, null, null, null, null);
             }
 
             pub fn waitForResolvedTransactionSyncWithCancellation(self: *@This(), sync_level: types.SyncLevel, _: u64, _: types.CancellationToken) !void {

@@ -24,27 +24,38 @@ const DATA_OFFSET = 64;
 const pattern = Uint8Array.from({ length: 96 }, (_, i) => (i * 17 + 3) % 256);
 const workerSource = readFileSync(new URL('./inference-worker.js', import.meta.url), 'utf8');
 
-function workerBridge(payloadBytes = 22) {
+function workerBridge(payloadBytes = 22, responder) {
   const shared = new SharedArrayBuffer(DATA_OFFSET + payloadBytes);
   const control = new Int32Array(shared, 0, 16);
   const memory = { buffer: new ArrayBuffer(160) };
   new Uint8Array(memory.buffer).fill(0xee);
-  const state = { messages: [], waits: 0, failOffset: null, uploaded: new Uint8Array(128) };
+  const state = { messages: [], posted: [], order: [], waits: 0, failOffset: null, uploaded: new Uint8Array(128) };
   const context = {
-    TextEncoder, TextDecoder,
+    TextEncoder, TextDecoder, performance,
     shared, memory,
     self: {
       postMessage(msg) {
+        // Creates and uploads are queued and posted in batches, in order.
+        state.order.push(msg.type === 'gpu-batch' ? msg.msgs.map(m => m.cmd).join() : msg.cmd);
+        if (msg.type === 'gpu-batch') {
+          for (const queued of msg.msgs) {
+            assert.equal(queued.type, 'gpu');
+            state.posted.push({ ...queued });
+            if (queued.cmd === 'write_buffer') state.uploaded.set(queued.data, queued.offsetBytes);
+          }
+          return;
+        }
         assert.equal(msg.type, 'gpu-sync');
         assert.equal(Atomics.load(control, 0), 0);
         state.messages.push({ ...msg });
+        if (responder) return responder.post(control, msg);
         let result = 0;
         if (msg.cmd === 'download') {
           if (msg.offsetBytes === state.failOffset) result = -1;
           else new Uint8Array(shared, DATA_OFFSET, msg.size).set(pattern.subarray(msg.offsetBytes, msg.offsetBytes + msg.size));
         } else {
-          assert.equal(msg.cmd, 'write_buffer_at_offset');
-          state.uploaded.set(new Uint8Array(shared, DATA_OFFSET, msg.sizeBytes), msg.offsetBytes);
+          assert.equal(msg.cmd, 'is_available');
+          result = 1;
         }
         Atomics.store(control, 1, result);
         Atomics.store(control, 0, 1);
@@ -52,7 +63,9 @@ function workerBridge(payloadBytes = 22) {
     },
     Atomics: {
       store: Atomics.store,
+      load: Atomics.load,
       wait(view, index) {
+        if (responder) return responder.wait(view);
         assert.equal(Atomics.load(view, index), 1, 'a chunk must be acknowledged before its bytes are consumed');
         state.waits += 1;
         return 'not-equal';
@@ -69,7 +82,46 @@ function workerBridge(payloadBytes = 22) {
   return { ...state, state, imports: context.imports, shared, control, bytes: new Uint8Array(memory.buffer) };
 }
 
-test('worker GPU transfers chunk by aligned actual SAB capacity and retain exact offsets', () => {
+test('a late notification cannot return the previous sync result', () => {
+  let waits = 0;
+  const { imports } = workerBridge(0, {
+    post() {},
+    wait(control) {
+      if (++waits === 2) return 'ok'; // Previous notify, new reply not ready.
+      assert.ok(waits <= 3);
+      Atomics.store(control, 1, waits === 1 ? 41 : 42);
+      Atomics.store(control, 0, 1);
+      return waits === 1 ? 'not-equal' : 'ok';
+    },
+  });
+  assert.equal(imports.gpu_is_available(), 41);
+  assert.equal(imports.gpu_is_available(), 42);
+});
+
+test('a sync command with no reply still times out fatally', () => {
+  const { imports } = workerBridge(0, { post() {}, wait: () => 'timed-out' });
+  assert.throws(() => imports.gpu_is_available(), e => e.fatal && /timed out/.test(e.message));
+});
+
+test('buffer ids come from the worker without waiting', () => {
+  const fixture = workerBridge(0, { post() { throw new Error('create must not wait'); }, wait() { throw new Error('create must not wait'); } });
+  const first = fixture.imports.gpu_create_buffer(256);
+  assert.equal(fixture.imports.gpu_create_buffer(128), first + 1);
+  // Queued until a flush, a synchronous command or a full queue.
+  assert.equal(fixture.state.posted.length, 0);
+  fixture.imports.gpu_flush();
+  assert.deepEqual(fixture.state.posted.map(m => [m.cmd, m.id - first, m.size]), [['create_buffer_id', 0, 256], ['create_buffer_id', 1, 128]]);
+});
+
+test('queued commands are posted before a synchronous command', () => {
+  const fixture = workerBridge();
+  const id = fixture.imports.gpu_create_buffer(8);
+  fixture.imports.gpu_free_buffer(id);
+  fixture.imports.gpu_download(7, 0, 4);
+  assert.deepEqual(fixture.state.order, ['create_buffer_id,free_buffer', 'download']);
+});
+
+test('worker GPU downloads chunk by aligned actual SAB capacity; uploads post copies at exact offsets', () => {
   const fixture = workerBridge(); // 22 usable bytes => 20-byte aligned chunks.
   fixture.imports.gpu_download(7, 12n, 68);
   assert.deepEqual(fixture.state.messages.map(m => [m.offsetBytes, m.size]), [[0, 20], [20, 20], [40, 20], [60, 8]]);
@@ -80,8 +132,13 @@ test('worker GPU transfers chunk by aligned actual SAB capacity and retain exact
 
   fixture.state.messages.length = 0;
   fixture.imports.gpu_write_buffer_at_offset(7, 4, 12n, 68);
-  assert.deepEqual(fixture.state.messages.map(m => [m.offsetBytes, m.sizeBytes]), [[4, 20], [24, 20], [44, 20], [64, 8]]);
-  assert.deepEqual(fixture.state.uploaded.subarray(4, 72), pattern.subarray(0, 68));
+  fixture.imports.gpu_upload(8, 12n, 68);
+  fixture.imports.gpu_flush();
+  // Uploads never use the shared region or wait.
+  assert.equal(fixture.state.messages.length, 0);
+  assert.equal(fixture.state.waits, 4);
+  assert.deepEqual(fixture.state.posted.map(m => [m.cmd, m.id, m.offsetBytes, m.data.length]), [['write_buffer', 7, 4, 68], ['write_buffer', 8, 0, 68]]);
+  assert.deepEqual(fixture.state.uploaded.subarray(0, 68), pattern.subarray(0, 68));
 });
 
 test('worker GPU readback rejects a failed chunk without copying stale data and can retry', () => {
@@ -101,15 +158,18 @@ test('worker GPU transfers reject invalid geometry before blocking and skip empt
     const fixture = workerBridge(payload);
     fixture.imports.gpu_download(7, 0, 0);
     fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 0);
+    fixture.imports.gpu_upload(7, 0, 0);
     assert.throws(() => fixture.imports.gpu_download(7, 0, 4), /no aligned data capacity/);
-    assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 4), /no aligned data capacity/);
     assert.equal(fixture.state.messages.length, 0);
+    assert.equal(fixture.state.posted.length, 0);
   }
   const fixture = workerBridge();
   assert.throws(() => fixture.imports.gpu_download(7, 0, 6), /multiple of four/);
   assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 2, 0, 8), /multiple of four/);
   assert.throws(() => fixture.imports.gpu_write_buffer_at_offset(7, 0, 0, 6), /multiple of four/);
+  assert.throws(() => fixture.imports.gpu_upload(7, 0, 6), /multiple of four/);
   assert.equal(fixture.state.messages.length, 0);
+  assert.equal(fixture.state.posted.length, 0);
 });
 
 // Small host-side GPU double: mapped staging bytes are distinct from the SAB,
@@ -126,7 +186,10 @@ function hostBridge() {
       if (state.failure === 'allocation') throw new Error('allocation failure');
       const staging = {
         size, bytes: new Uint8Array(size), unmapped: 0, destroyed: 0,
-        async mapAsync() { if (state.failure === 'map') throw new Error('map failure'); },
+        async mapAsync() {
+          if (state.failure === 'map') throw new Error('map failure');
+          if (state.wait) await state.wait;
+        },
         getMappedRange() {
           if (state.failure === 'read') throw new Error('read failure');
           return this.bytes.buffer;
@@ -152,10 +215,9 @@ function hostBridge() {
       };
     },
     queue: {
-      submit(commands) { for (const command of commands) command(); },
-      async onSubmittedWorkDone() {
+      submit(commands) {
         if (state.failure === 'queue') throw new Error('queue failure');
-        if (state.wait) await state.wait;
+        for (const command of commands) command();
       },
     },
   };

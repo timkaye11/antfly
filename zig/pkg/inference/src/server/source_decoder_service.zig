@@ -134,7 +134,7 @@ pub fn preflight(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected:
     var prepared = try prepareRequest(a, io, manager, selected, system, user, max_new_tokens, request_limits, selected.bind(control), .plain);
     defer prepared.deinit();
     const plan = try decode.ResourcePlan.createPlain(prepared.config, .cuda, prepared.text.input_ids.len, prepared.text.rendered.len, max_new_tokens, plainBounded());
-    const amounts = try memory.AdmissionAmounts.fromEstimate(plan.decoder).merge(.fromEstimate(plan.host));
+    const amounts = try plan.admissionAmounts();
     _ = try common.requestBudgetLimits(limits, amounts);
     try control.check();
 }
@@ -175,7 +175,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, selected: 
     if (options.prepared_text) |callback| try callback(options.context, text);
     const caps = modeLimits(options.mode);
     const plan = try decode.ResourcePlan.createPlainWithMode(config, .cuda, text.input_ids.len, text.rendered.len, max_new_tokens, caps, options.mode);
-    const request_amounts = try memory.AdmissionAmounts.fromEstimate(plan.decoder).merge(.fromEstimate(plan.host));
+    const request_amounts = try plan.admissionAmounts();
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
     defer request_lease.release();
     var budget = memory.RunBudget.init(try common.requestBudgetLimits(limits, request_amounts));

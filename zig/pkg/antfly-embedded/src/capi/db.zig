@@ -17,8 +17,11 @@
 comptime {
     _ = @import("sql_describe.zig");
     _ = @import("cypher.zig");
+    _ = @import("context_dependencies.zig");
 }
 const handles = @import("handles.zig");
+const inference_config = @import("../common/config.zig");
+const write_stage_profile = @import("../storage/write_stage_profile.zig");
 pub const testMaintenanceCaptureAdmission = @import("lite_connection.zig").testMaintenanceCaptureAdmission;
 pub const testPathReplacementAdmission = @import("lite_connection.zig").testPathReplacementAdmission;
 pub const std = handles.std;
@@ -233,6 +236,7 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
         &collected,
     );
     if (collected.items.len == 0) return;
+    for (collected.items) |*cfg| try @import("context_dependencies.zig").resolveStored(handle, alloc, cfg);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, collected.items);
     for (collected.items) |cfg| {
         // Record the touch before mutating, so a mid-loop failure still rolls
@@ -240,6 +244,11 @@ pub fn registerLiteIndexEnrichments(handle: *Handle, config_json: []const u8, ro
         try rollback.willTouchEnrichment(cfg.kind, cfg.name);
         _ = try handle.database().*.upsertEnrichment(cfg);
     }
+    for (collected.items) |cfg| if (cfg.context_sources_json.len != 0) {
+        try @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle));
+        try @import("context_dependencies.zig").sync(handle);
+        break;
+    };
 }
 
 /// Undo buffer for the catalog mutations an embedded AddIndex performs
@@ -424,7 +433,7 @@ pub fn litePhysicalIndexConfigJson(
     kind: db_mod.types.IndexKind,
     name: []const u8,
     config_json: []const u8,
-    provider: ?managed_embedder.AntflyProvider,
+    options: managed_embedder.InitOptions,
 ) ![]u8 {
     if (kind != .dense_vector and kind != .sparse_vector) return try alloc.dupe(u8, config_json);
     const bridged = try liteManagedEmbeddingIndexConfigJson(alloc, kind, config_json);
@@ -448,11 +457,18 @@ pub fn litePhysicalIndexConfigJson(
         parsed.value.object.put(arena, "field", .{ .string = "embedding" }) catch
             return try alloc.dupe(u8, config_json);
     }
-    // `provider` must be threaded through here too: an embedder with no
+    const managed_model = if (parsed.value == .object) blk: {
+        const embedder = parsed.value.object.get("embedder") orelse break :blk false;
+        if (embedder != .object) break :blk false;
+        const model = embedder.object.get("model") orelse break :blk false;
+        break :blk model == .string and std.mem.startsWith(u8, model.string, "connections/");
+    } else false;
+    // The local provider must be threaded through here too: an embedder with no
     // `api_url` translates to a durable `"antfly:embedded"` semantic
     // producer identity, and the translator rejects that identity outright
     // when no embedded provider is attached to validate it against.
-    return managed_embedder.translateEmbeddingsIndexConfigJsonWithOptions(alloc, name, parsed.value, .{ .antfly_provider = provider }) catch {
+    return managed_embedder.translateEmbeddingsIndexConfigJsonWithOptions(alloc, name, parsed.value, options) catch |err| {
+        if (managed_model) return err;
         // A translation failure (for example dimension auto-detection
         // requiring a live round trip this call cannot make) must not turn
         // into a hard AddIndex error. Fall back to the bridged config, but
@@ -605,25 +621,66 @@ pub fn liteEnrichmentCatalogEntryJsonAlloc(alloc: Allocator, cfg: db_mod.types.E
     return try buf.toOwnedSlice(alloc);
 }
 
+pub fn inferenceConnections(handle: *Handle) ?*const inference_config.Config.ConnectionsConfig {
+    const root = handle.parent_handle orelse handle;
+    return if (root.inference_connection_config) |config| &config.connections else null;
+}
+
+fn loadInferenceConnections(handle: *Handle, raw: []const u8) !void {
+    const parsed = try std.json.parseFromSlice(std.json.Value, handle.alloc, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfig;
+    const document = try std.json.Stringify.valueAlloc(handle.alloc, .{ .connections = parsed.value }, .{});
+    defer {
+        @memset(document, 0);
+        handle.alloc.free(document);
+    }
+    const config = try handle.alloc.create(inference_config.Config);
+    errdefer handle.alloc.destroy(config);
+    config.* = try inference_config.Config.parseFromSlice(handle.alloc, document);
+    errdefer config.deinit();
+    var entries = config.connections.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.kind != .inference) return error.InvalidConfig;
+    }
+    handle.inference_connection_config = config;
+}
+
 pub fn refreshLiteManagedEmbeddingRuntime(handle: *Handle) !void {
-    return refreshLiteManagedEmbeddingRuntimeForDatabase(handle, handle.database());
+    return refreshLiteManagedEmbeddingRuntimeForDatabase(handle, handle.database(), handle.selected_table_name orelse "default", &handle.owned_query_embedder);
 }
 
 /// Reopened namespaces share the root's inference provider and replay options,
 /// but restore their own catalog's enrichment runtime before accepting writes.
-pub fn refreshLiteManagedEmbeddingRuntimeForDatabase(handle: *Handle, database: *db_mod.DB) !void {
+pub fn refreshLiteManagedEmbeddingRuntimeForDatabase(
+    handle: *Handle,
+    database: *db_mod.DB,
+    table_name: []const u8,
+    query_embedder: *@FieldType(db_mod.DB, "resolution_embedder"),
+) !void {
     const root = handle.parent_handle orelse handle;
-    if (handle.lite_profile != .native and !root.embedded_native_providers) return;
-    // A read-only/status-only handle has nothing to reconcile toward, and
-    // `db.reconfigureEnrichmentRuntime` unconditionally fails with
-    // `error.ReadOnly` on one -- before it even looks at whether there is
-    // anything to configure. Every open of an already-written native Lite
-    // database (query_readonly, status_only) would otherwise fail outright.
-    if (!liteOpenModeCanWrite(handle.open_mode)) return;
+    const connections = inferenceConnections(root);
+    if (handle.lite_profile != .native and !root.embedded_native_providers and connections == null) return;
+    if (handle.open_mode == .status_only) return;
+    if (!liteOpenModeCanWrite(handle.open_mode) and connections == null) return;
     const provider = handle.liteAntflyProvider();
     const alloc = handle.alloc;
     const merged_json = try liteMergedIndexesForDatabaseJsonAlloc(alloc, database);
     defer alloc.free(merged_json);
+
+    if (!liteOpenModeCanWrite(handle.open_mode)) {
+        const replacement = try managed_embedder.ManagedEmbedder.createDenseEmbedderWithOptions(alloc, merged_json, .{
+            .antfly_provider = provider,
+            .io = database.backend_runtime.io(),
+            .source_table = table_name,
+            .inference_connections = connections,
+            .enable_index_attribution = true,
+        });
+        database.setResolutionEmbedder(replacement);
+        if (query_embedder.*) |previous| previous.deinit(alloc);
+        query_embedder.* = replacement;
+        return;
+    }
 
     // Not `local_write.reconfigureManagedDbEnrichmentRuntime` directly: that
     // helper derives `enable_without_producers` purely from
@@ -647,9 +704,10 @@ pub fn refreshLiteManagedEmbeddingRuntimeForDatabase(handle: *Handle, database: 
         null,
         null,
         null,
-        "",
+        if (connections != null) table_name else "",
         null,
         null,
+        connections,
     );
     defer enrichments.deinit(alloc);
     var cfg = enrichments.takeConfig();
@@ -783,6 +841,15 @@ pub const HandleAccess = enum {
 /// need exclusive access to their session/cursor registries.
 pub const StorageIntent = enum { read_only, mutation };
 
+/// WS3 test-only instrumentation: called synchronously from
+/// `HandleGuard.releaseWriterLaneBeforeWait`, right after it has dropped the
+/// connection-level locks and before the caller waits on the write's
+/// durability ticket. A test can block here (its callback returns only once
+/// told to) to get a deterministic window in which to assert the locks are
+/// actually free, instead of racing real fsync timing.
+pub const WriterLaneReleaseTestHook = struct { ptr: *anyopaque, notify: *const fn (*anyopaque) void };
+pub var test_writer_lane_release_hook: if (builtin.is_test) ?WriterLaneReleaseTestHook else void = if (builtin.is_test) null else {};
+
 /// Held for the duration of one export call; see `enterHandle`.
 pub const HandleGuard = struct {
     handle: *Handle,
@@ -793,12 +860,49 @@ pub const HandleGuard = struct {
     // Cancellation after backoff can return registry pins without API locks.
     access_held: bool = true,
     connection: ?*@import("lite_connection.zig").Connection = null,
+    /// The store this mutation counts as a foreground request on, until
+    /// leave.
+    foreground_store: ?*@import("../storage/lite/docstore.zig").Store = null,
     path_lease: ?lite_backend.native.PathWriterLock = null,
     connection_gate_held: bool = false,
     entry_error: ?capi.ErrorCode = null,
     entry_sequence: u64 = 0,
     pinned_store_readonly: ?bool = null,
     suspended_query_root: ?*Handle = null,
+    /// WS3: set by `releaseWriterLaneBeforeWait` while this guard's write is
+    /// waiting on its durability ticket outside the capi locks. `leave`
+    /// reacquires both before doing its normal connection bookkeeping.
+    writer_lane_released: bool = false,
+    /// True once this guard's entry was admitted through
+    /// `lite_connection.WriterLane.checkout` instead of the ordinary
+    /// `connection.acquire()`/`PathGate` dance: `path_lease` stays null
+    /// (the lane, not this guard, owns the lease) and both
+    /// `releaseWriterLaneBeforeWait` and `leaveWithRegistry` dispatch to
+    /// `WriterLane.checkin` instead of the per-call retain/handoff logic.
+    /// Set only on a successful mutation-intent entry to a writer-mode
+    /// connection; never set on a failed or pinned/read entry.
+    lane_managed: bool = false,
+    /// lite-writer-authority.md W6: a plain read admitted without the writer
+    /// lease (`Connection.admitRead`); holds the gate and the lane's reader
+    /// slot instead.
+    read_slot: bool = false,
+    /// The root `WriterLane.checkout` pinned (`Handle.lane_pins`) for this
+    /// guard, set alongside `lane_managed`. Unpinned exactly once in
+    /// `leaveWithRegistry`, after this call's own durability wait has
+    /// resolved -- not at `releaseWriterLaneBeforeWait`/checkin time,
+    /// which runs *before* that wait, since the pin's whole purpose is to
+    /// keep this generation alive for as long as this call might still
+    /// touch it, including while its own ticket is still outstanding.
+    /// Tracked separately from `guard.handle` because that field can be
+    /// reassigned to a child table handle later in the same entry.
+    lane_pinned_root: ?*Handle = null,
+    /// The runtime a resumed write continued on, when it was not the one it
+    /// was admitted on (`resumeWriterLaneAfterIndexedWait`).
+    resumed_root: ?*Handle = null,
+    /// What the resumed write still owes, when a replacement runtime can
+    /// finish it (`resumeWriterLaneAfterIndexedWait`).
+    /// Owned (`std.heap.c_allocator`); freed when the guard leaves.
+    replacement_continuation: ?@import("../storage/db/execution_resources.zig").ReplacementContinuation = null,
     /// Busy-wait budget left for this export call. The busy timeout bounds
     /// total admission waiting across every re-entry of one call (for
     /// example after inference), not each admission separately. Null means
@@ -845,6 +949,29 @@ pub const HandleGuard = struct {
         const root = connection.current.?;
         root.query_borrows += 1;
         self.suspended_query_root = root;
+        // A lane-managed guard (see `lane_managed`) never holds `path_lease`
+        // or `connection.gate.mutex` itself -- `WriterLane.checkout` already
+        // released the gate right after establishing/refreshing the lease,
+        // keeping it parked on the lane instead, so unconditionally
+        // unlocking the gate mutex below would release a mutex this guard
+        // never locked. Give the lease up via `checkinForSuspend`, not
+        // plain `checkin`: this suspend's duration is unbounded (an inline
+        // provider call, issue1015/issue1431), unlike the bounded
+        // durability wait `checkin`'s own fairness-quantum grace period is
+        // sized for, so a foreign waiter must never be stuck behind a
+        // lease this process is not even using while suspended. Resuming
+        // (`resumeQuery`/`resumeAccess`) re-enters fresh, which correctly
+        // re-contends for the lease like a cold start. Nothing to notify
+        // here either: a lane-managed suspend always happens before this
+        // call's own commit, so there is no newly-durable write to
+        // publish yet.
+        if (self.lane_managed) {
+            const store = root.owned_lite_backend.?.native_docstore.?;
+            connection.owner.writer_lane.checkinForSuspend(connection, store);
+            self.connection_gate_held = false;
+            connection.mutex.unlock(handleLockIo());
+            return;
+        }
         // Owned memory plans can release after catalog provisioning. Publish
         // those already-committed primary changes before dropping the lease.
         if (self.path_lease != null and root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != self.entry_sequence) connection.notifyMutation();
@@ -854,9 +981,200 @@ pub const HandleGuard = struct {
             owned.close();
         }
         self.path_lease = null;
+        if (self.read_slot) {
+            connection.owner.writer_lane.endRead();
+            self.read_slot = false;
+        }
         self.connection_gate_held = false;
         connection.gate.mutex.unlock(handleLockIo());
         connection.mutex.unlock(handleLockIo());
+    }
+
+    /// WS3 in-process writer lane: release the connection-level locks (the
+    /// path gate's lease and the per-connection call-serializing mutex)
+    /// around a durability wait, instead of holding them across the fsync.
+    /// Call exactly once, after the DB apply lock has already released and
+    /// before waiting on the write's ticket; `leave` reacquires both
+    /// afterward to finish its normal bookkeeping.
+    ///
+    /// The lease itself is handed to a same-process waiter only if one is
+    /// already queued for it (`QueuedMutex.retainForWaiter`): that waiter's
+    /// own write still funnels through this process's single native-file
+    /// commit queue, so the handoff is safe regardless of whether this
+    /// call's write is durable yet. If nobody is queued, the lease is kept
+    /// open (never closed here): closing it would let a cross-process
+    /// waiter run against the file before this write's own fsync, handing
+    /// off an undurable tip. Only `leave`'s reacquire (which runs after the
+    /// ticket this guard is shielding has resolved) may close or hand off
+    /// the lease to someone else, exactly as it always has.
+    fn releaseWriterLaneForIndexedWait(self: *HandleGuard) bool {
+        if (!self.lane_managed or !self.connection_gate_held or self.writer_lane_released) return false;
+        // A foreign writer cannot join this native commit group. Finish the
+        // indexed publication before handing that writer the kernel lease.
+        if (!self.connection.?.owner.writer_lane.pinForIndexedWait()) return false;
+        self.releaseWriterLaneBeforeWait();
+        return true;
+    }
+
+    /// Return with the connection locked and the lane checked out, as at entry.
+    /// A peer may invalidate an allocator proof during checkout. Retrying this
+    /// admission is safe even after commit because it never replays the batch.
+    fn checkoutCommittedWriter(self: *HandleGuard) !*Handle {
+        const connection = self.connection.?;
+        const io = handleLockIo();
+        const clock = std.Io.Clock.awake;
+        const budget = self.admission_budget_ns;
+        const deadline = clock.now(io).nanoseconds + (budget orelse 0);
+        var active_ns: u64 = 0;
+        var backoff: i96 = std.time.ns_per_ms;
+        defer if (budget != null) {
+            self.admission_budget_ns = @max(0, deadline + active_ns - clock.now(io).nanoseconds);
+        };
+        while (true) {
+            connection.mutex.lockUncancelable(io);
+            const result = blk: {
+                if (budget != null) {
+                    connection.admission_deadline_ns = deadline + active_ns;
+                    connection.admission_active_sink = &active_ns;
+                }
+                defer if (budget != null) {
+                    connection.admission_deadline_ns = null;
+                    connection.admission_active_sink = null;
+                };
+                break :blk connection.owner.writer_lane.checkout(connection, .mutation);
+            };
+            if (result) |root| return root else |err| {
+                connection.mutex.unlock(io);
+                if (budget == null or (err != error.FileBusy and err != error.WouldBlock)) return err;
+                const remaining = deadline + active_ns - clock.now(io).nanoseconds;
+                if (remaining <= 0) return err;
+                try io.sleep(.fromNanoseconds(@min(backoff, remaining)), .awake);
+                if (clock.now(io).nanoseconds >= deadline + active_ns) return err;
+                backoff = @min(backoff * 2, 50 * std.time.ns_per_ms);
+            }
+        }
+    }
+
+    fn resumeWriterLaneAfterIndexedWait(self: *HandleGuard, allow_new_runtime: bool, continuation: ?*const @import("../storage/db/execution_resources.zig").ReplacementContinuation) !bool {
+        std.debug.assert(self.lane_managed and self.writer_lane_released);
+        const connection = self.connection.?;
+        const io = handleLockIo();
+        const root = try self.checkoutCommittedWriter();
+        errdefer connection.mutex.unlock(io);
+        const lane = &connection.owner.writer_lane;
+        // checkout acquired another pin; the original stays with this guard.
+        defer _ = root.lane_pins.fetchSub(1, .release);
+        const same_runtime = root == self.lane_pinned_root.?;
+        // A maintenance turn's forwarded writes, among others, replace the
+        // serving runtime while this write waits. Its commit is durable and
+        // every later entry refreshes past it; only work still owed to the
+        // old runtime makes that a failure.
+        if (!same_runtime and !allow_new_runtime) {
+            lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            // Kept past the commit path's frame for the export to finish the
+            // write on the replacement; without it the write reports stalled.
+            if (continuation) |owed| {
+                if (self.replacement_continuation) |*old| old.deinit(std.heap.c_allocator);
+                self.replacement_continuation = owed.clone(std.heap.c_allocator) catch null;
+            }
+            return error.EnrichmentSourceChanged;
+        }
+        self.connection_gate_held = true;
+        self.writer_lane_released = false;
+        if (!same_runtime) self.resumed_root = root;
+        return same_runtime;
+    }
+
+    /// A committed write's remaining work was owed to the runtime it was
+    /// admitted on, which was replaced while it waited
+    /// (`EnrichmentSourceChanged` from the resume). When that work is only
+    /// the derived visibility wait (`ReplacementContinuation`), the
+    /// replacement, opened after the outgoing store drained and so holding
+    /// this commit, finishes it instead of the call reporting a stall.
+    pub fn finishCommittedOnCurrentRuntime(self: *HandleGuard, req: db_mod.types.BatchRequest) !void {
+        const continuation = if (self.replacement_continuation) |*owed| owed else return error.EnrichmentSourceChanged;
+        if (!self.lane_managed or !self.writer_lane_released) return error.EnrichmentSourceChanged;
+        _ = try self.resumeWriterLaneAfterIndexedWait(true, null);
+        const root = self.resumed_root orelse self.lane_pinned_root orelse return error.EnrichmentSourceChanged;
+        // A table handle's write belongs to its table, in this runtime. One
+        // dropped and recreated meanwhile cannot answer for it.
+        const database = if (self.handle.selected_table_name) |name| table: {
+            const current = try @import("tables.zig").get(root, name);
+            if (current.core.identity_namespace.table_id != self.handle.selected_table_id) return error.EnrichmentSourceChanged;
+            break :table current;
+        } else root.database();
+        try database.finishBatchOnReplacementRuntime(req, continuation);
+    }
+
+    pub fn releaseWriterLaneBeforeWait(self: *HandleGuard) void {
+        const connection = self.connection orelse return;
+        if (!self.connection_gate_held or self.writer_lane_released) return;
+        const io = handleLockIo();
+        // `connection.mutex` only gates entry into this Connection, not
+        // possession of anything another thread needs released to make
+        // its own progress, so dropping it early is always safe: it just
+        // lets the next same-process caller advance as far as it can on
+        // its own (through to attempting the gate/lease next).
+        connection.mutex.unlock(io);
+        self.writer_lane_released = true;
+        // A lane-managed guard (see `lane_managed`) never holds
+        // `connection.gate.mutex` or a per-call `path_lease` of its own --
+        // `WriterLane.checkout` already released the gate right after
+        // establishing/refreshing the lease, keeping it parked on the
+        // lane instead. Handing the parked lease to the next writer (or
+        // deciding it is time to sync and give it up for a remote waiter)
+        // is exactly what `checkin` does; none of the retain/handoff logic
+        // below (which assumes this guard itself holds the gate) applies.
+        if (self.lane_managed) {
+            const store = connection.current.?.owned_lite_backend.?.native_docstore.?;
+            connection.owner.writer_lane.checkin(connection, store);
+            self.connection_gate_held = false;
+            if (comptime builtin.is_test) if (test_writer_lane_release_hook) |hook| hook.notify(hook.ptr);
+            return;
+        }
+        // `connection.gate.mutex`, in contrast, is a ticket queue guarding
+        // the kernel-level path lease: unlocking it tells the next ticket
+        // holder "the lease is available for you now". That is only true
+        // if we are handing the lease to a same-process waiter already
+        // registered for it (`retainForWaiter`): its own write still
+        // funnels through this process's single native-file commit queue,
+        // so the handoff is safe regardless of whether this call's write
+        // is durable yet. If nobody is registered, we still hold the
+        // kernel lease ourselves, so unlocking the gate mutex here would
+        // let some *other*, unrelated queued ticket holder (if any) believe
+        // the lease is free and block waiting on the kernel futex we have
+        // not released -- a priority inversion (we could then queue behind
+        // it for the very mutex we need back to finish and release the
+        // lease). So: keep the gate mutex held too in that case, exactly as
+        // before this guard started releasing anything early; `leave`'s
+        // reacquire below only needs to take `connection.mutex` back.
+        if (self.path_lease) |lease| {
+            var owned = lease;
+            // The write still runs on this generation after its wait (an
+            // inline index install among it): keep it alive until `leave`,
+            // as `WriterLane.checkout`'s pin does for lane-managed writes.
+            const pinned = if (self.lane_pinned_root == null) connection.current else null;
+            if (pinned) |root| _ = root.lane_pins.fetchAdd(1, .acq_rel);
+            if (connection.gate.mutex.retainForWaiter(io, &owned, connection.storeIdentity())) {
+                self.lane_pinned_root = pinned;
+                // Handing the lease to another same-process caller also
+                // hands it the right to call `refresh`/`pin` -> `attach` on
+                // this shared `Connection`, which asserts nothing is
+                // already attached. This guard's own call is not finished
+                // (it still has replication/visibility bookkeeping ahead
+                // of it), but it reads `guard.handle`/the `*DB` it already
+                // captured from here on, not `connection.current` again, so
+                // detaching now is safe -- and `detach`/`collectRetired`
+                // are themselves idempotent no-ops if called again from
+                // `leave`'s normal tail once this guard's call truly ends.
+                connection.detach();
+                connection.collectRetired();
+                self.path_lease = null;
+                connection.gate.mutex.unlock(io);
+                self.connection_gate_held = false;
+            } else if (pinned) |root| _ = root.lane_pins.fetchSub(1, .release);
+        }
+        if (comptime builtin.is_test) if (test_writer_lane_release_hook) |hook| hook.notify(hook.ptr);
     }
 
     pub fn resumeQuery(self: *HandleGuard, ptr: ?*anyopaque) bool {
@@ -896,14 +1214,19 @@ pub const HandleGuard = struct {
     }
 
     fn leaveWithRegistry(self: HandleGuard, comptime release_registry: bool) void {
+        var guard = self;
+        if (guard.foreground_store) |store| store.endForegroundRequest();
+        guard.foreground_store = null;
+        if (guard.replacement_continuation) |*owed| owed.deinit(std.heap.c_allocator);
+        guard.replacement_continuation = null;
         defer if (release_registry) {
-            if (self.parent_slot) |slot| HandleRegistry.leave(slot);
-            HandleRegistry.leave(self.slot);
+            if (guard.parent_slot) |slot| HandleRegistry.leave(slot);
+            HandleRegistry.leave(guard.slot);
         };
-        if (!self.access_held) return;
+        if (!guard.access_held) return;
         const io = handleLockIo();
-        if (self.suspended_query_root) |root| {
-            const connection = self.connection.?;
+        if (guard.suspended_query_root) |root| {
+            const connection = guard.connection.?;
             connection.gate.mutex.lockUncancelable(io);
             root.query_borrows -= 1;
             var owned = self;
@@ -912,45 +1235,158 @@ pub const HandleGuard = struct {
             connection.gate.mutex.unlock(io);
             return;
         }
-        if (self.connection) |connection| {
-            if (self.pinned_store_readonly) |was_readonly| {
+        if (guard.connection) |connection| {
+            if (guard.lane_managed) {
+                // This guard never held `connection.gate.mutex` or a
+                // per-call `path_lease` of its own -- `WriterLane.checkout`
+                // /`checkin` own the kernel lease's lifetime instead (see
+                // `lane_managed`'s doc comment), so none of the retain/
+                // handoff bookkeeping below (which assumes this guard
+                // itself holds the gate) applies. All that is left here:
+                // finish the lane handoff if this call never released
+                // early (no hook called `releaseWriterLaneBeforeWait` --
+                // a non-hook write, or one that failed before staging),
+                // the same notifyMutation bookkeeping every write does,
+                // and `connection.mutex`, already dropped if release did run.
+                if (!guard.writer_lane_released) {
+                    const store = connection.current.?.owned_lite_backend.?.native_docstore.?;
+                    connection.owner.writer_lane.checkin(connection, store);
+                }
+                if (guard.entry_error == null) {
+                    if (connection.current) |root| {
+                        if (root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != guard.entry_sequence) connection.notifyMutation();
+                    }
+                }
+                if (!guard.writer_lane_released) connection.mutex.unlock(io);
+                // Unpin last: this call's own durability wait (if any) has
+                // already resolved by the time `leave`/`leaveWithRegistry`
+                // runs, so the generation this guard's write may still have
+                // been touching (through `wait()`, not just `checkout`) no
+                // longer needs to be kept alive on its behalf.
+                if (guard.lane_pinned_root) |pinned| _ = pinned.lane_pins.fetchSub(1, .release);
+                return;
+            }
+            // WS3: once `releaseWriterLaneBeforeWait` has run,
+            // `connection.mutex` is already unlocked -- this call must not
+            // unlock it again below, and critically must not try to lock it
+            // back: `connection.mutex` and `connection.gate.mutex` are
+            // independent locks with no required acquisition order between
+            // them for *this* path, and trying to take `connection.mutex`
+            // here before releasing/reacquiring the gate mutex below
+            // deadlocks against another same-process thread that is itself
+            // holding `connection.mutex` (having been admitted past it once
+            // this guard released it) while waiting on `connection.gate.mutex`
+            // (which this guard may still hold, in the no-handoff case) --
+            // each waits on what the other holds. `connection.acquire` below
+            // only ever touches the gate mutex, never `connection.mutex`.
+            const writer_lane_owes_connection_mutex_release = !guard.writer_lane_released;
+            if (guard.writer_lane_released and guard.path_lease == null) {
+                // The lease was handed off during release (see
+                // `releaseWriterLaneBeforeWait`); that wait has now resolved
+                // (we are past `batchInternal` in the caller), so take back
+                // whatever is now available for the gate -- ours again via
+                // a retained handoff, or a fresh kernel-level acquire.
+                // `connection.acquire` takes the gate mutex itself; on
+                // failure it has already released it (its own `errdefer`),
+                // so `connection_gate_held` must stay false in that case.
+                // Best-effort: if re-admission fails, bookkeeping below is
+                // skipped (not fatal -- detach, the retirement sweep and
+                // the mutation notification are all advisory/idempotent).
+                if (connection.acquire()) |lease| {
+                    guard.path_lease = lease;
+                    guard.connection_gate_held = true;
+                } else |_| {
+                    guard.connection_gate_held = false;
+                }
+            }
+            // In the no-handoff case, `connection_gate_held` is already
+            // true and accurate: this guard never let go of the gate mutex
+            // or the lease in the first place.
+            guard.writer_lane_released = false;
+            if (guard.pinned_store_readonly) |was_readonly| {
                 const store = connection.current.?.owned_lite_backend.?.native_docstore.?;
                 store.read_only = was_readonly;
                 store.file.read_only = was_readonly;
             }
-            if (self.entry_error == null and self.path_lease != null) {
+            if (guard.entry_error == null and guard.path_lease != null) {
                 if (connection.current) |root| {
-                    if (root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != self.entry_sequence) connection.notifyMutation();
+                    if (root.owned_lite_backend.?.native_docstore.?.file.activeCheckpoint().commit_sequence != guard.entry_sequence) connection.notifyMutation();
                 }
             }
-            if (self.connection_gate_held) {
+            if (guard.connection_gate_held) {
                 connection.detach();
                 connection.collectRetired();
             }
-            if (self.path_lease) |lease| {
+            if (guard.path_lease) |lease| {
                 var owned = lease;
                 // A thread of this process queued for the gate takes the
                 // lease as is, unless another process is waiting for it.
-                if (!(self.connection_gate_held and connection.gate.mutex.retainForWaiter(io, &owned))) owned.close();
+                if (!(guard.connection_gate_held and connection.gate.mutex.retainForWaiter(io, &owned, connection.storeIdentity()))) {
+                    // Commits staged under this lease (a ride-along group
+                    // nobody waits on) must finish before it goes: the
+                    // store's own flush loop only drives them while the
+                    // writer lane holds the lease, and this one never did.
+                    // This call's own durability wait is already over.
+                    if (connection.current) |root| if (root.owned_lite_backend) |*backend| if (backend.native_docstore) |store| store.ensureDurableForReuse();
+                    owned.close();
+                }
             }
-            if (self.connection_gate_held) connection.gate.mutex.unlock(io);
-            connection.mutex.unlock(io);
+            // W6: this read staged nothing (the sequence may still move: a
+            // writer drives its own group after checking the lane in).
+            if (guard.read_slot) connection.owner.writer_lane.endRead();
+            if (guard.connection_gate_held) connection.gate.mutex.unlock(io);
+            if (writer_lane_owes_connection_mutex_release) connection.mutex.unlock(io);
+            if (guard.lane_pinned_root) |pinned| _ = pinned.lane_pins.fetchSub(1, .release);
             return;
         }
-        switch (self.access) {
-            .read => self.lock_handle.api_lock.unlockShared(io),
+        switch (guard.access) {
+            .read => guard.lock_handle.api_lock.unlockShared(io),
             .write => {
-                self.lock_handle.write_mutex.unlock(io);
-                self.lock_handle.api_lock.unlockShared(io);
+                guard.lock_handle.write_mutex.unlock(io);
+                guard.lock_handle.api_lock.unlockShared(io);
             },
             .maintain => {
-                self.lock_handle.maintenance_mutex.unlock(io);
-                self.lock_handle.api_lock.unlockShared(io);
+                guard.lock_handle.maintenance_mutex.unlock(io);
+                guard.lock_handle.api_lock.unlockShared(io);
             },
-            .exclusive, .catalog => self.lock_handle.api_lock.unlock(io),
+            .exclusive, .catalog => guard.lock_handle.api_lock.unlock(io),
         }
     }
 };
+
+/// WS3: wrap `guard.releaseWriterLaneBeforeWait` as a
+/// `storage/db/execution_resources.WriterLaneReleaseHook` for a capi write
+/// export to pass down through `trackedBatchWithWriterLaneHook`/
+/// `batchInternalWithWriterLaneHook`. `guard` must outlive the call this
+/// hook is threaded into -- true for every export, since the whole write
+/// runs synchronously on `guard`'s own stack frame.
+pub fn writerLaneHookFromGuard(guard: *HandleGuard) @import("../storage/db/execution_resources.zig").WriterLaneReleaseHook {
+    return .{
+        .ptr = guard,
+        .release = struct {
+            fn run(ptr: *anyopaque) void {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                typed.releaseWriterLaneBeforeWait();
+            }
+        }.run,
+        .release_for_indexed_wait = struct {
+            fn run(ptr: *anyopaque) ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook.FinishIndexedWait {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                return if (typed.releaseWriterLaneForIndexedWait()) finish else null;
+            }
+            fn finish(ptr: *anyopaque) void {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                typed.connection.?.owner.writer_lane.unpinLocalLease();
+            }
+        }.run,
+        .resume_after_indexed_wait = struct {
+            fn run(ptr: *anyopaque, allow_new_runtime: bool, continuation: ?*const @import("../storage/db/execution_resources.zig").ReplacementContinuation) anyerror!bool {
+                const typed: *HandleGuard = @ptrCast(@alignCast(ptr));
+                return typed.resumeWriterLaneAfterIndexedWait(allow_new_runtime, continuation);
+            }
+        }.run,
+    };
+}
 
 pub fn requireEmbeddedCatalogOwnership(handle: *Handle) !void {
     const root = handle.parent_handle orelse handle;
@@ -993,9 +1429,9 @@ fn enterWithAdmissionRetry(initial: HandleEntry, ptr: ?*anyopaque, access: Handl
 /// `budget_ns` is what is left of the call's busy timeout (null: the full
 /// timeout). The guard records what remains after this admission.
 fn enterWithAdmissionBudget(initial: HandleEntry, ptr: ?*anyopaque, access: HandleAccess, intent: StorageIntent, comptime retain_entry: bool, budget_ns: ?i96) ?HandleGuard {
-    const connection = initial.lock_handle.lite_connection orelse return enterCapturedHandle(initial, access, intent, false);
+    const connection = initial.lock_handle.lite_connection orelse return countForegroundRequest(enterCapturedHandle(initial, access, intent, false), intent);
     const timeout_ms = connection.options.busy_timeout_ms;
-    if (timeout_ms == 0) return enterCapturedHandle(initial, access, intent, false);
+    if (timeout_ms == 0) return countForegroundRequest(enterCapturedHandle(initial, access, intent, false), intent);
     const io = handleLockIo();
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + @max(0, budget_ns orelse @as(i96, timeout_ms) * std.time.ns_per_ms);
     // This call's own proof work, credited only through its own admission
@@ -1005,6 +1441,19 @@ fn enterWithAdmissionBudget(initial: HandleEntry, ptr: ?*anyopaque, access: Hand
     // Only waiting consumes the budget: add back this call's own proof work.
     const active: i96 = @intCast(active_ns);
     guard.admission_budget_ns = @max(0, deadline - std.Io.Clock.awake.now(io).nanoseconds + active);
+    return countForegroundRequest(guard, intent);
+}
+
+/// An admitted Lite mutation is a foreground request on the store it entered
+/// until its guard leaves: that store does not fold its redo log meanwhile.
+fn countForegroundRequest(admitted: HandleGuard, intent: StorageIntent) HandleGuard {
+    var guard = admitted;
+    if (intent != .mutation or guard.entry_error != null or !guard.access_held) return guard;
+    const root = guard.handle.parent_handle orelse guard.handle;
+    const backend = root.owned_lite_backend orelse return guard;
+    const store = backend.native_docstore orelse return guard;
+    store.beginForegroundRequest();
+    guard.foreground_store = store;
     return guard;
 }
 
@@ -1108,6 +1557,8 @@ fn enterCapturedHandle(entry: HandleEntry, access: HandleAccess, intent: Storage
 }
 
 fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, intent: StorageIntent, pinned: bool, deadline: ?i96, active_ns: ?*u64) HandleGuard {
+    const profile_span = write_stage_profile.begin(.entry);
+    defer profile_span.end();
     const handle = entry.handle;
     const slot = entry.slot;
     const lock_handle = entry.lock_handle;
@@ -1123,17 +1574,53 @@ fn enterCapturedHandleWithDeadline(entry: HandleEntry, access: HandleAccess, int
         // proving the allocator. Its first lease try must still be allowed;
         // only contention waits consult the deadline. The retry loop checks
         // expiry before starting a new attempt after backoff.
-        if (!pinned) {
-            guard.path_lease = (if (access == .maintain) connection.acquireForMaintenance() else connection.acquire()) catch |err| {
+        //
+        // WS3 writer lane: a non-pinned, mutation-intent entry to a
+        // writer-mode connection funnels through `WriterLane.checkout`
+        // instead of `connection.acquire()`/`PathGate` directly, so
+        // back-to-back same-Store writers (even across different
+        // Connections -- see `Owner.writer_lane`) share the kernel lease
+        // instead of each re-acquiring and re-queueing for it. Everything
+        // else (pinned access, reads, and non-writer-mode connections)
+        // keeps the original per-call gate/lease.
+        const lane_eligible = !pinned and access != .maintain and intent == .mutation and liteOpenModeCanWrite(connection.options.open_mode);
+        var root: *Handle = undefined;
+        if (lane_eligible) {
+            root = connection.owner.writer_lane.checkout(connection, intent) catch |err| {
                 guard.entry_error = capi.mapError(err);
                 return guard;
             };
-        } else connection.gate.mutex.lockUncancelable(handleLockIo());
-        guard.connection_gate_held = true;
-        const root = (if (pinned) connection.pin() else connection.refresh(&guard.path_lease, intent)) catch |err| {
-            guard.entry_error = capi.mapError(err);
-            return guard;
-        };
+            guard.lane_managed = true;
+            guard.lane_pinned_root = root;
+            guard.connection_gate_held = true;
+        } else admit: {
+            // lite-writer-authority.md W6: a plain read on a writer-mode
+            // connection uses the lane's reader slot, not the writer lease,
+            // whenever the current root can serve it.
+            if (!pinned and access == .read and intent == .read_only and liteOpenModeCanWrite(connection.options.open_mode)) {
+                const served = connection.admitRead() catch |err| {
+                    guard.entry_error = capi.mapError(err);
+                    return guard;
+                };
+                if (served) |read_root| {
+                    root = read_root;
+                    guard.read_slot = true;
+                    guard.connection_gate_held = true;
+                    break :admit;
+                }
+            }
+            if (!pinned) {
+                guard.path_lease = (if (access == .maintain) connection.acquireForMaintenance() else connection.acquire()) catch |err| {
+                    guard.entry_error = capi.mapError(err);
+                    return guard;
+                };
+            } else connection.gate.mutex.lockUncancelable(handleLockIo());
+            guard.connection_gate_held = true;
+            root = (if (pinned) connection.pin() else connection.refresh(&guard.path_lease, intent, false)) catch |err| {
+                guard.entry_error = capi.mapError(err);
+                return guard;
+            };
+        }
         guard.handle = root;
         if (pinned) {
             // Fetch/close may release the final segment reader and invoke its
@@ -1222,7 +1709,13 @@ pub fn beginWithIdAndParticipants(
     for (participants, 0..) |*entry, i| {
         entry.* = participants_ptr.?[i].bytes();
     }
-    _ = try handle.database().*.beginTransactionWithIdAndParticipants(txn_id, timestamp_ns, participants);
+    // Preserve the raw C API's policy barrier. The shared producer BEGIN
+    // allows metadata-only admission for authenticated serving paths.
+    var raw_policy_lease = try handle.database().local_execution.row_policy_gate.enterRaw();
+    defer raw_policy_lease.release();
+    // The exported local C API is trusted ordinary ingress. Preserve its
+    // original follower role and terminal-retention behavior.
+    _ = try handle.database().*.beginProducerTransactionScoped(txn_id, timestamp_ns, timestamp_ns, participants, false, false, null, .ordinary);
 }
 
 pub fn writeIntentsInternal(
@@ -1261,6 +1754,7 @@ pub fn writeIntentsInternal(
     }
 
     try handle.database().*.writeTransaction(txn_id, .{
+        .completion_ordinary_producer = true,
         .writes = writes[0..write_len],
         .deletes = deletes.items,
         .predicates = predicates,
@@ -1276,6 +1770,20 @@ pub fn batchInternal(
     timestamp_ns: u64,
     sync_level: u8,
     primary_committed: *bool,
+) !void {
+    return batchInternalWithWriterLaneHook(handle, writes_ptr, write_count, predicates_ptr, predicate_count, timestamp_ns, sync_level, primary_committed, null);
+}
+
+pub fn batchInternalWithWriterLaneHook(
+    handle: *Handle,
+    writes_ptr: ?[*]const capi.WriteIntent,
+    write_count: usize,
+    predicates_ptr: ?[*]const capi.VersionPredicate,
+    predicate_count: usize,
+    timestamp_ns: u64,
+    sync_level: u8,
+    primary_committed: *bool,
+    writer_lane_release_before_wait: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
 ) !void {
     primary_committed.* = false;
     var writes = std.ArrayListUnmanaged(db_mod.types.BatchWrite).empty;
@@ -1309,13 +1817,13 @@ pub fn batchInternal(
         else => return error.InvalidArgument,
     };
 
-    try trackedBatch(handle.database(), .{
+    try trackedBatchWithWriterLaneHook(handle.database(), .{
         .writes = writes.items,
         .deletes = deletes.items,
         .predicates = predicates,
         .timestamp_ns = timestamp_ns,
         .sync_level = level,
-    }, primary_committed, handle.selected_table_name);
+    }, primary_committed, handle.selected_table_name, writer_lane_release_before_wait);
 }
 
 /// A tracked exported batch. When this thread runs an exported write (see
@@ -1325,15 +1833,56 @@ pub fn batchInternal(
 /// `table_name` names the SQL table whose database `database` is (null for
 /// the handle's root database), so its receipt finds the marker.
 pub fn trackedBatch(database: *db_mod.DB, req: db_mod.types.BatchRequest, primary_committed: *bool, table_name: ?[]const u8) anyerror!void {
+    return trackedBatchWithWriterLaneHook(database, req, primary_committed, table_name, null);
+}
+
+/// `trackedBatch` plus the WS3 in-process writer lane hook: pass a
+/// `HandleGuard`'s `releaseWriterLaneBeforeWait` (wrapped as a
+/// `WriterLaneReleaseHook`) so the connection's locks drop across this
+/// write's durability wait too, not just the DB apply lock. Every capi
+/// write export should populate this; everything else (internal bookkeeping
+/// writes with no `HandleGuard` in scope) keeps using plain `trackedBatch`.
+pub fn trackedBatchWithWriterLaneHook(
+    database: *db_mod.DB,
+    req: db_mod.types.BatchRequest,
+    primary_committed: *bool,
+    table_name: ?[]const u8,
+    writer_lane_release_before_wait: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
+) anyerror!void {
+    return trackedBatchReportingSeeds(database, req, primary_committed, table_name, writer_lane_release_before_wait, null);
+}
+
+/// `trackedBatchWithWriterLaneHook` that also captures the per-item outcomes
+/// of the write's artifact seeds.
+pub fn trackedBatchReportingSeeds(
+    database: *db_mod.DB,
+    req: db_mod.types.BatchRequest,
+    primary_committed: *bool,
+    table_name: ?[]const u8,
+    writer_lane_release_before_wait: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
+    seed_report: ?*@import("../storage/db/execution_resources.zig").SeedPlanCapture,
+) anyerror!void {
+    if ((req.source_producer != .unlabelled and req.source_producer != .ordinary) or req.transaction != null or req.online_source != null) return error.SourceTransactionIdentityConflict;
+    var ordinary = req;
+    ordinary.source_producer = .ordinary;
     const receipts = @import("outcome_receipts.zig");
-    const writer = receipts.activeWriter() orelse return database.batchTracked(req, primary_committed);
+    const writer = receipts.activeWriter() orelse return database.batchTrackedReportingSeeds(ordinary, primary_committed, null, writer_lane_release_before_wait, seed_report);
     const named = if (table_name) |name| (if (std.mem.eql(u8, name, "default")) null else name) else null;
     const marker = writer.next(named);
-    database.batchTrackedWithMarker(req, primary_committed, marker) catch |err| {
+    database.batchTrackedReportingSeeds(ordinary, primary_committed, marker, writer_lane_release_before_wait, seed_report) catch |err| {
         if (!primary_committed.* and antfly.capi_dependencies.sql_errors.isUnknownOutcome(err))
             writer.retire(marker, if (named) |name| .{ .name = name, .id = database.core.identity_namespace.table_id } else null);
         return err;
     };
+}
+
+/// Whether a batch that failed after its primary write committed, because
+/// its runtime was replaced while it waited, reached its sync level on the
+/// replacement.
+fn committedOnReplacedRuntime(guard: *HandleGuard, err: anyerror, primary_committed: bool, req: db_mod.types.BatchRequest) bool {
+    if (!primary_committed or err != error.EnrichmentSourceChanged) return false;
+    guard.finishCommittedOnCurrentRuntime(req) catch return false;
+    return true;
 }
 
 /// C result for a failed batch, classified by the batch's own state: an
@@ -1572,6 +2121,9 @@ pub const JsonDBIndexStats = struct {
     catch_up_phase: []const u8,
     doc_count: u64,
     term_count: u64,
+    // Full-text segments this index currently serves (merge backlog).
+    text_active_segments: u64,
+    text_active_level0_segments: u64,
     edge_count: u64,
     graph_counts_pending: bool,
     node_count: u64,
@@ -2853,6 +3405,87 @@ pub fn antfly_open_options_init(options: ?*capi.OpenOptions) callconv(.c) capi.E
     return .ok;
 }
 
+test "capi managed inference connections apply private gateway headers to Lite embeddings" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const httpx = @import("httpx");
+    const Check = struct {
+        fn serve(server: *httpx.TestServer) !void {
+            try server.handleOne();
+            try server.handleOne();
+        }
+
+        fn request(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer embedded-fixture", req.header("Authorization") orelse return error.MissingFixtureAuthorization);
+            try std.testing.expectEqualStrings("embedded-index", req.header("X-Billing-Team") orelse return error.MissingFixtureAttribution);
+        }
+    };
+    const routes: []const httpx.testing_mod.Route = &.{.{
+        .method = .POST,
+        .path = "/v1/embeddings",
+        .assert_request = Check.request,
+        .respond = .{ .body = "{\"data\":[{\"index\":0,\"embedding\":[0.25,0.5]}]}" },
+    }};
+    var server = try httpx.TestServer.start(a, std.testing.io, routes);
+    defer server.deinit();
+    var serving = try std.testing.io.concurrent(Check.serve, .{&server});
+    defer serving.cancel(std.testing.io) catch {};
+    var directory = try TestDirectory.init("managed-inference-gateway");
+    defer directory.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, directory.path());
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/db.aflite", .{directory.path()}, 0);
+    defer a.free(path);
+    const connections = try std.fmt.allocPrint(a,
+        \\{{"gateway":{{"kind":"inference","capabilities":["models.embed"],"inference":{{"provider":"openai","url":"{s}/v1","api_key":"embedded-fixture","allow_private_ips":true,"attribution":{{"header":"X-Billing-Team","workloads":{{"index_embed/default":"embedded-index"}}}}}}}}}}
+    , .{server.baseUrl()});
+    defer a.free(connections);
+    var options: capi.OpenOptions = .{
+        .storage_kind = capi.storage_kind_lite,
+        .flags = capi.open_flag_no_sync,
+        .inference_connections_json = capi.Slice.fromSlice(connections),
+    };
+    var id: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(path, &options, &id));
+    defer antfly_db_close(id);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(id, .fromSlice(
+        \\{"name":"semantic","kind":"dense_vector","config_json":{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"openai","model":"connections/gateway/models/text-embedding-3-small"}}}
+    )));
+    {
+        const guard = enterHandle(id, .write) orelse return error.TestUnexpectedResult;
+        defer guard.leave();
+        const embedder = guard.handle.database().resolution_embedder orelse return error.TestUnexpectedResult;
+        const vector = try embedder.embedDense(a, "semantic", "embedded sample", 2);
+        defer a.free(vector);
+        try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.5 }, vector);
+    }
+    antfly_db_close(id);
+    id = null;
+    options.open_mode = capi.open_mode_readonly;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_options(path, &options, &id));
+    const guard = enterHandle(id, .read) orelse return error.TestUnexpectedResult;
+    defer guard.leave();
+    const embedder = guard.handle.database().resolution_embedder orelse return error.TestUnexpectedResult;
+    const vector = try embedder.embedDense(a, "semantic", "read-only sample", 2);
+    defer a.free(vector);
+    try std.testing.expectEqualSlices(f32, &.{ 0.25, 0.5 }, vector);
+    try serving.await(std.testing.io);
+}
+
+test "capi managed inference connections preserve the open options ABI layout" {
+    const legacy_reserved_bytes = 6 * @sizeOf(u64);
+    try std.testing.expectEqual(@offsetOf(capi.OpenOptions, "reserved") + legacy_reserved_bytes, @offsetOf(capi.OpenOptions, "models_dir"));
+    const payload = "{\"provider\":{\"kind\":\"inference\",\"inference\":{\"provider\":\"openai\"}}}";
+    var options: capi.OpenOptions = .{ .inference_connections_json = capi.Slice.fromSlice(payload) };
+    var resolved = try resolveOpenOptions(&options);
+    try std.testing.expectEqualStrings(payload, resolved.inference_connections_json);
+    try std.testing.expect(resolved.inference.remote_provider_configured);
+
+    options.abi_size = @offsetOf(capi.OpenOptions, "inference_connections_json");
+    resolved = try resolveOpenOptions(&options);
+    try std.testing.expectEqualStrings("", resolved.inference_connections_json);
+    try std.testing.expect(!resolved.inference.remote_provider_configured);
+}
+
 pub const open_known_flags = capi.open_flag_no_sync |
     capi.open_flag_ttl_cleanup |
     capi.open_flag_remote_provider_configured |
@@ -2865,13 +3498,19 @@ pub const StorageKind = enum {
 };
 
 pub const LiteResolvedOpenOptions = struct {
+    redo_recovery_base: ?lite_backend.native.RedoRecoveryCursor = null,
     storage_kind: StorageKind = .lite,
     open_mode: db_mod.OpenOptions.OpenMode = .writer,
     profile: lite_backend.Profile = .native,
     map_size: ?usize = null,
     no_sync: bool = false,
+    /// See `storage/lite/docstore.zig`'s `Store.ride_along_idle_ns` doc
+    /// comment. Threaded through for tests of the idle-flush barrier
+    /// itself; never meant to tune write-amplification numbers.
+    ride_along_idle_ns: ?u64 = null,
     ttl_cleanup: ?db_mod.ttl_runtime.Config = null,
     inference: lite_backend.InferenceOpenOptions = .{},
+    inference_connections_json: []const u8 = "",
     generated_enrichment_replay: bool = false,
     busy_timeout_ms: u64 = 0,
     /// Internal: the connection boundary owns the cross-process path lease.
@@ -2882,6 +3521,14 @@ pub const LiteResolvedOpenOptions = struct {
     allocator_verification_owner: ?*lite_backend.native.NativeFile = null,
     /// Exclusive temporary verifier; consumes its cache before DB.open.
     allocator_state_donor: ?*lite_backend.native.NativeFile = null,
+    /// See `docstore.Store.CreateOptions.use_redo_log`'s own doc comment.
+    /// Meaningless on `open` (only `create` reaches it).
+    use_redo_log: ?bool = null,
+    /// `null` keeps the existing default (`reclamation.Options.page_reuse
+    /// = true`). Combines with `use_redo_log = true` without restriction
+    /// (see `use_redo_log`'s own doc comment). Meaningless on `open`
+    /// (only `create` reaches it).
+    page_reuse: ?bool = null,
 };
 
 pub fn optionFieldType(comptime Options: type, comptime field_name: []const u8) type {
@@ -3003,6 +3650,11 @@ pub fn resolveOpenOptions(options_ptr: ?*const capi.OpenOptions) !LiteResolvedOp
         .generated_enrichment_replay = (flags & capi.open_flag_generated_enrichment_replay) != 0,
         .busy_timeout_ms = readOptionField(capi.OpenOptions, options, abi_size, "busy_timeout_ms") orelse 0,
     };
+    if (readOptionField(capi.OpenOptions, options, abi_size, "inference_connections_json")) |value| {
+        if (value.ptr == null and value.len != 0) return error.InvalidArgument;
+        resolved.inference_connections_json = value.bytes();
+        if (value.len > 0) resolved.inference.remote_provider_configured = true;
+    }
     if ((flags & capi.open_flag_ttl_cleanup) != 0) {
         const owner_id = readOptionField(capi.OpenOptions, options, abi_size, "ttl_cleanup_owner_id") orelse capi.Slice{};
         if (owner_id.ptr == null and owner_id.len != 0) {
@@ -3060,6 +3712,14 @@ pub const HostLiteOpenOptions = struct {
     read_only: bool = false,
     hosted: bool = true,
     no_sync: bool = false,
+    /// See `LiteResolvedOpenOptions.ride_along_idle_ns`.
+    ride_along_idle_ns: ?u64 = null,
+    /// See `docstore.Store.CreateOptions.use_redo_log`'s own doc comment.
+    /// Meaningless unless `create` is set.
+    use_redo_log: ?bool = null,
+    /// See `LiteResolvedOpenOptions.page_reuse`. Meaningless unless
+    /// `create` is set.
+    page_reuse: ?bool = null,
 };
 
 pub fn openLiteHandleWithRuntime(
@@ -3073,6 +3733,9 @@ pub fn openLiteHandleWithRuntime(
         .open_mode = if (options.read_only) .query_readonly else .writer,
         .profile = if (options.hosted) .hosted else .native,
         .no_sync = options.no_sync,
+        .ride_along_idle_ns = options.ride_along_idle_ns,
+        .use_redo_log = options.use_redo_log,
+        .page_reuse = options.page_reuse,
     }, options.create, io, backend_runtime));
 }
 
@@ -3100,6 +3763,20 @@ pub fn openLiteHandleAllocWithSharedInference(
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
     inference_source: ?*Handle,
 ) !*Handle {
+    return @import("lite_connection.zig").callOnOpenStack(null, openLiteHandleOnOpenStack, .{
+        alloc, path, resolved, create, borrowed_io, backend_runtime, inference_source,
+    });
+}
+
+fn openLiteHandleOnOpenStack(
+    alloc: Allocator,
+    path: []const u8,
+    resolved: LiteResolvedOpenOptions,
+    create: bool,
+    borrowed_io: ?std.Io,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    inference_source: ?*Handle,
+) !*Handle {
     if (create and !liteOpenModeCanWrite(resolved.open_mode)) return error.InvalidArgument;
     var handle_owns_resources = false;
     @import("io_lifetime.zig").acquire();
@@ -3117,13 +3794,18 @@ pub fn openLiteHandleAllocWithSharedInference(
             .exclusive = true,
             .no_sync = resolved.no_sync,
             .io = borrowed_io,
+            .ride_along_idle_ns = resolved.ride_along_idle_ns,
+            .use_redo_log = resolved.use_redo_log,
+            .reclamation = .{ .page_reuse = resolved.page_reuse orelse true },
         })
     else
         try lite_backend.Handle.open(alloc, path, .{
+            .redo_recovery_base = resolved.redo_recovery_base,
             .externally_locked = resolved.externally_locked,
             .read_only = resolved.open_mode == .query_readonly or resolved.open_mode == .status_only,
             .no_sync = resolved.no_sync,
             .io = borrowed_io,
+            .ride_along_idle_ns = resolved.ride_along_idle_ns,
         });
     errdefer if (!handle_owns_resources) backend.deinit();
     if (resolved.allocator_verification_owner) |verified| {
@@ -3145,7 +3827,6 @@ pub fn openLiteHandleAllocWithSharedInference(
 
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
-        .external_derived_checkpoints = false,
         .backend_runtime = if (owned_runtime) |runtime| runtime.runtime else backend_runtime,
         .online_source_authority = .native,
     };
@@ -3242,6 +3923,7 @@ pub fn openLiteHandleAllocWithSharedInference(
     // default full-text index, so this is a no-op there). Must run after
     // `startLiteEmbeddedInference` so an embedded local provider is already
     // attached to the handle when this reads it.
+    if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
     try refreshLiteManagedEmbeddingRuntime(handle);
     @import("entity_sink.zig").attach(handle, &handle.db);
     try @import("tables.zig").loadCatalog(handle);
@@ -3250,9 +3932,9 @@ pub fn openLiteHandleAllocWithSharedInference(
 }
 
 pub fn dbOpenOptionsFromResolved(resolved: LiteResolvedOpenOptions, lite: bool) db_mod.OpenOptions {
+    _ = lite;
     var opts = db_mod.OpenOptions{
         .open_mode = resolved.open_mode,
-        .external_derived_checkpoints = !lite,
         .online_source_authority = .native,
     };
     if (resolved.map_size) |map_size| opts.map_size = map_size;
@@ -3296,7 +3978,9 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     // Restore providers before any generated replay can start. Resolution and
     // other optional runtimes may still be constructed by the ordinary open.
     if (resolved.profile == .native) options.enrichment = null;
-    var db = try db_mod.DB.open(alloc, path, options);
+    // On a sized stack, like every other runtime open: Debug frames on this
+    // path take megabytes, and the caller's thread is not ours.
+    var db = try @import("lite_connection.zig").callOnOpenStack(null, db_mod.DB.open, .{ alloc, path, options });
     var handle_owns_db = false;
     errdefer if (!handle_owns_db) db.close();
     const handle = alloc.create(Handle) catch return error.OutOfMemory;
@@ -3318,6 +4002,7 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
         handles.closeHandle(handle);
     }
     @import("entity_sink.zig").attach(handle, &handle.db);
+    if (resolved.inference_connections_json.len > 0) try loadInferenceConnections(handle, resolved.inference_connections_json);
     try refreshLiteManagedEmbeddingRuntime(handle);
     try @import("tables.zig").loadCatalog(handle);
     handle.database().*.startResidentBackgroundWorkersIfNeeded();
@@ -3957,7 +4642,7 @@ pub fn restorePortableBackupToDirectory(
     var staged = try transition.beginStaging();
     defer staged.deinit();
     {
-        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, backup), .external_derived_checkpoints = false });
+        var db = try db_mod.DB.open(alloc, staged.path(), .{ .staged_generation = &staged, .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, backup) });
         defer db.close();
         try @import("database_backup.zig").populate(alloc, &db, null, staged.path(), backup);
     }
@@ -4031,7 +4716,6 @@ pub fn restorePortableSourceToLiteFile(
 
         var opts = db_mod.OpenOptions{
             .open_mode = .writer,
-            .external_derived_checkpoints = false,
             .backend_runtime = backend_runtime,
             .identity_namespace = try @import("database_backup.zig").rootIdentity(alloc, context),
             .prefer_existing_identity_namespace = false,
@@ -4957,7 +5641,7 @@ pub fn antfly_db_batch(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_batch), .{ .name = "antfly_db_batch" }), .{ handle_ptr, writes_ptr, write_count, predicates_ptr, predicate_count, timestamp_ns, sync_level });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .write) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .write) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
@@ -4968,7 +5652,7 @@ pub fn antfly_db_batch(
     const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
     defer receipt_scope.end();
     var primary_committed = false;
-    batchInternal(handle, writes_ptr, write_count, predicates_ptr, predicate_count, timestamp_ns, sync_level, &primary_committed) catch |err| return batchFailureCode(err, primary_committed);
+    batchInternalWithWriterLaneHook(handle, writes_ptr, write_count, predicates_ptr, predicate_count, timestamp_ns, sync_level, &primary_committed, writerLaneHookFromGuard(&guard)) catch |err| return batchFailureCode(err, primary_committed);
     return .ok;
 }
 
@@ -5001,29 +5685,137 @@ pub fn antfly_db_batch_json(
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_batch_json), .{ .name = "antfly_db_batch_json" }), .{ handle_ptr, request_json, out_buf });
     capi.clearLastError();
-    const guard = enterHandle(handle_ptr, .write) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    var guard = enterHandle(handle_ptr, .write) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
     if (guard.entry_error) |code| {
         guard.leave();
         return capi.ensureError(code, @src().fn_name);
     }
     defer guard.leave();
     const handle = guard.handle;
-    var owned = batch_api.parseBatchRequest(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
+    var owned = batch_api.parseBatchOrPlan(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
     defer owned.deinit(handle.alloc);
+    // Public `expected_version` preconditions are the batch version
+    // predicates, checked atomically with the commit.
+    const predicates = handle.alloc.alloc(db_mod.types.TransactionVersionPredicate, owned.expected_versions.len) catch |err| return capi.mapError(err);
+    defer handle.alloc.free(predicates);
+    for (owned.expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
+    var req = db_mod.types.fromPublicMutation(owned.req);
+    req.predicates = predicates;
+
+    if (owned.validate_only) {
+        const plan = handle.database().planArtifactSeeds(std.heap.c_allocator, .{
+            .writes = req.writes,
+            .transforms = req.transforms,
+            .deletes = req.deletes,
+            .predicates = predicates,
+        }) catch |err| return capi.mapError(err);
+        out_buf.* = .{ .ptr = plan.ptr, .len = plan.len };
+        return .ok;
+    }
 
     const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
     defer receipt_scope.end();
     var primary_committed = false;
+    // Per-item outcomes of the write's artifact seeds, for the response.
+    const execution_resources = @import("../storage/db/execution_resources.zig");
+    var seed_report = execution_resources.SeedPlanCapture{ .alloc = std.heap.c_allocator };
+    defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
     // A table handle commits to its table's database, which holds the marker.
-    trackedBatch(handle.database(), db_mod.types.fromPublicMutation(owned.req), &primary_committed, handle.selected_table_name) catch |err| return batchFailureCode(err, primary_committed);
+    trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
+    };
     // Committed: a response failure must not read as a failed batch.
-    const response = batch_api.encodeBatchResponse(std.heap.c_allocator, owned.result()) catch
+    const response = batchResponseWithSeedsAlloc(owned.result(), seed_report.json) catch
         return capi.recordError(.stalled, "batch committed; its response could not be encoded; do not retry the batch");
     out_buf.* = .{
         .ptr = response.ptr,
         .len = response.len,
     };
     return .ok;
+}
+
+/// The batch response, with the per-item outcomes of its artifact seeds
+/// (`seeds`) when the write carried any.
+fn batchResponseWithSeedsAlloc(result: batch_api.BatchResult, seeds_json: ?[]const u8) ![]u8 {
+    const response = try batch_api.encodeBatchResponse(std.heap.c_allocator, result);
+    const seeds = seeds_json orelse return response;
+    defer std.heap.c_allocator.free(response);
+    if (response.len == 0 or response[response.len - 1] != '}') return error.InvalidBatchResponse;
+    return try std.mem.concat(std.heap.c_allocator, u8, &.{ response[0 .. response.len - 1], ",\"seeds\":", seeds, "}" });
+}
+
+/// Binary counterpart to `antfly_db_batch_json`: `request_buf` is the
+/// length-prefixed wire encoding documented in `capi/batch_wire.zig` and the
+/// public header, instead of a JSON object. Parsing is zero-copy (every write
+/// key/value and delete key borrows directly from `request_buf`, which the
+/// `antfly_slice` contract already requires stay valid for the call) and does
+/// no per-field allocation, unlike the JSON path's `std.json` tree plus one
+/// `dupe` per field. Version 2 adds transforms, parsed by the JSON codec so
+/// both entry points accept the same transforms; graph writes/deletes are
+/// JSON-only.
+pub fn antfly_db_batch_wire(
+    handle_ptr: ?*anyopaque,
+    request_buf: capi.Slice,
+    out_buf: *capi.Buffer,
+) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_batch_wire), .{ .name = "antfly_db_batch_wire" }), .{ handle_ptr, request_buf, out_buf });
+    capi.clearLastError();
+    var guard = enterHandle(handle_ptr, .write) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    if (guard.entry_error) |code| {
+        guard.leave();
+        return capi.ensureError(code, @src().fn_name);
+    }
+    defer guard.leave();
+    const handle = guard.handle;
+    const batch_wire = @import("batch_wire.zig");
+    var decoded = batch_wire.decodeBatchRequest(handle.alloc, request_buf.bytes()) catch |err| return capi.mapError(err);
+    defer decoded.deinit(handle.alloc);
+
+    const expected_versions = decoded.expectedVersions();
+    const predicates = handle.alloc.alloc(db_mod.types.TransactionVersionPredicate, expected_versions.len) catch |err| return capi.mapError(err);
+    defer handle.alloc.free(predicates);
+    for (expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
+    var req = db_mod.types.fromPublicMutation(decoded.asRequest());
+    req.predicates = predicates;
+
+    const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
+    defer receipt_scope.end();
+    var primary_committed = false;
+    const execution_resources = @import("../storage/db/execution_resources.zig");
+    var seed_report = execution_resources.SeedPlanCapture{ .alloc = std.heap.c_allocator };
+    defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
+    trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
+    };
+    const response = batchResponseWithSeedsAlloc(.{
+        .inserted = @as(u32, @intCast(decoded.writes.len)),
+        .deleted = @as(u32, @intCast(decoded.deletes.len)),
+        .transformed = @as(u32, @intCast(req.transforms.len)),
+    }, seed_report.json) catch
+        return capi.recordError(.stalled, "batch committed; its response could not be encoded; do not retry the batch");
+    out_buf.* = .{
+        .ptr = response.ptr,
+        .len = response.len,
+    };
+    return .ok;
+}
+
+/// `antfly_db_batch_wire` that also returns the outcome receipt in the same
+/// call, like `antfly_db_batch_json_with_receipt`. `receipt_out` is filled
+/// only on ANTFLY_OUTCOME_UNKNOWN with a receipt; the caller frees it.
+pub fn antfly_db_batch_wire_with_receipt(
+    handle_ptr: ?*anyopaque,
+    request_buf: capi.Slice,
+    out_buf: *capi.Buffer,
+    receipt_out: ?*capi.Buffer,
+) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_batch_wire_with_receipt), .{ .name = "antfly_db_batch_wire_with_receipt" }), .{ handle_ptr, request_buf, out_buf, receipt_out });
+    if (receipt_out) |out| out.* = .{};
+    const code = antfly_db_batch_wire(handle_ptr, request_buf, out_buf);
+    copyLastReceipt(code, receipt_out);
+    return code;
 }
 
 pub fn antfly_db_resolve_intents(
@@ -5071,7 +5863,22 @@ pub fn antfly_db_get_transaction_status(
     out.* = 0;
     const handle = guard.handle;
     const txn_id = txn_id_ptr orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": transaction ID pointer must not be null");
-    const status = handle.database().*.getTransactionStatus(txn_id.*) catch |err| return capi.mapError(err);
+    const database = handle.database();
+    const status = database.*.getTransactionStatus(txn_id.*) catch |err| switch (err) {
+        // lite-single-commit-write-path.md §3.3c: not a two-phase decision
+        // id -- check whether it is a fused `commitCoordinatedLocal`
+        // ambiguous-outcome marker id instead. `guard.lock_handle` is
+        // already the root (never a table handle's own non-root catalog),
+        // matching this id's own resolution contract: the caller must use
+        // the same handle/table context the original ambiguous commit
+        // did, exactly as for an ordinary two-phase `TxnId`.
+        error.TxnNotFound => blk: {
+            const connection = guard.lock_handle.lite_connection orelse return capi.mapError(err);
+            const expected = connection.owner.last_ambiguous_fused_marker orelse return capi.mapError(err);
+            break :blk database.*.outcomeMarkerFallbackStatus(txn_id.*, expected) catch |fallback_err| return capi.mapError(fallback_err);
+        },
+        else => return capi.mapError(err),
+    };
     out.* = @backingInt(status);
     return .ok;
 }
@@ -5284,8 +6091,32 @@ pub fn antfly_db_set_schema_json(
     }
     defer guard.leave();
     const handle = guard.handle;
+    var input = std.json.parseFromSlice(std.json.Value, handle.alloc, schema_json.bytes(), .{ .parse_numbers = false }) catch |err| return capi.mapError(err);
+    defer input.deinit();
+    if (@import("../schema/table_schema_impl.zig").hasFlatTtlFields(input.value)) return capi.mapErrorContext(error.InvalidArgument, "use ttl.field and ttl.duration");
     @import("sql_ddl.zig").invalidate(handle);
     handle.database().*.setSchemaJson(handle.alloc, schema_json.bytes()) catch |err| return capi.mapError(err);
+    return .ok;
+}
+
+/// Test/internal support only -- deliberately not in `exports.zig`'s
+/// publish list, so it is not part of the public C ABI. Forces the
+/// underlying native store's durability barrier (`backend_erased.Store.
+/// sync(true)`, which for Lite reaches `docstore.Store.sync()`:
+/// `forceDrainDurable()` then `syncIndexContents()`), draining and
+/// fsyncing any ride-along work still pending -- the same barrier a
+/// cross-process path-lease handoff or `Store.close()` already relies
+/// on, just reachable directly for a test that wants to flush without
+/// closing the handle.
+pub fn antfly_db_force_sync_for_test(handle_ptr: ?*anyopaque) callconv(.c) capi.ErrorCode {
+    capi.clearLastError();
+    const guard = enterHandle(handle_ptr, .maintain) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    if (guard.entry_error) |code| {
+        guard.leave();
+        return capi.ensureError(code, @src().fn_name);
+    }
+    defer guard.leave();
+    guard.handle.database().core.store.sync(true) catch |err| return capi.mapError(err);
     return .ok;
 }
 
@@ -5449,6 +6280,29 @@ pub fn antfly_db_pending_work_stats_json(
     defer guard.leave();
     const handle = guard.handle;
     out_buf.* = pendingWorkStatsJson(handle) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    return .ok;
+}
+
+/// Migration progress (#1791): per-enrichment output counts by origin over
+/// one page of documents from `from_key` (`DB.artifactOriginCountsJson`).
+pub fn antfly_db_artifact_origin_counts_json(
+    handle_ptr: ?*anyopaque,
+    from_key: capi.Slice,
+    limit: u32,
+    out_buf_ptr: ?*capi.Buffer,
+) callconv(.c) capi.ErrorCode {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_artifact_origin_counts_json), .{ .name = "antfly_db_artifact_origin_counts_json" }), .{ handle_ptr, from_key, limit, out_buf_ptr });
+    capi.clearLastError();
+    const out_buf = resetOutBuffer(out_buf_ptr) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": output buffer pointer must not be null");
+    const guard = enterHandle(handle_ptr, .read) orelse return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": invalid or closed database handle");
+    if (guard.entry_error) |code| {
+        guard.leave();
+        return capi.ensureError(code, @src().fn_name);
+    }
+    defer guard.leave();
+    const json = guard.handle.database().*.artifactOriginCountsJson(std.heap.c_allocator, from_key.bytes(), limit) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    out_buf.* = .{ .ptr = json.ptr, .len = json.len };
     return .ok;
 }
 
@@ -5991,6 +6845,8 @@ pub fn dbIndexStatsProjectionAlloc(alloc: Allocator, stats: db_mod.types.DBStats
             .catch_up_phase = @tagName(item.catch_up_phase),
             .doc_count = item.doc_count,
             .term_count = item.term_count,
+            .text_active_segments = item.text_merge.active_segments,
+            .text_active_level0_segments = item.text_merge.active_level0_segments,
             .edge_count = item.edge_count,
             .graph_counts_pending = item.graph_counts_pending,
             .node_count = item.node_count,
@@ -6105,20 +6961,52 @@ pub fn jsonDBStatsProjection(stats: db_mod.types.DBStats, indexes: []JsonDBIndex
     };
 }
 
-pub fn requestLooksLikePublicQueryJson(bytes: []const u8) bool {
-    return std.mem.indexOf(u8, bytes, "\"full_text_search\"") != null or
-        std.mem.indexOf(u8, bytes, "\"embeddings\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_queries\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric_rerank\"") != null or
-        std.mem.indexOf(u8, bytes, "\"graph_metric_seed\"") != null or
-        std.mem.indexOf(u8, bytes, "\"merge_config\"") != null or
-        std.mem.indexOf(u8, bytes, "\"indexes\"") != null or
-        std.mem.indexOf(u8, bytes, "\"query\"") != null;
+pub fn requestLooksLikePublicQueryJson(alloc: Allocator, bytes: []const u8) !bool {
+    // Only the legacy search envelope requires a top-level mode. Nested
+    // property names and text values have no bearing on dispatch.
+    const raw = @import("antfly-json").rawAtPath(bytes, "mode", '.') catch {
+        const envelope = try std.json.parseFromSlice(struct { mode: ?[]const u8 = null }, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer envelope.deinit();
+        return envelope.value.mode == null;
+    };
+    return raw == null;
 }
 
 pub const LiteSemanticResolver = struct {
     handle: *Handle,
+    /// Profiles without managed embedders still bind index names.
+    embeds: bool = true,
+    /// Candidate names for an ambiguous unnamed index, for the error detail.
+    candidates: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *LiteSemanticResolver) void {
+        self.candidates.deinit(self.handle.alloc);
+    }
+
+    /// Lite infers a semantic retriever's missing index exactly as the
+    /// server does (`index_selection.bindRequest`), from its own catalog.
+    fn bindIndexAliases(ptr: *anyopaque, alloc: Allocator, table_name: []const u8, body: []const u8) anyerror!?query_api.BoundIndexAliases {
+        _ = table_name;
+        const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
+        const selection = @import("../api/index_selection.zig");
+        if (!try selection.mentionsAuto(alloc, body)) return null;
+        const merged_json = try liteMergedIndexesJsonAlloc(self.handle);
+        defer self.handle.alloc.free(merged_json);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        return switch (try selection.bindRequest(alloc, scratch.allocator(), merged_json, body)) {
+            .body => |bound| .{ .body = bound },
+            .none => error.SemanticIndexRequired,
+            .ambiguous => |names| {
+                self.candidates.clearRetainingCapacity();
+                for (names, 0..) |name, i| {
+                    if (i != 0) try self.candidates.appendSlice(self.handle.alloc, ", ");
+                    try self.candidates.appendSlice(self.handle.alloc, name);
+                }
+                return error.AmbiguousSemanticIndex;
+            },
+        };
+    }
 
     pub fn resolveDenseQuery(
         ptr: *anyopaque,
@@ -6132,6 +7020,7 @@ pub const LiteSemanticResolver = struct {
         _ = table_name;
         if (embedding_template != null) return error.UnsupportedQueryRequest;
         const self: *LiteSemanticResolver = @ptrCast(@alignCast(ptr));
+        if (!self.embeds) return error.UnsupportedQueryRequest;
         const handle = self.handle;
         const merged_json = try liteMergedIndexesJsonAlloc(handle);
         defer handle.alloc.free(merged_json);
@@ -6148,7 +7037,7 @@ pub const LiteSemanticResolver = struct {
     pub fn resolver(self: *LiteSemanticResolver) query_api.SemanticResolver {
         return .{
             .ptr = self,
-            .vtable = &.{ .resolve_dense_query = resolveDenseQuery },
+            .vtable = &.{ .bind_index_aliases = bindIndexAliases, .resolve_dense_query = resolveDenseQuery },
         };
     }
 };
@@ -6160,7 +7049,7 @@ pub fn searchPublicQueryJson(
     out_buf: *capi.Buffer,
 ) capi.ErrorCode {
     capi.clearLastError();
-    query_api.validateStoragePublicQueryRequest(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
+    query_api.validateStoragePublicQueryRequestWithOptions(handle.alloc, request_json.bytes(), .{ .relation_aggregations = true }) catch |err| return capi.mapError(err);
     // `linked_storage` says this compiled library links the full storage
     // internals -- true unconditionally for the default `libantfly` since
     // it is shared with the `antfly` executable -- not that `handle` is a
@@ -6190,41 +7079,145 @@ pub fn searchPublicQueryJson(
         }
     }
 
-    var lite_semantic_resolver = LiteSemanticResolver{ .handle = handle };
-    const semantic_resolver: ?query_api.SemanticResolver = if (handle.lite_profile == .native)
-        lite_semantic_resolver.resolver()
-    else
-        null;
+    var lite_semantic_resolver = LiteSemanticResolver{ .handle = handle, .embeds = handle.lite_profile == .native };
+    defer lite_semantic_resolver.deinit();
     var owned = query_api.parsePublicQueryRequest(
         handle.alloc,
-        semantic_resolver,
+        lite_semantic_resolver.resolver(),
         table_name,
         request_json.bytes(),
-    ) catch |err| return capi.mapError(err);
+    ) catch |err| {
+        if (err == error.AmbiguousSemanticIndex and lite_semantic_resolver.candidates.items.len != 0) {
+            var detail: [512]u8 = undefined;
+            return capi.mapErrorContext(err, std.fmt.bufPrint(&detail, "several embeddings indexes fit; name one of: {s}", .{lite_semantic_resolver.candidates.items}) catch "several embeddings indexes fit");
+        }
+        return capi.mapError(err);
+    };
     defer owned.deinit(handle.alloc);
     owned.req.graph_owning_table = table_name;
     owned.req.graph_index_complete_snapshot = true;
 
     const DbSearchQuery = struct {
-        const Result = db_mod.types.SearchResult;
+        const Result = struct {
+            search: db_mod.types.SearchResult,
+            meta: query_api.QueryResponseMeta,
+        };
         pub fn run(_: @This(), h: *Handle, req: db_mod.types.SearchRequest) !Result {
-            return h.database().*.search(h.alloc, req);
+            var search = try h.database().*.search(h.alloc, req);
+            errdefer search.deinit();
+            const aggregations = try liteQueryAggregationsAlloc(h, req, &search);
+            return .{ .search = search, .meta = .{ .aggregation_results = aggregations } };
         }
     };
     var result = runAtStampedGeneration(handle, &owned.req, DbSearchQuery{}) catch |err| return capi.mapError(err);
-    defer result.deinit();
+    defer result.search.deinit();
+    defer result.meta.deinit(handle.alloc);
 
     var response = query_api.encodeQueryResponses(
         handle.alloc,
         table_name,
         owned.req,
-        .{},
-        result,
+        result.meta,
+        result.search,
     ) catch |err| return capi.mapError(err);
     defer response.deinit(handle.alloc);
 
     out_buf.* = dupBytes(response.json) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     return .ok;
+}
+
+/// A Lite search's aggregations: ordinary ones over every match, and each
+/// `aggregations.<name>.from` relation over its members, read with the same
+/// engine. The page and graph results come from `result`; retriever lists and
+/// the fused window were captured by the search itself.
+fn liteQueryAggregationsAlloc(handle: *Handle, req: db_mod.types.SearchRequest, result: *const db_mod.types.SearchResult) ![]aggregations_mod.SearchAggregationResult {
+    if (req.aggregations_json.len == 0 and req.relation_aggregations_json.len == 0) return &.{};
+    const alloc = handle.alloc;
+    var out = std.ArrayListUnmanaged(aggregations_mod.SearchAggregationResult).empty;
+    errdefer {
+        for (out.items) |*item| item.deinit(alloc);
+        out.deinit(alloc);
+    }
+    const Aggregate = struct {
+        fn run(h: *Handle, out_list: *std.ArrayListUnmanaged(aggregations_mod.SearchAggregationResult), source_req: db_mod.types.SearchRequest, aggregations_json: []const u8) !void {
+            const a = h.alloc;
+            const plan = @import("../api/aggregation_plan.zig");
+            var full = plan.aggregationCollectionRequest(source_req, plan.aggregationFullResultBudget(), source_req.identity_read_generation);
+            full.aggregations_json = "";
+            full.relation_aggregations_json = "";
+            full.captured_relations = &.{};
+            full.relation_aggregation_sources = .{};
+            full.graph_queries = &.{};
+            // The rerun loads the paths these aggregations read.
+            var original = source_req;
+            original.aggregations_json = aggregations_json;
+            var source = try plan.collectFullResult(a, original, full, plan.SearchCapability.borrow(h.database()), "lite");
+            defer source.deinit();
+            const requests = try query_api.parseAggregationRequestsJson(a, aggregations_json);
+            defer query_api.freeAggregationRequests(a, requests);
+            const computed = try aggregations_mod.computeSearchAggregations(a, requests, source, .{
+                .index_manager = h.database().*.core.index_manager,
+                .full_text_index_name = source_req.index_name,
+                .identity_read_generation = source_req.identity_read_generation orelse 0,
+            });
+            var moved: usize = 0;
+            defer {
+                for (computed[moved..]) |*item| item.deinit(a);
+                a.free(computed);
+            }
+            try out_list.ensureUnusedCapacity(a, computed.len);
+            for (computed) |*item| {
+                // Labels may borrow from `source`, which is released here.
+                try aggregations_mod.cloneSearchAggregationResultLabelsDeep(a, item);
+                out_list.appendAssumeCapacity(item.*);
+                moved += 1;
+            }
+        }
+    };
+    if (req.aggregations_json.len > 0) try Aggregate.run(handle, &out, req, req.aggregations_json);
+    if (req.relation_aggregations_json.len == 0) return try out.toOwnedSlice(alloc);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, req.relation_aggregations_json, .{});
+    var groups = std.StringArrayHashMapUnmanaged(std.json.ObjectMap).empty;
+    var it = parsed.object.iterator();
+    while (it.next()) |entry| {
+        const from = entry.value_ptr.object.get("from").?.string;
+        const group = try groups.getOrPut(arena, from);
+        if (!group.found_existing) group.value_ptr.* = .empty;
+        try group.value_ptr.put(arena, entry.key_ptr.*, entry.value_ptr.object.get("aggregation").?);
+    }
+    for (groups.keys(), groups.values()) |from, aggregations| {
+        var ids = std.ArrayListUnmanaged([]const u8).empty;
+        if (std.mem.eql(u8, from, "$query_results")) {
+            for (result.hits) |hit| try ids.append(arena, hit.id);
+        } else if (std.mem.startsWith(u8, from, "$graph_results.")) {
+            const name = from["$graph_results.".len..];
+            const graph = for (result.graph_results) |graph| {
+                if (std.mem.eql(u8, graph.name, name)) break graph;
+            } else return error.InvalidQueryRequest;
+            for (graph.nodes) |node| {
+                if (node.table) |table| if (!std.mem.eql(u8, table, req.graph_owning_table)) continue;
+                try ids.append(arena, node.key);
+            }
+        } else if (result.relationMembers(from)) |members| {
+            for (members) |id| try ids.append(arena, id);
+        } else return error.UnsupportedQueryRequest;
+        var member_req: db_mod.types.SearchRequest = .{
+            .query = if (ids.items.len == 0) .{ .match_none = {} } else .match_all,
+            .filter_doc_ids = ids.items,
+            .filter_doc_ids_positive = true,
+            .identity_read_generation = req.identity_read_generation,
+            .execution_deadline_ns = req.execution_deadline_ns,
+            .cancellation = req.cancellation,
+        };
+        member_req.authorization_filter_query_json = req.authorization_filter_query_json;
+        const aggregations_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = aggregations }, .{});
+        try Aggregate.run(handle, &out, member_req, aggregations_json);
+    }
+    return try out.toOwnedSlice(alloc);
 }
 
 /// SQL over the embedded database catalog. Output is always freed by
@@ -6248,7 +7241,7 @@ pub fn antfly_db_sql_json(handle_ptr: ?*anyopaque, request_json: capi.Slice, out
         (if (@import("sql.zig").statementMayMutate(value.compiled.statement)) .mutation else .read_only)
     else |_|
         .read_only;
-    const guard = enterWithAdmissionRetry(entry, handle_ptr, .exclusive, intent, true).?;
+    var guard = enterWithAdmissionRetry(entry, handle_ptr, .exclusive, intent, true).?;
     defer guard.leaveAccess();
     if (guard.entry_error) |code| {
         return capi.ensureError(code, @src().fn_name);
@@ -6259,8 +7252,12 @@ pub fn antfly_db_sql_json(handle_ptr: ?*anyopaque, request_json: capi.Slice, out
     defer receipt_scope.end();
     // Managed owners require Raft routing and credentials supplied by API SQL.
     if (handle.storage_owner_context != null or handle.storage_owner_path != null or handle.storage_owner_group_id != 0 or handle.readable_lease_hook != null) return capi.recordError(.unsupported, @src().fn_name ++ ": storage owner binding is already configured");
+    // WS3: thread this call's own `HandleGuard` into the single-table SQL
+    // mutate path (see `sql.zig`'s `Adapter.writer_lane_hook`) so a write
+    // issued through `antfly_db_sql_json` releases the connection-level locks
+    // across its durability wait too, like every other capi write export.
     const result = if (prepared) |*value|
-        executePreparedEmbeddedSql(handle, "default", request_json.bytes(), &budget, value, out_buf)
+        executePreparedEmbeddedSql(handle, "default", request_json.bytes(), &budget, value, out_buf, writerLaneHookFromGuard(&guard))
     else |err|
         embeddedSqlPreparationFailure(handle, request_json.bytes(), err);
     result catch |err| {
@@ -6297,7 +7294,7 @@ const PreparedEmbeddedSql = struct {
     fn init(budget: *EmbeddedSqlBudget, request_json: []const u8) !PreparedEmbeddedSql {
         if (request_json.len > @import("sql.zig").runtime.resource_limits.request_bytes) return error.SqlRequestTooLarge;
         const a = budget.allocator();
-        var parsed = std.json.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always }) catch |err| {
+        var parsed = std.json.parseFromSlice(EmbeddedSqlRequest, a, request_json, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| {
             if (err == error.OutOfMemory) {
                 // A request-local program limit is distinct from shared
                 // preparation pressure (or a backing allocator failure).
@@ -6333,10 +7330,20 @@ pub fn executeEmbeddedSql(handle: *Handle, table_name: []const u8, request_json:
     var budget = EmbeddedSqlBudget{ .backing = handle.alloc, .limit = @import("sql.zig").runtime.resource_limits.preparation_bytes };
     var prepared = PreparedEmbeddedSql.init(&budget, request_json) catch |err| return embeddedSqlPreparationFailure(handle, request_json, err);
     defer prepared.deinit();
-    return executePreparedEmbeddedSql(handle, table_name, request_json, &budget, &prepared, out_buf);
+    // No `HandleGuard` in scope at this table-scoped entry point (unlike
+    // `antfly_db_sql_json`): keep pre-WS3 behavior rather than fabricate one.
+    return executePreparedEmbeddedSql(handle, table_name, request_json, &budget, &prepared, out_buf, null);
 }
 
-fn executePreparedEmbeddedSql(handle: *Handle, table_name: []const u8, request_json: []const u8, budget: *EmbeddedSqlBudget, prepared: *PreparedEmbeddedSql, out_buf: *capi.Buffer) !void {
+fn executePreparedEmbeddedSql(
+    handle: *Handle,
+    table_name: []const u8,
+    request_json: []const u8,
+    budget: *EmbeddedSqlBudget,
+    prepared: *PreparedEmbeddedSql,
+    out_buf: *capi.Buffer,
+    writer_lane_hook: ?@import("../storage/db/execution_resources.zig").WriterLaneReleaseHook,
+) !void {
     const session = try @import("sql_session.zig").requestSession(handle, request_json);
     errdefer if (session) |value| {
         if (value.active) value.failed = true;
@@ -6381,7 +7388,7 @@ fn executePreparedEmbeddedSql(handle: *Handle, table_name: []const u8, request_j
         if (value.failed) return error.SqlTransactionAborted;
         if (value.active and (compiled.statement == .create_table or compiled.statement == .drop_table or compiled.statement == .catalog_ddl or compiled.statement == .policy_ddl)) return error.UnsupportedSqlExecution;
     }
-    var adapter = sql.Adapter(antfly){ .graph_parameters = parsed.value.parameters, .transaction = session, .handle = handle, .db = handle.database(), .table_name = table_name, .read_only = !liteOpenModeCanWrite(handle.open_mode) or (if (session) |value| value.read_only else false) };
+    var adapter = sql.Adapter(antfly){ .graph_parameters = parsed.value.parameters, .transaction = session, .handle = handle, .db = handle.database(), .table_name = table_name, .read_only = !liteOpenModeCanWrite(handle.open_mode) or (if (session) |value| value.read_only else false), .writer_lane_hook = writer_lane_hook };
     var error_context: antfly.capi_dependencies.sql_errors.Context = .{};
     var result = sql.runtime.execute(handle.alloc, adapter.backend(), compiled, parsed.value.parameters, .{ .result_rows = parsed.value.limit, .error_context = &error_context }) catch |err| {
         if (err == error.SqlNotNullViolation or err == error.SqlUntranslatableCharacter) out_buf.* = try stringifyJson(.{ .@"error" = error_context.diagnostic(err) });
@@ -6442,6 +7449,26 @@ pub fn embeddedSqlCommitReceipt(reserved: *?[]u8, output: antfly.capi_dependenci
     return .{ .ptr = buffer.ptr, .len = buffer.len };
 }
 
+/// Convert the legacy C array to the named object used for aggregation
+/// projection planning. Duplicate names cannot be represented in that object.
+fn aggregationProjectionHint(arena: Allocator, requests: []const JsonSearchAggregationRequest) Allocator.Error!?std.json.Value {
+    var object: std.json.ObjectMap = .empty;
+    for (requests) |request| {
+        if (object.contains(request.name)) return null;
+        var fields: std.json.ObjectMap = .empty;
+        try fields.put(arena, "type", .{ .string = request.type });
+        try fields.put(arena, "field", .{ .string = request.field });
+        if (request.fixed_interval.len != 0) try fields.put(arena, "fixed_interval", .{ .string = request.fixed_interval });
+        if (request.calendar_interval.len != 0) try fields.put(arena, "calendar_interval", .{ .string = request.calendar_interval });
+        if (request.aggregations.len != 0) {
+            const nested = try aggregationProjectionHint(arena, request.aggregations) orelse return null;
+            try fields.put(arena, "sub_aggregations", nested);
+        }
+        try object.put(arena, request.name, .{ .object = fields });
+    }
+    return .{ .object = object };
+}
+
 pub fn antfly_db_search_json(
     handle_ptr: ?*anyopaque,
     request_json: capi.Slice,
@@ -6457,7 +7484,7 @@ pub fn antfly_db_search_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    if (requestLooksLikePublicQueryJson(request_json.bytes())) {
+    if (requestLooksLikePublicQueryJson(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err)) {
         return searchPublicQueryJson(handle, handle.selected_table_name orelse "docs", request_json, out_buf);
     }
     const Request = struct {
@@ -6550,20 +7577,29 @@ pub fn antfly_db_search_json(
 
     var aggregation_results: []JsonSearchAggregationResult = &.{};
     if (parsed.value.aggregations.len > 0) {
-        var agg_source_is_full = result.hits.len == result.total_hits;
+        const plan = @import("../api/aggregation_plan.zig");
         var full_result: ?db_mod.types.SearchResult = null;
         defer {
             if (full_result) |*value| value.deinit();
         }
-        if (!agg_source_is_full) {
-            if (result.total_hits > aggregations_mod.max_aggregation_source_hits)
-                return capi.mapError(error.QueryCandidateBudgetExceeded);
-            var agg_req = req;
-            agg_req.offset = 0;
-            agg_req.limit = if (result.total_hits == 0) 1 else result.total_hits;
-            agg_req.include_stored = true;
-            full_result = executeLocalSearch(handle, agg_req) catch |err| return capi.mapError(err);
-            agg_source_is_full = true;
+        if (!req.include_stored or !plan.aggregationCanUseCurrentResult(req, result)) {
+            var agg_req = plan.aggregationFullResultRequest(req, result, "legacy Lite search") catch |err| return capi.mapError(err);
+            // The rerun feeds only these aggregations; typed doc-value columns
+            // can answer it without loading every stored document.
+            var aggregations_scratch = std.heap.ArenaAllocator.init(handle.alloc);
+            defer aggregations_scratch.deinit();
+            const scratch = aggregations_scratch.allocator();
+            if (aggregationProjectionHint(scratch, parsed.value.aggregations) catch |err| return capi.mapError(err)) |hint| {
+                agg_req.doc_value_aggregations_json = std.json.Stringify.valueAlloc(scratch, hint, .{}) catch |err| return capi.mapError(err);
+            }
+            const Searcher = struct {
+                handle: *Handle,
+
+                pub fn search(self: @This(), _: Allocator, request: db_mod.types.SearchRequest) !db_mod.types.SearchResult {
+                    return executeLocalSearch(self.handle, request);
+                }
+            };
+            full_result = plan.collectAggregationFullResult(handle.alloc, req, agg_req, Searcher{ .handle = handle }, "legacy Lite search") catch |err| return capi.mapError(err);
         }
         const source = if (full_result) |*value| value else &result;
         const requests = toAggregationRequest(handle.alloc, parsed.value.aggregations) catch |err| return capi.mapErrorContext(err, @src().fn_name);
@@ -7987,7 +9023,7 @@ pub fn antfly_db_resolve_query_json(handle_ptr: ?*anyopaque, resolver_name: capi
             defer producer_handle.query_producer_mutex.unlock(handleLockIo());
             if (producer_handle.query_producer == null) {
                 const io = handle.database().backend_runtime.io() orelse return capi.mapErrorContext(error.SqlFeatureNotSupported, "query extraction requires a backend IO runtime");
-                producer_handle.query_producer = @import("../asset_producer_runtime.zig").Runtime.createOwned(alloc, io, .{ .antfly_provider = producer_handle.liteAntflyProvider() }) catch |err| return capi.mapErrorContext(err, "creating query extractor runtime");
+                producer_handle.query_producer = @import("../asset_producer_runtime.zig").Runtime.createOwned(alloc, io, .{ .antfly_provider = producer_handle.liteAntflyProvider(), .inference_connections = inferenceConnections(producer_handle) }) catch |err| return capi.mapErrorContext(err, "creating query extractor runtime");
             }
         }
         const extracted = if (text) |value| extracted: {
@@ -9276,8 +10312,11 @@ fn addIndexJsonRegistered(
         .object => std.json.Stringify.valueAlloc(a, config, .{}) catch |err| return capi.mapError(err),
         else => return capi.mapError(error.InvalidIndexConfig),
     } else std.json.Stringify.valueAlloc(a, index_value, .{}) catch |err| return capi.mapError(err);
+    const policy = @import("../api/coverage_policy.zig");
+    const recipe = if (config_value != null) std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err) else index_value;
+    policy.validateIndexRecipeFields(recipe) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
     const kind: db_mod.types.IndexKind = if (std.mem.eql(u8, discriminator.string, "embeddings")) blk: {
-        const config = std.json.parseFromSliceLeaky(std.json.Value, a, normalized_config, .{}) catch |err| return capi.mapError(err);
+        const config = recipe;
         if (config != .object) return capi.mapError(error.InvalidIndexConfig);
         if (config.object.get("sparse")) |sparse| {
             if (sparse != .bool) return capi.mapErrorContext(error.InvalidArgument, @src().fn_name ++ ": sparse must be a JSON boolean");
@@ -9334,8 +10373,15 @@ fn addIndexJsonRegistered(
     // public-shaped dense/sparse config; the server always translates first
     // (see `litePhysicalIndexConfigJson`). Every other handle keeps calling
     // `db.addIndex` with exactly the config it was given, unchanged.
-    const stored_config_json = if (handle.lite_profile == .native)
-        litePhysicalIndexConfigJson(handle.alloc, kind, parsed.value.name, parsed.value.config_json, handle.liteAntflyProvider()) catch |err| {
+    const connections = inferenceConnections(handle);
+    const stored_config_json = if (handle.lite_profile == .native or connections != null)
+        litePhysicalIndexConfigJson(handle.alloc, kind, parsed.value.name, parsed.value.config_json, .{
+            .antfly_provider = handle.liteAntflyProvider(),
+            .inference_connections = connections,
+            .io = if (connections != null) handle.database().backend_runtime.io() else null,
+            .source_table = handle.selected_table_name orelse "default",
+            .enable_index_attribution = connections != null,
+        }) catch |err| {
             if (rollback) |*undo| undo.restore();
             return capi.mapError(err);
         }
@@ -9465,11 +10511,26 @@ pub fn antfly_db_add_enrichment_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var parsed = std.json.parseFromSlice(db_mod.types.EnrichmentConfig, handle.alloc, config_json.bytes(), .{
-        .ignore_unknown_fields = true,
-    }) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    const policy = @import("../api/coverage_policy.zig");
+    var parsed = std.json.parseFromSlice(std.json.Value, handle.alloc, config_json.bytes(), .{}) catch |err| return capi.mapErrorContext(err, @src().fn_name);
     defer parsed.deinit();
-    handle.database().*.addEnrichment(parsed.value) catch |err| return capi.mapError(err);
+    policy.validateRecipeFields(parsed.value) catch |err| return capi.mapErrorContext(error.InvalidArgument, policy.recipeFieldErrorMessage(err).?);
+    var config = indexes_api.parseArtifactEnrichment(handle.alloc, parsed.value, null) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    defer config.deinit(handle.alloc);
+    const context_dependencies = @import("context_dependencies.zig");
+    context_dependencies.resolveEnrichment(handle, handle.alloc, config_json.bytes(), &config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    // A derived enrichment without its own sources can still close a loop
+    // through what its source artifact reads.
+    if (config.context_sources_json.len != 0 or config.source_artifact_name.len != 0) {
+        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
+        context_dependencies.rejectCrossTableCycle(handle, handle.database(), config) catch |err| return capi.mapErrorContext(err, @src().fn_name);
+    }
+    handle.database().*.addEnrichment(config) catch |err| return capi.mapError(err);
+    if (config.context_sources_json.len != 0) {
+        // Every namespace must be open so inbound dependents are complete.
+        @import("tables.zig").ensureDiscovered(@import("context_dependencies.zig").rootOf(handle)) catch |err| return capi.mapError(err);
+    }
+    context_dependencies.sync(handle) catch |err| return capi.mapError(err);
     refreshLiteManagedEmbeddingRuntime(handle) catch |err| return capi.mapError(err);
     return .ok;
 }
@@ -10076,12 +11137,16 @@ test "issue1015 concurrent Lite handles sustain primary writes and full-text cat
                 const request = try std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"k:{d}:{d}\":{{\"search_text\":\"raft snapshot number {d}\"}}}},\"sync_level\":\"write\"}}", .{ self.ordinal, i, i });
                 var output: capi.Buffer = .{};
                 defer antfly_buffer_free(&output);
-                try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(handle, .{ .ptr = request.ptr, .len = request.len }, &output));
+                const write_code = antfly_db_batch_json(handle, .{ .ptr = request.ptr, .len = request.len }, &output);
+                if (write_code != .ok) std.debug.print("issue1015 worker {d} write {d} failed: {s}\n", .{ self.ordinal, i, std.mem.span(antfly_last_error_detail()) });
+                try std.testing.expectEqual(capi.ErrorCode.ok, write_code);
                 if (i % 50 == 0) {
                     const query = "{\"full_text_search\":{\"match\":{\"field\":\"search_text\",\"text\":\"raft\"}},\"limit\":5}";
                     var hits: capi.Buffer = .{};
                     defer antfly_buffer_free(&hits);
-                    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_search_json(handle, .{ .ptr = query.ptr, .len = query.len }, &hits));
+                    const search_code = antfly_db_search_json(handle, .{ .ptr = query.ptr, .len = query.len }, &hits);
+                    if (search_code != .ok) std.debug.print("issue1015 worker {d} search {d} failed: {s}\n", .{ self.ordinal, i, std.mem.span(antfly_last_error_detail()) });
+                    try std.testing.expectEqual(capi.ErrorCode.ok, search_code);
                 }
             }
             // Primary availability alone is insufficient: every secondary must
@@ -10102,6 +11167,8 @@ test "issue1015 concurrent Lite handles sustain primary writes and full-text cat
         const path = try std.fmt.allocPrintSentinel(alloc, "{s}/db-{d}.aflite", .{ directory.path(), ordinal }, 0);
         errdefer alloc.free(path);
         worker.* = .{ .path = path, .ordinal = ordinal, .start = &start };
+        // 8 MiB, like a default thread: a write that reopens the serving
+        // runtime opens it on a thread of its own (`callOnOpenStack`).
         thread.* = try std.Thread.spawn(.{ .stack_size = 8 * 1024 * 1024 }, Worker.run, .{worker});
         spawned += 1;
     }
@@ -10111,6 +11178,665 @@ test "issue1015 concurrent Lite handles sustain primary writes and full-text cat
     spawned = 0;
     defer for (workers[0..joined]) |worker| alloc.free(worker.path);
     for (workers[0..joined]) |worker| if (worker.failure) |err| return err;
+}
+
+test "capi SQL owns composite expression partial declarations and exact NUMERIC domains across restart" {
+    const Test = struct {
+        fn execute(a: Allocator, id: ?*anyopaque, statement: []const u8) !std.json.Value {
+            return executeParameters(a, id, statement, &.{});
+        }
+        fn executeParameters(a: Allocator, id: ?*anyopaque, statement: []const u8, parameters: []const std.json.Value) !std.json.Value {
+            const request = try std.json.Stringify.valueAlloc(a, .{ .statement = statement, .parameters = parameters }, .{});
+            var output: capi.Buffer = .{};
+            defer antfly_buffer_free(&output);
+            const code = antfly_db_sql_json(id, .fromSlice(request), &output);
+            if (code != .ok) std.debug.print("SQL fixture failed: {s}: {s}\n", .{ statement, if (output.ptr) |bytes| bytes[0..output.len] else "no diagnostic" });
+            try std.testing.expectEqual(capi.ErrorCode.ok, code);
+            return std.json.parseFromSliceLeaky(std.json.Value, a, output.ptr.?[0..output.len], .{ .allocate = .alloc_always });
+        }
+        fn reject(a: Allocator, id: ?*anyopaque, statement: []const u8, expected_code: []const u8) !void {
+            const request = try std.json.Stringify.valueAlloc(a, .{ .statement = statement }, .{});
+            var output: capi.Buffer = .{};
+            defer antfly_buffer_free(&output);
+            try std.testing.expect(antfly_db_sql_json(id, .fromSlice(request), &output) != .ok);
+            const diagnostic = try std.json.parseFromSliceLeaky(std.json.Value, a, output.ptr.?[0..output.len], .{ .allocate = .alloc_always });
+            try std.testing.expectEqualStrings(expected_code, diagnostic.object.get("error").?.object.get("code").?.string);
+        }
+        fn checkRow(result: std.json.Value, expected: []const u8) !void {
+            const rows = result.object.get("rows").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), rows.len);
+            try std.testing.expectEqualStrings(expected, rows[0].array.items[0].string);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var directory = try TestDirectory.init("sql-index-numeric-binding");
+    defer directory.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, directory.path());
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/db.aflite", .{directory.path()}, 0);
+    const options: LiteResolvedOpenOptions = .{ .no_sync = true, .profile = .hosted, .busy_timeout_ms = 5000 };
+    const first = try openLiteHandleAlloc(path, options, true);
+    const first_id = try publishHandle(first);
+    defer antfly_db_close(first_id);
+    _ = try Test.execute(a, first_id, "CREATE TABLE invoices (amount NUMERIC(20,4), label TEXT, tenant BIGINT)");
+    _ = try Test.execute(a, first_id, "CREATE TABLE range_values (value numrange, dates daterange, ts tsrange, tz tstzrange)");
+    _ = try Test.execute(a, first_id, "INSERT INTO range_values (_id,value,dates,ts,tz) VALUES ('ranges','[1.00,10.000)'::numrange,'[2025-01-01,2025-02-01]'::daterange,tsrange('2000-01-01 00:00:00','2000-01-02 00:00:00'),tstzrange('2000-01-01T01:00:00+01:00','2000-01-02T00:00:00Z'))");
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT value FROM range_values"), "[1.00,10.000)");
+    _ = try Test.execute(a, first_id, "INSERT INTO invoices (_id,amount,label,tenant) VALUES ('one',9007199254740993.1250,'READY',7)");
+    // A schema CAS alone cannot validate existing rows. The embedded adapter
+    // must not expose tightening through its generic DDL fallback.
+    try Test.reject(a, first_id, "ALTER TABLE invoices ALTER COLUMN amount SET NOT NULL", "0A000");
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT amount FROM invoices"), "9007199254740993.1250");
+    _ = try Test.execute(a, first_id, "CREATE TABLE nullable_columns (id BIGINT NOT NULL DEFAULT 1, g BIGINT GENERATED ALWAYS AS (id+1) STORED)");
+    _ = try Test.execute(a, first_id, "INSERT INTO nullable_columns (_id) VALUES ('one')");
+    _ = try Test.execute(a, first_id, "ALTER TABLE nullable_columns ALTER COLUMN id SET NOT NULL");
+    _ = try Test.execute(a, first_id, "ALTER TABLE nullable_columns ALTER COLUMN id DROP NOT NULL");
+    _ = try Test.execute(a, first_id, "INSERT INTO nullable_columns (_id,id) VALUES ('two',NULL)");
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT g FROM nullable_columns WHERE _id='one'"), "2");
+    _ = try Test.execute(a, first_id, "CREATE INDEX tenant_idx ON invoices(tenant)");
+    _ = try Test.execute(a, first_id, "CREATE INDEX mixed_idx ON invoices(tenant DESC NULLS FIRST,lower(label)) INCLUDE(amount) WHERE tenant>0");
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT amount FROM invoices WHERE tenant=7 AND tenant>0 AND lower(label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1250");
+    const table = blk: {
+        const guard = enterHandle(first_id, .exclusive).?;
+        defer guard.leave();
+        try std.testing.expect(guard.entry_error == null);
+        var adapter = @import("sql.zig").Adapter(antfly){ .handle = guard.handle, .db = &guard.handle.db, .table_name = "default" };
+        const backend = adapter.backend();
+        const resolved = try backend.vtable.resolve(backend.ptr, a, .{ .table = "invoices" }, .read);
+        const indexed_db = try @import("tables.zig").get(guard.handle, "invoices");
+        for (0..256) |_| {
+            if ((try indexed_db.relationalIndexBuildStatus("mixed_idx")).state == .ready) break;
+            _ = try indexed_db.buildRelationalIndexStep("mixed_idx", .{});
+        }
+        try std.testing.expectEqual(.ready, (try indexed_db.relationalIndexBuildStatus("mixed_idx")).state);
+        break :blk resolved;
+    };
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT amount FROM invoices WHERE tenant=7 AND tenant>0 AND lower(label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1250");
+    const no_match = try Test.executeParameters(a, first_id, "SELECT amount FROM invoices WHERE tenant=7 AND tenant>0 AND lower(label)=$1", &.{.{ .string = "missing" }});
+    try std.testing.expectEqual(@as(usize, 0), no_match.object.get("rows").?.array.items.len);
+    const amount = try table.column("amount");
+    try std.testing.expectEqual(.numeric, amount.element_type.?);
+    try std.testing.expectEqual(@as(u16, 20), amount.numeric_modifier.?.precision);
+    try std.testing.expectEqual(@as(i16, 4), amount.numeric_modifier.?.scale);
+    try std.testing.expectEqual(@as(usize, 2), table.index_definitions.len);
+    const mixed = table.index_definitions[1];
+    try std.testing.expectEqualStrings("mixed_idx", mixed.name);
+    try std.testing.expectEqualStrings("tenant", mixed.keys[0].column);
+    try std.testing.expectEqual(.desc, mixed.keys[0].direction);
+    try std.testing.expectEqual(.first, mixed.keys[0].nulls);
+    try std.testing.expectEqualStrings("lower_ascii", mixed.keys[1].expression.?.object.get("op").?.string);
+    try std.testing.expectEqualDeep(mixed.keys[1].identity.?, try mixed.keys[1].bindIdentity(a, try table.expressionSchemaLeaky(a)));
+    try std.testing.expectEqualStrings("amount", mixed.include_columns[0]);
+    try std.testing.expectEqualStrings("tenant", mixed.where[0].column);
+    try std.testing.expectEqual(.gt, mixed.where[0].op);
+    _ = try Test.execute(a, first_id, "CREATE INDEX default_label_idx ON invoices(coalesce(label,'empty'))");
+    {
+        const guard = enterHandle(first_id, .exclusive).?;
+        defer guard.leave();
+        const indexed_db = try @import("tables.zig").get(guard.handle, "invoices");
+        for (0..256) |_| {
+            if ((try indexed_db.relationalIndexBuildStatus("default_label_idx")).state == .ready) break;
+            _ = try indexed_db.buildRelationalIndexStep("default_label_idx", .{});
+        }
+        try std.testing.expectEqual(.ready, (try indexed_db.relationalIndexBuildStatus("default_label_idx")).state);
+    }
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT p.amount FROM invoices p CROSS JOIN invoices q WHERE p.tenant=7 AND p.tenant>0 AND lower(p.label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1250");
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT p.amount FROM invoices p LEFT JOIN invoices q ON true WHERE lower(q.label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1250");
+    for ([_][]const u8{
+        "SELECT p.amount FROM invoices p LEFT JOIN invoices q ON true WHERE coalesce(q.label,'empty')='empty'",
+        "SELECT p.amount FROM invoices p FULL JOIN invoices q ON true WHERE coalesce(q.label,'empty')='empty'",
+    }) |statement| {
+        const filtered = try Test.execute(a, first_id, statement);
+        try std.testing.expectEqual(@as(usize, 0), filtered.object.get("rows").?.array.items.len);
+    }
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT p.amount FROM invoices p LEFT JOIN invoices q ON coalesce(q.label,'empty')='empty'"), "9007199254740993.1250");
+    _ = try Test.execute(a, first_id, "INSERT INTO invoices (_id,amount,label,tenant) VALUES ('two',2.0000,'OTHER',8)");
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT p.amount FROM invoices p WHERE p._id='one'"), "9007199254740993.1250");
+    try Test.checkRow(try Test.execute(a, first_id, "SELECT p.amount FROM invoices p WHERE p.amount=9007199254740993.1250"), "9007199254740993.1250");
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT amount FROM invoices WHERE amount=$1", &.{.{ .number_string = "9007199254740993.1250" }}), "9007199254740993.1250");
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT p.amount FROM invoices p WHERE p.amount=$1", &.{.{ .number_string = "9007199254740993.1250" }}), "9007199254740993.1250");
+    try Test.checkRow(try Test.executeParameters(a, first_id, "SELECT p.amount FROM (SELECT amount FROM invoices) p WHERE p.amount=$1", &.{.{ .number_string = "9007199254740993.1250" }}), "9007199254740993.1250");
+    try Test.checkRow(try Test.execute(a, first_id, "UPDATE invoices p SET amount=p.amount FROM invoices q WHERE p._id='one' AND q._id='two' AND q.tenant=8 RETURNING p.amount"), "9007199254740993.1250");
+    const numeric_miss = try Test.execute(a, first_id, "SELECT p.amount FROM invoices p WHERE p.amount=9007199254740993.1251");
+    try std.testing.expectEqual(@as(usize, 0), numeric_miss.object.get("rows").?.array.items.len);
+    const limited = try Test.execute(a, first_id, "SELECT p.amount FROM (SELECT amount,label FROM invoices ORDER BY _id LIMIT 1) p WHERE coalesce(p.label,'empty')='OTHER'");
+    try std.testing.expectEqual(@as(usize, 0), limited.object.get("rows").?.array.items.len);
+    const shared = try Test.execute(a, first_id, "WITH c AS MATERIALIZED (SELECT amount,label FROM invoices) SELECT p.amount FROM c p CROSS JOIN c q WHERE lower(p.label)='ready'");
+    try std.testing.expectEqual(@as(usize, 2), shared.object.get("rows").?.array.items.len);
+    try Test.checkRow(try Test.execute(a, first_id, "WITH c AS MATERIALIZED (SELECT amount,label FROM invoices WHERE lower(label)='ready') SELECT p.amount FROM c p CROSS JOIN c q"), "9007199254740993.1250");
+    _ = try Test.execute(a, first_id, "DELETE FROM invoices WHERE _id='two'");
+    try Test.checkRow(try Test.execute(a, first_id, "UPDATE invoices SET amount=amount+0.0001 RETURNING amount"), "9007199254740993.1251");
+    antfly_db_close(first_id);
+    // Retained bindings must not borrow the retired database/schema parser.
+    try std.testing.expectEqualStrings("label", mixed.keys[1].expression.?.object.get("args").?.array.items[0].object.get("column").?.string);
+    const reopened = try openLiteHandleAlloc(path, options, false);
+    const reopened_id = try publishHandle(reopened);
+    defer antfly_db_close(reopened_id);
+    try Test.checkRow(try Test.execute(a, reopened_id, "SELECT amount FROM invoices"), "9007199254740993.1251");
+    try Test.checkRow(try Test.execute(a, reopened_id, "UPDATE invoices SET amount=amount+0.0001 RETURNING amount"), "9007199254740993.1252");
+    try Test.reject(a, reopened_id, "UPDATE invoices SET amount=abs('-9223372036854775808'::bigint)", "22003");
+    try Test.checkRow(try Test.execute(a, reopened_id, "SELECT amount FROM invoices"), "9007199254740993.1252");
+    try Test.reject(a, reopened_id, "UPDATE invoices SET amount='1.2300'::text", "42804");
+    try Test.checkRow(try Test.execute(a, reopened_id, "SELECT amount FROM invoices"), "9007199254740993.1252");
+    // JSON numeric tokens must reach the contextual NUMERIC frame directly,
+    // rather than acquiring binary64 rounding before parameter preparation.
+    try Test.checkRow(try Test.executeParameters(a, reopened_id, "UPDATE invoices SET amount=$1 RETURNING amount", &.{.{ .number_string = "9007199254740993.1253" }}), "9007199254740993.1253");
+    antfly_db_close(reopened_id);
+    const final_owner = try openLiteHandleAlloc(path, options, false);
+    const final_id = try publishHandle(final_owner);
+    defer antfly_db_close(final_id);
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT value FROM range_values"), "[1.00,10.000)");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT value FROM range_values WHERE value='[1,10)'"), "[1.00,10.000)");
+    try Test.checkRow(try Test.executeParameters(a, final_id, "SELECT value FROM range_values WHERE value=$1::numrange", &.{.{ .string = "[1,10)" }}), "[1.00,10.000)");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT dates FROM range_values"), "[2025-01-01,2025-02-02)");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT ts FROM range_values"), "[\"2000-01-01 00:00:00\",\"2000-01-02 00:00:00\")");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT tz FROM range_values"), "[\"2000-01-01 00:00:00+00\",\"2000-01-02 00:00:00+00\")");
+    try Test.reject(a, final_id, "ALTER TABLE invoices ALTER COLUMN amount SET NOT NULL", "0A000");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT g FROM nullable_columns WHERE _id='one'"), "2");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT count(*) FROM nullable_columns WHERE id IS NULL AND g IS NULL"), "1");
+    try Test.checkRow(try Test.execute(a, final_id, "SELECT amount FROM invoices"), "9007199254740993.1253");
+    try Test.checkRow(try Test.executeParameters(a, final_id, "SELECT amount FROM invoices WHERE tenant=7 AND tenant>0 AND lower(label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1253");
+    try Test.checkRow(try Test.executeParameters(a, final_id, "SELECT p.amount FROM invoices p CROSS JOIN invoices q WHERE p.tenant=7 AND p.tenant>0 AND lower(p.label)=$1", &.{.{ .string = "ready" }}), "9007199254740993.1253");
+}
+
+/// WS3: a single-document write's `sync_level: "write"` batch, through the
+/// same public C ABI entry point an embedder's threads share.
+fn ws3WriterLaneProbeWrite(handle: ?*anyopaque, ordinal: usize, index: usize) !void {
+    var request_buffer: [160]u8 = undefined;
+    const request = try std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"k:{d}:{d}\":{{\"v\":\"writer lane probe\"}}}},\"sync_level\":\"write\"}}", .{ ordinal, index });
+    var output: capi.Buffer = .{};
+    defer antfly_buffer_free(&output);
+    const code = antfly_db_batch_json(handle, .{ .ptr = request.ptr, .len = request.len }, &output);
+    if (code != .ok) std.debug.print("writer {d} write {d} failed: {s}\n", .{ ordinal, index, std.mem.span(antfly_last_error_detail()) });
+    try std.testing.expectEqual(capi.ErrorCode.ok, code);
+}
+
+/// This used to read `connection.owner.current`'s live `NativeFile.
+/// test_sync_calls` directly. That counter resets to zero every time
+/// `Owner.refresh`'s slow path replaces `owner.current` with a fresh
+/// `NativeFile` (a vacuum/compaction-triggered reopen, or any of `refresh`'s
+/// other slow-path reasons) -- which measurably happens even within one of
+/// this test's short 64-write runs (confirmed empirically: before this fix,
+/// a plain saturating subtraction across such a swap silently read as "0
+/// syncs" for the shared-handle scenario -- the new file's barely-
+/// incremented counter minus the old file's much larger one, floored at 0
+/// instead of underflowing -- a measurement artifact that looked like
+/// perfect fsync sharing rather than an invalid sample spanning two
+/// generations). `Owner.test_cumulative_sync_calls` (lite_connection.zig)
+/// carries every outgoing generation's final count forward across such a
+/// swap, so `that + the live generation's own counter` is a true running
+/// total regardless of how many swaps happened in between two reads.
+fn ws3WriterLaneTestSyncCalls(handle_ptr: ?*anyopaque) u64 {
+    const entry = HandleEntry.capture(handle_ptr).?;
+    defer entry.release();
+    const connection = entry.lock_handle.lite_connection.?;
+    // `owner.current`/`owner.test_cumulative_sync_calls`, not
+    // `connection.current`: all connections to the same path share one
+    // `Owner`, so this stays correct even if a different connection's
+    // refresh moved the owner's current generation since this handle last
+    // looked.
+    const owner = connection.owner;
+    return owner.test_cumulative_sync_calls.load(.monotonic) +
+        owner.current.?.owned_lite_backend.?.native_docstore.?.file.test_sync_calls.load(.monotonic);
+}
+
+/// Group-commit counters (`Store.test_groups_total`/`test_group_members_total`)
+/// as running totals across `Owner.refresh` generation swaps, bridged the
+/// same way as `ws3WriterLaneTestSyncCalls`.
+fn ws3WriterLaneTestGroups(handle_ptr: ?*anyopaque) struct { groups: u64, members: u64 } {
+    const entry = HandleEntry.capture(handle_ptr).?;
+    defer entry.release();
+    const owner = entry.lock_handle.lite_connection.?.owner;
+    const store = owner.current.?.owned_lite_backend.?.native_docstore.?;
+    return .{
+        .groups = owner.test_cumulative_groups.load(.monotonic) + store.test_groups_total.load(.acquire),
+        .members = owner.test_cumulative_group_members.load(.monotonic) + store.test_group_members_total.load(.acquire),
+    };
+}
+
+// WS3 acceptance test (lite-single-commit-write-path.md §6 test 9's shape,
+// adapted to the capi layer): concurrent single-doc writers through the
+// public C API, sharing one handle and then separate handles to the same
+// path, group-commit their fsyncs instead of serializing behind the DB
+// apply lock and the capi connection gate across the whole call.
+test "WS3 writer lane: concurrent public-API writers share group-commit fsyncs" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const writes_per_run = 64;
+    const writer_count = 8;
+    const create_options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite, .busy_timeout_ms = 60000 };
+
+    const Worker = struct {
+        handle: ?*anyopaque,
+        ordinal: usize,
+        count: usize,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..self.count) |i| ws3WriterLaneProbeWrite(self.handle, self.ordinal, i) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    };
+
+    const Scenario = struct {
+        fn run(dir_name: []const u8, writer_handles: []const ?*anyopaque) !struct { syncs: u64, writes: usize } {
+            const before = ws3WriterLaneTestSyncCalls(writer_handles[0]);
+            var start = std.atomic.Value(bool).init(false);
+            var workers: [writer_count]Worker = undefined;
+            var threads: [writer_count]std.Thread = undefined;
+            // `writer_count` threads are spawned below regardless of how
+            // many distinct handles back them (1 for "shared", writer_count
+            // for "separate"), so the total write volume this scenario
+            // issues scales with `writer_count`, not `writer_handles.len`.
+            // Dividing by `writer_handles.len` here (as this used to) only
+            // happened to be correct for "separate" (where the two are
+            // equal); for "shared" it silently ran `writer_count`x the
+            // intended total writes (512 instead of 64 for this test's
+            // numbers) while still reporting the smaller, intended total --
+            // undercounting `.writes` by exactly `writer_count` and making
+            // the shared-handle scenario look `writer_count`x worse per
+            // write than it actually was. Confirmed empirically: before this
+            // fix, the shared-handle case measured 1024 real syncs over 512
+            // real writes (2.000/write, identical to solo) but reported
+            // 1024/64 = 16.000/write.
+            const per_writer = writes_per_run / writer_count;
+            for (&workers, &threads, 0..) |*worker, *thread, ordinal| {
+                worker.* = .{ .handle = writer_handles[ordinal % writer_handles.len], .ordinal = ordinal, .count = per_writer, .start = &start };
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
+            }
+            start.store(true, .release);
+            for (threads) |thread| thread.join();
+            for (workers) |worker| if (worker.failure) |err| return err;
+            const after = ws3WriterLaneTestSyncCalls(writer_handles[0]);
+            _ = dir_name;
+            // Plain subtraction is safe now: `ws3WriterLaneTestSyncCalls`
+            // returns a running total stable across any `Owner.refresh`
+            // generation swap in between (see its doc comment).
+            return .{ .syncs = after - before, .writes = per_writer * writer_count };
+        }
+    };
+
+    // Baseline: one writer, one handle -- nothing to share a group with.
+    var solo_dir = try TestDirectory.init("ws3-writer-lane-solo");
+    defer solo_dir.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, solo_dir.path());
+    const solo_path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{solo_dir.path()}, 0);
+    defer alloc.free(solo_path);
+    var solo_handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(solo_path, &create_options, &solo_handle));
+    defer antfly_db_close(solo_handle);
+    const solo_before = ws3WriterLaneTestSyncCalls(solo_handle);
+    for (0..writes_per_run) |i| try ws3WriterLaneProbeWrite(solo_handle, 0, i);
+    const solo_after = ws3WriterLaneTestSyncCalls(solo_handle);
+    const solo_syncs = solo_after - solo_before;
+    const solo_per_write: f64 = @as(f64, @floatFromInt(solo_syncs)) / @as(f64, @floatFromInt(writes_per_run));
+
+    // Eight writer threads sharing one handle (one Connection, one QueuedMutex
+    // and gate): each write stages under the DB apply lock, then (WS3)
+    // releases the capi connection lock before waiting on its own ticket, so
+    // whichever thread leads a group's fsync can cover every member staged
+    // while it ran.
+    var shared_dir = try TestDirectory.init("ws3-writer-lane-shared-handle");
+    defer shared_dir.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, shared_dir.path());
+    const shared_path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{shared_dir.path()}, 0);
+    defer alloc.free(shared_path);
+    var shared_handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(shared_path, &create_options, &shared_handle));
+    defer antfly_db_close(shared_handle);
+    const shared_result = try Scenario.run("shared", &.{shared_handle});
+    const shared_per_write: f64 = @as(f64, @floatFromInt(shared_result.syncs)) / @as(f64, @floatFromInt(shared_result.writes));
+
+    // Eight writer threads, eight separate handles opened to the same path:
+    // the lane's lease-handoff (`QueuedMutex.retainForWaiter`/`takeRetained`
+    // on the path gate, shared process-wide by path) is what lets these
+    // also group-commit, since there is no shared `Connection` here.
+    var separate_dir = try TestDirectory.init("ws3-writer-lane-separate-handles");
+    defer separate_dir.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, separate_dir.path());
+    const separate_path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{separate_dir.path()}, 0);
+    defer alloc.free(separate_path);
+    var separate_handles: [writer_count]?*anyopaque = undefined;
+    var opened: usize = 0;
+    defer for (separate_handles[0..opened]) |handle| antfly_db_close(handle);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(separate_path, &create_options, &separate_handles[0]));
+    opened = 1;
+    const open_options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite, .busy_timeout_ms = 60000 };
+    for (separate_handles[1..]) |*slot| {
+        // Separate `*anyopaque` handles, separate `Connection`s, but the same
+        // path's `PathGate` (process-wide by path): this is where the lane's
+        // lease-handoff, not any per-Connection mutex, has to do the work.
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_options(separate_path, &open_options, slot));
+        opened += 1;
+    }
+    const separate_result = try Scenario.run("separate", &separate_handles);
+    const separate_per_write: f64 = @as(f64, @floatFromInt(separate_result.syncs)) / @as(f64, @floatFromInt(separate_result.writes));
+
+    std.debug.print(
+        "WS3 writer lane: solo {d}/{d} writes ({d:.3}/write); {d} writers shared handle {d}/{d} ({d:.3}/write); {d} writers separate handles {d}/{d} ({d:.3}/write)\n",
+        .{ solo_syncs, writes_per_run, solo_per_write, writer_count, shared_result.syncs, shared_result.writes, shared_per_write, writer_count, separate_result.syncs, separate_result.writes, separate_per_write },
+    );
+
+    // Directional, not an exact ceiling: the design doc's ~0.25 target
+    // assumes an otherwise idle machine, and this suite can run alongside
+    // other heavy concurrent builds on a shared box. The invariant that
+    // must always hold is that concurrent writers group-commit at least as
+    // well as one writer alone, never worse (each write still costs exactly
+    // one fsync in the worst case of zero sharing).
+    try std.testing.expect(shared_per_write <= solo_per_write + 0.01);
+    try std.testing.expect(separate_per_write <= solo_per_write + 0.01);
+    // Writers on separate handles must actually share syncs: the leader
+    // waits (bounded by one sync) for a writer still staging under the
+    // lane. Measured about 0.5x solo in Debug; 0.9x leaves room for load.
+    try std.testing.expect(separate_per_write <= solo_per_write * 0.9);
+}
+
+/// `connection.owner.current`'s live `Store` (docstore.zig), for the WS3
+/// tests' simulated fsync latency: `NativeFile.test_sync_delay_ns` (set this; an
+/// `Owner.refresh` generation swap carries it to the replacement file).
+/// Read the group counters through `ws3WriterLaneTestGroups`, which bridges
+/// those swaps.
+const Ws3NativeStore = std.meta.Child(std.meta.Child(@FieldType(std.meta.Child(@FieldType(Handle, "owned_lite_backend")), "native_docstore")));
+fn ws3WriterLaneStore(handle_ptr: ?*anyopaque) *Ws3NativeStore {
+    const entry = HandleEntry.capture(handle_ptr).?;
+    defer entry.release();
+    const connection = entry.lock_handle.lite_connection.?;
+    return connection.owner.current.?.owned_lite_backend.?.native_docstore.?;
+}
+
+// WS3 fsync-latency acceptance test: the writer lane only ever gets a
+// *chance* to share a group if the group leader's fsync is slow enough
+// for a concurrent writer's own admission and staging to land behind it
+// first. An artificially slow fsync (`NativeFile.test_sync_delay_ns`)
+// removes any doubt about whether real NVMe-speed fsyncs on this
+// particular machine simply finish before an 8-thread race can ever
+// produce two members in the same `commit_head`/`commit_tail` queue at
+// once: with a 5ms fsync, 8 concurrent writers through the public C API
+// must form groups of more than one member, or something upstream of the
+// fsync (lane checkout, the DB apply lock, connection.mutex, the Store
+// writer slot, or `enqueue` itself) is still serializing them.
+test "WS3 writer lane: a slow fsync forces concurrent writers to share groups" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Small enough that even zero sharing (64 * 5ms serialized) stays a
+    // fraction of a second; large enough (double the solo/no-delay test's
+    // sample) that the mean-group-size ratio is a stable average over many
+    // groups rather than noise from one lucky/unlucky pair -- a 32-write
+    // run occasionally landed just under the 2.0/0.5 thresholds when this
+    // test ran back-to-back with the other two in one process on a loaded
+    // machine; 64 did not reproduce that in repeated chained runs.
+    const writes_per_run = 64;
+    const writer_count = 8;
+    const sync_delay_ns: u64 = 5 * std.time.ns_per_ms;
+    const create_options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite, .busy_timeout_ms = 60000 };
+
+    const Worker = struct {
+        handle: ?*anyopaque,
+        ordinal: usize,
+        count: usize,
+        start: *std.atomic.Value(bool),
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            while (!self.start.load(.acquire)) std.atomic.spinLoopHint();
+            for (0..self.count) |i| ws3WriterLaneProbeWrite(self.handle, self.ordinal, i) catch |err| {
+                self.failure = err;
+                return;
+            };
+        }
+    };
+
+    const Scenario = struct {
+        fn run(writer_handles: []const ?*anyopaque) !struct { syncs: u64, writes: usize, groups: u64, members: u64 } {
+            const sync_before = ws3WriterLaneTestSyncCalls(writer_handles[0]);
+            const groups_before = ws3WriterLaneTestGroups(writer_handles[0]);
+            var start = std.atomic.Value(bool).init(false);
+            var workers: [writer_count]Worker = undefined;
+            var threads: [writer_count]std.Thread = undefined;
+            const per_writer = writes_per_run / writer_count;
+            for (&workers, &threads, 0..) |*worker, *thread, ordinal| {
+                worker.* = .{ .handle = writer_handles[ordinal % writer_handles.len], .ordinal = ordinal, .count = per_writer, .start = &start };
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{worker});
+            }
+            start.store(true, .release);
+            for (threads) |thread| thread.join();
+            for (workers) |worker| if (worker.failure) |err| return err;
+            const sync_after = ws3WriterLaneTestSyncCalls(writer_handles[0]);
+            const groups_after = ws3WriterLaneTestGroups(writer_handles[0]);
+            return .{
+                .syncs = sync_after - sync_before,
+                .writes = per_writer * writer_count,
+                .groups = groups_after.groups - groups_before.groups,
+                .members = groups_after.members - groups_before.members,
+            };
+        }
+    };
+
+    // Eight writer threads sharing one handle.
+    var shared_dir = try TestDirectory.init("ws3-writer-lane-slow-sync-shared-handle");
+    defer shared_dir.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, shared_dir.path());
+    const shared_path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{shared_dir.path()}, 0);
+    defer alloc.free(shared_path);
+    var shared_handle: ?*anyopaque = null;
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(shared_path, &create_options, &shared_handle));
+    defer antfly_db_close(shared_handle);
+    ws3WriterLaneStore(shared_handle).file.test_sync_delay_ns.store(sync_delay_ns, .release);
+    const shared_result = try Scenario.run(&.{shared_handle});
+    const shared_per_write: f64 = @as(f64, @floatFromInt(shared_result.syncs)) / @as(f64, @floatFromInt(shared_result.writes));
+    const shared_mean_group: f64 = if (shared_result.groups == 0) 0 else @as(f64, @floatFromInt(shared_result.members)) / @as(f64, @floatFromInt(shared_result.groups));
+
+    // Eight writer threads, eight separate handles opened to the same path.
+    var separate_dir = try TestDirectory.init("ws3-writer-lane-slow-sync-separate-handles");
+    defer separate_dir.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, separate_dir.path());
+    const separate_path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{separate_dir.path()}, 0);
+    defer alloc.free(separate_path);
+    var separate_handles: [writer_count]?*anyopaque = undefined;
+    var opened: usize = 0;
+    defer for (separate_handles[0..opened]) |handle| antfly_db_close(handle);
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(separate_path, &create_options, &separate_handles[0]));
+    opened = 1;
+    ws3WriterLaneStore(separate_handles[0]).file.test_sync_delay_ns.store(sync_delay_ns, .release);
+    const open_options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite, .busy_timeout_ms = 60000 };
+    for (separate_handles[1..]) |*slot| {
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_open_with_options(separate_path, &open_options, slot));
+        opened += 1;
+    }
+    const separate_result = try Scenario.run(&separate_handles);
+    const separate_per_write: f64 = @as(f64, @floatFromInt(separate_result.syncs)) / @as(f64, @floatFromInt(separate_result.writes));
+    const separate_mean_group: f64 = if (separate_result.groups == 0) 0 else @as(f64, @floatFromInt(separate_result.members)) / @as(f64, @floatFromInt(separate_result.groups));
+
+    std.debug.print(
+        "WS3 writer lane (5ms fsync): {d} writers shared handle {d}/{d} ({d:.3}/write, mean group {d:.2}); {d} writers separate handles {d}/{d} ({d:.3}/write, mean group {d:.2})\n",
+        .{ writer_count, shared_result.syncs, shared_result.writes, shared_per_write, shared_mean_group, writer_count, separate_result.syncs, separate_result.writes, separate_per_write, separate_mean_group },
+    );
+
+    try std.testing.expect(shared_mean_group >= 2.0);
+    try std.testing.expect(shared_per_write <= 0.5);
+    try std.testing.expect(separate_mean_group >= 2.0);
+    try std.testing.expect(separate_per_write <= 0.5);
+}
+
+// WS3's "apply lock not held during fsync" test hook, at the capi layer:
+// `test_writer_lane_release_hook` fires from `HandleGuard.
+// releaseWriterLaneBeforeWait` right after it drops `connection.mutex` and
+// `connection.gate.mutex`, and parks the writer there until this test lets
+// it continue -- a deterministic window to assert both are actually free,
+// instead of racing real fsync timing.
+test "WS3 writer lane: capi connection locks are free during the primary write's durability wait" {
+    try testWriterLaneDurabilityWait(false);
+}
+
+test "WS3 writer lane: queued sparse publication releases and resumes admission" {
+    try testWriterLaneDurabilityWait(true);
+}
+
+fn testWriterLaneDurabilityWait(indexed: bool) !void {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("ws3-writer-lane-lock-free-wait");
+    defer directory.cleanup();
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, directory.path());
+    const path = try std.fmt.allocPrintSentinel(alloc, "{s}/db.aflite", .{directory.path()}, 0);
+    defer alloc.free(path);
+    var handle: ?*anyopaque = null;
+    const create_options: capi.OpenOptions = .{ .storage_kind = capi.storage_kind_lite };
+    try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_create_with_options(path, &create_options, &handle));
+    defer antfly_db_close(handle);
+
+    if (indexed) {
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_add_index_json(handle, .fromSlice(
+            "{\"name\":\"vec\",\"kind\":\"sparse_vector\",\"config_json\":\"{\\\"field\\\":\\\"embedding\\\",\\\"external\\\":true}\"}",
+        )));
+    }
+
+    const entry = HandleEntry.capture(handle).?;
+    defer entry.release();
+    const connection = entry.lock_handle.lite_connection.?;
+    // Park the owner's background worker for this test. A maintenance turn
+    // that wants the writer lease takes `gate.mutex` and waits for the
+    // lease the lane has parked, and the writer below stays parked inside
+    // its durability wait until this test lets it go. This test is about
+    // the writer's own locks, not a worker queued behind it.
+    {
+        const owner = connection.owner;
+        owner.stopping.store(true, .release);
+        owner.wake.set(handleLockIo());
+        if (owner.worker) |worker| worker.join();
+        owner.worker = null;
+        owner.stopping.store(false, .release);
+    }
+
+    const Probe = struct {
+        released: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        hook_seen: bool = false,
+        fn notify(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.hook_seen = true;
+            self.released.set(handleLockIo());
+            self.proceed.waitUncancelable(handleLockIo());
+        }
+    };
+    if (indexed) {
+        // A table's first row also writes its catalog's empty-to-populated
+        // transition, which keeps that one write off queued index
+        // publication (it installs the catalog under the apply lock). Seed
+        // a row so the probed write is an ordinary one.
+        const seed = "{\"inserts\":{\"seed\":{\"v\":\"seed\"}},\"sync_level\":\"write\"}";
+        var seed_output: capi.Buffer = .{};
+        defer antfly_buffer_free(&seed_output);
+        try std.testing.expectEqual(capi.ErrorCode.ok, antfly_db_batch_json(handle, .{ .ptr = seed.ptr, .len = seed.len }, &seed_output));
+    }
+    var probe: Probe = .{};
+    test_writer_lane_release_hook = .{ .ptr = &probe, .notify = Probe.notify };
+    defer test_writer_lane_release_hook = null;
+
+    const Writer = struct {
+        handle: ?*anyopaque,
+        probe: *Probe,
+        indexed: bool,
+        code: capi.ErrorCode = .invalid_argument,
+        fn run(self: *@This()) void {
+            defer self.probe.released.set(handleLockIo());
+            const request = if (self.indexed)
+                "{\"inserts\":{\"k\":{\"v\":\"probe\",\"_embeddings\":{\"vec\":{\"indices\":[3],\"values\":[1.0]}}}},\"sync_level\":\"full_index\"}"
+            else
+                "{\"inserts\":{\"k\":{\"v\":\"probe\"}},\"sync_level\":\"write\"}";
+            var output: capi.Buffer = .{};
+            defer antfly_buffer_free(&output);
+            self.code = antfly_db_batch_json(self.handle, .{ .ptr = request.ptr, .len = request.len }, &output);
+        }
+    };
+    var writer: Writer = .{ .handle = handle, .probe = &probe, .indexed = indexed };
+    const thread = try std.Thread.spawn(.{}, Writer.run, .{&writer});
+
+    probe.released.waitUncancelable(handleLockIo());
+    // The write is staged, the DB apply lock has released, and WS3's capi
+    // hook has just dropped `connection.mutex` too -- the writer thread is
+    // parked here, not yet waiting on its durability ticket. That mutex
+    // must be immediately acquirable from this thread right now: nothing
+    // else in this process is queued for the connection, so another
+    // same-process caller could enter immediately.
+    //
+    // The writer stays parked until `probe.proceed`, so a lock it still
+    // held would never come free. Retry for a bounded window instead of a
+    // single `tryLock`: the owner's background maintenance turn takes these
+    // mutexes briefly on its own schedule, which is not what this checks.
+    const LockProbe = struct {
+        fn acquirable(mutex: anytype) bool {
+            for (0..1000) |_| {
+                if (mutex.tryLock()) {
+                    mutex.unlock(handleLockIo());
+                    return true;
+                }
+                handleLockIo().sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            return false;
+        }
+    };
+    const connection_mutex_free = LockProbe.acquirable(&connection.mutex);
+    // The path gate's lease mutex is also free here, unlike before the
+    // writer lane existed: `WriterLane.checkout` already released
+    // `connection.gate.mutex` right after establishing/refreshing the
+    // kernel lease, well before this call ever reached
+    // `releaseWriterLaneBeforeWait` -- the lane, not this one call, owns
+    // the lease from then on, so there is nothing left on `PathGate` for
+    // this guard to hold across the durability wait at all. A same-Store
+    // writer that arrives while this one is parked here never touches
+    // `PathGate` either (it polls the lane directly), so gate.mutex being
+    // free carries no priority-inversion risk the way it would have under
+    // the old per-call retain/handoff design.
+    const gate_mutex_free = LockProbe.acquirable(&connection.gate.mutex);
+    const CatalogChange = struct {
+        handle: ?*anyopaque,
+        code: capi.ErrorCode = .invalid_argument,
+
+        fn run(self: *@This()) void {
+            self.code = antfly_db_add_index_json(self.handle, .fromSlice(
+                "{\"name\":\"concurrent_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}",
+            ));
+        }
+    };
+    var change: CatalogChange = .{ .handle = handle };
+    const catalog_thread = if (indexed and probe.hook_seen)
+        std.Thread.spawn(.{}, CatalogChange.run, .{&change}) catch |err| {
+            probe.proceed.set(handleLockIo());
+            thread.join();
+            return err;
+        }
+    else
+        null;
+    var catalog_entered = false;
+    if (catalog_thread != null) {
+        // The catalog call must own connection admission before the writer
+        // resumes, so the test exercises the former reversed lock order.
+        for (0..1000) |_| {
+            if (!connection.mutex.tryLock()) {
+                catalog_entered = true;
+                break;
+            }
+            connection.mutex.unlock(handleLockIo());
+            handleLockIo().sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+    }
+    probe.proceed.set(handleLockIo());
+    thread.join();
+    if (catalog_thread) |worker| {
+        worker.join();
+        try std.testing.expect(catalog_entered);
+        try std.testing.expectEqual(capi.ErrorCode.ok, change.code);
+    }
+
+    try std.testing.expect(probe.hook_seen);
+    try std.testing.expect(connection_mutex_free);
+    try std.testing.expect(gate_mutex_free);
+    try std.testing.expectEqual(capi.ErrorCode.ok, writer.code);
 }
 
 test "capi SQL preparation shares live bytes across queued connections and close" {
@@ -10497,6 +12223,8 @@ comptime {
         "antfly_db_write_transaction",
         "antfly_db_batch",
         "antfly_db_batch_json",
+        "antfly_db_batch_wire",
+        "antfly_db_batch_wire_with_receipt",
         "antfly_db_resolve_intents",
         "antfly_db_get_transaction_status",
         "antfly_db_get_commit_version",
@@ -10510,6 +12238,7 @@ comptime {
         "antfly_db_run_until_idle",
         "antfly_db_run_until_idle_json",
         "antfly_db_pending_work_stats_json",
+        "antfly_db_artifact_origin_counts_json",
         "antfly_db_update_range",
         "antfly_db_get_range_json",
         "antfly_db_get_split_state_json",
@@ -10791,7 +12520,7 @@ test "capi native memory decision explanation provenance survives reopen and scr
 }
 
 fn nativeMemoryTestCall(handle: ?*anyopaque, alloc: Allocator, principal: []const u8, action: @import("../memory/service.zig").Action, body: anytype, token: []const u8, name: []const u8) ![]const u8 {
-    const request = try std.json.Stringify.valueAlloc(alloc, .{ .action = action, .principal = principal, .id = name, .body = body, .idempotency_key = token }, .{});
+    const request = try std.json.Stringify.valueAlloc(alloc, .{ .action = action, .principal = principal, .id = name, .body = if (@TypeOf(body) == @TypeOf(.{})) @as(struct {}, .{}) else body, .idempotency_key = token }, .{});
     var output: capi.Buffer = .{};
     const code = antfly_db_memory_json(handle, .fromSlice("personal"), .fromSlice(request), &output);
     if (code != .ok) std.debug.print("memory C ABI: {s}\n", .{std.mem.span(capi.lastErrorDetail())});

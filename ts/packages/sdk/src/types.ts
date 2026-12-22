@@ -5,6 +5,7 @@
 
 import type { components, operations } from "./public-api.js";
 import type { components as QueryComponents } from "./query.js";
+import type { RequestAdmission, RequestAdmissionOptions } from "./request-admission.js";
 
 export type GraphQueryRequest = Omit<
   components["schemas"]["GraphQueryRequest"],
@@ -70,15 +71,17 @@ export type Fuzziness = QueryComponents["schemas"]["Fuzziness"];
 // Request/Response types - Override with proper Antfly query types
 export type QueryRequest = Omit<
   components["schemas"]["QueryRequest"],
-  "full_text_search" | "filter_query" | "exclusion_query" | "graph_queries"
+  "full_text_search" | "filter_query" | "exclusion_query" | "graph_queries" | "graph"
 > & {
-  /** Full JSON Antfly search query with proper type checking */
+  /** Named graph operations with non-scoring, stored-document node filters. */
+  graph?: Record<string, GraphQuery>;
+  /** @deprecated v0.4 alias; use `retrievers` (`text`) or the `text` shorthand. */
   full_text_search?: AntflyQuery;
-  /** Full JSON Antfly filter query with proper type checking */
+  /** @deprecated v0.4 alias; use `query`. */
   filter_query?: AntflyQuery;
-  /** Full JSON Antfly exclusion query with proper type checking */
+  /** @deprecated v0.4 alias; use `query` with `bool.must_not`. */
   exclusion_query?: AntflyQuery;
-  /** Named graph queries with non-scoring, stored-document node filters. */
+  /** @deprecated v0.4 alias; use `graph`. */
   graph_queries?: Record<string, GraphQuery>;
 };
 /** Query body for the global endpoint, where the target table is part of the body. */
@@ -96,8 +99,7 @@ export type QueryResult = components["schemas"]["QueryResult"];
 export type QueryHit = components["schemas"]["QueryHit"];
 export type QueryHitsTotal = components["schemas"]["QueryHitsTotal"];
 export type QueryResponses = components["schemas"]["QueryResponses"];
-/** Stateful transport response; legacy graph values appear only for old graph_searches clients. */
-export type StatefulQueryResponses = components["schemas"]["StatefulQueryResponses"];
+/** Responses from the stateful query endpoint. */
 
 export interface QueryHitsTotalFormatOptions {
   locale?: Intl.LocalesArgument;
@@ -157,10 +159,12 @@ export interface BatchRequest {
   inserts?: Record<string, unknown>;
   deletes?: string[];
   transforms?: components["schemas"]["Transform"][];
+  commit_requires?: components["schemas"]["CommitRequires"];
   sync_level?: components["schemas"]["SyncLevel"];
 }
 export type BatchResult = components["schemas"]["BatchResponse"];
 export interface MultiBatchRequest {
+  commit_requires?: components["schemas"]["CommitRequires"];
   tables: Record<string, BatchRequest>;
   sync_level?: components["schemas"]["SyncLevel"];
 }
@@ -193,6 +197,20 @@ export type SQLPreparedExecutionRequest = components["schemas"]["SQLPreparedExec
 export type SQLPreparedResponse = components["schemas"]["SQLPreparedResponse"];
 export type SQLParameterDescriptor = components["schemas"]["SQLParameterDescriptor"];
 export type SQLResponse = components["schemas"]["SQLResponse"];
+export type SQLNotification = components["schemas"]["SQLNotification"];
+export type SQLNotificationPage = components["schemas"]["SQLNotificationPage"];
+export type SQLNotificationPollRequest = components["schemas"]["SQLNotificationPollRequest"];
+export type SQLDDLReceipt = components["schemas"]["SQLDDLReceipt"];
+export type SchemaValidationToken = components["schemas"]["SchemaValidationToken"];
+export type SchemaValidationStatus = components["schemas"]["SchemaValidationStatus"];
+export type SchemaValidationState = components["schemas"]["SchemaValidationState"];
+export type SchemaValidationPhase = components["schemas"]["SchemaValidationPhase"];
+export type SchemaValidationFailure = components["schemas"]["SchemaValidationFailure"];
+export type SQLCatalogOperationReceipt = components["schemas"]["SQLCatalogOperationReceipt"];
+export type SQLCatalogOperationState = components["schemas"]["SQLCatalogOperationState"];
+export type SQLCatalogOperationKind = components["schemas"]["SQLCatalogOperationKind"];
+export type SQLCatalogObjectKind = components["schemas"]["SQLCatalogObjectKind"];
+export type SQLCatalogRecoveryRequest = components["schemas"]["SQLCatalogRecoveryRequest"];
 export type SQLArrayDimension = components["schemas"]["SQLArrayDimension"];
 export type SQLArrayColumnSchema = components["schemas"]["SQLArrayColumnSchema"];
 export type SQLBuiltinType = components["schemas"]["SQLBuiltinType"];
@@ -252,6 +270,13 @@ export type DocumentArtifactTableReprocessResponse =
   components["schemas"]["DocumentArtifactTableReprocessResponse"];
 export type DocumentArtifactReprocessFailure =
   components["schemas"]["DocumentArtifactReprocessFailure"];
+export type DocumentArtifactReprocessRetry =
+  components["schemas"]["DocumentArtifactReprocessRetry"];
+export type DocumentArtifactReprocessStatus =
+  components["schemas"]["DocumentArtifactReprocessStatus"];
+export type DocumentArtifactReprocessWorker =
+  components["schemas"]["DocumentArtifactReprocessWorker"];
+export type DocumentArtifactRetryBacklog = components["schemas"]["DocumentArtifactRetryBacklog"];
 export type DocumentArtifactReprocessShardCursor =
   components["schemas"]["DocumentArtifactReprocessShardCursor"];
 export type DocumentArtifactReprocessJobStartRequest =
@@ -285,6 +310,11 @@ export type RelationalRowIndexBound = components["schemas"]["RelationalRowIndexB
 export type CreatedIndex = components["schemas"]["CreatedIndex"];
 export type IndexType = components["schemas"]["IndexType"];
 export type IndexStatus = components["schemas"]["IndexStatus"];
+export type IndexPublicationToken = components["schemas"]["IndexPublicationToken"];
+export type IndexPublicationStatus = components["schemas"]["IndexPublicationStatus"];
+export type IndexPublicationState = components["schemas"]["IndexPublicationState"];
+export type IndexPublicationPhase = components["schemas"]["IndexPublicationPhase"];
+export type IndexPublicationFailure = components["schemas"]["IndexPublicationFailure"];
 export type IndexRuntimeCapabilities = components["schemas"]["IndexRuntimeCapabilities"];
 export type ClusterStatus = components["schemas"]["ClusterStatus"];
 
@@ -339,23 +369,12 @@ export type GraphShortestPathQuery = components["schemas"]["GraphShortestPathQue
 export type GraphKShortestPaths = components["schemas"]["GraphKShortestPaths"];
 export type GraphKShortestPathsQuery = components["schemas"]["GraphKShortestPathsQuery"];
 export type GraphQuery = components["schemas"]["GraphQuery"];
-/** @deprecated Use GraphQuery through QueryRequest.graph_queries. */
-export type LegacyGraphQuery = components["schemas"]["LegacyGraphQuery"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type GraphQueryType = components["schemas"]["GraphQueryType"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type GraphQueryParams = components["schemas"]["GraphQueryParams"];
-/** @deprecated Compatibility type for LegacyGraphQuery. */
-export type PatternStep = components["schemas"]["PatternStep"];
-/** @deprecated Compatibility type for legacy graph result matches. */
-export type PatternMatch = components["schemas"]["PatternMatch"];
 export type GraphResult = components["schemas"]["GraphResult"];
 export type GraphBindingsResult = components["schemas"]["GraphBindingsResult"];
 export type GraphAggregatesResult = components["schemas"]["GraphAggregatesResult"];
 export type GraphNodesResult = components["schemas"]["GraphNodesResult"];
 export type GraphPathResult = components["schemas"]["GraphPathResult"];
 export type GraphPathsResult = components["schemas"]["GraphPathsResult"];
-export type LegacyGraphSearchResult = components["schemas"]["LegacyGraphSearchResult"];
 export type GraphAggregateValue = components["schemas"]["GraphAggregateValue"];
 export type GraphResultStats = components["schemas"]["GraphResultStats"];
 export type GraphExactResultStats = components["schemas"]["GraphExactResultStats"];
@@ -375,7 +394,6 @@ export type GraphRowCountAggregate = components["schemas"]["GraphRowCountAggrega
 export type GraphRowCountTarget = components["schemas"]["GraphRowCountTarget"];
 export type GraphAliasCountAggregate = components["schemas"]["GraphAliasCountAggregate"];
 export type GraphWhereExpression = components["schemas"]["GraphWhereExpression"];
-export type PathWeightMode = components["schemas"]["PathWeightMode"];
 
 // User and permission types
 export type User = components["schemas"]["User"];
@@ -577,10 +595,23 @@ export type AntflyAuth =
 
 // Configuration types for the client
 export interface AntflyConfig {
+  /** Bounded local admission; pass an owner to share capacity across clients. */
+  requestAdmission?: RequestAdmission | RequestAdmissionOptions;
   baseUrl: string;
   headers?: Record<string, string>;
   auth?: AntflyAuth;
+  /**
+   * Sends every request of this client, streamed requests included, in place of
+   * the global `fetch`. It receives what `fetch` would: a URL or a `Request`, and
+   * the request's options. Use it to set a credentials mode, add tracing, or
+   * route requests in tests.
+   */
+  fetch?: typeof globalThis.fetch;
 }
+
+export type AgentContextManagement = components["schemas"]["AgentContextManagement"];
+export type AgentContextEvent = components["schemas"]["AgentContextEvent"];
+export type AgentContextDiagnostics = components["schemas"]["AgentContextDiagnostics"];
 
 // Retrieval Agent types
 export type RetrievalNavigationConfig = components["schemas"]["RetrievalNavigationConfig"];
@@ -592,11 +623,14 @@ export type SSEToolMode = components["schemas"]["SSEToolMode"];
 
 // Retrieval Agent streaming callbacks for structured SSE events
 export interface RetrievalAgentStreamCallbacks {
+  onContextManagement?: (event: AgentContextEvent) => void;
   onClassification?: (data: ClassificationTransformationResult) => void;
+  /** @deprecated Use structured step events for retrieval activity. */
   onReasoning?: (chunk: string) => void;
   onHit?: (hit: QueryHit) => void;
   onGeneration?: (chunk: string) => void;
   onConfidence?: (data: GenerationConfidence) => void;
+  /** @deprecated Legacy canned suggestions. User clarifications are returned in the result. */
   onFollowup?: (question: string) => void;
   onEvalResult?: (data: EvalResult) => void;
   onToolMode?: (data: SSEToolMode) => void;
@@ -656,6 +690,7 @@ export interface ResearchSectionProgress {
 
 // Research Agent streaming callbacks for structured SSE events
 export interface ResearchAgentStreamCallbacks {
+  onContextManagement?: (event: AgentContextEvent) => void;
   onStepStarted?: (step: SSEStepStarted) => void;
   onPlan?: (plan: ResearchPlanProgress) => void;
   onSubQuestionStarted?: (event: ResearchSubQuestionStartedProgress) => void;
@@ -678,7 +713,7 @@ export interface RunResearchJobOptions {
   maxPhasesPerAdvance?: number;
   /** Called with the latest job snapshot after start and after every advance or poll. */
   onJob?: (job: ResearchJob) => void;
-  /** Aborts the polling loop. Does not cancel the durable job itself. */
+  /** Aborts queued/in-flight calls and polling waits. Does not cancel the durable job itself. */
   signal?: AbortSignal;
 }
 
@@ -690,6 +725,7 @@ export interface ChatAgentConfig {
   table?: string;
   /** Semantic indexes to use */
   semanticIndexes?: string[];
+  retrievalMode?: "planned" | "semantic";
   /** Domain-specific knowledge for the agent */
   agentKnowledge?: string;
   /** System prompt override */

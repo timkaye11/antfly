@@ -14,7 +14,7 @@ See: [Antfly Inference](/docs/guides/inference) | [Local Model Compatibility](/d
 
 ### CDC & Foreign Sources
 
-Two ways to work with an external PostgreSQL table. **CDC** (`replication_sources` on a table) uses logical replication to stream inserts, updates, and deletes into canonical Antfly storage. **Foreign sources** (`foreign_sources` on a query) read or join the external table at request time without ingesting it, and support only filters, field selection, and paging.
+Two ways to work with an external PostgreSQL table. **CDC** (`replication_sources` on a table) uses logical replication to stream inserts, updates, and deletes into canonical Antfly storage. **Foreign sources** (`foreign_sources` on a query) query the external table at request time without ingesting it. They filter, select fields, page, aggregate, and join with Antfly tables, with the foreign table on either side of the join or nested inside it.
 
 See: [Mirror a PostgreSQL Table](/docs/guides/cdc-replication) | [CDC design](https://github.com/antflydb/antfly/blob/main/zig/CDC.md)
 
@@ -32,7 +32,7 @@ See: [Artifact Indexes](/docs/guides/artifact-indexes) | [Artifacts design](http
 
 ### Lake Tables
 
-*In progress.* Lake query mode serves Parquet datasets and Iceberg tables that stay in your object storage through the same relational row plans, pushing predicates and projections down into file reads instead of copying every row into Antfly. It ships with the SQL work tracked in [#145](https://github.com/antflydb/antfly/pull/145).
+Lake query mode serves read-only Parquet datasets and Iceberg tables that stay in your object storage through the same relational row plans, pushing predicates and projections down into file reads instead of copying every row into Antfly. Lake writes and broader ingestion are in development.
 
 See: [Lake design](https://github.com/antflydb/antfly/blob/main/zig/LAKES.md) | [Remote table serving](https://github.com/antflydb/antfly/blob/main/zig/REMOTE_TABLE_SERVING.md)
 
@@ -48,13 +48,13 @@ See: [Relational mode design](https://github.com/antflydb/antfly/blob/main/zig/R
 
 ### SQL & pgwire
 
-*In progress.* SQL is lowered to Antfly's native typed plans, and an optional PostgreSQL wire-protocol (pgwire) listener lets `psql`-compatible clients connect. Tracked in [#145](https://github.com/antflydb/antfly/pull/145).
+SQL is lowered to Antfly's native typed plans, and an opt-in PostgreSQL wire-protocol (pgwire) listener lets `psql` and PostgreSQL drivers connect, with transactions, savepoints, prepared statements, and cursors. SQL support is bounded by the implemented dialect; the wire protocol does not imply full PostgreSQL compatibility.
 
 See: [SQL design](https://github.com/antflydb/antfly/blob/main/docs/design/sql/extraction.md) | [pgwire transport](https://github.com/antflydb/antfly/blob/main/zig/pkg/antfly/src/pgwire/README.md)
 
 ### sync_level
 
-How long a batch write waits before returning: `propose` (Raft proposal accepted, the default), `write` (durably applied to the local store), `full_text` (full-text index WAL written), `enrichments` (enrichments precomputed before commit; a synchronous producer failure rejects the write), or `full_index` (all index writes complete).
+How long a batch write waits before returning: `propose` (Raft proposal accepted, the default), `write` (durably applied to the local store), `query` (durable document write visible to full-text queries, with `full_text` accepted as an alias), `enrichments` (enrichments precomputed before commit; a synchronous producer failure rejects the write), or `full_index` (all index writes complete).
 
 ### Templates
 
@@ -170,7 +170,7 @@ Algorithms that find the K most similar vectors to a query vector, trading perfe
 
 **Key techniques used in Antfly's AKNN implementation:**
 
-- **HBC (Hierarchical Balanced Clustering)**: Vectors are organized into a tree of balanced clusters whose leaves are posting lists. A query runs a beam search down the centroid tree, scans the selected leaves, then exact-scores only the candidates whose quantization error bounds overlap the result cutoff. Large indexes route through a flat exact-centroid directory instead of the tree. The only public tuning knob is `search_effort` (0 to 1, default 0.5).
+- **HBC (Hierarchical Balanced Clustering)**: Vectors are organized into a tree of balanced clusters whose leaves are posting lists. A query runs a beam search down the centroid tree, scans the selected leaves, and uses quantization error bounds to select candidates near the result cutoff. The default reranker computes source-vector scores for the returned hits. Large indexes route through a flat exact-centroid directory instead of the tree. The only public tuning knob is `search_effort` (0 to 1, default 0.5).
 - **RaBitQ**: A quantization method with a theoretical error bound. Antfly stores each vector as a 1-bit-per-dimension code of its residual from the leaf centroid and keeps full-precision vectors for the final rerank.
 - **SPFresh**: Antfly applies SPFresh-style maintenance policies to HBC, such as lazy centroid refresh and local posting split and merge, so routine inserts and deletes stay local and never trigger a full rebuild. It is not a separate index type.
 

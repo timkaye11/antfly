@@ -89,6 +89,222 @@ uses its reader profile; encoder-decoder readers use their decoder metadata;
 Moondream retains its caption budget; detection/recognition pipelines have no
 generative output-token default.
 
+## Compare attention cache formats
+
+Native CUDA LightOnOCR requests can set `"cache_dtype": "turbo3"` or
+`"cache_dtype": "polar4"` on `/ai/v1/read`. Use `"cache_dtype": "f16"` for
+the uncompressed GPU baseline. Omitting the field retains the current model
+and backend default. The compressed formats are experimental. They select
+ordinary paged CUDA attention, which can have different throughput from
+prepared f16 attention. They compress attention keys and values, while
+vision workspace and decoder recurrent state retain their existing formats.
+
+Use `"read_cache_dtype": "turbo3"` on `/ai/v1/extract` when a composed
+document extraction will call a native reader. Extraction from text or a
+retained reading has no new OCR to configure. Hosted and audio readers do not
+accept a reader cache override. Native `/ai/v1/generate` keeps its existing
+`cache_dtype` option, including `polar4` and `turbo3` where the selected
+generation path supports them.
+
+Compare formats on the same rendered pages with the same output ceiling and
+concurrency. Check completion, character error rate, table cell content and
+structure, page-tail text, GPU memory, and pages per second. Qualify dense
+tables separately from short pages. A smaller cache can improve concurrency,
+while compressed decode kernels and changed output can offset that gain.
+
+On contention, keep the existing memory and request limits in force. Pending
+pages wait for capacity while active pages advance. A reader response with
+`MODEL_RESOURCE_BUSY` includes `Retry-After`; use `X-Request-ID` to look up
+the matching server event.
+
+## Run the 0.8B Q4_K_M model on CPU
+
+The native CPU reader accepts the 0.8B Q4_K_M decoder with its F16 vision
+projector. Install the pinned 0.8B safetensors checkpoint above to obtain the
+matching reader manifest, processor, and tokenizer. Set `BF16` to that model
+directory and `Q4` to a new directory for the quantized bundle.
+
+```sh
+mkdir -p "$Q4"
+cp "$BF16"/*.json "$BF16"/*.jinja "$BF16"/merges.txt "$Q4/"
+revision=5901dcc106d24a337ec0762a072cd58b2c330fa6
+base="https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/resolve/$revision"
+curl -fL "$base/LightOnOCR-3-0.8B-Q4_K_M.gguf" -o "$Q4/model.gguf"
+curl -fL "$base/mmproj-LightOnOCR-3-0.8B-F16.gguf" -o "$Q4/mmproj.gguf"
+antfly inference read "$Q4" page.png --backend native
+```
+
+The decoder and projector together occupy 734 MB on disk. The CPU runtime
+decodes the projector weights once per loaded model and shares them across
+requests. From the repository root, use Python 3.11 or later to compare
+Q4_K_M and BF16 on the same OCR pages with the qualification runner.
+It verifies the weights and tokenizer, then writes per-page quality and timing
+measurements to the specified directory.
+
+```sh
+python3 zig/pkg/inference/scripts/lightonocr3/qualify_cpu.py \
+  --reader "$READER" --bf16 "$BF16" --q4-k-m "$Q4" \
+  --output-dir .benchmark-results/lightonocr-cpu
+```
+
+Set `READER` to the path of the `antfly-inference-dev` executable.
+
+On ARM Linux, the native reader automatically uses BF16 matrix instructions
+for eligible long-prefill shapes when the CPU supports them. To reproduce the
+optional int8 run on a CPU with i8mm, set
+`ANTFLY_INFERENCE_INT8_VISION_PROJECTIONS=1`,
+`ANTFLY_INFERENCE_INT8_PREFILL_PROJECTIONS=1`, and
+`ANTFLY_INFERENCE_INT8_VISION_SCORES=1`. These switches affect runtime
+arithmetic and use the same checkpoint files.
+
+## Run quantized models with llama.cpp
+
+Run a recent `llama-server` on the GPU host. Use the GGUF decoder and matching
+FP16 vision projector from the same model size. This example uses
+[LightOnOCR-3-0.8B Q4_K_M](https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/tree/main).
+The [0.8B](https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/tree/main)
+and [4B](https://huggingface.co/richardyoung/LightOnOCR-3-4B-GGUF/tree/main)
+repositories both supply Q4_K_M and Q8_0.
+
+```sh
+llama-server --model LightOnOCR-3-0.8B-Q4_K_M.gguf \
+  --mmproj mmproj-LightOnOCR-3-0.8B-F16.gguf \
+  --alias lighton-ocr --reasoning off -ngl 99 -c 8192 --parallel 1 \
+  --host 127.0.0.1 --port 18090
+```
+
+Register it in Antfly's runtime configuration as an OpenAI-compatible reader.
+
+```json
+{
+  "readers": {
+    "lighton-quantized": {
+      "provider": "openai",
+      "base_url": "http://127.0.0.1:18090/v1",
+      "model": "lighton-ocr",
+      "prompt": "",
+      "max_tokens": 4096
+    }
+  }
+}
+```
+
+The empty prompt sends an image-only message for transcription. Set the prompt
+to `grounding` for LightOnOCR's labeled layout output. Use
+`readers/lighton-quantized` as the model in Antfly's `/ai/v1/read` request.
+To serve the OCR API without a database process, use
+`antfly inference run --config inference.json`. To build the focused
+executable from source, run the following from `zig/`:
+
+```sh
+zig build inference-artifact -Doptimize=ReleaseFast -Dmetal=false
+zig-out/bin/antfly-inference run --config inference.json
+```
+
+llama.cpp owns GPU execution in this deployment. The inference-only listener
+defaults to `127.0.0.1:8090`. An explicit HTTP or HTTPS endpoint opts an OpenAI reader into hosted alias
+registration. Existing readers that use the shared provider default can coexist
+with these aliases. Endpoint precedence is `base_url`, then `url`, then
+`api_url`. The listener validates the full image batch before sending one
+completion per page. Set `hosted_parallelism` between 1 and 8 to limit the
+number of simultaneous page completions within each request. It defaults to 1,
+and results retain input order. The deployment output-token ceiling bounds the
+reader default. Explicit request values above that ceiling are rejected.
+These aliases accept `images` without artifact retention.
+For a standalone database deployment, enable
+[public inference](/docs/reference/inference-gateway#public-execution-policy)
+to call that route.
+For inline ingestion configuration, use the same reader object under `ocr.reader`.
+If llama-server runs on a separate machine, set `base_url` to an endpoint
+reachable from Antfly, such as a local SSH forwarded port.
+
+### Extract entities from the transcription
+
+Serve an instruction-tuned text GGUF in a second llama.cpp instance. Give its
+`llama-server` an alias such as `invoice-extractor`, use a build that supports JSON Schema output,
+and bind it on port 18091. Add an extractor alongside the reader in the
+inference-only configuration.
+
+```json
+{
+  "extractors": {
+    "invoice-fields": {
+      "method": "generated",
+      "generator": {
+        "provider": "openai",
+        "url": "http://127.0.0.1:18091/v1",
+        "model": "invoice-extractor",
+        "max_tokens": 512,
+        "temperature": 0
+      },
+      "output": "json_schema",
+      "probabilities": "verdict_only",
+      "schema": {"entities": ["invoice_number", "total"]}
+    }
+  }
+}
+```
+
+Pass the text from the reader to `POST /ai/v1/extract`:
+
+```json
+{
+  "model": "extractors/invoice-fields",
+  "inputs": [{"id": "invoice-1", "content": "Invoice 12345. Total USD 42.00."}]
+}
+```
+
+The generator endpoint can use `url` or `api_url`, including a secret reference.
+The named extractor uses its configured entity and relation schema. Antfly
+checks the returned structure and aligns entity text to spans in the input.
+Hosted reading and extraction time out after two minutes or the caller's
+shorter deadline. If a deployment sets an input-token limit, the upstream must
+report prompt usage. An extractor call checks the entire upstream batch prompt,
+including schema and instructions, against that limit. This accounting occurs
+after the call because the upstream owns tokenization. The response omits usage
+when any upstream call omits its counts. Hosted extraction limits each request
+to 128 planned windows and caps aggregate upstream replies and serialized output
+at 8 MiB each.
+`GET /ai/v1/models` lists the reader under `readers` and the extractor under
+`extractors`, with their accepted input modalities.
+
+### Compare precision and working memory on Metal
+
+Use the same llama.cpp build and source checkpoints for all precisions. The
+benchmark expects `LightOnOCR-3-{size}-{precision}.gguf` and
+`mmproj-LightOnOCR-3-{size}-{precision}.gguf` in the model directory. Convert the
+original safetensors with llama.cpp's `convert_hf_to_gguf.py --outtype bf16
+--no-nextn` for each BF16 decoder, and use `--mmproj --outtype q8_0` for each
+quantized vision artifact. All baseline runs use the same F16 vision projector.
+Use a tokenizer implementation compatible with the pinned tokenizer JSON if the
+converter's Transformers version predates the checkpoint's tokenizer class.
+
+From `zig/`, render the synthetic fixtures and run the sweep:
+
+```sh
+uv run --with pillow pkg/inference/scripts/lightonocr3/make_corpus.py \
+  --output-dir .ocr-models/corpus --dense
+python3 pkg/inference/scripts/lightonocr3/benchmark_llama_memory.py \
+  --models-dir .ocr-models --cases .ocr-models/corpus/cases.json \
+  --output .ocr-models/memory.json --parallel 1 4 --grounding
+```
+
+The sweep compares BF16, Q4, and Q8 decoders and tests smaller context and
+prefill batches, a lower image-token cap, Q8 K/V, and a Q8 vision projector
+independently. It reports warm idle, phase-sampled RSS and physical footprint,
+whole-process peaks, completed pages per second, latency, and OCR checks.
+Process startup is cold within each run. The system file cache is shared across
+runs. The synthetic pages cover small print and tables, with a separate
+grounding probe. They do not establish broad OCR accuracy. The harness retains
+reports for incomplete profiles, including setup failures, and exits with a nonzero status when a page or
+layout probe fails qualification. A qualifying page needs at most 5% character
+error and all required text. The dense fixture also requires matching rows and
+cells in an HTML or Markdown table. The receipt layout probe requires
+at least three distinct, valid boxes. Memory qualification independently requires
+RSS and physical footprint for each measured workload phase and both process
+lifetime peaks.
+
+
 ## Read documents during ingestion
 
 To OCR scanned PDF pages and images as they are indexed, name the model as the

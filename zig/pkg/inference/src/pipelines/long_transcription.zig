@@ -23,6 +23,7 @@
 //! stitches the results into timed segments.
 
 const std = @import("std");
+const platform = @import("antfly_platform");
 const audio = @import("audio.zig");
 const vad = @import("vad.zig");
 const transcription = @import("transcription.zig");
@@ -63,10 +64,13 @@ pub const Segment = struct {
     end_ms: u64,
     /// Word spans estimated inside the phrase; see `whisper_timestamps.splitWords`.
     words: []Word,
-    /// Speaker cluster from local diarization (`speaker_embedding.zig`), in
+    /// Dominant speaker from diarization (`speaker_attribution.zig`), in
     /// order of first appearance; null when diarization was off or the
     /// phrase had no usable audio.
     speaker_index: ?u8 = null,
+    /// Every speaker heard during the phrase, as a bit per speaker index;
+    /// more than one bit means overlapping speech. Zero without diarization.
+    speakers: u8 = 0,
 };
 
 pub fn freeSegments(allocator: std.mem.Allocator, segments: []Segment) void {
@@ -99,6 +103,10 @@ pub fn makeSegment(allocator: std.mem.Allocator, text: []const u8, start_ms: u64
 }
 
 pub const Result = struct {
+    /// All visible speaker slots were used, even if some activity did
+    /// not overlap any recognized words. Null when analysis did not run.
+    speakers_saturated: ?bool = null,
+    decode_observation: transcription.DecodeObservation = .{},
     allocator: std.mem.Allocator,
     segments: []Segment,
     /// Segment texts joined with single spaces.
@@ -118,6 +126,45 @@ pub const Result = struct {
     pub fn requireComplete(self: *const Result) !void {
         if (self.truncated) return error.ReadOutputTruncated;
         if (self.unresolved or (self.text.len == 0 and !self.silent)) return error.DocumentUnresolved;
+    }
+
+    /// Transfer only the transcript out of an execution workspace. Temporary
+    /// model tensors must not inherit the document/output allocation ceiling.
+    pub fn clone(self: *const Result, allocator: std.mem.Allocator) !Result {
+        var result = self.*;
+        result.allocator = allocator;
+        result.text = try allocator.dupe(u8, self.text);
+        errdefer allocator.free(result.text);
+        result.language = if (self.language) |language| try allocator.dupe(u8, language) else null;
+        errdefer if (result.language) |language| allocator.free(language);
+        result.segments = try allocator.alloc(Segment, self.segments.len);
+        var built: usize = 0;
+        errdefer {
+            for (result.segments[0..built]) |segment| {
+                allocator.free(segment.text);
+                for (segment.words) |word| allocator.free(word.word);
+                allocator.free(segment.words);
+            }
+            allocator.free(result.segments);
+        }
+        for (self.segments, result.segments) |source, *target| {
+            target.* = source;
+            target.text = try allocator.dupe(u8, source.text);
+            errdefer allocator.free(target.text);
+            target.words = try allocator.alloc(Word, source.words.len);
+            var words_built: usize = 0;
+            errdefer {
+                for (target.words[0..words_built]) |word| allocator.free(word.word);
+                allocator.free(target.words);
+            }
+            for (source.words, target.words) |word, *owned| {
+                owned.* = word;
+                owned.word = try allocator.dupe(u8, word.word);
+                words_built += 1;
+            }
+            built += 1;
+        }
+        return result;
     }
 
     pub fn deinit(self: *Result) void {
@@ -169,9 +216,28 @@ pub fn transcribeLong(
     sample_rate: u32,
     options: Options,
 ) !Result {
+    var decode_observation: transcription.DecodeObservation = .{};
+    const profile = platform.env.getenvBool("ANTFLY_INFERENCE_PROFILE_TRANSCRIPTION");
+    const profile_start = if (profile) platform.time.monotonicNs() else 0;
+    defer if (profile) logDecodeObservation(&decode_observation, profile_start);
+    return transcribeLongObserved(allocator, transcriber, samples, sample_rate, options, &decode_observation) catch |err| {
+        decode_observation.failure = err;
+        return err;
+    };
+}
+
+fn transcribeLongObserved(
+    allocator: std.mem.Allocator,
+    transcriber: anytype,
+    samples: []const f32,
+    sample_rate: u32,
+    options: Options,
+    decode_observation: *transcription.DecodeObservation,
+) !Result {
     if (sample_rate == 0 or samples.len == 0) return error.UnsupportedAudioFormat;
     const windows = try planWindows(allocator, samples, sample_rate, options);
     defer allocator.free(windows);
+    decode_observation.planned_windows = windows.len;
 
     var segments = std.ArrayListUnmanaged(Segment).empty;
     errdefer {
@@ -195,8 +261,8 @@ pub fn transcribeLong(
     else
         try allocator.alloc(i32, 0);
     defer allocator.free(initial_tokens);
-    var previous_tokens: []i32 = try allocator.alloc(i32, 0);
-    defer allocator.free(previous_tokens);
+    var previous_tokens = std.ArrayListUnmanaged(i32).empty;
+    defer previous_tokens.deinit(allocator);
     var prefix = std.ArrayListUnmanaged(i32).empty;
     defer prefix.deinit(allocator);
 
@@ -204,23 +270,38 @@ pub fn transcribeLong(
         if (options.control) |control| try control.check();
         const window_samples = samples[window.start..window.end];
         if (window_samples.len == 0) continue;
-        if (options.skip_silent_windows and try audio.digitalSilence(window_samples)) continue;
+        if (options.skip_silent_windows and try audio.digitalSilence(window_samples)) {
+            decode_observation.skipSilent();
+            continue;
+        }
         // Only the source-sample check establishes verified silence. A model
         // no-speech prediction over a window with activity is abstention.
         silent = false;
 
         prefix.clearRetainingCapacity();
         try prefix.appendSlice(allocator, initial_tokens);
-        if (options.condition_on_previous) try prefix.appendSlice(allocator, previous_tokens);
+        if (options.condition_on_previous) try prefix.appendSlice(allocator, previous_tokens.items);
 
-        var result: transcription.TranscribeResult = transcriber.transcribePcmConditioned(window_samples, sample_rate, prefix.items) catch |err| switch (err) {
-            error.InferenceOutputTokensExceeded => {
-                truncated = true;
-                break;
-            },
-            else => return err,
+        var window_observation: transcription.WindowDecodeObservation = .{};
+        const Transcriber = switch (@typeInfo(@TypeOf(transcriber))) {
+            .pointer => |pointer| pointer.child,
+            else => @TypeOf(transcriber),
+        };
+        var result: transcription.TranscribeResult = (if (comptime @hasDecl(Transcriber, "transcribePcmConditionedObserved"))
+            transcriber.transcribePcmConditionedObserved(window_samples, sample_rate, prefix.items, &window_observation)
+        else
+            transcriber.transcribePcmConditioned(window_samples, sample_rate, prefix.items)) catch |err| {
+            decode_observation.recordWindow(window_observation);
+            switch (err) {
+                error.InferenceOutputTokensExceeded => {
+                    truncated = true;
+                    break;
+                },
+                else => return err,
+            }
         };
         defer result.deinit();
+        decode_observation.recordWindow(if (window_observation.available) window_observation else result.decode_observation);
         timing.add(result.timing);
         truncated = truncated or result.truncated;
         // A retained prefix cannot establish coverage of a later active
@@ -251,17 +332,22 @@ pub fn transcribeLong(
             }
         }
         if (options.condition_on_previous) {
-            allocator.free(previous_tokens);
-            previous_tokens = try allocator.dupe(i32, result.tokens);
+            previous_tokens.clearRetainingCapacity();
+            try previous_tokens.appendSlice(allocator, result.tokens);
         }
     }
 
     if (options.control) |control| try control.check();
     const text = try joinSegments(allocator, segments.items);
     errdefer allocator.free(text);
+    const owned_segments = try segments.toOwnedSlice(allocator);
+    decode_observation.returned = true;
+    decode_observation.output_complete = !truncated and !unresolved;
+    decode_observation.speech_recognized = !silent and !unresolved;
     return .{
+        .decode_observation = decode_observation.*,
         .allocator = allocator,
-        .segments = try segments.toOwnedSlice(allocator),
+        .segments = owned_segments,
         .text = text,
         .language = language,
         .duration_ms = vad.samplesToMs(sample_rate, samples.len),
@@ -272,6 +358,12 @@ pub fn transcribeLong(
         .output_tokens = output_tokens,
         .timing = timing,
     };
+}
+
+/// One optional record at the actual windowed invocation boundary. This is
+/// factual decode-owner metadata, not a decoding control or numerical trace.
+fn logDecodeObservation(value: *const transcription.DecodeObservation, start_ns: u64) void {
+    std.log.info("transcription_decode_profile: scope=invocation owner={x} start_ns={d} returned={} output_complete={} speech_recognized={} planned_windows={any} decoded_windows={d} observed_windows={d} unknown_windows={d} skipped_silent_windows={d} attempts_started={d} attempts_completed={d} fallback_attempts={d} accepted_windows={d} greedy_windows={d} silent_windows={d} truncated_windows={d} accepted_temperature_min={any} accepted_temperature_max={any} failure={any} overflowed={} proven_greedy_speech={}", .{ @intFromPtr(value), start_ns, value.returned, value.output_complete, value.speech_recognized, value.planned_windows, value.decoded_windows, value.observed_windows, value.unknown_windows, value.skipped_silent_windows, value.attempts_started, value.attempts_completed, value.fallback_attempts, value.accepted_windows, value.greedy_windows, value.silent_windows, value.truncated_windows, value.accepted_temperature_min, value.accepted_temperature_max, value.failure, value.overflowed, value.provenGreedySpeech() });
 }
 
 pub fn joinSegments(allocator: std.mem.Allocator, segments: []const Segment) ![]u8 {
@@ -660,4 +752,125 @@ test "long transcription preserves unresolved active windows after a recognized 
     var silent_tail = try transcribeLong(a, &complete, samples, 16000, .{});
     defer silent_tail.deinit();
     try std.testing.expect(!silent_tail.unresolved);
+}
+
+const ObservedDecodeFixture = struct {
+    base: FakeTranscriber,
+    retry_second: bool = false,
+
+    pub fn encodePromptText(self: *@This(), allocator: std.mem.Allocator, text: []const u8) ![]i32 {
+        return self.base.encodePromptText(allocator, text);
+    }
+    pub fn lockLanguage(self: *@This(), code: []const u8) bool {
+        return self.base.lockLanguage(code);
+    }
+    pub fn transcribePcmConditionedObserved(self: *@This(), samples: []const f32, sample_rate: u32, prefix: []const i32, observation: *transcription.WindowDecodeObservation) !transcription.TranscribeResult {
+        observation.* = .{ .available = true };
+        observation.beginAttempt();
+        var result = self.base.transcribePcmConditioned(samples, sample_rate, prefix) catch |err| {
+            observation.failure = err;
+            return err;
+        };
+        observation.completeAttempt();
+        if (self.retry_second and self.base.calls == 2) {
+            observation.beginAttempt();
+            observation.completeAttempt();
+            result.temperature = 0.2;
+        }
+        result.selected_attempt_termination = .eos;
+        observation.accept(&result);
+        result.decode_observation = observation.*;
+        return result;
+    }
+};
+
+fn longDecodeObservationCase(a: std.mem.Allocator) !void {
+    // Leave room for the quiet-frame midpoint cut: an exact two-window
+    // duration can produce a short third window. This fixture needs two
+    // actual decodes to distinguish one accepted retry from greedy speech.
+    const samples: [16]f32 = @splat(0.125);
+    var observed = ObservedDecodeFixture{ .base = .{ .allocator = a } };
+    var full = try transcribeLong(a, &observed, &samples, 10, .{ .max_window_s = 1, .skip_silent_windows = false });
+    defer full.deinit();
+    try std.testing.expectEqual(@as(usize, 2), observed.base.calls);
+    try std.testing.expectEqual(@as(?usize, 2), full.decode_observation.planned_windows);
+    try std.testing.expectEqual(@as(usize, 2), full.decode_observation.observed_windows);
+    try std.testing.expectEqual(@as(usize, 2), full.decode_observation.attempts_started);
+    try std.testing.expect(full.decode_observation.provenGreedySpeech());
+    var retry = ObservedDecodeFixture{ .base = .{ .allocator = a }, .retry_second = true };
+    var retried = try transcribeLong(a, &retry, &samples, 10, .{ .max_window_s = 1, .skip_silent_windows = false });
+    defer retried.deinit();
+    try std.testing.expectEqual(@as(usize, 3), retried.decode_observation.attempts_completed);
+    try std.testing.expectEqual(@as(usize, 1), retried.decode_observation.fallback_attempts);
+    try std.testing.expectEqual(@as(?f32, 0), retried.decode_observation.accepted_temperature_min);
+    try std.testing.expectEqual(@as(?f32, 0.2), retried.decode_observation.accepted_temperature_max);
+    try std.testing.expect(!retried.decode_observation.provenGreedySpeech());
+    var legacy = FakeTranscriber{ .allocator = a };
+    var unknown = try transcribeLong(a, &legacy, &samples, 10, .{ .max_window_s = 1, .skip_silent_windows = false });
+    defer unknown.deinit();
+    try std.testing.expectEqual(@as(usize, 2), unknown.decode_observation.unknown_windows);
+    try std.testing.expect(unknown.decode_observation.accepted_temperature_min == null);
+    try std.testing.expect(!unknown.decode_observation.provenGreedySpeech());
+    const silence: [samples.len]f32 = @splat(0);
+    var silent = ObservedDecodeFixture{ .base = .{ .allocator = a } };
+    var skipped = try transcribeLong(a, &silent, &silence, 10, .{ .max_window_s = 1 });
+    defer skipped.deinit();
+    try std.testing.expectEqual(@as(usize, 0), silent.base.calls);
+    try std.testing.expectEqual(@as(usize, 2), skipped.decode_observation.skipped_silent_windows);
+    try std.testing.expect(skipped.decode_observation.output_complete and !skipped.decode_observation.speech_recognized);
+    try std.testing.expect(!skipped.decode_observation.provenGreedySpeech());
+}
+
+test "windowed transcription carries actual decode observations without treating missing or silence as greedy" {
+    try longDecodeObservationCase(std.testing.allocator);
+}
+
+test "windowed transcription observations preserve allocation-failure ownership and propagation" {
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, longDecodeObservationCase, .{});
+}
+
+fn exerciseTranscriptClone(allocator: std.mem.Allocator) !void {
+    // Source strings live outside the destination allocator. Every nested
+    // allocation and every scalar completion/timing field must be preserved.
+    var words = [_]Word{
+        .{ .word = @constCast("hello"), .start_ms = 12, .end_ms = 25 },
+        .{ .word = @constCast("again"), .start_ms = 26, .end_ms = 45 },
+    };
+    var segments = [_]Segment{
+        .{ .text = @constCast("hello again"), .words = &words, .start_ms = 10, .end_ms = 50, .speaker_index = 2, .granularity = .phrase },
+        .{ .text = @constCast("hello again"), .words = &words, .start_ms = 60, .end_ms = 90 },
+    };
+    const source = Result{
+        .allocator = std.testing.allocator,
+        .text = @constCast("hello"),
+        .language = @constCast("en"),
+        .segments = &segments,
+        .duration_ms = 100,
+        .windows = 3,
+        .silent = false,
+        .truncated = true,
+        .unresolved = true,
+        .output_tokens = 7,
+        .timing = .{ .mel_ns = 1, .encoder_ns = 2, .prefill_ns = 3, .decode_ns = 4, .decode_steps = 5, .kv_cached = true },
+    };
+    var copy = try source.clone(allocator);
+    defer copy.deinit();
+    try std.testing.expectEqualStrings("hello", copy.text);
+    try std.testing.expectEqualStrings("en", copy.language.?);
+    try std.testing.expectEqualStrings("hello", copy.segments[0].words[0].word);
+    try std.testing.expect(copy.text.ptr != source.text.ptr);
+    try std.testing.expect(copy.segments[0].text.ptr != source.segments[0].text.ptr);
+    try std.testing.expect(copy.segments[0].words[0].word.ptr != source.segments[0].words[0].word.ptr);
+    try std.testing.expectEqualDeep(source.segments[0], copy.segments[0]);
+    try std.testing.expectEqual(source.timing, copy.timing);
+    try std.testing.expectEqual(@as(u64, 100), copy.duration_ms);
+    try std.testing.expectEqual(@as(usize, 3), copy.windows);
+    try std.testing.expectEqual(@as(usize, 7), copy.output_tokens);
+    try std.testing.expect(!copy.silent and copy.truncated and copy.unresolved);
+    try std.testing.expectError(error.ReadOutputTruncated, copy.requireComplete());
+}
+
+test "long transcription clones workspace results with allocation failure cleanup" {
+    try exerciseTranscriptClone(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseTranscriptClone, .{});
 }

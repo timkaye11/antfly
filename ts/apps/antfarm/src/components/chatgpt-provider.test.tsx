@@ -1,11 +1,14 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ChatGPTConnections } from "./chatgpt-connections";
 import { ChatGPTProvider, useChatGPT } from "./chatgpt-provider";
-import { GENERATOR_DEFAULT_CONFIG, GeneratorSelector } from "./playground/GeneratorSelector";
+import { GENERATOR_DEFAULT_CONFIG, GeneratorSelector } from "./generator/GeneratorSelector";
 
 const mock = vi.hoisted(() => ({
-  owner: "alice",
+  owner: "alice" as "alice" | "bob",
+  sessions: {
+    alice: { username: "alice", password: "test-alice" },
+    bob: { username: "bob", password: "test-bob" },
+  },
   url: "http://localhost:8080",
   status: vi.fn().mockResolvedValue({}),
   accounts: vi.fn(),
@@ -16,7 +19,12 @@ const mock = vi.hoisted(() => ({
 }));
 vi.mock("@/hooks/use-api-config", () => ({ useApiConfig: () => ({ apiUrl: mock.url }) }));
 vi.mock("@/hooks/use-auth", () => ({
-  useAuth: () => ({ user: mock.owner, isAuthenticated: true, isLoading: false }),
+  useAuth: () => ({
+    user: { username: mock.owner, permissions: [] },
+    credentials: mock.sessions[mock.owner],
+    isAuthenticated: true,
+    isLoading: false,
+  }),
 }));
 vi.mock("@/hooks/use-connections", () => ({
   useConnectedModels: () => ({ providers: [] }),
@@ -174,7 +182,7 @@ it("clears local account state when switching to a disabled endpoint", async () 
   expect(mock.models).not.toHaveBeenCalled();
 });
 
-it("shows CLI instructions without browser authorization or disconnect actions", async () => {
+it("reads accounts and offers no browser authorization or disconnect", async () => {
   mock.accounts.mockResolvedValue({
     accounts: [
       { connection_id: "one", email: "alice@example.com", connected: true, plan_enabled: true },
@@ -184,17 +192,27 @@ it("shows CLI instructions without browser authorization or disconnect actions",
   render(
     <ChatGPTProvider>
       <Consumer />
-      <ChatGPTConnections />
     </ChatGPTProvider>
   );
-  await screen.findByText("antfly connections login chatgpt");
-  expect(screen.queryByRole("button")).toBeNull();
+  await screen.findByText("alice@example.com");
   expect(context).not.toHaveProperty("connect");
   expect(context).not.toHaveProperty("disconnect");
   expect(mock.authorize).not.toHaveBeenCalled();
   expect(mock.attempt).not.toHaveBeenCalled();
   expect(mock.disconnect).not.toHaveBeenCalled();
   expect(open).not.toHaveBeenCalled();
+});
+
+it("asks for the accounts again on a reload", async () => {
+  mock.accounts.mockResolvedValue({ accounts: [] });
+  render(
+    <ChatGPTProvider>
+      <Consumer />
+    </ChatGPTProvider>
+  );
+  await waitFor(() => expect(mock.accounts).toHaveBeenCalledTimes(1));
+  act(() => context.reload());
+  await waitFor(() => expect(mock.accounts).toHaveBeenCalledTimes(2));
 });
 
 it("discards an old owner's catalog without releasing the new owner's pending request", async () => {

@@ -25,6 +25,7 @@ const background_text_stats = @import("../storage/db/background_text_stats.zig")
 const distributed_stats_mod = @import("../search/distributed_stats.zig");
 const query_api = @import("query_response.zig");
 const distributed_graph = @import("graph.zig");
+const routing = @import("routing_budget.zig");
 const runtime_status = @import("runtime_status.zig");
 const runtime_callback_abi = @import("../runtime_callback_abi.zig");
 const metadata_api = @import("../metadata/catalog_route_contract.zig");
@@ -34,9 +35,12 @@ pub const LookupResponse = struct {
     json: []u8,
     version: u64,
     expected_content_digest: ?[32]u8 = null,
+    json_null_fields: []const []const u8 = &.{},
 
     pub fn deinit(self: *LookupResponse, alloc: std.mem.Allocator) void {
         alloc.free(self.json);
+        for (self.json_null_fields) |name| alloc.free(name);
+        if (self.json_null_fields.len != 0) alloc.free(self.json_null_fields);
         self.* = undefined;
     }
 };
@@ -128,8 +132,12 @@ pub const JoinReadView = struct {
     }
 };
 pub const StatementReadFence = @import("../storage/statement_read_fence.zig").Fence;
+pub const FrozenBinding = @import("../storage/db/relational/rows/frozen_contract.zig").Binding;
+
 pub const RelationalStatementScan = struct {
     table: []const u8,
+    /// Exact physical generation resolved by the SQL binder.
+    table_id: ?u64 = null,
     from: []const u8 = "",
     to: []const u8 = "",
     opts: db_types.ScanOptions,
@@ -165,6 +173,7 @@ pub const RelationalStatementSnapshot = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
     boundary_dispatch: Abi.Dispatch = Abi.local_dispatch,
+    pub const GraphRead = @import("../storage/statement_read_fence.zig").RetainedGraphRead;
     pub const GuardedRead = struct {
         view: RelationalReadView,
         /// Issued by the authenticated routed owner for this exact delayed
@@ -173,15 +182,25 @@ pub const RelationalStatementSnapshot = struct {
         owner_proofs: []const @import("range_read_guards.zig").OwnerRangeProof,
     };
     pub const VTable = struct {
+        contains_table: ?*const fn (*anyopaque, u64) bool = null,
+        renew: ?*const fn (*anyopaque, ?u64) anyerror!void = null,
         open: *const fn (*anyopaque, std.mem.Allocator, RelationalStatementScan) anyerror!RelationalReadView,
         /// SQL mutation consumers require this stronger entry point. An
         /// owner-local snapshot without a route-fenced commit proof is useful
         /// for read-only scans but is NOT a serializable SQL read set.
         open_guarded: ?*const fn (*anyopaque, std.mem.Allocator, RelationalStatementScan) anyerror!GuardedRead = null,
+        /// Adjacency must come from the same retained owner cut as row reads.
+        /// Group zero resolves the source key against the captured topology;
+        /// it never acquires a replacement storage snapshot.
+        graph_page: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u64, GraphRead.Request) anyerror!GraphRead.Page = null,
         close: *const fn (*anyopaque) void,
     };
     const Abi = @import("../runtime_callback_abi.zig").Boundary(VTable);
 
+    pub fn containsTable(self: @This(), table_id: u64) bool {
+        const contains = self.vtable.contains_table orelse return false;
+        return Abi.call("contains_table", self.boundary_dispatch, contains, .{ self.ptr, table_id }) catch false;
+    }
     pub fn open(self: @This(), alloc: std.mem.Allocator, scan: RelationalStatementScan) !RelationalReadView {
         return Abi.call("open", self.boundary_dispatch, self.vtable.open, .{ self.ptr, alloc, scan });
     }
@@ -196,12 +215,49 @@ pub const RelationalStatementSnapshot = struct {
         try @import("range_read_guards.zig").validate(result.owner_proofs);
         return result;
     }
+    pub fn renew(self: @This(), deadline_ns: ?u64) !void {
+        const callback = self.vtable.renew orelse return;
+        return Abi.call("renew", self.boundary_dispatch, callback, .{ self.ptr, deadline_ns });
+    }
+    pub fn graphPage(self: @This(), alloc: std.mem.Allocator, table: []const u8, group_id: u64, request: GraphRead.Request) !GraphRead.Page {
+        try request.check();
+        const callback = self.vtable.graph_page orelse return error.SqlStatementSnapshotRequired;
+        var page = try Abi.call("graph_page", self.boundary_dispatch, callback, .{ self.ptr, alloc, table, group_id, request });
+        errdefer page.deinit(alloc);
+        try page.proof.validate();
+        try request.check();
+        return page;
+    }
     pub fn deinit(self: @This()) void {
         Abi.call("close", self.boundary_dispatch, self.vtable.close, .{self.ptr}) catch unreachable;
     }
 };
 
+/// Complete native table cohort selected before publishing a transaction cut.
+/// Bounds apply to targets and aggregate owners, not to rows in those tables.
+pub const RelationalSnapshotTarget = struct {
+    relation_owner_minter: ?@import("../common/relation_owner_authority.zig").Minter = null,
+    table: []const u8,
+    schema_version: u32,
+    table_id: ?u64 = null,
+    /// Union of graph indexes used by all aliases of this physical table.
+    /// Captured under its row fence before the statement cut is published.
+    graph_indexes: []const []const u8 = &.{},
+};
+
+pub const PrivateLookup = @import("private_lookup_controls.zig");
+
 pub const TableReadSource = struct {
+    pub fn observeOpeningGroups(self: TableReadSource, table: []const u8, table_id: u64, statuses: *?runtime_status.LocalTableRuntimeStatuses) void {
+        const observer = self.opening_observer orelse return;
+        const opening = observer.sample(observer.ptr, table, table_id);
+        for (opening.slots) |slot| if (slot != null) {
+            if (statuses.* == null) statuses.* = .{};
+            statuses.*.?.opening = opening;
+            return;
+        };
+    }
+
     /// Read authoritative generations through the same routed ownership/read
     /// barrier as point reads. Empty is the exact first-range logical key;
     /// transport substitutes a path placeholder only after selecting its owner.
@@ -234,6 +290,12 @@ pub const TableReadSource = struct {
     /// Provider guarantees read_index never downgrades to a stale read. Only
     /// such a successful lookup may certify absence to another replica.
     strict_read_index_absence: bool = false,
+    // Local diagnostics only. Routed sources forward the same observer.
+    opening_observer: ?struct {
+        ptr: *anyopaque,
+        sample: *const fn (*anyopaque, []const u8, u64) runtime_status.OpeningGroups,
+    } = null,
+
     /// Requires a retained Raft ownership proof, not only a local apply lock.
     remote_statement_fences_safe: bool = false,
     /// Retained statement snapshots carry durable native range observations.
@@ -245,16 +307,22 @@ pub const TableReadSource = struct {
     route_fence: ?metadata_api.CatalogRouteFence = null,
 
     pub const VTable = struct {
+        /// Read-index/topology admission only: no primary lookup, RLS
+        /// evaluation, row materialization, or retained mutation fence.
+        admit_statement_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8) anyerror!void = null,
         open_cypher_statement: ?*const fn (*anyopaque, std.mem.Allocator, @import("../storage/cypher_read.zig").Statement) anyerror!@import("../storage/cypher_read.zig").Read = null,
         /// First-party routing binds each read to a linearizable policy
         /// observation. The fixed-size return owns its identity across hops.
-        privacy_policy_version: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, ?u64) anyerror![64]u8 = null,
+        privacy_policy_version: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, routing.RoutingBudget) anyerror![64]u8 = null,
         /// Optional owner-local dynamic read set. A distributed router must
         /// not implement this with independently captured shard snapshots.
+        open_relational_snapshot_cohort: ?*const fn (*anyopaque, std.mem.Allocator, []const RelationalSnapshotTarget, read_gate.ReadConsistency, ?CancellationToken, ?u64) anyerror!RelationalStatementSnapshot = null,
         open_relational_statement_snapshot: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, u32, read_gate.ReadConsistency, ?CancellationToken, ?u64) anyerror!RelationalStatementSnapshot = null,
         open_relational_statement_snapshot_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, read_gate.ReadConsistency, ?CancellationToken, ?u64) anyerror!RelationalStatementSnapshot = null,
         open_relational_statement: ?*const fn (*anyopaque, std.mem.Allocator, []const RelationalStatementScan, read_gate.ReadConsistency) anyerror!RelationalStatementRead = null,
         open_relational_read: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, []const u8, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?RelationalReadView = null,
+        open_frozen_relational_span: ?*const fn (*anyopaque, std.mem.Allocator, RelationalStatementScan, []const FrozenBinding) anyerror!RelationalReadView = null,
+        open_frozen_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, []const u8, FrozenBinding, []const u8, []const u8, db_types.ScanOptions) anyerror!RelationalReadView = null,
         open_relational_read_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, []const u8, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?RelationalReadView = null,
         try_statement_read_fence_group_local_routed: ?*const fn (*anyopaque, std.mem.Allocator, metadata_api.CatalogRouteFence, u64, []const u8, db_types.ScanOptions, read_gate.ReadConsistency) anyerror!?StatementReadFence = null,
         acquire_join_view: ?*const fn (*anyopaque, std.mem.Allocator, @import("routing_budget.zig").RouteBudget) anyerror!*JoinReadView = null,
@@ -613,23 +681,38 @@ pub const TableReadSource = struct {
             ptr: *anyopaque,
             cache: *IncomingGraphRouteCache,
         ) void = null,
+        /// Immutable publication only. Never opens an owner or asks storage to refresh.
+        published_runtime_statuses: ?*const fn (
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            table_name: []const u8,
+        ) anyerror!?runtime_status.LocalTableRuntimeStatuses = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
+    /// The deadline uses native MONOTONIC.
     pub fn privacyPolicyVersion(self: TableReadSource, a: std.mem.Allocator, table: []const u8, deadline: ?u64) ![64]u8 {
-        const capture = self.vtable.privacy_policy_version orelse return error.PrivacyReadFenceUnavailable;
-        return BoundaryAbi.call("privacy_policy_version", self.boundary_dispatch, capture, .{ self.ptr, a, table, deadline });
+        return self.privacyPolicyVersionWithBudget(a, table, .init(deadline));
     }
 
-    fn privacyFence(self: TableReadSource, a: std.mem.Allocator, table: []const u8, deadline: ?u64, expected: ?[64]u8) !?[64]u8 {
+    pub fn privacyPolicyVersionWithBudget(self: TableReadSource, a: std.mem.Allocator, table: []const u8, budget: routing.RoutingBudget) ![64]u8 {
+        const capture = self.vtable.privacy_policy_version orelse return error.PrivacyReadFenceUnavailable;
+        return BoundaryAbi.call("privacy_policy_version", self.boundary_dispatch, capture, .{ self.ptr, a, table, budget });
+    }
+
+    fn privacyFence(self: TableReadSource, a: std.mem.Allocator, table: []const u8, budget: routing.RoutingBudget, expected: ?[64]u8) !?[64]u8 {
         if (self.vtable.privacy_policy_version == null) return expected;
-        const current = try self.privacyPolicyVersion(a, table, deadline);
+        const current = try self.privacyPolicyVersionWithBudget(a, table, budget);
         if (expected) |prior| if (!std.mem.allEqual(u8, &prior, 0) and !std.mem.eql(u8, &prior, &current)) return error.IndexRebuilding;
         return current;
     }
 
+    fn privacyFenceForRequest(self: TableReadSource, a: std.mem.Allocator, table: []const u8, request: anytype, expected: ?[64]u8) !?[64]u8 {
+        return self.privacyFence(a, table, routing.RouteBudget.fromRequest(request).clock, expected);
+    }
+
     fn rejectProtectedOpaqueRead(self: TableReadSource, a: std.mem.Allocator, table: []const u8) !void {
-        if (try self.privacyFence(a, table, null, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
+        if (try self.privacyFence(a, table, .{}, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
     }
 
     pub fn openRelationalRead(self: TableReadSource, alloc: std.mem.Allocator, table_name: []const u8, from_key: []const u8, to_key: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?RelationalReadView {
@@ -638,7 +721,7 @@ pub const TableReadSource = struct {
         if (self.route_fence != null) return null;
         const open = self.vtable.open_relational_read orelse return null;
         var fenced = opts;
-        fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         return BoundaryAbi.call("open_relational_read", self.boundary_dispatch, open, .{ self.ptr, alloc, table_name, from_key, to_key, fenced, consistency });
     }
 
@@ -646,9 +729,18 @@ pub const TableReadSource = struct {
         if (self.route_fence != null) return error.SqlStatementSnapshotRequired;
         const fenced = try alloc.dupe(RelationalStatementScan, scans);
         defer alloc.free(fenced);
-        for (fenced) |*scan_request| scan_request.opts.privacy_policy_version = try self.privacyFence(alloc, scan_request.table, scan_request.opts.execution_deadline_ns, scan_request.opts.privacy_policy_version);
+        for (fenced) |*scan_request| scan_request.opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, scan_request.table, scan_request.opts, scan_request.opts.privacy_policy_version);
         const callback = self.vtable.open_relational_statement orelse return error.SqlStatementSnapshotRequired;
         return BoundaryAbi.call("open_relational_statement", self.boundary_dispatch, callback, .{ self.ptr, alloc, fenced, consistency });
+    }
+
+    /// Providers must capture every target while the entire owner cohort is
+    /// fenced. Falling back to independent per-table snapshots is unsafe.
+    pub fn openRelationalSnapshotCohort(self: TableReadSource, alloc: std.mem.Allocator, targets: []const RelationalSnapshotTarget, consistency: read_gate.ReadConsistency, cancellation: ?CancellationToken, deadline_ns: ?u64) !RelationalStatementSnapshot {
+        if (self.route_fence != null) return error.SqlStatementSnapshotRequired;
+        if (targets.len > 256) return error.SqlProgramLimitExceeded;
+        const callback = self.vtable.open_relational_snapshot_cohort orelse return error.SqlStatementSnapshotRequired;
+        return BoundaryAbi.call("open_relational_snapshot_cohort", self.boundary_dispatch, callback, .{ self.ptr, alloc, targets, consistency, cancellation, deadline_ns });
     }
 
     pub fn openRelationalStatementSnapshot(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, schema_version: u32, consistency: read_gate.ReadConsistency, cancellation: ?CancellationToken, deadline_ns: ?u64) !RelationalStatementSnapshot {
@@ -668,6 +760,21 @@ pub const TableReadSource = struct {
         return BoundaryAbi.call("open_relational_statement_snapshot_group_local_routed", self.boundary_dispatch, callback, .{ self.ptr, alloc, fence, group, table, consistency, cancellation, deadline_ns });
     }
 
+    pub fn openFrozenRelationalSpan(self: TableReadSource, alloc: std.mem.Allocator, input: RelationalStatementScan, bindings: []const FrozenBinding) !RelationalReadView {
+        if (self.route_fence != null or input.table_id == null or bindings.len == 0 or bindings.len > 256)
+            return error.SqlStatementSnapshotRequired;
+        try self.rejectProtectedOpaqueRead(alloc, input.table);
+        const open = self.vtable.open_frozen_relational_span orelse return error.SqlStatementSnapshotRequired;
+        return BoundaryAbi.call("open_frozen_relational_span", self.boundary_dispatch, open, .{ self.ptr, alloc, input, bindings });
+    }
+
+    pub fn openFrozenRelationalReadGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, table: []const u8, binding: FrozenBinding, from: []const u8, to: []const u8, opts: db_types.ScanOptions) !RelationalReadView {
+        try self.rejectProtectedOpaqueRead(alloc, table);
+        const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
+        const open = self.vtable.open_frozen_relational_read_group_local_routed orelse return error.SqlStatementSnapshotRequired;
+        return BoundaryAbi.call("open_frozen_relational_read_group_local_routed", self.boundary_dispatch, open, .{ self.ptr, alloc, fence, table, binding, from, to, opts });
+    }
+
     pub fn openRelationalReadGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, from: []const u8, to: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?RelationalReadView {
         try self.rejectProtectedOpaqueRead(alloc, table);
         const fence = self.route_fence orelse return null;
@@ -684,7 +791,7 @@ pub const TableReadSource = struct {
     /// release earlier owners before retrying acquisition on any participant.
     pub fn tryStatementReadFenceGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group: u64, table: []const u8, opts: db_types.ScanOptions, consistency: read_gate.ReadConsistency) !?StatementReadFence {
         var fenced = opts;
-        fenced.privacy_policy_version = try self.privacyFence(alloc, table, opts.execution_deadline_ns, opts.privacy_policy_version);
+        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table, opts, opts.privacy_policy_version);
         const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
         const acquire = self.vtable.try_statement_read_fence_group_local_routed orelse return error.SqlStatementSnapshotRequired;
         return BoundaryAbi.call("try_statement_read_fence_group_local_routed", self.boundary_dispatch, acquire, .{ self.ptr, alloc, fence, group, table, fenced, consistency });
@@ -694,7 +801,7 @@ pub const TableReadSource = struct {
         if (self.vtable.privacy_policy_version == null) return BoundaryAbi.call("open_cypher_statement", self.boundary_dispatch, open, .{ self.ptr, alloc, input });
         const tables = try alloc.dupe(@import("../storage/cypher_read.zig").Table, input.tables);
         defer alloc.free(tables);
-        for (tables) |*table| table.privacy_policy_version = try self.privacyFence(alloc, table.name, input.deadline_ns, table.privacy_policy_version);
+        for (tables) |*table| table.privacy_policy_version = try self.privacyFence(alloc, table.name, .init(input.deadline_ns), table.privacy_policy_version);
         var fenced = input;
         fenced.tables = tables;
         return BoundaryAbi.call("open_cypher_statement", self.boundary_dispatch, open, .{ self.ptr, alloc, fenced });
@@ -719,6 +826,24 @@ pub const TableReadSource = struct {
         self.route_fence = parsed.value;
     }
 
+    /// Trusted mutation preparation needs genuine primary bytes, not a public
+    /// redacted projection. Remote original reads retain main's authenticated
+    /// internal-service receiver check; RLS proofs and typed-null flags remain
+    /// unchanged. Only primary/observation preimages may select this entrypoint.
+    pub fn lookupMutationPreimage(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        key: []const u8,
+        opts: db_types.LookupOptions,
+    ) !?LookupResponse {
+        try @import("mutation_preimage.zig").requireOptions(alloc, opts);
+        var original = opts;
+        original.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
+        original.privacy_original = true;
+        return self.lookup(alloc, table_name, key, original, .read_index);
+    }
+
     pub fn lookup(
         self: TableReadSource,
         alloc: std.mem.Allocator,
@@ -728,7 +853,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
         var fenced = opts;
-        if (!opts.privacy_original) fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
 
         return try BoundaryAbi.call("lookup", self.boundary_dispatch, self.vtable.lookup, .{ self.ptr, alloc, table_name, key, fenced, consistency });
     }
@@ -743,7 +868,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?ScanResponse {
         var fenced = opts;
-        if (!opts.privacy_original) fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original) fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
 
         return try BoundaryAbi.call("scan", self.boundary_dispatch, self.vtable.scan, .{ self.ptr, alloc, table_name, from_key, to_key, fenced, consistency });
     }
@@ -759,7 +884,7 @@ pub const TableReadSource = struct {
         sink: ScanStreamSink,
     ) !bool {
         var fenced = opts;
-        if (!opts.privacy_original) fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original) fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
 
         if (self.vtable.scan_stream) |stream_fn|
             return try BoundaryAbi.call("scan_stream", self.boundary_dispatch, stream_fn, .{ self.ptr, alloc, table_name, from_key, to_key, fenced, consistency, sink });
@@ -923,7 +1048,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?query_api.QueryResponse {
         var fenced = req;
-        fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
         return try BoundaryAbi.call("query", self.boundary_dispatch, self.vtable.query, .{ self.ptr, alloc, table_name, fenced, consistency });
@@ -940,7 +1065,7 @@ pub const TableReadSource = struct {
         delivery: ?query_api.Delivery,
     ) !?query_api.QueryResponse {
         var fenced = req;
-        fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
         if (delivery != null) if (self.vtable.query_with_delivery) |callback|
@@ -998,7 +1123,7 @@ pub const TableReadSource = struct {
         max_work: u32,
     ) !?runtime_preflight.RuntimePreflightSummary {
         var fenced = req;
-        fenced.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        fenced.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.remote_snapshot != null) if (fenced.privacy_policy_version) |version| if (!std.mem.allEqual(u8, &version, 0)) return error.UnsupportedQueryRequest;
 
         const fn_ptr = self.vtable.preflight_query orelse return null;
@@ -1015,7 +1140,7 @@ pub const TableReadSource = struct {
         max_work: u32,
     ) !?runtime_preflight.RuntimePreflightSummary {
         var req = input;
-        req.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.native_query_cut) |cut| if (cut.create) {
             req.native_query_cut = try cut.forGroup(group_id);
         };
@@ -1037,13 +1162,19 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?LookupResponse {
         var fenced_opts = opts;
-        if (!opts.privacy_original) fenced_opts.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original and PrivateLookup.classify(key, opts) == null) fenced_opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         if (self.route_fence) |fence| {
             const routed = self.vtable.lookup_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
             return try BoundaryAbi.call("lookup_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, key, fenced_opts, consistency });
         }
         const fn_ptr = self.vtable.lookup_group_local orelse return null;
         return try BoundaryAbi.call("lookup_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, key, fenced_opts, consistency });
+    }
+
+    pub fn admitStatementReadGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8) !void {
+        const fence = self.route_fence orelse return error.CatalogRouteFenceRequired;
+        const admit = self.vtable.admit_statement_read_group_local_routed orelse return error.SqlStatementSnapshotRequired;
+        return BoundaryAbi.call("admit_statement_read_group_local_routed", self.boundary_dispatch, admit, .{ self.ptr, alloc, fence, group_id, table_name });
     }
 
     pub fn scanGroupLocal(
@@ -1057,7 +1188,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?ScanResponse {
         var fenced_opts = opts;
-        if (!opts.privacy_original) fenced_opts.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original) fenced_opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         if (self.route_fence) |fence| {
             const routed = self.vtable.scan_group_local_routed orelse return error.CatalogRouteFenceUnsupported;
             return try BoundaryAbi.call("scan_group_local_routed", self.boundary_dispatch, routed, .{ self.ptr, alloc, fence, group_id, table_name, from_key, to_key, fenced_opts, consistency });
@@ -1078,7 +1209,7 @@ pub const TableReadSource = struct {
         sink: ScanStreamSink,
     ) !bool {
         var fenced_opts = opts;
-        if (!opts.privacy_original) fenced_opts.privacy_policy_version = try self.privacyFence(alloc, table_name, opts.execution_deadline_ns, opts.privacy_policy_version);
+        if (!opts.privacy_original) fenced_opts.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, opts, opts.privacy_policy_version);
         if (self.route_fence) |fence| {
             if (self.vtable.scan_group_local_routed_stream) |stream_fn|
                 return try BoundaryAbi.call("scan_group_local_routed_stream", self.boundary_dispatch, stream_fn, .{ self.ptr, alloc, fence, group_id, table_name, from_key, to_key, fenced_opts, consistency, sink });
@@ -1101,7 +1232,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?query_api.QueryResponse {
         var req = input;
-        req.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.native_query_cut) |cut| if (cut.create) {
             req.native_query_cut = try cut.forGroup(group_id);
         };
@@ -1122,7 +1253,7 @@ pub const TableReadSource = struct {
         consistency: read_gate.ReadConsistency,
     ) !?db_types.SearchResult {
         var req = input;
-        req.privacy_policy_version = try self.privacyFence(alloc, table_name, req.execution_deadline_ns, req.privacy_policy_version);
+        req.privacy_policy_version = try self.privacyFenceForRequest(alloc, table_name, req, req.privacy_policy_version);
         if (req.native_query_cut) |cut| if (cut.create) {
             req.native_query_cut = try cut.forGroup(group_id);
         };
@@ -1144,7 +1275,7 @@ pub const TableReadSource = struct {
         const bound = try @import("../storage/db/native_query_cut_contract.zig").bindBodyAlloc(alloc, input, group_id);
         defer if (bound) |bytes| alloc.free(bytes);
         const body = bound orelse input;
-        if (try self.privacyFence(alloc, table_name, null, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) {
+        if (try self.privacyFence(alloc, table_name, .{}, null)) |version| if (!std.mem.allEqual(u8, &version, 0)) {
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
             defer parsed.deinit();
             if (parsed.value != .object) return error.InvalidQueryRequest;
@@ -1192,6 +1323,12 @@ pub const TableReadSource = struct {
         }
         const fn_ptr = self.vtable.algebraic_partials_group_local orelse return null;
         return try BoundaryAbi.call("algebraic_partials_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, body });
+    }
+
+    pub fn requireAlgebraicPartialsGroupLocal(self: TableReadSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, input: []const u8) !query_api.QueryResponse {
+        if (try self.algebraicPartialsGroupLocal(alloc, group_id, table_name, input)) |response| return response;
+        if (self.route_fence == null and self.vtable.algebraic_partials_group_local == null) return error.UnsupportedQueryRequest;
+        return error.TableNotFound;
     }
 
     pub fn joinPartitionGroupLocal(
@@ -1393,6 +1530,15 @@ pub const TableReadSource = struct {
         }
         const fn_ptr = self.vtable.graph_edges_group_local orelse return null;
         return try BoundaryAbi.call("graph_edges_group_local", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, group_id, table_name, req, consistency });
+    }
+
+    pub fn publishedRuntimeStatuses(
+        self: TableReadSource,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+    ) !?runtime_status.LocalTableRuntimeStatuses {
+        const fn_ptr = self.vtable.published_runtime_statuses orelse return null;
+        return try BoundaryAbi.call("published_runtime_statuses", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name });
     }
 
     pub fn localRuntimeStatuses(
@@ -1748,7 +1894,7 @@ test "graph statements bind privacy versions before capturing owners" {
     const port = @import("../storage/cypher_read.zig");
     const Fixture = struct {
         opens: usize = 0,
-        fn version(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?u64) ![64]u8 {
+        fn version(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: routing.RoutingBudget) ![64]u8 {
             return @splat('a');
         }
         fn open(raw: *anyopaque, _: std.mem.Allocator, input: port.Statement) !port.Read {

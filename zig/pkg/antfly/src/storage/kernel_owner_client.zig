@@ -21,6 +21,9 @@ const abi = @import("kernel_owner_abi");
 const error_identity = @import("kernel_error_identity");
 const maintenance = @import("antfly_local_sources").storage_maintenance;
 const system_store_client = @import("kernel_system_store_client.zig");
+const kernel_runtime_services = @import("kernel_runtime_services.zig");
+const scraping = @import("antfly_scraping");
+const common_config = @import("antfly_local_sources").common_config;
 
 pub const LocalTransitionAction = abi.LocalTransitionAction;
 pub const LocalTransitionPhase = abi.LocalTransitionPhase;
@@ -61,6 +64,10 @@ pub const Context = struct {
         self.handle = handle orelse return error.StorageKernelFailure;
     }
 
+    pub fn stopPhysicalMaintenance(self: Context) void {
+        abi.antfly_storage_context_stop_physical_maintenance(self.handle);
+    }
+
     pub fn deinit(self: *Context) void {
         const status = abi.antfly_storage_context_destroy(self.handle);
         std.debug.assert(status == .ok);
@@ -90,18 +97,28 @@ pub const Context = struct {
         ));
     }
 
+    /// Borrow the immutable node registry until this storage context and
+    /// all of its owners close.
+    pub fn configureInferenceConnections(self: *Context, connections: ?*const common_config.Config.ConnectionsConfig) !void {
+        try self.ensure();
+        try statusToError(abi.antfly_storage_context_configure_inference_connections(self.handle, connections));
+    }
+
     pub fn configureNativeQueries(self: *Context, setup: []const u8) !void {
         try self.ensure();
         try statusToError(abi.antfly_storage_context_configure_native_queries(self.handle, .fromSlice(setup)));
     }
 
     /// Keep the remote-content publisher live across the compiled owner boundary.
-    pub fn configureRemoteContent(self: *Context, config: ?*const @import("antfly_scraping").RemoteContentConfig) !void {
+    /// Immutable publishers supply Snapshot.revision for allocation-free warm
+    /// acquisitions. Mutable configs without an identity must serialize/hash on
+    /// every acquisition to detect edits; never invent a fixed revision for them.
+    pub fn configureRemoteContent(self: *Context, config: ?*const scraping.RemoteContentConfig) !void {
         const remote = config orelse return self.configureRemoteContentSecurity("");
         const Adapter = struct {
             fn acquire(raw: *anyopaque, out: *abi.OwnedBytes) callconv(.c) abi.Status {
-                const facade: *const @import("antfly_scraping").RemoteContentConfig = @ptrCast(@alignCast(raw));
-                const bytes = @import("antfly_local_sources").common_config.remoteContentSnapshotJsonAlloc(std.heap.smp_allocator, facade) catch |err| return switch (err) {
+                const facade: *const scraping.RemoteContentConfig = @ptrCast(@alignCast(raw));
+                const bytes = common_config.remoteContentSnapshotJsonAlloc(std.heap.smp_allocator, facade) catch |err| return switch (err) {
                     error.OutOfMemory => .out_of_memory,
                     error.Timeout => .timeout,
                     error.Canceled => .cancelled,
@@ -113,11 +130,39 @@ pub const Context = struct {
             fn release(_: *anyopaque, bytes: abi.OwnedBytes) callconv(.c) void {
                 std.heap.smp_allocator.free(bytes.slice());
             }
+            fn probe(raw: *anyopaque, out: *kernel_runtime_services.CachedRemoteContentSource.Revision) callconv(.c) abi.Status {
+                const facade: *const scraping.RemoteContentConfig = @ptrCast(@alignCast(raw));
+                var snapshot = facade.acquire() catch |err| return switch (err) {
+                    error.OutOfMemory => .out_of_memory,
+                    error.Timeout => .timeout,
+                    error.Canceled => .cancelled,
+                    else => .resource_temporarily_unavailable,
+                };
+                defer snapshot.deinit();
+                out.* = .{};
+                if (snapshot.revision) |revision| out.* = .{ .value = revision, .known = 1 };
+                return .ok;
+            }
+            fn acquireIfChanged(raw: *anyopaque, previous: ?*const [32]u8, out: *kernel_runtime_services.CachedRemoteContentSource.Update) callconv(.c) abi.Status {
+                const facade: *const scraping.RemoteContentConfig = @ptrCast(@alignCast(raw));
+                const update = common_config.remoteContentSnapshotUpdateAlloc(std.heap.smp_allocator, facade, previous) catch |err| return switch (err) {
+                    error.OutOfMemory => .out_of_memory,
+                    error.Timeout => .timeout,
+                    error.Canceled => .cancelled,
+                    else => .resource_temporarily_unavailable,
+                };
+                out.* = .{ .revision = update.revision };
+                if (update.json) |bytes| out.bytes = .{ .ptr = bytes.ptr, .len = bytes.len };
+                return .ok;
+            }
         };
-        const services = @import("kernel_runtime_services.zig");
-        const source = services.RemoteContentSource{ .version = 2, .context = @ptrCast(@constCast(remote)), .acquire = Adapter.acquire, .release = Adapter.release };
+        const source = kernel_runtime_services.CachedRemoteContentSource{
+            .source = .{ .version = 3, .context = @ptrCast(@constCast(remote)), .acquire = Adapter.acquire, .release = Adapter.release },
+            .probe = Adapter.probe,
+            .acquire_if_changed = Adapter.acquireIfChanged,
+        };
         try self.ensure();
-        try statusToError(services.antfly_storage_context_configure_remote_content_source(self.handle, &source));
+        try statusToError(kernel_runtime_services.antfly_storage_context_configure_remote_content_source(self.handle, &source.source));
     }
 
     pub fn configureRemoteContentSecurity(self: *Context, security_json: []const u8) !void {
@@ -133,6 +178,14 @@ pub const Context = struct {
         var result: abi.ContextMetricsResult = .{};
         try statusToError(abi.antfly_storage_context_metrics(self.handle, &result));
         if (result.version != abi.abi_version) return error.InvalidAbiVersion;
+        return result;
+    }
+
+    pub fn relationLifetime(self: *Context, action: abi.RelationLifetimeContextAction, execution_instance: [16]u8) !abi.RelationLifetimeContextResult {
+        try self.ensure();
+        var result: abi.RelationLifetimeContextResult = .{};
+        try statusToError(abi.antfly_storage_context_relation_lifetime(self.handle, &.{ .action = action, .execution_instance = execution_instance }, &result));
+        if (result.version != abi.abi_version or !std.mem.eql(u8, &execution_instance, &result.execution_instance)) return error.InvalidAbiVersion;
         return result;
     }
 
@@ -318,6 +371,35 @@ pub fn aggregate(request: AggregationRequest) !Response {
     return response;
 }
 
+/// Owned by a control worker and destroyed there before the borrowed Owner is
+/// closed. The provider pins the exact physical owner; apply never destroys
+/// retained buffers, reparses the command or rebinds its committed entry.
+pub const RaftSchemaPreparation = struct {
+    handle: ?*anyopaque,
+    owner: ?*anyopaque,
+    term: u64,
+    index: u64,
+    root_generation: u64,
+    physical_root_incarnation: u128,
+
+    pub fn apply(self: *RaftSchemaPreparation, options: Owner.QueryOptions) !void {
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_apply_prepared_raft_schema_control(self.owner, &.{
+            .prepared = self.handle,
+            .term = self.term,
+            .index = self.index,
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftSchemaOwnerPreparedApplyRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "prepared Raft schema owner control");
+    }
+
+    pub fn deinit(self: *RaftSchemaPreparation) void {
+        abi.antfly_storage_owner_destroy_raft_schema_preparation(self.handle);
+        self.handle = null;
+    }
+};
+
 pub const Owner = struct {
     handle: ?*anyopaque,
 
@@ -367,6 +449,12 @@ pub const Owner = struct {
         self.* = undefined;
     }
 
+    pub fn deinitFallible(self: *Owner) !void {
+        const status = abi.antfly_storage_owner_close_fallible(self.handle);
+        try statusToError(status);
+        self.* = undefined;
+    }
+
     pub fn configure(
         self: *Owner,
         table_name: []const u8,
@@ -388,16 +476,68 @@ pub const Owner = struct {
         target_index_name: ?[]const u8,
         advance_index_repair: bool,
     ) !abi.ReconcileResult {
+        return self.reconcileControlled(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, .{});
+    }
+
+    pub fn reconcileWithPublication(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        publication: abi.RepairControls,
+    ) !abi.ReconcileResult {
+        return self.reconcileWithControls(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, publication, true);
+    }
+
+    pub fn reconcileControlled(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        controls: abi.RepairControls,
+    ) !abi.ReconcileResult {
+        return self.reconcileWithControls(table_name, schema_json, indexes_json, target_index_name, advance_index_repair, controls, false);
+    }
+
+    fn reconcileWithControls(
+        self: *Owner,
+        table_name: []const u8,
+        schema_json: []const u8,
+        indexes_json: []const u8,
+        target_index_name: ?[]const u8,
+        advance_index_repair: bool,
+        controls: abi.RepairControls,
+        staged_publication: bool,
+    ) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{
+            .version = if (staged_publication) abi.staged_reconcile_version else abi.abi_version,
             .advance_index_repair = @intFromBool(advance_index_repair),
             .table_name = .fromSlice(table_name),
             .schema_json = .fromSlice(schema_json),
             .indexes_json = .fromSlice(indexes_json),
             .target_index_name = .fromSlice(target_index_name orelse ""),
+            .repair_controls = controls,
         }, &result));
         if (result.version != abi.abi_version) return error.InvalidAbi;
         return result;
+    }
+
+    pub fn prepareEnrichments(self: *Owner, table_name: []const u8, request_json: []const u8, deadline: ?u64, cancellation: @import("antfly_cancellation").CancellationToken) !Response {
+        const Callback = struct {
+            fn canceled(ptr: ?*anyopaque) callconv(.c) u8 {
+                const token: *const @import("antfly_cancellation").CancellationToken = @ptrCast(@alignCast(ptr.?));
+                return @intFromBool(token.isCancelled());
+            }
+        };
+        var token = cancellation;
+        var response = Response{};
+        try statusToError(abi.antfly_storage_owner_prepare_enrichments(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json), .execution_deadline_ns = deadline orelse 0, .has_execution_deadline = @intFromBool(deadline != null), .cancellation_ctx = &token, .cancellation_fn = Callback.canceled }, &response.buffer));
+        return response;
     }
 
     pub fn preflightWriteAdmission(self: *Owner, table_name: []const u8) !void {
@@ -405,16 +545,41 @@ pub const Owner = struct {
     }
 
     pub fn preflightWriteAdmissionJson(self: *Owner, table_name: []const u8, request_json: []const u8) !bool {
-        var has_groups: u8 = 0;
+        return (try self.writeAdmissionFlags(table_name, request_json)) & abi.write_admission_has_groups != 0;
+    }
+
+    /// Whether the table's enrichments map document fields to seeds, so a
+    /// write may carry seeds without `_artifacts`/`_chunks` (#1791).
+    pub fn hasSeedMappings(self: *Owner, table_name: []const u8) !bool {
+        return (try self.writeAdmissionFlags(table_name, "")) & abi.write_admission_has_seed_mappings != 0;
+    }
+
+    fn writeAdmissionFlags(self: *Owner, table_name: []const u8, request_json: []const u8) !u8 {
+        var flags: u8 = 0;
         try statusToError(abi.antfly_storage_owner_preflight_write_admission(self.handle, &.{
             .table_name = .fromSlice(table_name),
             .request_json = .fromSlice(request_json),
-        }, &has_groups));
-        return has_groups != 0;
+        }, &flags));
+        return flags;
     }
 
     /// Reconstruction uses a shared generation lease. Configuration is a
     /// separate exclusive operation and cannot change under this invocation.
+    pub fn inspectConfigured(self: *Owner, table_name: []const u8, schema_json: []const u8) !abi.ReconcileResult {
+        var result: abi.ReconcileResult = .{};
+        const status = abi.antfly_storage_owner_reconcile(self.handle, &.{
+            .version = abi.inspect_reconcile_version,
+            .repair_only = 1,
+            .table_name = .fromSlice(table_name),
+            .schema_json = .fromSlice(schema_json),
+        }, &result);
+        // A kernel without shared inspection must wait for exclusive admission.
+        if (status == .invalid_abi) return .{ .state = .busy };
+        try statusToError(status);
+        if (result.version != abi.abi_version) return error.InvalidAbi;
+        return result;
+    }
+
     pub fn repairIndex(self: *Owner, table_name: []const u8, target_index_name: ?[]const u8, controls: abi.RepairControls) !abi.ReconcileResult {
         var result: abi.ReconcileResult = .{};
         try statusToError(abi.antfly_storage_owner_reconcile(self.handle, &.{
@@ -460,6 +625,28 @@ pub const Owner = struct {
         try statusToError(abi.antfly_storage_owner_bulk_abort(self.handle, &.{
             .table_name = .fromSlice(table_name),
         }));
+    }
+
+    /// Private fixed observation on an authenticated retained native scope.
+    /// Public lookup JSON intentionally cannot carry the internal read grant.
+    pub fn nativeRetirementStatusJson(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_db_relational_transition_contract.NativeRetirementStatusRequest) !Response {
+        try request.validate();
+        const contract = @import("antfly_local_sources").storage_db_relational_transition_contract;
+        const body = try std.json.Stringify.valueAlloc(alloc, contract.Request{ .native_retirement_status = request }, .{});
+        defer alloc.free(body);
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_relational_transition_read(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(body) }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeRelationBinding(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8) !@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_relational_transition_read(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice("{\"sql_relation_binding\":{}}") }, &response.buffer));
+        defer response.deinit();
+        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, alloc, response.bytes(), .{});
+        defer parsed.deinit();
+        try parsed.value.validate();
+        return parsed.value;
     }
 
     pub fn batchJson(self: *Owner, table_name: []const u8, request_json: []const u8) !Response {
@@ -545,6 +732,13 @@ pub const Owner = struct {
         return response;
     }
 
+    pub fn timestampedBatchAtRaftEntry(self: *Owner, table: []const u8, batch_json: []const u8, term: u64, index: u64, committed_at_ns: i64) !void {
+        try statusToError(abi.antfly_storage_owner_timestamped_batch_at_raft_entry(self.handle, &.{
+            .entry = .{ .table_name = .fromSlice(table), .request_json = .fromSlice(batch_json), .raft_term = term, .raft_index = index },
+            .committed_at_ns = committed_at_ns,
+        }));
+    }
+
     pub fn replicatedBatchAtRaftEntryJson(
         self: *Owner,
         table_name: []const u8,
@@ -565,6 +759,969 @@ pub const Owner = struct {
             &response.buffer,
         ));
         return response;
+    }
+
+    pub fn nativeIndexOwnerAdmissionJson(self: *Owner, table_name: []const u8, header_json: []const u8, manifest: []const u8) !Response {
+        return self.nativeIndexOwnerAdmissionImpl(table_name, header_json, manifest, .admit);
+    }
+
+    pub fn nativeIndexOwnerCancellationAdmissionJson(self: *Owner, table_name: []const u8, header_json: []const u8, manifest: []const u8) !Response {
+        return self.nativeIndexOwnerAdmissionImpl(table_name, header_json, manifest, .cancel_admit);
+    }
+
+    fn nativeIndexOwnerAdmissionImpl(self: *Owner, table_name: []const u8, header_json: []const u8, manifest: []const u8, operation: abi.NativeIndexOwnerOperation) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = operation,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(header_json),
+            .manifest = .fromSlice(manifest),
+        }, &response.buffer));
+        return response;
+    }
+
+    /// Private kernel delivery only; metadata permission and the actual leased
+    /// hash-owner placement must be established by the server receiver.
+    pub fn nativeIndexOwnerClaimsJson(self: *Owner, table_name: []const u8, command_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .claims,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(command_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerBuildJson(self: *Owner, table_name: []const u8, request_json: []const u8, options: QueryOptions) !Response {
+        return self.nativeIndexOwnerBuildScopedJson(table_name, request_json, "", options);
+    }
+    pub fn nativeIndexOwnerBuildScopedJson(self: *Owner, table_name: []const u8, request_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .build,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(request_json),
+            .manifest = .fromSlice(root_scope_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    /// Trusted server installation after independent metadata authorization.
+    /// The host selects the signing scope; remote callers never supply it.
+    pub fn nativeIndexOwnerInstallationScopedJson(self: *Owner, table_name: []const u8, request_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .install,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(request_json),
+            .manifest = .fromSlice(root_scope_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    /// Private terminal effect after metadata accepts the installed cohort.
+    pub fn nativeIndexOwnerReleaseScopedJson(self: *Owner, table_name: []const u8, intent_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        return self.nativeIndexOwnerTerminalScopedJson(table_name, .release, intent_json, root_scope_json, options);
+    }
+
+    pub fn nativeIndexOwnerCancellationReleaseScopedJson(self: *Owner, table_name: []const u8, intent_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        return self.nativeIndexOwnerTerminalScopedJson(table_name, .cancel_release, intent_json, root_scope_json, options);
+    }
+
+    fn nativeIndexOwnerTerminalScopedJson(self: *Owner, table_name: []const u8, operation: abi.NativeIndexOwnerOperation, intent_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = operation,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(intent_json),
+            .manifest = .fromSlice(root_scope_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    /// Host-scoped cleanup completion. The body contains immutable identity,
+    /// not the physical binding or a caller-claimed cleanup cut.
+    pub fn nativeIndexOwnerCancellationCompletionScopedJson(self: *Owner, table_name: []const u8, identity_json: []const u8, root_scope_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .cancel_complete,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+            .manifest = .fromSlice(root_scope_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    /// Trusted server command after independent durable metadata acceptance.
+    pub fn nativeIndexSourceConsumptionJson(self: *Owner, table_name: []const u8, command_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .consume,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(command_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn raftIndexOwnerObservation(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, identity: @import("antfly_local_sources").storage_db_relational_index_raft_contract.Identity, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_index_raft_contract.Observation {
+        const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
+        try identity.validate();
+        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        defer alloc.free(encoded);
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_observation_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .identity_json = .fromSlice(encoded),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerObservationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index owner observation");
+        if (response.bytes().len == 0 or response.bytes().len > contract.Observation.max_json_bytes) return error.InvalidPrivateIndexOwnerJob;
+        var parsed = try std.json.parseFromSlice(contract.Observation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        try parsed.value.validate(identity);
+        return parsed.value;
+    }
+
+    /// Advisory physical binding, not a reservation, receipt or permission.
+    pub fn raftIndexClaims(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, command: @import("antfly_local_sources").storage_db_relational_index_owner_control.ClaimCommand, options: QueryOptions) !std.json.Parsed(?@import("antfly_local_sources").storage_db_relational_index_owner_control.DeliveredClaims) {
+        const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
+        try command.validate();
+        if (command.binding.authority != .raft) return error.InvalidControlReceiptPosition;
+        const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > native.max_claim_wire_bytes) return error.TransactionTooLarge;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_claims_json(self.handle, &.{ .table_name = .fromSlice(table_name), .command_json = .fromSlice(encoded), .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerClaimsRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index claims observation");
+        if (response.bytes().len == 0 or response.bytes().len > native.max_response_bytes) return error.InvalidPrivateIndexClaimReceipt;
+        var parsed = try std.json.parseFromSlice(?native.DeliveredClaims, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        errdefer parsed.deinit();
+        if (parsed.value) |outcome| try outcome.validateFor(command);
+        return parsed;
+    }
+
+    pub fn raftIndexClaimSource(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, identity: @import("antfly_local_sources").storage_db_relational_index_owner_control.Identity, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire) {
+        return self.raftIndexSourceProjected(alloc, table_name, identity, false, options);
+    }
+
+    pub fn raftIndexSourceProjected(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, identity: @import("antfly_local_sources").storage_db_relational_index_owner_control.Identity, consumed_only: bool, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_owner_control.SourceWire) {
+        const native = @import("antfly_local_sources").storage_db_relational_index_owner_control;
+        try identity.validate();
+        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > native.Identity.max_json_bytes) return error.InvalidPrivateIndexOwnerJob;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_source_json(self.handle, &.{ .consumed_only = @intFromBool(consumed_only), .table_name = .fromSlice(table_name), .identity_json = .fromSlice(encoded), .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerSourceRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index claim source");
+        if (response.bytes().len == 0 or response.bytes().len > (if (consumed_only) @as(usize, 32 * 1024) else native.SourceWire.max_wire_bytes)) return error.InvalidPrivateIndexClaimInventory;
+        var parsed = try std.json.parseFromSlice(native.SourceWire, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        errdefer parsed.deinit();
+        try parsed.value.requireRaftIdentity(identity);
+        if (consumed_only and (parsed.value.header != null or parsed.value.payload_b64 != null)) return error.InvalidPrivateIndexClaimInventory;
+        return parsed;
+    }
+
+    pub fn raftIndexOwnerLifecycle(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_db_relational_index_raft_contract.LifecycleRequest, prepare: bool, audit_root: ?@import("antfly_local_sources").storage_db_relational_index_owner_control.AuditRoot, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_raft_contract.LifecyclePreparation) {
+        const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
+        try request.validate();
+        if ((prepare and request == .install) != (audit_root != null)) return error.InvalidArgument;
+        const root_json = if (audit_root) |root| try std.json.Stringify.valueAlloc(alloc, root, .{}) else null;
+        defer if (root_json) |bytes| alloc.free(bytes);
+        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > contract.LifecyclePreparation.max_request_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_lifecycle_json(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(encoded), .prepare = @intFromBool(prepare), .audit_root_json = .fromSlice(root_json orelse ""), .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerLifecycleRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index owner lifecycle preparation");
+        if (response.bytes().len == 0 or response.bytes().len > contract.LifecyclePreparation.max_response_bytes) return error.InvalidRelationalIndexProgress;
+        var parsed = try std.json.parseFromSlice(contract.LifecyclePreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        errdefer parsed.deinit();
+        try parsed.value.validateFor(request);
+        if (!prepare and (parsed.value.gc != null or (parsed.value.progress == .install and (parsed.value.progress.install.command != null or parsed.value.progress.install.physical != null)))) return error.InvalidRelationalIndexProgress;
+        return parsed;
+    }
+
+    pub fn raftIndexOwnerCancellation(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_db_relational_index_raft_contract.CancellationRequest, prepare: bool, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_raft_contract.CancellationPreparation) {
+        const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
+        try request.validate();
+        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > contract.CancellationPreparation.max_request_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_cancellation_json(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(encoded), .prepare = @intFromBool(prepare), .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerCancellationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index owner cancellation preparation");
+        if (response.bytes().len == 0 or response.bytes().len > contract.CancellationPreparation.max_response_bytes) return error.InvalidPrivateIndexCancellation;
+        var parsed = try std.json.parseFromSlice(contract.CancellationPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        errdefer parsed.deinit();
+        try parsed.value.validateFor(request);
+        if (!prepare and parsed.value.command != null) return error.InvalidPrivateIndexCancellation;
+        return parsed;
+    }
+
+    pub fn raftIndexOwnerBuild(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_db_relational_index_raft_contract.BuildRequest, prepare: bool, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_raft_contract.BuildPreparation) {
+        return self.raftIndexOwnerStep(alloc, table_name, request, @intFromBool(prepare), null, options);
+    }
+
+    pub fn raftIndexOwnerStep(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_db_relational_index_raft_contract.BuildRequest, mode: u32, audit_root: ?@import("antfly_local_sources").storage_db_relational_index_owner_control.AuditRoot, options: QueryOptions) !std.json.Parsed(@import("antfly_local_sources").storage_db_relational_index_raft_contract.BuildPreparation) {
+        const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
+        if (mode > 2 or (mode == 2) != (audit_root != null)) return error.InvalidArgument;
+        const root_json = if (audit_root) |root| try std.json.Stringify.valueAlloc(alloc, root, .{}) else null;
+        defer if (root_json) |bytes| alloc.free(bytes);
+        try request.validate();
+        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > contract.BuildPreparation.max_request_bytes) return error.InvalidPrivateIndexOwnerJob;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_build_json(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(encoded), .prepare = mode, .audit_root_json = .fromSlice(root_json orelse ""), .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerBuildRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index owner build preparation");
+        if (response.bytes().len == 0 or response.bytes().len > contract.BuildPreparation.max_response_bytes) return error.InvalidRelationalIndexProgress;
+        var parsed = try std.json.parseFromSlice(contract.BuildPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        errdefer parsed.deinit();
+        try parsed.value.validateFor(request);
+        const observed_tag: std.meta.Tag(contract.BuildPreparation) = if (request.target_expectation == null) .progress else .validation;
+        if (mode == 0 and std.meta.activeTag(parsed.value) != observed_tag) return error.InvalidRelationalIndexProgress;
+        if (mode == 2 and parsed.value != .audit) return error.InvalidRelationalIndexProgress;
+        return parsed;
+    }
+
+    pub fn raftIndexOwnerAdmissionPreparation(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, admission: @import("antfly_local_sources").storage_db_relational_index_raft_contract.Admission, manifest: []const u8, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_index_raft_contract.AdmissionPreparation {
+        const contract = @import("antfly_local_sources").storage_db_relational_index_raft_contract;
+        const limits = contract.AdmissionPreparation;
+        try admission.validate();
+        if (manifest.len == 0 or manifest.len > limits.max_manifest_bytes) return error.InvalidPrivateIndexInputs;
+        const encoded = try std.json.Stringify.valueAlloc(alloc, admission, .{});
+        defer alloc.free(encoded);
+        if (encoded.len > limits.max_header_json_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_index_preparation_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .admission_json = .fromSlice(encoded),
+            .manifest = .fromSlice(manifest),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerPreparationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft index owner preparation");
+        if (response.bytes().len == 0 or response.bytes().len > limits.max_json_bytes) return error.InvalidPrivateIndexOwnerJob;
+        var parsed = try std.json.parseFromSlice(contract.AdmissionPreparation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
+        defer parsed.deinit();
+        try parsed.value.validate(admission, @import("antfly_local_sources").storage_db_relational_index_inputs.digest(manifest));
+        return parsed.value;
+    }
+
+    /// Read-only candidate compilation and actual source-cut observation.
+    /// Result owns all fixed-size fields; no response arena survives return.
+    pub fn schemaOwnerPreparation(self: *Owner, table_name: []const u8, descriptor: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.PreparationDescriptor, inputs: []const u8, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_schema_owner_contract.Preparation {
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        try descriptor.validate();
+        _ = try contract.inputParts(inputs);
+        var buffer: [contract.max_header]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(descriptor, .{}, &writer);
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_schema_preparation_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .descriptor_json = .fromSlice(writer.buffered()),
+            .inputs = .fromSlice(inputs),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.SchemaOwnerPreparationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "schema owner preparation");
+        if (response.bytes().len == 0 or response.bytes().len > contract.Preparation.max_wire_bytes) return error.SchemaValidationJobChanged;
+        var scratch: [128 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const result = try std.json.parseFromSliceLeaky(contract.Preparation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        try result.validate();
+        if (!std.mem.eql(u8, &result.binding.id, &descriptor.id) or
+            !std.mem.eql(u8, &result.binding.plan_digest, &descriptor.provisional_plan) or
+            !result.binding.fence.eql(descriptor.fence) or result.binding.authority != descriptor.authority or
+            !std.mem.eql(u8, &result.binding.inputs, &contract.hash(inputs))) return error.SchemaValidationJobChanged;
+        return result;
+    }
+
+    pub const SchemaAuditRoot = struct { dir: []const u8, incarnation: u128, public_key: [32]u8 };
+
+    /// The kernel retains the actual MVCC audit and continuation. Only fixed
+    /// progress/signed facts cross back; neither raw rows nor DB pointers do.
+    pub fn stepSchemaOwnerAudit(self: *Owner, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, inputs: []const u8, root: SchemaAuditRoot, budget: @import("antfly_local_sources").storage_db_relational_schema_root_contract.AuditBudget, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_schema_root_contract.AuditResult {
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        const wire = @import("antfly_local_sources").storage_db_relational_schema_root_contract;
+        try binding.validate();
+        try budget.validate();
+        if (inputs.len != 0) {
+            _ = try contract.inputParts(inputs);
+            if (!std.mem.eql(u8, &contract.hash(inputs), &binding.inputs)) return error.SchemaValidationJobChanged;
+        }
+        if (root.incarnation == 0 or root.dir.len == 0 or root.dir.len > 4096) return error.InvalidArgument;
+        var buffer: [contract.max_header]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(binding, .{}, &writer);
+        var root_bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &root_bytes, root.incarnation, .little);
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_schema_audit_json(self.handle, &.{ .records = budget.records, .time_ns = budget.time_ns, .table_name = .fromSlice(table_name), .binding_json = .fromSlice(writer.buffered()), .inputs = .fromSlice(inputs), .signing_root_dir = .fromSlice(root.dir), .signing_root_incarnation_le = root_bytes, .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.SchemaOwnerAuditRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "schema owner full image audit");
+        if (response.bytes().len == 0 or response.bytes().len > wire.AuditResult.max_wire_bytes) return error.SchemaValidationJobChanged;
+        var scratch: [wire.AuditResult.max_wire_bytes * 8]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const result = try std.json.parseFromSliceLeaky(wire.AuditResult, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        try result.requireFor(binding, root.incarnation, root.public_key);
+        return result;
+    }
+
+    pub fn nativeSchemaOwnerObservation(self: *Owner, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_schema_owner_contract.NativeObservation {
+        try binding.validate();
+        var buffer: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(binding, .{}, &writer);
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_native_schema_observation_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .binding_json = .fromSlice(writer.buffered()),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        const Observation = @import("antfly_local_sources").storage_db_relational_schema_owner_contract.NativeObservation;
+        if (response.bytes().len == 0 or response.bytes().len > Observation.max_wire_bytes) return error.SchemaValidationJobChanged;
+        var scratch: [128 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const result = try std.json.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        try result.validateFor(binding);
+        return result;
+    }
+
+    pub fn raftSchemaOwnerObservation(self: *Owner, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, options: QueryOptions) !@import("antfly_local_sources").storage_db_relational_schema_owner_contract.RaftObservation {
+        try binding.validate();
+        var buffer: [8192]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(binding, .{}, &writer);
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_raft_schema_observation_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .binding_json = .fromSlice(writer.buffered()),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftSchemaOwnerObservationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft schema owner observation");
+        const Observation = @import("antfly_local_sources").storage_db_relational_schema_owner_contract.RaftObservation;
+        if (response.bytes().len == 0 or response.bytes().len > Observation.max_wire_bytes) return error.SchemaValidationJobChanged;
+        var scratch: [128 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const result = try std.json.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        try result.validateFor(binding);
+        return result;
+    }
+
+    /// Native control-lane producer; metadata/root/cohort permission must be
+    /// checked by its receiving service. A page without payload is prepared
+    /// from the actual retained owner checkpoint, never a caller scan result.
+    pub const NativeSchemaOwnerOutcome = struct {
+        header: ?@import("antfly_local_sources").storage_db_relational_schema_owner_contract.Header,
+        position: @import("antfly_local_sources").storage_db_receipt_position.Native,
+        duplicate: bool,
+        replication_pending: bool,
+        failure_name: [256]u8 = undefined,
+        failure_name_len: u16 = 0,
+        failure_name_truncated: bool = false,
+
+        pub fn errorName(self: *const @This()) ?[]const u8 {
+            return if (self.failure_name_len == 0) null else self.failure_name[0..self.failure_name_len];
+        }
+        pub fn copyDiagnostic(self: *@This(), name: []const u8) void {
+            var length = @min(name.len, self.failure_name.len);
+            while (length != 0 and !std.unicode.utf8ValidateSlice(name[0..length])) length -= 1;
+            @memcpy(self.failure_name[0..length], name[0..length]);
+            self.failure_name_len = @intCast(length);
+            self.failure_name_truncated = length != name.len;
+        }
+    };
+
+    pub const SchemaProposal = struct {
+        command: Response,
+        root_generation: u64,
+        physical_root_incarnation: u128,
+        pub fn deinit(self: *@This()) void {
+            self.command.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn prepareSchemaProposal(self: *Owner, table_name: []const u8, binding: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Binding, action: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Action, records: u32, time_ns: u64, options: QueryOptions) !SchemaProposal {
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        var buffer: [contract.max_header]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(contract.CommandDescriptor{ .binding = binding, .action = action }, .{}, &writer);
+        var result: abi.SchemaOwnerProposalResult = .{};
+        var response: Response = .{};
+        errdefer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_prepare_schema_proposal(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .descriptor_json = .fromSlice(writer.buffered()),
+            .records = records,
+            .time_ns = time_ns,
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &result, &failure);
+        response.buffer = result.command;
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.SchemaOwnerProposalRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "schema proposal preparation");
+        const physical_root = std.mem.readInt(u128, &result.physical_root_incarnation_le, .little);
+        if (result.version != abi.abi_version or result._reserved != 0 or physical_root == 0 or
+            (response.buffer.len != 0 and response.buffer.ptr == null) or response.buffer.len > contract.Command.max_raft_wire_bytes) return error.InvalidBoundaryFailureIdentity;
+        if (response.bytes().len != 0) {
+            const command = try contract.Command.decodeRaft(response.bytes());
+            if (!std.meta.eql(command.binding, binding) or command.action != action) return error.SchemaValidationJobChanged;
+        } else if (action != .reconcile_transactions) return error.SchemaValidationJobChanged;
+        return .{ .command = response, .root_generation = result.root_generation, .physical_root_incarnation = physical_root };
+    }
+
+    pub fn nativeSchemaOwnerControl(self: *Owner, table_name: []const u8, command: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Command, records: u32, time_ns: u64, options: QueryOptions) !NativeSchemaOwnerOutcome {
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        var buffer: [contract.max_header]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try std.json.Stringify.value(contract.CommandDescriptor{ .binding = command.binding, .action = command.action }, .{}, &writer);
+        var response: Response = .{};
+        defer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_native_schema_control_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .descriptor_json = .fromSlice(writer.buffered()),
+            .payload = .fromSlice(command.payload),
+            .records = records,
+            .time_ns = time_ns,
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.NativeSchemaOwnerControlRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "native schema owner control");
+        if (response.bytes().len == 0 or response.bytes().len > contract.NativeObservation.max_wire_bytes) return error.SchemaValidationJobChanged;
+        var scratch: [128 * 1024]u8 = undefined;
+        var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+        const result = try std.json.parseFromSliceLeaky(contract.NativeOutcome, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        try result.validateFor(command.binding);
+        var owned: NativeSchemaOwnerOutcome = .{ .header = result.header, .position = result.position, .duplicate = result.duplicate, .replication_pending = result.replication_pending };
+        if (result.error_name) |name| {
+            // Auxiliary diagnostics must not turn a valid committed/pending
+            // acknowledgement into an error after its durable effect.
+            owned.copyDiagnostic(name);
+        }
+        return owned;
+    }
+
+    /// Trusted committed-entry ingress. The command is already encoded ASVR;
+    /// it cannot carry or override the actual state machine's term/index.
+    pub fn applyRaftSchemaOwnerControl(self: *Owner, table_name: []const u8, command: []const u8, term: u64, index: u64, options: QueryOptions) !void {
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_apply_raft_schema_control(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .command = .fromSlice(command),
+            .term = term,
+            .index = index,
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftSchemaOwnerApplyRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft schema owner control");
+    }
+
+    /// Control lane only. Command bytes and callbacks need survive only this
+    /// call. Drain/destroy the returned ticket before closing this owner.
+    pub fn prepareRaftSchemaOwnerControl(self: *Owner, table_name: []const u8, command: []const u8, term: u64, index: u64, options: QueryOptions) !RaftSchemaPreparation {
+        var prepared: abi.RaftSchemaOwnerPreparationResult = .{};
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_prepare_raft_schema_control(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .command = .fromSlice(command),
+            .term = term,
+            .index = index,
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &prepared, &failure);
+        errdefer abi.antfly_storage_owner_destroy_raft_schema_preparation(prepared.prepared);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftSchemaOwnerApplyRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "Raft schema owner preparation");
+        const physical_root = std.mem.readInt(u128, &prepared.physical_root_incarnation_le, .little);
+        if (prepared.version != abi.abi_version or prepared._reserved != 0 or physical_root == 0) return error.InvalidAbiVersion;
+        return .{ .handle = prepared.prepared orelse return error.StorageKernelFailure, .owner = self.handle, .term = term, .index = index, .root_generation = prepared.root_generation, .physical_root_incarnation = physical_root };
+    }
+
+    pub fn nativeIndexOwnerStateJson(self: *Owner, table_name: []const u8, identity_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .inspect,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexClaimSourceJson(self: *Owner, table_name: []const u8, identity_json: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .source,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+            .control = controlledRequest("", "", options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerCancellationStateJson(self: *Owner, table_name: []const u8, identity_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .cancel_inspect,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerReceiptJson(self: *Owner, table_name: []const u8, request_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .receipt,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(request_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerCleanupJson(self: *Owner, table_name: []const u8, identity_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .cancel_cleanup,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerGcJson(self: *Owner, table_name: []const u8, identity_json: []const u8) !Response {
+        return self.nativeIndexOwnerDerivedGcJson(table_name, identity_json, .cancel_gc_page);
+    }
+
+    pub fn nativeIndexOwnerClaimGcJson(self: *Owner, table_name: []const u8, identity_json: []const u8) !Response {
+        return self.nativeIndexOwnerDerivedGcJson(table_name, identity_json, .cancel_claim_gc_page);
+    }
+
+    fn nativeIndexOwnerDerivedGcJson(self: *Owner, table_name: []const u8, identity_json: []const u8, comptime operation: abi.NativeIndexOwnerOperation) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = operation,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(identity_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerCancellationJson(self: *Owner, table_name: []const u8, intent_json: []const u8) !Response {
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = .cancel_intent,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(intent_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativeIndexOwnerControlJson(self: *Owner, table_name: []const u8, operation: abi.NativeIndexOwnerOperation, command_json: []const u8) !Response {
+        if (operation != .fence and operation != .reserve and operation != .cancel_fence and operation != .cancel_reserve) return error.InvalidArgument;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_native_index_control_json(self.handle, &.{
+            .operation = operation,
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(command_json),
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn orderedSourcePlanControlJson(self: *Owner, table_name: []const u8, command_json: []const u8, raft_term: u64, raft_index: u64) !Response {
+        if (raft_term == 0 or raft_index == 0 or command_json.len > @import("antfly_local_sources").storage_source_plan_wire.max_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_source_plan_control(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(command_json), .raft_term = raft_term, .raft_index = raft_index }, &response.buffer));
+        return response;
+    }
+    pub fn sourcePlanJson(self: *Owner, comptime operation: enum { native_control, observation, chunk, outcome }, table_name: []const u8, request_json: []const u8) !Response {
+        if (request_json.len > @import("antfly_local_sources").storage_source_plan_wire.max_bytes) return error.InvalidArgument;
+        const function = comptime switch (operation) {
+            .native_control => abi.antfly_storage_owner_native_source_plan_control,
+            .observation => abi.antfly_storage_owner_source_plan_observation,
+            .chunk => abi.antfly_storage_owner_source_plan_chunk,
+            .outcome => abi.antfly_storage_owner_ordered_source_plan_outcome,
+        };
+        var response: Response = .{};
+        try statusToError(function(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(request_json) }, &response.buffer));
+        return response;
+    }
+
+    pub fn sourcePlanOutcome(self: *Owner, a: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_source_plan_wire.Recovery) !@import("antfly_local_sources").storage_source_plan_control.Outcome {
+        const json = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(json);
+        var response = try self.sourcePlanJson(.outcome, table_name, json);
+        defer response.deinit();
+        if (response.bytes().len > 4096) return error.InvalidSourcePlanWire;
+        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_source_plan_control.Outcome, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        return parsed.value;
+    }
+
+    pub fn orderedSourceScopeControl(self: *Owner, a: std.mem.Allocator, table: []const u8, command: @import("antfly_local_sources").storage_source_scope_control.Command, term: u64, index: u64) !@import("antfly_local_sources").storage_source_scope_ordered.Outcome {
+        const ordered = @import("antfly_local_sources").storage_source_scope_ordered;
+        if (term == 0 or index == 0) return error.InvalidSourceAdmission;
+        const bytes = try ordered.control.encodeCommand(a, command);
+        defer a.free(bytes);
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_source_scope_control(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes), .raft_term = term, .raft_index = index }, &response.buffer));
+        defer response.deinit();
+        return ordered.decodeOutcome(a, response.bytes(), command, .{ .term = term, .index = index });
+    }
+    pub fn sourceScopeOutcome(self: *Owner, a: std.mem.Allocator, table: []const u8, recovery: @import("antfly_local_sources").storage_source_scope_ordered.Recovery) !@import("antfly_local_sources").storage_source_scope_ordered.Outcome {
+        const ordered = @import("antfly_local_sources").storage_source_scope_ordered;
+        try recovery.validate();
+        const bytes = try std.json.Stringify.valueAlloc(a, recovery, .{});
+        defer a.free(bytes);
+        if (bytes.len > ordered.max_recovery_bytes) return error.InvalidSourceAdmission;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_source_scope_outcome(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes) }, &response.buffer));
+        defer response.deinit();
+        return ordered.decodeOutcome(a, response.bytes(), recovery.command, recovery.entry);
+    }
+
+    pub fn orderedLegacyTerminalResolution(self: *Owner, a: std.mem.Allocator, table: []const u8, command: @import("antfly_local_sources").storage_source_producer_policy.LegacyTerminalCommand, term: u64, index: u64) !@import("antfly_local_sources").storage_source_legacy_terminal_ordered.Outcome {
+        const policy = @import("antfly_local_sources").storage_source_producer_policy;
+        if (term == 0 or index == 0) return error.InvalidSourceAdmission;
+        const bytes = try policy.encodeLegacyTerminalCommand(a, command);
+        defer a.free(bytes);
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_ordered_legacy_terminal_resolution(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes), .raft_term = term, .raft_index = index }, &response.buffer));
+        return @import("antfly_local_sources").storage_source_legacy_terminal_ordered.decodeOutcome(a, response.bytes());
+    }
+
+    pub fn orderedSourceProducerClosure(self: *Owner, a: std.mem.Allocator, table: []const u8, owner: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_resolution_wire.completion.RoutedOwner, term: u64, index: u64) !@import("antfly_local_sources").storage_source_producer_policy.Closure {
+        const policy = @import("antfly_local_sources").storage_source_producer_policy;
+        const scope = @import("antfly_local_sources").storage_source_scope;
+        try owner.validate();
+        if (term == 0 or index == 0) return error.InvalidSourceAdmission;
+        const bytes = try std.json.Stringify.valueAlloc(a, owner, .{});
+        defer a.free(bytes);
+        if (bytes.len > 8192) return error.InvalidSourceAdmission;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_source_producer_closure(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes), .raft_term = term, .raft_index = index }, &response.buffer));
+        defer response.deinit();
+        if (response.bytes().len == 0 or response.bytes().len > policy.max_bytes) return error.SourceOutcomeUnresolved;
+        var parsed = std.json.parseFromSlice(policy.Closure, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceOutcomeUnresolved;
+        defer parsed.deinit();
+        const result = parsed.value;
+        try result.validate();
+        if (!std.meta.eql(result.root, try scope.Basis.fromOwner(owner)) or result.first_closed_at.index > index or result.first_closed_at.term > term or (result.first_closed_at.index == index and result.first_closed_at.term != term)) return error.SourceOutcomeUnresolved;
+        return result;
+    }
+
+    pub fn orderedSourceRetirement(self: *Owner, a: std.mem.Allocator, table: []const u8, command: @import("antfly_local_sources").storage_source_scope_retirement.Command, term: u64, index: u64) !@import("antfly_local_sources").storage_source_scope_retirement_ordered.Recovery {
+        const retirement = @import("antfly_local_sources").storage_source_scope_retirement;
+        const ordered = @import("antfly_local_sources").storage_source_scope_retirement_ordered;
+        if (term == 0 or index == 0) return error.InvalidSourceAdmission;
+        const bytes = try retirement.encodeCommand(a, command);
+        defer a.free(bytes);
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_source_retirement(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes), .raft_term = term, .raft_index = index }, &response.buffer));
+        defer response.deinit();
+        return ordered.decodeOutcome(a, response.bytes(), command, .{ .term = term, .index = index });
+    }
+    pub fn sourceRetirementOutcome(self: *Owner, a: std.mem.Allocator, table: []const u8, query: @import("antfly_local_sources").storage_source_scope_retirement_ordered.Query) !@import("antfly_local_sources").storage_source_scope_retirement_ordered.Recovery {
+        const ordered = @import("antfly_local_sources").storage_source_scope_retirement_ordered;
+        const bytes = try ordered.encodeQuery(a, query);
+        defer a.free(bytes);
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_source_retirement_outcome(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes) }, &response.buffer));
+        defer response.deinit();
+        return ordered.decodeOutcome(a, response.bytes(), query.command, query.entry);
+    }
+
+    pub fn legacyRecoveryInventory(self: *Owner, a: std.mem.Allocator, table: []const u8, query: @import("antfly_local_sources").storage_source_legacy_inventory.Query) !@import("antfly_local_sources").storage_source_legacy_inventory.Observation {
+        const inventory = @import("antfly_local_sources").storage_source_legacy_inventory;
+        const bytes = try inventory.encodeQuery(a, query);
+        defer a.free(bytes);
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_legacy_recovery_inventory(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes) }, &response.buffer));
+        return inventory.decodeObservation(a, response.bytes(), query);
+    }
+
+    pub fn legacyTerminalOutcome(self: *Owner, a: std.mem.Allocator, table: []const u8, query: @import("antfly_local_sources").storage_source_legacy_terminal_ordered.Query) !@import("antfly_local_sources").storage_source_legacy_terminal_ordered.Observation {
+        const ordered = @import("antfly_local_sources").storage_source_legacy_terminal_ordered;
+        const bytes = try ordered.encodeQuery(a, query);
+        defer a.free(bytes);
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_legacy_terminal_outcome(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes) }, &response.buffer));
+        return ordered.decodeObservation(a, response.bytes(), query);
+    }
+
+    pub fn sourceProducerClosureObservation(self: *Owner, a: std.mem.Allocator, table: []const u8, query: @import("antfly_local_sources").storage_source_producer_policy.Query) !@import("antfly_local_sources").storage_source_producer_policy.Observation {
+        const wire = @import("antfly_local_sources").storage_source_producer_policy;
+        try query.validate();
+        const json = try std.json.Stringify.valueAlloc(a, query, .{});
+        defer a.free(json);
+        if (json.len > wire.max_query_bytes) return error.InvalidSourceAdmission;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_source_producer_closure_observation(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(json) }, &response.buffer));
+        defer response.deinit();
+        return wire.decodeObservation(a, response.bytes(), query);
+    }
+    pub fn sourceScopeObservation(self: *Owner, a: std.mem.Allocator, table: []const u8, input: @import("antfly_local_sources").storage_source_scope_control.Query) !@import("antfly_local_sources").storage_source_scope_control.Observation {
+        const wire = @import("antfly_local_sources").storage_source_scope_control;
+        try input.validate();
+        const json = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(json);
+        if (json.len > wire.max_bytes) return error.InvalidSourceAdmission;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_source_scope_observation(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(json) }, &response.buffer));
+        defer response.deinit();
+        return wire.decodeObservation(a, response.bytes(), input);
+    }
+    pub fn sourceCheckpointObservation(self: *Owner, a: std.mem.Allocator, table: []const u8, input: @import("antfly_local_sources").storage_source_checkpoint_read.Request) !@import("antfly_local_sources").storage_source_checkpoint_read.Reply {
+        const wire = @import("antfly_local_sources").storage_source_checkpoint_read;
+        try input.validate();
+        const json = try std.json.Stringify.valueAlloc(a, input, .{});
+        defer a.free(json);
+        if (json.len > wire.max_request_bytes) return error.InvalidSourceAdmission;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_source_checkpoint_observation(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(json) }, &response.buffer));
+        defer response.deinit();
+        return wire.decodeReply(a, input, response.bytes());
+    }
+    pub fn sourcePlanObservation(self: *Owner, a: std.mem.Allocator, table_name: []const u8, query: @import("antfly_local_sources").storage_source_plan_control.Query) !@import("antfly_local_sources").storage_source_plan_control.Observation {
+        const wire = @import("antfly_local_sources").storage_source_plan_wire;
+        try query.validate();
+        const json = try std.json.Stringify.valueAlloc(a, query, .{});
+        defer a.free(json);
+        var response = try self.sourcePlanJson(.observation, table_name, json);
+        defer response.deinit();
+        return wire.decodeObservation(a, query, response.bytes());
+    }
+    pub fn sourcePlanChunk(self: *Owner, a: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").storage_source_plan_control.ReadRequest) !@import("antfly_local_sources").storage_source_plan_control.Read {
+        const wire = @import("antfly_local_sources").storage_source_plan_wire;
+        try request.validate();
+        const json = try std.json.Stringify.valueAlloc(a, request, .{});
+        defer a.free(json);
+        var response = try self.sourcePlanJson(.chunk, table_name, json);
+        defer response.deinit();
+        return wire.decodeChunkReply(a, request, response.bytes());
+    }
+
+    pub fn splitHistoryPolicy(self: *Owner) !?@import("antfly_local_sources").storage_committed_history.Policy {
+        var result: abi.OwnedBytes = .{};
+        try statusToError(abi.antfly_storage_owner_split_history_policy(self.handle, &result));
+        defer abi.antfly_storage_owner_buffer_destroy(&result);
+        if (result.len == 0) return null;
+        return try @import("antfly_local_sources").storage_committed_history.Policy.decode(result.slice());
+    }
+
+    pub fn orderedHistoryControlJson(self: *Owner, table_name: []const u8, command_json: []const u8, raft_term: u64, raft_index: u64) !Response {
+        if (raft_term == 0 or raft_index == 0 or command_json.len > 4096) return error.InvalidArgument;
+        var response: Response = .{};
+        try statusToError(abi.antfly_storage_owner_ordered_history_control_json(self.handle, &.{
+            .table_name = .fromSlice(table_name),
+            .request_json = .fromSlice(command_json),
+            .raft_term = raft_term,
+            .raft_index = raft_index,
+        }, &response.buffer));
+        return response;
+    }
+
+    pub fn nativePublicationCaptureControl(self: *Owner, table: []const u8, body: []const u8, options: QueryOptions) !Response {
+        var response: Response = .{};
+        errdefer response.deinit();
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_native_publication_capture_control(self.handle, &.{ .control = controlledRequest(table, body, options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn) }, &response.buffer, &failure);
+        if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.NativePublicationCaptureControlRequest.operation)) return error.InvalidBoundaryFailureIdentity;
+        try acceptStorageOwnerFailure(status, failure, "native publication capture control");
+        return response;
+    }
+
+    pub fn nativeHistoryGrant(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, identity: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantIdentity) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation {
+        return self.historyGrant(alloc, table_name, .{ .version = 1, .authority = .native, .identity = identity });
+    }
+    pub fn orderedHistoryGrant(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, identity: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantIdentity, minimum_applied_index: u64) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation {
+        return self.historyGrant(alloc, table_name, .{ .version = 1, .authority = .raft, .identity = identity, .minimum_applied_index = minimum_applied_index });
+    }
+    fn historyGrant(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_grant_wire.Request) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_consumer.GrantObservation {
+        const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_grant_wire;
+        try request.validate();
+        const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        defer alloc.free(json);
+        if (json.len > wire.max_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_history_grant(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        return (try wire.decodeReply(alloc, response.bytes(), request)).observation;
+    }
+
+    pub fn historyDecision(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, query: @import("antfly_local_sources").storage_history_decision_wire.Query) !@import("antfly_local_sources").storage_history_decision_wire.OwnedReply {
+        const wire = @import("antfly_local_sources").storage_history_decision_wire;
+        try query.validate();
+        const json = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        defer alloc.free(json);
+        if (json.len > wire.max_request_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_history_decision(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        return wire.decodeReply(alloc, response.bytes(), query);
+    }
+
+    pub fn historyAdmission(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, query: @import("antfly_local_sources").storage_history_admission_wire.Query) !@import("antfly_local_sources").storage_history_admission_wire.Reply {
+        const wire = @import("antfly_local_sources").storage_history_admission_wire;
+        try query.validate();
+        const json = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        defer alloc.free(json);
+        if (json.len > wire.max_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_history_admission(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        return wire.decodeReply(alloc, response.bytes(), query);
+    }
+
+    pub fn historyPublication(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, query: @import("antfly_local_sources").storage_history_publication_wire.CompletionPublicationQuery) !@import("antfly_local_sources").storage_history_publication_wire.CompletionPublicationObservation {
+        const history = @import("antfly_local_sources").storage_history_publication_wire;
+        try query.validate();
+        const json = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        defer alloc.free(json);
+        if (json.len > history.publication_read_max_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_history_publication(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        return history.decodeCompletionPublicationObservation(alloc, response.bytes(), query);
+    }
+
+    pub fn historyResolution(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_resolution_wire.Request) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_resolution_wire.Reply {
+        const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_resolution_wire;
+        try request.validate();
+        const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        defer alloc.free(json);
+        if (json.len > wire.max_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_history_resolution(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        return wire.decodeReply(alloc, response.bytes(), request);
+    }
+
+    pub fn orderedHistoryOutcome(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, lookup: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Lookup) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Outcome {
+        const ordered = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered;
+        const json = try std.json.Stringify.valueAlloc(alloc, lookup, .{});
+        defer alloc.free(json);
+        if (json.len > 4096) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_ordered_history_outcome(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > 4096) return error.HistoryCorrupt;
+        var parsed = try std.json.parseFromSlice(ordered.Outcome, alloc, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        defer parsed.deinit();
+        return parsed.value;
+    }
+
+    const artifact_history = @import("antfly_local_sources").storage_db_artifact_publication;
+    pub fn artifactPublicationHistory(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: artifact_history.HistoryRead, minimum_applied_index: u64) !artifact_history.HistoryObservation {
+        if (minimum_applied_index == 0) return error.InvalidHistoryAdmission;
+        const json = try std.json.Stringify.valueAlloc(alloc, artifact_history.OrderedHistoryRead{ .request = request, .minimum_applied_index = minimum_applied_index }, .{});
+        defer alloc.free(json);
+        if (json.len > artifact_history.max_history_read_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_artifact_publication_history(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > artifact_history.max_history_read_bytes) return error.HistoryCorrupt;
+        var parsed = try std.json.parseFromSlice(artifact_history.HistoryObservation, alloc, response.bytes(), .{});
+        defer parsed.deinit();
+        try request.validateObservation(parsed.value, minimum_applied_index);
+        return parsed.value;
+    }
+
+    const split_cut = @import("antfly_local_sources").storage_committed_history.SplitCut;
+    pub fn splitHistoryCut(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: split_cut.Request, minimum_applied_index: u64) !?split_cut {
+        if (minimum_applied_index == 0) return error.InvalidHistoryAdmission;
+        const json = try std.json.Stringify.valueAlloc(alloc, split_cut.OrderedRead{ .request = request, .minimum_applied_index = minimum_applied_index }, .{});
+        defer alloc.free(json);
+        if (json.len > split_cut.max_read_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_split_history_cut(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > split_cut.max_read_bytes) return error.HistoryCorrupt;
+        var parsed = try std.json.parseFromSlice(?split_cut, alloc, response.bytes(), .{});
+        defer parsed.deinit();
+        if (parsed.value) |cut| if (!request.matches(cut)) return error.HistoryCorrupt;
+        return parsed.value;
+    }
+
+    const merge_cut = @import("antfly_local_sources").storage_committed_history.MergeCut;
+    pub fn mergeHistoryCut(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: merge_cut.Request, minimum_applied_index: u64) !?merge_cut {
+        if (minimum_applied_index == 0) return error.InvalidHistoryAdmission;
+        const json = try std.json.Stringify.valueAlloc(alloc, merge_cut.OrderedRead{ .request = request, .minimum_applied_index = minimum_applied_index }, .{});
+        defer alloc.free(json);
+        if (json.len > merge_cut.max_read_bytes) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_merge_history_cut(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > merge_cut.max_read_bytes) return error.HistoryCorrupt;
+        var parsed = try std.json.parseFromSlice(?merge_cut, alloc, response.bytes(), .{});
+        defer parsed.deinit();
+        if (parsed.value) |cut| if (!request.matches(cut)) return error.HistoryCorrupt;
+        return parsed.value;
+    }
+
+    /// Decode into caller-owned page storage before releasing the ABI buffer.
+    pub fn orderedHistoryPage(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page.Request, minimum_applied_index: u64) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_page.Page {
+        if (minimum_applied_index == 0) return error.InvalidHistoryAdmission;
+        const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page_wire;
+        const json = try std.json.Stringify.valueAlloc(alloc, wire.OrderedRead{ .request = request, .minimum_applied_index = minimum_applied_index }, .{});
+        defer alloc.free(json);
+        if (json.len > 4096) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_ordered_history_page(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > wire.max_bytes) return error.HistoryCorrupt;
+        return wire.decode(alloc, response.bytes(), request);
+    }
+
+    pub fn orderedHistoryBootstrapPage(self: *Owner, alloc: std.mem.Allocator, table_name: []const u8, request: @import("antfly_local_sources").api_local_table_writes.table_write_source.history_page.BootstrapRequest, minimum_applied_index: u64) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_page.BootstrapPage {
+        if (minimum_applied_index == 0) return error.InvalidHistoryAdmission;
+        const wire = @import("antfly_local_sources").api_local_table_writes.table_write_source.history_bootstrap_wire;
+        const json = try std.json.Stringify.valueAlloc(alloc, wire.OrderedRead{ .request = request, .minimum_applied_index = minimum_applied_index }, .{});
+        defer alloc.free(json);
+        if (json.len > 4096) return error.InvalidArgument;
+        var response: Response = .{};
+        defer response.deinit();
+        try statusToError(abi.antfly_storage_owner_ordered_history_bootstrap_page(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
+        if (response.bytes().len > wire.max_bytes) return error.HistoryCorrupt;
+        return wire.decode(alloc, response.bytes(), request);
     }
 
     pub fn nativeFkGenerationControlJson(self: *Owner, table_name: []const u8, request_json: []const u8) !Response {
@@ -604,6 +1761,47 @@ pub const Owner = struct {
         ));
         if (result.version != abi.abi_version) return error.InvalidAbi;
         return result.status;
+    }
+
+    pub fn externalTransactionStatus(self: *Owner, table_name: []const u8, txn_id: [16]u8, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner) !abi.TxnStatus {
+        const encoded = try owner.encode();
+        var result: abi.TransactionStatusResult = .{};
+        try statusToError(abi.antfly_storage_owner_transaction_status(self.handle, &.{ .table_name = .fromSlice(table_name), .txn_id = .{ .bytes = txn_id }, .external_owner = .fromSlice(&encoded) }, &result));
+        if (result.version != abi.abi_version) return error.InvalidAbi;
+        return result.status;
+    }
+
+    pub const ExternalRetention = struct {
+        status: abi.TxnStatus,
+        coordinator: bool,
+        prepared: bool,
+        intents_resolved: bool,
+        participants: std.json.Parsed([]const []const u8),
+        pub fn deinit(self: *ExternalRetention) void {
+            self.participants.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn externalTransactionRetention(self: *Owner, a: std.mem.Allocator, table: []const u8, group: u64, id: [16]u8, owner: @import("antfly_local_sources").storage_transactions.ExternalDecisionOwner, pin: @import("antfly_local_sources").storage_transactions.NativePhysicalPin) !ExternalRetention {
+        const encoded_owner = try owner.encode();
+        const encoded_pin = try pin.encode();
+        var result: abi.TransactionStatusResult = .{};
+        defer abi.antfly_storage_owner_buffer_destroy(&result.participants_json);
+        try statusToError(abi.antfly_storage_owner_transaction_status(self.handle, &.{ .table_name = .fromSlice(table), .txn_id = .{ .bytes = id }, .external_owner = .fromSlice(&encoded_owner), .include_retention = 1, .retention_group_id = group, .retention_native_pin = .fromSlice(&encoded_pin) }, &result));
+        return decodeExternalRetention(a, &result);
+    }
+
+    fn decodeExternalRetention(a: std.mem.Allocator, result: *const abi.TransactionStatusResult) !ExternalRetention {
+        if (result.version != abi.abi_version or result.retention_included != 1 or result.coordinator > 1 or result.prepared > 1 or result.intents_resolved > 1 or result.participant_count > 64 or result.participants_json.len > abi.max_retention_participants_bytes) return error.InvalidResponse;
+        var parsed = try std.json.parseFromSlice([]const []const u8, a, result.participants_json.slice(), .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        if (parsed.value.len != result.participant_count) return error.InvalidResponse;
+        for (parsed.value, 0..) |member, index| {
+            if (member.len == 0) return error.InvalidResponse;
+            for (parsed.value[0..index]) |previous| if (std.mem.eql(u8, member, previous)) return error.InvalidResponse;
+        }
+        return .{ .status = result.status, .coordinator = result.coordinator == 1, .prepared = result.prepared == 1, .intents_resolved = result.intents_resolved == 1, .participants = parsed };
     }
 
     pub fn waitForSync(self: *Owner, table_name: []const u8, sync_level: abi.SyncLevel) !void {
@@ -718,8 +1916,10 @@ pub const Owner = struct {
     }
 
     pub fn queryJsonWithOptions(self: *Owner, table_name: []const u8, request_json: []const u8, options: QueryOptions) !QueryResponse {
+        var control = controlledRequest(table_name, request_json, options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn);
+        control.version = abi.query_request_version;
         return @import("local_query_client").executeOwner(self.handle, .{
-            .control = controlledRequest(table_name, request_json, options.execution_deadline_ns, options.cancellation_ctx, options.cancellation_fn),
+            .control = control,
             .execution_options = options.execution,
         });
     }
@@ -785,6 +1985,22 @@ pub const Owner = struct {
             &failure,
         );
         try acceptStorageOwnerFailure(status, failure, "storage-owner scan");
+        return response;
+    }
+
+    pub fn sqlMaintenanceJson(self: *Owner, table_name: []const u8, request_json: []const u8) !Response {
+        var response: Response = .{};
+        var failure: abi.FailureIdentity = .{};
+        const status = abi.antfly_storage_owner_sql_maintenance_json(
+            self.handle,
+            &.{
+                .table_name = .fromSlice(table_name),
+                .request_json = .fromSlice(request_json),
+            },
+            &response.buffer,
+            &failure,
+        );
+        try acceptStorageOwnerFailure(status, failure, "storage-owner SQL maintenance");
         return response;
     }
 
@@ -1134,6 +2350,12 @@ pub const Snapshot = struct {
         return .{ .handle = handle orelse return error.StorageKernelFailure };
     }
 
+    pub fn prepareImport(request: abi.SnapshotPrepareRequest, origin: [32]u8) !Snapshot {
+        var handle: ?*anyopaque = null;
+        try statusToError(abi.antfly_storage_snapshot_prepare_import(&request, &origin, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
     pub fn prepareRestore(request: abi.RestorePrepareRequest) !RestorePreparation {
         var result: abi.RestorePrepareResult = .{};
         try statusToError(abi.antfly_storage_restore_prepare(&request, &result));
@@ -1266,4 +2488,32 @@ test "storage kernel aggregation statuses preserve error identity" {
     try std.testing.expectError(error.AlgebraicResultBucketLimit, statusToError(.algebraic_result_bucket_limit));
     try std.testing.expectError(error.InvalidAlgebraicTensorExpr, statusToError(.invalid_algebraic_tensor_expr));
     try std.testing.expectError(error.InvalidAlgebraicTensorRow, statusToError(.invalid_algebraic_tensor_row));
+}
+
+test "SQL relation lifetime native retained status requires explicit complete role and exact bounded roster" {
+    const a = std.testing.allocator;
+    var result: abi.TransactionStatusResult = .{};
+    try std.testing.expectError(error.InvalidResponse, Owner.decodeExternalRetention(a, &result));
+    result.retention_included = 1;
+    result.status = .aborted;
+    result.intents_resolved = 1;
+    const body = try a.dupe(u8, "[\"rows:72\"]");
+    defer a.free(body);
+    result.participant_count = 1;
+    result.participants_json = .{ .ptr = body.ptr, .len = body.len };
+    var valid = try Owner.decodeExternalRetention(a, &result);
+    defer valid.deinit();
+    try std.testing.expect(!valid.coordinator and valid.status == .aborted and valid.intents_resolved);
+    try std.testing.expectEqualStrings("rows:72", valid.participants.value[0]);
+    result.coordinator = 2;
+    try std.testing.expectError(error.InvalidResponse, Owner.decodeExternalRetention(a, &result));
+    result.coordinator = 0;
+    result.participant_count = 2;
+    try std.testing.expectError(error.InvalidResponse, Owner.decodeExternalRetention(a, &result));
+    const duplicate = try a.dupe(u8, "[\"rows:72\",\"rows:72\"]");
+    defer a.free(duplicate);
+    result.participants_json = .{ .ptr = duplicate.ptr, .len = duplicate.len };
+    try std.testing.expectError(error.InvalidResponse, Owner.decodeExternalRetention(a, &result));
+    result.retention_included = 0;
+    try std.testing.expectError(error.InvalidResponse, Owner.decodeExternalRetention(a, &result));
 }

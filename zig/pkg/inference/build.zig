@@ -31,10 +31,6 @@ fn resolveSharedLibRoot(b: *std.Build) []const u8 {
         []const u8,
         "shared-lib-root",
         "Path to the shared Zig library tree used by Antfly inference (defaults to ../..)",
-    ) orelse b.option(
-        []const u8,
-        "antfly-root",
-        "Deprecated alias for -Dshared-lib-root",
     ) orelse "../..";
 }
 
@@ -44,6 +40,10 @@ fn selectTestFilters(b: *std.Build, default_filters: []const []const u8) []const
         buildArguments(b) orelse &.{},
         default_filters,
     );
+}
+
+fn tileModule(b: *std.Build, source: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize });
 }
 
 fn targetRunsOnBuildHost(b: *std.Build, target: std.Build.ResolvedTarget) bool {
@@ -94,6 +94,9 @@ fn configureMetal(
     module.linkFramework("Metal", .{});
     module.linkFramework("MetalPerformanceShaders", .{});
     module.addCSourceFile(.{ .file = b.path("src/backends/metal_kernels.m"), .flags = &.{"-fobjc-arc"} });
+    module.linkFramework("MetalPerformanceShadersGraph", .{});
+    module.link_libcpp = true;
+    module.addCSourceFile(.{ .file = b.path("src/ops/metal/bf16_mps.mm"), .flags = &.{ "-fobjc-arc", "-std=c++17" } });
 }
 
 fn configureNativeTool(
@@ -347,6 +350,89 @@ pub fn build(b: *std.Build) void {
     const quant_kernel_codegen_step = b.step("quant-kernel-codegen", "Verify dev-generated quant kernel sources are fresh");
     quant_kernel_codegen_step.dependOn(&quant_kernel_codegen_check.step);
 
+    // Shared Tile kernels (lib/tile), with inference adapters in src/tile:
+    // one Zig description lowered to
+    // CPU @Vector code, Metal and CUDA. Host-only; no GPU needed.
+    // Modules carry their own profile, so every consumer that fixes a target or
+    // optimize mode takes a Tile module built for that same profile.
+    const tile_source = b.path(b.pathJoin(&.{ shared_lib_root, "lib/tile/src/mod.zig" }));
+    const host_tile_mod = tileModule(b, tile_source, b.graph.host, optimize);
+    const host_fast_tile_mod = tileModule(b, tile_source, b.graph.host, .ReleaseFast);
+    const tile_kernel_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = workflow_ctx.path("src/tile/tests.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const shared_tile_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ shared_lib_root, "lib/tile/src/tests.zig" })),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }) });
+    const shared_tile_tests_run = b.addRunArtifact(shared_tile_tests);
+    tile_kernel_tests.root_module.addImport("antfly_tile", host_tile_mod);
+    const tile_tests_step = b.step("test-tile-kernels", "Check tile kernel lowerings against the scalar reference");
+    tile_tests_step.dependOn(&b.addRunArtifact(tile_kernel_tests).step);
+    tile_tests_step.dependOn(&shared_tile_tests_run.step);
+    const tile_kernel_codegen_exe = b.addExecutable(.{
+        .name = "antfly-tile-kernel-codegen",
+        .root_module = b.createModule(.{
+            .root_source_file = workflow_ctx.path("src/tile/codegen_main.zig"),
+            .target = b.graph.host,
+            .optimize = .debug,
+        }),
+    });
+    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, b.graph.host, .debug));
+    const tile_kernel_codegen_run = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+    tile_kernel_codegen_run.addPassthruArgs();
+    b.step("tile-kernel-codegen", "Verify (or --write) sources rendered from tile kernels").dependOn(&tile_kernel_codegen_run.step);
+    // Keep ownership reporting a consumed contract, using the same registries
+    // and the source freshness checks rather than another dispatch list.
+    const ownership_inventory = workflow_ctx.addRunArtifact(quant_kernel_codegen_exe);
+    ownership_inventory.addArg("--inventory");
+    const ownership_input = ownership_inventory.addOutputFileArg("kernel-ownership-inputs.json");
+    ownership_inventory.step.dependOn(&quant_kernel_codegen_test_check.step);
+    const ownership_tile_check = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+    ownership_tile_check.addArg("--check");
+    ownership_inventory.step.dependOn(&ownership_tile_check.step);
+    const ownership_verify = b.addSystemCommand(&.{ "python3", "-B" });
+    ownership_verify.addFileArg(workflow_ctx.path("scripts/kernel_ownership_inventory.py"));
+    ownership_verify.addArgs(&.{ "--root", "../../..", "--inventory" });
+    ownership_verify.setCwd(workflow_ctx.path("."));
+    ownership_verify.addFileArg(ownership_input);
+    ownership_verify.addArg("--output");
+    _ = ownership_verify.addOutputFileArg("kernel-ownership.json");
+    b.step("check-kernel-ownership", "Verify the consumed native ownership inventory and canonical source closure").dependOn(&ownership_verify.step);
+    // The CPU lowering is @Vector code: without -Dcpu it targets the build
+    // host's CPU rather than the baseline (no AVX/FMA) the default implies.
+    const tile_whisper_target = if (target.query.cpu_model == .determined_by_arch_os and
+        target.result.cpu.arch == b.graph.host.result.cpu.arch and target.result.os.tag == b.graph.host.result.os.tag)
+        b.graph.host
+    else
+        target;
+    const tile_whisper_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
+    const tile_whisper_exe = b.addExecutable(.{
+        .name = "antfly-tile-whisper",
+        .root_module = b.createModule(.{
+            .root_source_file = workflow_ctx.path("src/tile/whisper_main.zig"),
+            .target = tile_whisper_target,
+            .optimize = tile_whisper_optimize,
+        }),
+    });
+    tile_whisper_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, tile_whisper_target, tile_whisper_optimize));
+    // The runtime's audio module carries the product target and mode; the CLI
+    // decodes with its own profile.
+    const tile_whisper_audio_mod = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ shared_lib_root, "lib/audio/src/mod.zig" })),
+        .target = tile_whisper_target,
+        .optimize = tile_whisper_optimize,
+    });
+    @import("antfly_media").support.attach(b, tile_whisper_audio_mod, b.path(b.pathJoin(&.{ shared_lib_root, "lib/media" })));
+    tile_whisper_exe.root_module.addImport("inference_audio", tile_whisper_audio_mod);
+    b.step("check-tile-whisper", "Compile the prototype CPU Whisper CLI without model fixtures").dependOn(&tile_whisper_exe.step);
+    const tile_whisper_run = b.addRunArtifact(tile_whisper_exe);
+    tile_whisper_run.addPassthruArgs();
+    b.step("tile-whisper", "Transcribe with Whisper on tile kernels: -- <hf-model-dir> <audio.wav|mel.f32> [--reference <dir>]").dependOn(&tile_whisper_run.step);
+
     const metal_unavailable_message = "Metal quant kernel evidence targets require a macOS target with xcrun/Metal; no Metal runtime evidence was run.";
     const quant_kernel_metal_check_step = b.step("quant-kernel-metal-check", "Compile generated and promoted Metal quant kernels");
     var quant_kernel_metal_artifact_check_step: ?*std.Build.Step = null;
@@ -363,7 +449,85 @@ pub fn build(b: *std.Build) void {
         quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);
     }
 
+    const host_ffn_check_step = b.step("test-metal-host-ffn", "Check quantized host FFN outputs, command traces and failure ownership");
+    const packed_projection_cache_check_step = b.step("test-metal-packed-projection-cache", "Check Metal Q4 projection and Q6 argmax cache ownership and failure recovery");
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const host_ffn = b.addExecutable(.{ .name = "metal-host-ffn-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .fast,
+            .link_libc = true,
+        }) });
+        addMacosSdkPaths(b, host_ffn.root_module, b.graph.host);
+        host_ffn.root_module.linkFramework("Foundation", .{});
+        host_ffn.root_module.linkFramework("Metal", .{});
+        host_ffn.root_module.linkFramework("MetalPerformanceShaders", .{});
+        host_ffn.root_module.linkFramework("Accelerate", .{});
+        host_ffn.root_module.addCSourceFile(.{ .file = b.path("scripts/check_metal_host_ffn.m"), .flags = &.{"-fobjc-arc"} });
+        const run_host_ffn = b.addRunArtifact(host_ffn);
+        host_ffn_check_step.dependOn(&run_host_ffn.step);
+        const run_packed_projection_cache = b.addRunArtifact(host_ffn);
+        run_packed_projection_cache.addArg("--packed-projection-cache");
+        packed_projection_cache_check_step.dependOn(&run_packed_projection_cache.step);
+        const ternary_attention = b.addExecutable(.{ .name = "metal-ternary-attention-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .fast,
+            .link_libc = true,
+        }) });
+        addMacosSdkPaths(b, ternary_attention.root_module, b.graph.host);
+        ternary_attention.root_module.linkFramework("Foundation", .{});
+        ternary_attention.root_module.linkFramework("Metal", .{});
+        ternary_attention.root_module.linkFramework("MetalPerformanceShaders", .{});
+        ternary_attention.root_module.linkFramework("Accelerate", .{});
+        ternary_attention.root_module.addCSourceFile(.{ .file = b.path("scripts/check_metal_ternary_attention.m"), .flags = &.{"-fobjc-arc"} });
+        const run_ternary_attention = b.addRunArtifact(ternary_attention);
+        run_ternary_attention.step.dependOn(&run_host_ffn.step);
+        host_ffn_check_step.dependOn(&run_ternary_attention.step);
+    } else {
+        host_ffn_check_step.dependOn(&b.addFail("Metal host FFN checks require a macOS host and target.").step);
+        packed_projection_cache_check_step.dependOn(&b.addFail("The Metal packed projection check requires a macOS host and target.").step);
+    }
+
+    const row_families_step = b.step("test-metal-row-families", "Qualify native row, audio and rotary families against independent references");
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const rows = b.addExecutable(.{ .name = "metal-row-families-check", .max_rss = 2 * 1024 * 1024 * 1024, .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .fast,
+            .link_libc = true,
+        }) });
+        addMacosSdkPaths(b, rows.root_module, b.graph.host);
+        rows.root_module.linkFramework("Foundation", .{});
+        rows.root_module.linkFramework("Metal", .{});
+        rows.root_module.linkFramework("MetalPerformanceShaders", .{});
+        rows.root_module.linkFramework("Accelerate", .{});
+        var flags = std.ArrayListUnmanaged([]const u8).empty;
+        flags.append(b.allocator, "-fobjc-arc") catch @panic("OOM");
+        if (b.option([]const u8, "metal-row-baseline", "Frozen shader factory header for native row qualification")) |path|
+            flags.append(b.allocator, b.fmt("-DANTFLY_METAL_ROW_BASELINE_HEADER=\"{s}\"", .{path})) catch @panic("OOM");
+        rows.root_module.addCSourceFile(.{ .file = b.path("scripts/check_metal_row_families.m"), .flags = flags.items });
+        const run_rows = b.addRunArtifact(rows);
+        run_rows.has_side_effects = true;
+        run_rows.addPassthruArgs();
+        row_families_step.dependOn(&run_rows.step);
+    } else {
+        row_families_step.dependOn(&b.addFail("Metal row family checks require a macOS host and target.").step);
+    }
+
     const quant_kernel_metal_runtime_check_step = b.step("quant-kernel-metal-runtime-check", "Run dev-only generated Metal quant kernel correctness check");
+    quant_kernel_metal_runtime_check_step.dependOn(host_ffn_check_step);
+    if (target.result.os.tag == .macos and b.graph.host.result.os.tag == .macos) {
+        const math_options = b.addExecutable(.{ .name = "metal-math-options-check", .root_module = b.createModule(.{
+            .target = b.graph.host,
+            .optimize = .fast,
+            .link_libc = true,
+        }) });
+        addMacosSdkPaths(b, math_options.root_module, b.graph.host);
+        math_options.root_module.linkFramework("Foundation", .{});
+        math_options.root_module.linkFramework("Metal", .{});
+        math_options.root_module.addCSourceFile(.{ .file = b.path("scripts/metal_math_options_check.m"), .flags = &.{ "-fobjc-arc", "-Wall", "-Wextra", "-Werror" } });
+        const run_math_options = b.addRunArtifact(math_options);
+        quant_kernel_metal_check_step.dependOn(&run_math_options.step);
+        quant_kernel_metal_runtime_check_step.dependOn(&run_math_options.step);
+    }
     const a4b_metal_id_replay_step = b.step("a4b-metal-id-replay", "Replay exact Gemma4 26B-A4B Q4_0 MUL_MV_ID decode shapes on Metal");
     const a4b_metal_common_q4_replay_step = b.step("a4b-metal-common-q4-replay", "Replay packed-layout candidates for Gemma4 26B-A4B common Q4_0 decode shapes on Metal");
     const a4b_metal_route_select_replay_step = b.step("a4b-metal-route-select-replay", "Replay exact Gemma4 26B-A4B serial and SIMD-group route selection on Metal");
@@ -457,6 +621,7 @@ pub fn build(b: *std.Build) void {
                 .optimize = optimize,
             }),
         });
+        quant_kernel_metal_runtime_check_exe.root_module.addImport("antfly_tile", workflow_ctx.graph.tile_mod);
         configureMetal(b, quant_kernel_metal_runtime_check_exe.root_module, target, true);
         quant_kernel_metal_runtime_check_exe.root_module.link_libc = true;
         const run_quant_kernel_metal_runtime_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
@@ -479,6 +644,14 @@ pub fn build(b: *std.Build) void {
             run_quant_kernel_metal_v2_conformance.step.dependOn(metal_artifact_check_step);
         }
         quant_kernel_metal_v2_conformance_step.dependOn(&run_quant_kernel_metal_v2_conformance.step);
+
+        // Runtime compilation is available with Command Line Tools alone.
+        // Keep the offline SDK gate above for artifact qualification, while
+        // exposing an independently reproducible device conformance target.
+        const run_quant_recipe_runtime = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
+        run_quant_recipe_runtime.addArg("--v2-conformance");
+        run_quant_recipe_runtime.step.dependOn(&quant_kernel_codegen_test_check.step);
+        b.step("quant-kernel-metal-runtime-conformance", "Run generated Metal device conformance using runtime compilation").dependOn(&run_quant_recipe_runtime.step);
 
         const run_quant_kernel_metal_sweep = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_kernel_metal_sweep.addArg("--sweep");
@@ -598,14 +771,19 @@ pub fn build(b: *std.Build) void {
         "--check",
         "--all",
     });
+    const cuda_standalone_check = b.addSystemCommand(&.{ "python3", "-B" });
+    cuda_standalone_check.addFileArg(b.path("scripts/regen_cuda_standalone.py"));
+    cuda_standalone_check.addPassthruArgs();
+    b.step("cuda-standalone-check", "Regenerate and verify standalone CUDA programs with pinned NVCC/Triton").dependOn(&cuda_standalone_check.step);
     const cuda_artifacts_check_step = b.step("cuda-artifacts-check", "Verify checked-in CUDA artifacts with CUDA 13.2");
     cuda_artifacts_check_step.dependOn(&cuda_artifacts_freshness_check.step);
-    const whisper_artifacts_check = b.addSystemCommand(&.{
-        "bash",
-        "scripts/whisper/regen-kernels.sh",
-        "--check",
-    });
-    cuda_artifacts_check_step.dependOn(&whisper_artifacts_check.step);
+
+    const metal_artifacts_check = b.addSystemCommand(&.{ "bash", "scripts/regen-metal-artifacts.sh", "--check" });
+    metal_artifacts_check.has_side_effects = true;
+    b.step("metal-artifacts-check", "Verify precompiled Metal libraries match their runtime inputs and load on this Mac").dependOn(&metal_artifacts_check.step);
+    const metal_artifacts_inputs_check = b.addSystemCommand(&.{ "bash", "scripts/regen-metal-artifacts.sh", "--check-inputs" });
+    metal_artifacts_inputs_check.has_side_effects = true;
+    b.step("metal-artifacts-inputs-check", "Verify precompiled Metal libraries match their runtime inputs (no GPU)").dependOn(&metal_artifacts_inputs_check.step);
 
     const quant_kernel_cuda_attention_diff_step = b.step(
         "quant-kernel-cuda-attention-diff",
@@ -663,6 +841,7 @@ pub fn build(b: *std.Build) void {
         });
         quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
         quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("antfly_platform", configured_platform_mod);
+        quant_kernel_cuda_paged_attention_diff_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
         runtime_graph.identities.addImports(quant_kernel_cuda_paged_attention_diff_exe.root_module);
         quant_kernel_cuda_paged_attention_diff_exe.root_module.link_libc = true;
         // Build the diagnostic tool independently of the pinned SM89 candidate
@@ -679,6 +858,7 @@ pub fn build(b: *std.Build) void {
         });
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+        quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.addImport("ml", ml_mod);
         runtime_graph.identities.addImports(quant_kernel_cuda_paged_attention_diff_tests.root_module);
         quant_kernel_cuda_paged_attention_diff_tests.root_module.link_libc = true;
@@ -1240,6 +1420,27 @@ pub fn build(b: *std.Build) void {
     b.step("test-memorilla-generation", "Check bounded native memory prompt, admission and cancellation contracts")
         .dependOn(&b.addRunArtifact(memorilla_generation_tests).step);
 
+    const global_attention_bench = b.addExecutable(.{
+        .name = "antfly-embeddinggemma2-global-bench",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_embeddinggemma2_global.zig"), .target = target, .optimize = optimize }),
+    });
+    global_attention_bench.root_module.addImport("build_options", build_options_mod);
+    var global_imports = inference_internal_mod.import_table.iterator();
+    while (global_imports.next()) |entry| {
+        if (!global_attention_bench.root_module.import_table.contains(entry.key_ptr.*)) global_attention_bench.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    }
+    runtime_graph.identities.addImports(global_attention_bench.root_module);
+    global_attention_bench.root_module.link_libc = true;
+    global_attention_bench.root_module.linkSystemLibrary("pthread", .{});
+    b.step("build-embeddinggemma2-global-bench", "Build isolated global MQA schedule benchmark").dependOn(&b.addInstallArtifact(global_attention_bench, .{}).step);
+
+    const global_tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/test_embeddinggemma2_global.zig"), .target = target, .optimize = optimize }), .filters = &.{ "global MQA", "encoder replay invalidates", "embeddinggemma2 execution cache", "embeddinggemma2 graph", "arena cold chronology", "CUDA retained cache purposes", "encoder logical", "encoder retained", "encoder whole PLE", "source vision fixed", "CUDA encoder graph refresh", "retained CUDA execution", "embeddinggemma2 CUDA arithmetic", "embeddinggemma2 CUDA optimized identities" } });
+    var global_test_imports = global_attention_bench.root_module.import_table.iterator();
+    while (global_test_imports.next()) |entry| global_tests.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+    global_tests.root_module.link_libc = true;
+    global_tests.root_module.linkSystemLibrary("pthread", .{});
+    b.step("test-embeddinggemma2-global", "Check global attention geometry, ownership, replay and identity").dependOn(&b.addRunArtifact(global_tests).step);
+
     const embeddinggemma2_bench = b.addExecutable(.{
         .name = "antfly-embeddinggemma2-bench",
         .root_module = b.createModule(.{
@@ -1254,6 +1455,12 @@ pub fn build(b: *std.Build) void {
     embeddinggemma2_bench.root_module.link_libc = true;
     const install_embeddinggemma2_bench = b.addInstallArtifact(embeddinggemma2_bench, .{});
     b.step("build-embeddinggemma2-bench", "Build the prepared-text encoder benchmark without running it").dependOn(&install_embeddinggemma2_bench.step);
+    const media_bench = b.addExecutable(.{ .name = "antfly-embeddinggemma2-media-bench", .root_module = b.createModule(.{ .root_source_file = b.path("src/bench/embeddinggemma2_media.zig"), .target = target, .optimize = optimize }) });
+    media_bench.root_module.addImport("build_options", build_options_mod);
+    media_bench.root_module.addImport("inference_internal", inference_internal_mod);
+    runtime_graph.identities.addImports(media_bench.root_module);
+    media_bench.root_module.link_libc = true;
+    b.step("build-embeddinggemma2-media-bench", "Build complete raw image/audio pipeline benchmark").dependOn(&b.addInstallArtifact(media_bench, .{}).step);
     const live_bench = b.addExecutable(.{ .name = "antfly-embeddinggemma2-live", .root_module = b.createModule(.{ .root_source_file = b.path("src/bench/embeddinggemma2_live.zig"), .target = target, .optimize = optimize }) });
     live_bench.root_module.addImport("build_options", build_options_mod);
     live_bench.root_module.addImport("inference_internal", inference_internal_mod);
@@ -1380,10 +1587,14 @@ pub fn build(b: *std.Build) void {
     const q4_mm_aligned_tail_route_check = b.addRunArtifact(metal_bench_exe);
     q4_mm_aligned_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "31", "--in", "2560", "--out", "512", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "eb66cbc058bfed68" });
     q4_mm_aligned_tail_route_check.step.dependOn(&q4_mm_aligned_route_check.step);
+    // Pin the aligned-tail oracle even on devices with Metal 4 TensorOps.
+    // The packed projection check exercises the default tiled route.
     const q4_mm_ragged_tail_route_check = b.addRunArtifact(metal_bench_exe);
+    q4_mm_ragged_tail_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
     q4_mm_ragged_tail_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "96347637560a304a" });
     q4_mm_ragged_tail_route_check.step.dependOn(&q4_mm_aligned_tail_route_check.step);
     const q4_mm_ragged_tail_down_route_check = b.addRunArtifact(metal_bench_exe);
+    q4_mm_ragged_tail_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_TILED_PROJECTION", "1");
     q4_mm_ragged_tail_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "2003", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-route", "aligned-tail", "--expect-output-hash", "56067182fae278a" });
     q4_mm_ragged_tail_down_route_check.step.dependOn(&q4_mm_ragged_tail_route_check.step);
     const q4_mm_unrolled_route_check = b.addRunArtifact(metal_bench_exe);
@@ -1399,60 +1610,60 @@ pub fn build(b: *std.Build) void {
     }
 
     const q4_mmv_nr4_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg2");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg2");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr4_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr4_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     const q4_mmv_nr8_nsg2_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg2");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg2");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr8_nsg2_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr8_nsg2_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr8_nsg2_route_check.step.dependOn(&q4_mmv_nr4_nsg2_route_check.step);
     const q4_mmv_nr4_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr4_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr4_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr4_nsg4_route_check.step.dependOn(&q4_mmv_nr8_nsg2_route_check.step);
     const q4_mmv_nr8_nsg4_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_nr8_nsg4_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_nr8_nsg4_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_nr8_nsg4_route_check.step.dependOn(&q4_mmv_nr4_nsg4_route_check.step);
     const q4_mmv_auto_gate_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_gate_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_auto_gate_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_gate_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "b4826b6e363a4695" });
     q4_mmv_auto_gate_route_check.step.dependOn(&q4_mmv_nr8_nsg4_route_check.step);
     const q4_mmv_auto_down_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_auto_down_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_auto_down_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_auto_down_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "10240", "--out", "2560", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-auto", "--expect-output-hash", "2b8a37cc63efcfec" });
     q4_mmv_auto_down_route_check.step.dependOn(&q4_mmv_auto_gate_route_check.step);
     const q4_mmv_kill_switch_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "1");
-    q4_mmv_kill_switch_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr8-nsg4");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "1");
+    q4_mmv_kill_switch_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
     q4_mmv_kill_switch_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr4-nsg2", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_kill_switch_route_check.step.dependOn(&q4_mmv_auto_down_route_check.step);
     const q4_mmv_fallback_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_fallback_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "1");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "nr4-nsg4");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_fallback_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "1");
     q4_mmv_fallback_route_check.addArgs(&.{ "--mode", "linear", "--rows", "1", "--in", "256", "--out", "256", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg2", "--expect-q4-mmv-fallbacks", "1", "--expect-output-hash", "72bd43f1b2aa7f8e" });
     q4_mmv_fallback_route_check.step.dependOn(&q4_mmv_kill_switch_route_check.step);
     const q4_mmv_ffn_workload_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_VARIANT", "auto");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_MMV_FFN_DOWN_VARIANT", "nr8-nsg4");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
-    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "e48cf991af265cc9" });
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_VARIANT", "auto");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT", "nr8-nsg4");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT", "nr8-nsg4");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO", "0");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_SMALL_REDUCE", "0");
+    q4_mmv_ffn_workload_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_mmv_ffn_workload_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-mmv-variant", "nr8-nsg4", "--expect-output-hash", "5ec3b176f182de" });
     q4_mmv_ffn_workload_route_check.step.dependOn(&q4_mmv_fallback_route_check.step);
     const q4_mmv_route_check_step = b.step(
         "test-metal-q4-0-mmv-routes",
@@ -1464,59 +1675,59 @@ pub fn build(b: *std.Build) void {
     }
 
     const q4_pair_mmv_variants = [_]struct { name: []const u8, hash: []const u8 }{
-        .{ .name = "nr4-nsg2", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr8-nsg2", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr4-nsg4", .hash = "1b8993f8509b5da" },
-        .{ .name = "nr8-nsg4", .hash = "1b8993f8509b5da" },
+        .{ .name = "nr4-nsg2", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr8-nsg2", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr4-nsg4", .hash = "578c27c76c7b17d5" },
+        .{ .name = "nr8-nsg4", .hash = "578c27c76c7b17d5" },
     };
     var q4_pair_route_tail: *std.Build.Step = undefined;
     for (q4_pair_mmv_variants, 0..) |variant, variant_index| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-        check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
-        check.addArg("--skip-unless-apple-m4");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", variant.name);
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", variant.name, "--expect-output-hash", variant.hash });
         if (variant_index != 0) check.step.dependOn(q4_pair_route_tail);
         q4_pair_route_tail = &check.step;
     }
     const q4_pair_mmv_auto_route_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
-    q4_pair_mmv_auto_route_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
-    q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-m4");
-    q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "1b8993f8509b5da" });
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "0");
+    q4_pair_mmv_auto_route_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "auto");
+    q4_pair_mmv_auto_route_check.addArg("--skip-unless-apple-simdgroup");
+    q4_pair_mmv_auto_route_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mmv-variant", "nr4-nsg2", "--expect-output-hash", "578c27c76c7b17d5" });
     q4_pair_mmv_auto_route_check.step.dependOn(q4_pair_route_tail);
 
     const q4_pair_mmv_kill_switch_check = b.addRunArtifact(metal_bench_exe);
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
-    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
-    q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-m4");
-    q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "e48cf991af265cc9" });
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION", "1");
+    q4_pair_mmv_kill_switch_check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT", "nr8-nsg2");
+    q4_pair_mmv_kill_switch_check.addArg("--skip-unless-apple-simdgroup");
+    q4_pair_mmv_kill_switch_check.addArgs(&.{ "--mode", "ffn", "--rows", "1", "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-output-hash", "5ec3b176f182de" });
     q4_pair_mmv_kill_switch_check.step.dependOn(&q4_pair_mmv_auto_route_check.step);
 
     const q4_pair_mm_cases = [_]struct { variant: []const u8, rows: []const u8, route: []const u8, hash: []const u8 }{
-        .{ .variant = "m32-n64", .rows = "32", .route = "m32-n64-aligned", .hash = "e1941e94e89fba88" },
-        .{ .variant = "m32-n32", .rows = "32", .route = "m32-n32-aligned", .hash = "e1941e94e89fba88" },
-        .{ .variant = "m32-n64", .rows = "31", .route = "m32-n64-tail", .hash = "74bf31c81f60ad14" },
-        .{ .variant = "m32-n32", .rows = "31", .route = "m32-n32-tail", .hash = "74bf31c81f60ad14" },
-        .{ .variant = "m32-n64", .rows = "2003", .route = "m32-n64-tail", .hash = "34e1a1753b4c4dfe" },
+        .{ .variant = "m32-n64", .rows = "32", .route = "m32-n64-aligned", .hash = "4adc384530e4faa3" },
+        .{ .variant = "m32-n32", .rows = "32", .route = "m32-n32-aligned", .hash = "4adc384530e4faa3" },
+        .{ .variant = "m32-n64", .rows = "31", .route = "m32-n64-tail", .hash = "b14573b8a0ef3073" },
+        .{ .variant = "m32-n32", .rows = "31", .route = "m32-n32-tail", .hash = "b14573b8a0ef3073" },
+        .{ .variant = "m32-n64", .rows = "2003", .route = "m32-n64-tail", .hash = "27483fa90beee10c" },
     };
     q4_pair_route_tail = &q4_pair_mmv_kill_switch_check.step;
     for (q4_pair_mm_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
-        check.setEnvironmentVariable("TERMITE_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
-        check.addArg("--skip-unless-apple-m4");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM", "0");
+        check.setEnvironmentVariable("ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT", case.variant);
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "2560", "--out", "10240", "--warmup", "1", "--iters", "1", "--expect-q4-pair-mm-route", case.route, "--expect-output-hash", case.hash });
         check.step.dependOn(q4_pair_route_tail);
         q4_pair_route_tail = &check.step;
     }
     const q4_pair_route_check_step = b.step(
         "test-metal-q4-0-pair-activation-routes",
-        "Run exact-output Metal assertions for the M4-qualified Q4_0 pair activation portfolios",
+        "Run exact-output Metal assertions for the Apple SIMD-group Q4_0 pair activation portfolios",
     );
     q4_pair_route_check_step.dependOn(q4_pair_route_tail);
     if (target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
@@ -1535,9 +1746,9 @@ pub fn build(b: *std.Build) void {
     var e2b_prefill_route_tail: ?*std.Build.Step = null;
     for (e2b_q4_mm_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
-        check.addArg("--skip-unless-apple-m4");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED", "0");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "linear", "--rows", case.rows, "--in", case.in_dim, "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
@@ -1550,20 +1761,22 @@ pub fn build(b: *std.Build) void {
     };
     for (e2b_q4_pair_cases) |case| {
         const check = b.addRunArtifact(metal_bench_exe);
-        check.setEnvironmentVariable("TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
-        check.setEnvironmentVariable("TERMITE_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
-        check.addArg("--skip-unless-apple-m4");
+        check.setEnvironmentVariable("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "1");
+        check.setEnvironmentVariable("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM", "0");
+        check.addArg("--skip-unless-apple-simdgroup");
         check.addArgs(&.{ "--mode", "ffn", "--rows", case.rows, "--in", "1536", "--out", case.out_dim, "--warmup", "1", "--iters", "3", "--compare-q4-e2b-disabled-baseline", "--expect-q4-pair-mm-route", case.route });
         if (e2b_prefill_route_tail) |tail| check.step.dependOn(tail);
         e2b_prefill_route_tail = &check.step;
     }
     const e2b_prefill_route_check_step = b.step(
         "bench-metal-gemma4-e2b-prefill-routes",
-        "Run E2B Q4_0 aligned linear and fused FFN prefill route qualification on Apple M4",
+        "Run E2B Q4_0 aligned linear and fused FFN prefill route qualification on Apple SIMD-group devices",
     );
     e2b_prefill_route_check_step.dependOn(e2b_prefill_route_tail.?);
 
+    workflows_benches.addCudaFlashPrefill(workflow_ctx);
     workflows_benches.addPagedAttention(workflow_ctx);
+    if (workflow_ctx.backend.enable_cuda) workflows_benches.addPlanInference(workflow_ctx);
 
     const turboquant_distortion_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-turboquant-distortion-bench",
@@ -1589,7 +1802,9 @@ pub fn build(b: *std.Build) void {
         }),
     });
     clipclap_bench_exe.root_module.addImport("build_options", build_options_mod);
+    clipclap_bench_exe.root_module.addImport("antfly_platform", configured_platform_mod);
     clipclap_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    clipclap_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     if (enable_system_blas) {
         configureSystemBlas(b, clipclap_bench_exe.root_module, target, blas_root);
     }
@@ -1615,6 +1830,7 @@ pub fn build(b: *std.Build) void {
     gliner2_e2e_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| gliner2_e2e_bench_exe.root_module.addImport("pjrt", pjrt);
     gliner2_e2e_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    gliner2_e2e_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     gliner2_e2e_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     gliner2_e2e_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     gliner2_e2e_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1642,6 +1858,7 @@ pub fn build(b: *std.Build) void {
     clipclap_native_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| clipclap_native_bench_exe.root_module.addImport("pjrt", pjrt);
     clipclap_native_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    clipclap_native_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     clipclap_native_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     clipclap_native_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     clipclap_native_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1669,6 +1886,7 @@ pub fn build(b: *std.Build) void {
     clipclap_e2e_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| clipclap_e2e_bench_exe.root_module.addImport("pjrt", pjrt);
     clipclap_e2e_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    clipclap_e2e_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     clipclap_e2e_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     clipclap_e2e_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     clipclap_e2e_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1704,6 +1922,7 @@ pub fn build(b: *std.Build) void {
     qwen3_embedding_e2e_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| qwen3_embedding_e2e_bench_exe.root_module.addImport("pjrt", pjrt);
     qwen3_embedding_e2e_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    qwen3_embedding_e2e_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     qwen3_embedding_e2e_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     qwen3_embedding_e2e_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     qwen3_embedding_e2e_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1719,6 +1938,78 @@ pub fn build(b: *std.Build) void {
     const qwen3_embedding_e2e_bench_step = b.step("bench-qwen3-embedding-e2e", "Run pretokenized Qwen3-Embedding encoder E2E benchmarks");
     qwen3_embedding_e2e_bench_step.dependOn(&run_qwen3_embedding_e2e_bench.step);
 
+    const glide_bench_exe = b.addExecutable(.{
+        .name = "antfly-inference-glide-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench/glide_bench.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    glide_bench_exe.root_module.addImport("build_options", build_options_mod);
+    glide_bench_exe.root_module.addImport("ml", ml_mod);
+    if (pjrt_mod) |pjrt| glide_bench_exe.root_module.addImport("pjrt", pjrt);
+    glide_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    glide_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    glide_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
+    glide_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
+    glide_bench_exe.root_module.addImport("protobuf", protobuf_mod);
+    glide_bench_exe.root_module.addImport("onnx_graph", onnx.graph);
+    glide_bench_exe.root_module.addImport("onnx_data", onnx.data);
+    glide_bench_exe.root_module.addImport("inference_internal", inference_internal_mod);
+    runtime_graph.identities.addImports(glide_bench_exe.root_module);
+    configureNativeTool(b, glide_bench_exe, target, enable_system_blas, blas_root, false);
+    const install_glide_bench = b.addInstallArtifact(glide_bench_exe, .{});
+    glide_bench_exe.root_module.strip = strip;
+    const glide_bench_install_step = b.step("glide-bench", "Build the GLiDE parity/throughput benchmark");
+    glide_bench_install_step.dependOn(&install_glide_bench.step);
+    const run_glide_bench = b.addRunArtifact(glide_bench_exe);
+    run_glide_bench.addPassthruArgs();
+    const glide_bench_step = b.step("bench-glide", "Run GLiDE decision backbone parity/throughput benchmark over a reference fixture");
+    glide_bench_step.dependOn(&run_glide_bench.step);
+    // The real-checkpoint parity test links the complete session loader.
+    // Keep it out of the smaller operator regression test closure.
+    inline for (.{
+        .{ "glide", "GLiDE CUDA", 8, "Run focused GLiDE CUDA qualification and operator regressions" },
+        .{ "decider", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+    }) |suite| {
+        const cuda_tests = b.addTest(.{
+            .name = suite[0] ++ "-cuda-tests",
+            .max_rss = suite[2] * 1024 * 1024 * 1024,
+            .filters = if (std.mem.eql(u8, suite[0], "glide")) &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" } else &.{suite[1]},
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/test_glide_cuda.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        var imports = inference_internal_mod.import_table.iterator();
+        cuda_tests.root_module.strip = strip;
+        while (imports.next()) |entry|
+            cuda_tests.root_module.addImport(entry.key_ptr.*, entry.value_ptr.*);
+        configureNativeTool(b, cuda_tests, target, enable_system_blas, blas_root, false);
+        b.step("test-" ++ suite[0] ++ "-cuda", suite[3]).dependOn(&b.addRunArtifact(cuda_tests).step);
+    }
+    // GLiDE config, prompt, token-wrap and public-contract tests without the
+    // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
+    const glide_tests = b.addTest(.{
+        .filters = &.{ "models.glide.test.", "finetune.glide_merge.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/test_glide.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
+    glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
+    glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
+    glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
+    b.step("test-glide", "Run GLiDE prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(glide_tests).step);
+
     const nomic_e2e_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-nomic-e2e-bench",
         .root_module = b.createModule(.{
@@ -1731,6 +2022,7 @@ pub fn build(b: *std.Build) void {
     nomic_e2e_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| nomic_e2e_bench_exe.root_module.addImport("pjrt", pjrt);
     nomic_e2e_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    nomic_e2e_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     nomic_e2e_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     nomic_e2e_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     nomic_e2e_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1758,6 +2050,7 @@ pub fn build(b: *std.Build) void {
     reranker_e2e_bench_exe.root_module.addImport("ml", ml_mod);
     if (pjrt_mod) |pjrt| reranker_e2e_bench_exe.root_module.addImport("pjrt", pjrt);
     reranker_e2e_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    reranker_e2e_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     reranker_e2e_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     reranker_e2e_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
     reranker_e2e_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
@@ -1771,6 +2064,106 @@ pub fn build(b: *std.Build) void {
     run_reranker_e2e_bench.addPassthruArgs();
     const reranker_e2e_bench_step = b.step("bench-reranker-e2e", "Run real-bundle text reranker E2E benchmarks");
     reranker_e2e_bench_step.dependOn(&run_reranker_e2e_bench.step);
+
+    const unified_execution_bench_exe = b.addExecutable(.{
+        .name = "antfly-inference-unified-execution-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench/unified_execution.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    unified_execution_bench_exe.root_module.addImport("build_options", build_options_mod);
+    unified_execution_bench_exe.root_module.addImport("ml", ml_mod);
+    if (pjrt_mod) |pjrt| unified_execution_bench_exe.root_module.addImport("pjrt", pjrt);
+    unified_execution_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    unified_execution_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
+    unified_execution_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    unified_execution_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
+    unified_execution_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
+    unified_execution_bench_exe.root_module.addImport("protobuf", protobuf_mod);
+    unified_execution_bench_exe.root_module.addImport("onnx_graph", onnx.graph);
+    unified_execution_bench_exe.root_module.addImport("onnx_data", onnx.data);
+    unified_execution_bench_exe.root_module.addImport("inference_internal", inference_internal_mod);
+    runtime_graph.identities.addImports(unified_execution_bench_exe.root_module);
+    unified_execution_bench_exe.root_module.link_libc = true;
+    b.step("build-unified-execution-bench", "Install the reproducible inference acceptance benchmark").dependOn(&b.addInstallArtifact(unified_execution_bench_exe, .{}).step);
+    const run_unified_execution_bench = b.addRunArtifact(unified_execution_bench_exe);
+    run_unified_execution_bench.addPassthruArgs();
+    const unified_execution_bench_step = b.step("bench-unified-execution", "Run pretokenized encoder correctness and performance acceptance workloads");
+    unified_execution_bench_step.dependOn(&run_unified_execution_bench.step);
+
+    const quant_recipe_bench = b.addExecutable(.{
+        .name = "antfly-quant-recipe-bench",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_quant_recipe.zig"), .target = target, .optimize = .ReleaseFast }),
+    });
+    b.step("bench-quant-recipes", "Compare shared SIMD decoding with the frozen scalar decoder").dependOn(&b.addRunArtifact(quant_recipe_bench).step);
+    const quant_recipe_fixtures = b.addExecutable(.{
+        .name = "antfly-quant-recipe-fixtures",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/quant_recipe_conformance.zig"), .target = b.graph.host, .optimize = .ReleaseFast }),
+    });
+    quant_recipe_fixtures.root_module.addImport("antfly_tile", host_fast_tile_mod);
+    const emit_quant_recipe_fixtures = b.addRunArtifact(quant_recipe_fixtures);
+    const quant_recipe_cpp = emit_quant_recipe_fixtures.addOutputFileArg("quant_recipes.cpp");
+    const quant_recipe_host_check = b.addExecutable(.{
+        .name = "antfly-quant-recipe-host-check",
+        .root_module = b.createModule(.{ .target = b.graph.host, .optimize = .ReleaseFast, .link_libc = true }),
+    });
+    quant_recipe_host_check.root_module.addCSourceFile(.{ .file = quant_recipe_cpp, .flags = &.{ "-std=c++17", "-ffp-contract=off" } });
+    b.step("quant-recipe-cuda-host-conformance", "Compile CUDA recipe syntax and compare all formats with the independent GGUF oracle on the host").dependOn(&b.addRunArtifact(quant_recipe_host_check).step);
+
+    const recipe_cuda_fixtures = b.addExecutable(.{
+        .name = "antfly-kernel-recipe-cuda-fixtures",
+        .root_module = b.createModule(.{ .root_source_file = b.path("src/kernel_recipe_cuda_conformance.zig"), .target = b.graph.host, .optimize = .ReleaseFast }),
+    });
+    recipe_cuda_fixtures.root_module.addImport("antfly_tile", host_fast_tile_mod);
+    const emit_recipe_cuda = b.addRunArtifact(recipe_cuda_fixtures);
+    const recipe_cuda_source = emit_recipe_cuda.addOutputFileArg("kernel_recipes.cu");
+    const recipe_cuda_source_step = b.step("kernel-recipe-cuda-source", "Generate model-free NVIDIA device conformance source");
+    recipe_cuda_source_step.dependOn(&emit_recipe_cuda.step);
+    const recipe_cuda_device_step = b.step("kernel-recipe-cuda-conformance", "Compile with nvcc and validate recipes and warp reductions on an NVIDIA device");
+    // Resolve nvcc only when this developer target runs, preserving configure
+    // caching and allowing source generation on machines without the toolkit.
+    const compile_recipe_cuda = std.Build.Step.Run.create(b, "compile CUDA recipe conformance");
+    compile_recipe_cuda.has_side_effects = true; // -arch=native observes the installed GPU.
+    compile_recipe_cuda.addFileArg(b.findProgramLazy(.{ .names = &.{"nvcc"} }));
+    // Scalar operation-tree conformance deliberately disables contraction;
+    // production kernel timing retains its normal flags.
+    compile_recipe_cuda.addArgs(&.{ "-x", "cu", "-std=c++17", "-arch=native", "--fmad=false", "-ftz=false" });
+    compile_recipe_cuda.addFileArg(recipe_cuda_source);
+    compile_recipe_cuda.addArg("-o");
+    const recipe_cuda_binary = compile_recipe_cuda.addOutputFileArg("kernel-recipe-cuda-conformance");
+    const run_recipe_cuda = std.Build.Step.Run.create(b, "run CUDA recipe conformance");
+    run_recipe_cuda.addFileArg(recipe_cuda_binary);
+    run_recipe_cuda.has_side_effects = true;
+    recipe_cuda_device_step.dependOn(&run_recipe_cuda.step);
+
+    const unified_fixtures_bench_exe = b.addExecutable(.{
+        .name = "antfly-inference-unified-fixtures-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench/unified_fixtures.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    unified_fixtures_bench_exe.root_module.addImport("build_options", build_options_mod);
+    unified_fixtures_bench_exe.root_module.addImport("ml", ml_mod);
+    if (pjrt_mod) |pjrt| unified_fixtures_bench_exe.root_module.addImport("pjrt", pjrt);
+    unified_fixtures_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
+    unified_fixtures_bench_exe.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
+    unified_fixtures_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    unified_fixtures_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
+    unified_fixtures_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
+    unified_fixtures_bench_exe.root_module.addImport("protobuf", protobuf_mod);
+    unified_fixtures_bench_exe.root_module.addImport("onnx_graph", onnx.graph);
+    unified_fixtures_bench_exe.root_module.addImport("onnx_data", onnx.data);
+    unified_fixtures_bench_exe.root_module.addImport("inference_internal", inference_internal_mod);
+    runtime_graph.identities.addImports(unified_fixtures_bench_exe.root_module);
+    unified_fixtures_bench_exe.root_module.link_libc = true;
+    const run_unified_fixtures_bench = b.addRunArtifact(unified_fixtures_bench_exe);
+    run_unified_fixtures_bench.addPassthruArgs();
+    const unified_fixtures_bench_step = b.step("bench-unified-fixtures", "Export equivalent BERT ONNX and GGUF acceptance fixtures");
+    unified_fixtures_bench_step.dependOn(&run_unified_fixtures_bench.step);
 
     workflows_benches.addAudio(workflow_ctx);
 
@@ -1824,6 +2217,20 @@ pub fn build(b: *std.Build) void {
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_audio_tests, .{ .dest_sub_path = "media-chunk-audio-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_planning_tests, .{ .dest_sub_path = "media-chunk-planning-tests" }).step);
     install_media_chunks.dependOn(&b.addInstallArtifact(chunk_sampling_tests, .{ .dest_sub_path = "media-chunk-sampling-tests" }).step);
+    const qat_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "QAT ", " integration: loss decreases over training steps" } });
+    const run_qat = b.addRunArtifact(qat_tests);
+    // CUDA availability and ANTFLY_REQUIRE_CUDA_TESTS can change between runs.
+    run_qat.has_side_effects = true;
+    b.step("test-qat", "Check native graph Q8_0 and Q4_K training, resume and projection exports").dependOn(&run_qat.step);
+    // Shot-boundary detection and plan execution: geometry, windowing,
+    // timeline and plan tests always run; ONNX parity, plan conformance and
+    // accelerated-backend checks run when ANTFLY_TRANSNETV2_MODEL (or the
+    // default model path) names the weights.
+    const shot_tests = b.addTest(.{ .root_module = video_model_root, .filters = &.{ "transnetv2", "shot detector", "shot timeline", "model aware media video windows close at shot", "plan compute", "diarization plan", "log-mel graph", "parakeet plan", "arena placement", "layout planner", "nemotron3 diarization accelerated", "diarization plan speed", "streamed segments", "streamed diarization", "incremental analysis", "ranged resampling", "row argmax", "whisper decode steps through a plan", "parakeet windowed TDT", "a write op that still answers bool defers like a void write", "hashOperand recurses into a nested plain struct", "elementView" } });
+    const run_shot_tests = b.addRunArtifact(shot_tests);
+    run_shot_tests.has_side_effects = true;
+    b.step("test-shot-boundaries", "Qualify native shot-boundary detection, windowing and shot-cut chunk placement").dependOn(&run_shot_tests.step);
+    b.step("test-plan", "Qualify plan execution: deferred segments, rewrites, guides and memory planning").dependOn(&run_shot_tests.step);
     const run_video_model_tests = b.addRunArtifact(video_model_tests);
     // Device availability and producer/consumer lifetimes must be checked on
     // each qualification run, even when the executable itself is cached.
@@ -1843,7 +2250,30 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(&run_cli_tests.step);
 
     const finetune_ctx = finetune_common.fromWorkflow(workflow_ctx);
-    _ = finetune_tools.register(finetune_ctx);
+    const training_commands = finetune_tools.register(finetune_ctx);
+    if (enable_cuda) {
+        const install = b.step("install-cuda-trainers", "Install resident CUDA training commands for distributed launches");
+        if (target.result.os.tag == .linux) {
+            const launcher = b.addExecutable(.{
+                .name = "cuda-train-launch",
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path("src/cuda_train_launch.zig"),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = true,
+                }),
+            });
+            const install_launcher = b.addInstallArtifact(launcher, .{});
+            b.step("cuda-train-launch", "Build the native Linux NCCL training launcher").dependOn(&install_launcher.step);
+            install.dependOn(&install_launcher.step);
+        }
+        for (training_commands) |command| {
+            const name = command.executable.name;
+            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
+                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+                install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
+        }
+    }
     _ = finetune_workflows.register(finetune_ctx);
     const finetune_test_step = finetune_tests.addTests(finetune_ctx, "test-finetune");
     finetune_test_step.dependOn(finetune_common.addCommandChecks(finetune_ctx, &(finetune_tools.specs ++ finetune_workflows.specs)));
@@ -1891,41 +2321,9 @@ pub fn build(b: *std.Build) void {
 
     const wasm_compute_tests = b.addTest(.{
         .name = "wasm-compute-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/inference.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = tests.root_module,
         .filters = &.{"wasm_compute:"},
     });
-    wasm_compute_tests.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-    wasm_compute_tests.root_module.addImport("httpx", httpx_mod);
-    wasm_compute_tests.root_module.addImport("inference_api", inference_api_mod);
-    wasm_compute_tests.root_module.addImport("inference_audio", inference_audio_mod);
-    wasm_compute_tests.root_module.addImport("inference_chunker", inference_chunker_mod);
-    wasm_compute_tests.root_module.addImport("jinja", jinja_mod);
-    wasm_compute_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
-    wasm_compute_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    wasm_compute_tests.root_module.addImport("inference_linalg", inference_linalg_mod);
-    wasm_compute_tests.root_module.addImport("inference_fixed_tokenizer_data", inference_fixed_tokenizer_data_mod);
-    wasm_compute_tests.root_module.addImport("antfly_jsonschema", antfly_jsonschema_mod);
-    wasm_compute_tests.root_module.addImport("antfly_scraping", antfly_scraping_mod);
-    wasm_compute_tests.root_module.addImport("antfly_image", antfly_image_mod);
-    wasm_compute_tests.root_module.addImport("ml", ml_mod);
-    wasm_compute_tests.root_module.addImport("onnx_graph", onnx.graph);
-    wasm_compute_tests.root_module.addImport("onnx_data", onnx.data);
-    wasm_compute_tests.root_module.addImport("pjrt", runtime_graph.qualification_pjrt_mod);
-    wasm_compute_tests.root_module.addImport("prometheus", prometheus_mod);
-    wasm_compute_tests.root_module.addImport("structlog", structlog_mod);
-    wasm_compute_tests.root_module.addImport("antfly_reader_config", reader_config_mod);
-    if (client_mod) |mod| {
-        wasm_compute_tests.root_module.addImport("inference_client", mod);
-    }
-    if (enable_system_blas) {
-        configureSystemBlas(b, wasm_compute_tests.root_module, target, blas_root);
-    }
-    configureMetal(b, wasm_compute_tests.root_module, target, enable_metal);
-    wasm_compute_tests.root_module.link_libc = true;
     const run_wasm_compute_tests = b.addRunArtifact(wasm_compute_tests);
     const test_wasm_compute_step = b.step("test-wasm-compute", "Run focused WasmCompute backend tests");
     test_wasm_compute_step.dependOn(&run_wasm_compute_tests.step);
@@ -1963,6 +2361,7 @@ pub fn build(b: *std.Build) void {
     web_projector_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
     web_projector_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
     web_projector_tests.root_module.addImport("inference_linalg", inference_linalg_mod);
+    web_projector_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     web_projector_tests.root_module.addImport("inference_fixed_tokenizer_data", inference_fixed_tokenizer_data_mod);
     web_projector_tests.root_module.addImport("antfly_jsonschema", antfly_jsonschema_mod);
     web_projector_tests.root_module.addImport("antfly_scraping", antfly_scraping_mod);
@@ -2008,6 +2407,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    linalg_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
     runtime_build.addX86Kernels(
         b,
         linalg_tests.root_module,
@@ -2026,6 +2426,14 @@ pub fn build(b: *std.Build) void {
         const run = b.addRunArtifact(benchmark);
         run.has_side_effects = true;
         b.step("bench-linalg-" ++ entry[0], "Measure portable linalg " ++ entry[0] ++ " kernels").dependOn(&run.step);
+    }
+    {
+        const linalg_mod = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/src/mod.zig", .{shared_lib_root})), .target = target, .optimize = optimize });
+        linalg_mod.addImport("antfly_tile", runtime_graph.tile_mod);
+        const benchmark = b.addExecutable(.{ .name = "antfly-linalg-blas", .root_module = b.createModule(.{ .root_source_file = b.path(b.fmt("{s}/lib/linalg/blas_benchmark.zig", .{shared_lib_root})), .target = target, .optimize = optimize, .link_libc = true }) });
+        benchmark.root_module.addImport("inference_linalg", linalg_mod);
+        runtime_build.addX86Kernels(b, benchmark.root_module, b.path(b.pathJoin(&.{ shared_lib_root, "lib/linalg" })), target, optimize);
+        b.step("build-linalg-blas", "Build the f32 GEMM comparison against a run-time loaded BLAS").dependOn(&b.addInstallArtifact(benchmark, .{}).step);
     }
 
     // Tokenizer-only tests
@@ -2049,6 +2457,7 @@ pub fn build(b: *std.Build) void {
     });
     hf_tok_tests.root_module.addImport("sentencepiece_proto", sentencepiece_proto_mod);
     hf_tok_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    hf_tok_tests.root_module.addImport("antfly_grapheme", inference_tokenizer_mod.import_table.get("antfly_grapheme").?);
     const run_hf_tok_tests = b.addRunArtifact(hf_tok_tests);
 
     const tok_test_step = b.step("test-tokenizer", "Run tokenizer tests");

@@ -125,7 +125,8 @@ pub const AudioFormat = enum {
 /// Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
 pub const CloudflareSTTConfig = struct {
     provider: []const u8,
-    account_id: []const u8,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: []const u8,
     api_key: ?[]const u8 = null,
@@ -137,7 +138,7 @@ pub const CloudflareSTTConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "provider", "provider", false },
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -158,8 +159,10 @@ pub const CloudflareSTTConfig = struct {
         try jw.beginObject();
         try jw.objectField("provider");
         try jw.write(self.provider);
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -188,7 +191,8 @@ pub const CloudflareSTTConfig = struct {
 
 /// Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
 pub const CloudflareTTSConfig = struct {
-    account_id: []const u8,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: []const u8,
     api_key: ?[]const u8 = null,
@@ -199,7 +203,7 @@ pub const CloudflareTTSConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -218,8 +222,10 @@ pub const CloudflareTTSConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -401,6 +407,7 @@ pub const OpenAITTSConfig = struct {
 /// Unified configuration for an STT provider. Select the provider type and configure provider-specific settings. **Supported Providers:** - `openai` - OpenAI Whisper (whisper-1) - `vertex` - Google Cloud Speech-to-Text (Vertex AI) - `antfly` - Antfly inference service (Whisper, Wav2Vec2, HuBERT) **Example:** ```yaml provider: antfly api_url: "http://localhost:8080" model: openai/whisper-base ```
 pub const STTConfig = struct {
     provider: ?[]const u8 = null,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
     account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -530,6 +537,48 @@ pub const STTConfig = struct {
     }
 };
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const STTDiarization = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// The STT provider to use.
 pub const STTProvider = enum {
     cloudflare,
@@ -576,8 +625,8 @@ pub const STTRequest = struct {
     language: ?[]const u8 = null,
     /// Include word-level timestamps.
     timestamps: ?bool = null,
-    /// Enable speaker diarization.
-    diarization: ?bool = null,
+    /// Label segments with their speakers. Present (even empty) enables diarization; speakers are SPEAKER_00, ... in order of first appearance, at most 8.
+    diarization: ?STTDiarization = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -639,6 +688,8 @@ pub const STTResponse = struct {
     duration_ms: ?i64 = null,
     segments: ?[]const TranscriptSegment = null,
     speakers: ?[]const Speaker = null,
+    /// Diarization used every speaker slot; the recording may hold more voices than it separates, so some labels may be merged.
+    speakers_saturated: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -648,6 +699,7 @@ pub const STTResponse = struct {
         .{ "duration_ms", "duration_ms", true },
         .{ "segments", "segments", true },
         .{ "speakers", "speakers", true },
+        .{ "speakers_saturated", "speakers_saturated", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -682,6 +734,10 @@ pub const STTResponse = struct {
         }
         if (self.speakers) |value| {
             try jw.objectField("speakers");
+            try jw.write(value);
+        }
+        if (self.speakers_saturated) |value| {
+            try jw.objectField("speakers_saturated");
             try jw.write(value);
         }
         try jw.endObject();
@@ -722,6 +778,7 @@ pub const Speaker = struct {
 
 /// Unified configuration for a TTS provider. Select the provider type and configure provider-specific settings. **Supported Providers:** - `openai` - OpenAI TTS (tts-1, tts-1-hd) - `vertex` - Google Cloud Text-to-Speech (Vertex AI) - `elevenlabs` - ElevenLabs premium voices **Example:** ```yaml provider: openai model: tts-1-hd voice: nova ```
 pub const TTSConfig = struct {
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
     account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -998,7 +1055,10 @@ pub const TranscriptSegment = struct {
     text: ?[]const u8 = null,
     start_ms: ?i64 = null,
     end_ms: ?i64 = null,
+    /// Dominant speaker of the segment when diarized.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the segment; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
     words: ?[]const WordTimestamp = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -1007,6 +1067,7 @@ pub const TranscriptSegment = struct {
         .{ "start_ms", "start_ms", true },
         .{ "end_ms", "end_ms", true },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
         .{ "words", "words", true },
     };
 
@@ -1034,6 +1095,10 @@ pub const TranscriptSegment = struct {
         }
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         if (self.words) |value| {

@@ -13,14 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Optional Linux x86 GNU acceleration. Keep the library resident for the
+//! Optional Linux x86-64 and Arm64 GNU acceleration. Keep the library resident for the
 //! process lifetime: published function pointers must never outlive it.
 const std = @import("std");
 const builtin = @import("builtin");
 const options = @import("build_options");
 const linalg = @import("inference_linalg");
 
-pub const enabled = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64 and
+pub const enabled = builtin.os.tag == .linux and (builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) and
     builtin.abi == .gnu and builtin.link_libc and !options.enable_system_blas and
     @hasDecl(options, "enable_runtime_openblas") and options.enable_runtime_openblas;
 
@@ -67,7 +67,10 @@ pub fn available() bool {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         if (!initialized.load(.monotonic)) {
-            const policy = env("ANTFLY_INFERENCE_BLAS") orelse "auto";
+            // Native kernels are the default: they match or beat OpenBLAS on
+            // the shapes inference runs, and OpenBLAS's spinning threads
+            // compete with storage and query work (cpu-gemm-vs-openblas.md).
+            const policy = env("ANTFLY_INFERENCE_BLAS") orelse "off";
             const required = std.mem.eql(u8, policy, "openblas");
             if (!std.mem.eql(u8, policy, "off")) {
                 if (!required and !std.mem.eql(u8, policy, "auto"))

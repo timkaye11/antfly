@@ -26,6 +26,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,6 +38,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/antflydb/antfly/go/pkg/sources"
 )
 
 const corpusUnits = "document_units_v1"
@@ -50,7 +54,9 @@ type corpusProgress struct {
 	Files        int     `json:"files"`
 	Pages        int     `json:"pages"`
 	Audio        int     `json:"audio"`
+	Images       int     `json:"images"`
 	Records      int     `json:"records"`
+	Reused       int     `json:"reused,omitempty"`
 	SourceBytes  int64   `json:"source_bytes"`
 	Seconds      float64 `json:"seconds"`
 	Complete     bool    `json:"complete"`
@@ -58,9 +64,11 @@ type corpusProgress struct {
 
 func corpusCmd(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: grepstein corpus prepare|load|serve|graph|stats [flags]")
+		return fmt.Errorf("usage: grepstein corpus prepare|load|plan-search|serve|graph|stats [flags]")
 	}
 	switch args[0] {
+	case "plan-search":
+		return corpusSearchPlanCmd(args[1:])
 	case "prepare":
 		return corpusPrepareCmd(args[1:])
 	case "load":
@@ -126,12 +134,20 @@ func corpusPrepareCmd(args []string) error {
 	base := flags.String("base-url", "http://localhost:3001", "Public source server URL reachable by Antfly and your browser")
 	pages := flags.Int("pages-per-record", 25, "Maximum PDF pages per source record")
 	limitPages := flags.Int("limit-pages", 0, "Pilot PDF page budget (0 means unlimited; applied before extraction)")
-	limitFiles := flags.Int("limit-files", 0, "Pilot source file budget (0 means unlimited, includes audio)")
+	limitFiles := flags.Int("limit-files", 0, "Pilot source file budget (0 means unlimited, selected profile only)")
+	profileName := flags.String("profile", "pdf", "Native processing profile: pdf, transcription or images")
 	resume := flags.Bool("resume", false, "Continue an existing preparation with its saved configuration")
 	var sources StringSliceFlag
 	flags.Var(&sources, "source", "Repeatable dataset=directory or dataset=archive.zip")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	requestedProfile, profileErr := processingProfile(*profileName)
+	if profileErr != nil {
+		return profileErr
+	}
+	if !*resume && requestedProfile.Name != "pdf" && *limitPages > 0 {
+		return fmt.Errorf("limit-pages applies only to the pdf profile; use limit-files for non-PDF profiles")
 	}
 	if *pages < 1 || *limitPages < 0 || *limitFiles < 0 {
 		return fmt.Errorf("page size must be positive; limits cannot be negative")
@@ -147,7 +163,7 @@ func corpusPrepareCmd(args []string) error {
 	cfgPath := filepath.Join(*state, "sources.json")
 	var cfg corpusConfig
 	if *resume {
-		if len(sources) > 0 || flagChanged(flags, "base-url") || flagChanged(flags, "pages-per-record") || flagChanged(flags, "limit-pages") || flagChanged(flags, "limit-files") {
+		if len(sources) > 0 || flagChanged(flags, "profile") || flagChanged(flags, "base-url") || flagChanged(flags, "pages-per-record") || flagChanged(flags, "limit-pages") || flagChanged(flags, "limit-files") {
 			return fmt.Errorf("resume uses saved source configuration; start a new state to change it")
 		}
 		if err = readCorpusJSON(cfgPath, &cfg); err != nil {
@@ -161,7 +177,10 @@ func corpusPrepareCmd(args []string) error {
 		if e != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.RawQuery != "" || u.Fragment != "" || u.User != nil || strings.Trim(u.Path, "/") != "" {
 			return fmt.Errorf("base-url must be an HTTP(S) origin without credentials, path, or query")
 		}
-		cfg = corpusConfig{BaseURL: *base, PagesPerRecord: *pages, LimitPages: *limitPages, LimitFiles: *limitFiles}
+		if _, err := processingProfile(*profileName); err != nil {
+			return err
+		}
+		cfg = corpusConfig{Profile: *profileName, IndexedAt: time.Now().Unix(), BaseURL: *base, PagesPerRecord: *pages, LimitPages: *limitPages, LimitFiles: *limitFiles}
 		cfg.Key, err = newCorpusKey()
 		if err != nil {
 			return err
@@ -192,6 +211,16 @@ func corpusPrepareCmd(args []string) error {
 			return err
 		}
 	}
+	profile, err := processingProfile(cfg.Profile)
+	if err != nil {
+		return err
+	}
+	if profile.Name != "pdf" && cfg.LimitPages > 0 {
+		return fmt.Errorf("limit-pages applies only to the pdf profile; use limit-files for non-PDF profiles")
+	}
+	if cfg.IndexedAt <= 0 {
+		return fmt.Errorf("saved preparation is missing indexed_at; start a new --state")
+	}
 	archives := map[int]*archiveReceipt{}
 	for i, source := range cfg.Sources {
 		receipt, err := archiveProvenance(source)
@@ -204,7 +233,7 @@ func corpusPrepareCmd(args []string) error {
 	}
 	inventory := filepath.Join(*state, "inventory.ndjson")
 	if _, err = os.Stat(inventory); errors.Is(err, os.ErrNotExist) {
-		fmt.Println("Discovering and deduplicating PDF/audio sources (no OCR or transcription yet)...")
+		fmt.Println("Discovering and deduplicating profile sources (no inference yet)...")
 		temp := inventory + ".tmp"
 		if err = discoverCorpus(cfg, temp); err != nil {
 			os.Remove(temp)
@@ -304,7 +333,7 @@ func corpusPrepareCmd(args []string) error {
 				continue
 			}
 		} else if entry.Locator.Size > corpusMaxBytes {
-			return fmt.Errorf("audio %s exceeds 128 MiB; split it before preparation", entry.ID)
+			return fmt.Errorf("media %s exceeds 64 MiB; prepare a smaller source", entry.ID)
 		}
 		selectedPages := totalPages
 		if cfg.LimitPages > 0 {
@@ -344,7 +373,7 @@ func corpusPrepareCmd(args []string) error {
 			versionBytes, _ := json.Marshal(loc)
 			version := sha256.Sum256(versionBytes)
 			original := entry.Locator
-			doc := map[string]any{"title": path.Base(loc.Name), "filename": path.Base(loc.Name), "mime_type": entry.MIME, "version": hex.EncodeToString(version[:]), "indexed_at": time.Now().Unix(), "permissions": map[string]any{"public": false, "readers": []string{"user:self"}}, "url": sourceURL(cfg, loc), "original_url": sourceURL(cfg, original), "metadata": map[string]any{"dataset": entry.Dataset, "document_id": entry.ID, "source_locator": loc, "page_start": loc.First, "page_end": loc.Last, "original_pages": totalPages}}
+			doc := map[string]any{"title": path.Base(loc.Name), "filename": path.Base(loc.Name), "mime_type": entry.MIME, "version": hex.EncodeToString(version[:]), "indexed_at": cfg.IndexedAt, "permissions": map[string]any{"public": false, "readers": []string{"user:self"}}, "url": sourceURL(cfg, loc), "original_url": sourceURL(cfg, original), "metadata": map[string]any{"dataset": entry.Dataset, "document_id": entry.ID, "source_locator": loc, "page_start": loc.First, "page_end": loc.Last, "original_pages": totalPages}}
 			source := cfg.Sources[loc.Source]
 			if receipt := archives[loc.Source]; receipt != nil {
 				doc["metadata"].(map[string]any)["archive_source"] = receipt
@@ -392,7 +421,11 @@ func corpusPrepareCmd(args []string) error {
 			if e = emit(entry.Locator); e != nil {
 				return e
 			}
-			progress.Audio++
+			if profile.Name == "images" {
+				progress.Images++
+			} else {
+				progress.Audio++
+			}
 		}
 		progress.InputOffset += n
 		progress.Files++
@@ -403,8 +436,11 @@ func corpusPrepareCmd(args []string) error {
 			}
 		}
 		if progress.Files%100 == 0 {
-			fmt.Printf("Prepared %d sources, %d pages, %d audio, %d records\n", progress.Files, progress.Pages, progress.Audio, progress.Records)
+			fmt.Printf("Prepared %d sources, %d pages, %d audio, %d images, %d records\n", progress.Files, progress.Pages, progress.Audio, progress.Images, progress.Records)
 		}
+	}
+	if progress.Records == 0 {
+		return fmt.Errorf("profile %s selected no processable source records", profile.Name)
 	}
 	if err = save(); err != nil {
 		return err
@@ -427,9 +463,11 @@ func printCorpusJSON(value any) error {
 }
 
 type corpusIndexOptions struct {
-	Embedder         map[string]any
-	InferenceSecret  string
-	SourceConnection string
+	Embedder          map[string]any
+	InferenceSecret   string
+	SourceConnection  string
+	Profile           string
+	TranscriberConfig string
 }
 
 func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string, graph, semantic bool, overrides ...corpusIndexOptions) (map[string]any, error) {
@@ -449,8 +487,22 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 		}
 		secretRef = "${secret:" + options.InferenceSecret + "}"
 	}
+	profile, err := processingProfile(options.Profile)
+	if err != nil {
+		return nil, err
+	}
+	if profile.Name == "transcription" && language != "" {
+		return nil, fmt.Errorf("reader-config belongs to the pdf or images profile")
+	}
+	if profile.Name != "transcription" && options.TranscriberConfig != "" {
+		return nil, fmt.Errorf("transcriber-config requires the transcription profile")
+	}
+	if profile.Name == "images" && language == "" {
+		return nil, fmt.Errorf("images requires --reader-config lightonocr-reader.example.json")
+	}
 	// Without a reader config, extraction keeps native text only.
 	var ocr map[string]any
+	var execution map[string]any
 	if language != "" {
 		data, err := os.ReadFile(language)
 		if err != nil {
@@ -481,26 +533,58 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			}
 			reader["api_key"] = secretRef
 		}
+		// Generation capacity is an execution policy, not part of the OCR recipe.
+		if value, exists := reader["max_tokens"]; exists {
+			budget, ok := value.(float64)
+			if !ok || budget < 1 || budget > math.MaxUint32 || budget != math.Trunc(budget) {
+				return nil, fmt.Errorf("reader max_tokens must be a positive uint32")
+			}
+			execution = map[string]any{"max_output_tokens_per_item": uint32(budget)}
+			delete(reader, "max_tokens")
+		}
 		ocr = map[string]any{"mode": "auto", "render": map[string]any{"dpi": 150}, "reader": reader}
+		if profile.Name == "images" {
+			if reader["provider"] != "antfly" {
+				return nil, fmt.Errorf("images requires an Antfly LightOnOCR-3 reader")
+			}
+			model, _ := reader["model"].(string)
+			if !strings.HasPrefix(model, "lightonai/LightOnOCR-3-") {
+				return nil, fmt.Errorf("images requires a LightOnOCR-3 model")
+			}
+			if prompt, exists := reader["prompt"]; exists && prompt != "grounding" {
+				return nil, fmt.Errorf("images requires the grounding prompt")
+			}
+			ocr["prompt"] = "grounding"
+		}
 	}
 	extraction := map[string]any{
 		"source": map[string]any{"filename_field": "filename", "content_type_field": "mime_type", "version_field": "version"},
 	}
+	if profile.Name == "transcription" {
+		extraction, err = nativeTranscriptionConfig(options.TranscriberConfig, inferenceURL, secretRef)
+		if err != nil {
+			return nil, err
+		}
+		extraction["source"] = map[string]any{"filename_field": "filename", "content_type_field": "mime_type", "version_field": "version"}
+	}
 	if ocr != nil {
 		extraction["ocr"] = ocr
+	}
+	if profile.Name == "images" {
+		extraction["route_preset"] = "explicit_only"
+		extraction["routes"] = []any{map[string]any{"extractor": map[string]any{"type": "image", "unit": "image"}}}
 	}
 	if options.SourceConnection != "" {
 		extraction["credentials"] = options.SourceConnection
 	}
 	producer := map[string]any{"type": "document_extraction", "config": extraction}
-	producerJSON, err := json.Marshal(producer)
-	if err != nil {
-		return nil, err
-	}
 	indexes := map[string]any{corpusUnitsIndex: map[string]any{"type": "full_text", "sources": []any{map[string]any{"artifact": corpusUnits, "field": "text"}}}, corpusTextIndex: map[string]any{"type": "full_text", "field": "text", "artifact_name": corpusChunks, "enrichments": []any{
-		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer_json": string(producerJSON)},
+		map[string]any{"name": corpusUnits, "kind": "asset", "field": "url", "content_type": "application/json", "producer": producer},
 		map[string]any{"name": corpusChunks, "kind": "chunk", "field": "text", "source_artifact_name": corpusUnits, "chunk_size": 512, "chunk_overlap": 50},
 	}}}
+	if execution != nil {
+		indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)[0].(map[string]any)["execution"] = execution
+	}
 	// The server owns and creates full_text_index_v0. Including its reserved
 	// name in a public create request is rejected, even with default settings.
 	if semantic {
@@ -535,7 +619,7 @@ func corpusIndexes(embeddingModel, extractorModel, inferenceURL, language string
 			return nil, err
 		}
 		dimensions := corpusEmbeddingDimensions(embedder)
-		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "field": "embedding", "dimension": dimensions, "distance_metric": "cosine", "embedding_name": "document_dense_v1", "source_artifact_name": corpusChunks, "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
+		indexes[DefaultEmbeddingIndex] = map[string]any{"type": "embeddings", "sources": []any{map[string]any{"artifact": "document_dense_v1"}}, "dimension": dimensions, "distance_metric": "cosine", "embedder": embedder, "enrichments": []any{map[string]any{"name": "document_dense_v1", "kind": "embedding", "field": "text", "source_artifact_name": corpusChunks, "expected_dims": dimensions}}}
 		// Graph units and revision markers intentionally have no document
 		// extraction input. Settle those skips, while keeping provider failures
 		// and unfinished extraction visible as incomplete coverage.
@@ -638,7 +722,12 @@ func corpusLoadCmd(args []string) error {
 	table := flags.String("table", "grepstein_corpus", "Corpus table name")
 	create := flags.Bool("create-table", false, "Create artifact-backed OCR/transcription/search indexes")
 	createOnly := flags.Bool("create-only", false, "Create the table without loading, for a storage baseline (requires --create-table)")
+	appendOnly := flags.Bool("append-only", false, "Insert only absent IDs; reuse matching rows and reject changed identities")
+	planOnly := flags.Bool("plan-only", false, "Preflight the complete append inventory without writing to Antfly (requires --append-only)")
+	var acceptedStates StringSliceFlag
+	flags.Var(&acceptedStates, "accepted-state", "Repeatable completed corpus state; reject aliases that would duplicate existing extraction")
 	batchSize := flags.Int("batch-size", 100, "Records per durable upsert (native workers manage OCR/transcription admission)")
+	substring := flags.Bool("substring-index", false, "Add substring postings for artifact text on table creation (units and chunks)")
 	semantic := flags.Bool("semantic", false, "Create semantic index (requires embedding inference)")
 	graph := flags.Bool("graph", false, "Create relation graph; run corpus graph after extraction (requires extractor inference)")
 	inference := flags.String("inference-url", "", "Server-reachable Antfly inference URL for OCR, embeddings and relation extraction")
@@ -647,10 +736,21 @@ func corpusLoadCmd(args []string) error {
 	model := flags.String("embedding-model", DefaultEmbeddingModel, fmt.Sprintf("Embedding model (%d dimensions; use embedder-config for another dimension)", DefaultEmbeddingDims))
 	embedderPath := flags.String("embedder-config", "", "Native embedder JSON including provider, model, project/location and dimension")
 	extractorModel := flags.String("artifact-extractor-model", DefaultAutographModel, "Registered inference model for relation extraction")
+	transcriberConfig := flags.String("transcriber-config", "", "Native STT JSON for the transcription profile (default: hosted Whisper-small)")
 	language := flags.String("reader-config", "", "Native OCR reader JSON file (lightonocr-reader.example.json for hosted inference); empty disables OCR")
 	numShards := flags.Int("num-shards", 1, "Number of shards when creating the table")
 	if err := flags.Parse(args); err != nil {
 		return err
+	}
+	if *substring && !*create {
+		return fmt.Errorf("--substring-index requires --create-table; use grepstein plan-search to preview an existing table")
+	}
+
+	if *planOnly && (!*appendOnly || *create) {
+		return fmt.Errorf("--plan-only requires --append-only and an existing table")
+	}
+	if len(acceptedStates) > 0 && !*appendOnly {
+		return fmt.Errorf("--accepted-state requires --append-only")
 	}
 	if *createOnly && !*create {
 		return fmt.Errorf("--create-only requires --create-table")
@@ -683,13 +783,23 @@ func corpusLoadCmd(args []string) error {
 	if err != nil {
 		return err
 	}
-	indexes, err := corpusIndexes(*model, *extractorModel, *inference, *language, *graph, *semantic, corpusIndexOptions{Embedder: embedder, InferenceSecret: *inferenceSecret, SourceConnection: *sourceConnection})
+	indexes, err := corpusIndexes(*model, *extractorModel, *inference, *language, *graph, *semantic, corpusIndexOptions{Embedder: embedder, InferenceSecret: *inferenceSecret, SourceConnection: *sourceConnection, Profile: sourceConfig.Profile, TranscriberConfig: *transcriberConfig})
 	if err != nil {
 		return err
 	}
 	description := corpusDescription(indexes, sourceConfig.PagesPerRecord)
 	if *create {
-		if _, err = corpusRequest(client, http.MethodPost, tableURL, map[string]any{"num_shards": *numShards, "indexes": indexes, "schema": corpusTableSchema(), "description": description}); err != nil {
+		schema := corpusTableSchema()
+		if *substring {
+			plan, err := sources.PlanSubstringSchema(schema, []string{"text"})
+			if err != nil {
+				return err
+			}
+			if plan.Schema != nil {
+				schema = plan.Schema
+			}
+		}
+		if _, err = corpusRequest(client, http.MethodPost, tableURL, map[string]any{"num_shards": *numShards, "indexes": indexes, "schema": schema, "description": description}); err != nil {
 			return err
 		}
 	}
@@ -707,11 +817,12 @@ func corpusLoadCmd(args []string) error {
 	if err = json.Unmarshal(status, &identity); err != nil {
 		return err
 	}
-	if identity.Description != description {
-		return fmt.Errorf("table configuration differs from this corpus (page window or provider/index settings); use matching flags or a new table")
-	}
 	if identity.TableID == "" {
 		return fmt.Errorf("server must expose table_id to safely resume loading")
+	}
+	description, err = resolveCorpusDescription(*state, acceptedStates, *endpoint, *table, identity.TableID, identity.Description, indexes, sourceConfig.PagesPerRecord)
+	if err != nil {
+		return err
 	}
 	input, err := os.Open(filepath.Join(*state, "published.ndjson"))
 	if err != nil {
@@ -722,7 +833,11 @@ func corpusLoadCmd(args []string) error {
 	if _, err = io.Copy(digest, input); err != nil {
 		return err
 	}
-	bindingJSON, _ := json.Marshal([]any{*endpoint, *table, identity.TableID, description, hex.EncodeToString(digest.Sum(nil))})
+	bindingParts := []any{*endpoint, *table, identity.TableID, description, hex.EncodeToString(digest.Sum(nil))}
+	if *appendOnly {
+		bindingParts = append(bindingParts, "append-only-v1")
+	}
+	bindingJSON, _ := json.Marshal(bindingParts)
 	binding := sha256.Sum256(bindingJSON)
 	checkpoint := filepath.Join(*state, "load.json")
 	var progress corpusProgress
@@ -734,8 +849,27 @@ func corpusLoadCmd(args []string) error {
 		return fmt.Errorf("load checkpoint belongs to another manifest, table, server or configuration; use a separate state")
 	}
 	progress.Binding = expected
-	if progress.Complete {
+	if progress.Complete && !*planOnly {
 		return printCorpusJSON(progress)
+	}
+	var appendAbsent map[string]bool
+	if *appendOnly {
+		plan, err := planCorpusAppend(client, tableURL, input, acceptedStates, *endpoint, *table, identity.TableID, description)
+		plan.Binding = expected
+		if err != nil {
+			plan.Error = err.Error()
+			plan.Complete = false
+		}
+		if writeErr := atomicCorpusJSON(filepath.Join(*state, "append-plan.json"), plan); writeErr != nil {
+			return errors.Join(err, writeErr)
+		}
+		if err != nil {
+			return err
+		}
+		appendAbsent = plan.absent
+		if *planOnly {
+			return printCorpusJSON(plan)
+		}
 	}
 	if _, err = input.Seek(progress.InputOffset, io.SeekStart); err != nil {
 		return err
@@ -769,7 +903,14 @@ func corpusLoadCmd(args []string) error {
 			count++
 		}
 		if count > 0 {
-			response, e := corpusRequest(client, http.MethodPost, tableURL+"/batch", map[string]any{"inserts": inserts, "sync_level": "write"})
+			var response json.RawMessage
+			var e error
+			var reused int
+			if *appendOnly {
+				response, reused, e = appendCorpusBatch(client, *endpoint, *table, tableURL, inserts, appendAbsent)
+			} else {
+				response, e = corpusRequest(client, http.MethodPost, tableURL+"/batch", map[string]any{"inserts": inserts, "sync_level": "write"})
+			}
 			if e != nil {
 				return e
 			}
@@ -782,6 +923,7 @@ func corpusLoadCmd(args []string) error {
 			}
 			progress.InputOffset += offset
 			progress.Records += count
+			progress.Reused += reused
 		}
 		progress.Complete = done
 		progress.Seconds = priorSeconds + time.Since(started).Seconds()
@@ -818,7 +960,7 @@ func corpusServeCmd(args []string) error {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/sources/", store)
-	fmt.Printf("Serving signed PDF/audio sources on %s; keep running during enrichment and browsing\n", *listen)
+	fmt.Printf("Serving signed profile sources on %s; keep running during enrichment and browsing\n", *listen)
 	return (&http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: time.Minute}).ListenAndServe()
 }
 
@@ -952,7 +1094,7 @@ func corpusStatsCmd(args []string) error {
 // Graph unit content is indexed by the ordinary row index for graph seed search.
 func corpusTableSchema() map[string]any {
 	properties := map[string]any{}
-	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata"} {
+	for _, name := range []string{"url", "original_url", "filename", "mime_type", "version", "metadata", "ocr_reviews"} {
 		properties[name] = map[string]any{"x-antfly-index": false}
 	}
 	properties["title"] = map[string]any{"type": "string"}
@@ -966,9 +1108,28 @@ func corpusTableSchema() map[string]any {
 }
 
 func corpusDescription(indexes map[string]any, pagesPerRecord int) string {
-	encoded, _ := json.Marshal([]any{indexes[corpusTextIndex], pagesPerRecord})
+	// Resume identity follows the recipe; policy changes must not require
+	// loading or extracting the same accepted source records again.
+	semantic := maps.Clone(indexes[corpusTextIndex].(map[string]any))
+	delete(semantic, "execution")
+	if enrichments, ok := semantic["enrichments"].([]any); ok {
+		copies := make([]any, len(enrichments))
+		for i, item := range enrichments {
+			copy := maps.Clone(item.(map[string]any))
+			// Preserve the released fingerprint across the public field rename.
+			if producer, ok := copy["producer"]; ok {
+				encoded, _ := json.Marshal(producer)
+				copy["producer_json"] = string(encoded)
+				delete(copy, "producer")
+			}
+			delete(copy, "execution")
+			copies[i] = copy
+		}
+		semantic["enrichments"] = copies
+	}
+	encoded, _ := json.Marshal([]any{semantic, pagesPerRecord})
 	sum := sha256.Sum256(encoded)
-	return "grepstein-corpus-v1:" + hex.EncodeToString(sum[:])
+	return "grepstein-corpus-v2:" + hex.EncodeToString(sum[:])
 }
 
 func recordSkippedSource(path, id string, cause error) error {
@@ -984,4 +1145,21 @@ func recordSkippedSource(path, id string, cause error) error {
 	defer f.Close()
 	_, err = f.Write(append(line, '\n'))
 	return err
+}
+
+func corpusSearchPlanCmd(args []string) error {
+	flags := flag.NewFlagSet("plan-search", flag.ContinueOnError)
+	endpoint := flags.String("url", DefaultAntflyURL, "Antfly API")
+	table := flags.String("table", "grepstein_corpus", "Existing corpus table")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
+	publisher := sources.Publisher{Endpoint: *endpoint, Token: os.Getenv("ANTFLY_API_KEY")}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	plan, err := publisher.PreviewSubstringSchema(ctx, *table, []string{"text"})
+	if err != nil {
+		return err
+	}
+	return printCorpusJSON(plan)
 }

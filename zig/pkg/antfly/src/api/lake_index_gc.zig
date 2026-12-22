@@ -117,13 +117,25 @@ pub const Collector = struct {
         self.result.complete = true;
         return self.result;
     }
+    pub fn markConstruction(self: *Collector, a: A, work: local.metadata_lake_index_catalog.ConstructionWork, namespace: ?[32]u8) !void {
+        const ref = work.manifest;
+        if (!try self.expand(.{ .artifact_id = ref.artifact_id, .checksum = ref.checksum, .byte_len = ref.byte_len }, .artifact, "bulk-construction")) return;
+        try stores.chargeReadBudget(&self.remaining_reads, ref.byte_len);
+        const root = try @import("lake_bulk_work.zig").load(a, self.store, ref, self.cancellation());
+        const domain = @import("lake_index_publication.zig").uploadDomainWithNamespace(self.table, self.identity, namespace);
+        if (!std.mem.eql(u8, &root.generation.domain, &domain)) return error.InvalidNativeLakeGcReference;
+        if (root.file_directory) |directory| try self.markNativeFiles(a, root.generation.domain, directory);
+        try self.markNativeGeneration(a, root.generation);
+    }
     pub fn markPublication(self: *Collector, publication: local.metadata_lake_index_catalog.Publication) !void {
         var scratch = std.heap.ArenaAllocator.init(self.a);
         defer scratch.deinit();
         const a = scratch.allocator();
         var binding: ?@import("lake_cloud_publication.zig").Binding = if (self.store.providerStore()) |object| try @import("lake_cloud_publication.zig").Binding.init(std.heap.page_allocator, object, publication, self.cancellation()) else null;
         defer if (binding) |*value| value.deinit();
+        for (publication.construction) |work| try self.markConstruction(a, work, publication.namespace);
         var hydrated = publication;
+        for (publication.opening_bundles) |bundle| _ = try self.mark(.{ .artifact_id = bundle.artifact.artifact_id, .checksum = bundle.artifact.checksum, .byte_len = bundle.artifact.byte_len });
         if (hydrated.directory) |directory| {
             _ = try self.mark(.{ .artifact_id = directory.artifact_id, .checksum = directory.checksum, .byte_len = directory.byte_len });
             try stores.chargeReadBudget(&self.remaining_reads, directory.byte_len);
@@ -464,9 +476,10 @@ pub const Collector = struct {
                     try stores.chargeReadBudget(&self.remaining_reads, ref.byte_len);
                     const root = try self.retainedNativeRoot(a, @import("lake_index_native_sparse.zig"), ref);
                     if (root.file_directory) |directory| try self.markNativeFiles(a, root.generation.domain, directory);
-                    for (root.file_states) |file| for (file.docs) |document_ref| {
-                        _ = try self.mark(document_ref);
-                    };
+                    for (root.file_states) |file| {
+                        if (file.docs_root) |directory| try self.markGenerationPage(a, root.generation.domain, directory, true);
+                        for (file.docs) |document_ref| _ = try self.mark(document_ref);
+                    }
                     try self.markNativeGeneration(a, root.generation);
                 } else if (ref.metadata_version != 0) return error.InvalidNativeLakeGcReference;
             },
@@ -475,9 +488,10 @@ pub const Collector = struct {
                     try stores.chargeReadBudget(&self.remaining_reads, ref.byte_len);
                     const root = try self.retainedNativeRoot(a, @import("lake_index_native_dense.zig"), ref);
                     if (root.file_directory) |directory| try self.markNativeFiles(a, root.generation.domain, directory);
-                    for (root.file_states) |file| for (file.docs) |document_ref| {
-                        _ = try self.mark(document_ref);
-                    };
+                    for (root.file_states) |file| {
+                        if (file.docs_root) |directory| try self.markGenerationPage(a, root.generation.domain, directory, true);
+                        for (file.docs) |document_ref| _ = try self.mark(document_ref);
+                    }
                     try self.markNativeGeneration(a, root.generation);
                 } else if (ref.metadata_version != 0) return error.InvalidNativeLakeGcReference;
             },
@@ -550,6 +564,7 @@ pub const Collector = struct {
                     var arena = std.heap.ArenaAllocator.init(w.a);
                     defer arena.deinit();
                     const file = try @import("lake_index_native_state.zig").decodeDirectoryFile(arena.allocator(), key, value, w.domain);
+                    if (file.docs_root) |document_root| try w.collector.markGenerationPage(w.a, w.domain, document_root, true);
                     for (file.docs) |ref| _ = try w.collector.mark(ref);
                     return;
                 }
@@ -766,10 +781,10 @@ test "external lake global frontier native GC retains shared aggregate blocks na
     var logical_pages: page_store.PageStore = .{ .domain = domain, .attempt = scope.attempt, .artifacts = &store, .remaining_read_bytes = &logical_reads, .remaining_write_bytes = &logical_writes };
     const logical_state: logical_rows.logical.State = .{ .id = try logical_rows.logical.keyId(logical_namespace, "row"), .values = @splat(6) };
     var logical_old = old: {
-        var builder = try logical_rows.Builder.init(a, &manager, &.{"nav-a"}, 64 * 1024, .{ .source = "nav-source", .snapshot = "first" });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &logical_pages, &.{"nav-a"}, null, null, &.{}, "nav-source", "first");
         defer builder.deinit();
         try builder.add(logical_state, .{ .file = 0, .group = 0, .row = 0 });
-        break :old try builder.finish(&logical_pages, "nav-source", "first", logical_namespace.digest(), @splat(1), @splat(2));
+        break :old try builder.finish(logical_namespace.digest(), @splat(1), @splat(2));
     };
     logical_old.artifacts = @splat(7);
     logical_old.current.navigation = nav_old.ref;
@@ -785,10 +800,10 @@ test "external lake global frontier native GC retains shared aggregate blocks na
     const nav_new = try navigation_api.build(a, ca, &store, &nav_provider, nav_old_root, .none);
     logical_pages.attempt = second_scope.attempt;
     var logical_new = rewritten: {
-        var builder = try logical_rows.Builder.init(a, &manager, &.{ "nav-b", "nav-a" }, 64 * 1024, .{ .source = "nav-source", .snapshot = "second" });
+        const builder = try @import("lake_row_identity_delta.zig").Builder.create(a, &manager, &logical_pages, &.{ "nav-b", "nav-a" }, null, null, &.{}, "nav-source", "second");
         defer builder.deinit();
         try builder.add(logical_state, .{ .file = 0, .group = 7, .row = 9 });
-        break :rewritten try builder.finish(&logical_pages, "nav-source", "second", logical_namespace.digest(), @splat(1), @splat(2));
+        break :rewritten try builder.finish(logical_namespace.digest(), @splat(1), @splat(2));
     };
     logical_new.current.navigation = nav_new.ref;
     try std.testing.expect(try logical_rows.proveReuse(a, &logical_pages, logical_old, &logical_new));

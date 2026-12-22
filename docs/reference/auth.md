@@ -54,6 +54,26 @@ authentication mechanism: enabling CORS without `allowed_origins` grants no
 cross-origin access. Configure exact trusted origins; `"*"` requires explicit
 opt-in and cannot be combined with credentialed CORS.
 
+### Replication grants
+
+The `replicate` table permission grants export authority separately from `read`,
+`write`, and `curator`. Those permissions do not imply replication, and a
+replication-only credential does not acquire ordinary SELECT or mutation access.
+Table administrators include replication authority. API keys remain bounded by
+both their original grants and their owner's current permissions; revoking a
+replication role removes its authority without rotating the key.
+
+Row policies still apply to exported data, including both historical images of
+an update. A replication grant does not bypass table/row/field policy, feed or
+slot ownership, or publication selection. Native cursors and PostgreSQL LSNs are
+positions rather than credentials. Trusted gateways can grant `replicate` in
+`operations` or in a concrete table's `table_operations` list; an ordinary
+read-only signed identity cannot export through that grant.
+
+This permission is part of the change pipeline implementation. It does not by
+itself activate a public changefeed or PostgreSQL replication endpoint; those
+interfaces require their runtime capabilities and qualification.
+
 ### Native memory curation
 
 Grant the shared table permission `curator` on a memory space's logical table
@@ -105,8 +125,17 @@ user manager (`/auth/v1`) with one of:
 - `Authorization: ApiKey <base64(key_id:key_secret)>`
 - `Authorization: Bearer <base64(key_id:key_secret)>`
 
-An API key can only narrow its owner's permissions, and that narrowing is
-re-applied on every use.
+Use scoped API keys for service traffic and benchmarks. Basic authentication
+verifies the password with bcrypt on every request. API keys use a fast salted
+hash of a generated high-entropy secret. Each use reapplies the owner's
+current permissions and row filters together with any restrictions on the key.
+
+On protected table queries and batch writes, send `X-Antfly-Server-Timing: 1`
+to receive `Server-Timing: auth;dur=<milliseconds>` after successful credential
+verification. This duration includes resolving the identity and its policies.
+Query results report execution separately in `responses[].took` (whole
+milliseconds). Record the credential type with client latency measurements.
+See the [scoped key and timing example](/docs/guides/access-control).
 
 ### Trusted Principal Tokens
 
@@ -141,7 +170,7 @@ set, requires a matching `iss`. The claims are:
 
 ### Row Filters
 
-Row filters are query JSON stored per table, with `*` as a fallback for every
+Row filters are query JSON stored per table, with `*` applying to every
 table. They are attached to users, roles, and groups through
 `/auth/v1/users/{user}/row-filters/{table}` and
 `/auth/v1/subjects/{subject}/row-filters/{table}`, or carried in a trusted
@@ -157,13 +186,27 @@ Filters are validated before they are stored.
 
 At read time, Antfly:
 
-1. Selects the table-specific filter if one exists, and otherwise the `*`
-   filter. The two are not combined.
-2. Combines filters from the same table with `AND`: the user's own filter, the
+1. Combines every matching global (`*`), namespace, and table filter with `AND`.
+   A `null` filter adds no restriction; it never removes broader filters.
+2. Combines filters from every principal with `AND`: the user's own filter, the
    filters of every role and group the user inherits, and an API key's own
    filter.
 3. Resolves `$auth` references against the authenticated identity.
 4. Combines the result with the caller's query with `AND`.
+
+Each stored policy is limited to 16,384 policy nodes and at most 64 levels
+of nesting. Antfly validates matching policies independently, so its generated
+conjunction does not consume a policy's nesting allowance. The effective
+conjunction is limited to 32,768 JSON values, including the generated wrapper,
+before and after identity expansion. Matching policies are parsed one at a time;
+composition stops at the first denied or over-budget component without building
+or parsing the remaining conjunction. Temporary composition memory scales with
+the bounded accepted prefix and a reusable single-component workspace, rather
+than all matching policies. This bound also keeps the resulting plan within the
+storage compiler's existing execution budget. Exceeding the aggregate
+limit denies authorization (`403`); it does not make the client's query invalid.
+All matching policies share a separate 16,384-value identity-expansion budget.
+Missing, incompatible, or over-budget identity values deny the entire predicate.
 
 Queries, document scans, lookups, and retrieval-agent queries apply these
 filters. In a join, the right table's filter is applied as well.

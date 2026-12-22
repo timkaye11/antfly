@@ -40,15 +40,21 @@ pub fn aggregationModule(b: *std.Build, target: std.Build.ResolvedTarget, optimi
     const regex = module(b, "lib/regex/src/mod.zig", target, optimize);
     regex.addImport("antfly_fst", module(b, "lib/fst/src/mod.zig", target, optimize));
     regex.addImport("antfly_grapheme", module(b, "lib/tokenizer/src/grapheme.zig", target, optimize));
-    regex.addImport("antfly_capture_regex", module(b, "lib/regex/src/captures.zig", target, optimize));
+    const sql_regex = @import("../lib/sql_regex/build.zig").createModule(b, target, optimize, b.path("lib/sql_regex"));
+    const captures = sql_regex.import_table.get("antfly_capture_regex").?;
+    regex.addImport("antfly_capture_regex", captures);
     regex.addImport("antfly_platform", platform);
     root.addImport("antfly_platform", platform);
     root.addImport("antfly_runtime_abi", runtime);
     root.addImport("antfly_cancellation", cancellation);
+    const scraping = module(b, "lib/scraping/src/mod.zig", target, optimize);
+    scraping.addImport("objectstore", module(b, "lib/objectstore/src/root.zig", target, optimize));
+    root.addImport("antfly_scraping", scraping);
     root.addImport("antfly_reranking", reranking);
     root.addImport("antfly_regex", regex);
+    root.addImport("antfly_sql_regex", sql_regex);
     const cypher = @import("../lib/cypher/build_support.zig").createModule(b, b.path("lib/cypher"), target, optimize);
-    cypher.addImport("cypher_regex_capture", regex.import_table.get("antfly_capture_regex").?);
+    cypher.addImport("cypher_regex_capture", captures);
     root.addImport("cypher", cypher);
     const cache_budget = module(b, "lib/runtime/src/cache_budget.zig", target, optimize);
     cache_budget.addImport("antfly_platform", platform);
@@ -67,6 +73,23 @@ pub fn addPagingTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize:
     return run;
 }
 
+pub fn addDagTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Run {
+    const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = "dag-constraint-tests", .root_module = module(b, "pkg/antfly-embedded/src/graph/dag_test.zig", target, optimize), .max_rss = 1024 * 1024 * 1024 });
+    const run = b.addRunArtifact(tests);
+    run.step.max_rss = 128 * 1024 * 1024;
+    b.step("dag-constraint-test", "Run bounded DAG validation and authority protocol tests").dependOn(&run.step);
+    return run;
+}
+
+pub fn addDagBench(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    const root = module(b, "bench/graph/dag_validation_bench.zig", target, optimize);
+    root.addImport("dag_authority", module(b, "pkg/antfly-embedded/src/graph/dag_authority.zig", target, optimize));
+    const executable = b.addExecutable(.{ .name = "antfly-dag-validation-bench", .root_module = root, .max_rss = 1024 * 1024 * 1024 });
+    const run = b.addRunArtifact(executable);
+    run.step.max_rss = 256 * 1024 * 1024;
+    b.step("dag-constraint-bench", "Measure DAG validation and authority reservation contention").dependOn(&run.step);
+}
+
 pub fn build(b: *std.Build) void {
     defer platform_build.finalizeMacosSdk(b);
     const target = b.standardTargetOptions(.{});
@@ -74,9 +97,11 @@ pub fn build(b: *std.Build) void {
     const all = b.step("test", "Run focused mutation and aggregation plans without constructing the product graph");
     b.default_step = all;
     all.dependOn(&addPagingTests(b, target, optimize).step);
+    all.dependOn(&addDagTests(b, target, optimize).step);
+    addDagBench(b, target, optimize);
     const plans = b.step("mutation-plan-test", "Run concrete mutation and transform read plans");
     inline for (.{ "transform_read_plan", "mutation_plan" }) |name| {
-        const tests = b.addTest(.{ .name = name ++ "-tests", .root_module = module(b, "pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig", target, optimize), .max_rss = 1024 * 1024 * 1024 });
+        const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = name ++ "-tests", .root_module = module(b, "pkg/antfly-embedded/src/storage/db/" ++ name ++ ".zig", target, optimize), .max_rss = 1024 * 1024 * 1024 });
         const run = b.addRunArtifact(tests);
         run.step.max_rss = 128 * 1024 * 1024;
         plans.dependOn(&run.step);

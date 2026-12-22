@@ -17,6 +17,7 @@
 //! secret sources and inference boundary as SQL and enrichment.
 const std = @import("std");
 const httpx = @import("httpx");
+const data_uri = @import("antfly_scraping").data_uri;
 const gateway = @import("inference_gateway.zig");
 const generating = @import("../generating/mod.zig");
 const decisions = @import("../functions/decisions.zig");
@@ -30,14 +31,18 @@ const transcribing = @import("antfly_transcribing");
 const synthesizing = @import("antfly_synthesizing");
 pub const SessionSink = @import("inference_stream.zig").SessionSink;
 pub const FallbackSink = @import("inference_stream.zig").FallbackSink;
+pub const ProviderAttempts = @import("inference_telemetry.zig").ProviderAttempts;
 pub const Observation = @import("inference_telemetry.zig").Observation;
 pub const StreamWriter = @import("inference_stream.zig").Writer;
 const Json = std.json.Value;
+
+pub const ConstrainedRuntime = @import("../generating/constrained_runtime.zig").Runtime;
 
 pub const Executor = struct {
     view: gateway.View,
     generator_override: ?generating.GeneratorConfig = null,
     http: *httpx.Client,
+    use_scoped_provider_http: bool = false,
     context: execution.RequestContext,
     antfly_provider: ?managed.AntflyProvider = null,
     inference_api_url: ?[]const u8 = null,
@@ -45,10 +50,15 @@ pub const Executor = struct {
     secret_store: ?*secrets.FileStore = null,
     provider_runtime: ?*managed.ProviderRuntime = null,
     source_table: []const u8 = "",
+    attribution_principal: ?[]const u8 = null,
+    attribution_metadata_json: []const u8 = "",
+    attribution_scope: ?@import("config.zig").InferenceAttributionScope = null,
+    enable_index_attribution: bool = false,
 
     fn providerHttp(self: Executor) !*httpx.Client {
         // Media tasks can exceed embedding's 30-second I/O envelope regardless
         // of provider. Invocation deadlines and cancellation remain authoritative.
+        if (self.use_scoped_provider_http) return self.http;
         if (self.provider_runtime) |runtime| return runtime.assetHttpClient();
         return self.http;
     }
@@ -76,8 +86,16 @@ pub const Executor = struct {
         return generator.generate(a, cfg.model, messages);
     }
 
+    fn generationHttp(self: Executor, provider: @FieldType(generating.GeneratorConfig, "provider")) !*httpx.Client {
+        if (self.use_scoped_provider_http) return self.http;
+        if (provider == .cloudflare or provider == .anthropic or provider == .bedrock or provider == .gemini or provider == .vertex) {
+            if (self.provider_runtime) |runtime| return runtime.generationHttpClient();
+        }
+        return self.http;
+    }
+
     fn generationFactory(self: Executor, a: std.mem.Allocator, cfg: generating.GeneratorConfig) !generating.BackendFactory {
-        const provider_http = if (cfg.provider == .cloudflare or cfg.provider == .anthropic or cfg.provider == .bedrock or cfg.provider == .gemini or cfg.provider == .vertex) if (self.provider_runtime) |runtime| try runtime.generationHttpClient() else self.http else self.http;
+        const provider_http = try self.generationHttp(cfg.provider);
         return generating.BackendFactory.initWithOptions(a, provider_http, .{
             .antfly_provider = self.antfly_provider,
             .provider_runtime = self.provider_runtime,
@@ -155,7 +173,7 @@ pub const Executor = struct {
         var cfg = try self.generatorConfig(a, name);
         cfg = try withGenerationOptions(cfg, overrides);
         const body = try chatBody(a, cfg, request);
-        const provider_http = if (cfg.provider == .cloudflare or cfg.provider == .anthropic or cfg.provider == .bedrock or cfg.provider == .gemini or cfg.provider == .vertex) if (self.provider_runtime) |runtime| try runtime.generationHttpClient() else self.http else self.http;
+        const provider_http = try self.generationHttp(cfg.provider);
         var factory = generating.BackendFactory.initWithOptions(a, provider_http, .{
             .antfly_provider = self.antfly_provider,
             .provider_runtime = self.provider_runtime,
@@ -317,6 +335,12 @@ pub const Executor = struct {
         return managed.ManagedEmbedder.initFromIndexesJsonWithOptions(a, indexes, .{
             .antfly_provider = self.antfly_provider,
             .io = self.http.io,
+            .provider_http = if (self.use_scoped_provider_http) self.http else null,
+            .inference_connections = self.view.connections,
+            .attribution_principal = self.attribution_principal,
+            .attribution_metadata_json = self.attribution_metadata_json,
+            .attribution_scope = self.attribution_scope,
+            .enable_index_attribution = self.enable_index_attribution,
             .bounded_http_request = true,
             .deadline_ns = self.context.deadline_ns,
             .cancellation = self.context.cancellation,
@@ -354,14 +378,17 @@ pub const Executor = struct {
 
     /// Borrow pre-acquired audio for providers that support it. No base64 or
     /// downloader copy is needed for a framed dictation recording.
-    pub fn transcribeWithAudio(self: Executor, a: std.mem.Allocator, name: []const u8, request: transcribing.Request, audio: ?[]const u8) !transcribing.Response {
+    pub fn transcribeWithAudio(self: Executor, a: std.mem.Allocator, name: []const u8, request: transcribing.Request, audio: ?httpx.attachment_envelope.Attachment) !transcribing.Response {
         try self.context.check();
         var cfg = try (self.view.transcribers orelse return error.ModelNotFound).getConfig(name);
         if (audio != null and !cfg.provider.supportsResolvedAudio()) return error.UnsupportedInferenceFeature;
         const uses_default = cfg.provider == .antfly and cfg.resolvedUrl() == null;
         if (uses_default) if (self.antfly_provider) |provider| {
             const callback = provider.transcribe_audio_with_context orelse return error.UnsupportedInferenceFeature;
-            const effective = transcribing.withRequestDefaults(cfg, request);
+            var effective = transcribing.withRequestDefaults(cfg, request);
+            const source = if (audio) |clip| try transcribing.inlineAudioSourceAlloc(a, clip.data, clip.mime_type, cfg.max_download_bytes) else null;
+            defer if (source) |uri| a.free(uri);
+            if (source) |uri| effective.url = uri;
             return callback(provider.ptr, a, cfg.model orelse return error.ModelRequired, effective, self.context);
         };
         if (cfg.provider == .antfly and cfg.resolvedUrl() == null) if (self.inference_api_url) |url| {
@@ -380,7 +407,8 @@ pub const Executor = struct {
         if (key) |value| cfg.bearer_token = try secrets.resolveReferenceOwned(a, self.secret_store, value);
         cfg.api_key = null;
         return transcribing.transcribeWithConfig(a, try self.providerHttp(), cfg, request, .{
-            .resolved_audio = audio,
+            .resolved_audio = if (audio) |clip| clip.data else null,
+            .resolved_audio_content_type = if (audio) |clip| clip.mime_type else null,
             .credential_manager = if (self.provider_runtime) |runtime| &runtime.google_credentials else null,
             .timeout_ms = try self.context.remainingTimeoutMs(),
             .cancellation = if (self.context.cancellation) |v| httpx.CancellationToken.fromCallback(v.ptr, v.is_cancelled_fn) else null,
@@ -415,7 +443,7 @@ pub const Executor = struct {
             var options = request.audio_options orelse @import("inference_api").AudioReadOptions{};
             options.language = options.language orelse defaults.language;
             options.timestamps = options.timestamps orelse defaults.timestamps;
-            options.diarization = options.diarization orelse defaults.diarization;
+            options.diarization = options.diarization orelse transcribing.readDiarization(defaults.diarization);
             if ((asr.provider == .vertex or asr.provider == .apple) and options.language == null) options.language = "en-US";
             request.audio_options = options;
             try transcribing.validateReadOptions(asr, options);
@@ -698,6 +726,28 @@ fn chatCompletionsModel(a: std.mem.Allocator, provider: generating.Provider, mod
     return std.fmt.allocPrint(a, "google/{s}", .{model});
 }
 
+pub fn chatImageDataUri(a: std.mem.Allocator, mime: []const u8, data: []const u8) ![]const u8 {
+    if (data_uri.hasScheme(data)) {
+        const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+        if (!data_uri.mediaTypesCompatible(mime, parsed.media_type)) return error.InvalidInferenceMedia;
+        return data;
+    }
+    return data_uri.withEncodedPayload(a, mime, .base64, data) catch |err| switch (err) {
+        error.InvalidDataUri => error.InvalidInferenceMedia,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+const Base64Media = struct { mime: []const u8, data: []const u8 };
+
+fn mediaBase64(mime: []const u8, data: []const u8) !Base64Media {
+    if (!data_uri.hasScheme(data)) return .{ .mime = mime, .data = data };
+    const parsed = data_uri.parseRequired(data) catch return error.InvalidInferenceMedia;
+    if (parsed.encoding != .base64 or !data_uri.mediaTypesCompatible(mime, parsed.media_type))
+        return error.InvalidInferenceMedia;
+    return .{ .mime = parsed.media_type, .data = parsed.payload };
+}
+
 fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
     if (messages != .array) return error.InvalidInferenceRequest;
     var result: Json = .{ .array = .init(a) };
@@ -727,15 +777,16 @@ fn openAiMessages(a: std.mem.Allocator, messages: Json) !Json {
                     const data = original.object.get("data") orelse return error.InvalidInferenceRequest;
                     if (mime != .string or data != .string) return error.InvalidInferenceRequest;
                     part = .{ .object = .empty };
-                    if (std.mem.startsWith(u8, mime.string, "image/")) {
+                    const essence = data_uri.mediaTypeEssence(mime.string) catch return error.InvalidInferenceMedia;
+                    if (std.ascii.startsWithIgnoreCase(essence, "image/")) {
                         var image: Json = .{ .object = .empty };
-                        try image.object.put(a, "url", .{ .string = try std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime.string, data.string }) });
+                        try image.object.put(a, "url", .{ .string = try chatImageDataUri(a, mime.string, data.string) });
                         try part.object.put(a, "type", .{ .string = "image_url" });
                         try part.object.put(a, "image_url", image);
                     } else {
-                        const format: []const u8 = if (std.mem.eql(u8, mime.string, "audio/wav")) "wav" else if (std.mem.eql(u8, mime.string, "audio/mpeg") or std.mem.eql(u8, mime.string, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
+                        const format: []const u8 = if (std.ascii.eqlIgnoreCase(essence, "audio/wav")) "wav" else if (std.ascii.eqlIgnoreCase(essence, "audio/mpeg") or std.ascii.eqlIgnoreCase(essence, "audio/mp3")) "mp3" else return error.UnsupportedInferenceFeature;
                         var audio: Json = .{ .object = .empty };
-                        try audio.object.put(a, "data", data);
+                        try audio.object.put(a, "data", .{ .string = (try mediaBase64(mime.string, data.string)).data });
                         try audio.object.put(a, "format", .{ .string = format });
                         try part.object.put(a, "type", .{ .string = "input_audio" });
                         try part.object.put(a, "input_audio", audio);
@@ -790,7 +841,7 @@ pub fn chatRequirements(request: Json) !gateway.Requirements {
                 if (std.mem.eql(u8, kind.string, "media")) {
                     const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                     if (mime != .string) return error.InvalidInferenceRequest;
-                    if (std.mem.startsWith(u8, mime.string, "image/")) requirements.images = true else if (std.mem.startsWith(u8, mime.string, "audio/")) requirements.audio = true else if (std.mem.startsWith(u8, mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
+                    if (std.ascii.startsWithIgnoreCase(mime.string, "image/")) requirements.images = true else if (std.ascii.startsWithIgnoreCase(mime.string, "audio/")) requirements.audio = true else if (std.ascii.startsWithIgnoreCase(mime.string, "video/")) requirements.video = true else return error.UnsupportedInferenceFeature;
                 } else if (std.mem.eql(u8, kind.string, "image_url")) requirements.images = true else if (std.mem.eql(u8, kind.string, "input_audio")) requirements.audio = true else if (!std.mem.eql(u8, kind.string, "text")) return error.UnsupportedInferenceFeature;
             }
         };
@@ -830,7 +881,16 @@ pub fn chatMessages(a: std.mem.Allocator, request: Json) ![]generating.ChatMessa
                         const mime = part.object.get("mime_type") orelse return error.InvalidInferenceRequest;
                         const data = part.object.get("data") orelse return error.InvalidInferenceRequest;
                         if (mime != .string or data != .string) return error.InvalidInferenceRequest;
-                        out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        if (data_uri.hasScheme(data.string)) {
+                            const parsed = data_uri.parseRequired(data.string) catch return error.InvalidInferenceMedia;
+                            if (!data_uri.mediaTypesCompatible(mime.string, parsed.media_type)) return error.InvalidInferenceMedia;
+                            out.* = .{ .media = .{
+                                .mime_type = parsed.media_type,
+                                .data = if (parsed.encoding == .base64) parsed.payload else data.string,
+                            } };
+                        } else {
+                            out.* = .{ .media = .{ .mime_type = mime.string, .data = data.string } };
+                        }
                     } else return error.UnsupportedInferenceFeature;
                 }
                 message.content = .{ .parts = typed };
@@ -902,10 +962,11 @@ pub fn embeddingParts(a: std.mem.Allocator, input: Json) ![]@import("antfly_temp
             const mime = value.object.get("mime_type") orelse return error.InvalidInferenceRequest;
             const encoded = value.object.get("data") orelse return error.InvalidInferenceRequest;
             if (mime != .string or encoded != .string) return error.InvalidInferenceRequest;
-            const size = std.base64.standard.Decoder.calcSizeForSlice(encoded.string) catch return error.InvalidInferenceRequest;
+            const media = try mediaBase64(mime.string, encoded.string);
+            const size = std.base64.standard.Decoder.calcSizeForSlice(media.data) catch return error.InvalidInferenceRequest;
             const bytes = try a.alloc(u8, size);
-            std.base64.standard.Decoder.decode(bytes, encoded.string) catch return error.InvalidInferenceRequest;
-            part.* = .{ .binary = .{ .mime_type = mime.string, .data = bytes } };
+            std.base64.standard.Decoder.decode(bytes, media.data) catch return error.InvalidInferenceRequest;
+            part.* = .{ .binary = .{ .mime_type = media.mime, .data = bytes } };
         } else return error.UnsupportedInferenceFeature;
     }
     return parts;
@@ -1063,7 +1124,7 @@ test "provider registry gateway hosted ASR delegates document sources and defaul
     defer asr.deinit();
     try asr.registerConfig("speech", .{ .provider = .openai, .model = "whisper-1", .base_url = server.baseUrl(), .api_key = "fixture", .language_code = "fr", .timestamps = true });
     const executor = Executor{ .view = .{ .providers = &providers, .transcribers = &asr }, .http = &http, .context = .{ .io = io, .deadline_ns = null }, .inference_api_url = server.baseUrl() };
-    try std.testing.expectError(error.UnsupportedAudioReadCapability, executor.read(a, "transcribers/speech", .{ .audio = "ZmFrZQ==", .audio_options = .{ .diarization = true } }));
+    try std.testing.expectError(error.UnsupportedAudioReadCapability, executor.read(a, "transcribers/speech", .{ .audio = "ZmFrZQ==", .audio_options = .{ .diarization = .{} } }));
     var failure: ?anyerror = null;
     var group = std.Io.Group.init;
     defer group.cancel(io);
@@ -1149,7 +1210,7 @@ test "provider registry gateway reading plans preserve namespaces defaults and d
         if (std.mem.startsWith(u8, case.id, "transcribers/")) try std.testing.expectEqualStrings("fr", options.get("language").?.string);
     }
     const invalid = try std.json.parseFromSliceLeaky(Json, a,
-        \\{"audio":"AAAA","audio_options":{"diarization":true}}
+        \\{"audio":"AAAA","audio_options":{"diarization":{}}}
     , .{});
     try std.testing.expectError(error.UnsupportedAudioReadCapability, planReading(a, view, try view.resolve(.read, "transcribers/hosted", &.{}), invalid));
 }

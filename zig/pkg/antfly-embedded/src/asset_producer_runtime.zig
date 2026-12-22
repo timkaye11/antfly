@@ -24,6 +24,7 @@ const managed_embedder = @import("inference/managed_embedder.zig");
 const common_secrets = @import("common/secrets.zig");
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const readers = @import("antfly_readers");
+const inference_config = @import("common/config.zig");
 const reader_config = @import("antfly_reader_config");
 const transcribing = @import("antfly_transcribing");
 const extracting = @import("antfly_extracting");
@@ -148,6 +149,109 @@ fn mergeReaderExecution(report: *inference_work.ExecutionReport, chunk: readers.
         return error.InvalidReadExecutionReport;
     if (chunk.fallback_items > 0)
         report.fallback_reason = chunk.fallback_reason orelse "reader_fallback";
+}
+
+test "reader split windows share the original response budget" {
+    const FakeReader = struct {
+        var tail_attempts: usize = 0;
+
+        fn read(_: *Runtime, alloc: Allocator, _: readers.Config, request: readers.Request) !readers.BatchResult {
+            if (request.images.len > 1) return error.ReaderRequestTooLarge;
+            const expected: usize = if (std.mem.eql(u8, request.images[0], "first")) 10 else 4;
+            try std.testing.expectEqual(@as(?usize, expected), request.max_response_bytes);
+            if (expected == 4) {
+                tail_attempts += 1;
+                if (tail_attempts == 1) return error.InferenceCapabilitiesStale;
+            }
+            const items = try alloc.alloc(readers.Result, 1);
+            errdefer alloc.free(items);
+            items[0] = .{ .text = try alloc.dupe(u8, "text") };
+            return .{ .items = items, .execution = .{ .requested_items = 1, .serial_items = 1 }, .response_body_bytes = 6 };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var client = httpx.Client.initWithConfig(alloc, std.testing.io, .{});
+    defer client.deinit();
+    var runtime = Runtime.init(alloc, &client);
+    defer runtime.deinit();
+    FakeReader.tail_attempts = 0;
+    try std.testing.expectError(error.ResponseTooLarge, runtime.readImageWindows(alloc, .{ .provider = .antfly, .url = "https://reader.example" }, readers.Request{
+        .images = &.{ "first", "second" },
+        .max_response_bytes = 10,
+    }, FakeReader.read));
+    try std.testing.expectEqual(@as(usize, 2), FakeReader.tail_attempts);
+}
+
+test "reader split windows share rounded geometry envelopes" {
+    const geometry: remote_capabilities.DiscoveryMediaGeometry = .{
+        .batch = .{ .encoded = 1031, .framed = 1000, .pixels = 251 },
+        .first = .{ .encoded = 1000, .framed = 980, .pixels = 240 },
+    };
+    const rounded = geometry.roundedUp();
+    try std.testing.expectEqual(@as(usize, 1152), rounded.batch.encoded);
+    try std.testing.expectEqual(@as(usize, 1024), rounded.batch.framed);
+    try std.testing.expectEqual(@as(u64, 256), rounded.batch.pixels);
+    try std.testing.expect(rounded.first.encoded <= rounded.batch.encoded);
+    try std.testing.expectEqual(rounded, rounded.roundedUp());
+}
+
+test "reader split windows share lower bound checks for mixed media" {
+    const lease: remote_capabilities.CapabilityLease = .{ .capabilities = .{
+        .task = .read,
+        .input_modalities = .{ .image = true },
+        .input_granularity = .page,
+        .output = .read_result,
+        .batch = .{ .max_decoded_pixels = 100 },
+    } };
+    const inline_lower_bound: remote_capabilities.DiscoveryMediaGeometry = .{
+        .batch = .{ .pixels = 140 },
+        .first = .{ .pixels = 140 },
+    };
+    try std.testing.expectError(error.InferenceDiscoveryTooManyItems, Runtime.validateReaderPlacementGeometry(lease, inline_lower_bound, 2, false));
+}
+
+test "reader split windows share bounded inline placement decoding" {
+    const png_uri = test_png_data_uri ++ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" ++ "invalid-tail!";
+    var complete = true;
+    var mime: Runtime.ReaderMimeShape = .{};
+    const geom = try Runtime.readerMediaGeometry(readers.Request{ .images = &.{png_uri} }, &complete, &mime);
+    try std.testing.expect(complete);
+    try std.testing.expectEqual(@as(u64, 6), geom.batch.pixels);
+    try std.testing.expectEqual(@as(usize, png_uri.len), geom.batch.encoded);
+    try std.testing.expectEqual(@as(u8, 1), mime.batch);
+}
+test "reader split windows share WebP canvas geometry from an incomplete RIFF" {
+    const header = "RIFF\x00\x00\x02\x00WEBPVP8X\x0a\x00\x00\x00\x00\x00\x00\x00\x0f\x00\x00\x1f\x00\x00";
+    const uri_prefix = "data:image/webp;base64,";
+    var uri: [uri_prefix.len + std.base64.standard.Encoder.calcSize(header.len)]u8 = undefined;
+    @memcpy(uri[0..uri_prefix.len], uri_prefix);
+    _ = std.base64.standard.Encoder.encode(uri[uri_prefix.len..], header);
+    var complete = true;
+    var mime: Runtime.ReaderMimeShape = .{};
+    const geometry = try Runtime.readerMediaGeometry(readers.Request{ .images = &.{&uri} }, &complete, &mime);
+    try std.testing.expect(complete);
+    try std.testing.expectEqual(@as(u64, 16 * 32), geometry.batch.pixels);
+    try std.testing.expectEqual(@as(u8, 16), mime.batch);
+}
+
+test "reader split windows share conservative discovery for TIFF in mixed image requests" {
+    var complete = true;
+    var mime: Runtime.ReaderMimeShape = .{};
+    _ = try Runtime.readerMediaGeometry(readers.Request{ .images = &.{ test_png_data_uri, "data:image/tiff;base64,SUkqAA==" } }, &complete, &mime);
+    try std.testing.expect(!mime.known);
+    try std.testing.expect(!complete);
+}
+
+test "reader split windows share the proxy JPEG metadata scan boundary" {
+    const frame = "\xff\xc0\x00\x08\x08\x00\x0d\x00\x0b\x01";
+    try std.testing.expect(Runtime.readerGeometryVerifiable("\xff\xd8" ++ frame));
+    const alloc = std.testing.allocator;
+    const jpeg = try alloc.alloc(u8, (64 << 10) + frame.len + 2);
+    defer alloc.free(jpeg);
+    @memset(jpeg, 0);
+    @memcpy(jpeg[0..6], "\xff\xd8\xff\xe1\xff\xfe");
+    @memcpy(jpeg[(64 << 10) + 2 ..], frame);
+    try std.testing.expect(!Runtime.readerGeometryVerifiable(jpeg));
 }
 
 test "reader execution report preserves mixed native and fallback completion" {
@@ -471,44 +575,28 @@ const ModelExecutionIdentity = struct {
     }
 };
 
-fn immutableAntflyModel(model: ?[]const u8) bool {
-    const raw = model orelse return false;
-    const name = if (std.mem.startsWith(u8, raw, "hf:")) raw[3..] else raw;
-    const separator = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
-    const revision = name[separator + 1 ..];
-    if (revision.len != 40 and revision.len != 64) return false;
-    for (revision) |c| if (!std.ascii.isHex(c)) return false;
-    // Only registry references enforce the revision at model selection. A
-    // mutable directory or friendly alias named "model@<sha>" is not a pin.
-    const reference = name[0..separator];
-    const slash = std.mem.indexOfScalar(u8, reference, '/') orelse return false;
-    const owner = reference[0..slash];
-    const rest = reference[slash + 1 ..];
-    const model_end = std.mem.indexOfScalar(u8, rest, ':') orelse rest.len;
-    for ([_][]const u8{ owner, rest[0..model_end] }) |component| {
-        if (component.len == 0 or std.mem.eql(u8, component, ".") or std.mem.eql(u8, component, "..")) return false;
-        for (component) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.') return false;
-    }
-    if (model_end < rest.len) {
-        const variant = rest[model_end + 1 ..];
-        if (variant.len == 0) return false;
-        for (variant) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_' and c != '.' and c != ':') return false;
-    }
-    return true;
-}
+const immutableAntflyModel = asset_producer.immutableAntflyModel;
 
 pub const Runtime = struct {
     alloc: Allocator,
     http: *httpx.Client,
     capability_cache: remote_capabilities.Cache,
+    // Borrowed-client runtimes also retain OAuth caches outside invocation buffers.
+    google_credentials: transcribing.CredentialManager,
+    borrowed_google_credentials: ?*transcribing.CredentialManager = null,
     execution: execution_context.Context = .{},
     request_progress: ?execution_context.ProgressSink = null,
+    retry_after_ms: ?*?u64 = null,
     model_execution_identity: ?*ModelExecutionIdentity = null,
     owned_provider_runtime: ?*managed_embedder.ProviderRuntime = null,
     owned_default_endpoint: ?[]u8 = null,
     owned_source_table: ?[]u8 = null,
     limits: *provider_limits.Registry = &provider_limits.process_registry,
     provider_runtime: ?*managed_embedder.ProviderRuntime = null,
+    inference_connections: ?*const inference_config.Config.ConnectionsConfig = null,
+    attribution_principal: ?[]const u8 = null,
+    attribution_metadata_json: []const u8 = "",
+    enable_index_attribution: bool = false,
     document_checkpoints: ?readers.document_rpc.Factory = null,
     antfly_provider: ?managed_embedder.AntflyProvider = null,
     inference_api_url: ?[]const u8 = null,
@@ -533,6 +621,10 @@ pub const Runtime = struct {
     pub const Options = struct {
         limits: *provider_limits.Registry = &provider_limits.process_registry,
         provider_runtime: ?*managed_embedder.ProviderRuntime = null,
+        inference_connections: ?*const inference_config.Config.ConnectionsConfig = null,
+        attribution_principal: ?[]const u8 = null,
+        attribution_metadata_json: []const u8 = "",
+        enable_index_attribution: bool = false,
         antfly_provider: ?managed_embedder.AntflyProvider = null,
         /// Process-isolated Antfly inference endpoint. When no local provider
         /// is installed, Antfly asset configs without their own URL inherit
@@ -558,8 +650,10 @@ pub const Runtime = struct {
             .alloc = alloc,
             .http = http,
             .capability_cache = remote_capabilities.Cache.init(alloc, http.io),
+            .google_credentials = transcribing.CredentialManager.init(alloc, http.io),
             .execution = .{
                 .default_endpoint = options.inference_api_url,
+                .equivalent_route = if (http.config.request_origin == null) http.config.equivalent_route else null,
                 .capability_cache = options.remote_capability_cache,
                 .http_client = http,
                 .io = http.io,
@@ -567,6 +661,10 @@ pub const Runtime = struct {
             },
             .limits = if (options.provider_runtime) |shared| shared.limits else options.limits,
             .provider_runtime = options.provider_runtime,
+            .inference_connections = options.inference_connections,
+            .attribution_principal = options.attribution_principal,
+            .attribution_metadata_json = options.attribution_metadata_json,
+            .enable_index_attribution = options.enable_index_attribution,
             .antfly_provider = options.antfly_provider,
             .inference_api_url = options.inference_api_url,
             .inference_api_key = options.inference_api_key,
@@ -628,6 +726,7 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Runtime) void {
         self.capability_cache.deinit();
+        self.google_credentials.deinit();
         if (self.owned_default_endpoint) |endpoint| self.alloc.free(endpoint);
         if (self.owned_source_table) |source_table| self.alloc.free(source_table);
         if (self.owned_inference_api_key) |key| self.alloc.free(key);
@@ -645,6 +744,11 @@ pub const Runtime = struct {
             self.provider_runtime = null;
         }
         self.* = undefined;
+    }
+
+    fn googleCredentialManager(self: *Runtime) *transcribing.CredentialManager {
+        return self.borrowed_google_credentials orelse
+            (if (self.provider_runtime) |provider| &provider.google_credentials else &self.google_credentials);
     }
 
     fn capabilityCache(self: *Runtime) *remote_capabilities.Cache {
@@ -727,7 +831,7 @@ pub const Runtime = struct {
     }
 
     fn routedReaderConfig(self: *const Runtime, cfg: readers.Config) readers.Config {
-        if (cfg.provider != .antfly) return cfg;
+        if (cfg.provider != .antfly or (if (cfg.model) |model| std.mem.startsWith(u8, model, "connections/") else false)) return cfg;
         var routed = cfg;
         routed.url = self.execution.resolveAntflyEndpoint(cfg.resolvedUrl(), self.linkedReaderAvailable());
         routed.api_url = null;
@@ -735,7 +839,7 @@ pub const Runtime = struct {
     }
 
     fn routedTranscriberConfig(self: *const Runtime, cfg: transcribing.Config) transcribing.Config {
-        if (cfg.provider != .antfly) return cfg;
+        if (cfg.provider != .antfly or (if (cfg.model) |model| std.mem.startsWith(u8, model, "connections/") else false)) return cfg;
         var routed = cfg;
         routed.url = self.execution.resolveAntflyEndpoint(cfg.resolvedUrl(), self.linkedTranscriberAvailable());
         routed.api_url = null;
@@ -744,10 +848,11 @@ pub const Runtime = struct {
 
     fn routeGeneratorConfig(self: *const Runtime, alloc: Allocator, cfg: *generating_runtime.GeneratorConfig) !void {
         if (cfg.provider != .antfly) return;
-        if (cfg.url.len == 0) {
-            if (self.linkedGeneratorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(cfg.url) orelse return;
+        if (!std.mem.eql(u8, cfg.url, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // Inherited or named explicitly, the effective URL decides: only the
         // default endpoint gets the default credential. The generation backend
@@ -756,6 +861,94 @@ pub const Runtime = struct {
         if (cfg.api_key == null) if (self.defaultInferenceCredentialReference(cfg.url)) |reference| {
             cfg.api_key = try alloc.dupe(u8, reference);
         };
+    }
+
+    const ExtractorConnectionContext = struct {
+        arena: Allocator,
+        connection: ?ResolvedInferenceConnection = null,
+    };
+
+    const ExtractorTransport = struct {
+        http: *httpx.Client,
+        cache: *remote_capabilities.Cache,
+    };
+
+    const ScopedExtractorTransport = struct {
+        client: ?httpx.Client,
+        cache: remote_capabilities.Cache,
+
+        fn init(runtime: *Runtime, arena: Allocator, connection: ?ResolvedInferenceConnection, url: []const u8) !ScopedExtractorTransport {
+            return .{
+                .client = try runtime.inferenceConnectionHttp(arena, connection, url, .extract),
+                .cache = remote_capabilities.Cache.init(std.heap.smp_allocator, runtime.http.io),
+            };
+        }
+
+        fn deinit(self: *ScopedExtractorTransport) void {
+            self.cache.deinit();
+            if (self.client) |*http| http.deinit();
+        }
+
+        fn view(self: *ScopedExtractorTransport, runtime: *Runtime) ExtractorTransport {
+            return if (self.client) |*http|
+                .{ .http = http, .cache = &self.cache }
+            else
+                .{ .http = runtime.http, .cache = runtime.capabilityCache() };
+        }
+    };
+
+    fn parseExtractorConfig(self: *const Runtime, alloc: Allocator, raw: []const u8, context: ?*ExtractorConnectionContext, route_legacy: bool) !extracting.Config {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var value = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{});
+        if (value != .object) return error.InvalidExtractionConfig;
+        const requested_model = value.object.get("model") orelse .null;
+        const reference = if (requested_model == .string)
+            try inference_config.InferenceModelReference.parse(requested_model.string)
+        else
+            null;
+        if (reference) |ref| {
+            const connections = self.inference_connections orelse return error.ConnectionNotFound;
+            const connection = try inference_config.resolveInferenceConnection(connections, ref.connection, "models.extract");
+            const provider = value.object.get("provider") orelse return error.InvalidExtractionConfig;
+            if (provider != .string or !std.mem.eql(u8, provider.string, connection.provider)) return error.ModelTaskMismatch;
+            const kind = std.meta.stringToEnum(extracting.Provider, connection.provider) orelse return error.UnsupportedInferenceFeature;
+            if (kind != .antfly and kind != .cloudflare and kind != .pioneer) return error.UnsupportedInferenceFeature;
+            for ([_][]const u8{ "url", "api_url", "api_key", "bearer_token", "account_id", "gateway_id" }) |field| {
+                if (value.object.contains(field)) return error.InvalidExtractionConfig;
+            }
+            const url = connection.url orelse switch (kind) {
+                .cloudflare => try extracting.cloudflare.endpoint(scratch, connection.account_id orelse return error.InvalidExtractionConfig, ref.model),
+                .pioneer => extracting.pioneer.default_url,
+                .antfly => return error.ConnectionURLMissing,
+                else => unreachable,
+            };
+            try value.object.put(scratch, "model", .{ .string = ref.model });
+            try value.object.put(scratch, "url", .{ .string = url });
+            if (connection.account_id) |account| try value.object.put(scratch, "account_id", .{ .string = account });
+            if (connection.gateway_id) |gateway| try value.object.put(scratch, "gateway_id", .{ .string = gateway });
+            var cfg = try extracting.parseConfigFromValue(alloc, value);
+            errdefer cfg.deinit(alloc);
+            if (context) |out| {
+                if (connection.api_key) |credential| {
+                    cfg.api_key = try common_secrets.resolveReferenceOwned(alloc, self.secret_store, credential);
+                } else switch (kind) {
+                    .cloudflare => return error.CloudflareCredentialMissing,
+                    .pioneer => return error.PioneerCredentialMissing,
+                    else => {},
+                }
+                out.connection = .{
+                    .reference = .{ .connection = try out.arena.dupe(u8, ref.connection), .model = cfg.model },
+                    .config = connection,
+                };
+            }
+            return cfg;
+        }
+        var cfg = try extracting.parseConfigFromValue(alloc, value);
+        errdefer cfg.deinit(alloc);
+        if (route_legacy) try self.routeExtractorConfig(alloc, &cfg);
+        return cfg;
     }
 
     fn routeExtractorConfig(self: *const Runtime, alloc: Allocator, cfg: *extracting.Config) !void {
@@ -771,10 +964,12 @@ pub const Runtime = struct {
             return;
         }
         if (cfg.provider != .antfly) return;
-        if (cfg.resolvedUrl() == null) {
-            if (self.linkedExtractorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const original = cfg.resolvedUrl();
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(original) orelse return;
+        if (original == null or !std.mem.eql(u8, original.?, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // `extracting` sends `api_key` verbatim, so resolve the default
         // reference for this request-scoped config only, and only when the
@@ -790,6 +985,7 @@ pub const Runtime = struct {
             // so this borrowed interface cannot advertise the foreground
             // liveness contract.
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -815,6 +1011,7 @@ pub const Runtime = struct {
         return .{
             .ptr = self,
             .vtable = &.{
+                .verifies_generation_completion = true,
                 .produce = produce,
                 .produce_with_context = produceWithContext,
                 .produce_batch = produceBatch,
@@ -973,6 +1170,7 @@ pub const Runtime = struct {
         if (requests.len == 0) return .{ .attachment_transport = .borrowed_binary, .fixed_bytes = 0 };
         if (!requestsShareRoute(requests)) return error.InferenceInvocationMemoryUnavailable;
         if (try @import("privacy/document.zig").isManaged(alloc, requests[0].config_json)) return self.privacyInvocationMemory(alloc, requests);
+        const document_checkpoints = self.document_checkpoints != null and try requestsUseDocumentCheckpoints(alloc, requests);
 
         var nonmedia_bytes: usize = 0;
         for (requests) |request| {
@@ -1044,7 +1242,12 @@ pub const Runtime = struct {
                     .ignore_unknown_fields = true,
                 });
                 defer parsed.deinit();
-                const cfg = self.routedReaderConfig(parsed.value);
+                var resolved = if (parsed.value.model != null and (try inference_config.InferenceModelReference.parse(parsed.value.model.?)) != null)
+                    try self.resolveReaderConfig(alloc, parsed.value)
+                else
+                    ResolvedReaderConfig{ .config = self.routedReaderConfig(parsed.value) };
+                defer resolved.deinit(alloc);
+                const cfg = resolved.config;
                 try cfg.validate();
                 remote = !isLocalReaderProvider(cfg.provider, cfg.resolvedUrl());
                 if (cfg.provider == .apple) {
@@ -1064,16 +1267,23 @@ pub const Runtime = struct {
                         return error.InferenceInvocationMemoryUnavailable;
                     break :blk if (binary) .borrowed_binary else .data_uri;
                 }
-                if (self.document_checkpoints != null) break :blk .borrowed_binary;
-                break :blk remoteAttachmentTransport(try self.readerCapabilities(alloc, cfg), .data_uri);
+                if (document_checkpoints) break :blk .borrowed_binary;
+                break :blk .data_uri;
             },
             .generator => blk: {
                 var parsed = try parseGeneratorProducerConfig(alloc, requests[0].config_json);
                 defer parsed.deinit(alloc);
                 try self.routeGeneratorConfig(alloc, &parsed.generator);
-                if (parsed.output_schema != null) {
-                    var engine = self.constrainedRuntime();
-                    const caps = try engine.capabilities(alloc, &parsed.generator);
+                if (parsed.output_schema != null and (parsed.generator.provider != .antfly or parsed.generator.url.len == 0)) {
+                    var scratch = std.heap.ArenaAllocator.init(alloc);
+                    defer scratch.deinit();
+                    const a = scratch.allocator();
+                    var generator = parsed.generator;
+                    const connection = try self.resolveGeneratorConnection(a, &generator, .generate);
+                    var scoped_http = try self.inferenceConnectionHttp(a, connection, generator.url, .generate);
+                    defer if (scoped_http) |*client| client.deinit();
+                    var engine = self.constrainedRuntimeWithHttp(if (scoped_http) |*client| client else null);
+                    const caps = try engine.capabilities(a, &generator);
                     _ = try caps.select(parsed.output, null);
                 }
                 remote = parsed.generator.provider != .apple and (parsed.generator.url.len > 0 or parsed.generator.provider != .antfly);
@@ -1092,45 +1302,51 @@ pub const Runtime = struct {
                         return error.InferenceInvocationMemoryUnavailable;
                     break :blk .data_uri;
                 }
-                // Use the same model/task/auth-scoped capability cache as
-                // execution. A remote node owns its model memory; this host
-                // owns only the selected transport and bounded response.
-                if (!self.canGenerateBatchWithConfig(parsed, requests)) break :blk .data_uri;
-                const caps = try self.generatorCapabilities(alloc, parsed.generator);
-                break :blk remoteAttachmentTransport(caps, if (caps == null) .data_uri else .base64_payload);
+                // Shaped placement can choose a different attachment transport.
+                break :blk .data_uri;
             },
             .extractor => blk: {
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) {
                     var parsed = try generated_extractor.parse(alloc, requests[0].config_json);
                     defer parsed.deinit();
-                    try self.routeGeneratorConfig(alloc, &parsed.value.generator);
-                    var engine = self.constrainedRuntime();
-                    const caps = try engine.capabilities(alloc, &parsed.value.generator);
+                    var generator = parsed.value.generator;
+                    var header_arena = std.heap.ArenaAllocator.init(alloc);
+                    defer header_arena.deinit();
+                    const connection = try self.resolveGeneratorConnection(header_arena.allocator(), &generator, .extract);
+                    try self.routeGeneratorConfig(header_arena.allocator(), &generator);
+                    var scoped_http = try self.inferenceConnectionHttp(header_arena.allocator(), connection, generator.url, .extract);
+                    defer if (scoped_http) |*client| client.deinit();
+                    var engine = self.constrainedRuntimeWithHttp(if (scoped_http) |*client| client else null);
+                    const caps = try engine.capabilities(alloc, &generator);
                     _ = try caps.select(parsed.value.output, parsed.value.probabilities);
-                    remote = parsed.value.generator.provider != .antfly or parsed.value.generator.url.len > 0;
+                    remote = generator.provider != .antfly or generator.url.len > 0;
                     if (!remote) allocator_owner = try localInvocationAllocatorOwner(self.antfly_provider orelse return error.InferenceInvocationMemoryUnavailable);
                     break :blk .borrowed_binary;
                 }
-                var parsed = try extracting.parseConfigFromSlice(alloc, requests[0].config_json);
+                var parsed = try self.parseExtractorConfig(alloc, requests[0].config_json, null, true);
                 defer parsed.deinit(alloc);
-                try self.routeExtractorConfig(alloc, &parsed);
                 remote = !isLocalExtractionProvider(parsed.provider, parsed.resolvedUrl());
                 if (!remote) {
                     const local = self.antfly_provider orelse return error.InferenceInvocationMemoryUnavailable;
                     allocator_owner = try localInvocationAllocatorOwner(local);
-                    if (local.extract == null and local.extract_with_context == null and !(self.document_checkpoints != null and local.document_json != null))
+                    if (local.extract == null and local.extract_with_context == null and !(document_checkpoints and local.document_json != null))
                         return error.InferenceInvocationMemoryUnavailable;
                 }
-                if (self.document_checkpoints != null) break :blk .borrowed_binary;
-                break :blk if (remote) remoteAttachmentTransport(try self.extractorCapabilities(alloc, parsed), extractorAttachmentTransport(parsed)) else extractorAttachmentTransport(parsed);
+                if (document_checkpoints) break :blk .borrowed_binary;
+                if (!remote) break :blk extractorAttachmentTransport(parsed);
+                // A later window can select a base64-only replica. Reserve
+                // the larger representation before any extraction dispatch.
+                break :blk .base64_payload;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
                 defer parsed.deinit();
-                const cfg = self.routedTranscriberConfig(parsed.value);
+                var resolved = if (parsed.value.model != null and (try inference_config.InferenceModelReference.parse(parsed.value.model.?)) != null)
+                    try self.resolveTranscriberConfig(alloc, parsed.value)
+                else
+                    ResolvedTranscriberConfig{ .config = self.routedTranscriberConfig(parsed.value) };
+                defer resolved.deinit(alloc);
+                const cfg = resolved.config;
                 try cfg.validate();
                 remote = cfg.provider != .apple and !isLocalTranscriberProvider(cfg.provider, cfg.resolvedUrl());
                 if (cfg.provider == .apple) {
@@ -1138,6 +1354,8 @@ pub const Runtime = struct {
                     // The adapter owns its bounded downloaded recording; Swift
                     // borrows it while AVAudioFile streams decoded samples.
                     native_workspace_bytes = transcribing.apple_native.workspace_bytes + transcribing.effectiveMaxDownloadBytes(cfg.max_download_bytes);
+                    if (requests[0].media.len == 0 and !inference_work.hasDataUriScheme(requests[0].source_text))
+                        native_workspace_bytes = @max(native_workspace_bytes, try transcribing.audioDownloadMemoryPeakBytes(cfg.max_download_bytes));
                     break :blk .borrowed_binary;
                 }
                 if (!remote) {
@@ -1151,10 +1369,24 @@ pub const Runtime = struct {
                     if (inference_work.hasDataUriScheme(request.source_text) != inline_source)
                         return error.InferenceInvocationMemoryUnavailable;
                 }
-                break :blk if (inline_source)
-                    .data_uri
-                else
-                    .borrowed_binary;
+                const has_media = requests[0].media.len != 0;
+                for (requests[1..]) |request| if ((request.media.len != 0) != has_media)
+                    return error.InferenceInvocationMemoryUnavailable;
+                if (!remote) break :blk if (has_media or inline_source) .data_uri else .borrowed_binary;
+                const selected_transport: inference_work.AttachmentTransport = switch (cfg.provider) {
+                    .antfly => remoteAttachmentTransport(try self.transcriberCapabilities(alloc, cfg), .base64_payload),
+                    .openai => .segmented_framed_binary,
+                    .cloudflare, .vertex => .base64_payload,
+                    .apple => unreachable,
+                };
+                if (!has_media and !inline_source) {
+                    const source_peak = try selected_transport.peakResidentSize(transcribing.effectiveMaxDownloadBytes(cfg.max_download_bytes), 0);
+                    const download_peak = try transcribing.audioDownloadMemoryPeakBytes(cfg.max_download_bytes);
+                    // Connection state is quota-bounded; its body collection
+                    // finishes before provider encoding starts.
+                    caller_workspace_bytes = try std.math.mul(usize, @max(source_peak, download_peak), requests.len);
+                }
+                break :blk selected_transport;
             },
         };
 
@@ -1167,7 +1399,7 @@ pub const Runtime = struct {
         // A duplex snapshot reply can be a full raw source, independently of
         // the URI-sized request or text-sized final result. Bound that transport
         // workspace explicitly rather than charging it as model output.
-        if (remote and self.document_checkpoints != null) fixed = std.math.add(usize, fixed, 128 * 1024 * 1024) catch return error.InferenceEncodedBytesExceeded;
+        if (remote and document_checkpoints) fixed = std.math.add(usize, fixed, 128 * 1024 * 1024) catch return error.InferenceEncodedBytesExceeded;
         fixed = std.math.add(usize, fixed, caller_workspace_bytes) catch return error.InferenceEncodedBytesExceeded;
         const configured_results = try self.configuredResultLimit(requests[0].producer_type, requests.len);
         const results = if (remote)
@@ -1323,6 +1555,7 @@ pub const Runtime = struct {
                 // Vision cancellation is cooperative; retain the background invocation
                 // until native work returns instead of promising a hard deadline.
                 if (cfg.provider == .apple) break :blk false;
+                if (cfg.model) |model| if ((try inference_config.InferenceModelReference.parse(model)) != null) break :blk true;
                 const local = self.antfly_provider orelse break :blk true;
                 if (!isLocalReaderProvider(cfg.provider, cfg.resolvedUrl())) break :blk true;
                 break :blk if (request.media.len > 0)
@@ -1332,22 +1565,19 @@ pub const Runtime = struct {
                     local.read_images_with_context != null;
             },
             .transcriber => blk: {
-                var parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-                    .allocate = .alloc_always,
-                    .ignore_unknown_fields = true,
-                });
+                var parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
                 defer parsed.deinit();
                 const cfg = self.routedTranscriberConfig(parsed.value);
                 if (cfg.provider == .apple) break :blk false;
+                if (cfg.model) |model| if ((try inference_config.InferenceModelReference.parse(model)) != null) break :blk true;
                 const local = self.antfly_provider orelse break :blk true;
                 if (!isLocalTranscriberProvider(cfg.provider, cfg.resolvedUrl())) break :blk true;
                 break :blk local.transcribe_audio_with_context != null;
             },
             .extractor => blk: {
                 if (try generated_extractor.isGenerated(alloc, request.config_json)) break :blk true;
-                var parsed = try extracting.parseConfigFromSlice(alloc, request.config_json);
+                var parsed = try self.parseExtractorConfig(alloc, request.config_json, null, true);
                 defer parsed.deinit(alloc);
-                try self.routeExtractorConfig(alloc, &parsed);
                 const local = self.antfly_provider orelse break :blk true;
                 if (!isLocalExtractionProvider(parsed.provider, parsed.resolvedUrl())) break :blk true;
                 break :blk local.extract_with_context != null;
@@ -1386,6 +1616,7 @@ pub const Runtime = struct {
         // A copied Runtime must never operate on its copied cache mutex. Bind
         // every scoped call to the original synchronized cache explicitly.
         scoped.execution.capability_cache = self.capabilityCache();
+        scoped.borrowed_google_credentials = self.googleCredentialManager();
         scoped.execution.io = context.io orelse self.execution.io;
         scoped.execution.deadline_ns = if (context.deadline_ns) |invocation_deadline|
             if (self.execution.deadline_ns) |configured_deadline| @min(invocation_deadline, configured_deadline) else invocation_deadline
@@ -1403,6 +1634,7 @@ pub const Runtime = struct {
             if (self.execution.max_response_bytes) |configured| @min(requested, configured) else requested
         else
             self.execution.max_response_bytes;
+        scoped.retry_after_ms = context.retry_after_ms;
         scoped.request_progress = context.progress orelse self.request_progress;
         scoped.document_checkpoints = context.document_checkpoints orelse self.document_checkpoints;
         return scoped;
@@ -1486,10 +1718,13 @@ pub const Runtime = struct {
     }
 
     fn batchModeWithContext(ptr: *anyopaque, alloc: Allocator, requests: []const asset_producer.Request, context: asset_producer.InvocationContext) !inference_work.BatchMode {
-        if (context.document_checkpoints != null) return .none;
         var cancellation: RuntimeInvocationCancellation = undefined;
         var scoped = invocationRuntime(ptr, context, &cancellation);
         try scoped.execution.check(platform.time.monotonicNs());
+        if (scoped.document_checkpoints != null and try requestsUseDocumentCheckpoints(alloc, requests)) {
+            try scoped.execution.check(platform.time.monotonicNs());
+            return .none;
+        }
         const mode = try batchMode(&scoped, alloc, requests);
         try scoped.execution.check(platform.time.monotonicNs());
         return mode;
@@ -1530,6 +1765,11 @@ pub const Runtime = struct {
                 defer cfg.deinit();
                 break :blk try self.readerCapabilities(alloc, cfg.value);
             },
+            .transcriber => blk: {
+                var cfg = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
+                defer cfg.deinit();
+                break :blk try self.transcriberCapabilities(alloc, cfg.value);
+            },
             .decision => blk: {
                 const raw = requests[0].config_json;
                 if (std.mem.indexOf(u8, raw, "decision_revision_probe") != null or std.mem.indexOfScalar(u8, raw, '\\') != null) {
@@ -1542,25 +1782,50 @@ pub const Runtime = struct {
                 defer parsed.deinit();
                 if (parsed.value.decider.decision_method != .generated) break :blk null;
                 try self.routeGeneratorConfig(alloc, &parsed.value.decider.generator.?);
-                break :blk try self.constrainedProducerCapabilities(alloc, &parsed.value.decider.generator.?, parsed.value.decider.output, parsed.value.decider.probabilities, parsed.value.decider.batch, .generate);
+                break :blk try self.constrainedProducerCapabilities(alloc, &parsed.value.decider.generator.?, parsed.value.decider.output, parsed.value.decider.probabilities, parsed.value.decider.batch, .generate, null);
             },
             .generator => blk: {
                 var parsed = try parseGeneratorProducerConfig(alloc, requests[0].config_json);
                 defer parsed.deinit(alloc);
                 try self.routeGeneratorConfig(alloc, &parsed.generator);
-                if (parsed.output_schema != null) break :blk try self.constrainedProducerCapabilities(alloc, &parsed.generator, parsed.output, null, parsed.batch, .generate);
-                break :blk try self.generatorCapabilities(alloc, parsed.generator);
+                if (parsed.output_schema != null) {
+                    var arena = std.heap.ArenaAllocator.init(alloc);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    var generator = parsed.generator;
+                    const connection = try self.resolveGeneratorConnection(a, &generator, .generate);
+                    var scoped_http = try self.inferenceConnectionHttp(a, connection, generator.url, .generate);
+                    defer if (scoped_http) |*client| client.deinit();
+                    break :blk try self.constrainedProducerCapabilities(a, &generator, parsed.output, null, parsed.batch, .generate, if (scoped_http) |*client| client else null);
+                }
+                break :blk try self.generatorCapabilities(alloc, parsed.generator, requests);
             },
             .extractor => blk: {
+                // The route now includes splitting and optionally a second
+                // model. The extractor's native limits do not describe it.
+                if (try hasUnits(alloc, requests[0].config_json)) break :blk null;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) {
                     var parsed = try generated_extractor.parse(alloc, requests[0].config_json);
                     defer parsed.deinit();
-                    try self.routeGeneratorConfig(alloc, &parsed.value.generator);
-                    break :blk try self.constrainedProducerCapabilities(alloc, &parsed.value.generator, parsed.value.output, parsed.value.probabilities, parsed.value.batch, .extract);
+                    var arena = std.heap.ArenaAllocator.init(alloc);
+                    defer arena.deinit();
+                    const a = arena.allocator();
+                    var generator = parsed.value.generator;
+                    const connection = try self.resolveGeneratorConnection(a, &generator, .extract);
+                    try self.routeGeneratorConfig(a, &generator);
+                    var scoped_http = try self.inferenceConnectionHttp(a, connection, generator.url, .extract);
+                    defer if (scoped_http) |*client| client.deinit();
+                    break :blk try self.constrainedProducerCapabilities(a, &generator, parsed.value.output, parsed.value.probabilities, parsed.value.batch, .extract, if (scoped_http) |*client| client else null);
                 }
-                var cfg = try extracting.parseConfigFromSlice(alloc, requests[0].config_json);
+                var connection_arena = std.heap.ArenaAllocator.init(alloc);
+                defer connection_arena.deinit();
+                var context: ExtractorConnectionContext = .{ .arena = connection_arena.allocator() };
+                var cfg = try self.parseExtractorConfig(alloc, requests[0].config_json, &context, true);
                 defer cfg.deinit(alloc);
-                break :blk try self.extractorCapabilities(alloc, cfg);
+                var scoped = try ScopedExtractorTransport.init(self, context.arena, context.connection, cfg.url);
+                defer scoped.deinit();
+                const transport = scoped.view(self);
+                break :blk try self.extractorCapabilitiesForRequests(alloc, &cfg, requests, transport);
             },
             else => null,
         };
@@ -1628,7 +1893,7 @@ pub const Runtime = struct {
                 if (parsed.generator.url.len == 0) break :blk .serial_compatibility;
                 const capabilities = (try capabilitiesForRequests(ptr, alloc, requests)) orelse
                     break :blk .serial_compatibility;
-                break :blk capabilities.batch.mode;
+                break :blk if (capabilities.batch.mode == .none) .serial_compatibility else capabilities.batch.mode;
             },
             // Transcription has one input per provider call. The compatibility
             // batch preserves result order with bounded concurrency: 8 calls
@@ -1636,10 +1901,9 @@ pub const Runtime = struct {
             // model, whose runs serialise on its execution gate.
             .transcriber => .serial_compatibility,
             .extractor => blk: {
+                if (try hasUnits(alloc, first.config_json)) break :blk .serial_compatibility;
                 if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) break :blk .native;
-                if (!try self.canExtractBatch(alloc, requests)) break :blk .none;
-                const capabilities = (try capabilitiesForRequests(ptr, alloc, requests)) orelse break :blk .none;
-                break :blk capabilities.batch.mode;
+                break :blk try self.extractorBatchMode(alloc, requests);
             },
         };
     }
@@ -1668,6 +1932,7 @@ pub const Runtime = struct {
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
+        if (parsed.value.model) |model| if ((try inference_config.InferenceModelReference.parse(model)) != null) return false;
         const cfg = self.routedReaderConfig(parsed.value);
         try cfg.validate();
         // Physical locality is checked before the descriptor. A distributed
@@ -1735,8 +2000,12 @@ pub const Runtime = struct {
     const ResolvedReaderConfig = struct {
         config: readers.Config,
         credential: ?[]u8 = null,
+        connection: ?ResolvedInferenceConnection = null,
+        endpoint: ?[]const u8 = null,
+        owned_endpoint: ?[]const u8 = null,
         fn deinit(self: *ResolvedReaderConfig, alloc: Allocator) void {
             if (self.credential) |value| alloc.free(value);
+            if (self.owned_endpoint) |value| alloc.free(value);
         }
     };
 
@@ -1744,6 +2013,44 @@ pub const Runtime = struct {
     // Keep references in catalogs; resolve only for this invocation so rotation
     // takes effect without persisting a credential value in the producer config.
     fn resolveReaderConfig(self: *Runtime, alloc: Allocator, raw: readers.Config) !ResolvedReaderConfig {
+        if (raw.model) |model| if (try inference_config.InferenceModelReference.parse(model)) |reference| {
+            const connections = self.inference_connections orelse return error.ConnectionNotFound;
+            const connection = try inference_config.resolveInferenceConnection(connections, reference.connection, "models.read");
+            if (!std.mem.eql(u8, connection.provider, @tagName(raw.provider))) return error.ModelTaskMismatch;
+            if (raw.provider == .apple) return error.UnsupportedReadProvider;
+            if (raw.base_url != null or raw.url != null or raw.api_url != null or raw.api_key != null or
+                raw.bearer_token != null or raw.account_id != null or raw.gateway_id != null or raw.project_id != null or
+                raw.location != null or raw.credentials_path != null or raw.capability_token != null or raw.capability_revision != null)
+                return error.InvalidReaderConfig;
+
+            const owned_endpoint = if (connection.url == null and raw.provider == .cloudflare)
+                try extracting.cloudflare.endpoint(alloc, connection.account_id orelse return error.InvalidReaderConfig, reference.model)
+            else
+                null;
+            errdefer if (owned_endpoint) |url| alloc.free(url);
+            const endpoint = connection.url orelse owned_endpoint orelse readers.defaultRemoteBaseUrl(raw.provider) orelse return error.ConnectionURLMissing;
+            if (connection.api_key == null) {
+                if (raw.provider == .cloudflare) return error.CloudflareCredentialMissing;
+                if (raw.provider == .openai and !std.mem.eql(u8, std.mem.trimEnd(u8, endpoint, "/"), readers.defaultRemoteBaseUrl(.openai).?))
+                    return error.MissingReaderCredentials;
+            }
+
+            var cfg = raw;
+            cfg.model = reference.model;
+            cfg.account_id = connection.account_id;
+            cfg.gateway_id = connection.gateway_id;
+            cfg.project_id = connection.project_id;
+            cfg.location = connection.location;
+            cfg.credentials_path = connection.credentials_path;
+            if (cfg.provider == .antfly) cfg.url = endpoint else cfg.base_url = endpoint;
+            try cfg.validate();
+            const credential = if (connection.api_key) |key|
+                try common_secrets.resolveReferenceOwned(alloc, self.secret_store, key)
+            else
+                null;
+            cfg.api_key = credential;
+            return .{ .config = cfg, .credential = credential, .endpoint = endpoint, .owned_endpoint = owned_endpoint, .connection = .{ .reference = reference, .config = connection } };
+        };
         var cfg = self.routedReaderConfig(raw);
         if (cfg.provider != .antfly or isLocalReaderProvider(cfg.provider, cfg.resolvedUrl()))
             return .{ .config = cfg };
@@ -1757,6 +2064,72 @@ pub const Runtime = struct {
         return .{ .config = cfg, .credential = credential };
     }
 
+    const ResolvedTranscriberConfig = struct {
+        config: transcribing.Config,
+        credential: ?[]u8 = null,
+        connection: ?ResolvedInferenceConnection = null,
+        endpoint: ?[]u8 = null,
+        fn deinit(self: *ResolvedTranscriberConfig, alloc: Allocator) void {
+            if (self.credential) |value| alloc.free(value);
+            if (self.endpoint) |value| alloc.free(value);
+        }
+    };
+
+    // Durable recipes retain references. Resolve once per invocation before
+    // discovery and execution, without lending a node credential to other URLs.
+    fn resolveTranscriberConfig(self: *Runtime, alloc: Allocator, raw: transcribing.Config) !ResolvedTranscriberConfig {
+        if (raw.model) |model| if (try inference_config.InferenceModelReference.parse(model)) |reference| {
+            const connections = self.inference_connections orelse return error.ConnectionNotFound;
+            const connection = try inference_config.resolveInferenceConnection(connections, reference.connection, "models.transcribe");
+            if (!std.mem.eql(u8, connection.provider, @tagName(raw.provider))) return error.ModelTaskMismatch;
+            if (raw.provider == .apple) return error.UnsupportedTranscriberProvider;
+            if (raw.base_url != null or raw.url != null or raw.api_url != null or raw.api_key != null or
+                raw.bearer_token != null or raw.account_id != null or raw.gateway_id != null or raw.project_id != null or
+                raw.location != null or raw.credentials_path != null or raw.capability_token != null or raw.capability_revision != null)
+                return error.InvalidTranscribingConfig;
+
+            var cfg = raw;
+            cfg.model = reference.model;
+            cfg.base_url = connection.url;
+            cfg.account_id = connection.account_id;
+            cfg.gateway_id = connection.gateway_id;
+            cfg.project_id = connection.project_id;
+            cfg.location = connection.location;
+            cfg.credentials_path = connection.credentials_path;
+            if (cfg.provider == .antfly) {
+                cfg.url = connection.url orelse return error.ConnectionURLMissing;
+                cfg.base_url = null;
+            }
+            if (connection.api_key == null and cfg.provider == .cloudflare) return error.CloudflareCredentialMissing;
+            try cfg.validate();
+            const endpoint = (try cfg.effectiveEndpointAlloc(alloc)) orelse return error.ConnectionURLMissing;
+            errdefer alloc.free(endpoint);
+            if (cfg.provider == .openai and connection.api_key == null and
+                !std.mem.eql(u8, endpoint, "https://api.openai.com/v1"))
+                return error.MissingTranscriberCredentials;
+            const credential = if (connection.api_key) |key|
+                try common_secrets.resolveReferenceOwned(alloc, self.secret_store, key)
+            else
+                null;
+            cfg.api_key = credential;
+            return .{ .config = cfg, .credential = credential, .endpoint = endpoint, .connection = .{ .reference = reference, .config = connection } };
+        };
+        var cfg = self.routedTranscriberConfig(raw);
+        if (isLocalTranscriberProvider(cfg.provider, cfg.resolvedUrl())) return .{ .config = cfg };
+        const reference = cfg.bearer_token orelse cfg.api_key orelse
+            (if (cfg.provider == .antfly) self.defaultInferenceCredentialReference(cfg.resolvedUrl()) else null);
+        var secret = if (cfg.provider == .cloudflare)
+            try common_secrets.SecretValue.initConfigOrEnv(alloc, reference, "CLOUDFLARE_API_TOKEN")
+        else
+            (try common_secrets.SecretValue.initConfig(alloc, reference)) orelse return .{ .config = cfg };
+        defer secret.deinit(alloc);
+        const credential = try secret.resolveOwned(alloc, self.secret_store);
+        if (cfg.provider == .cloudflare and credential == null) return error.CloudflareCredentialMissing;
+        cfg.api_key = credential;
+        cfg.bearer_token = null;
+        return .{ .config = cfg, .credential = credential };
+    }
+
     fn readerCapabilities(
         self: *Runtime,
         alloc: Allocator,
@@ -1764,6 +2137,15 @@ pub const Runtime = struct {
     ) !?inference_work.InferenceCapabilities {
         var resolved_reader = try self.resolveReaderConfig(alloc, raw_cfg);
         defer resolved_reader.deinit(alloc);
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved_reader.connection, resolved_reader.endpoint orelse "", .read);
+        defer if (scoped) |*client| client.deinit();
+        const http = if (scoped) |*client| client else self.http;
+        // Keep private capability leases and refreshes within this transport's lifetime.
+        var scoped_cache = remote_capabilities.Cache.init(std.heap.smp_allocator, http.io);
+        defer scoped_cache.deinit();
+        const capability_cache = if (scoped != null) &scoped_cache else self.capabilityCache();
         const cfg = resolved_reader.config;
         try cfg.validate();
         if (cfg.provider == .apple) return try readers.apple.capabilities();
@@ -1781,8 +2163,8 @@ pub const Runtime = struct {
             }
             header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
             const headers = header_storage[0..header_count];
-            return self.capabilityCache().getOrDiscoverWithContext(
-                self.http,
+            return capability_cache.getOrDiscoverWithContext(
+                http,
                 endpoint,
                 cfg.model orelse "",
                 .read,
@@ -1798,6 +2180,45 @@ pub const Runtime = struct {
         try capabilities.validate();
         if (capabilities.task != .read) return error.InvalidInferenceCapabilities;
         return capabilities;
+    }
+
+    fn transcriberCapabilities(self: *Runtime, alloc: Allocator, raw_cfg: transcribing.Config) !?inference_work.InferenceCapabilities {
+        var resolved = try self.resolveTranscriberConfig(alloc, raw_cfg);
+        defer resolved.deinit(alloc);
+        const cfg = resolved.config;
+        try cfg.validate();
+        if (cfg.provider != .antfly) return null;
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved.connection, resolved.endpoint orelse "", .transcribe);
+        defer if (scoped) |*client| client.deinit();
+        const http = if (scoped) |*client| client else self.http;
+        // Keep private capability leases and refreshes within this transport's lifetime.
+        var scoped_cache = remote_capabilities.Cache.init(std.heap.smp_allocator, http.io);
+        defer scoped_cache.deinit();
+        const capability_cache = if (scoped != null) &scoped_cache else self.capabilityCache();
+        const model = try requiredAntflyTranscriberModel(cfg);
+        if (isLocalTranscriberProvider(cfg.provider, cfg.resolvedUrl())) {
+            const local = self.antfly_provider orelse return null;
+            const capabilities = (try self.linkedModelCapabilities(alloc, local, model, .transcribe)) orelse return null;
+            try capabilities.validate();
+            if (capabilities.task != .transcribe) return error.InvalidInferenceCapabilities;
+            return capabilities;
+        }
+        var auth: ?[]u8 = null;
+        defer if (auth) |value| alloc.free(value);
+        var storage: [2][2][]const u8 = undefined;
+        var count: usize = 0;
+        if (cfg.bearer_token orelse cfg.api_key) |token| {
+            auth = try std.fmt.allocPrint(alloc, "Bearer {s}", .{token});
+            storage[count] = .{ "Authorization", auth.? };
+            count += 1;
+        }
+        count = try self.execution.routing.appendHeaders(&storage, count);
+        return capability_cache.getOrDiscoverWithContext(http, cfg.resolvedUrl().?, model, .transcribe, storage[0..count], self.execution.waitContext()) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
     }
 
     fn canGenerateBatch(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !bool {
@@ -1840,7 +2261,7 @@ pub const Runtime = struct {
             parsed.tool_output == .content;
     }
 
-    fn generatorCapabilities(self: *Runtime, alloc: Allocator, cfg: generating_runtime.GeneratorConfig) !?inference_work.InferenceCapabilities {
+    fn generatorCapabilities(self: *Runtime, alloc: Allocator, cfg: generating_runtime.GeneratorConfig, requests: []const asset_producer.Request) !?inference_work.InferenceCapabilities {
         if (cfg.provider != .antfly) return null;
         if (cfg.url.len == 0) {
             const local = self.antfly_provider orelse return null;
@@ -1863,35 +2284,83 @@ pub const Runtime = struct {
             header_count += 1;
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
-        return self.capabilityCache().getOrDiscoverWithContext(
-            self.http,
-            cfg.url,
-            cfg.model,
-            .generate_batch,
-            header_storage[0..header_count],
-            self.execution.waitContext(),
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        };
+        var shape = try homogeneousDiscoveryShape(alloc, requests);
+        shape.output_tokens = discoveryOutputTokens(cfg.max_tokens);
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        while (true) {
+            const headers = try placement.withShape(header_storage[0..header_count], shape);
+            return self.capabilityCache().getOrDiscoverWithContext(
+                self.http,
+                cfg.url,
+                cfg.model,
+                .generate_batch,
+                headers,
+                self.execution.waitContext(),
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InferenceDiscoveryTooManyItems => if (shape.items > 1) {
+                    shape.items /= 2;
+                    continue;
+                } else null,
+                else => null,
+            };
+        }
     }
 
-    fn canExtractBatch(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !bool {
-        if (!requestsShareRoute(requests)) return false;
-        if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) return true;
-        const capabilities = (try capabilitiesForRequests(self, alloc, requests)) orelse return false;
-        if (capabilities.task != .extract or capabilities.result_cardinality != .one_per_item or
-            capabilities.batch.mode == .none) return false;
-        var cfg = extracting.parseConfigFromSlice(alloc, requests[0].config_json) catch return false;
+    fn extractorBatchMode(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !inference_work.BatchMode {
+        if (!requestsShareRoute(requests)) return .none;
+        if (try privacyRequestsEmpty(alloc, requests)) return .none;
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var context: ExtractorConnectionContext = .{ .arena = connection_arena.allocator() };
+        var cfg = try self.parseExtractorConfig(alloc, requests[0].config_json, &context, true);
         defer cfg.deinit(alloc);
-        self.routeExtractorConfig(alloc, &cfg) catch return false;
-        validateExtractorBatchPlan(
-            alloc,
-            capabilities,
-            extractorAttachmentTransport(cfg),
-            requests,
-        ) catch return false;
-        return true;
+        var scoped = try ScopedExtractorTransport.init(self, context.arena, context.connection, cfg.url);
+        defer scoped.deinit();
+        const transport = scoped.view(self);
+        if (cfg.provider == .antfly and cfg.resolvedUrl() != null) {
+            var mode: inference_work.BatchMode = .serial_compatibility;
+            var start: usize = 0;
+            while (start < requests.len) {
+                const run = try homogeneousDiscoveryShape(alloc, requests[start..]);
+                var window = run;
+                const caps = (try self.bindExtractorWindow(alloc, &cfg, &window, transport)) orelse return .none;
+                if (caps.batch.mode != .none) {
+                    validateExtractorBatchPlan(alloc, caps, extractorAttachmentTransport(cfg), requests[start .. start + run.items]) catch |err| {
+                        if (err == error.OutOfMemory) return err;
+                        return .none;
+                    };
+                    if (caps.batch.mode == .native) mode = .native;
+                }
+                start += run.items;
+            }
+            return mode;
+        }
+        const caps = (try self.extractorCapabilitiesForRequests(alloc, &cfg, requests, transport)) orelse return .none;
+        validateExtractorBatchPlan(alloc, caps, extractorAttachmentTransport(cfg), requests) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return .none;
+        };
+        return caps.batch.mode;
+    }
+
+    fn extractorCapabilitiesForRequests(self: *Runtime, alloc: Allocator, cfg: *extracting.Config, requests: []const asset_producer.Request, transport: ExtractorTransport) !?inference_work.InferenceCapabilities {
+        if (cfg.provider != .antfly or cfg.resolvedUrl() == null)
+            return self.extractorCapabilities(alloc, cfg.*);
+        var shape = try homogeneousDiscoveryShape(alloc, requests);
+        // Report the backend contract. The sampled window is an invocation
+        // shape, and can be a singleton prototype used to size later batches.
+        return self.bindExtractorWindow(alloc, cfg, &shape, transport);
+    }
+
+    fn bindExtractorWindow(self: *Runtime, alloc: Allocator, cfg: *extracting.Config, shape: *remote_capabilities.DiscoveryShape, transport: ExtractorTransport) !?inference_work.InferenceCapabilities {
+        while (true) {
+            return self.bindExtractorCapabilityLease(alloc, cfg, shape.*, transport) catch |err| {
+                if (err != error.InferenceDiscoveryTooManyItems or shape.items <= 1) return err;
+                shape.items /= 2;
+                continue;
+            };
+        }
     }
 
     fn extractorCapabilities(
@@ -1944,7 +2413,7 @@ pub const Runtime = struct {
         };
     }
 
-    fn bindExtractorCapabilityLease(self: *Runtime, alloc: Allocator, cfg: *extracting.Config) !?inference_work.InferenceCapabilities {
+    fn bindExtractorCapabilityLease(self: *Runtime, alloc: Allocator, cfg: *extracting.Config, shape: remote_capabilities.DiscoveryShape, transport: ExtractorTransport) !?inference_work.InferenceCapabilities {
         if (cfg.provider != .antfly or cfg.resolvedUrl() == null) return null;
         var auth_value: ?[]u8 = null;
         defer if (auth_value) |value| alloc.free(value);
@@ -1956,9 +2425,10 @@ pub const Runtime = struct {
             header_count += 1;
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
-        const headers = header_storage[0..header_count];
-        const lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
-            self.http,
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const headers = try placement.withShape(header_storage[0..header_count], shape);
+        const lease = try transport.cache.getOrDiscoverLeaseWithContext(
+            transport.http,
             cfg.resolvedUrl().?,
             cfg.model,
             .extract,
@@ -1970,7 +2440,7 @@ pub const Runtime = struct {
         return lease.capabilities;
     }
 
-    fn invalidateExtractorCapabilityLease(self: *Runtime, alloc: Allocator, cfg: extracting.Config) !void {
+    fn invalidateExtractorCapabilityLease(self: *Runtime, alloc: Allocator, cfg: extracting.Config, shape: remote_capabilities.DiscoveryShape, transport: ExtractorTransport) !void {
         if (cfg.provider != .antfly or cfg.resolvedUrl() == null) return;
         var auth_value: ?[]u8 = null;
         defer if (auth_value) |value| alloc.free(value);
@@ -1982,8 +2452,9 @@ pub const Runtime = struct {
             header_count += 1;
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
-        const headers = header_storage[0..header_count];
-        try self.capabilityCache().invalidate(cfg.resolvedUrl().?, cfg.model, .extract, headers);
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const headers = try placement.withShape(header_storage[0..header_count], shape);
+        try transport.cache.invalidateLease(cfg.resolvedUrl().?, cfg.model, .extract, headers, try remote_capabilities.LeaseIdentity.init(cfg.capability_token, cfg.capability_revision));
     }
 
     fn validateDecisionInput(alloc: Allocator, request: asset_producer.Request) !void {
@@ -2047,6 +2518,10 @@ pub const Runtime = struct {
             .antfly_provider = self.antfly_provider,
             .antfly_url = self.inference_api_url,
             .source_table = self.execution.routing.source_table,
+            .inference_connections = self.inference_connections,
+            .attribution_principal = self.attribution_principal,
+            .attribution_metadata_json = self.attribution_metadata_json,
+            .enable_index_attribution = self.enable_index_attribution,
         };
         defer execution.deinit();
         var report = inference_work.ExecutionReport{ .requested_items = requests.len, .serial_items = requests.len };
@@ -2096,6 +2571,10 @@ pub const Runtime = struct {
             .antfly_provider = self.antfly_provider,
             .antfly_url = self.inference_api_url,
             .source_table = self.execution.routing.source_table,
+            .inference_connections = self.inference_connections,
+            .attribution_principal = self.attribution_principal,
+            .attribution_metadata_json = self.attribution_metadata_json,
+            .enable_index_attribution = self.enable_index_attribution,
         };
         defer execution.deinit();
         const results = try execution.provider().evaluateBatch(arena.allocator(), &.{.{ .decider = "materialized", .questions = parsed.value.questions, .input = .{ .text = request.source_text } }});
@@ -2606,18 +3085,27 @@ pub const Runtime = struct {
     }
 
     fn tryExtractBatchReported(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
-        if (requests.len > 0 and try generated_extractor.isGenerated(alloc, requests[0].config_json)) return self.extractGenerated(alloc, requests);
+        if (requests.len == 0 or !requestsShareRoute(requests)) return error.BatchIncompatible;
+        if (try hasUnits(alloc, requests[0].config_json)) return error.BatchIncompatible;
+        if (try generated_extractor.isGenerated(alloc, requests[0].config_json)) return self.extractGenerated(alloc, requests);
         for (requests) |request| {
             if (request.producer_type != .extractor) return error.BatchIncompatible;
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return error.BatchIncompatible;
         }
 
-        const capabilities = (try capabilitiesForRequests(self, alloc, requests)) orelse return error.BatchIncompatible;
-        var cfg = try extracting.parseConfigFromSlice(alloc, requests[0].config_json);
+        var transport_arena = std.heap.ArenaAllocator.init(alloc);
+        defer transport_arena.deinit();
+        var connection_context: ExtractorConnectionContext = .{ .arena = transport_arena.allocator() };
+        var cfg = try self.parseExtractorConfig(alloc, requests[0].config_json, &connection_context, true);
         defer cfg.deinit(alloc);
-        try self.routeExtractorConfig(alloc, &cfg);
-        const attachment_transport: inference_work.AttachmentTransport = if (isLocalExtractionProvider(cfg.provider, cfg.resolvedUrl())) .borrowed_binary else if (capabilities.framed_attachments) .segmented_framed_binary else .base64_payload;
-        try validateExtractorBatchCompatibility(alloc, capabilities, attachment_transport, requests);
+        var scoped = try ScopedExtractorTransport.init(self, connection_context.arena, connection_context.connection, cfg.url);
+        defer scoped.deinit();
+        const transport = scoped.view(self);
+        const remote = cfg.provider == .antfly and cfg.resolvedUrl() != null;
+        const local_capabilities = if (remote) null else (try self.extractorCapabilities(alloc, cfg)) orelse return error.BatchIncompatible;
+        if (local_capabilities) |caps| try validateExtractorBatchCompatibility(alloc, caps, extractorAttachmentTransport(cfg), requests);
+        var item_limit = if (local_capabilities) |caps| caps.batch.max_items else requests.len;
+        var previous_shape: ?remote_capabilities.DiscoveryShape = null;
         const outputs = try alloc.alloc([]u8, requests.len);
         var outputs_owned = true;
         errdefer if (outputs_owned) {
@@ -2625,40 +3113,57 @@ pub const Runtime = struct {
             alloc.free(outputs);
         };
         for (outputs) |*output| output.* = &.{};
-        var windows: usize = 0;
+        var execution: inference_work.ExecutionReport = .{ .requested_items = requests.len };
         var start: usize = 0;
         while (start < requests.len) {
-            const end = try extractorBatchEnd(alloc, capabilities, attachment_transport, requests, start);
-            try validateExtractorInvocation(alloc, capabilities, attachment_transport, requests[start..end]);
-            const chunk_outputs = try self.tryExtractBatchChunk(alloc, requests[start..end]);
+            var active: inference_work.InferenceCapabilities = undefined;
+            const first_shape = if (remote) try producerItemDiscovery(alloc, requests[start]) else ProducerItemDiscovery{ .shape = .{ .items = 1 } };
+            if (remote and (previous_shape == null or !sameDiscoveryModalities(previous_shape.?, first_shape.shape))) item_limit = requests.len;
+            previous_shape = first_shape.shape;
+            var end = @min(start +| item_limit, requests.len);
+            if (end <= start) return error.InvalidInferenceCapabilities;
+            var shape = if (remote) try extendDiscoveryShape(alloc, first_shape, requests[start + 1 .. end]) else remote_capabilities.DiscoveryShape{ .items = end - start };
+            end = start + shape.items;
+            while (true) {
+                if (remote) {
+                    shape.items = end - start;
+                    active = (try self.bindExtractorWindow(alloc, &cfg, &shape, transport)) orelse return error.InvalidInferenceCapabilities;
+                    if (shape.items < end - start) item_limit = @min(item_limit, shape.items);
+                    end = start + shape.items;
+                    item_limit = @min(item_limit, active.batch.max_items);
+                } else active = local_capabilities.?;
+                if (!remote and active.batch.mode == .none) return error.BatchIncompatible;
+                const attachment_transport = extractorAttachmentTransport(cfg);
+                const fitting = try extractorBatchEnd(alloc, active, attachment_transport, requests[0..end], start);
+                if (fitting <= start) return error.InvalidInferenceCapabilities;
+                if (fitting < end and remote) {
+                    end = fitting;
+                    continue;
+                }
+                end = fitting;
+                if (remote and active.batch.mode != .none)
+                    try validateExtractorBatchCompatibility(alloc, active, attachment_transport, requests[start..end]);
+                try validateExtractorInvocation(alloc, active, attachment_transport, requests[start..end]);
+                break;
+            }
+            const chunk_outputs = try self.tryExtractBatchChunk(alloc, requests[start..end], cfg, shape, transport);
             defer alloc.free(chunk_outputs);
             if (chunk_outputs.len != end - start) {
                 for (chunk_outputs) |output| if (output.len > 0) alloc.free(output);
                 return error.InvalidProducedBatchCardinality;
             }
             for (chunk_outputs, 0..) |output, i| outputs[start + i] = output;
-            windows += 1;
+            if (active.batch.mode == .native) {
+                execution.native_batches += 1;
+                execution.native_items += end - start;
+            } else execution.serial_items += end - start;
             start = end;
         }
-        const execution = switch (capabilities.batch.mode) {
-            .native => inference_work.ExecutionReport{
-                .requested_items = requests.len,
-                .native_batches = windows,
-                .native_items = requests.len,
-            },
-            .serial_compatibility => inference_work.ExecutionReport.serial(requests.len),
-            .none => return error.BatchIncompatible,
-        };
         outputs_owned = false;
         return try asset_producer.producedBatchFromOutputs(alloc, requests, outputs, execution);
     }
 
-    fn tryExtractBatchChunk(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) ![][]u8 {
-        var cfg = try extracting.parseConfigFromSlice(alloc, requests[0].config_json);
-        defer cfg.deinit(alloc);
-        try self.routeExtractorConfig(alloc, &cfg);
-        _ = try self.bindExtractorCapabilityLease(alloc, &cfg);
-
+    fn tryExtractBatchChunk(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request, cfg: extracting.Config, discovery_shape: remote_capabilities.DiscoveryShape, transport: ExtractorTransport) ![][]u8 {
         const inputs = try alloc.alloc(extracting.Input, requests.len);
         var inputs_filled: usize = 0;
         defer {
@@ -2740,7 +3245,7 @@ pub const Runtime = struct {
                 )
             else
                 return error.BatchIncompatible;
-        } else extracting.extractWithConfigAndOptions(alloc, self.http, cfg, extract_request, .{
+        } else extracting.extractWithConfigAndOptions(alloc, transport.http, cfg, extract_request, .{
             .source_table = self.execution.routing.source_table,
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(
@@ -2749,7 +3254,7 @@ pub const Runtime = struct {
             ),
         }) catch |err| {
             if (err == error.InferenceCapabilitiesStale)
-                try self.invalidateExtractorCapabilityLease(alloc, cfg);
+                try self.invalidateExtractorCapabilityLease(alloc, cfg, discovery_shape, transport);
             if (err == error.InvalidExtractionResponse) return error.InvalidExtractorResponse;
             return err;
         };
@@ -2817,10 +3322,7 @@ pub const Runtime = struct {
             );
         }
 
-        var capabilities = (try capabilitiesForRequests(self, alloc, requests)) orelse
-            return error.BatchIncompatible;
-        if (capabilities.task != .generate or capabilities.result_cardinality != .one_per_item)
-            return error.InvalidInferenceCapabilities;
+        var capabilities: ?inference_work.InferenceCapabilities = null;
         const batch_url = try antflyGenerateBatchUrlAlloc(alloc, cfg.url);
         defer alloc.free(batch_url);
         var secret = try common_secrets.SecretValue.initConfigOrEnv(
@@ -2842,25 +3344,6 @@ pub const Runtime = struct {
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
         const auth_headers = header_storage[0..header_count];
-        var capability_lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
-            self.http,
-            cfg.url,
-            cfg.model,
-            .generate_batch,
-            auth_headers,
-            self.execution.waitContext(),
-        );
-        capabilities = capability_lease.capabilities orelse return error.InvalidInferenceCapabilities;
-        try self.recordLeaseExecution(capability_lease);
-        if (capability_lease.routing_token) |*value| {
-            header_storage[header_count] = .{ remote_capabilities.capability_token_header, value.slice() };
-            header_count += 1;
-        }
-        if (capability_lease.descriptor_revision) |*value| {
-            header_storage[header_count] = .{ remote_capabilities.capability_revision_header, value.slice() };
-            header_count += 1;
-        }
-        const headers = header_storage[0..header_count];
         var quota = try generating_runtime.acquireGenerationQuota(alloc, cfg, .{
             .limits = self.limits,
         });
@@ -2880,13 +3363,67 @@ pub const Runtime = struct {
         var serial_items: usize = 0;
         var rejected_items: usize = 0;
         var fallback_items: usize = 0;
+        var discovery_item_limit: usize = std.math.maxInt(usize);
+        var previous_shape: ?remote_capabilities.DiscoveryShape = null;
         var start: usize = 0;
         while (start < requests.len) {
             try self.execution.check(platform.time.monotonicNs());
+            const first_shape = try producerItemDiscovery(alloc, requests[start]);
+            if (previous_shape == null or !sameDiscoveryModalities(previous_shape.?, first_shape.shape)) {
+                capabilities = null;
+                discovery_item_limit = std.math.maxInt(usize);
+            }
+            previous_shape = first_shape.shape;
+            var end = @min(start +| @min(if (capabilities) |caps| caps.batch.max_items else requests.len, discovery_item_limit), requests.len);
+            if (end <= start) return error.InvalidInferenceCapabilities;
+            var shape = try extendDiscoveryShape(alloc, first_shape, requests[start + 1 .. end]);
+            shape.output_tokens = discoveryOutputTokens(cfg.max_tokens);
+            end = start + shape.items;
+            var placement: remote_capabilities.DiscoveryHeaders = .{};
+            var discovery_headers: []const [2][]const u8 = undefined;
+            var capability_lease: remote_capabilities.CapabilityLease = undefined;
+            // A different contract may shrink the next window. Rediscover the
+            // smaller invocation before using the lease; never widen a window
+            // that was already scoped by the planner or a prior contract.
+            while (true) {
+                shape.items = end - start;
+                discovery_headers = try placement.withShape(auth_headers, shape);
+                capability_lease = self.capabilityCache().getOrDiscoverLeaseWithContext(
+                    self.http,
+                    cfg.url,
+                    cfg.model,
+                    .generate_batch,
+                    discovery_headers,
+                    self.execution.waitContext(),
+                ) catch |err| {
+                    if (err == error.RemoteCapabilitySelectorAbsent or err == error.RemoteCapabilityDiscoveryUnsupported)
+                        return if (start == 0) error.BatchIncompatible else error.InferenceCapabilitiesStale;
+                    if (err != error.InferenceDiscoveryTooManyItems or end - start <= 1) return err;
+                    discovery_item_limit = (end - start) / 2;
+                    end = start + discovery_item_limit;
+                    continue;
+                };
+                const active = capability_lease.capabilities orelse return if (start == 0) error.BatchIncompatible else error.InferenceCapabilitiesStale;
+                if (active.task != .generate or active.result_cardinality != .one_per_item) return error.InvalidInferenceCapabilities;
+                capabilities = active;
+                const fitting_end = try generatorBatchEnd(alloc, active, remoteAttachmentTransport(active, .base64_payload), requests[0..end], start);
+                if (fitting_end == end) break;
+                end = fitting_end;
+            }
+            try self.recordLeaseExecution(capability_lease);
+            var execution_header_count = header_count;
+            if (capability_lease.routing_token) |*value| {
+                header_storage[execution_header_count] = .{ remote_capabilities.capability_token_header, value.slice() };
+                execution_header_count += 1;
+            }
+            if (capability_lease.descriptor_revision) |*value| {
+                header_storage[execution_header_count] = .{ remote_capabilities.capability_revision_header, value.slice() };
+                execution_header_count += 1;
+            }
+            const headers = header_storage[0..execution_header_count];
             const attachment_transport = remoteAttachmentTransport(capabilities, .base64_payload);
-            const end = try generatorBatchEnd(alloc, capabilities, attachment_transport, requests, start);
             const chunk = requests[start..end];
-            try validateGeneratorInvocation(alloc, capabilities, attachment_transport, chunk);
+            try validateGeneratorInvocation(alloc, capabilities.?, attachment_transport, chunk);
             var body = try antflyGenerateBatchRequestAlloc(alloc, cfg, chunk, attachment_transport);
             defer body.deinit(alloc);
             var request_options = httpx.RequestOptions{
@@ -2922,7 +3459,10 @@ pub const Runtime = struct {
                 if (resp.status.code == 409 and stale_value != null and
                     std.ascii.eqlIgnoreCase(std.mem.trim(u8, stale_value.?, " \t"), "true"))
                 {
-                    try self.capabilityCache().invalidate(cfg.url, cfg.model, .generate_batch, auth_headers);
+                    try self.capabilityCache().invalidateLease(cfg.url, cfg.model, .generate_batch, discovery_headers, .{
+                        .routing_token = capability_lease.routing_token,
+                        .descriptor_revision = capability_lease.descriptor_revision,
+                    });
                     return error.InferenceCapabilitiesStale;
                 }
                 return mapAntflyGenerateBatchStatus(resp.status.code);
@@ -2966,6 +3506,7 @@ pub const Runtime = struct {
         self: *Runtime,
         alloc: Allocator,
         cfg: *generating_runtime.GeneratorConfig,
+        shape: remote_capabilities.DiscoveryShape,
     ) !?inference_work.InferenceCapabilities {
         if (cfg.provider != .antfly or cfg.url.len == 0) return null;
         var secret = try common_secrets.SecretValue.initConfigOrEnv(
@@ -2986,7 +3527,8 @@ pub const Runtime = struct {
             header_count += 1;
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
-        const headers = header_storage[0..header_count];
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const headers = try placement.withShape(header_storage[0..header_count], shape);
         const lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
             self.http,
             cfg.url,
@@ -3004,6 +3546,7 @@ pub const Runtime = struct {
         self: *Runtime,
         alloc: Allocator,
         cfg: generating_runtime.GeneratorConfig,
+        shape: remote_capabilities.DiscoveryShape,
     ) !void {
         if (cfg.provider != .antfly or cfg.url.len == 0) return;
         var secret = try common_secrets.SecretValue.initConfigOrEnv(
@@ -3024,8 +3567,9 @@ pub const Runtime = struct {
             header_count += 1;
         }
         header_count = try self.execution.routing.appendHeaders(&header_storage, header_count);
-        const headers = header_storage[0..header_count];
-        try self.capabilityCache().invalidate(cfg.url, cfg.model, .generate, headers);
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const headers = try placement.withShape(header_storage[0..header_count], shape);
+        try self.capabilityCache().invalidateLease(cfg.url, cfg.model, .generate, headers, try remote_capabilities.LeaseIdentity.init(cfg.capability_token, cfg.capability_revision));
     }
 
     fn tryTranscribeBatch(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) ![][]u8 {
@@ -3034,16 +3578,15 @@ pub const Runtime = struct {
             if (!std.mem.eql(u8, request.config_json, requests[0].config_json)) return error.BatchIncompatible;
         }
 
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, requests[0].config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, requests[0].config_json);
         defer cfg_parsed.deinit();
         // Transport features are route-leased runtime facts, never trusted
         // from durable user configuration.
         cfg_parsed.value.framed_attachments = false;
         cfg_parsed.value = self.routedTranscriberConfig(cfg_parsed.value);
         if (cfg_parsed.value.provider == .apple) return self.produceBatchSequential(alloc, requests);
+        if (cfg_parsed.value.model) |model| if ((try inference_config.InferenceModelReference.parse(model)) != null)
+            return self.produceRemoteCompatibilityBatch(alloc, requests);
         if (!isLocalTranscriberProvider(cfg_parsed.value.provider, cfg_parsed.value.resolvedUrl()))
             return self.produceRemoteCompatibilityBatch(alloc, requests);
         const model = requiredAntflyTranscriberModel(cfg_parsed.value) catch return error.BatchIncompatible;
@@ -3064,11 +3607,13 @@ pub const Runtime = struct {
         }
         for (out) |*item| item.* = "";
         for (requests, 0..) |request, i| {
+            const inline_audio = try localTranscriberSourceAlloc(alloc, request, cfg_parsed.value.max_download_bytes);
+            defer if (inline_audio) |uri| alloc.free(uri);
             const transcribe_request = transcribing.Request{
-                .url = request.source_text,
+                .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -3127,10 +3672,14 @@ pub const Runtime = struct {
         // one prompt, but produce one response for the prompt as a whole, so
         // flattening requests across those providers loses the request/result
         // boundary. Let the generic batch path execute them sequentially.
-        const capabilities = (try self.readerCapabilities(alloc, cfg_parsed.value)) orelse
-            return error.BatchIncompatible;
-        if (capabilities.batch.mode == .none or capabilities.result_cardinality != .one_per_item or
-            !capabilities.supports(.{ .image = true })) return error.BatchIncompatible;
+        const qualified = if (cfg_parsed.value.model) |model| (try inference_config.InferenceModelReference.parse(model)) != null else false;
+        const routed_reader = self.routedReaderConfig(cfg_parsed.value);
+        const local_reader = !qualified and isLocalReaderProvider(routed_reader.provider, routed_reader.resolvedUrl());
+        if (!local_reader and routed_reader.provider != .antfly) return error.BatchIncompatible;
+        const capabilities = if (local_reader) (try self.readerCapabilities(alloc, cfg_parsed.value)) orelse return error.BatchIncompatible else null;
+        if (capabilities) |caps| {
+            if (caps.batch.mode == .none or caps.result_cardinality != .one_per_item or !caps.supports(.{ .image = true })) return error.BatchIncompatible;
+        }
         const sources = try alloc.alloc(ReaderSource, requests.len);
         var sources_filled: usize = 0;
         defer {
@@ -3197,23 +3746,24 @@ pub const Runtime = struct {
             alloc.free(results);
         };
         var image_offset: usize = 0;
-        const local_reader = isLocalReaderProvider(cfg_parsed.value.provider, cfg_parsed.value.resolvedUrl());
-        const reader_chunk_max_images = if (local_reader)
-            @min(localReaderBatchMaxImages(), capabilities.batch.max_items)
+        var reader_chunk_max_images = if (local_reader)
+            @min(localReaderBatchMaxImages(), capabilities.?.batch.max_items)
         else
-            capabilities.batch.max_items;
+            total_images;
+        var remaining_response_bytes = self.responseLimitForTask(.reader, total_images);
         while (image_offset < total_images) {
+            if (remaining_response_bytes == 0) return error.ResponseTooLarge;
             // Encoded images carry identity per item, so compatible pages from
             // different documents may share a model batch without losing
             // attribution. URL-only inputs retain the conservative legacy
             // source boundary until their transport also carries per-item
             // identity.
-            const image_end = if (uses_encoded_media)
+            const image_end = if (uses_encoded_media and local_reader)
                 try encodedReaderBatchEnd(
                     flat_encoded.items,
                     image_offset,
-                    capabilities.batch,
-                    if (local_reader) .borrowed_binary else .data_uri,
+                    capabilities.?.batch,
+                    .borrowed_binary,
                 )
             else if (local_reader)
                 readerBatchEnd(flat_source_fingerprints.items, image_offset, reader_chunk_max_images)
@@ -3224,24 +3774,37 @@ pub const Runtime = struct {
                 flat_source_fingerprints.items[image_offset..image_end],
                 &chunk_fingerprint_buffer,
             );
-            const chunk_batch = if (uses_encoded_media)
-                try self.readEncodedImagesWithConfigReported(alloc, cfg_parsed.value, .{
+            var chunk_batch = (if (uses_encoded_media)
+                self.readReaderWindow(alloc, cfg_parsed.value, readers.EncodedRequest{
                     .images = flat_encoded.items[image_offset..image_end],
+                    .require_batch_contract = true,
+                    .allow_incomplete = true,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .source_fingerprint = chunk_source_fingerprint,
-                    .max_response_bytes = self.responseLimitForTask(.reader, image_end - image_offset),
-                })
-            else blk: {
-                break :blk try self.readImagesWithConfigReported(alloc, cfg_parsed.value, .{
+                    .max_response_bytes = @min(remaining_response_bytes, self.responseLimitForTask(.reader, image_end - image_offset)),
+                }, readEncodedImagesWithConfigReported)
+            else
+                self.readReaderWindow(alloc, cfg_parsed.value, readers.Request{
                     .images = flat_images.items[image_offset..image_end],
+                    .require_batch_contract = true,
                     .prompt = shared_prompt,
                     .max_tokens = cfg_parsed.value.max_tokens,
                     .inline_content_trust = if (requests[0].inline_media_trusted) .trusted_internal else .untrusted,
                     .source_fingerprint = chunk_source_fingerprint,
-                    .max_response_bytes = self.responseLimitForTask(.reader, image_end - image_offset),
-                });
+                    .max_response_bytes = @min(remaining_response_bytes, self.responseLimitForTask(.reader, image_end - image_offset)),
+                }, readImagesWithConfigReported)) catch |err| {
+                const attempted = image_end - image_offset;
+                if (local_reader) return err;
+                reader_chunk_max_images = smallerReaderWindow(err, attempted) orelse return err;
+                continue;
             };
+            const charged = chunk_batch.responseBytes();
+            if (charged > remaining_response_bytes) {
+                chunk_batch.deinit(alloc);
+                return error.ResponseTooLarge;
+            }
+            remaining_response_bytes -= charged;
             const chunk_results = chunk_batch.items;
             if (chunk_results.len != image_end - image_offset) {
                 for (chunk_results) |*result| readers.deinitResult(alloc, result);
@@ -3276,22 +3839,7 @@ pub const Runtime = struct {
             alloc.free(results);
         }
 
-        const out = try alloc.alloc([]u8, requests.len);
-        errdefer {
-            for (out) |item| {
-                if (item.len > 0) alloc.free(item);
-            }
-            alloc.free(out);
-        }
-        for (out) |*item| item.* = "";
-        var offset: usize = 0;
-        for (requests, image_counts, 0..) |request, count, i| {
-            out[i] = try encodeReaderResults(alloc, request.content_type, results[offset .. offset + count]);
-            offset += count;
-        }
-        try reader_execution.validate();
-        std.debug.assert(reader_execution.requested_items == requests.len);
-        return try asset_producer.producedBatchFromOutputs(alloc, requests, out, reader_execution);
+        return encodeReaderPageBatch(alloc, requests, results, reader_execution);
     }
 
     fn proxyDecisionRevisionCapabilities(self: *Runtime, a: Allocator, raw: std.json.Value) !?inference_work.InferenceCapabilities {
@@ -3314,8 +3862,8 @@ pub const Runtime = struct {
         return error.CapabilityDiscoveryUnavailable;
     }
 
-    fn constrainedProducerCapabilities(self: *Runtime, a: Allocator, generator: *generating_runtime.GeneratorConfig, output: constrained.Output, probabilities: ?constrained.Probabilities, batch: constrained.Batch, task: inference_work.Task) !inference_work.InferenceCapabilities {
-        var engine = self.constrainedRuntime();
+    fn constrainedProducerCapabilities(self: *Runtime, a: Allocator, generator: *generating_runtime.GeneratorConfig, output: constrained.Output, probabilities: ?constrained.Probabilities, batch: constrained.Batch, task: inference_work.Task, scoped_http: ?*httpx.Client) !inference_work.InferenceCapabilities {
+        var engine = self.constrainedRuntimeWithHttp(scoped_http);
         const resolved = try engine.capabilities(a, generator);
         _ = try resolved.select(output, probabilities);
         const revision: ?[32]u8 = if (resolved.model_revision) |value| blk: {
@@ -3342,13 +3890,25 @@ pub const Runtime = struct {
         } };
     }
 
+    fn constrainedRuntimeWithHttp(self: *Runtime, scoped_http: ?*httpx.Client) constrained_runtime.Runtime {
+        var engine = self.constrainedRuntime();
+        if (scoped_http) |client| {
+            engine.http = client;
+            engine.options.execution.http_client = client;
+        }
+        return engine;
+    }
+
     fn generateConstrained(self: *Runtime, alloc: Allocator, parsed: *GeneratorProducerConfig, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
         const a = arena.allocator();
         var cfg = try parsed.generator.clone(a);
-        var engine = self.constrainedRuntime();
-        const caps = try engine.capabilities(a, &cfg);
+        const connection = try self.resolveGeneratorConnection(a, &cfg, .generate);
+        var scoped_http = try self.inferenceConnectionHttp(a, connection, cfg.url, .generate);
+        defer if (scoped_http) |*client| client.deinit();
+        var engine = self.constrainedRuntimeWithHttp(if (scoped_http) |*client| client else null);
+        const caps = try engine.capabilitiesForMedia(a, &cfg, false);
         const mode = try caps.select(parsed.output, null);
         const inputs = try a.alloc([]const u8, requests.len);
         for (requests, inputs) |request, *input| {
@@ -3381,6 +3941,14 @@ pub const Runtime = struct {
             return outputs[0];
         }
         var cfg = parsed_cfg.generator;
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        const connection = try self.resolveGeneratorConnection(connection_arena.allocator(), &cfg, .generate);
+        var scoped_http = try self.inferenceConnectionHttp(connection_arena.allocator(), connection, cfg.url, .generate);
+        defer if (scoped_http) |*client| client.deinit();
+        const provider_http = if (scoped_http) |*client| client else self.http;
+        var execution = self.execution;
+        if (scoped_http != null) execution.http_client = provider_http;
         if (request.media.len > 0 and !request.inline_media_trusted) return error.UntrustedInlineMedia;
         for (request.media) |media| try validateEncodedMedia(media);
 
@@ -3389,7 +3957,7 @@ pub const Runtime = struct {
         if (request.media.len > 0 and cfg.provider == .antfly and cfg.url.len > 0 and
             self.canGenerateBatchWithConfig(parsed_cfg, &.{request}))
         {
-            if (try self.generatorCapabilities(alloc, cfg) != null) {
+            if (try self.generatorCapabilities(alloc, cfg, &.{request}) != null) {
                 const outputs = try self.tryGenerateBatch(alloc, &.{request});
                 defer alloc.free(outputs);
                 return outputs[0];
@@ -3411,6 +3979,8 @@ pub const Runtime = struct {
         const messages = [_]generating_runtime.ChatMessage{.{ .role = .user, .content = content }};
         try generating_runtime.validateGenerationMessagesTokenBudget(cfg, &messages);
         if (local_attachments) {
+            // This linked callback returns bare text without a completion reason.
+            if (request.require_complete_generation) return error.UnsupportedInferenceFeature;
             if ((try provider_limits.Policy.fromConfig(cfg.rate_limit)).enabled())
                 return error.UnsupportedLocalRateLimit;
             const local = self.antfly_provider.?;
@@ -3459,26 +4029,33 @@ pub const Runtime = struct {
                 );
             return result;
         }
+        const discovery_shape: remote_capabilities.DiscoveryShape = .{
+            .items = 1,
+            .media = remote_capabilities.generationHasMedia(&messages),
+            .modalities = remote_capabilities.generationModalities(&messages),
+            .output_tokens = discoveryOutputTokens(cfg.max_tokens),
+        };
         if (cfg.provider == .antfly and cfg.url.len > 0) {
-            const capabilities = (try self.bindGeneratorCapabilityLease(alloc, &cfg)) orelse
+            const capabilities = (try self.bindGeneratorCapabilityLease(alloc, &cfg, discovery_shape)) orelse
                 return error.InvalidInferenceCapabilities;
             try validateGeneratorInvocation(alloc, capabilities, .base64_payload, &.{request});
             parsed_cfg.generator.capability_token = cfg.capability_token;
             parsed_cfg.generator.capability_revision = cfg.capability_revision;
         }
         const link = generating_runtime.ChainLink{ .generator = cfg };
-        var result = generating_runtime.executeChainWithOptions(alloc, self.http, &.{link}, .{
+        var result = generating_runtime.executeChainWithOptions(alloc, provider_http, &.{link}, .{
+            .require_completion = request.require_complete_generation,
             .antfly_provider = self.antfly_provider,
             .secret_store = self.secret_store,
             .max_response_bytes = self.responseLimitForTask(.generator, 1),
             .source_table = self.execution.routing.source_table,
-            .execution = self.execution,
+            .execution = execution,
             .request_context = self.requestContext(),
             .provider_runtime = self.provider_runtime,
             .limits = self.limits,
         }, &messages) catch |err| {
             if (err == error.InferenceCapabilitiesStale)
-                try self.invalidateGeneratorCapabilityLease(alloc, cfg);
+                try self.invalidateGeneratorCapabilityLease(alloc, cfg, discovery_shape);
             return err;
         };
         defer result.deinit();
@@ -3488,10 +4065,11 @@ pub const Runtime = struct {
         return try alloc.dupe(u8, result.content);
     }
 
-    fn documentCall(self: *Runtime, a: Allocator, model: []const u8, endpoint: ?[]const u8, api_key: ?[]const u8, bytes: []const u8, is_extract: bool) ![]u8 {
+    fn documentCall(self: *Runtime, a: Allocator, model: []const u8, endpoint: ?[]const u8, api_key: ?[]const u8, bytes: []const u8, is_extract: bool, scoped_http: ?*httpx.Client) ![]u8 {
+        const http = scoped_http orelse self.http;
         const binding = try self.document_checkpoints.?.bind(a, bytes, is_extract);
         defer binding.view().release();
-        var client = try readers.document_rpc.Client.initBound(a, binding.view(), self.execution.io orelse self.http.io);
+        var client = try readers.document_rpc.Client.initBound(a, binding.view(), self.execution.io orelse http.io);
         defer client.deinit();
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
@@ -3519,17 +4097,18 @@ pub const Runtime = struct {
         count = try self.execution.routing.appendHeaders(&headers, count);
         var secret = try common_secrets.SecretValue.initConfigOrEnv(a, api_key, "ANTFLY_API_KEY");
         defer secret.deinit(a);
-        const resolved_key = try secret.resolveOwned(a, self.secret_store);
+        const resolved_key = if (scoped_http == null) try secret.resolveOwned(a, self.secret_store) else null;
         defer if (resolved_key) |key| a.free(key);
-        const authorization = if (resolved_key) |key| try std.fmt.allocPrint(a, "Bearer {s}", .{key}) else null;
+        const authorization = if (resolved_key orelse (if (scoped_http != null) api_key else null)) |key| try std.fmt.allocPrint(a, "Bearer {s}", .{key}) else null;
         defer if (authorization) |value| a.free(value);
         if (authorization) |value| {
             headers[count] = .{ "Authorization", value };
             count += 1;
         }
-        var transport = try protocol.Owner.init(a, self.http.io, binding.view(), bytes);
+        var transport = try protocol.Owner.init(a, http.io, binding.view(), bytes);
         defer transport.deinit();
-        var response = try self.http.requestToWriter(.POST, url, .{
+        transport.retry_after_ms = self.retry_after_ms;
+        var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
             .body_stream = .{ .context = &transport.upload, .read = protocol.Queue.read },
@@ -3538,24 +4117,48 @@ pub const Runtime = struct {
             .max_retries = 0,
             .follow_redirects = false,
             .cookies_enabled = false,
-        }, &transport, null, null);
+        }, &transport, null, null) catch |err| {
+            // The framed owner rejects non-protocol replies at response start.
+            // Its observed HTTP status still identifies a terminal provider
+            // rejection independently of the missing framed final.
+            if ((err == error.DocumentStorageNotConfigured or err == error.InferenceTransportUnavailable) and
+                transport.status != 0 and (transport.status < 200 or transport.status >= 300)) return documentRemoteStatus(transport.status);
+            return err;
+        };
         defer response.deinit();
+        if (transport.capacityRefused(self.retry_after_ms)) {
+            readers.recordAdmissionRetryAfter(response, transport.io, self.retry_after_ms);
+            return error.InferenceCapacityUnavailable;
+        }
+        // A rejected HTTP request has no framed final. Preserve its status
+        // instead of retrying authentication/model errors as transport loss.
+        if (response.status.code < 200 or response.status.code >= 300) return documentRemoteStatus(response.status.code);
         const final = transport.final orelse return error.InferenceTransportUnavailable;
         if (!transport.parser.complete()) return error.InvalidDocumentCheckpoint;
-        if (final.header.code < 200 or final.header.code >= 300) return documentRemoteError(a, final.header.code, final.body());
+        if (final.header.code < 200 or final.header.code >= 300) return documentRemoteError(a, final.header.code, final.body(), self.retry_after_ms);
         if (final.body().len > self.responseLimitForTask(if (is_extract) .extractor else .reader, 1)) return error.ResponseTooLarge;
         return a.dupe(u8, final.body());
     }
     fn readDocumentDurably(self: *Runtime, a: Allocator, request: asset_producer.Request) !?[]u8 {
         var parsed = try std.json.parseFromSlice(readers.Config, a, request.config_json, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        const cfg = parsed.value;
-        if (cfg.provider != .antfly or request.media.len != 0) return null;
+        if (parsed.value.provider != .antfly or request.media.len != 0) return null;
+        const qualified = if (parsed.value.model) |model| (try inference_config.InferenceModelReference.parse(model)) != null else false;
+        var resolved = if (qualified)
+            try self.resolveReaderConfig(a, parsed.value)
+        else
+            ResolvedReaderConfig{ .config = parsed.value };
+        defer resolved.deinit(a);
+        const cfg = resolved.config;
+        var connection_arena = std.heap.ArenaAllocator.init(a);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved.connection, resolved.endpoint orelse "", .read);
+        defer if (scoped) |*remote| remote.deinit();
         // Explicit document inputs preserve format, page selection and provenance.
         // Otherwise retain the established image-source parser and wire form.
         const body = try self.documentReadBody(a, request, cfg);
         defer a.free(body);
-        const result = try self.documentCall(a, cfg.model orelse return error.InvalidReaderConfig, cfg.resolvedUrl(), cfg.api_key, body, false);
+        const result = try self.documentCall(a, cfg.model orelse return error.InvalidReaderConfig, cfg.resolvedUrl(), cfg.api_key, body, false, if (scoped) |*remote| remote else null);
         defer a.free(result);
         const items = try readers.documentResults(a, result);
         defer {
@@ -3598,42 +4201,34 @@ pub const Runtime = struct {
     }
     fn extractDocumentDurably(self: *Runtime, a: Allocator, request: asset_producer.Request) !?[]u8 {
         if (try generated_extractor.isGenerated(a, request.config_json)) return null;
-        var cfg = try extracting.parseConfigFromSlice(a, request.config_json);
-        defer cfg.deinit(a);
-        if (cfg.provider != .antfly or request.media.len != 0) return null;
-        const content = try extractionContentJsonAlloc(a, request.source_text, request.source_parts_json);
-        defer a.free(content);
-        const initial = try extracting.requestJsonAlloc(a, cfg, .{ .inputs = &.{.{ .content_json = content }}, .schema_version = if (cfg.schema_version_explicit) cfg.schema_version else null, .schema_json = cfg.schema_json, .options_json = cfg.options_json });
-        defer a.free(initial);
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const scratch = arena.allocator();
+        var context: ExtractorConnectionContext = .{ .arena = scratch };
+        var cfg = try self.parseExtractorConfig(a, request.config_json, &context, false);
+        defer cfg.deinit(a);
+        if (cfg.provider != .antfly or request.media.len != 0) return null;
+        var scoped = try ScopedExtractorTransport.init(self, scratch, context.connection, cfg.url);
+        defer scoped.deinit();
+        // A checkpoint factory is a capability of the storage owner, not a
+        // request to turn ordinary text extraction into a document RPC. Text
+        // already commits through the artifact publication/retry protocol.
+        const selected = (try extractionDocumentInput(scratch, request)) orelse return null;
+        const documents = try selected.materialize(scratch);
+        const initial = try extracting.requestJsonAlloc(a, cfg, .{ .inputs = &.{}, .schema_version = if (cfg.schema_version_explicit) cfg.schema_version else null, .schema_json = cfg.schema_json, .options_json = cfg.options_json });
+        defer a.free(initial);
         var body = try std.json.parseFromSliceLeaky(std.json.Value, scratch, initial, .{ .parse_numbers = false });
-        const input = std.mem.trim(u8, request.source_text, " \t\r\n");
-        const raw = request.source_parts_json orelse input;
-        var source_id: ?[]const u8 = null;
-        var documents: ?std.json.Value = null;
-        if (std.mem.startsWith(u8, raw, "{")) {
-            const source = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{ .parse_numbers = false });
-            if (source == .object) documents = source.object.get("documents");
-        }
-        if (documents == null) if (documentSourceMediaType(input, request.content_type)) |mime| {
-            const encoded = try std.json.Stringify.valueAlloc(scratch, [_]readers.DocumentSource{.{ .id = "source", .url = input, .media_type = mime }}, .{});
-            documents = try std.json.parseFromSliceLeaky(std.json.Value, scratch, encoded, .{});
-        };
-        if (documents) |value| {
-            if (value != .array or value.array.items.len != 1) return error.InvalidDocumentSource;
-            const source = value.array.items[0];
-            if (source != .object) return error.InvalidDocumentSource;
-            const id = source.object.get("id") orelse return error.InvalidDocumentSource;
-            if (id != .string) return error.InvalidDocumentSource;
-            source_id = id.string;
-            _ = body.object.swapRemove("inputs");
-            try body.object.put(scratch, "documents", value);
-        }
+        if (documents != .array or documents.array.items.len != 1) return error.InvalidDocumentSource;
+        const source = documents.array.items[0];
+        if (source != .object) return error.InvalidDocumentSource;
+        const id = source.object.get("id") orelse return error.InvalidDocumentSource;
+        if (id != .string) return error.InvalidDocumentSource;
+        const source_id = id.string;
+        _ = body.object.swapRemove("inputs");
+        try body.object.put(scratch, "documents", documents);
         const bytes = try std.json.Stringify.valueAlloc(a, body, .{});
         defer a.free(bytes);
-        const response = try self.documentCall(a, cfg.model, cfg.resolvedUrl(), cfg.api_key, bytes, true);
+        const response = try self.documentCall(a, cfg.model, cfg.resolvedUrl(), cfg.api_key, bytes, true, if (scoped.client) |*http| http else null);
         defer a.free(response);
         return try extractionResultJsonAlloc(a, response, .{ .model = cfg.model, .item_count = 1, .schema_version = if (cfg.schema_version_explicit) cfg.schema_version else null, .max_response_bytes = self.responseLimitForTask(.extractor, 1) }, source_id, !(isJsonContentType(request.content_type) or request.content_type.len == 0));
     }
@@ -3703,17 +4298,323 @@ pub const Runtime = struct {
         };
     }
 
+    fn smallerReaderWindow(err: anyerror, items: usize) ?usize {
+        if (items <= 1) return null;
+        return switch (err) {
+            error.InferenceDiscoveryTooManyItems,
+            error.ReaderRequestTooLarge,
+            error.ImageTooLarge,
+            error.ImageBatchTooLarge,
+            error.DocumentSourceLimitExceeded,
+            error.DocumentOutputTooLarge,
+            error.DocumentPixelLimitExceeded,
+            => items / 2,
+            else => null,
+        };
+    }
+
+    fn readReaderWindow(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: anytype, comptime readOnce: anytype) !readers.BatchResult {
+        const identity_before = if (self.model_execution_identity) |identity| identity.* else null;
+        return readOnce(self, alloc, cfg, request) catch |err| {
+            const named = if (cfg.model) |model| (try inference_config.InferenceModelReference.parse(model)) != null else false;
+            if (err != error.InferenceCapabilitiesStale or cfg.provider != .antfly or (!named and isLocalReaderProvider(cfg.provider, self.routedReaderConfig(cfg).resolvedUrl()))) return err;
+            if (self.model_execution_identity) |identity| identity.* = identity_before.?;
+            try self.execution.check(platform.time.monotonicNs());
+            return readOnce(self, alloc, cfg, request);
+        };
+    }
+
+    fn readImageWindows(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: anytype, comptime readOnce: anytype) ![]readers.Result {
+        var limit: usize = undefined;
+        if (self.readReaderWindow(alloc, cfg, request, readOnce)) |batch| {
+            return batch.items;
+        } else |err| {
+            limit = smallerReaderWindow(err, request.images.len) orelse return err;
+        }
+        const results = try alloc.alloc(readers.Result, request.images.len);
+        var filled: usize = 0;
+        errdefer {
+            for (results[0..filled]) |*item| readers.deinitResult(alloc, item);
+            alloc.free(results);
+        }
+        var remaining_response_bytes = request.max_response_bytes;
+        while (filled < request.images.len) {
+            if (remaining_response_bytes == 0) return error.ResponseTooLarge;
+            var window = request;
+            window.max_response_bytes = remaining_response_bytes;
+            window.images = request.images[filled..@min(filled +| limit, request.images.len)];
+            var batch = self.readReaderWindow(alloc, cfg, window, readOnce) catch |err| {
+                limit = smallerReaderWindow(err, window.images.len) orelse return err;
+                continue;
+            };
+            if (batch.items.len != window.images.len) {
+                batch.deinit(alloc);
+                return error.InvalidReaderResponse;
+            }
+            if (@TypeOf(request) == readers.EncodedRequest) {
+                for (batch.items, window.images) |item, image| {
+                    if (!readerResultMatchesImageIdentity(item, image)) {
+                        batch.deinit(alloc);
+                        return error.InvalidReaderResponseIdentity;
+                    }
+                }
+            }
+            if (remaining_response_bytes) |remaining| {
+                const charged = batch.responseBytes();
+                if (charged > remaining) {
+                    batch.deinit(alloc);
+                    return error.ResponseTooLarge;
+                }
+                remaining_response_bytes = remaining - charged;
+            }
+            @memcpy(results[filled..][0..batch.items.len], batch.items);
+            filled += batch.items.len;
+            alloc.free(batch.items);
+        }
+        return results;
+    }
+
+    // Colony validates JPEG placement from at most this upload prefix. The
+    // native reader may still execute images with larger metadata sections.
+    fn readerGeometryVerifiable(bytes: []const u8) bool {
+        // The proxy's bounded geometry probe does not inspect TIFF directories.
+        if (@import("antfly_image").detectFormat(bytes) == .tiff) return false;
+        return !std.mem.startsWith(u8, bytes, "\xff\xd8") or readerJpegPrefixPixels(bytes) != null;
+    }
+
+    fn readerJpegPrefixPixels(bytes: []const u8) ?u64 {
+        if (!std.mem.startsWith(u8, bytes, "\xff\xd8")) return null;
+        const header = bytes[0..@min(bytes.len, 64 << 10)];
+        var cursor: usize = 2;
+        while (cursor < header.len) {
+            if (header[cursor] != 0xff) return null;
+            while (cursor < header.len and header[cursor] == 0xff) cursor += 1;
+            if (cursor == header.len) return null;
+            const marker = header[cursor];
+            cursor += 1;
+            if (marker == 0 or marker == 0xd9 or marker == 0xda) return null;
+            if (marker == 1 or (marker >= 0xd0 and marker <= 0xd7)) continue;
+            if (header.len - cursor < 2) return null;
+            const len = std.mem.readInt(u16, header[cursor..][0..2], .big);
+            if (len < 2) return null;
+            if (marker >= 0xc0 and marker <= 0xcf and marker != 0xc4 and marker != 0xc8 and marker != 0xcc) {
+                if (len < 8 or header.len - cursor < 8) return null;
+                const pixels = @as(u64, std.mem.readInt(u16, header[cursor + 3 ..][0..2], .big)) *
+                    std.mem.readInt(u16, header[cursor + 5 ..][0..2], .big);
+                return if (pixels != 0) pixels else null;
+            }
+            cursor += len;
+        }
+        return null;
+    }
+
+    const ReaderMimeShape = struct {
+        known: bool = true,
+        batch: u8 = 0,
+        first: u8 = 0,
+
+        fn add(self: *ReaderMimeShape, mime: []const u8, index: usize) void {
+            const essence = std.mem.trim(u8, mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len], " \t");
+            // Five-bit wire field implemented by the discovery proxy.
+            const names = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/bmp", "image/webp" };
+            var mask: u8 = 0;
+            for (names, 0..) |name, bit| {
+                if (std.ascii.eqlIgnoreCase(essence, name)) mask = @as(u8, 1) << @intCast(bit);
+            }
+            if (std.ascii.eqlIgnoreCase(essence, "image/jpg")) mask = 2;
+            if (mask == 0) self.known = false;
+            self.batch |= mask;
+            if (index == 0) self.first = mask;
+        }
+    };
+
+    fn readerPrefixPixels(mime: []const u8, prefix: []const u8) !u64 {
+        if (std.mem.startsWith(u8, prefix, "\xff\xd8")) {
+            const essence = mime[0 .. std.mem.indexOfScalar(u8, mime, ';') orelse mime.len];
+            if (std.ascii.eqlIgnoreCase(essence, "image/jpeg") or std.ascii.eqlIgnoreCase(essence, "image/jpg"))
+                return readerJpegPrefixPixels(prefix) orelse error.InvalidInferenceMedia;
+        }
+        return inference_work.encodedImagePrefixPixels(mime, prefix);
+    }
+
+    fn readerInlinePixels(uri: []const u8, complete: *bool) u64 {
+        var buffer: [65538]u8 = undefined;
+        const prefix = (inference_work.inlineImageDiscoveryPrefix(uri, &buffer) catch null) orelse {
+            complete.* = false;
+            return 0;
+        };
+        if (!readerGeometryVerifiable(prefix.bytes)) {
+            complete.* = false;
+            return 0;
+        }
+        const pixels = readerPrefixPixels(prefix.mime_type, prefix.bytes) catch {
+            complete.* = false;
+            return 0;
+        };
+        return pixels;
+    }
+
+    fn readerMediaGeometry(request: anytype, complete: *bool, mime_shape: *ReaderMimeShape) !remote_capabilities.DiscoveryMediaGeometry {
+        var geometry: remote_capabilities.DiscoveryMediaGeometry = .{};
+        for (request.images, 0..) |image, index| {
+            const item: remote_capabilities.DiscoveryMediaCost = if (@TypeOf(request) == readers.Request) blk: {
+                var small: [96]u8 = undefined;
+                const prefix = (try inference_work.inlineImageDiscoveryPrefix(image, &small)) orelse {
+                    complete.* = false;
+                    mime_shape.known = false;
+                    continue;
+                };
+                mime_shape.add(prefix.mime_type, index);
+                const pixels = if (readerGeometryVerifiable(prefix.bytes))
+                    readerPrefixPixels(prefix.mime_type, prefix.bytes) catch readerInlinePixels(image, complete)
+                else
+                    readerInlinePixels(image, complete);
+                break :blk .{ .encoded = image.len, .framed = image.len, .pixels = pixels };
+            } else blk: {
+                mime_shape.add(image.mime_type, index);
+                complete.* = complete.* and readerGeometryVerifiable(image.bytes);
+                break :blk .{
+                    .encoded = try inference_work.AttachmentTransport.data_uri.wireSize(image.bytes.len, image.mime_type.len),
+                    .framed = try inference_work.AttachmentTransport.segmented_framed_binary.wireSize(image.bytes.len, image.mime_type.len),
+                    .pixels = try inference_work.encodedImagePixels(image.mime_type, image.bytes),
+                };
+            };
+            if (index == 0) geometry.first = item;
+            geometry.batch.encoded = std.math.add(usize, geometry.batch.encoded, item.encoded) catch return error.InferenceEncodedBytesExceeded;
+            geometry.batch.framed = std.math.add(usize, geometry.batch.framed, item.framed) catch return error.InferenceEncodedBytesExceeded;
+            geometry.batch.pixels = std.math.add(u64, geometry.batch.pixels, item.pixels) catch return error.InferenceDecodedPixelsExceeded;
+        }
+        return geometry;
+    }
+
+    fn readerWireNeedsRounding(cost: readers.ReaderWireCost) bool {
+        inline for (.{ cost.json_bytes, cost.framed_bytes, cost.metadata_bytes }) |value| {
+            if (value != remote_capabilities.roundDiscoveryUpperBound(value)) return true;
+        }
+        return false;
+    }
+
+    fn framedReaderWireFits(caps: inference_work.InferenceCapabilities, wire: readers.ReaderWireCost, items: usize) bool {
+        const limits: httpx.attachment_envelope.Limits = .{};
+        return wire.framed_bytes <= (caps.remote_framed_max_request_bytes orelse std.math.maxInt(usize)) and
+            wire.metadata_bytes <= @min(caps.remote_framed_max_metadata_bytes orelse std.math.maxInt(usize), limits.max_metadata_bytes) and
+            wire.mime_bytes <= @min(caps.remote_framed_max_mime_bytes orelse std.math.maxInt(usize), limits.max_mime_bytes) and
+            items <= @min(caps.remote_framed_max_attachments orelse std.math.maxInt(usize), limits.max_attachments);
+    }
+
+    fn bindReaderPlacement(self: *Runtime, cache: *remote_capabilities.Cache, http: *httpx.Client, endpoint: []const u8, cfg: readers.Config, placement: *remote_capabilities.DiscoveryHeaders, headers: *[]const [2][]const u8, alloc: Allocator, request: anytype, measured: *?remote_capabilities.DiscoveryMediaGeometry, json_size_hint: *?usize, force_json: *bool) !remote_capabilities.CapabilityLease {
+        const model = cfg.model orelse "";
+        const wait = self.execution.waitContext();
+        var complete = request.images.len != 0;
+        var mime_shape: ReaderMimeShape = .{};
+        const geometry = try readerMediaGeometry(request, &complete, &mime_shape);
+        measured.* = geometry;
+        const shaped = headers.*;
+        var json_only = @TypeOf(request) == readers.Request;
+        const batch_wire = try readers.measureReaderWire(alloc, cfg, request);
+        json_size_hint.* = batch_wire.json_bytes;
+        var framed_failure: ?anyerror = null;
+        var first_request = request;
+        first_request.images = request.images[0..@min(request.images.len, 1)];
+        const first_wire = if (request.images.len > 1) try readers.measureReaderWire(alloc, cfg, first_request) else batch_wire;
+        const rounded_geometry = geometry.roundedUp();
+        const round_wire = readerWireNeedsRounding(batch_wire) or readerWireNeedsRounding(first_wire);
+        var rounded = round_wire or (complete and !std.meta.eql(geometry, rounded_geometry));
+        while (true) {
+            headers.* = shaped;
+            if (complete) headers.* = try placement.withMediaGeometry(headers.*, if (rounded) rounded_geometry else geometry);
+            headers.* = try placement.withReaderWire(headers.*, json_only, batch_wire, first_wire, rounded);
+            if (mime_shape.known) headers.* = try placement.withReaderMime(headers.*, mime_shape.batch, mime_shape.first);
+            if (request.require_batch_contract and request.images.len > 1) headers.* = try placement.withReaderBatchContract(headers.*);
+            if (rounded) headers.* = try placement.withRoundedMediaMarker(headers.*);
+            const lease = cache.getOrDiscoverLeaseWithContext(http, endpoint, model, .read, headers.*, wait) catch |err| switch (err) {
+                error.InferenceDiscoveryRequiresJsonTransport => {
+                    if (json_only) return err;
+                    json_only = true;
+                    continue;
+                },
+                error.InferenceDiscoveryShapeRejected => {
+                    if (framed_failure) |failure| {
+                        if (failure == error.InferenceDiscoveryTooManyItems) return failure;
+                    }
+                    return err;
+                },
+                error.InferenceDiscoveryRequiresExactGeometry, error.InferenceDiscoveryTooManyItems, error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilityDiscoveryRejected => {
+                    if (rounded) {
+                        rounded = false;
+                        continue;
+                    }
+                    if (!json_only) {
+                        framed_failure = err;
+                        json_only = true;
+                        continue;
+                    }
+                    if (complete and err == error.RemoteCapabilityDiscoveryTransient) {
+                        complete = false;
+                        continue;
+                    }
+                    if (framed_failure) |failure| {
+                        if (failure == error.InferenceDiscoveryTooManyItems) return failure;
+                    }
+                    return err;
+                },
+                else => return err,
+            };
+            if (request.images.len > 1) {
+                if (request.require_batch_contract and !(if (lease.capabilities) |caps| caps.remote_result_cardinality_declared else false)) return error.InferenceDiscoveryTooManyItems;
+                if (lease.capabilities) |caps| {
+                    if (caps.result_cardinality != .one_per_item) return error.InferenceDiscoveryTooManyItems;
+                }
+            }
+            if (!json_only) {
+                if (lease.capabilities) |caps| {
+                    if (caps.framed_attachments and !framedReaderWireFits(caps, batch_wire, request.images.len)) {
+                        framed_failure = error.InferenceDiscoveryTooManyItems;
+                        json_only = true;
+                        rounded = false;
+                        continue;
+                    }
+                }
+            }
+            force_json.* = json_only;
+            return validateReaderPlacementGeometry(lease, geometry, request.images.len, !json_only);
+        }
+    }
+
+    fn validateReaderPlacementGeometry(lease: remote_capabilities.CapabilityLease, geometry: remote_capabilities.DiscoveryMediaGeometry, items: usize, framed_supported: bool) !remote_capabilities.CapabilityLease {
+        if (lease.capabilities) |caps| {
+            const framed = framed_supported and caps.framed_attachments;
+            const wire_limit = if (framed) caps.remote_framed_max_request_bytes else caps.remote_json_max_request_bytes;
+            const wire_content_bytes = if (framed) geometry.batch.framed else geometry.batch.encoded;
+            const exceeds_wire_lower_bound = if (wire_limit) |limit| wire_content_bytes > limit else false;
+            var transport_caps = caps;
+            transport_caps.framed_attachments = framed;
+            if (items > 1 and (!caps.batch.acceptsItems(items) or !geometry.fits(transport_caps) or exceeds_wire_lower_bound))
+                return error.InferenceDiscoveryTooManyItems;
+        }
+        return lease;
+    }
+
     fn readImagesWithConfig(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: readers.Request) ![]readers.Result {
-        return (try self.readImagesWithConfigReported(alloc, cfg, request)).items;
+        return self.readImageWindows(alloc, cfg, request, readImagesWithConfigReported);
     }
 
     fn readImagesWithConfigReported(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: readers.Request) !readers.BatchResult {
         var resolved_reader = try self.resolveReaderConfig(alloc, cfg);
         defer resolved_reader.deinit(alloc);
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved_reader.connection, resolved_reader.endpoint orelse "", .read);
+        defer if (scoped) |*client| client.deinit();
+        const http = if (scoped) |*client| client else self.http;
+        // Keep private capability leases and refreshes within this transport's lifetime.
+        var scoped_cache = remote_capabilities.Cache.init(std.heap.smp_allocator, http.io);
+        defer scoped_cache.deinit();
+        const capability_cache = if (scoped != null) &scoped_cache else self.capabilityCache();
         var execution_cfg = resolved_reader.config;
         var cloudflare_token: ?[]u8 = null;
         defer if (cloudflare_token) |token| alloc.free(token);
-        if (execution_cfg.provider == .cloudflare) {
+        if (execution_cfg.provider == .cloudflare and resolved_reader.connection == null) {
             var secret = try common_secrets.SecretValue.initConfigOrEnv(alloc, execution_cfg.bearer_token orelse execution_cfg.api_key, "CLOUDFLARE_API_TOKEN");
             defer secret.deinit(alloc);
             cloudflare_token = (try secret.resolveOwned(alloc, self.secret_store)) orelse return error.CloudflareCredentialMissing;
@@ -3735,24 +4636,26 @@ pub const Runtime = struct {
             capability_auth_count += 1;
         }
         capability_auth_count = try self.execution.routing.appendHeaders(&capability_auth_storage, capability_auth_count);
-        const capability_auth_headers = capability_auth_storage[0..capability_auth_count];
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        var capability_auth_headers = try placement.withShape(capability_auth_storage[0..capability_auth_count], .{ .items = @max(1, request.images.len), .media = request.images.len != 0, .modalities = .{ .image = request.images.len != 0 }, .output_tokens = discoveryOutputTokens(request.max_tokens orelse execution_cfg.max_tokens) });
+        var remote_geometry: ?remote_capabilities.DiscoveryMediaGeometry = null;
+        var json_size_hint: ?usize = null;
+        var force_json = false;
         const discovered_capabilities: ?inference_work.InferenceCapabilities = if (!local_reader and execution_cfg.provider == .antfly) blk: {
             const endpoint = execution_cfg.resolvedUrl() orelse return error.InvalidReaderConfig;
-            const lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
-                self.http,
-                endpoint,
-                execution_cfg.model orelse "",
-                .read,
-                capability_auth_headers,
-                self.execution.waitContext(),
-            );
+            const lease = try self.bindReaderPlacement(capability_cache, http, endpoint, execution_cfg, &placement, &capability_auth_headers, alloc, request, &remote_geometry, &json_size_hint, &force_json);
             capability_lease_fields = CapabilityLeaseFields.init(lease);
             capability_lease_fields.apply(&execution_cfg);
             try self.recordLeaseExecution(lease);
             break :blk lease.capabilities;
         } else try self.readerCapabilities(alloc, execution_cfg);
         if (discovered_capabilities) |capabilities| {
-            const inline_shape = try readerUriInvocationShape(alloc, capabilities, request);
+            const inline_shape = if (remote_geometry) |geometry| blk: {
+                for (request.images) |url| {
+                    if (remote_capabilities.inlineDiscoveryMime(url)) |mime| try capabilities.validateMimeType(mime);
+                }
+                break :blk ReaderUriInvocationShape{ .encoded_media_bytes = geometry.batch.encoded, .decoded_pixels = geometry.batch.pixels };
+            } else try readerUriInvocationShape(alloc, capabilities, request);
             try capabilities.validateInvocation(.read, .{
                 .item_count = request.images.len,
                 .modalities = .{ .image = true },
@@ -3773,7 +4676,7 @@ pub const Runtime = struct {
             return error.InvalidInferenceCapabilities;
         }
         if (execution_cfg.provider == .apple)
-            return readers.readWithConfigReported(alloc, self.http, execution_cfg, request, try self.appleReaderOptions());
+            return readers.readWithConfigReported(alloc, http, execution_cfg, request, try self.appleReaderOptions());
         if (local_reader) {
             const local = self.antfly_provider orelse return error.UnsupportedReaderProvider;
             if (self.model_execution_identity) |identity|
@@ -3797,8 +4700,15 @@ pub const Runtime = struct {
             return .{ .items = items, .execution = .{ .requested_items = items.len, .serial_items = items.len } };
         }
 
-        return readers.readWithConfigReported(alloc, self.http, execution_cfg, request, .{
+        return self.dispatchReaderUris(capability_cache, http, alloc, execution_cfg, request, capability_auth_headers, discovered_capabilities, json_size_hint);
+    }
+
+    fn dispatchReaderUris(self: *Runtime, capability_cache: *remote_capabilities.Cache, http: *httpx.Client, alloc: Allocator, execution_cfg: readers.Config, request: readers.Request, capability_auth_headers: []const [2][]const u8, caps: ?inference_work.InferenceCapabilities, json_size_hint: ?usize) !readers.BatchResult {
+        return readers.readWithConfigReported(alloc, http, execution_cfg, request, .{
+            .retry_after_ms = self.retry_after_ms,
             .source_table = self.execution.routing.source_table,
+            .max_request_bytes = if (caps) |value| value.remote_json_max_request_bytes else null,
+            .json_size_hint = json_size_hint,
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(
                 self.execution.cancellation.ptr,
@@ -3807,7 +4717,7 @@ pub const Runtime = struct {
         }) catch |err| {
             if (err == error.InferenceCapabilitiesStale and execution_cfg.provider == .antfly) {
                 const endpoint = execution_cfg.resolvedUrl() orelse return err;
-                try self.capabilityCache().invalidate(endpoint, execution_cfg.model orelse "", .read, capability_auth_headers);
+                try capability_cache.invalidateLease(endpoint, execution_cfg.model orelse "", .read, capability_auth_headers, try remote_capabilities.LeaseIdentity.init(execution_cfg.capability_token, execution_cfg.capability_revision));
             }
             return err;
         };
@@ -3844,13 +4754,22 @@ pub const Runtime = struct {
     }
 
     fn readEncodedImagesWithConfig(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: readers.EncodedRequest) ![]readers.Result {
-        return (try self.readEncodedImagesWithConfigReported(alloc, cfg, request)).items;
+        return self.readImageWindows(alloc, cfg, request, readEncodedImagesWithConfigReported);
     }
 
     fn readEncodedImagesWithConfigReported(self: *Runtime, alloc: Allocator, cfg: readers.Config, request: readers.EncodedRequest) !readers.BatchResult {
         try readers.validateEncodedRequest(request);
         var resolved_reader = try self.resolveReaderConfig(alloc, cfg);
         defer resolved_reader.deinit(alloc);
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved_reader.connection, resolved_reader.endpoint orelse "", .read);
+        defer if (scoped) |*client| client.deinit();
+        const http = if (scoped) |*client| client else self.http;
+        // Keep private capability leases and refreshes within this transport's lifetime.
+        var scoped_cache = remote_capabilities.Cache.init(std.heap.smp_allocator, http.io);
+        defer scoped_cache.deinit();
+        const capability_cache = if (scoped != null) &scoped_cache else self.capabilityCache();
         var execution_cfg = resolved_reader.config;
         try execution_cfg.validate();
         const local_reader = isLocalReaderProvider(execution_cfg.provider, execution_cfg.resolvedUrl());
@@ -3874,17 +4793,14 @@ pub const Runtime = struct {
             &capability_auth_storage,
             capability_auth_count,
         );
-        const capability_auth_headers = capability_auth_storage[0..capability_auth_count];
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        var capability_auth_headers = try placement.withShape(capability_auth_storage[0..capability_auth_count], .{ .items = @max(1, request.images.len), .media = request.images.len != 0, .modalities = .{ .image = request.images.len != 0 }, .output_tokens = discoveryOutputTokens(request.max_tokens orelse execution_cfg.max_tokens) });
+        var remote_geometry: ?remote_capabilities.DiscoveryMediaGeometry = null;
+        var json_size_hint: ?usize = null;
+        var force_json = false;
         const capabilities: ?inference_work.InferenceCapabilities = if (!local_reader and execution_cfg.provider == .antfly) blk: {
             const endpoint = execution_cfg.resolvedUrl() orelse return error.InvalidReaderConfig;
-            const lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
-                self.http,
-                endpoint,
-                execution_cfg.model orelse "",
-                .read,
-                capability_auth_headers,
-                self.execution.waitContext(),
-            );
+            const lease = try self.bindReaderPlacement(capability_cache, http, endpoint, execution_cfg, &placement, &capability_auth_headers, alloc, request, &remote_geometry, &json_size_hint, &force_json);
             capability_lease_fields = CapabilityLeaseFields.init(lease);
             capability_lease_fields.apply(&execution_cfg);
             try self.recordLeaseExecution(lease);
@@ -3896,17 +4812,24 @@ pub const Runtime = struct {
             var decoded_pixels: u64 = 0;
             const transport: inference_work.AttachmentTransport = if (local_reader)
                 .borrowed_binary
+            else if (force_json)
+                .data_uri
             else
                 remoteAttachmentTransport(resolved, .data_uri);
             use_framed_transport = transport == .segmented_framed_binary;
-            for (request.images) |image| {
-                try resolved.validateMimeType(image.mime_type);
-                const resident = try transport.wireSize(image.bytes.len, image.mime_type.len);
-                encoded_bytes = std.math.add(usize, encoded_bytes, resident) catch
-                    return error.InferenceEncodedBytesExceeded;
-                const pixels = try inference_work.encodedImagePixels(image.mime_type, image.bytes);
-                decoded_pixels = std.math.add(u64, decoded_pixels, pixels) catch
-                    return error.InferenceDecodedPixelsExceeded;
+            for (request.images) |image| try resolved.validateMimeType(image.mime_type);
+            if (remote_geometry) |geometry| {
+                encoded_bytes = if (use_framed_transport) geometry.batch.framed else geometry.batch.encoded;
+                decoded_pixels = geometry.batch.pixels;
+            } else {
+                for (request.images) |image| {
+                    const resident = try transport.wireSize(image.bytes.len, image.mime_type.len);
+                    encoded_bytes = std.math.add(usize, encoded_bytes, resident) catch
+                        return error.InferenceEncodedBytesExceeded;
+                    const pixels = try inference_work.encodedImagePixels(image.mime_type, image.bytes);
+                    decoded_pixels = std.math.add(u64, decoded_pixels, pixels) catch
+                        return error.InferenceDecodedPixelsExceeded;
+                }
             }
             try resolved.validateInvocation(.read, .{
                 .item_count = request.images.len,
@@ -3925,7 +4848,7 @@ pub const Runtime = struct {
             return error.InvalidInferenceCapabilities;
         }
         if (execution_cfg.provider == .apple)
-            return readers.readEncodedWithConfigReported(alloc, self.http, execution_cfg, request, try self.appleReaderOptions());
+            return readers.readEncodedWithConfigReported(alloc, http, execution_cfg, request, try self.appleReaderOptions());
         if (local_reader) {
             const local = self.antfly_provider orelse return error.UnsupportedReaderProvider;
             if (self.model_execution_identity) |identity|
@@ -3977,8 +4900,13 @@ pub const Runtime = struct {
         }
 
         if (use_framed_transport) {
-            return readers.readEncodedWithConfigReported(alloc, self.http, execution_cfg, request, .{
+            return readers.readEncodedWithConfigReported(alloc, http, execution_cfg, request, .{
+                .retry_after_ms = self.retry_after_ms,
                 .source_table = self.execution.routing.source_table,
+                .max_request_bytes = capabilities.?.remote_framed_max_request_bytes,
+                .max_attachments = capabilities.?.remote_framed_max_attachments,
+                .max_metadata_bytes = capabilities.?.remote_framed_max_metadata_bytes,
+                .max_mime_bytes = capabilities.?.remote_framed_max_mime_bytes,
                 .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
                 .cancellation = httpx.CancellationToken.fromCallback(
                     self.execution.cancellation.ptr,
@@ -3987,7 +4915,7 @@ pub const Runtime = struct {
             }) catch |err| {
                 if (err == error.InferenceCapabilitiesStale and execution_cfg.provider == .antfly) {
                     const endpoint = execution_cfg.resolvedUrl() orelse return err;
-                    try self.capabilityCache().invalidate(endpoint, execution_cfg.model orelse "", .read, capability_auth_headers);
+                    try capability_cache.invalidateLease(endpoint, execution_cfg.model orelse "", .read, capability_auth_headers, try remote_capabilities.LeaseIdentity.init(execution_cfg.capability_token, execution_cfg.capability_revision));
                 }
                 return err;
             };
@@ -4013,14 +4941,18 @@ pub const Runtime = struct {
             urls[i] = url;
             initialized += 1;
         }
-        var adapted = try self.readImagesWithConfigReported(alloc, execution_cfg, .{
+        const uri_request: readers.Request = .{
             .images = urls,
             .prompt = request.prompt,
             .max_tokens = request.max_tokens,
             .inline_content_trust = .trusted_internal,
             .source_fingerprint = request.source_fingerprint,
             .max_response_bytes = request.max_response_bytes,
-        });
+        };
+        var adapted = if (!local_reader and execution_cfg.provider == .antfly)
+            try self.dispatchReaderUris(capability_cache, http, alloc, execution_cfg, uri_request, capability_auth_headers, capabilities, json_size_hint)
+        else
+            try self.readImagesWithConfigReported(alloc, execution_cfg, uri_request);
         errdefer adapted.deinit(alloc);
         const items = adapted.items;
         if (items.len != request.images.len) return error.InvalidReaderResponse;
@@ -4032,6 +4964,8 @@ pub const Runtime = struct {
         return .{
             .items = items,
             .execution = adapted.execution,
+            .usage = adapted.usage,
+            .response_body_bytes = adapted.response_body_bytes,
         };
     }
 
@@ -4107,26 +5041,27 @@ pub const Runtime = struct {
     }
 
     fn transcribe(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
-        var cfg_parsed = try std.json.parseFromSlice(transcribing.Config, alloc, request.config_json, .{
-            .allocate = .alloc_always,
-            .ignore_unknown_fields = true,
-        });
+        var cfg_parsed = try parseTranscriberConfigAlloc(alloc, request.config_json);
         defer cfg_parsed.deinit();
         cfg_parsed.value.framed_attachments = false;
         cfg_parsed.value = self.routedTranscriberConfig(cfg_parsed.value);
         cfg_parsed.value.max_response_bytes = self.responseLimitForTask(.transcriber, 1);
-        // `transcribing` sends `api_key` verbatim: resolve the node default
-        // credential for this request only when it routed to the default endpoint.
-        const default_transcriber_credential = if (cfg_parsed.value.provider == .antfly and
-            cfg_parsed.value.api_key == null and cfg_parsed.value.bearer_token == null)
-            try self.resolveDefaultInferenceCredential(alloc, cfg_parsed.value.resolvedUrl())
-        else
-            null;
-        defer if (default_transcriber_credential) |token| alloc.free(token);
-        if (default_transcriber_credential) |token| cfg_parsed.value.api_key = token;
+        var resolved_transcriber = try self.resolveTranscriberConfig(alloc, cfg_parsed.value);
+        defer resolved_transcriber.deinit(alloc);
+        cfg_parsed.value = resolved_transcriber.config;
+        var connection_arena = std.heap.ArenaAllocator.init(alloc);
+        defer connection_arena.deinit();
+        var scoped = try self.inferenceConnectionHttp(connection_arena.allocator(), resolved_transcriber.connection, resolved_transcriber.endpoint orelse "", .transcribe);
+        defer if (scoped) |*client| client.deinit();
+        const http = if (scoped) |*client| client else self.http;
+        // Keep private capability leases and refreshes within this transport's lifetime.
+        var scoped_cache = remote_capabilities.Cache.init(std.heap.smp_allocator, http.io);
+        defer scoped_cache.deinit();
+        const capability_cache = if (scoped != null) &scoped_cache else self.capabilityCache();
         if (request.media.len > 0) {
             if (!request.inline_media_trusted) return error.UntrustedInlineMedia;
             if (!cfg_parsed.value.provider.supportsResolvedAudio() or request.media.len != 1) return error.UnsupportedTranscriptionMedia;
+            if (request.media[0].bytes.len > transcribing.effectiveMaxDownloadBytes(cfg_parsed.value.max_download_bytes)) return error.ResponseTooLarge;
         }
         const antfly_model = if (cfg_parsed.value.provider == .antfly)
             try requiredAntflyTranscriberModel(cfg_parsed.value)
@@ -4135,11 +5070,13 @@ pub const Runtime = struct {
 
         if (isLocalTranscriberProvider(cfg_parsed.value.provider, cfg_parsed.value.resolvedUrl())) {
             const local = self.antfly_provider orelse return error.UnsupportedTranscriberProvider;
+            const inline_audio = try localTranscriberSourceAlloc(alloc, request, cfg_parsed.value.max_download_bytes);
+            defer if (inline_audio) |uri| alloc.free(uri);
             const transcribe_request = transcribing.Request{
-                .url = request.source_text,
+                .url = inline_audio orelse request.source_text,
                 .language = cfg_parsed.value.language_code,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             };
             var result = if (local.transcribe_audio_with_context) |transcribe_audio|
                 try managed_embedder.AntflyProviderBoundary.call(
@@ -4183,11 +5120,12 @@ pub const Runtime = struct {
             capability_auth_count += 1;
         }
         capability_auth_count = try self.execution.routing.appendHeaders(&capability_auth_storage, capability_auth_count);
-        const capability_auth_headers = capability_auth_storage[0..capability_auth_count];
+        var placement: remote_capabilities.DiscoveryHeaders = .{};
+        const capability_auth_headers = try placement.withShape(capability_auth_storage[0..capability_auth_count], .{ .items = 1, .media = true, .modalities = .{ .audio = true }, .output_tokens = 0 });
         if (cfg_parsed.value.provider == .antfly) {
             const endpoint = cfg_parsed.value.resolvedUrl() orelse return error.InvalidTranscribingConfig;
-            const lease = try self.capabilityCache().getOrDiscoverLeaseWithContext(
-                self.http,
+            const lease = try capability_cache.getOrDiscoverLeaseWithContext(
+                http,
                 endpoint,
                 antfly_model.?,
                 .transcribe,
@@ -4206,27 +5144,21 @@ pub const Runtime = struct {
             capability_lease_fields.apply(&cfg_parsed.value);
         }
 
-        var cloudflare_token: ?[]u8 = null;
-        defer if (cloudflare_token) |token| alloc.free(token);
-        var execution_cfg = cfg_parsed.value;
-        if (execution_cfg.provider == .cloudflare) {
-            var secret = try common_secrets.SecretValue.initConfigOrEnv(alloc, execution_cfg.bearer_token orelse execution_cfg.api_key, "CLOUDFLARE_API_TOKEN");
-            defer secret.deinit(alloc);
-            cloudflare_token = (try secret.resolveOwned(alloc, self.secret_store)) orelse return error.CloudflareCredentialMissing;
-            execution_cfg.api_key = cloudflare_token;
-            execution_cfg.bearer_token = null;
-        }
+        const execution_cfg = cfg_parsed.value;
         var result = transcribing.transcribeWithConfig(
             alloc,
-            self.http,
+            http,
             execution_cfg,
             .{
                 .url = request.source_text,
                 .timestamps = cfg_parsed.value.timestamps orelse true,
-                .diarization = cfg_parsed.value.diarization orelse false,
+                .diarization = transcribing.configDiarization(cfg_parsed.value),
             },
             .{
+                .credential_manager = self.googleCredentialManager(),
+                .max_encoded_bytes_per_attachment = request.max_encoded_bytes_per_attachment,
                 .resolved_audio = if (request.media.len == 1) request.media[0].bytes else null,
+                .resolved_audio_content_type = if (request.media.len == 1) request.media[0].mime_type else null,
                 .source_table = self.execution.routing.source_table,
                 .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
                 .cancellation = httpx.CancellationToken.fromCallback(
@@ -4237,11 +5169,12 @@ pub const Runtime = struct {
         ) catch |err| {
             if (err == error.InferenceCapabilitiesStale and cfg_parsed.value.provider == .antfly) {
                 const endpoint = cfg_parsed.value.resolvedUrl() orelse return err;
-                try self.capabilityCache().invalidate(
+                try capability_cache.invalidateLease(
                     endpoint,
                     antfly_model.?,
                     .transcribe,
                     capability_auth_headers,
+                    try remote_capabilities.LeaseIdentity.init(execution_cfg.capability_token, execution_cfg.capability_revision),
                 );
             }
             return err;
@@ -4255,6 +5188,33 @@ pub const Runtime = struct {
         return try transcribing.speakerAttributedTextAlloc(alloc, &result);
     }
 
+    const connection_runtime = @import("generating/connection_runtime.zig");
+    const ResolvedInferenceConnection = connection_runtime.ResolvedInferenceConnection;
+
+    fn resolveGeneratorConnection(self: *const Runtime, arena: Allocator, generator: *generating_runtime.GeneratorConfig, task: connection_runtime.Task) !?ResolvedInferenceConnection {
+        return connection_runtime.resolveGenerator(self.inference_connections, arena, generator, task);
+    }
+
+    fn inferenceConnectionHttp(self: *Runtime, arena: Allocator, connection: ?ResolvedInferenceConnection, effective_url: []const u8, task: connection_runtime.Task) !?httpx.Client {
+        const resolved = connection orelse return null;
+        return try connection_runtime.client(arena, arena, self.http.io, resolved, effective_url, @tagName(task), .{
+            .principal = self.attribution_principal,
+            .metadata_json = self.attribution_metadata_json,
+            .workload = if (self.enable_index_attribution) .{
+                .operation = switch (task) {
+                    .generate => .index_generate,
+                    .extract => .index_extract,
+                    .decide => .index_decide,
+                    .transcribe => .index_transcribe,
+                    .read => .index_read,
+                },
+                .physical_table = self.execution.routing.source_table,
+            } else null,
+            .secret_store = self.secret_store,
+            .max_response_bytes = self.max_provider_response_bytes,
+        });
+    }
+
     fn extractGenerated(self: *Runtime, alloc: Allocator, requests: []const asset_producer.Request) !asset_producer.ProducedBatch {
         if (!requestsShareRoute(requests)) return error.BatchIncompatible;
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -4263,9 +5223,12 @@ pub const Runtime = struct {
         var parsed = try generated_extractor.parse(a, requests[0].config_json);
         defer parsed.deinit();
         var config = parsed.value;
+        const connection = try self.resolveGeneratorConnection(a, &config.generator, .extract);
         try self.routeGeneratorConfig(a, &config.generator);
-        var engine = self.constrainedRuntime();
-        const caps = try engine.capabilities(a, &config.generator);
+        var scoped_http = try self.inferenceConnectionHttp(a, connection, config.generator.url, .extract);
+        defer if (scoped_http) |*client| client.deinit();
+        var engine = self.constrainedRuntimeWithHttp(if (scoped_http) |*client| client else null);
+        const caps = try engine.capabilitiesForMedia(a, &config.generator, false);
         const mode = try caps.select(config.output, config.probabilities);
         config.generator.logprobs = config.probabilities == .token_logprobs;
         const texts = try a.alloc([]const u8, requests.len);
@@ -4305,7 +5268,60 @@ pub const Runtime = struct {
         return .{ .items = items, .execution = if (planned.windows.len == requests.len) constrainedExecution(generated.execution, requests.len) else inference_work.ExecutionReport.serial(requests.len) };
     }
 
-    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
+    fn hasUnits(alloc: Allocator, raw: []const u8) !bool {
+        if (!mayHaveUnits(raw)) return false;
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer parsed.deinit();
+        return parsed.value == .object and parsed.value.object.contains("units");
+    }
+
+    fn mayHaveUnits(raw: []const u8) bool {
+        return std.mem.indexOf(u8, raw, "\"units\"") != null or std.mem.indexOfScalar(u8, raw, '\\') != null;
+    }
+
+    pub fn extract(self: *Runtime, alloc: Allocator, request: asset_producer.Request) anyerror![]u8 {
+        const units = @import("unit_extraction.zig");
+        if (!mayHaveUnits(request.config_json)) return self.extractSingle(alloc, request);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var config = try std.json.parseFromSliceLeaky(std.json.Value, a, request.config_json, .{});
+        if (config != .object) return error.InvalidExtractionConfig;
+        const value = config.object.get("units") orelse return self.extractSingle(alloc, request);
+        const plan = try std.json.parseFromValueLeaky(units.Plan, a, value, .{});
+        _ = config.object.swapRemove("units");
+        try validateDecisionInput(a, request);
+        const raw = try std.json.Stringify.valueAlloc(a, config, .{});
+        const gate_config = if (plan.gate) |gate| blk: {
+            if (!(gate.min_probability >= 0 and gate.min_probability <= 1) or gate.model.len == 0) return error.InvalidExtractionConfig;
+            break :blk try std.json.Stringify.valueAlloc(a, .{ .version = "1", .decider = .{ .provider = "antfly", .model = gate.model }, .questions = .{gate.question} }, .{});
+        } else "";
+        var output: units.Output = .{};
+        var cursor: usize = 0;
+        while (plan.next(request.source_text, &cursor)) |start| {
+            try self.execution.check(platform.time.monotonicNs());
+            const text = std.mem.trimEnd(u8, request.source_text[start..cursor], " \r\n\t");
+            var item = request;
+            item.source_text = text;
+            item.source_parts_json = null;
+            item.source_fingerprint = null;
+            if (plan.gate) |gate| {
+                var tmp = std.heap.ArenaAllocator.init(alloc);
+                defer tmp.deinit();
+                item.producer_type = .decision;
+                item.config_json = gate_config;
+                if (!try gate.accepts(tmp.allocator(), try self.decide(tmp.allocator(), item))) continue;
+            }
+            item.producer_type = .extractor;
+            item.config_json = raw;
+            const extracted = try self.extractSingle(alloc, item);
+            defer alloc.free(extracted);
+            try output.append(a, extracted, start, text.len);
+        }
+        return std.json.Stringify.valueAlloc(alloc, .{ .offset_unit = "utf8_bytes", .entities = output.entities.items, .relations = output.relations.items }, .{});
+    }
+
+    fn extractSingle(self: *Runtime, alloc: Allocator, request: asset_producer.Request) ![]u8 {
         if (self.document_checkpoints != null) if (try self.extractDocumentDurably(alloc, request)) |output| return output;
         if (try generated_extractor.isGenerated(alloc, request.config_json)) {
             var batch = try self.extractGenerated(alloc, &.{request});
@@ -4316,15 +5332,21 @@ pub const Runtime = struct {
         }
         if (request.media.len > 0 and !request.inline_media_trusted) return error.UntrustedInlineMedia;
         for (request.media) |media| try validateEncodedMedia(media);
-        var cfg = try extracting.parseConfigFromSlice(alloc, request.config_json);
+        var transport_arena = std.heap.ArenaAllocator.init(alloc);
+        defer transport_arena.deinit();
+        var connection_context: ExtractorConnectionContext = .{ .arena = transport_arena.allocator() };
+        var cfg = try self.parseExtractorConfig(alloc, request.config_json, &connection_context, true);
         defer cfg.deinit(alloc);
-        try self.routeExtractorConfig(alloc, &cfg);
+        var scoped = try ScopedExtractorTransport.init(self, connection_context.arena, connection_context.connection, cfg.url);
+        defer scoped.deinit();
+        const transport = scoped.view(self);
 
         const local_extractor = isLocalExtractionProvider(cfg.provider, cfg.resolvedUrl());
+        const discovery_shape = try producerDiscoveryShape(alloc, &.{request});
         const capabilities = if (local_extractor)
             try self.extractorCapabilities(alloc, cfg)
         else
-            try self.bindExtractorCapabilityLease(alloc, &cfg);
+            try self.bindExtractorCapabilityLease(alloc, &cfg, discovery_shape, transport);
         if (capabilities) |resolved| {
             try validateExtractorInvocation(
                 alloc,
@@ -4382,7 +5404,7 @@ pub const Runtime = struct {
                 )
             else
                 return error.UnsupportedExtractionProvider;
-        } else extracting.extractWithConfigAndOptions(alloc, self.http, cfg, extract_request, .{
+        } else extracting.extractWithConfigAndOptions(alloc, transport.http, cfg, extract_request, .{
             .source_table = self.execution.routing.source_table,
             .timeout_ms = try self.execution.remainingTimeoutMs(platform.time.monotonicNs(), max_asset_provider_timeout_ms),
             .cancellation = httpx.CancellationToken.fromCallback(
@@ -4391,7 +5413,7 @@ pub const Runtime = struct {
             ),
         }) catch |err| {
             if (err == error.InferenceCapabilitiesStale)
-                try self.invalidateExtractorCapabilityLease(alloc, cfg);
+                try self.invalidateExtractorCapabilityLease(alloc, cfg, discovery_shape, transport);
             if (err == error.InvalidExtractionResponse) return error.InvalidExtractorResponse;
             return err;
         };
@@ -4456,6 +5478,164 @@ pub const Runtime = struct {
     }
 };
 
+test "asset producer runtime resolves an inference connection without inline overrides" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"private":{"kind":"inference","capabilities":["models.extract"],"inference":{"provider":"openai","url":"https://gateway.internal/v1","api_key":"${secret:gateway.key}","headers":{"X-Team":"documents"}}},"hosted":{"kind":"inference","capabilities":["models.generate"],"inference":{"provider":"openrouter"}},"aws":{"kind":"inference","capabilities":["models.generate"],"inference":{"provider":"bedrock","region":"eu-west-1"}},"workers":{"kind":"inference","capabilities":["models.extract"],"inference":{"provider":"cloudflare","account_id":"worker-account","gateway_id":"worker-gateway"}},"uncredentialed":{"kind":"inference","capabilities":["models.generate"],"inference":{"provider":"openai","url":"https://uncredentialed.internal/v1"}}}}
+    );
+    defer config.deinit();
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .inference_connections = &config.connections });
+    defer runtime.deinit();
+    var requested = try @import("antfly_generating").parseConfigFromSlice(a,
+        \\{"provider":"openai","model":"connections/private/models/gpt-4.1"}
+    );
+    defer requested.deinit(a);
+    try std.testing.expectEqualStrings("", requested.url);
+    var generator = requested;
+    const connection = (try runtime.resolveGeneratorConnection(a, &generator, .extract)).?;
+    try std.testing.expectEqualStrings("gpt-4.1", generator.model);
+    try std.testing.expectEqualStrings("https://gateway.internal/v1", generator.url);
+    try std.testing.expectEqualStrings("${secret:gateway.key}", generator.api_key.?);
+    try std.testing.expectEqualStrings("documents", connection.config.headers.get("X-Team").?);
+
+    generator = requested;
+    generator.url = "https://another.internal";
+    try std.testing.expectError(error.InvalidGeneratedExtractorConfig, runtime.resolveGeneratorConnection(a, &generator, .extract));
+    generator = requested;
+    generator.provider = .anthropic;
+    try std.testing.expectError(error.ModelTaskMismatch, runtime.resolveGeneratorConnection(a, &generator, .extract));
+
+    generator = .{ .provider = .openrouter, .model = "connections/hosted/models/vendor/model", .url = "" };
+    _ = (try runtime.resolveGeneratorConnection(a, &generator, .generate)).?;
+    try std.testing.expectEqualStrings("vendor/model", generator.model);
+    try std.testing.expectEqualStrings(@import("antfly_generating").defaultUrl(.openrouter), generator.url);
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    generator = .{ .provider = .bedrock, .model = "connections/aws/models/amazon.nova-lite-v1:0", .url = "" };
+    _ = (try runtime.resolveGeneratorConnection(arena.allocator(), &generator, .generate)).?;
+    try std.testing.expectEqualStrings("eu-west-1", generator.region.?);
+    try std.testing.expectEqualStrings("https://bedrock-runtime.eu-west-1.amazonaws.com", generator.url);
+
+    var cloudflare = try @import("antfly_generating").parseConfigFromSlice(a,
+        \\{"provider":"cloudflare","model":"connections/workers/models/@cf/meta/llama-3.3-70b-instruct-fp8-fast"}
+    );
+    defer cloudflare.deinit(a);
+    generator = cloudflare;
+    _ = (try runtime.resolveGeneratorConnection(arena.allocator(), &generator, .extract)).?;
+    try generator.validate();
+    try std.testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/worker-account/ai/v1", generator.url);
+    try std.testing.expectEqualStrings("worker-gateway", generator.gateway_id.?);
+
+    generator = .{ .provider = .openai, .model = "connections/uncredentialed/models/gpt-4.1", .url = "" };
+    try std.testing.expectError(error.MissingGeneratorCredentials, runtime.resolveGeneratorConnection(a, &generator, .generate));
+}
+
+test "asset producer transcriber resolves a managed provider connection" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"speech":{"kind":"inference","capabilities":["models.transcribe"],"inference":{"provider":"openai","url":"https://speech.internal/v1","api_key":"test-key","allow_private_ips":false,"headers":{"X-Team":"media"}}}}}
+    );
+    defer config.deinit();
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .inference_connections = &config.connections });
+    defer runtime.deinit();
+    const requested: transcribing.Config = .{ .provider = .openai, .model = "connections/speech/models/whisper-1" };
+    var resolved = try runtime.resolveTranscriberConfig(a, requested);
+    defer resolved.deinit(a);
+    try std.testing.expectEqualStrings("whisper-1", resolved.config.model.?);
+    try std.testing.expectEqualStrings("test-key", resolved.config.api_key.?);
+    try std.testing.expectEqualStrings("https://speech.internal/v1", resolved.endpoint.?);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var scoped = (try runtime.inferenceConnectionHttp(arena.allocator(), resolved.connection, resolved.endpoint.?, .transcribe)).?;
+    defer scoped.deinit();
+    try std.testing.expect(scoped.config.address_filter != null);
+    try std.testing.expectEqualStrings("media", scoped.config.default_headers.?[0][1]);
+    var overridden = requested;
+    overridden.api_key = "inline-key";
+    try std.testing.expectError(error.InvalidTranscribingConfig, runtime.resolveTranscriberConfig(a, overridden));
+}
+
+test "asset producer runtime resolves a managed reader connection" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"image":{"kind":"inference","capabilities":["models.read"],"inference":{"provider":"openai","url":"https://image.internal/v1","api_key":"fixture-key","headers":{"X-Team":"documents"}}}}}
+    );
+    defer config.deinit();
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .inference_connections = &config.connections });
+    defer runtime.deinit();
+    const requested: readers.Config = .{ .provider = .openai, .model = "connections/image/models/gpt-4.1" };
+    var resolved = try runtime.resolveReaderConfig(a, requested);
+    defer resolved.deinit(a);
+    try std.testing.expectEqualStrings("gpt-4.1", resolved.config.model.?);
+    try std.testing.expectEqualStrings("https://image.internal/v1", resolved.config.base_url.?);
+    try std.testing.expectEqualStrings("fixture-key", resolved.config.api_key.?);
+    try std.testing.expectEqualStrings("documents", resolved.connection.?.config.headers.get("X-Team").?);
+    var overridden = requested;
+    overridden.base_url = "https://caller.internal";
+    try std.testing.expectError(error.InvalidReaderConfig, runtime.resolveReaderConfig(a, overridden));
+}
+
+test "asset producer runtime resolves native extraction through the configured inference connection" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"runtime":{"kind":"inference","capabilities":["models.extract"],"inference":{"provider":"antfly","url":"https://extract.internal/ai/v1","headers":{"X-Team":"runtime-docs"}}},"workers":{"kind":"inference","capabilities":["models.extract"],"inference":{"provider":"cloudflare","account_id":"worker-account","gateway_id":"worker-gateway","url":"https://gateway.internal/extract","api_key":"fixture-token","allow_private_ips":false,"headers":{"X-Team":"documents"},"attribution":{"header":"X-Billing-Team","workloads":{"index_extract/receipts":"receipt-team"}}}}}}
+    );
+    defer config.deinit();
+    var client = httpx.Client.init(a, std.testing.io);
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .inference_connections = &config.connections });
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var context: Runtime.ExtractorConnectionContext = .{ .arena = arena.allocator() };
+    var cfg = try runtime.parseExtractorConfig(a,
+        \\{"provider":"cloudflare","model":"connections/workers/models/@cf/cloudflare/clairic","schema_version":2}
+    , &context, true);
+    defer cfg.deinit(a);
+    try std.testing.expectEqualStrings("@cf/cloudflare/clairic", cfg.model);
+    try std.testing.expectEqualStrings("https://gateway.internal/extract", cfg.url);
+    try std.testing.expectEqualStrings("worker-account", cfg.account_id.?);
+    try std.testing.expectEqualStrings("worker-gateway", cfg.gateway_id.?);
+    try std.testing.expectEqualStrings("fixture-token", cfg.api_key.?);
+    try std.testing.expectEqual(@as(u32, 2), cfg.schema_version);
+    try std.testing.expectEqualStrings("documents", context.connection.?.config.headers.get("X-Team").?);
+    try std.testing.expectError(error.InferenceAttributionDenied, runtime.inferenceConnectionHttp(context.arena, context.connection, cfg.url, .extract));
+    runtime.enable_index_attribution = true;
+    runtime.execution.routing.source_table = "receipts";
+    var scoped = (try runtime.inferenceConnectionHttp(context.arena, context.connection, cfg.url, .extract)).?;
+    defer scoped.deinit();
+    try std.testing.expect(scoped.config.address_filter != null);
+    const headers = scoped.config.default_headers.?;
+    try std.testing.expectEqualStrings("documents", headers[0][1]);
+    try std.testing.expectEqualStrings("receipt-team", headers[1][1]);
+    try std.testing.expectError(error.InvalidExtractionConfig, runtime.parseExtractorConfig(a,
+        \\{"provider":"cloudflare","model":"connections/workers/models/@cf/cloudflare/clairic","api_url":"https://caller.internal"}
+    , null, true));
+    try std.testing.expectError(error.ModelTaskMismatch, runtime.parseExtractorConfig(a,
+        \\{"provider":"pioneer","model":"connections/workers/models/@cf/cloudflare/clairic"}
+    , null, true));
+    var antfly_context: Runtime.ExtractorConnectionContext = .{ .arena = arena.allocator() };
+    var antfly_cfg = try runtime.parseExtractorConfig(a,
+        \\{"provider":"antfly","model":"connections/runtime/models/entities"}
+    , &antfly_context, true);
+    defer antfly_cfg.deinit(a);
+    var antfly_scoped = try Runtime.ScopedExtractorTransport.init(&runtime, antfly_context.arena, antfly_context.connection, antfly_cfg.url);
+    defer antfly_scoped.deinit();
+    const antfly_transport = antfly_scoped.view(&runtime);
+    try std.testing.expect(antfly_transport.cache != runtime.capabilityCache());
+    try std.testing.expectEqualStrings("entities", antfly_cfg.model);
+    try std.testing.expectEqualStrings("https://extract.internal/ai/v1", antfly_cfg.url);
+    try std.testing.expect(antfly_cfg.api_key == null);
+    try std.testing.expectEqualStrings("runtime-docs", antfly_transport.http.config.default_headers.?[0][1]);
+}
+
 test "asset producer runtime invocation context can only tighten configured controls" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -4515,6 +5695,22 @@ fn isLocalReaderProvider(provider: readers.Provider, url: ?[]const u8) bool {
 
 fn isLocalTranscriberProvider(provider: transcribing.Provider, url: ?[]const u8) bool {
     return provider == .antfly and url == null;
+}
+
+/// A transcriber's `transcribing.Config` from its stored producer JSON.
+fn parseTranscriberConfigAlloc(alloc: Allocator, config_json: []const u8) !std.json.Parsed(transcribing.Config) {
+    return std.json.parseFromSlice(transcribing.Config, alloc, config_json, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+}
+
+// Local callbacks retain their URL contract. Adapt caller-owned recordings at
+// this one boundary for single and batched calls; never fetch a private source
+// again or accept untrusted media through a batch shortcut.
+fn localTranscriberSourceAlloc(alloc: Allocator, request: asset_producer.Request, max_download_bytes: ?usize) !?[]u8 {
+    if (request.media.len == 0) return null;
+    if (!request.inline_media_trusted) return error.UntrustedInlineMedia;
+    if (request.media.len != 1) return error.UnsupportedTranscriptionMedia;
+    const media = request.media[0];
+    return try transcribing.inlineAudioSourceAlloc(alloc, media.bytes, media.mime_type, max_download_bytes);
 }
 
 fn requiredAntflyTranscriberModel(cfg: transcribing.Config) ![]const u8 {
@@ -4794,6 +5990,189 @@ fn inlineImagePixelsAlloc(
     defer alloc.free(decoded);
     std.base64.standard.Decoder.decode(decoded, encoded) catch return error.InvalidDataURI;
     return try inference_work.encodedImagePixels(declared_mime_type, decoded);
+}
+
+const ExtractorPromptDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+const ProducerItemDiscovery = struct {
+    shape: remote_capabilities.DiscoveryShape,
+    media_prompt: ?ExtractorPromptDigest = null,
+};
+
+fn producerItemDiscovery(alloc: Allocator, request: asset_producer.Request) !ProducerItemDiscovery {
+    const shape = try producerDiscoveryShape(alloc, &.{request});
+    return .{
+        .shape = shape,
+        .media_prompt = if (request.producer_type == .extractor and shape.media)
+            try extractorMediaPromptDigest(alloc, request)
+        else
+            null,
+    };
+}
+
+fn homogeneousDiscoveryShape(alloc: Allocator, requests: []const asset_producer.Request) !remote_capabilities.DiscoveryShape {
+    if (requests.len == 0) return .{ .items = 1, .output_tokens = 0 };
+    const first = try producerItemDiscovery(alloc, requests[0]);
+    return try extendDiscoveryShape(alloc, first, requests[1..]);
+}
+
+fn sameDiscoveryModalities(lhs: remote_capabilities.DiscoveryShape, rhs: remote_capabilities.DiscoveryShape) bool {
+    return lhs.media == rhs.media and @as(u8, @bitCast(lhs.modalities)) == @as(u8, @bitCast(rhs.modalities));
+}
+
+fn extendDiscoveryShape(alloc: Allocator, first: ProducerItemDiscovery, rest: []const asset_producer.Request) !remote_capabilities.DiscoveryShape {
+    var shape = first.shape;
+    for (rest) |request| {
+        const item = try producerItemDiscovery(alloc, request);
+        if (!sameDiscoveryModalities(first.shape, item.shape) or !std.meta.eql(first.media_prompt, item.media_prompt)) break;
+        shape.items += 1;
+    }
+    return shape;
+}
+
+fn extractorMediaPromptDigest(alloc: Allocator, request: asset_producer.Request) !ExtractorPromptDigest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    if (request.source_parts_json) |raw| {
+        const parts_json = std.mem.trimStart(u8, raw, " \t\r\n");
+        if (std.mem.startsWith(u8, parts_json, "[")) {
+            const PromptPart = struct { type: ?[]const u8 = null, text: ?[]const u8 = null };
+            const parts = try std.json.parseFromSlice([]const PromptPart, alloc, parts_json, .{ .ignore_unknown_fields = true });
+            defer parts.deinit();
+            var has_text = false;
+            for (parts.value) |part| {
+                if (!std.mem.eql(u8, part.type orelse continue, "text")) continue;
+                const value = part.text orelse continue;
+                if (has_text) hash.update("\n");
+                hash.update(value);
+                has_text = has_text or value.len != 0;
+            }
+        } else hash.update(if (raw.len != 0) raw else request.source_text);
+    } else hash.update(request.source_text);
+    var digest: ExtractorPromptDigest = undefined;
+    hash.final(&digest);
+    return digest;
+}
+
+fn producerDiscoveryShape(alloc: Allocator, requests: []const asset_producer.Request) !remote_capabilities.DiscoveryShape {
+    var shape: remote_capabilities.DiscoveryShape = .{ .items = @max(1, requests.len), .output_tokens = 0 };
+    const Part = struct {
+        type: ?[]const u8 = null,
+        mime_type: ?[]const u8 = null,
+        url: ?[]const u8 = null,
+        data: ?[]const u8 = null,
+    };
+    for (requests) |request| {
+        for (request.media) |media| {
+            shape.media = true;
+            if (inference_work.modalityForMimeType(media.mime_type)) |modalities|
+                mergeInferenceModalities(&shape.modalities, modalities);
+        }
+        if (request.source_parts_json) |raw| {
+            const parts_json = std.mem.trimStart(u8, raw, " \t\r\n");
+            if (parts_json.len == 0 or parts_json[0] != '[') {
+                const extraction = request.producer_type == .extractor and raw.len != 0;
+                shape.modalities.text = shape.modalities.text or
+                    (if (extraction) true else request.source_text.len != 0);
+                continue;
+            }
+            var parts = try std.json.parseFromSlice([]const Part, alloc, parts_json, .{ .ignore_unknown_fields = true });
+            defer parts.deinit();
+            var has_content = request.media.len != 0;
+            for (parts.value) |part| {
+                const kind = part.type orelse continue;
+                has_content = has_content or !std.mem.eql(u8, kind, "metadata");
+                if (std.mem.eql(u8, kind, "text")) {
+                    shape.modalities.text = true;
+                } else if (std.mem.eql(u8, kind, "image_url")) {
+                    shape.media = true;
+                    shape.modalities.image = true;
+                } else if (std.mem.eql(u8, kind, "media")) {
+                    shape.media = true;
+                    const mime = part.mime_type orelse remote_capabilities.inlineDiscoveryMime(part.url orelse part.data orelse "");
+                    if (mime) |mime_type| {
+                        if (inference_work.modalityForMimeType(mime_type)) |modalities|
+                            mergeInferenceModalities(&shape.modalities, modalities);
+                    }
+                }
+            }
+            if (request.producer_type == .generator and !has_content)
+                shape.modalities.text = shape.modalities.text or request.source_text.len != 0;
+        } else {
+            // OCR metadata prototypes describe an image before any bytes are rendered.
+            if (request.producer_type == .extractor and request.media.len == 0 and request.source_text.len == 0) {
+                if (inference_work.modalityForMimeType(request.content_type)) |modalities| {
+                    mergeInferenceModalities(&shape.modalities, modalities);
+                    shape.media = shape.media or @as(u8, @bitCast(modalities)) & ~@as(u8, 1) != 0;
+                }
+            }
+            shape.modalities.text = shape.modalities.text or ((request.producer_type == .extractor or request.media.len == 0) and request.source_text.len != 0);
+        }
+    }
+    return shape;
+}
+
+test "asset producer runtime separates extractor media prompts during discovery" {
+    const alloc = std.testing.allocator;
+    const media = &.{asset_producer.EncodedMedia{ .bytes = "", .mime_type = "image/png" }};
+    const first: asset_producer.Request = .{
+        .producer_type = .extractor,
+        .config_json = "{}",
+        .source_text = "read",
+        .media = media,
+    };
+    var same = first;
+    same.source_parts_json = "[{\"type\":\"text\",\"text\":\"read\"}]";
+    var other = first;
+    other.source_text = "describe";
+    const window = try homogeneousDiscoveryShape(alloc, &.{ first, same, other });
+    try std.testing.expectEqual(@as(usize, 2), window.items);
+    try std.testing.expect(window.media and window.modalities.image);
+}
+
+test "asset producer runtime discovers inferred media and OCR prototypes" {
+    const alloc = std.testing.allocator;
+    var request: asset_producer.Request = .{
+        .producer_type = .extractor,
+        .config_json = "{}",
+        .source_text = "",
+        .source_parts_json = "[{\"type\":\"text\",\"text\":\"extract\"},{\"type\":\"media\",\"url\":\"data:image/png;base64,AA==\"}]",
+    };
+    const shape = try producerDiscoveryShape(alloc, &.{request});
+    try std.testing.expect(shape.media and shape.modalities.text and shape.modalities.image);
+    request.source_parts_json = null;
+    request.content_type = "image/png";
+    const prototype = try producerDiscoveryShape(alloc, &.{request});
+    try std.testing.expect(prototype.media and prototype.modalities.image and !prototype.modalities.text);
+
+    var header: [64]u8 = undefined;
+    const unknown = remote_capabilities.DiscoveryShape{ .items = 1, .media = true, .modalities = .{ .text = true }, .output_tokens = 0 };
+    try std.testing.expectEqualStrings("4:1:1:0:-", try unknown.formatHeader(&header));
+}
+
+test "asset producer runtime discovers structured media without fallback text" {
+    const alloc = std.testing.allocator;
+    const parts = "[{\"type\":\"image_url\",\"image_url\":{\"url\":\"https://example.test/image\"}}]";
+    for ([_]asset_producer.ProducerType{ .generator, .extractor }) |producer_type| {
+        const structured: asset_producer.Request = .{
+            .producer_type = producer_type,
+            .config_json = "{}",
+            .source_text = "fallback",
+            .source_parts_json = parts,
+        };
+        var plain = structured;
+        plain.source_parts_json = null;
+        const media_shape = try homogeneousDiscoveryShape(alloc, &.{ structured, plain, plain });
+        try std.testing.expectEqual(@as(usize, 1), media_shape.items);
+        try std.testing.expect(media_shape.media and media_shape.modalities.image);
+        try std.testing.expect(!media_shape.modalities.text);
+        const text_shape = try homogeneousDiscoveryShape(alloc, &.{ plain, plain });
+        try std.testing.expectEqual(@as(usize, 2), text_shape.items);
+        try std.testing.expect(text_shape.modalities.text and !text_shape.media);
+    }
+}
+
+fn discoveryOutputTokens(value: ?i64) ?usize {
+    return if (value) |tokens| std.math.cast(usize, tokens) else null;
 }
 
 fn remoteAttachmentTransport(capabilities: ?inference_work.InferenceCapabilities, fallback: inference_work.AttachmentTransport) inference_work.AttachmentTransport {
@@ -5150,7 +6529,7 @@ fn validateExtractorBatchCompatibility(
     // An executor that advertises no batching (the GLiNER boundary contract:
     // mode = .none, max_items = 1 -- see resolvedExecutorBatchImplementation
     // in zig/pkg/inference/src/server/server.zig) is not a malformed
-    // capability, it is simply not batchable. `canExtractBatch` already
+    // capability, it is simply not batchable. `extractorBatchMode` already
     // treats this as "return false, use sequential production" without
     // erroring; this gate must classify it the same way its caller
     // (`produceBatch`'s `error.BatchIncompatible => {}` fallback) expects, so
@@ -5301,7 +6680,7 @@ test "asset producer runtime media accounting follows attachment transport" {
     try std.testing.expectEqual(@as(usize, 32), extractor_encoded.encoded_media_bytes);
 }
 
-test "asset producer runtime remote planning uses resolved framed transport" {
+test "asset producer runtime reserves remote fallback transport while enabling framed execution" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
@@ -5404,12 +6783,8 @@ test "asset producer runtime remote planning uses resolved framed transport" {
             const caps = (try runtime.producer().capabilitiesForRequests(alloc, &.{request})).?;
             try std.testing.expectEqual(framed, caps.framed_attachments);
             const plan = try runtime.producer().invocationMemoryForRequests(alloc, &.{request});
-            const fallback: inference_work.AttachmentTransport = if (kind == .reader) .data_uri else .base64_payload;
-            try std.testing.expectEqual(if (framed) inference_work.AttachmentTransport.segmented_framed_binary else fallback, plan.attachment_transport);
-            if (framed) {
-                try std.testing.expectEqual(png.len, try plan.attachment_transport.peakResidentSize(png.len, "image/png".len));
-                try std.testing.expectEqual(png.len, try plan.attachment_transport.wireSize(png.len, "image/png".len));
-            }
+            const fallback: inference_work.AttachmentTransport = if (kind == .extractor) .base64_payload else .data_uri;
+            try std.testing.expectEqual(fallback, plan.attachment_transport);
             if (kind == .generator) try std.testing.expect(plan.fixed_bytes < client.maxResponseSize());
             if (kind == .generator) {
                 var generated: ?[]u8 = null;
@@ -5792,6 +7167,57 @@ fn encodeReaderResults(alloc: Allocator, content_type: []const u8, results: []re
     return try out.toOwnedSlice(alloc);
 }
 
+fn encodeReaderPageBatch(
+    alloc: Allocator,
+    requests: []const asset_producer.Request,
+    results: []readers.Result,
+    execution: inference_work.ExecutionReport,
+) !asset_producer.ProducedBatch {
+    try execution.validate();
+    if (results.len != requests.len or execution.requested_items != requests.len) return error.InvalidReaderResponse;
+    const items = try alloc.alloc(asset_producer.ProducedItem, requests.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (items[0..initialized]) |item| switch (item.result) {
+            .value => |value| if (value.len > 0) alloc.free(value),
+            .item_error => {},
+        };
+        alloc.free(items);
+    }
+    for (requests, items, 0..) |request, *item, i| {
+        const result = &results[i];
+        item.* = .{
+            .identity = .{
+                .item_id = request.item_id,
+                .source_fingerprint = request.source_fingerprint,
+                .page_number = request.page_number,
+            },
+            .result = if (readers.completionError(result.*)) |cause|
+                .{ .item_error = .{ .cause = cause, .retryable = false } }
+            else
+                .{ .value = try encodeReaderResults(alloc, request.content_type, results[i..][0..1]) },
+        };
+        initialized += 1;
+    }
+    return .{ .items = items, .execution = execution };
+}
+
+test "asset producer runtime preserves remote reader healthy pages beside unresolved ones" {
+    const a = std.testing.allocator;
+    const requests = [_]asset_producer.Request{
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "first", .page_number = 9 },
+        .{ .producer_type = .reader, .config_json = "", .source_text = "", .content_type = "text/plain", .item_id = "second", .page_number = 10 },
+    };
+    var results = [_]readers.Result{ .{ .text = try a.dupe(u8, "indexed text") }, .{ .text = "", .completion = .unresolved } };
+    defer for (&results) |*result| readers.deinitResult(a, result);
+    var batch = try encodeReaderPageBatch(a, &requests, &results, .{ .requested_items = 2, .serial_items = 2 });
+    defer batch.deinit(a);
+    try batch.validateForRequests(&requests);
+    try std.testing.expectEqualStrings("indexed text", batch.items[0].result.value);
+    try std.testing.expectEqual(error.DocumentUnresolved, batch.items[1].result.item_error.cause);
+    try std.testing.expect(!batch.items[1].result.item_error.retryable);
+}
+
 test "plain singleton reader output transfers its text buffer" {
     const allocator = std.testing.allocator;
     const text = try allocator.dupe(u8, "page text");
@@ -6047,7 +7473,23 @@ fn extractionResultsJsonAlloc(
     return extractionResultsJsonAllocExpected(alloc, response_json, .{ .model = expected_model, .item_count = wire_ids.len }, wire_ids, output_ids);
 }
 
-fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation) !std.json.Parsed(std.json.Value) {
+fn retainExtractionProofFields(object: *std.json.ObjectMap, fields: []const []const u8) void {
+    var index: usize = 0;
+    while (index < object.count()) {
+        const name = object.keys()[index];
+        for (fields) |field| {
+            if (std.mem.eql(u8, name, field)) break;
+        } else {
+            _ = object.swapRemove(name);
+            continue;
+        }
+        index += 1;
+    }
+}
+
+const extraction_model_attribution_fields: []const []const u8 = &.{ "alias", "provider", "model", "revision", "revision_source", "identity" };
+
+fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, materialize_shared: bool) !std.json.Parsed(std.json.Value) {
     var raw = extracting.parseResponse(alloc, response_json, expected) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidExtractorResponse,
@@ -6064,13 +7506,42 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
     defer typed.deinit();
     const version = if (raw.value.object.get("schema_version")) |value| try extractionInteger(alloc, value) else 1;
     const data = raw.value.object.get("data").?.array.items;
-    for (data, typed.value.data) |item, typed_item| try validateExtractionResult(alloc, item, typed_item, version == 2);
+    for (data, typed.value.data) |*item, typed_item| {
+        try validateExtractionResult(alloc, item.*, typed_item, version == 2);
+        if (typed_item.extraction_provenance) |provenance| {
+            if (provenance.version != 1) return error.InvalidExtractorResponse;
+            const proof = &item.object.getPtr("extraction_provenance").?.object;
+            retainExtractionProofFields(proof, &.{ "version", "producer", "verifiers" });
+            retainExtractionProofFields(&proof.getPtr("producer").?.object, extraction_model_attribution_fields);
+            if (provenance.verifiers) |verifiers| {
+                if (verifiers.len > 16) return error.InvalidExtractorResponse;
+                for (proof.getPtr("verifiers").?.array.items) |*verifier|
+                    retainExtractionProofFields(&verifier.object, extraction_model_attribution_fields);
+            }
+        }
+    }
+    // Persist only the public provenance fields from the provider response.
+    // The envelope shares its execution identity across accepted rows.
+    if (typed.value.model_attribution != null) {
+        const model = raw.value.object.getPtr("model_attribution").?;
+        retainExtractionProofFields(&model.object, extraction_model_attribution_fields);
+        if (materialize_shared) {
+            const a = raw.arena.allocator();
+            var fields: std.json.ObjectMap = .{};
+            try fields.put(a, "version", .{ .integer = 1 });
+            try fields.put(a, "producer", model.*);
+            for (data) |*item| {
+                const supplied = item.object.get("extraction_provenance") orelse .null;
+                if (supplied == .null) try item.object.put(a, "extraction_provenance", .{ .object = fields });
+            }
+        }
+    }
     return raw;
 }
 
 fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expected: extracting.ResponseExpectation, wire_id: ?[]const u8, whole_envelope: bool) ![]u8 {
     if (expected.item_count != 1) return error.InvalidWorkIdentity;
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, !whole_envelope);
     defer raw.deinit();
     const item = raw.value.object.get("data").?.array.items[0];
     const id = item.object.get("id") orelse .null;
@@ -6079,7 +7550,11 @@ fn extractionResultJsonAlloc(alloc: Allocator, response_json: []const u8, expect
     } else if (id != .null) return error.InvalidExtractorResponse;
     // The single-item wire request remains anonymous, even if the enclosing
     // enrichment has a durable item_id. Never invent or accept another ID.
-    if (whole_envelope) return alloc.dupe(u8, response_json);
+    if (whole_envelope) {
+        if ((raw.value.object.get("model_attribution") orelse .null) != .null or (item.object.get("extraction_provenance") orelse .null) != .null)
+            return std.json.Stringify.valueAlloc(alloc, raw.value, .{});
+        return alloc.dupe(u8, response_json);
+    }
     return std.json.Stringify.valueAlloc(alloc, item, .{});
 }
 
@@ -6101,7 +7576,7 @@ fn extractionResultsJsonAllocExpected(
         entry.value_ptr.* = index;
     }
 
-    var raw = try parseExtractionResponse(alloc, response_json, expected);
+    var raw = try parseExtractionResponse(alloc, response_json, expected, true);
     defer raw.deinit();
     const raw_data = raw.value.object.get("data").?;
 
@@ -6273,6 +7748,30 @@ fn exerciseSingleExtractionResponse(alloc: Allocator) !void {
 test "asset producer runtime single extractor response preserves v2 extensions and ownership" {
     try exerciseSingleExtractionResponse(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSingleExtractionResponse, .{});
+}
+
+test "asset producer runtime retains shared extractor attribution in artifact rows" {
+    const a = std.testing.allocator;
+    const response =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/extractor:safetensors"},"data":[{"entities":[]}]}
+    ;
+    const bytes = try extractionResultJsonAlloc(a, response, .{ .model = "alias", .item_count = 1 }, null, false);
+    defer a.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer parsed.deinit();
+    const provenance = parsed.value.object.get("extraction_provenance").?.object;
+    try std.testing.expectEqualStrings("owner/extractor:safetensors", provenance.get("producer").?.object.get("model").?.string);
+
+    const with_private_metadata =
+        \\{"object":"extraction","model":"alias","model_attribution":{"alias":"alias","provider":"antfly","model":"owner/model","private_trace":"private"},"data":[{"entities":[],"extraction_provenance":{"version":1,"private_trace":"private","producer":{"alias":"leaf","provider":"antfly","model":"owner/leaf","private_trace":"private"},"verifiers":[{"alias":"check","provider":"antfly","model":"owner/check","private_trace":"private"}]}}]}
+    ;
+    for ([_]bool{ false, true }) |whole| {
+        const cleaned = try extractionResultJsonAlloc(a, with_private_metadata, .{ .model = "alias", .item_count = 1 }, null, whole);
+        defer a.free(cleaned);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "private_trace") == null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/leaf") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cleaned, "owner/check") != null);
+    }
 }
 
 test "asset producer runtime single extractor response rejects malformed envelopes and typed values" {
@@ -6796,10 +8295,10 @@ fn parseAntflyGenerateBatchResponseAlloc(
     const data = parsed.value.object.get("data") orelse return error.InvalidGenerateBatchResponse;
     if (data != .array) return error.InvalidGenerateBatchResponse;
 
-    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     var seen = try alloc.alloc(bool, requests.len);
     defer alloc.free(seen);
     @memset(seen, false);
+    const out = try alloc.alloc(asset_producer.ProducedItem, requests.len);
     errdefer {
         for (out, seen) |item, was_seen| if (was_seen) switch (item.result) {
             .value => |value| if (value.len > 0) alloc.free(value),
@@ -6852,7 +8351,7 @@ fn parseAntflyGenerateBatchResponseAlloc(
         if (response == .null) return error.InvalidGenerateBatchResponse;
         out[index] = .{
             .identity = identity,
-            .result = .{ .value = try generateResponseContentAlloc(alloc, response) },
+            .result = .{ .value = try generateResponseContentAlloc(alloc, response, requests[index].require_complete_generation) },
         };
         seen[index] = true;
     }
@@ -6895,14 +8394,25 @@ fn nonNegativeJsonUsize(value: ?std.json.Value) !usize {
     return std.math.cast(usize, raw.integer) orelse error.InvalidGenerateBatchExecutionReport;
 }
 
-fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value) ![]u8 {
+fn generateResponseContentAlloc(alloc: Allocator, response: std.json.Value, require_complete: bool) ![]u8 {
     if (response != .object) return error.InvalidGenerateBatchResponse;
     const choices = response.object.get("choices") orelse return error.InvalidGenerateBatchResponse;
     if (choices != .array or choices.array.items.len == 0) return error.InvalidGenerateBatchResponse;
     const choice = choices.array.items[0];
     if (choice != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const reason = choice.object.get("finish_reason") orelse return error.InferenceOutputIncomplete;
+        if (reason != .string or !std.mem.eql(u8, reason.string, "stop")) return error.InferenceOutputIncomplete;
+    }
     const message = choice.object.get("message") orelse return error.InvalidGenerateBatchResponse;
     if (message != .object) return error.InvalidGenerateBatchResponse;
+    if (require_complete) {
+        const content = message.object.get("content") orelse return error.InvalidGenerateBatchResponse;
+        if (content != .string) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("refusal")) |reason| if (reason != .null) return error.InvalidGenerateBatchResponse;
+        if (message.object.get("tool_calls")) |calls| if (calls != .null and (calls != .array or calls.array.items.len != 0)) return error.InvalidGenerateBatchResponse;
+        return alloc.dupe(u8, content.string);
+    }
     const content = message.object.get("content") orelse return try alloc.dupe(u8, "");
     return switch (content) {
         .string => |text| try alloc.dupe(u8, text),
@@ -7649,8 +9159,14 @@ test "asset producer runtime batches compatible antfly generator requests" {
     defer io_impl.deinit();
     const io = io_impl.io();
 
+    const Fixture = struct {
+        fn discover(req: httpx.testing_mod.RequestInfo) !void {
+            if (req.header(remote_capabilities.discovery_shape_header)) |shape|
+                try std.testing.expectEqualStrings("2:2:1:24", shape);
+        }
+    };
     var server = try httpx.TestServer.start(alloc, io, &.{
-        .{ .method = .GET, .path = "/ai/v1/models", .respond = .{
+        .{ .method = .GET, .path = "/ai/v1/models", .assert_request = Fixture.discover, .respond = .{
             .body = "{\"generators\":{\"local-generator\":{\"inputs\":[\"text\",\"image\"],\"inference_capabilities\":{\"task\":\"generate\",\"batch\":{\"mode\":\"serial_compatibility\",\"preferred_items\":8,\"max_items\":128,\"max_encoded_bytes\":104857600,\"max_decoded_pixels\":0,\"max_media_parts_per_item\":8,\"per_item_failures\":true}}}}}",
         } },
         .{ .method = .POST, .path = "/generate/batch", .assert_request = expectAntflyGenerateBatchRequest, .respond = .{
@@ -7706,8 +9222,9 @@ test "asset producer runtime batches compatible antfly generator requests" {
     };
 
     try group.concurrent(io, Fiber.run, .{ alloc, producer, cfg_json, &results, &run_err });
-    try server.handleOne();
-    try server.handleOne();
+    try server.handleOne(); // invocation
+    try server.handleOne(); // execution
+    try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
     try group.await(io);
     if (run_err) |err| return err;
     defer {
@@ -7738,6 +9255,11 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     const Auth = struct {
         fn check(request: httpx.testing_mod.RequestInfo) !void {
             try std.testing.expectEqualStrings("Bearer reader-bearer", request.header("Authorization") orelse return error.MissingHeader);
+            if (request.method == .GET) {
+                if (request.header(remote_capabilities.discovery_shape_header)) |shape|
+                    // Planning may probe one item before binding the full batch.
+                    try std.testing.expect(std.mem.eql(u8, shape, "2:1:2:-") or std.mem.eql(u8, shape, "2:2:2:-"));
+            }
             if (framed and request.method == .POST) {
                 try std.testing.expectEqualStrings(httpx.attachment_envelope.content_type, request.header("Content-Type") orelse return error.MissingHeader);
                 var envelope = try httpx.attachment_envelope.parseAlloc(std.testing.allocator, request.body, .{});
@@ -7752,7 +9274,7 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
             }
         }
     };
-    const catalog = if (framed) "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":true,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}" else "{\"readers\":{\"florence\":{\"inputs\":[\"text\",\"image\"],\"inference_capabilities\":{\"task\":\"read\",\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_bytes\":33554432,\"max_decoded_pixels\":0,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}";
+    const catalog = if (framed) "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":true,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}" else "{\"readers\":{\"florence\":{\"inputs\":[\"image\"],\"inference_capabilities\":{\"version\":4,\"task\":\"read\",\"input_modalities\":[\"image\"],\"accepted_mime_types\":[\"image/png\"],\"input_granularity\":\"page\",\"output\":\"read_result\",\"result_cardinality\":\"one_per_item\",\"prompt_policy\":\"explicit\",\"borrowed_attachments\":false,\"framed_attachments\":false,\"task_limits\":{\"max_text_bytes_per_item\":81920,\"max_input_tokens_per_item\":null,\"max_output_tokens_per_item\":1024,\"max_candidates_per_request\":null,\"max_schema_bytes\":null},\"transport_limits\":{\"json\":{\"max_request_bytes\":8388608},\"framed_attachments\":{\"max_request_bytes\":134217728,\"max_metadata_bytes\":16777216,\"max_attachments\":1024,\"max_mime_bytes\":1024}},\"batch\":{\"mode\":\"native\",\"preferred_items\":2,\"max_items\":2,\"max_encoded_media_bytes\":104857600,\"max_decoded_pixels\":1000000,\"max_media_parts_per_item\":1,\"per_item_failures\":false}}}}}";
     const resolved = (try remote_capabilities.parseModelCapabilities(alloc, catalog, "florence", .read)).?;
     try resolved.validate();
     var server = try httpx.TestServer.start(alloc, io, &.{
@@ -7797,6 +9319,7 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
     var result: ?asset_producer.ProducedBatch = null;
     var run_err: ?anyerror = null;
     var group = std.Io.Group.init;
+    defer group.cancel(io);
     const Fiber = struct {
         fn run(
             a: Allocator,
@@ -7816,9 +9339,25 @@ fn testRemoteReaderIdentity(comptime framed: bool) !void {
         }
     };
     try group.concurrent(io, Fiber.run, .{ alloc, producer, &requests, &result, &run_err });
-    try server.handleOne();
-    try server.handleOne();
+    var serving = std.Io.Group.init;
+    defer serving.cancel(io);
+    var server_err: ?anyerror = null;
+    const Serve = struct {
+        fn run(s: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            while (true) s.handleOne() catch |err| {
+                failure.* = err;
+                return;
+            };
+        }
+    };
+    try serving.concurrent(io, Serve.run, .{ &server, &server_err });
     try group.await(io);
+    // Capability leases can reuse discovery, so the fixture must not wait for
+    // a fixed request count after the producer has completed successfully.
+    serving.cancel(io);
+    if (server_err) |err| {
+        if (err != error.Canceled) return err;
+    }
     if (run_err) |err| return err;
     var batch = result.?;
     defer batch.deinit(alloc);
@@ -7890,8 +9429,8 @@ test "asset producer runtime preserves generator item failures" {
         }
     };
     try group.concurrent(io, Fiber.run, .{ alloc, producer, &requests, &result, &run_err });
-    try server.handleOne();
-    try server.handleOne();
+    try server.handleOne(); // invocation
+    try server.handleOne(); // execution
     try group.await(io);
     if (run_err) |err| return err;
     var batch = result.?;
@@ -8499,6 +10038,8 @@ test "asset producer runtime batches compatible antfly transcriber requests" {
             _ = self.transcribe_calls.fetchAdd(1, .monotonic);
             try std.testing.expectEqualStrings("local-transcriber", model);
             try std.testing.expectEqualStrings("en-US", request.language.?);
+            if (std.mem.startsWith(u8, request.url, "gs://")) return error.TestUnexpectedResult;
+            if (std.mem.startsWith(u8, request.url, "data:")) try std.testing.expectEqualStrings("data:audio/wav;base64,ZmFrZQ==", request.url);
             const text = if (std.mem.endsWith(u8, request.url, "a.wav")) "first transcript" else "second transcript";
             return .{
                 .text = try a.dupe(u8, text),
@@ -8559,6 +10100,26 @@ test "asset producer runtime batches compatible antfly transcriber requests" {
     try std.testing.expectEqualStrings("first transcript", results[0]);
     try std.testing.expectEqualStrings("second transcript", results[1]);
     try std.testing.expectEqual(@as(usize, 2), local.transcribe_calls.load(.monotonic));
+    const borrowed_request = asset_producer.Request{
+        .producer_type = .transcriber,
+        .config_json = requests[0].config_json,
+        .source_text = "gs://private/must-not-fetch.wav",
+        .content_type = "text/plain",
+        .inline_media_trusted = true,
+        .media = &.{.{ .bytes = "fake", .mime_type = "audio/wav" }},
+    };
+    const borrowed_plan = try producer.invocationMemoryForRequests(alloc, &.{borrowed_request});
+    try std.testing.expectEqual(inference_work.AttachmentTransport.data_uri, borrowed_plan.attachment_transport);
+    const borrowed = try runtime.transcribe(alloc, borrowed_request);
+    defer alloc.free(borrowed);
+    try std.testing.expectEqualStrings("second transcript", borrowed);
+    try std.testing.expectError(error.ResponseTooLarge, runtime.transcribe(alloc, .{
+        .producer_type = .transcriber,
+        .config_json = "{\"provider\":\"antfly\",\"model\":\"local-transcriber\",\"max_download_bytes\":1}",
+        .source_text = "gs://private/must-not-fetch.wav",
+        .inline_media_trusted = true,
+        .media = &.{.{ .bytes = "fake", .mime_type = "audio/wav" }},
+    }));
 }
 
 test "asset producer runtime routes antfly transcriber without url to local provider" {
@@ -8636,9 +10197,19 @@ test "asset producer runtime routes antfly extractor without url to local provid
                 .owns_invocation_admission = true,
                 .embed_dense_texts = embedDense,
                 .embed_sparse_texts = embedSparse,
+                .decide_json = decide,
                 .extract = extract,
                 .model_capabilities = modelCapabilities,
             };
+        }
+
+        fn decide(_: *anyopaque, a: Allocator, raw: []const u8, _: ?RequestContext) ![]u8 {
+            if (std.mem.indexOf(u8, raw, "skip") != null) return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.1},{"value":"no","probability":0.9}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
+            return a.dupe(u8,
+                \\{"model":"gate","answers":[{"name":"vote","type":"choice","decision_method":"typed","choice":"no","probabilities":[{"value":"yes","probability":0.4},{"value":"no","probability":0.6}]}],"usage":{"input_tokens":2,"output_tokens":0}}
+            );
         }
 
         fn embedDense(_: *anyopaque, _: Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
@@ -8695,6 +10266,33 @@ test "asset producer runtime routes antfly extractor without url to local provid
     try std.testing.expect(std.mem.indexOf(u8, result, "\"entities\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, result, "\"Ada\"") != null);
     try std.testing.expectEqual(@as(usize, 1), local.extract_calls);
+
+    const split = try producer.produce(alloc, .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"sentence","strip_prefix":"Chair:"}}
+        ,
+        .source_text = "Ada. Chair: Ada!",
+        .content_type = "application/json",
+    });
+    defer alloc.free(split);
+    try std.testing.expectEqual(3, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, split, "\"unit_start\":12") != null);
+
+    const gated: asset_producer.Request = .{
+        .producer_type = .extractor,
+        .config_json =
+        \\{"provider":"antfly","model":"local-extractor","schema":{"entities":["person"]},"units":{"split":"line","gate":{"model":"gate","question":{"type":"choice","name":"vote","instructions":"Vote?","choices":[{"value":"yes"},{"value":"no"}]},"value":"yes","min_probability":0.4}}}
+        ,
+        .source_text = "skip\nAda",
+        .content_type = "application/json",
+    };
+    try std.testing.expectEqual(inference_work.BatchMode.serial_compatibility, try Runtime.batchMode(&runtime, alloc, &.{ gated, gated }));
+    try std.testing.expect(try Runtime.capabilitiesForRequests(&runtime, alloc, &.{gated}) == null);
+    const kept = try producer.produce(alloc, gated);
+    defer alloc.free(kept);
+    try std.testing.expectEqual(4, local.extract_calls);
+    try std.testing.expect(std.mem.indexOf(u8, kept, "\"unit_start\":5") != null);
 
     const invalid = [_][]const u8{
         "{\"object\":\"extraction\",\"model\":\"wrong-model\",\"data\":[{}]}",
@@ -8861,7 +10459,7 @@ test "asset producer runtime batches compatible antfly extractor requests" {
 // contract; see zig/pkg/inference/src/server/server.zig's
 // resolvedExecutorBatchImplementation and GLINER25.md's LengthContract) must
 // never see more than one document per extract() invocation, no matter how
-// many compatible requests the caller offers at once. `canExtractBatch`
+// many compatible requests the caller offers at once. `extractorBatchMode`
 // (consulted by `batchMode`/`canProduceBatch`) must refuse batching outright,
 // and `tryExtractBatchReported`'s own `validateExtractorBatchCompatibility`
 // gate must independently refuse it too -- both read the same freshly
@@ -9204,13 +10802,142 @@ fn documentExecuteUrl(a: Allocator, endpoint: []const u8, extract: bool) ![]u8 {
     return std.fmt.allocPrint(a, "{s}/ai/v1/{s}/execute", .{ root, if (extract) "extract" else "read" });
 }
 
-fn documentSourceMediaType(url: []const u8, supplied: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, supplied, "application/pdf") or std.mem.eql(u8, supplied, "application/vnd.openxmlformats-officedocument.presentationml.presentation")) return supplied;
-    if (std.mem.indexOf(u8, url, "://") == null and !std.ascii.startsWithIgnoreCase(url, "data:")) return null;
-    const path = url[0 .. std.mem.indexOfAny(u8, url, "?#") orelse url.len];
-    if (std.ascii.endsWithIgnoreCase(path, ".pdf") or std.ascii.startsWithIgnoreCase(url, "data:application/pdf;")) return "application/pdf";
-    if (std.ascii.endsWithIgnoreCase(path, ".pptx")) return "application/vnd.openxmlformats-officedocument.presentationml.presentation";
-    return null;
+const extractionDocumentInput = asset_producer.extractionDocumentInput;
+const documentSourceMediaType = asset_producer.documentSourceMediaType;
+
+fn requestsUseDocumentCheckpoints(a: Allocator, requests: []const asset_producer.Request) !bool {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    for (requests) |request| switch (request.producer_type) {
+        .reader, .document_extraction => return true,
+        .extractor => {
+            if (try generated_extractor.isGenerated(arena.allocator(), request.config_json) or
+                try @import("privacy/document.zig").isManaged(arena.allocator(), request.config_json)) continue;
+            if (request.media.len == 0 and try extractionDocumentInput(arena.allocator(), request) != null) return true;
+        },
+        else => {},
+    };
+    return false;
+}
+
+test "index document checkpoint producer classification borrows wide JSON and URI inputs" {
+    const a = std.testing.allocator;
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"payload\":[");
+    for (0..100_000) |_| try raw.appendSlice(a, "0,");
+    try raw.appendSlice(a, "0],\"nested\":{\"documents\":[]}}");
+    var bytes: [1024]u8 = undefined;
+    var scratch = std.heap.FixedBufferAllocator.init(&bytes);
+    var request: asset_producer.Request = .{ .producer_type = .extractor, .config_json = "{}", .source_text = raw.items };
+    try std.testing.expect(try extractionDocumentInput(scratch.allocator(), request) == null);
+    try std.testing.expect(scratch.end_index < bytes.len);
+    // Find a decoded top-level key after a wide discarded subtree, while
+    // retaining exactly its borrowed value rather than the surrounding DOM.
+    raw.shrinkRetainingCapacity(raw.items.len - 1);
+    try raw.appendSlice(a, ",\"docu\\u006dents\":[{\"id\":\"p\",\"url\":\"https://example.test/p.pdf\"}]}");
+    request.source_text = raw.items;
+    scratch.reset();
+    const selected = (try extractionDocumentInput(scratch.allocator(), request)).?;
+    try std.testing.expectEqualStrings("[{\"id\":\"p\",\"url\":\"https://example.test/p.pdf\"}]", selected.documents_json);
+    try std.testing.expect(@intFromPtr(selected.documents_json.ptr) >= @intFromPtr(raw.items.ptr));
+    for ([_][]const u8{ "{literal", "{\"documents\":[]} trailing", "{\"documents\":[],\"documents\":[]}" }) |invalid| {
+        request.source_text = invalid;
+        scratch.reset();
+        try std.testing.expect(try extractionDocumentInput(scratch.allocator(), request) == null);
+    }
+    // A large data URI needs no serialized descriptor just to select routing.
+    raw.clearRetainingCapacity();
+    try raw.appendSlice(a, "data:application/pdf;base64,");
+    try raw.appendNTimes(a, 'A', 2 * 1024 * 1024);
+    request.source_text = raw.items;
+    scratch.reset();
+    const uri = (try extractionDocumentInput(scratch.allocator(), request)).?.locator;
+    try std.testing.expectEqual(raw.items.ptr, uri.url.ptr);
+    try std.testing.expectEqualStrings("application/pdf", uri.mime);
+}
+
+test "index document checkpoint producer memory planning preserves text budgets and reserves document transport" {
+    const checkpoint = @import("storage/db/enrichment/document_checkpoints.zig");
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(a, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    var backend = checkpoint.TestBackend.init(a);
+    defer backend.deinit();
+    var owner = checkpoint.Owner{ .allocator = a, .backend = backend.backend(), .binding = .{ .document = "doc", .producer = "extract", .source_key = "doc", .source_digest = @splat(1), .producer_digest = @splat(2) }, .io = io };
+    defer owner.drain();
+    var server = try httpx.TestServer.start(a, io, &.{.{ .method = .GET, .path = "/ai/v1/models", .respond = .{ .status = 404, .body = "{}" } }});
+    defer server.deinit();
+    var http = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+    defer http.deinit();
+    var runtime = Runtime.initWithOptions(a, &http, .{ .inference_api_url = server.baseUrl() });
+    defer runtime.deinit();
+    const ordinary = runtime.producer();
+    const scoped = ordinary.withInvocationContext(.{ .io = io, .document_checkpoints = owner.factory() });
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(a);
+    try raw.appendSlice(a, "{\"values\":[");
+    for (0..100_000) |_| try raw.appendSlice(a, "0,");
+    try raw.appendSlice(a, "0]}");
+    var request: asset_producer.Request = .{ .producer_type = .extractor, .config_json = "{\"provider\":\"antfly\",\"model\":\"fixture\"}", .source_text = raw.items };
+    const text = try ordinary.invocationMemoryForRequests(a, &.{request});
+    const text_scoped = try scoped.invocationMemoryForRequests(a, &.{request});
+    try std.testing.expectEqual(text.fixed_bytes, text_scoped.fixed_bytes);
+    try std.testing.expectEqual(text.allocator_limit_bytes, text_scoped.allocator_limit_bytes);
+    request.source_text = "https://example.test/document.pdf";
+    const uri = try ordinary.invocationMemoryForRequests(a, &.{request});
+    const document = try scoped.invocationMemoryForRequests(a, &.{request});
+    try std.testing.expectEqual(uri.fixed_bytes + 128 * 1024 * 1024, document.fixed_bytes);
+    // An expired caller must not scan input or enter capability discovery.
+    const canceled = ordinary.withInvocationContext(.{ .io = io, .deadline_ns = 1, .document_checkpoints = owner.factory() });
+    try std.testing.expectError(error.Timeout, canceled.batchMode(a, &.{request}));
+}
+
+test "index document checkpoint producer keeps text extraction on the ordinary provider" {
+    const checkpoint = @import("storage/db/enrichment/document_checkpoints.zig");
+    const a = std.testing.allocator;
+    var backend = checkpoint.TestBackend.init(a);
+    defer backend.deinit();
+    var io_impl = std.Io.Threaded.init(a, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    var owner = checkpoint.Owner{ .allocator = a, .backend = backend.backend(), .binding = .{ .document = "doc", .producer = "extract", .source_key = "doc", .source_digest = @splat(1), .producer_digest = @splat(2) }, .io = io };
+    defer owner.drain();
+    const Local = struct {
+        calls: usize = 0,
+        fn dense(_: *anyopaque, _: Allocator, _: []const u8, _: []const []const u8) ![][]f32 {
+            return error.TestUnexpectedResult;
+        }
+        fn sparse(_: *anyopaque, _: Allocator, _: []const u8, _: []const []const u8) ![]managed_embedder.SparseEmbedding {
+            return error.TestUnexpectedResult;
+        }
+        fn extract(ptr: *anyopaque, _: Allocator, _: []const u8, request: extracting.Request) !extracting.Response {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expectEqual(@as(usize, 1), request.inputs.len);
+            try std.testing.expectEqual(@as(?u32, 2), request.schema_version);
+            try std.testing.expect(std.mem.indexOf(u8, request.inputs[0].content_json, "person@example.invalid") != null);
+            return error.TestTextExtractionReached;
+        }
+        fn document(_: *anyopaque, _: Allocator, _: []const u8, _: bool, _: RequestContext) ![]u8 {
+            return error.TestDocumentTransportUsedForText;
+        }
+    };
+    var local: Local = .{};
+    var http = httpx.Client.initWithConfig(a, io, .{});
+    defer http.deinit();
+    var runtime = Runtime.initWithOptions(a, &http, .{ .antfly_provider = .{ .ptr = &local, .owns_invocation_admission = true, .embed_dense_texts = Local.dense, .embed_sparse_texts = Local.sparse, .extract = Local.extract, .document_json = Local.document } });
+    defer runtime.deinit();
+    const context: asset_producer.InvocationContext = .{ .io = io, .document_checkpoints = owner.factory() };
+    const producer = runtime.producer().withInvocationContext(context);
+    for ([_][]const u8{ "Contact person@example.invalid", "{literal person@example.invalid", "{\"body\":\"person@example.invalid\"}" }) |text| {
+        const request: asset_producer.Request = .{ .producer_type = .extractor, .config_json = "{\"provider\":\"antfly\",\"model\":\"fixture\",\"schema_version\":2}", .source_text = text, .content_type = "application/json" };
+        try std.testing.expectError(error.TestTextExtractionReached, producer.produce(a, request));
+    }
+    try std.testing.expectEqual(@as(usize, 3), local.calls);
+    const copy: asset_producer.Request = .{ .producer_type = .copy, .config_json = "", .source_text = "plain text" };
+    try std.testing.expectEqual(inference_work.BatchMode.native, try Runtime.batchModeWithContext(&runtime, a, &.{copy}, context));
 }
 
 test "index document checkpoint producer replays accepted work and completed output through native callback" {
@@ -9283,7 +11010,8 @@ test "index document checkpoint producer replays accepted work and completed out
     try std.testing.expectEqual(@as(usize, 2), local.calls);
 }
 
-fn documentRemoteError(a: Allocator, status: i32, body: []const u8) anyerror {
+fn documentRemoteError(a: Allocator, status: i32, body: []const u8, retry_after_ms: ?*?u64) anyerror {
+    if (status == 503 and readers.document_failure.captureCapacityRefusal(a, 503, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
     if (readers.document_failure.recognized(a, body)) |failure| return failure.cause.?;
     return documentRemoteStatus(status);
 }
@@ -9291,6 +11019,7 @@ fn documentRemoteStatus(status: i32) anyerror {
     return switch (status) {
         401, 403 => error.InferenceEndpointAccessDenied,
         404 => error.ModelNotFound,
+        405, 501 => error.DocumentStorageNotConfigured,
         400, 415, 422 => error.InvalidDocumentSource,
         413 => error.ResourceLimitExceeded,
         408, 504 => error.Timeout,
@@ -9381,6 +11110,8 @@ test "index document checkpoint producer uses duplex remote execution with table
     defer owner.drain();
     const Peer = struct {
         calls: std.atomic.Value(usize) = .init(0),
+        reject_status: std.atomic.Value(u16) = .init(0),
+        refuse_after_start: std.atomic.Value(bool) = .init(false),
         const Exchange = struct {
             writer: *httpx.Context.StreamWriter,
             reader: *httpx.Context.RequestBodyReader,
@@ -9405,6 +11136,13 @@ test "index document checkpoint producer uses duplex remote execution with table
         };
         fn run(self: *@This(), ctx: *httpx.Context) !httpx.Response {
             _ = self.calls.fetchAdd(1, .monotonic);
+            const rejection = self.reject_status.load(.acquire);
+            if (rejection == 503) {
+                try ctx.setHeader("Retry-After", "17");
+                return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
+            }
+            if (rejection == 429) try ctx.setHeader("Retry-After", "23");
+            if (rejection != 0) return ctx.status(rejection).text("document execution rejected");
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
             try std.testing.expectEqualStrings("1000000", ctx.header("X-Antfly-Document-Token-Budget").?);
@@ -9413,6 +11151,16 @@ test "index document checkpoint producer uses duplex remote execution with table
             defer opening.deinit(ctx.allocator);
             try std.testing.expectEqual(.start, opening.header.kind);
             var writer = try ctx.streamResponseWithContentType(200, protocol.content_type);
+            if (self.refuse_after_start.load(.acquire)) {
+                const body =
+                    \\{"error":"SERVICE_UNAVAILABLE","reason":"inference_admission","retryable":true,"retry_after_ms":2300}
+                ;
+                const head = try (protocol.Header{ .kind = .result, .code = 503, .body_len = body.len }).encode();
+                try writer.write(&head);
+                try writer.write(body);
+                try writer.close();
+                return ctx.response.build();
+            }
             var remote: protocol.Remote = .{ .a = ctx.allocator, .io = ctx.io, .context = undefined, .send_fn = Exchange.send };
             defer remote.deinit();
             var exchange = Exchange{ .writer = &writer, .reader = &reader, .remote = &remote };
@@ -9461,15 +11209,36 @@ test "index document checkpoint producer uses duplex remote execution with table
     defer http.deinit();
     var runtime = Runtime.initWithOptions(a, &http, .{ .inference_api_url = url, .source_table = "source_table" });
     defer runtime.deinit();
-    const producer = runtime.producer().withInvocationContext(.{ .io = io, .document_checkpoints = owner.factory() });
+    var delay: ?u64 = null;
+    const producer = runtime.producer().withInvocationContext(.{ .io = io, .document_checkpoints = owner.factory(), .retry_after_ms = &delay });
     const request: asset_producer.Request = .{ .producer_type = .reader, .config_json = "{\"provider\":\"antfly\",\"model\":\"agent\"}", .source_text = "https://example.test/source.pdf", .content_type = "text/plain" };
+    peer.reject_status.store(403, .release);
+    try std.testing.expectError(error.InferenceEndpointAccessDenied, producer.produce(a, request));
+    peer.reject_status.store(404, .release);
+    try std.testing.expectError(error.ModelNotFound, producer.produce(a, request));
+    peer.reject_status.store(405, .release);
+    try std.testing.expectError(error.DocumentStorageNotConfigured, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, null), delay);
+    peer.reject_status.store(429, .release);
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 23_000), delay);
+    delay = null;
+    peer.reject_status.store(503, .release);
+    try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 17000), delay);
+    peer.reject_status.store(0, .release);
+    peer.refuse_after_start.store(true, .release);
+    delay = null;
+    try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 2300), delay);
+    peer.refuse_after_start.store(false, .release);
     const output = try producer.produce(a, request);
     defer a.free(output);
     try std.testing.expectEqualStrings("remote page", output);
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 1), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {
@@ -9916,4 +11685,309 @@ test "index document checkpoint producer execution identity rejects missing fenc
     try std.testing.expect(!immutableAntflyModel("/tmp/model@1111111111111111111111111111111111111111"));
     try std.testing.expect(!immutableAntflyModel("../model@1111111111111111111111111111111111111111"));
     try std.testing.expect(immutableAntflyModel("owner/model@1111111111111111111111111111111111111111"));
+}
+
+test "asset producer runtime transcriber credentials resolve references and retain endpoint authority" {
+    const alloc = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fs.path.join(alloc, &.{ root, "speech-secrets.json" });
+    defer alloc.free(path);
+    var secrets = try common_secrets.FileStore.initWithIo(alloc, io, path);
+    defer secrets.deinit();
+    var stored = try secrets.put(alloc, "speech.test", "first-token");
+    stored.deinit(alloc);
+    var client = httpx.Client.initWithConfig(alloc, io, .{});
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(alloc, &client, .{ .secret_store = &secrets, .inference_api_url = "https://shared.example/ai/v1", .inference_api_key = "${secret:speech.test}" });
+    defer runtime.deinit();
+    for ([_]transcribing.Provider{ .antfly, .openai, .cloudflare }) |provider| {
+        const raw = transcribing.Config{ .provider = provider, .model = "whisper", .api_key = "${secret:speech.test}", .api_url = "https://shared.example/ai/v1", .base_url = "https://third.example/v1" };
+        var resolved = try runtime.resolveTranscriberConfig(alloc, raw);
+        defer resolved.deinit(alloc);
+        try std.testing.expectEqualStrings("first-token", resolved.config.api_key.?);
+        try std.testing.expectEqualStrings("${secret:speech.test}", raw.api_key.?);
+    }
+    var default = try runtime.resolveTranscriberConfig(alloc, .{ .provider = .antfly, .model = "whisper" });
+    defer default.deinit(alloc);
+    try std.testing.expectEqualStrings("first-token", default.config.api_key.?);
+    var other = try runtime.resolveTranscriberConfig(alloc, .{ .provider = .antfly, .model = "whisper", .api_url = "https://third.example/ai/v1" });
+    defer other.deinit(alloc);
+    try std.testing.expect(other.config.api_key == null);
+    stored = try secrets.put(alloc, "speech.test", "rotated-token");
+    stored.deinit(alloc);
+    var rotated = try runtime.resolveTranscriberConfig(alloc, .{ .provider = .antfly, .model = "whisper", .bearer_token = "${secret:speech.test}" });
+    defer rotated.deinit(alloc);
+    try std.testing.expectEqualStrings("rotated-token", rotated.config.api_key.?);
+    try std.testing.expect(rotated.config.bearer_token == null);
+}
+
+test "transcriber negotiated source transport fits the planned allocator independently of response size" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    for ([_]bool{ false, true }) |framed| {
+        const descriptor = try std.json.Stringify.valueAlloc(a, .{
+            .inputs = [_][]const u8{"audio"},
+            .inference_capabilities = .{
+                .version = 4,
+                .task = "transcribe",
+                .input_modalities = [_][]const u8{"audio"},
+                .accepted_mime_types = [_][]const u8{"audio/wav"},
+                .input_granularity = "item",
+                .output = "transcription",
+                .result_cardinality = "one_per_request",
+                .prompt_policy = "explicit",
+                .borrowed_attachments = false,
+                .framed_attachments = framed,
+                .task_limits = .{ .max_text_bytes_per_item = null, .max_input_tokens_per_item = null, .max_output_tokens_per_item = null, .max_candidates_per_request = null, .max_schema_bytes = null },
+                .batch = .{ .mode = "serial_compatibility", .preferred_items = 1, .max_items = 1, .max_encoded_media_bytes = 1048576, .max_decoded_pixels = 0, .max_media_parts_per_item = 1, .per_item_failures = false },
+            },
+        }, .{});
+        defer a.free(descriptor);
+        const catalog = try std.fmt.allocPrint(a, "{{\"transcribers\":{{\"speech\":{s}}}}}", .{descriptor});
+        defer a.free(catalog);
+        const Check = struct {
+            fn request(r: httpx.testing_mod.RequestInfo) !void {
+                if (r.header("Content-Type")) |mime| if (std.mem.eql(u8, mime, httpx.attachment_envelope.content_type)) {
+                    var envelope = try httpx.attachment_envelope.parseAlloc(std.testing.allocator, r.body, .{});
+                    defer envelope.deinit();
+                    try std.testing.expectEqual(@as(usize, 65536), envelope.attachments[0].data.len);
+                    try std.testing.expectEqualStrings("audio/wav", envelope.attachments[0].mime_type);
+                    return;
+                };
+                if (r.header("Content-Type")) |mime| if (std.mem.startsWith(u8, mime, "multipart/form-data")) {
+                    try std.testing.expect(r.body.len > 65536);
+                    try std.testing.expect(std.mem.indexOf(u8, r.body, "name=\"file\"") != null);
+                    return;
+                };
+                var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, r.body, .{});
+                defer parsed.deinit();
+                try std.testing.expectEqual(@as(usize, 87384), (parsed.value.object.get("audio") orelse parsed.value.object.get("content").?).string.len);
+                if (parsed.value.object.get("config")) |config| {
+                    try std.testing.expect(config.object.get("autoDecodingConfig") != null);
+                    try std.testing.expect(config.object.get("explicitDecodingConfig") == null);
+                }
+            }
+        };
+        var server = try httpx.TestServer.start(a, io, &.{
+            .{ .method = .GET, .path = "/ai/v1/models", .respond = .{ .body = catalog } },
+            .{ .method = .POST, .path = "/cf", .assert_request = Check.request, .respond = .{ .body = "{\"success\":true,\"result\":{\"text\":\"hello\"}}" } },
+            .{ .method = .POST, .path = "/projects/fixture/locations/global/recognizers/_:recognize", .assert_request = Check.request, .respond = .{ .body = "{\"results\":[{\"alternatives\":[{\"transcript\":\"hello\"}]}]}" } },
+            .{ .method = .POST, .path = "/audio/transcriptions", .assert_request = Check.request, .respond = .{ .body = "{\"text\":\"hello\",\"segments\":[]}" } },
+            .{ .method = .POST, .path = "/ai/v1/read", .assert_request = Check.request, .respond = .{ .body = "{\"object\":\"list\",\"model\":\"speech\",\"usage\":null,\"data\":[{\"object\":\"read\",\"index\":0,\"text\":\"hello\",\"status\":\"complete\",\"audio\":{\"duration_ms\":1}}]}" } },
+        });
+        defer server.deinit();
+        server.max_request_bytes = 128 * 1024;
+        var serving = std.Io.Group.init;
+        var server_error: ?anyerror = null;
+        const Serve = struct {
+            fn run(s: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+                while (true) s.handleOne() catch |err| {
+                    if (err != error.Canceled) failure.* = err;
+                    return;
+                };
+            }
+        };
+        try serving.concurrent(io, Serve.run, .{ &server, &server_error });
+        defer serving.cancel(io);
+        var client = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+        defer client.deinit();
+        var runtime = Runtime.initWithOptions(a, &client, .{ .max_provider_response_bytes = 4096, .provider_response_envelope_bytes = 64, .result_limits = .{ .transcriber_bytes_per_item = 256 } });
+        defer runtime.deinit();
+        const config = try std.fmt.allocPrint(a, "{{\"provider\":\"antfly\",\"model\":\"speech\",\"api_url\":\"{s}/ai/v1\"}}", .{server.baseUrl()});
+        defer a.free(config);
+        const recording = try a.alloc(u8, 65536);
+        defer a.free(recording);
+        @memset(recording, 0);
+        const request = asset_producer.Request{ .producer_type = .transcriber, .config_json = config, .source_text = "gs://private/must-not-fetch.wav", .content_type = "text/plain", .inline_media_trusted = true, .media = &.{.{ .bytes = recording, .mime_type = "audio/wav" }} };
+        const plan = try runtime.producer().invocationMemoryForRequests(a, &.{request});
+        try std.testing.expectEqual(if (framed) inference_work.AttachmentTransport.segmented_framed_binary else .base64_payload, plan.attachment_transport);
+        try std.testing.expect(plan.allocator_limit_bytes < recording.len);
+        const transport = try plan.attachment_transport.peakResidentSize(recording.len, "audio/wav".len);
+        var budget = inference_work.BoundedInvocationAllocator.init(a, plan.allocator_limit_bytes + transport - recording.len);
+        const output = try runtime.transcribe(budget.allocator(), request);
+        defer budget.allocator().free(output);
+        try std.testing.expectEqualStrings("hello", output);
+        const openai_config = try std.fmt.allocPrint(a, "{{\"provider\":\"openai\",\"model\":\"whisper-1\",\"base_url\":\"{s}\",\"api_key\":\"fixture\"}}", .{server.baseUrl()});
+        defer a.free(openai_config);
+        var openai_request = request;
+        openai_request.config_json = openai_config;
+        const openai_plan = try runtime.producer().invocationMemoryForRequests(a, &.{openai_request});
+        try std.testing.expectEqual(inference_work.AttachmentTransport.segmented_framed_binary, openai_plan.attachment_transport);
+        try std.testing.expect(openai_plan.allocator_limit_bytes < recording.len);
+        var openai_budget = inference_work.BoundedInvocationAllocator.init(a, openai_plan.allocator_limit_bytes);
+        const openai_transcript = try runtime.transcribe(openai_budget.allocator(), openai_request);
+        try std.testing.expectEqualStrings("hello", openai_transcript);
+        openai_budget.allocator().free(openai_transcript);
+        try std.testing.expect(!openai_budget.limit_exceeded);
+        try std.testing.expectEqual(@as(usize, 0), openai_budget.live_bytes);
+        inline for ([_][]const u8{
+            "{{\"provider\":\"cloudflare\",\"account_id\":\"fixture\",\"model\":\"@cf/openai/whisper-large-v3-turbo\",\"base_url\":\"{s}/cf\",\"api_key\":\"fixture\"}}",
+            "{{\"provider\":\"vertex\",\"project_id\":\"fixture\",\"location\":\"global\",\"model\":\"long\",\"base_url\":\"{s}\",\"api_key\":\"fixture\"}}",
+        }) |template| {
+            const json_config = try std.fmt.allocPrint(a, template, .{server.baseUrl()});
+            defer a.free(json_config);
+            var json_request = request;
+            json_request.config_json = json_config;
+            const json_plan = try runtime.producer().invocationMemoryForRequests(a, &.{json_request});
+            try std.testing.expectEqual(inference_work.AttachmentTransport.base64_payload, json_plan.attachment_transport);
+            const json_peak = try json_plan.attachment_transport.peakResidentSize(recording.len, "audio/wav".len);
+            var json_budget = inference_work.BoundedInvocationAllocator.init(a, json_plan.allocator_limit_bytes + json_peak - recording.len);
+            const json_transcript = try runtime.transcribe(json_budget.allocator(), json_request);
+            try std.testing.expectEqualStrings("hello", json_transcript);
+            json_budget.allocator().free(json_transcript);
+            try std.testing.expect(!json_budget.limit_exceeded);
+            try std.testing.expectEqual(@as(usize, 0), json_budget.live_bytes);
+        }
+
+        // The source URL plan must also fund the real downloader, not just
+        // the later provider request. Loopback access is enabled only in this
+        // test's explicit downloader policy, never in production STT policy.
+        const gzip_recording = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc1\x01\x01\x00\x00\x00\x80\x90\xfe\xaf\xee\x08\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x6a\xeb\x8e\x97\xd7\x00\x00\x01\x00";
+        const deflate_recording = "\x78\x9c\xed\xc1\x01\x01\x00\x00\x00\x80\x90\xfe\xaf\xee\x08\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x6a\x00\x0f\x00\x01";
+        const chunked_recording = try std.fmt.allocPrint(a, "{x}\r\n{s}\r\n0\r\n\r\n", .{ recording.len, recording });
+        defer a.free(chunked_recording);
+        var originals = try httpx.TestServer.start(a, io, &.{
+            .{ .path = "/plain.wav", .respond = .{ .body = recording, .content_type = "audio/wav" } },
+            .{ .path = "/chunked.wav", .respond = .{ .body = chunked_recording, .chunked = true, .content_type = "audio/wav" } },
+            .{ .path = "/gzip.wav", .respond = .{ .body = gzip_recording, .content_type = "audio/wav", .headers = &.{.{ .name = "Content-Encoding", .value = "gzip" }} } },
+            .{ .path = "/deflate.wav", .respond = .{ .body = deflate_recording, .content_type = "audio/wav", .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }} } },
+        });
+        defer originals.deinit();
+        var downloading = std.Io.Group.init;
+        var download_error: ?anyerror = null;
+        try downloading.concurrent(io, Serve.run, .{ &originals, &download_error });
+        defer downloading.cancel(io);
+        const direct_config = try std.fmt.allocPrint(a, "{{\"provider\":\"antfly\",\"model\":\"speech\",\"max_download_bytes\":65536,\"api_url\":\"{s}/ai/v1\"}}", .{server.baseUrl()});
+        defer a.free(direct_config);
+        var direct = request;
+        direct.config_json = direct_config;
+        direct.source_text = "https://audio.example/recording.wav";
+        direct.media = &.{};
+        const direct_plan = try runtime.producer().invocationMemoryForRequests(a, &.{direct});
+        const download_peak = try transcribing.audioDownloadMemoryPeakBytes(recording.len);
+        const encoded_peak = try direct_plan.attachment_transport.peakResidentSize(recording.len, 0);
+        // Opaque URL and borrowed-source planning share the same small control
+        // overhead; a phase max must not silently become a sum of both peaks.
+        try std.testing.expect(direct_plan.allocator_limit_bytes >= @max(download_peak, encoded_peak));
+        try std.testing.expect(direct_plan.allocator_limit_bytes < download_peak + encoded_peak);
+        for ([_][]const u8{ "/plain.wav", "/chunked.wav", "/gzip.wav", "/deflate.wav" }) |path| {
+            const source = try std.fmt.allocPrint(a, "{s}{s}", .{ originals.baseUrl(), path });
+            defer a.free(source);
+            var direct_budget = inference_work.BoundedInvocationAllocator.init(a, direct_plan.allocator_limit_bytes);
+            {
+                const scraping = @import("antfly_scraping");
+                var downloaded = try scraping.downloadContentAllocWithContext(direct_budget.allocator(), .{ .io = io }, source, &.{ .block_private_ips = false, .max_download_size_bytes = recording.len }, null);
+                defer downloaded.deinit(direct_budget.allocator());
+                try std.testing.expectEqualSlices(u8, recording, downloaded.data);
+                var acquired = direct;
+                acquired.media = &.{.{ .bytes = downloaded.data, .mime_type = downloaded.content_type }};
+                const transcript = try runtime.transcribe(direct_budget.allocator(), acquired);
+                defer direct_budget.allocator().free(transcript);
+                try std.testing.expectEqualStrings("hello", transcript);
+            }
+            try std.testing.expect(!direct_budget.limit_exceeded);
+            try std.testing.expectEqual(@as(usize, 0), direct_budget.live_bytes);
+        }
+        downloading.cancel(io);
+        if (download_error) |err| return err;
+        serving.cancel(io);
+        if (server_error) |err| return err;
+    }
+}
+
+test "transcriber native Vertex OAuth shares transport outside invocation memory" {
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var upstream = try httpx.TestServer.start(a, io, &.{
+        .{ .method = .POST, .path = "/token", .respond = .{ .body = "{\"access_token\":\"fixture-token\",\"expires_in\":3600}" } },
+        .{ .method = .POST, .path = "/projects/fixture/locations/global/recognizers/_:recognize", .respond = .{ .body = "{\"results\":[{\"alternatives\":[{\"transcript\":\"hello\"}]}]}" } },
+    });
+    defer upstream.deinit();
+    upstream.max_request_bytes = 128 * 1024;
+    const Serve = struct {
+        fn run(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            for (0..3) |_| server.handleOne() catch |err| {
+                failure.* = err;
+                return;
+            };
+        }
+        fn tlsHello(server: *std.Io.net.Server, io_arg: std.Io, received: *bool) std.Io.Cancelable!void {
+            var stream = server.accept(io_arg) catch return;
+            defer stream.close(io_arg);
+            var buffer: [16]u8 = undefined;
+            var reader = stream.reader(io_arg, &buffer);
+            const first = reader.interface.takeByte() catch return;
+            received.* = first == 0x16; // TLS handshake record, not HTTP.
+        }
+    };
+    var serving: std.Io.Group = .init;
+    defer serving.cancel(io);
+    var failure: ?anyerror = null;
+    try serving.concurrent(io, Serve.run, .{ &upstream, &failure });
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const credentials = try std.fmt.allocPrint(a, "{{\"type\":\"authorized_user\",\"client_id\":\"fixture\",\"client_secret\":\"fixture\",\"refresh_token\":\"fixture\",\"token_uri\":\"{s}/token\"}}", .{upstream.baseUrl()});
+    defer a.free(credentials);
+    try tmp.dir.writeFile(io, .{ .sub_path = "credentials.json", .data = credentials });
+    const path = try tmp.dir.realPathFileAlloc(io, "credentials.json", a);
+    defer a.free(path);
+    var client = httpx.Client.initWithConfig(a, io, .{ .keep_alive = false });
+    defer client.deinit();
+    var runtime = Runtime.initWithOptions(a, &client, .{ .max_provider_response_bytes = 4096, .provider_response_envelope_bytes = 64, .result_limits = .{ .transcriber_bytes_per_item = 256 } });
+    defer runtime.deinit();
+    const config = try std.json.Stringify.valueAlloc(a, .{ .provider = "vertex", .project_id = "fixture", .base_url = upstream.baseUrl(), .credentials_path = path }, .{});
+    defer a.free(config);
+    const recording = try a.alloc(u8, 65536);
+    defer a.free(recording);
+    @memset(recording, 0);
+    var request = asset_producer.Request{ .producer_type = .transcriber, .config_json = config, .source_text = "antfly:resolved-audio", .inline_media_trusted = true, .media = &.{.{ .bytes = recording, .mime_type = "audio/wav" }} };
+    const plan = try runtime.producer().invocationMemoryForRequests(a, &.{request});
+    const peak = try plan.attachment_transport.peakResidentSize(recording.len, "audio/wav".len);
+    for (0..2) |_| {
+        var budget = inference_work.BoundedInvocationAllocator.init(a, plan.allocator_limit_bytes + peak - recording.len);
+        const output = try Runtime.produceWithContext(&runtime, budget.allocator(), request, .{ .io = io, .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_s });
+        try std.testing.expectEqualStrings("hello", output);
+        budget.allocator().free(output);
+        try std.testing.expect(!budget.limit_exceeded);
+        try std.testing.expectEqual(@as(usize, 0), budget.live_bytes);
+    }
+    try serving.await(io);
+    if (failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+    try std.testing.expectEqual(@as(usize, 1), runtime.google_credentials.sources.count());
+
+    // TLS token exchange must reach ClientHello under the same small caller
+    // budget. The fixture intentionally closes without a server certificate;
+    // connection failure is expected, invocation OOM is not.
+    var listener = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const tls_credentials = try std.fmt.allocPrint(a, "{{\"type\":\"authorized_user\",\"client_id\":\"fixture\",\"client_secret\":\"fixture\",\"refresh_token\":\"fixture\",\"token_uri\":\"https://{f}/token\"}}", .{listener.socket.address});
+    defer a.free(tls_credentials);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tls.json", .data = tls_credentials });
+    const tls_path = try tmp.dir.realPathFileAlloc(io, "tls.json", a);
+    defer a.free(tls_path);
+    const tls_config = try std.json.Stringify.valueAlloc(a, .{ .provider = "vertex", .project_id = "fixture", .base_url = upstream.baseUrl(), .credentials_path = tls_path }, .{});
+    defer a.free(tls_config);
+    request.config_json = tls_config;
+    var received = false;
+    try serving.concurrent(io, Serve.tlsHello, .{ &listener, io, &received });
+    var budget = inference_work.BoundedInvocationAllocator.init(a, plan.allocator_limit_bytes + peak - recording.len);
+    if (Runtime.produceWithContext(&runtime, budget.allocator(), request, .{ .io = io, .deadline_ns = platform.time.monotonicNs() + 5 * std.time.ns_per_s })) |output| {
+        budget.allocator().free(output);
+        return error.UnexpectedTlsSuccess;
+    } else |err| try std.testing.expect(err != error.OutOfMemory);
+    try serving.await(io);
+    try std.testing.expect(received);
+    try std.testing.expect(!budget.limit_exceeded);
+    try std.testing.expectEqual(@as(usize, 0), budget.live_bytes);
 }

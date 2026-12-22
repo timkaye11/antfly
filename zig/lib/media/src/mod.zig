@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub const container_mime = @import("container_mime.zig");
 pub const isobmff = @import("isobmff.zig");
 pub const ebml = @import("ebml.zig");
 pub const mp4_audio = @import("mp4_audio.zig");
@@ -53,6 +54,7 @@ test {
     _ = timeline;
     _ = mp4;
     _ = webm;
+    _ = webm_audio;
     _ = @import("webm_test.zig");
     _ = @import("mp4_test.zig");
 }

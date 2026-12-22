@@ -69,6 +69,10 @@ pub const DType = enum {
             .i8, .u8, .bool_ => 1,
         };
     }
+    /// Dense scalar storage only. Packed quantized extents belong to their codec.
+    pub inline fn byteCount(self: DType, elements: usize) error{Overflow}!usize {
+        return std.math.mul(usize, elements, self.byteSize());
+    }
 };
 
 pub const TensorInfo = struct {
@@ -83,8 +87,6 @@ pub const TensorInfo = struct {
 pub const Lifetime = struct {
     context: *anyopaque,
     release: *const fn (*anyopaque) void,
-    /// True only when no other view or future view producer can retain storage.
-    is_exclusive: ?*const fn (*anyopaque) bool = null,
 };
 
 /// A multi-dimensional tensor backed by a flat buffer.
@@ -124,7 +126,10 @@ pub const Tensor = struct {
         // require typed alignment, including on repeated WASM requests.
         const owned_data = try allocator.dupe(T, data);
         errdefer allocator.free(owned_data);
-        const owned_shape = try allocator.dupe(i64, shape);
+        return adoptSlices(T, allocator, name, try allocator.dupe(i64, shape), owned_data, dtype);
+    }
+
+    fn adoptSlices(comptime T: type, allocator: std.mem.Allocator, name: []const u8, owned_shape: []i64, owned_data: []T, dtype: DType) Tensor {
         return .{
             .data = std.mem.sliceAsBytes(owned_data),
             .dtype = dtype,
@@ -151,17 +156,12 @@ pub const Tensor = struct {
         shape: []const i64,
         data: []f32,
     ) !Tensor {
-        const owned_shape = try allocator.dupe(i64, shape);
-        return .{
-            .data = std.mem.sliceAsBytes(data),
-            .dtype = .f32,
-            .shape = owned_shape,
-            .name = name,
-            .allocator = allocator,
-            .owns_data = true,
-            .owns_shape = true,
-            .data_alignment = .of(f32),
-        };
+        return adoptFloat32(allocator, name, try allocator.dupe(i64, shape), data);
+    }
+
+    /// Both slices come from the given allocator and transfer together.
+    pub fn adoptFloat32(allocator: std.mem.Allocator, name: []const u8, shape: []i64, data: []f32) Tensor {
+        return adoptSlices(f32, allocator, name, shape, data, .f32);
     }
 
     pub fn initInt64(allocator: std.mem.Allocator, name: []const u8, shape: []const i64, data: []const i64) !Tensor {
@@ -207,6 +207,39 @@ pub const Tensor = struct {
         return std.mem.bytesAsSlice(f32, aligned);
     }
 
+    /// Synchronous consumers may borrow an immutable payload and its shape.
+    pub fn borrowInt64(allocator: std.mem.Allocator, name: []const u8, shape: []const i64, values: []const i64) Tensor {
+        return borrow(allocator, name, shape, std.mem.sliceAsBytes(values), .i64);
+    }
+
+    pub fn borrowFloat32(allocator: std.mem.Allocator, name: []const u8, shape: []const i64, values: []const f32) Tensor {
+        return borrow(allocator, name, shape, std.mem.sliceAsBytes(values), .f32);
+    }
+
+    fn borrow(allocator: std.mem.Allocator, name: []const u8, shape: []const i64, bytes: []const u8, dtype: DType) Tensor {
+        return .{
+            .data = @constCast(bytes),
+            .dtype = dtype,
+            .shape = shape,
+            .name = name,
+            .allocator = allocator,
+            .owns_data = false,
+            .owns_shape = false,
+        };
+    }
+
+    /// The caller owns the returned slice. Adopt storage with no attached lifetime.
+    pub fn takeOrCopyFloat32(self: *Tensor, allocator: std.mem.Allocator) ![]f32 {
+        if (self.dtype != .f32 or self.data.len % @sizeOf(f32) != 0 or !self.isAlignedFor(f32)) return error.InvalidTensorData;
+        if (self.lifetime == null and self.owns_data and self.data_alignment == std.mem.Alignment.of(f32) and
+            self.allocator.ptr == allocator.ptr and self.allocator.vtable == allocator.vtable)
+        {
+            self.owns_data = false;
+            return self.asFloat32Mut();
+        }
+        return allocator.dupe(f32, self.asFloat32());
+    }
+
     pub fn asInt64(self: *const Tensor) []const i64 {
         const aligned: []align(@alignOf(i64)) const u8 = @alignCast(self.data);
         return std.mem.bytesAsSlice(i64, aligned);
@@ -232,10 +265,112 @@ pub const Tensor = struct {
         return std.mem.bytesAsSlice(f64, aligned);
     }
 
+    /// Copy dense scalar storage to F32 without imposing mapped-byte alignment.
+    pub fn toOwnedF32(self: *const Tensor, allocator: std.mem.Allocator) ![]f32 {
+        const count = self.elementCount();
+        if (try self.dtype.byteCount(count) > self.data.len) return error.InvalidTensorData;
+        const out = try allocator.alloc(f32, count);
+        switch (self.dtype) {
+            .f32 => {
+                if (self.asFloat32IfAligned()) |src| {
+                    @memcpy(out, src[0..count]);
+                } else {
+                    const src_bytes: [*]const u8 = self.data.ptr;
+                    for (0..count) |i| {
+                        const offset = i * 4;
+                        const bits: u32 = @bitCast([4]u8{
+                            src_bytes[offset],
+                            src_bytes[offset + 1],
+                            src_bytes[offset + 2],
+                            src_bytes[offset + 3],
+                        });
+                        out[i] = @bitCast(bits);
+                    }
+                }
+            },
+            .f16 => {
+                const src_bytes: [*]const u8 = self.data.ptr;
+                for (0..count) |i| {
+                    const offset = i * 2;
+                    const half: f16 = @bitCast([2]u8{ src_bytes[offset], src_bytes[offset + 1] });
+                    out[i] = @floatCast(half);
+                }
+            },
+            .bf16 => {
+                widenBf16LittleEndian(self.data[0 .. count * 2], out);
+            },
+            .f64 => {
+                const src_bytes: [*]const u8 = self.data.ptr;
+                for (0..count) |i| {
+                    const offset = i * 8;
+                    const bits = std.mem.readInt(u64, src_bytes[offset..][0..8], .little);
+                    const value: f64 = @bitCast(bits);
+                    out[i] = @floatCast(value);
+                }
+            },
+            .i8 => {
+                const src = self.asInt8()[0..count];
+                for (src, 0..) |value, i| out[i] = @floatFromInt(value);
+            },
+            .i16 => {
+                const src_bytes: [*]const u8 = self.data.ptr;
+                for (0..count) |i| {
+                    const offset = i * 2;
+                    const value = std.mem.readInt(i16, src_bytes[offset..][0..2], .little);
+                    out[i] = @floatFromInt(value);
+                }
+            },
+            .i32 => {
+                const src_bytes: [*]const u8 = self.data.ptr;
+                for (0..count) |i| {
+                    const offset = i * 4;
+                    const value = std.mem.readInt(i32, src_bytes[offset..][0..4], .little);
+                    out[i] = @floatFromInt(value);
+                }
+            },
+            .i64 => {
+                const src_bytes: [*]const u8 = self.data.ptr;
+                for (0..count) |i| {
+                    const offset = i * 8;
+                    const value = std.mem.readInt(i64, src_bytes[offset..][0..8], .little);
+                    out[i] = @floatFromInt(value);
+                }
+            },
+            .u8 => {
+                const src = self.data[0..count];
+                for (src, 0..) |value, i| out[i] = @floatFromInt(value);
+            },
+            .bool_ => {
+                const src = self.data[0..count];
+                for (src, 0..) |value, i| out[i] = if (value == 0) 0.0 else 1.0;
+            },
+        }
+        return out;
+    }
+
     pub fn elementCount(self: *const Tensor) usize {
         var count: usize = 1;
         for (self.shape) |dim| {
             count *= @intCast(dim);
+        }
+        return count;
+    }
+
+    /// Validate the complete dense payload before conversion or allocation.
+    /// Checkpoint dimensions and byte counts must not wrap or permit an
+    /// out-of-bounds read in optimized builds.
+    pub fn denseElementCount(self: *const Tensor) !usize {
+        const count = try denseShapeElements(self.shape);
+        const bytes = self.dtype.byteCount(count) catch return error.ShapeMismatch;
+        if (bytes != self.data.len) return error.ShapeMismatch;
+        return count;
+    }
+
+    pub fn denseShapeElements(shape: []const i64) !usize {
+        var count: usize = 1;
+        for (shape) |dim| {
+            if (dim < 0) return error.ShapeMismatch;
+            count = std.math.mul(usize, count, std.math.cast(usize, dim) orelse return error.ShapeMismatch) catch return error.ShapeMismatch;
         }
         return count;
     }
@@ -356,4 +491,87 @@ test "borrowed tensor view does not release source lifetime" {
     try std.testing.expectEqual(@as(usize, 0), counter.count);
     source.deinit();
     try std.testing.expectEqual(@as(usize, 1), counter.count);
+}
+
+test "tensor dense byte extents preserve empty values and reject overflow" {
+    inline for (std.meta.tags(DType)) |dtype| {
+        try std.testing.expectEqual(@as(usize, 0), try dtype.byteCount(0));
+        try std.testing.expectEqual(dtype.byteSize() * 17, try dtype.byteCount(17));
+        const bound = std.math.maxInt(usize) / dtype.byteSize();
+        try std.testing.expectEqual(bound * dtype.byteSize(), try dtype.byteCount(bound));
+        if (dtype.byteSize() > 1) try std.testing.expectError(error.Overflow, dtype.byteCount(bound + 1));
+    }
+}
+
+test "dense F32 conversion accepts unaligned scalar storage and retains source bytes" {
+    const a = std.testing.allocator;
+    inline for (.{ .{ f16, DType.f16 }, .{ f64, DType.f64 }, .{ i8, DType.i8 }, .{ i16, DType.i16 }, .{ i32, DType.i32 }, .{ i64, DType.i64 } }) |entry| {
+        const T = entry[0];
+        const values = [_]T{ 1, -2 };
+        var storage: [1 + @sizeOf(@TypeOf(values))]u8 align(8) = @splat(0xa5);
+        @memcpy(storage[1..], std.mem.sliceAsBytes(&values));
+        const original = storage;
+        const source = Tensor{ .data = storage[1..], .dtype = entry[1], .shape = &.{2}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false };
+        const result = try source.toOwnedF32(a);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, &.{ 1, -2 }, result);
+        try std.testing.expectEqualSlices(u8, &original, &storage);
+    }
+    const bits = [_]u32{ 0x80000000, 0x7fc01234, 0x7f800000, 0xff800000 };
+    var bytes: [17]u8 align(8) = @splat(0xa5);
+    @memcpy(bytes[1..], std.mem.sliceAsBytes(&bits));
+    const source = Tensor{ .data = bytes[1..], .dtype = .f32, .shape = &.{4}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false };
+    const result = try source.toOwnedF32(a);
+    defer a.free(result);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&bits), std.mem.sliceAsBytes(result));
+}
+
+test "dense F32 conversion respects logical prefixes and rejects truncated storage" {
+    const a = std.testing.allocator;
+    inline for (std.meta.tags(DType)) |dtype| {
+        var data: [3 * 8]u8 align(8) = @splat(0);
+        switch (dtype) {
+            .f32 => std.mem.writeInt(u32, data[0..4], @bitCast(@as(f32, 1)), .little),
+            .f16 => std.mem.writeInt(u16, data[0..2], @bitCast(@as(f16, 1)), .little),
+            .bf16 => std.mem.writeInt(u16, data[0..2], 0x3f80, .little),
+            .f64 => std.mem.writeInt(u64, data[0..8], @bitCast(@as(f64, 1)), .little),
+            .i8, .i16, .i32, .i64, .u8, .bool_ => data[0] = 1,
+        }
+        const retained = data;
+        var tensor = Tensor{ .data = &data, .dtype = dtype, .shape = &.{1}, .name = "prefix", .allocator = a, .owns_data = false, .owns_shape = false };
+        const result = try tensor.toOwnedF32(a);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, &.{1}, result);
+        try std.testing.expectEqualSlices(u8, &retained, &data);
+        tensor.data = data[0 .. dtype.byteSize() - 1];
+        try std.testing.expectError(error.InvalidTensorData, tensor.toOwnedF32(a));
+        tensor.shape = &.{0};
+        tensor.data = &.{};
+        const empty = try tensor.toOwnedF32(a);
+        defer a.free(empty);
+        try std.testing.expectEqual(@as(usize, 0), empty.len);
+    }
+}
+
+test "float output keeps attached backing until tensor retirement" {
+    const Hook = struct {
+        fn release(raw: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(raw));
+            count.* += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var releases: usize = 0;
+    var tensor = try Tensor.initFloat32(a, "logits", &.{2}, &.{ 2, 4 });
+    tensor.lifetime = .{ .context = &releases, .release = Hook.release };
+    var retired = false;
+    defer if (!retired) tensor.deinit();
+    const values = try tensor.takeOrCopyFloat32(a);
+    defer a.free(values);
+    try std.testing.expectEqual(@as(usize, 0), releases);
+    try std.testing.expect(values.ptr != tensor.asFloat32().ptr);
+    tensor.deinit();
+    retired = true;
+    try std.testing.expectEqual(@as(usize, 1), releases);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 4 }, values);
 }

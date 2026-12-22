@@ -22,12 +22,14 @@ pub const managed_embedder = @import("../inference/managed_embedder.zig");
 pub const coverage_policy = @import("../api/coverage_policy.zig");
 pub const table_index_config = @import("../api/table_index_config.zig");
 pub const indexes_api = @import("../api/indexes.zig");
+const index_manager = @import("../storage/db/catalog/index_manager.zig");
 pub const enrichment_config_validation = @import("../storage/db/enrichment/config_validation.zig");
 /// Results of reconciling indexes and producers in one local DB.
 pub const IndexReconcileSummary = struct {
     indexes_added: usize = 0,
     indexes_removed: usize = 0,
     indexes_pending: usize = 0,
+    missing_graph_index: bool = false,
     enrichments_added: usize = 0,
     enrichments_updated: usize = 0,
     enrichments_removed: usize = 0,
@@ -49,6 +51,15 @@ pub const ReconcileDbIndexOptions = struct {
     embedding_options: managed_embedder.InitOptions = .{},
     source_table: []const u8 = "",
     destination_authorizer: ?stored_destination_authorization.Authorizer = null,
+
+    fn managedEmbeddingOptions(self: ReconcileDbIndexOptions) managed_embedder.InitOptions {
+        var options = self.embedding_options;
+        if (self.source_table.len != 0 and options.inference_connections != null) {
+            options.source_table = self.source_table;
+            options.enable_index_attribution = true;
+        }
+        return options;
+    }
 };
 
 pub fn dbIndexReconciliationCanMutate(db: *const db_mod.DB) bool {
@@ -66,14 +77,14 @@ pub fn reconcileDbIndexesWithOptions(
         const removed = try removeMissingIndexes(alloc, db, indexes_json);
         const indexes = try ensureIndexes(alloc, db, indexes_json);
         try db.syncIndexes(true);
-        return .{ .indexes_added = indexes.added, .indexes_removed = removed + indexes.removed, .indexes_pending = indexes.pending };
+        return .{ .indexes_added = indexes.added, .indexes_removed = removed + indexes.removed, .indexes_pending = indexes.pending, .missing_graph_index = indexes.missing_graph_index };
     }
     var desired_enrichments = std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig).empty;
     defer {
         for (desired_enrichments.items) |*cfg| cfg.deinit(alloc);
         desired_enrichments.deinit(alloc);
     }
-    try collectDesiredEnrichmentsFromJson(alloc, indexes_json, options.embedding_options, &desired_enrichments);
+    try collectDesiredEnrichmentsFromJson(alloc, indexes_json, options.managedEmbeddingOptions(), &desired_enrichments);
     try indexes_api.validateArtifactEnrichmentConfigs(alloc, desired_enrichments.items);
     dedupeDesiredEnrichments(alloc, &desired_enrichments);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, desired_enrichments.items);
@@ -107,6 +118,7 @@ pub fn reconcileDbIndexesWithOptions(
         .indexes_added = index_summary.added,
         .indexes_removed = indexes_removed,
         .indexes_pending = index_summary.pending,
+        .missing_graph_index = index_summary.missing_graph_index,
         .enrichments_added = enrichment_summary.added,
         .enrichments_updated = enrichment_summary.updated,
         .enrichments_removed = enrichments_removed,
@@ -114,6 +126,25 @@ pub fn reconcileDbIndexesWithOptions(
         .resolvers_updated = resolver_summary.updated,
         .resolvers_removed = resolver_summary.removed,
     };
+}
+
+fn collectArtifactReferences(value: std.json.Value, required: *std.StringHashMap(void)) !void {
+    switch (value) {
+        .object => |object| {
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                const name = entry.key_ptr.*;
+                if (entry.value_ptr.* == .string and
+                    (std.mem.eql(u8, name, "artifact") or std.mem.eql(u8, name, "artifact_name") or std.mem.eql(u8, name, "embedding_name") or std.mem.eql(u8, name, "source_artifact_name")))
+                    try required.put(entry.value_ptr.string, {});
+                try collectArtifactReferences(entry.value_ptr.*, required);
+            }
+        },
+        .array => |array| for (array.items) |item| {
+            try collectArtifactReferences(item, required);
+        },
+        else => {},
+    }
 }
 
 /// Reconcile one catalog index without applying sibling index, resolver, or
@@ -143,7 +174,7 @@ pub fn reconcileDbIndexTargetWithOptions(
         for (desired_enrichments.items) |*cfg| cfg.deinit(alloc);
         desired_enrichments.deinit(alloc);
     }
-    try collectDesiredEnrichmentsFromJson(alloc, indexes_json, options.embedding_options, &desired_enrichments);
+    try collectDesiredEnrichmentsFromJson(alloc, indexes_json, options.managedEmbeddingOptions(), &desired_enrichments);
     try indexes_api.validateArtifactEnrichmentConfigs(alloc, desired_enrichments.items);
     dedupeDesiredEnrichments(alloc, &desired_enrichments);
     try indexes_api.sortArtifactEnrichmentsByDependency(alloc, desired_enrichments.items);
@@ -179,7 +210,30 @@ pub fn reconcileDbIndexTargetWithOptions(
     }
 
     if (target_value) |value| {
-        try indexes_api.collectArtifactEnrichmentsFromValueWithOptions(alloc, value, options.embedding_options, &target_enrichments);
+        try indexes_api.collectArtifactEnrichmentsFromValueWithOptions(alloc, value, options.managedEmbeddingOptions(), &target_enrichments);
+        // Root producers are shared declarations, but activation owns only the
+        // transitive dependency closure of its target. The desired list is
+        // already in topological order, so append selected nodes in that order.
+        var required = std.StringHashMap(void).init(alloc);
+        defer required.deinit();
+        try collectArtifactReferences(value, &required);
+        for (target_enrichments.items) |cfg| {
+            try required.put(cfg.name, {});
+            if (cfg.source_artifact_name.len != 0) try required.put(cfg.source_artifact_name, {});
+        }
+        var cursor = desired_enrichments.items.len;
+        while (cursor > 0) {
+            cursor -= 1;
+            const cfg = desired_enrichments.items[cursor];
+            if (required.contains(cfg.name) and cfg.source_artifact_name.len != 0)
+                try required.put(cfg.source_artifact_name, {});
+        }
+        for (desired_enrichments.items) |cfg| {
+            if (!required.contains(cfg.name)) continue;
+            var owned = try db_mod.types.EnrichmentConfig.clone(alloc, cfg);
+            errdefer owned.deinit(alloc);
+            try target_enrichments.append(alloc, owned);
+        }
         dedupeDesiredEnrichments(alloc, &target_enrichments);
         try indexes_api.sortArtifactEnrichmentsByDependency(alloc, target_enrichments.items);
     }
@@ -232,6 +286,7 @@ pub fn reconcileDbIndexTargetWithOptions(
         .indexes_added = target_summary.added,
         .indexes_removed = target_summary.removed,
         .indexes_pending = target_summary.pending,
+        .missing_graph_index = target_summary.missing_graph_index,
         .enrichments_added = enrichment_summary.added,
         .enrichments_updated = enrichment_summary.updated,
         .enrichments_removed = enrichments_removed,
@@ -241,7 +296,24 @@ pub fn reconcileDbIndexTargetWithOptions(
     };
 }
 
+/// Mount-local physical reconciliation reads an authoritative table
+/// definition and installs only indexes derived directly from committed rows.
+pub fn reconcileReplicaLocalIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexReconcileSummary {
+    if (!dbIndexReconciliationCanMutate(db)) return error.ReadOnly;
+    const removed = try removeMissingIndexesScoped(alloc, db, indexes_json, true);
+    const indexes = try ensureIndexesScoped(alloc, db, indexes_json, true);
+    return .{
+        .indexes_added = indexes.added,
+        .indexes_removed = removed + indexes.removed,
+        .indexes_pending = indexes.pending,
+    };
+}
+
 pub fn removeMissingIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !usize {
+    return removeMissingIndexesScoped(alloc, db, indexes_json, false);
+}
+
+fn removeMissingIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool) !usize {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -255,7 +327,8 @@ pub fn removeMissingIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_js
     var removed: usize = 0;
     for (current) |cfg| {
         if (try desiredIndexContains(object, cfg.name)) continue;
-        if (try db.deleteIndex(cfg.name)) removed += 1;
+        const deleted = if (replica_local_only) try db.deleteReplicaLocalIndex(cfg.name) else try db.deleteIndex(cfg.name);
+        if (deleted) removed += 1;
     }
     return removed;
 }
@@ -264,9 +337,14 @@ pub const IndexEnsureSummary = struct {
     added: usize = 0,
     removed: usize = 0,
     pending: usize = 0,
+    missing_graph_index: bool = false,
 };
 
 pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexEnsureSummary {
+    return ensureIndexesScoped(alloc, db, indexes_json, false);
+}
+
+fn ensureIndexesScoped(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8, replica_local_only: bool) !IndexEnsureSummary {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{});
     defer parsed.deinit();
     const object = switch (parsed.value) {
@@ -287,7 +365,7 @@ pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []c
             const name = try indexDefinitionName(item);
             const kind = try parseIndexKind(item);
             const config_value = indexDefinitionConfigValue(item);
-            try ensureIndexDefinition(alloc, db, current, &summary, name, kind, config_value, true);
+            try ensureIndexDefinitionScoped(alloc, db, current, &summary, name, kind, config_value, true, replica_local_only);
         }
         return summary;
     }
@@ -298,7 +376,7 @@ pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []c
         // by the index reconciler.
         if (indexes_api.isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
         const kind = try parseIndexKind(entry.value_ptr.*);
-        try ensureIndexDefinition(alloc, db, current, &summary, entry.key_ptr.*, kind, entry.value_ptr.*, false);
+        try ensureIndexDefinitionScoped(alloc, db, current, &summary, entry.key_ptr.*, kind, entry.value_ptr.*, false, replica_local_only);
     }
     return summary;
 }
@@ -355,6 +433,21 @@ pub fn ensureIndexDefinition(
     config_value: std.json.Value,
     storage_config: bool,
 ) !void {
+    return ensureIndexDefinitionScoped(alloc, db, current, summary, name, kind, config_value, storage_config, false);
+}
+
+fn ensureIndexDefinitionScoped(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    current: []const db_mod.types.IndexConfig,
+    summary: *IndexEnsureSummary,
+    name: []const u8,
+    kind: db_mod.types.IndexKind,
+    config_value: std.json.Value,
+    storage_config: bool,
+    replica_local_only: bool,
+) !void {
+    if (replica_local_only and kind != .full_text) return;
     const config_json = if (storage_config)
         try extractStoredIndexConfigJson(alloc, config_value)
     else
@@ -371,16 +464,47 @@ pub fn ensureIndexDefinition(
         // by public readiness and storage-open parsing.
         .coverage_generation = configured_coverage_generation,
     };
+    if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, desired)) return;
     const existing = findIndexConfig(current, name);
     if (existing) |existing_cfg| {
-        if (existing_cfg.kind == kind and indexKindConfigReconcileDeferred(kind)) {
-            if (kind == .graph or
-                (existing_cfg.coverage_generation == desired.coverage_generation and
-                    try indexConfigsEqual(alloc, existing_cfg, desired))) return;
+        if (replica_local_only and !try index_manager.isReplicaLocalIndex(alloc, existing_cfg)) return;
+        if (existing_cfg.kind == .graph and kind == .graph) {
+            // A drop and recreate may coalesce before either targeted
+            // activation or full catalog reconciliation. Only an explicit
+            // incarnation change authorizes retirement. Replay only calls
+            // this helper for absent indexes.
+            if (existing_cfg.coverage_generation != desired.coverage_generation and
+                coverage_policy.incarnation(config_value) != null and config_value.object.contains("artifact"))
+            {
+                const previous = try std.json.parseFromSlice(std.json.Value, alloc, existing_cfg.config_json, .{});
+                defer previous.deinit();
+                if (previous.value == .object and previous.value.object.contains("artifact")) {
+                    if (try db.retireGraphGeneration(name, existing_cfg.coverage_generation)) summary.removed += 1;
+                    summary.pending += 1;
+                    summary.missing_graph_index = true;
+                    return;
+                }
+            }
+            if (existing_cfg.coverage_generation == desired.coverage_generation and
+                !std.mem.eql(u8, existing_cfg.config_json, desired.config_json) and
+                try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))
+            {
+                _ = db.admitManagedIndex(desired) catch |err| switch (err) {
+                    error.GraphConstraintNotReady, error.SchemaInUse => {
+                        summary.pending += 1;
+                        return;
+                    },
+                    else => return err,
+                };
+            }
+            return;
         }
-    }
-    if (existing) |existing_cfg| {
-        if (try indexConfigsEqual(alloc, existing_cfg, desired)) {
+        // Only public external definitions identify the legacy lowering.
+        // Raw storage configs may use the same field as a direct vector input.
+        const public_external = !storage_config and config_value == .object and
+            if (config_value.object.get("external")) |marker| marker == .bool and marker.bool else false;
+        if (try indexConfigsEqualWithLegacySparse(alloc, existing_cfg, desired, public_external)) {
+            if (indexKindConfigReconcileDeferred(kind)) return;
             if (db_mod.DB.indexKindSupportsManagedGenerationRepair(desired.kind)) {
                 if (try db.materializeManagedIndexAdmission(alloc, desired.name) != null) {
                     summary.pending += 1;
@@ -388,7 +512,9 @@ pub fn ensureIndexDefinition(
             }
             return;
         }
-        if (try db.deleteIndex(desired.name)) {
+        const deleted = if (replica_local_only) try db.deleteReplicaLocalIndex(desired.name) else try db.deleteIndex(desired.name);
+        if (deleted) {
+            if (kind == .graph) summary.missing_graph_index = true;
             summary.removed += 1;
             summary.pending += 1;
             // Retirement publishes a durable cleanup tombstone. Re-admitting
@@ -406,7 +532,11 @@ pub fn ensureIndexDefinition(
         .coverage_generation = desired.coverage_generation,
     };
     const repair_id = db.admitManagedIndex(admitted) catch |err| switch (err) {
-        error.IndexArtifactCleanupPending => {
+        // The owner must stay available to its private fenced scanner while
+        // the hosted activation worker is certifying a new graph declaration.
+        error.GraphConstraintNotReady, error.IndexArtifactCleanupPending, error.SchemaInUse => {
+            if (err == error.SchemaInUse and kind != .graph) return err;
+            if (kind == .graph) summary.missing_graph_index = true;
             summary.pending += 1;
             return;
         },
@@ -459,12 +589,58 @@ pub fn findIndexConfig(configs: []const db_mod.types.IndexConfig, name: []const 
 }
 
 pub fn indexConfigsEqual(alloc: std.mem.Allocator, a: db_mod.types.IndexConfig, b: db_mod.types.IndexConfig) !bool {
+    return indexConfigsEqualWithLegacySparse(alloc, a, b, false);
+}
+
+fn indexConfigsEqualWithLegacySparse(alloc: std.mem.Allocator, a: db_mod.types.IndexConfig, b: db_mod.types.IndexConfig, public_external: bool) !bool {
     if (a.kind != b.kind) return false;
+    const vector = a.kind == .dense_vector or a.kind == .sparse_vector;
+    if (vector and a.coverage_generation != b.coverage_generation) return false;
+    if (std.mem.eql(u8, a.config_json, b.config_json)) return true;
     if (a.kind == .full_text) return fullTextIndexConfigsEqual(alloc, a.config_json, b.config_json);
+    // Native catalogs and public lowering may serialize the same configuration
+    // differently. Formatting must never retire an unchanged vector producer:
+    // retirement also removes its authoritative embedding artifacts.
+    if (vector) return vectorIndexConfigsEqual(alloc, a.name, a.config_json, b.config_json, public_external and a.kind == .sparse_vector);
     if (a.kind == .algebraic) return algebraicIndexConfigsEqual(alloc, a.config_json, b.config_json);
-    if ((a.kind == .dense_vector or a.kind == .sparse_vector) and
-        a.coverage_generation != b.coverage_generation) return false;
-    return std.mem.eql(u8, a.config_json, b.config_json);
+    return false;
+}
+
+fn vectorIndexConfigsEqual(alloc: std.mem.Allocator, index_name: []const u8, a_json: []const u8, b_json: []const u8, legacy_sparse: bool) !bool {
+    var a = try std.json.parseFromSlice(std.json.Value, alloc, a_json, .{});
+    defer a.deinit();
+    var b = try std.json.parseFromSlice(std.json.Value, alloc, b_json, .{});
+    defer b.deinit();
+    if (legacy_sparse) {
+        // Released public sparse lowering omitted this marker for its implicit
+        // embedding field. Preserve that producer's artifacts when its public
+        // definition is lowered by a current server. Explicit direct fields
+        // and explicit external:false keep distinct configuration semantics.
+        try normalizeLegacySparseExternalConfig(a.arena.allocator(), &a.value);
+    }
+    normalizeExternalVectorSelfReference(&a.value, index_name);
+    normalizeExternalVectorSelfReference(&b.value, index_name);
+    return jsonValuesEqualIgnoringTopLevelEnrichments(a.value, b.value, false);
+}
+
+fn normalizeExternalVectorSelfReference(value: *std.json.Value, index_name: []const u8) void {
+    if (value.* != .object or value.object.contains("sources")) return;
+    const external = value.object.get("external") orelse return;
+    if (external != .bool or !external.bool) return;
+    const name = value.object.get("embedding_name") orelse return;
+    // The native primary-vector backend writes the index's own name explicitly;
+    // public external definitions use that same name implicitly.
+    if (name == .string and std.mem.eql(u8, name.string, index_name))
+        _ = value.object.orderedRemove("embedding_name");
+}
+
+fn normalizeLegacySparseExternalConfig(alloc: std.mem.Allocator, value: *std.json.Value) !void {
+    if (value.* != .object or value.object.contains("external") or
+        value.object.contains("generator") or value.object.contains("embedder") or
+        value.object.contains("embedding_name") or value.object.contains("sources")) return;
+    const field = value.object.get("field") orelse return;
+    if (field == .string and std.mem.eql(u8, field.string, "embedding"))
+        try value.object.put(alloc, "external", .{ .bool = true });
 }
 
 pub fn indexKindConfigReconcileDeferred(kind: db_mod.types.IndexKind) bool {
@@ -654,6 +830,9 @@ pub fn enrichmentConfigsEqual(alloc: std.mem.Allocator, a: db_mod.types.Enrichme
         a.full_text_index == b.full_text_index and
         std.mem.eql(u8, a.content_type, b.content_type) and
         try enrichment_config_validation.producerJsonValuesEqual(alloc, a.producer_json, b.producer_json) and
+        // `seed_json` is deliberately absent: an unequal config is deleted
+        // with its output, and a mapping is not artifact identity. The upsert
+        // that follows replaces it in place.
         std.meta.eql(a.execution, b.execution);
 }
 

@@ -43,6 +43,11 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
     const b = ctx.b;
     const is_wasm64 = std.mem.eql(u8, ctx.backend.wasm_memory_model, "wasm64");
     const wasm_target = resolveTarget(ctx);
+    const wasm_tile_mod = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/tile/src/mod.zig" })),
+        .target = wasm_target,
+        .optimize = .safe,
+    });
     const wasm_root = if (is_wasm64)
         "src/wasm_entry_wasm64.zig"
     else
@@ -73,6 +78,8 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
         wasm_lib.zig_lib_dir.?.addStepDependencies(&wasm_lib.step);
     }
     wasm_lib.root_module.addOptions("build_options", runtime_build.addBuildOptions(b, wasmBackend(ctx.backend)));
+    // -Dstrip=true drops debug information from the browser artifact.
+    wasm_lib.root_module.strip = ctx.strip;
     wasm_lib.entry = .disabled;
     wasm_lib.rdynamic = true;
     if (!is_wasm64) wasm_lib.max_memory = 2 * 1024 * 1024 * 1024;
@@ -163,8 +170,24 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
     wasm_lib.root_module.addImport("antfly_media", wasm_audio_mod.import_table.get("antfly_media").?);
     wasm_lib.root_module.addImport("inference_tokenizer", wasm_tokenizer_mod);
     wasm_lib.root_module.addImport("inference_hf_tokenizer", wasm_hf_tokenizer_mod);
+    wasm_linalg_mod.addImport("antfly_tile", wasm_tile_mod);
+    wasm_lib.root_module.addImport("antfly_tile", wasm_tile_mod);
     wasm_lib.root_module.addImport("inference_linalg", wasm_linalg_mod);
     wasm_lib.root_module.addImport("antfly_image", wasm_image_mod);
+    // Speaker timelines (`inference_chunker.diarization`) for browser
+    // diarization. Only that namespace is referenced; the chunker's
+    // tokenizer-data dependency stays out of the browser artifact.
+    const wasm_chunker_mod = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/chunker/src/mod.zig" })),
+        .target = wasm_target,
+        .optimize = .safe,
+        .single_threaded = true,
+    });
+    wasm_chunker_mod.addImport("antfly_hash", wasm_hash_mod);
+    wasm_chunker_mod.addImport("antfly_image", wasm_image_mod);
+    wasm_chunker_mod.addImport("inference_audio", wasm_audio_mod);
+    wasm_chunker_mod.addImport("inference_hf_tokenizer", wasm_hf_tokenizer_mod);
+    wasm_lib.root_module.addImport("inference_chunker", wasm_chunker_mod);
     @import("antfly_video").support.attach(b, wasm_lib.root_module, b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/video" })), .{
         .media = wasm_audio_mod.import_table.get("antfly_media").?,
         .image = wasm_image_mod,
@@ -183,6 +206,12 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
     });
     wasm_lib.root_module.addImport("antfly_document_runs", wasm_document_runs_mod);
     wasm_lib.root_module.addImport("antfly_platform", wasm_platform_mod);
+    wasm_lib.root_module.addImport("antfly_document_runs", b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/readers/src/document_runs.zig" })),
+        .target = wasm_target,
+        .optimize = .safe,
+        .single_threaded = true,
+    }));
     const wasm_decisions_mod = b.createModule(.{
         .root_source_file = b.path(b.pathJoin(&.{ ctx.paths.shared_lib_root, "lib/decisions/root.zig" })),
         .target = wasm_target,
@@ -214,6 +243,23 @@ pub fn addWasm(ctx: Context, wasm_jinja_mod: *std.Build.Module, wasm_platform_mo
 
     const wasm_step = ctx.step("wasm", "Build WASM module for browser inference");
     wasm_step.dependOn(&wasm_install.step);
+    // Only the package-local ABI regression consumes this tiny test image.
+    // Top-level inference-wasm and installed browser distributions stay clean.
+    if (ctx.paths.inference_root.len == 0) {
+        const diagnostics_fixture = b.addExecutable(.{
+            .name = if (is_wasm64) "antfly-inference-diagnostics-wasm64" else "antfly-inference-diagnostics-wasm32",
+            .root_module = b.createModule(.{
+                .root_source_file = ctx.path("src/wasm_diagnostics_fixture.zig"),
+                .target = wasm_target,
+                .optimize = .safe,
+                .single_threaded = true,
+            }),
+        });
+        diagnostics_fixture.entry = .disabled;
+        diagnostics_fixture.rdynamic = true;
+        const fixture_install = b.addInstallArtifact(diagnostics_fixture, .{});
+        wasm_step.dependOn(&fixture_install.step);
+    }
     const browser_name = if (ctx.backend.enable_webgpu) "antfly-extraction-webgpu.wasm" else "antfly-extraction-cpu.wasm";
     if (!is_wasm64) {
         const browser_install = b.addInstallFile(wasm_lib.getEmittedBin(), browser_name);

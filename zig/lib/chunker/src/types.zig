@@ -79,6 +79,7 @@ pub const Chunk = struct {
     id: u32,
     mime_type: []const u8,
     text: ?[]const u8 = null,
+    section_index: ?u32 = null,
     start_char: ?u32 = null,
     end_char: ?u32 = null,
     data: ?[]const u8 = null,
@@ -154,6 +155,7 @@ pub const FixedTextConfig = struct {
     /// 0 = unlimited: chunk the entire unit. An explicit value is still
     /// bounded by `max_chunk_results` in `validate()`.
     max_chunks: usize = 0,
+    hard_separator: bool = false,
     separator: []const u8 = "\n\n",
 
     pub fn validate(self: @This()) !void {
@@ -216,7 +218,7 @@ pub const SourceReference = struct {
     uri: []const u8,
     mime_type: []const u8,
     version: []const u8,
-    version_kind: enum { strong_etag, s3_version_id } = .strong_etag,
+    version_kind: enum { strong_etag, s3_version_id, file_sha256 } = .strong_etag,
     length: u64,
 };
 
@@ -250,6 +252,41 @@ pub const ChunkPage = struct {
     start_ordinal: u64,
     covered_through_ordinal: u64,
     complete: bool,
+    /// A verified prefix with a terminal failure at its next ordinal.
+    terminal: ?Terminal = null,
+
+    pub const Terminal = enum {
+        coded_window_budget_exceeded,
+        empty_video_window,
+        dependency_window_budget_exceeded,
+        malformed_video_packet,
+
+        pub fn fromCode(code: []const u8) ?Terminal {
+            inline for (std.meta.tags(Terminal)) |reason| {
+                if (std.mem.eql(u8, code, @errorName(reason.failure()))) return reason;
+            }
+            return null;
+        }
+
+        pub fn fromError(err: anyerror) ?Terminal {
+            return switch (err) {
+                error.ChunkCodedWindowBudgetExceeded => .coded_window_budget_exceeded,
+                error.ChunkDependencyBudgetExceeded => .dependency_window_budget_exceeded,
+                error.EmptyVideoWindow => .empty_video_window,
+                error.MalformedVideoPacket => .malformed_video_packet,
+                else => null,
+            };
+        }
+
+        pub fn failure(self: Terminal) anyerror {
+            return switch (self) {
+                .coded_window_budget_exceeded => error.ChunkCodedWindowBudgetExceeded,
+                .empty_video_window => error.EmptyVideoWindow,
+                .dependency_window_budget_exceeded => error.ChunkDependencyBudgetExceeded,
+                .malformed_video_packet => error.MalformedVideoPacket,
+            };
+        }
+    };
 
     /// Legacy providers still return their first planned member for probes.
     pub fn observedMetadata(self: @This()) ?*ModelMetadata {

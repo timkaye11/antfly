@@ -3,6 +3,7 @@
 
 pub const types = @import("types.zig");
 
+pub const AudioDiarizationOptions = types.AudioDiarizationOptions;
 pub const AudioReadOptions = types.AudioReadOptions;
 pub const DocumentSource = types.DocumentSource;
 pub const ExtractionAttributeGroup = types.ExtractionAttributeGroup;
@@ -53,10 +54,12 @@ pub const ExtractionJointSchema = types.ExtractionJointSchema;
 pub const ExtractionLabelDefinition = types.ExtractionLabelDefinition;
 pub const ExtractionLongDocumentMetadata = types.ExtractionLongDocumentMetadata;
 pub const ExtractionLongDocumentOptions = types.ExtractionLongDocumentOptions;
+pub const ExtractionModelAttribution = types.ExtractionModelAttribution;
 pub const ExtractionObject = types.ExtractionObject;
 pub const ExtractionOffsetUnit = types.ExtractionOffsetUnit;
 pub const ExtractionOptions = types.ExtractionOptions;
 pub const ExtractionProbability = types.ExtractionProbability;
+pub const ExtractionProvenance = types.ExtractionProvenance;
 pub const ExtractionProvider = types.ExtractionProvider;
 pub const ExtractionReaderOptions = types.ExtractionReaderOptions;
 pub const ExtractionRecordMetadata = types.ExtractionRecordMetadata;

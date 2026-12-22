@@ -19,6 +19,25 @@ const identities = @import("../doc_identity.zig");
 const keys = @import("../../internal_keys.zig");
 pub const Stamp = @import("scoped_retries.zig").SourceStamp;
 pub const Observation = struct { stamp: ?Stamp = null, logical_digest: ?[32]u8 = null, primary_read: bool = false };
+pub const DocumentLocation = @import("scoped_retries.zig").DocumentLocation;
+
+pub fn captureLocation(a: std.mem.Allocator, txn: anytype, physical: []const u8, document: []const u8) !?DocumentLocation {
+    const revision = revisions.keyForPhysical(physical) orelse return null;
+    const ordinal = (try identities.lookupOrdinalTxn(a, txn, document)) orelse return null;
+    return .{ .revision_hash = revision[revision.len - 32 ..].*, .ordinal = ordinal, .kind = physical[physical.len - 1] };
+}
+/// Null requests the legacy primary fallback; a present observation with no
+/// stamp proves deletion. Ordinals are immutable within the owning namespace.
+pub fn observeLocation(txn: anytype, location: DocumentLocation, previous: ?Stamp) !?Observation {
+    const state = (try identities.lookupStateTxn(txn, location.ordinal)) orelse return Observation{};
+    if (!state.isLive()) return Observation{};
+    const key = revisions.keyFromHash(location.revision_hash);
+    const revision = try revisions.load(txn, key);
+    if (previous) |old| if (revision != 0 and revision == old.mutation_revision and state.created_generation == old.incarnation)
+        return .{ .stamp = old };
+    const content = (try revisions.loadContentByKey(txn, key, location.kind)) orelse return null;
+    return .{ .stamp = .{ .mutation_revision = revision, .incarnation = state.created_generation, .digest = content.digest } };
+}
 
 /// All observations share one read snapshot. Primary bytes are needed only
 /// for old/unsupported metadata or to qualify a relational input on failure.
@@ -57,6 +76,72 @@ pub fn observe(a: std.mem.Allocator, txn: anytype, physical: []const u8, documen
     return .{ .stamp = stamp, .logical_digest = logical_digest, .primary_read = true };
 }
 
+test "durable enrichment scoped retry locators validate source changes without loading opaque keys" {
+    const a = std.testing.allocator;
+    const memory = @import("../../mem_backend.zig");
+    var backend = memory.Backend.init(a, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{ .name = "retry-source-locator" });
+    defer store.deinit();
+    const physical = try keys.documentKeyAlloc(a, "doc");
+    defer a.free(physical);
+    const revision_key = revisions.keyForPhysical(physical).?;
+    // Revision and content authority share one combined v2 record.
+    var combined_buf: [revisions.encoded_len_with_content]u8 = undefined;
+    const combined = revisions.encodeCombined(&combined_buf, .{ .revision = 1, .content = .{ .revision = 1, .bytes = 2, .kind = physical[physical.len - 1], .digest = @splat(17) } });
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        _ = try identities.ensureOrdinalTxn(a, &write, 1, 2, 5, "doc");
+        try write.put(physical, "{}");
+        try write.put(&revision_key, combined);
+        try write.commit();
+    }
+    var location: DocumentLocation = undefined;
+    var first: Stamp = undefined;
+    {
+        var read = try store.beginProbe();
+        defer read.abort();
+        location = (try captureLocation(a, &read, physical, "doc")).?;
+        const Spy = struct {
+            read: *@TypeOf(read),
+            physical: []const u8,
+            pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+                if (std.mem.eql(u8, key, self.physical)) return error.TestUnexpectedResult;
+                return self.read.get(key);
+            }
+        };
+        var spy = Spy{ .read = &read, .physical = physical };
+        first = (try observeLocation(&spy, location, null)).?.stamp.?;
+        try std.testing.expectEqual(@as(u64, 5), first.incarnation);
+        try std.testing.expectEqual(@as(u64, 1), first.mutation_revision);
+        for (0..128) |_| try std.testing.expectEqualDeep(first, (try observeLocation(&spy, location, first)).?.stamp.?);
+    }
+    // An older writer can advance the compatibility revision without the
+    // content cache. The locator must request the primary fallback then.
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        const revision_only = revisions.encodeCombined(&combined_buf, .{ .revision = 2, .content = null });
+        try write.put(&revision_key, revision_only);
+        try write.commit();
+    }
+    {
+        var read = try store.beginProbe();
+        defer read.abort();
+        try std.testing.expect(try observeLocation(&read, location, first) == null);
+    }
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        try identities.markDeletedTxn(a, &write, 6, "doc");
+        try write.commit();
+    }
+    var read = try store.beginProbe();
+    defer read.abort();
+    try std.testing.expect((try observeLocation(&read, location, first)).?.stamp == null);
+}
+
 test "durable enrichment scoped retry validates metadata without reading unchanged primary bodies" {
     const a = std.testing.allocator;
     const physical = try keys.documentKeyAlloc(a, "doc");
@@ -65,13 +150,12 @@ test "durable enrichment scoped retry validates metadata without reading unchang
     const Fixture = struct {
         physical: []const u8,
         mutation_key: revisions.Key,
-        revision: [8]u8 = undefined,
-        content: [49]u8 = undefined,
+        // Revision and content authority share one combined record.
+        record: [revisions.encoded_len_with_content]u8 = undefined,
         body: []const u8 = "old primary",
         reads: usize = 0,
         pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
-            if (std.mem.eql(u8, key, &self.mutation_key)) return &self.revision;
-            if (std.mem.eql(u8, key, &revisions.contentKey(self.mutation_key))) return &self.content;
+            if (std.mem.eql(u8, key, &self.mutation_key)) return &self.record;
             if (std.mem.eql(u8, key, self.physical)) {
                 self.reads += 1;
                 return self.body;
@@ -82,11 +166,14 @@ test "durable enrichment scoped retry validates metadata without reading unchang
             return alloc.dupe(u8, raw);
         }
         fn write(self: *@This(), revision: u64) void {
-            std.mem.writeInt(u64, &self.revision, revision, .little);
-            std.mem.writeInt(u64, self.content[0..8], revision, .little);
-            std.mem.writeInt(u64, self.content[8..16], self.body.len, .little);
-            self.content[16] = self.physical[self.physical.len - 1];
-            std.crypto.hash.sha2.Sha256.hash(self.body, self.content[17..49], .{});
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(self.body, &digest, .{});
+            _ = revisions.encodeCombined(&self.record, .{ .revision = revision, .content = .{ .revision = revision, .bytes = self.body.len, .kind = self.physical[self.physical.len - 1], .digest = digest } });
+        }
+        /// An old writer advancing only the compatibility revision, leaving
+        /// the embedded content proof's own revision stale.
+        fn bumpRevisionOnly(self: *@This(), revision: u64) void {
+            std.mem.writeInt(u64, self.record[0..8], revision, .little);
         }
     };
     var fixture = Fixture{ .physical = physical, .mutation_key = mutation_key };
@@ -111,14 +198,14 @@ test "durable enrichment scoped retry validates metadata without reading unchang
     // An old writer advances only the compatibility revision. Read its bytes
     // once, then reuse the resulting observation until another mutation.
     fixture.body = "old writer primary";
-    std.mem.writeInt(u64, &fixture.revision, 4, .little);
+    fixture.bumpRevisionOnly(4);
     const fallback = try observe(a, &fixture, physical, "doc", changed.stamp, false, fixture);
     try std.testing.expect(fallback.primary_read);
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);
     _ = try observe(a, &fixture, physical, "doc", fallback.stamp, false, fixture);
     try std.testing.expectEqual(@as(usize, 1), fixture.reads);
     fixture.body = "further old writer change";
-    std.mem.writeInt(u64, &fixture.revision, 5, .little);
+    fixture.bumpRevisionOnly(5);
     const later = try observe(a, &fixture, physical, "doc", fallback.stamp, false, fixture);
     try std.testing.expect(!later.stamp.?.sameInput(fallback.stamp.?));
     try std.testing.expectEqual(@as(usize, 2), fixture.reads);

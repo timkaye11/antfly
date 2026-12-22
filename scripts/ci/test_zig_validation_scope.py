@@ -30,6 +30,109 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ZigValidationScopeTests(unittest.TestCase):
+    def test_sdk_zig_outputs_use_the_existing_build_volume(self):
+        workflow = (ROOT / ".github/workflows/sdks-ci.yml").read_text()
+        block = workflow.split("      - name: Prepare SDK build caches\n", 1)[1]
+        command = textwrap.dedent(
+            block.split("run: |\n", 1)[1].split("\n      - name:", 1)[0]
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout, volume = root / "checkout", root / "volume"
+            (checkout / "zig").mkdir(parents=True)
+            env_file = root / "env"
+            subprocess.run(
+                ["bash", "-c", command],
+                cwd=checkout,
+                check=True,
+                env={
+                    **os.environ,
+                    "GITHUB_WORKSPACE": str(checkout),
+                    "SDK_CI_WORK_DIR": str(volume),
+                    "GITHUB_ENV": str(env_file),
+                },
+            )
+            for local, destination in (
+                (".zig-cache", "zig-cache"),
+                ("zig-out", "zig-out"),
+            ):
+                output = checkout / "zig" / local / "probe"
+                output.write_text("artifact")
+                self.assertEqual(
+                    (volume / destination / "probe").read_text(), "artifact"
+                )
+            self.assertIn(
+                f"ZIG_GLOBAL_CACHE_DIR={checkout}/zig/.zig-cache/global",
+                env_file.read_text(),
+            )
+
+    def test_owner_cache_policy_overrides_setup_zig_defaults(self):
+        workflow = (ROOT / ".github/workflows/zig-owner-qualification.yml").read_text()
+        jobs = dict(
+            re.findall(r"\n  ([\w-]+):\n(.*?)(?=\n  [\w-]+:\n|\Z)", workflow, re.DOTALL)
+        )
+        selected = [
+            (name, block)
+            for name, block in jobs.items()
+            if "Place compiler caches on the build runner volume" in block
+        ]
+        self.assertEqual(len(selected), 3)
+        for name, block in selected:
+            self.assertLess(
+                block.index("uses: mlugg/setup-zig"),
+                block.index("Place compiler caches"),
+            )
+            step = block.split(
+                "      - name: Place compiler caches on the build runner volume\n", 1
+            )[1]
+            command = textwrap.dedent(
+                step.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
+            )
+            profiles = ("",)
+            if name == "linux-production-ownership":
+                self.assertIn("OWNER_PROFILE: ${{ matrix.profile }}", block)
+                profiles = ("archive", "sessions", "capture", "publication")
+            for profile in profiles:
+                with (
+                    self.subTest(job=name, profile=profile),
+                    tempfile.TemporaryDirectory() as temporary,
+                ):
+                    root = Path(temporary)
+                    checkout, volume = root / "checkout", root / "volume"
+                    (checkout / "zig").mkdir(parents=True)
+                    volume.mkdir()
+                    env_file = root / "env"
+                    # Reproduce the preceding action's cache override. The step
+                    # must replace it rather than relying on workflow-level env.
+                    env_file.write_text(
+                        f"ZIG_LOCAL_CACHE_DIR={checkout}/.zig-cache\nZIG_GLOBAL_CACHE_DIR={checkout}/.zig-cache\n"
+                    )
+                    subprocess.run(
+                        ["bash", "-c", command.replace("/mnt/cache", str(volume))],
+                        cwd=checkout,
+                        check=True,
+                        env={
+                            **os.environ,
+                            **({"OWNER_PROFILE": profile} if profile else {}),
+                            "GITHUB_WORKSPACE": str(checkout),
+                            "GITHUB_ENV": str(env_file),
+                        },
+                    )
+                    actual = dict(
+                        line.split("=", 1) for line in env_file.read_text().splitlines()
+                    )
+                    self.assertEqual(
+                        actual["ZIG_LOCAL_CACHE_DIR"], str(checkout / "zig/.zig-cache")
+                    )
+                    self.assertEqual(
+                        Path(actual["ZIG_LOCAL_CACHE_DIR"]).resolve(),
+                        (volume / "operation-owners" / profile / "zig-cache").resolve(),
+                    )
+                    self.assertEqual(
+                        actual["ZIG_GLOBAL_CACHE_DIR"],
+                        str(checkout / "zig/.zig-cache/global"),
+                    )
+
     def test_vopr_qualification_is_an_optional_admitted_suite(self):
         config = json.loads((ROOT / ".github/scripts/pr-ci-config.json").read_text())
         suite = next(suite for suite in config["suites"] if suite["id"] == "vopr")
@@ -44,17 +147,73 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("vopr-test", workflow)
         self.assertIn("vopr-build", workflow)
 
+    def test_e2e_debug_build_honors_strip_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "scripts/ci/zig-build-e2e-binaries.sh"
+            script.parent.mkdir(parents=True)
+            script.write_bytes((ROOT / script.relative_to(root)).read_bytes())
+            zig = root / "bin/zig"
+            zig.parent.mkdir()
+            zig.write_text("#!/bin/sh\nexit 0\n")
+            zig.chmod(0o755)
+            runner = root / "zig/tools/run_bounded_zig_build.py"
+            runner.parent.mkdir(parents=True)
+            runner.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+            binary = root / "zig/zig-out/bin/antfly"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            for ci, override, expected in (
+                ("true", "", "true"),
+                ("true", "false", "false"),
+                ("false", "", "false"),
+                ("false", "true", "true"),
+            ):
+                with self.subTest(ci=ci, override=override):
+                    result = subprocess.run(
+                        ["bash", str(script)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env={
+                            **os.environ,
+                            "CI": ci,
+                            "ANTFLY_CI_ZIG_STRIP": override,
+                            "ANTFLY_CI_BUILD_CAPI": "false",
+                            "ANTFLY_CI_ZIG_CUDA": "false",
+                            "ANTFLY_CI_ZIG_OPTIMIZE": "debug",
+                            "PATH": str(zig.parent) + os.pathsep + os.environ["PATH"],
+                            "ZIG_LOCAL_CACHE_DIR": str(root / ".zig-cache"),
+                            "ZIG_GLOBAL_CACHE_DIR": str(root / ".zig-cache/global"),
+                        },
+                    )
+                    args = json.loads(result.stdout.splitlines()[-1])
+                    self.assertIn("-Doptimize=debug", args)
+                    self.assertEqual(
+                        [a for a in args if a.startswith("-Dstrip=")],
+                        [f"-Dstrip={expected}"],
+                    )
+
     def test_e2e_archives_package_the_selected_executables(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
         jobs = dict(
             re.findall(r"\n  ([\w-]+):\n(.*?)(?=\n  [\w-]+:\n|\Z)", workflow, re.DOTALL)
         )
-        for job, flavor, full in (
-            ("e2e-base-build", "base", False),
-            ("e2e-base-build", "base", True),
-            ("e2e-full-build", "full", True),
+        selector = textwrap.dedent(
+            jobs["grep-qualification"]
+            .split("name: Identify the standalone grep package", 1)[1]
+            .split("run: |\n", 1)[1]
+            .split("\n      - ", 1)[0]
+        )
+        for job, flavor, full, cli in (
+            ("e2e-base-build", "base", False, "antfly-grep"),
+            ("e2e-base-build", "base", False, "grepaf"),
+            ("e2e-base-build", "base", True, "grepaf"),
+            ("e2e-full-build", "full", True, "antfly-grep"),
+            ("e2e-full-build", "full", True, "grepaf"),
         ):
             with self.subTest(job=job, full=full), tempfile.TemporaryDirectory() as tmp:
+                self.assertIn('ANTFLY_CI_ZIG_STRIP: "true"', jobs[job])
                 step = re.search(
                     r"^      - name: Package E2E executable\n(.*?)(?=^      - |\Z)",
                     jobs[job],
@@ -68,7 +227,20 @@ class ZigValidationScopeTests(unittest.TestCase):
                     else run.strip()
                 )
                 root = Path(tmp)
-                expected = {"zig-out/bin/antfly", "zig-out/bin/antfly-grep"}
+                self.assertIn("- *grep_package", jobs[job])
+                manifest = root / "zig/pkg" / cli / "compatibility.json"
+                manifest.parent.mkdir(parents=True)
+                manifest.write_text("{}")
+                github_env = root / "env"
+                subprocess.run(
+                    ["bash", "-eu", "-c", selector],
+                    cwd=root,
+                    env={**os.environ, "GITHUB_ENV": str(github_env)},
+                    check=True,
+                )
+                key, name = github_env.read_text().strip().split("=")
+                self.assertEqual((key, name), ("CI_GREP_CLI", cli))
+                expected = {"zig-out/bin/antfly", f"zig-out/bin/{cli}"}
                 if full:
                     expected.add("zig-out/bin/antfly-inference-http-server")
                 # Ordinary base packaging must also work when the optimized
@@ -86,6 +258,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                         **os.environ,
                         "RUNNER_TEMP": tmp,
                         "FULL_VALIDATION": str(full).lower(),
+                        key: name,
                         # Match Linux tar without macOS AppleDouble metadata.
                         "COPYFILE_DISABLE": "1",
                     },
@@ -203,7 +376,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("needs: [admission, changes]", grep)
         self.assertIn("DIFFERENTIAL_CASES: ${{ matrix.cases }}", grep)
         self.assertIn('--cases "$DIFFERENTIAL_CASES"', grep)
-        self.assertIn("grep grep-test", grep)
+        self.assertIn("install grep-test grep-fixture-build", grep)
         self.assertIn("test_grep_packaging.py", grep)
         benchmarks = grep.split(
             "      - name: Benchmark native CPU and cache configurations\n", 1
@@ -229,7 +402,6 @@ class ZigValidationScopeTests(unittest.TestCase):
         ]
         base_jobs = [
             "zig-base-tests",
-            "zig-base-wasm",
             "zig-base-lite-models",
             "zig-base",
             "e2e-base-tests",
@@ -271,6 +443,43 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertTrue(
             selected("zig-base-wasm", **{"needs.changes.outputs.zig_tests": "false"})
         )
+        for aggregate, context in (
+            ("zig-base", {}),
+            ("zig-full", {"full": True}),
+            ("zig-full", {"pr": "", "event": "merge_group"}),
+            ("zig-full", {"pr": "", "event": "push"}),
+            ("zig-full", {"pr": ""}),
+            (
+                "zig-full",
+                {"pr": "", "event": "schedule", "github.event.schedule": "0 8 * * *"},
+            ),
+            (
+                "zig-base",
+                {"pr": "", "event": "schedule", "github.event.schedule": "0 3 * * 0"},
+            ),
+        ):
+            with self.subTest(wasm_selected=context):
+                self.assertTrue(selected(aggregate, **context))
+                self.assertTrue(selected("zig-base-wasm", **context))
+                self.assertFalse(
+                    selected(
+                        "zig-base-wasm",
+                        **context,
+                        **{"needs.admission.result": "failure"},
+                    )
+                )
+        for context in (
+            {"github.run_attempt": 2},
+            {"full": True, "github.run_attempt": 2},
+            {"needs.changes.result": "failure"},
+            {
+                "needs.changes.outputs.zig_tests": "false",
+                "needs.changes.outputs.model_check": "false",
+                "needs.changes.outputs.trace_validate": "false",
+            },
+        ):
+            with self.subTest(wasm_skipped=context):
+                self.assertFalse(selected("zig-base-wasm", **context))
         self.assertTrue(selected("e2e-base-build", full=True))
         self.assertTrue(selected("e2e-base-low-fd"))
         self.assertTrue(selected("e2e-base-low-fd", full=True))
@@ -292,7 +501,7 @@ class ZigValidationScopeTests(unittest.TestCase):
         # coverage. Full validation must not hide a failed specialized lane.
         aggregate = blocks["e2e-full"]
         self.assertIn(
-            "e2e-base-low-fd, embedded-sdk-native, pgwire-driver-conformance, better-auth]",
+            "e2e-base-low-fd, embedded-sdk-native, source-sdk-native, pgwire-driver-conformance, better-auth]",
             aggregate,
         )
         self.assertIn("LOW_FD_RESULT: ${{ needs.e2e-base-low-fd.result }}", aggregate)
@@ -322,6 +531,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                         "LOW_FD_RESULT": low_fd,
                         "REQUIRE_LOW_FD": required,
                         "NATIVE_SDK_RESULT": native,
+                        "SOURCE_SDK_RESULT": "success",
                         "PGWIRE_DRIVER_RESULT": "success",
                         "BETTER_AUTH_RESULT": "success",
                     },
@@ -336,6 +546,18 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertFalse(
             selected(
                 "better-auth",
+                **{
+                    "needs.e2e-base-build.result": "failure",
+                    "needs.e2e-full-build.result": "skipped",
+                },
+            )
+        )
+        self.assertTrue(selected("source-sdk-native"))
+        self.assertTrue(selected("source-sdk-native", full=True))
+        self.assertTrue(selected("source-sdk-native", pr="", event="push"))
+        self.assertFalse(
+            selected(
+                "source-sdk-native",
                 **{
                     "needs.e2e-base-build.result": "failure",
                     "needs.e2e-full-build.result": "skipped",
@@ -372,12 +594,14 @@ class ZigValidationScopeTests(unittest.TestCase):
         for job in ("e2e-base", "e2e-full"):
             command = textwrap.dedent(blocks[job].split("run: |\n", 1)[1])
             command = command.split("\n- uses:", 1)[0]
-            for driver, auth in (
-                ("success", "success"),
-                ("failure", "success"),
-                ("skipped", "success"),
-                ("success", "failure"),
-                ("success", "skipped"),
+            for driver, auth, source in (
+                ("success", "success", "success"),
+                ("failure", "success", "success"),
+                ("skipped", "success", "success"),
+                ("success", "failure", "success"),
+                ("success", "skipped", "success"),
+                ("success", "success", "failure"),
+                ("success", "success", "skipped"),
             ):
                 with self.subTest(job=job, driver=driver):
                     result = subprocess.run(
@@ -390,6 +614,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                             "LOW_FD_RESULT": "success",
                             "REQUIRE_LOW_FD": "true",
                             "NATIVE_SDK_RESULT": "success",
+                            "SOURCE_SDK_RESULT": source,
                             "PGWIRE_DRIVER_RESULT": driver,
                             "BETTER_AUTH_RESULT": auth,
                         },
@@ -398,7 +623,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                     )
                     self.assertEqual(
                         result.returncode == 0,
-                        driver == auth == "success",
+                        driver == auth == source == "success",
                         result.stderr,
                     )
 
@@ -424,20 +649,50 @@ class ZigValidationScopeTests(unittest.TestCase):
             self.assertNotIn(name, native)
         for command in (
             "node pkg/antfly-embedded/wasm_client_test.mjs",
-            "build wasm-test inference-wasm",
-            "zig build inference-wasm -Dwebgpu=true",
-            "zig build inference-wasm -Dwasm-memory-model=wasm64",
-            "zig build wasm -Dwasm=true -j1",
-            "zig build wasm -Dwasm=true -Dwasm-memory-model=wasm64",
+            "build wasm-test -Dmetal=false -j1",
+            "build inference-wasm -Dmetal=false -j1",
+            "--report reports/wasm-webgpu-build.json build inference-wasm -Dwebgpu=true",
+            "--report reports/wasm-inference64-build.json build inference-wasm -Dwasm-memory-model=wasm64",
+            "--report ../../reports/wasm-abi32-build.json build wasm -Dwasm=true -j1",
+            "--report ../../reports/wasm-abi64-build.json build wasm -Dwasm=true -Dwasm-memory-model=wasm64",
             "node web/test-wasm-abi.mjs wasm32",
             "node web/test-wasm-abi.mjs wasm64",
         ):
             self.assertIn(command, wasm)
+        self.assertIn("Install glibc-linked Zig", wasm)
+        self.assertNotIn("mlugg/setup-zig", wasm)
+        self.assertIn("--report reports/wasm-embedded-build.json", wasm)
+        self.assertIn("--report reports/wasm-inference-build.json", wasm)
+        self.assertLess(
+            wasm.index("build wasm-test -Dmetal=false -j1"),
+            wasm.index("build inference-wasm -Dmetal=false -j1"),
+        )
+        self.assertIn("path: zig/reports/wasm-*-build.json", wasm)
         libraries, evaluation = models.split(
             "      - name: Exercise real Lite extraction through public graph APIs", 1
         )
         self.assertIn("build capi \\", libraries)
-        self.assertIn("python3 scripts/ci/prepare_lite_previous_reader.py", libraries)
+        for name in ("zig-base-lite-models", "zig-full-tests"):
+            jobs = blocks[name].replace("\\\n", " ")
+            builds = re.findall(
+                r"run_bounded_zig_build\.py build (?:capi(?:-test)?|test-inference-focused) ([^\n]+)",
+                jobs,
+            )
+            self.assertEqual(len(builds), 3 if name == "zig-base-lite-models" else 2)
+            for options in builds:
+                self.assertIn("-Dstrip=true", options.split())
+            self.assertIn(
+                "python3 scripts/ci/prepare_lite_previous_reader.py --strip", jobs
+            )
+        for target in (
+            "recall-harness",
+            "antfly-integration-test",
+            "antfly-recall-conformance",
+            "antfly-chaos-test",
+        ):
+            self.assertIn(
+                f"          {target} -Dstrip=true\n", blocks["zig-full-tests"]
+            )
         self.assertIn("timeout-minutes: 25", evaluation)
         self.assertIn("Compile and run Lite model unit contracts", libraries)
         self.assertIn("build capi-test", libraries)
@@ -500,6 +755,34 @@ class ZigValidationScopeTests(unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(result.returncode == 0, expected, result.stderr)
+
+    def test_full_aggregate_requires_wasm_qualification(self):
+        workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
+        aggregate = workflow.split("\n  zig-full:\n", 1)[1].split(
+            "\n  e2e-base-build:\n", 1
+        )[0]
+        self.assertIn("zig-full-tests, zig-base-wasm, zig-build-cache-tests", aggregate)
+        self.assertIn("WASM_RESULT: ${{ needs.zig-base-wasm.result }}", aggregate)
+        command = textwrap.dedent(aggregate.split("run: |\n", 1)[1])
+        for wasm in ("success", "failure", "skipped", "cancelled"):
+            with self.subTest(wasm=wasm):
+                result = subprocess.run(
+                    ["bash", "-c", command],
+                    env={
+                        **os.environ,
+                        "CHANGES_RESULT": "success",
+                        "X86_64_RESULT": "success",
+                        "BUILD_CACHE_RESULT": "success",
+                        "ARM64_CODEC_RESULT": "success",
+                        "GREP_RESULT": "success",
+                        "WASM_RESULT": wasm,
+                    },
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode == 0, wasm == "success", result.stderr
+                )
 
     def test_codegen_and_laya_inputs_select_zig_validation(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
@@ -593,6 +876,9 @@ class ZigValidationScopeTests(unittest.TestCase):
             "zig/pkg/antfly-embedded/src/capi/sql.zig",
             "scripts/ci/test-embedded-sdk-native.sh",
             "scripts/ci/test_embedded_sdk_native.py",
+            "scripts/ci/check_source_native.py",
+            "go/pkg/sources/native_integration_test.go",
+            "examples/grepstein/main.go",
             "scripts/pgwire_drivers/rust/src/main.rs",
             "scripts/test_pgwire_drivers.py",
         }

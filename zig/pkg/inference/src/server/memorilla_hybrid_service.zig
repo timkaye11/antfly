@@ -746,8 +746,8 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         .backend_scratch_bytes = try add(try add(128 * 1024 * 1024, try mul(preflight.record_rows, research_service.reader_scratch_per_row)), try mul(hybrid_rows, config.hidden_size * @sizeOf(f32))),
     };
     const copy_request = memory.AdmissionAmounts{ .backend_scratch_bytes = research_service.decoder_copy_scratch_bytes };
-    const open_decoder = try (try memory.AdmissionAmounts.fromEstimate(open_plan.decoder).merge(.fromEstimate(open_plan.host))).merge(copy_request);
-    const closed_decoder = try (try memory.AdmissionAmounts.fromEstimate(closed_plan.decoder).merge(.fromEstimate(closed_plan.host))).merge(copy_request);
+    const open_decoder = try (try open_plan.admissionAmounts()).merge(copy_request);
+    const closed_decoder = try (try closed_plan.admissionAmounts()).merge(copy_request);
     const decoder_request = maxAmounts(open_decoder, closed_decoder);
     const request_amounts = try (try decoder_request.merge(soft_request)).merge(record_request);
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
@@ -1386,8 +1386,8 @@ fn generateSpanImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profil
     const span_host = try add(span_window.Head.forwardBytes(protocol, preflight.span_rows), try add(16 * 1024 * 1024, try mul(try mul(preflight.span_rows, span_window.feature_width), @sizeOf(f32))));
     const span_request = memory.AdmissionAmounts{ .host_scratch_bytes = span_host };
     const copy_request = memory.AdmissionAmounts{ .backend_scratch_bytes = research_service.decoder_copy_scratch_bytes };
-    const open_decoder = try (try memory.AdmissionAmounts.fromEstimate(open_plan.decoder).merge(.fromEstimate(open_plan.host))).merge(copy_request);
-    const closed_decoder = try (try memory.AdmissionAmounts.fromEstimate(closed_plan.decoder).merge(.fromEstimate(closed_plan.host))).merge(copy_request);
+    const open_decoder = try (try open_plan.admissionAmounts()).merge(copy_request);
+    const closed_decoder = try (try closed_plan.admissionAmounts()).merge(copy_request);
     const decoder_request = maxAmounts(open_decoder, closed_decoder);
     const request_amounts = try (try decoder_request.merge(soft_request)).merge(span_request);
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
@@ -1851,7 +1851,7 @@ fn generateSoftOnlyImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, pr
         .host_scratch_bytes = try add(16 * 1024 * 1024, try mul(slots, config.hidden_size * @sizeOf(f32))),
         .backend_scratch_bytes = try add(try add(128 * 1024 * 1024, try mul(qualified.max_documents, qualified.width * 16 * @sizeOf(f32))), try mul(slots, config.hidden_size * @sizeOf(f32))),
     };
-    const decoder_request = try memory.AdmissionAmounts.fromEstimate(closed_plan.decoder).merge(.fromEstimate(closed_plan.host));
+    const decoder_request = try closed_plan.admissionAmounts();
     const request_amounts = try decoder_request.merge(soft_request);
     var request_lease = try manager.acquireRunResourceAmounts(.gpu, limits, request_amounts);
     defer request_lease.release();

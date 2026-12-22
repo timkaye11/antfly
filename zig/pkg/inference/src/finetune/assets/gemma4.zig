@@ -31,7 +31,7 @@ const DType = tensor_mod.DType;
 const Tensor = tensor_mod.Tensor;
 
 const tensor_access = @import("../../models/tensor_access.zig");
-const weight_source = @import("../../models/weight_source.zig");
+const dense_weight = @import("../../models/dense_weight.zig");
 const c_file = @import("../../util/c_file.zig");
 
 pub const artifact_family_version = "gemma4_lora/v1alpha1";
@@ -185,6 +185,8 @@ pub const BootstrapOptions = struct {
     base_model_name_or_path: ?[]const u8 = null,
     target_modules: ?[]const []const u8 = null,
     target_preset: ?peft.TargetPreset = null,
+    /// Optional exact subset of the resolved module names.
+    target_tensors: ?[]const []const u8 = null,
     use_dora: bool = false,
     init_lora_weights: ?[]const u8 = null,
     eva_stats_path: ?[]const u8 = null,
@@ -534,6 +536,7 @@ pub fn bootstrapLoRABundle(
     }
     for (all_resolved_tensors) |item| {
         if (!layerMatchesScope(item.tensor_name, options.layer_name)) continue;
+        if (options.target_tensors) |names| if (!stringSliceContains(names, item.tensor_name)) continue;
         if (recursive_config.enabled) {
             const layer_idx = parseGemma4LayerIndex(item.tensor_name) orelse continue;
             if (layer_idx >= recursive_config.shared_block_size) continue;
@@ -545,6 +548,7 @@ pub fn bootstrapLoRABundle(
             .output_dim = item.output_dim,
         });
     }
+    if (options.target_tensors) |names| if (filtered.items.len != names.len) return error.LoRATargetPatternNotResolved;
     const resolved_tensors = try filtered.toOwnedSlice(allocator);
     errdefer freeLoRATargetTensors(allocator, resolved_tensors);
     if (resolved_tensors.len == 0) return error.NoLoRATargetTensorsResolved;
@@ -1828,7 +1832,7 @@ fn targetPresetName(preset: peft.TargetPreset) []const u8 {
     };
 }
 
-fn copySupportingArtifactIfPresent(
+pub fn copySupportingArtifactIfPresent(
     allocator: std.mem.Allocator,
     maybe_src_path: ?[]const u8,
     out_dir: []const u8,
@@ -1931,7 +1935,7 @@ fn loadTensorAsF32(allocator: std.mem.Allocator, access: tensor_access.TensorAcc
     defer record.deinit();
     var tensor = (try record.materializeDense(allocator)) orelse return error.UnsupportedTensorEncoding;
     if (tensor.dtype == .f16 or tensor.dtype == .bf16) {
-        const converted = try weight_source.convertToF32(allocator, &tensor);
+        const converted = try dense_weight.convertToF32(allocator, &tensor);
         tensor.deinit();
         return converted;
     }

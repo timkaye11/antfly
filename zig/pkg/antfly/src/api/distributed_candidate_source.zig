@@ -38,7 +38,14 @@ const CandidateSource = db_mod.CandidateSource;
 /// the storage worker's `CandidateSource` seam. Holds only borrowed handles, so
 /// it must not outlive the read source it wraps.
 pub const DistributedCandidateSource = struct {
+    const ManagedEmbedder = @import("antfly_local_sources").inference_managed_embedder.ManagedEmbedder;
     reads: table_reads.TableReadSource,
+    // Writes originate in the source table, but name_embedding belongs to
+    // the same physical entity table as the candidate index.
+    entity_embedder: ?struct {
+        ptr: *anyopaque,
+        open: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror!ManagedEmbedder,
+    } = null,
     io: ?std.Io = null,
     request_context: ?@import("antfly_local_sources").storage_db_enrichment_asset_producer.InvocationContext = null,
     /// Consult current serving configuration at execution, including provider
@@ -198,11 +205,28 @@ pub const DistributedCandidateSource = struct {
     const BoundBatch = struct {
         arena: std.heap.ArenaAllocator,
         raw: DistributedCandidateSource,
+        callbacks: CandidateSource.VTable = BoundBatch.vtable,
+        embedders: std.StringHashMapUnmanaged(*ManagedEmbedder) = .empty,
+
         binding: @import("antfly_local_sources").system_catalog_domain.BindingSource,
         names: []const []const u8,
         physical: ?[][]u8 = null,
         external_physical: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
 
+        fn embedMentions(ptr: *anyopaque, a: std.mem.Allocator, name: []const u8, index: []const u8, texts: []const []const u8, dims: u32) ![]const []const f32 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const table = (try self.resolve(name)) orelse return error.TableNotFound;
+            const embedder = self.embedders.get(table) orelse blk: {
+                const factory = self.raw.entity_embedder.?;
+                const arena = self.arena.allocator();
+                const value = try arena.create(ManagedEmbedder);
+                value.* = try factory.open(factory.ptr, arena, table);
+                errdefer value.deinit();
+                try self.embedders.put(arena, table, value);
+                break :blk value;
+            };
+            return embedder.denseInterface().embedDenseBatch(a, index, texts, dims);
+        }
         fn resolve(self: *@This(), table: []const u8) !?[]const u8 {
             // Curated endpoints outside this resolver's declared target retain
             // their independent promotion binding; never guess physical names.
@@ -248,6 +272,8 @@ pub const DistributedCandidateSource = struct {
         }
         fn release(ptr: *anyopaque, alloc: std.mem.Allocator) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            var it = self.embedders.valueIterator();
+            while (it.next()) |value| value.*.deinit();
             self.arena.deinit();
             alloc.destroy(self);
         }
@@ -274,7 +300,8 @@ pub const DistributedCandidateSource = struct {
         var raw = self.*;
         raw.catalog_binding = null;
         batch.* = .{ .arena = arena, .raw = raw, .binding = binding, .names = owned };
-        return .{ .source = .{ .ptr = batch, .vtable = &BoundBatch.vtable }, .release = BoundBatch.release };
+        if (raw.entity_embedder != null) batch.callbacks.embed_mentions = BoundBatch.embedMentions;
+        return .{ .source = .{ .ptr = batch, .vtable = &batch.callbacks }, .release = BoundBatch.release };
     }
 
     fn getFn(
@@ -334,7 +361,7 @@ pub const DistributedCandidateSource = struct {
             .execution_deadline_ns = self.readDeadline(),
             .inclusive_from = true,
             .exclusive_to = true,
-            .include_documents = true,
+            .include_documents = false,
             .limit = @intCast(@min(opts.limit, std.math.maxInt(u32))),
         };
         if (self.read_filter) |policy| scan_options.filter_query_json = try policy.get(policy.ptr, allocator, physical);
@@ -344,10 +371,23 @@ pub const DistributedCandidateSource = struct {
         var resp = (try self.reads.scan(allocator, physical, prefix, upper, scan_options, self.consistency)) orelse return;
         defer resp.deinit(allocator);
 
+        // Scan envelopes differ between legacy and relational tables. Only
+        // `_id` is shared and reserved. Hydrate logical documents through the
+        // existing bounded bulk reader rather than guessing from user fields.
+        var scratch = std.heap.ArenaAllocator.init(allocator);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var keys: std.ArrayListUnmanaged([]const u8) = .empty;
         var lines = std.mem.splitScalar(u8, resp.ndjson, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
-            try consumeScanLine(allocator, line, ctx, consume);
+            if (opts.limit > 0 and keys.items.len >= opts.limit) return error.InvalidCandidateResponse;
+            try keys.append(a, try scanLineKey(a, line));
+        }
+        if (keys.items.len > 0) {
+            var bound = self.*;
+            bound.catalog_binding = null;
+            try getManyFn(&bound, allocator, physical, keys.items, ctx, consume);
         }
     }
 
@@ -416,14 +456,17 @@ pub const DistributedCandidateSource = struct {
         }};
         const req = db_mod.types.SearchRequest{
             .execution_deadline_ns = self.readDeadline(),
-            .dense = if (query.index_name.len == 0) dense_query else null,
-            .dense_queries = if (query.index_name.len == 0) &.{} else named_queries[0..],
+            .query = if (query.lexical) |l| .{ .match = .{ .field = l.field, .text = l.text } } else .{ .match_all = {} },
+            .index_name = if (query.lexical != null) query.index_name else null,
+            .dense = if (query.lexical == null and query.index_name.len == 0) dense_query else null,
+            .dense_queries = if (query.lexical != null or query.index_name.len == 0) &.{} else named_queries[0..],
             .limit = limit,
             .include_stored = true,
             .fields = query.fields,
             .include_all_fields = query.fields.len == 0,
+            .filter_prefix = query.key_prefix,
         };
-        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return;
+        var resp = (try self.reads.query(allocator, physical, try self.queryRequest(allocator, physical, req), self.consistency)) orelse return error.TableNotFound;
         defer resp.deinit(allocator);
         try consumeQueryHits(allocator, resp.json, ctx, consume);
     }
@@ -443,24 +486,10 @@ fn prefixUpperBoundAlloc(allocator: std.mem.Allocator, prefix: []const u8) !?[]u
     return out;
 }
 
-/// A scan ndjson row is the entity document object with an extra `"key"` field
-/// (see `table_reads.appendScanLine`). Pull the key out and hand the row to the
-/// worker as the candidate value; the spurious `"key"` field is harmless because
-/// the matcher only reads the fields its comparisons name.
-fn consumeScanLine(
-    allocator: std.mem.Allocator,
-    line: []const u8,
-    ctx: *anyopaque,
-    consume: CandidateSource.Consume,
-) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return;
-    defer parsed.deinit();
-    if (parsed.value != .object) return;
-    const key = switch (parsed.value.object.get("key") orelse return) {
-        .string => |s| s,
-        else => return,
-    };
-    try consume(ctx, key, line);
+/// Both scan formats reserve `_id`; every other document field is opaque.
+fn scanLineKey(a: std.mem.Allocator, line: []const u8) ![]const u8 {
+    const wire = std.json.parseFromSliceLeaky(struct { _id: []const u8 }, a, line, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCandidateResponse;
+    return wire._id;
 }
 
 /// The public query envelope is `{"responses":[{"hits":{"hits":[{"_id","_source"}]}}]}`
@@ -497,6 +526,7 @@ const FakeTableReadSource = struct {
     point_query_calls: usize = 0,
     last_query_index: []const u8 = "",
     expected_filter: ?[]const u8 = null,
+    expected_key_prefix: ?[]const u8 = null,
 
     fn source(self: *FakeTableReadSource) table_reads.TableReadSource {
         return .{ .ptr = self, .vtable = &vtable };
@@ -542,22 +572,16 @@ const FakeTableReadSource = struct {
 
         var out = std.ArrayListUnmanaged(u8).empty;
         defer out.deinit(alloc);
+        var emitted: usize = 0;
         var it = self.docs.iterator();
         while (it.next()) |e| {
             const key = e.key_ptr.*;
             if (std.mem.order(u8, key, from_key) == .lt) continue;
             if (std.mem.order(u8, key, to_key) != .lt) continue;
-            // Emit {"key":"<key>", <doc fields>} like the real scan encoder.
-            const doc = e.value_ptr.*;
-            const escaped_key = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(key, .{})});
-            defer alloc.free(escaped_key);
-            try out.appendSlice(alloc, "{\"key\":");
-            try out.appendSlice(alloc, escaped_key);
-            if (doc.len > 2) {
-                try out.append(alloc, ',');
-                try out.appendSlice(alloc, doc[1..]);
-            } else try out.append(alloc, '}');
-            try out.append(alloc, '\n');
+            if (opts.limit > 0 and emitted >= opts.limit) break;
+            emitted += 1;
+            try testing.expect(!opts.include_documents);
+            try @import("antfly_local_sources").api_local_query_contract.appendScanLine(alloc, &out, key, null, null);
         }
         return .{ .ndjson = try out.toOwnedSlice(alloc) };
     }
@@ -590,6 +614,7 @@ const FakeTableReadSource = struct {
             try out.writer.writeAll("]}}]}");
             return .{ .json = try out.toOwnedSlice() };
         }
+        if (self.expected_key_prefix) |prefix| try testing.expectEqualStrings(prefix, req.filter_prefix);
         if (req.dense_queries.len > 0) {
             self.last_query_k = req.dense_queries[0].query.k;
             self.last_query_index = req.dense_queries[0].index_name;
@@ -659,7 +684,7 @@ test "DistributedCandidateSource scan_prefix returns only keys under the prefix"
     var fake = FakeTableReadSource{ .alloc = alloc, .table = "entities" };
     defer fake.docs.deinit(alloc);
     try fake.docs.put(alloc, "person/ada_lovelace",
-        \\{"canonical_name":"Ada Lovelace","label":"person"}
+        \\{"canonical_name":"Ada Lovelace","label":"person","version":1,"schema_version":1,"row":{"nested":true},"generation":18446744073709551615}
     );
     try fake.docs.put(alloc, "person/alan_turing",
         \\{"canonical_name":"Alan Turing","label":"person"}
@@ -677,14 +702,32 @@ test "DistributedCandidateSource scan_prefix returns only keys under the prefix"
 
     try testing.expectEqual(@as(usize, 2), ctx.keys.items.len);
     for (ctx.keys.items) |k| try testing.expect(std.mem.startsWith(u8, k, "person/"));
-    // The value carries the document fields the matcher reads.
-    for (ctx.values.items) |v| try testing.expect(std.mem.indexOf(u8, v, "canonical_name") != null);
+    // Hydration preserves application fields even when they resemble either
+    // storage envelope, including exact integers beyond float precision.
+    for (ctx.keys.items, ctx.values.items) |key, value| try testing.expectEqualStrings(fake.docs.get(key).?, value);
+    try testing.expectEqual(@as(usize, 1), fake.point_query_calls);
+}
+
+test "DistributedCandidateSource scans reserve only document identity" {
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const contract = @import("antfly_local_sources").api_local_query_contract;
+    const doc = "{\"canonical_name\":\"Alice\",\"version\":1,\"schema_version\":1,\"row\":{\"nested\":true},\"generation\":18446744073709551615}";
+    var out = std.ArrayListUnmanaged(u8).empty;
+    try contract.appendScanLine(a, &out, "person/alice", doc, null);
+    try testing.expectEqualStrings("person/alice", try scanLineKey(a, std.mem.trimEnd(u8, out.items, "\n")));
+    out.clearRetainingCapacity();
+    try contract.appendRelationalScanLine(a, &out, .{ .id = "person/alice", .hash = 42, .document_json = doc }, 1);
+    try testing.expectEqualStrings("person/alice", try scanLineKey(a, std.mem.trimEnd(u8, out.items, "\n")));
+    try testing.expectError(error.InvalidCandidateResponse, scanLineKey(a, "{\"row\":{}}"));
 }
 
 test "DistributedCandidateSource nearest parses query hits into candidates" {
     const alloc = testing.allocator;
     var fake = FakeTableReadSource{ .alloc = alloc, .table = "entities" };
     defer fake.docs.deinit(alloc);
+    fake.expected_key_prefix = "person/";
     fake.query_body =
         \\{"responses":[{"hits":{"total":{"value":1,"relation":"exact"},"hits":[
         \\  {"_id":"person/ada_lovelace","_score":0.98,"_source":{"canonical_name":"Ada Lovelace","label":"person"}}
@@ -697,10 +740,16 @@ test "DistributedCandidateSource nearest parses query hits into candidates" {
     var ctx = CollectCtx{ .alloc = alloc };
     defer ctx.deinit();
     const embedding = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
+    try testing.expectError(error.TableNotFound, src.nearest(alloc, "missing", .{
+        .index_name = "name_embedding",
+        .embedding = &embedding,
+        .k = 25,
+    }, &ctx, CollectCtx.consume));
     try src.nearest(alloc, "entities", .{
         .index_name = "name_embedding",
         .embedding = &embedding,
         .k = 25,
+        .key_prefix = "person/",
     }, &ctx, CollectCtx.consume);
 
     try testing.expectEqual(@as(u32, 25), fake.last_query_k);
@@ -715,6 +764,13 @@ test "DistributedCandidateSource system catalog batch binds once and retains the
     const Binding = struct {
         calls: usize = 0,
         physical: []const u8 = "table:old",
+        opens: usize = 0,
+        fn open(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8) !DistributedCandidateSource.ManagedEmbedder {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.opens += 1;
+            try testing.expectEqualStrings("table:old", table);
+            return DistributedCandidateSource.ManagedEmbedder.initFromIndexesJsonWithOptions(a, "{}", .{});
+        }
         fn bind(ptr: *anyopaque, a: std.mem.Allocator, names: []const []const u8) anyerror![][]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.calls += 1;
@@ -730,7 +786,7 @@ test "DistributedCandidateSource system catalog batch binds once and retains the
     var fake = FakeTableReadSource{ .alloc = alloc, .table = "table:old" };
     defer fake.docs.deinit(alloc);
     try fake.docs.put(alloc, "person/ada", "{\"canonical_name\":\"Ada\"}");
-    var adapter = DistributedCandidateSource{ .reads = fake.source(), .catalog_binding = .{ .ptr = &binding, .bind_fn = Binding.bind } };
+    var adapter = DistributedCandidateSource{ .reads = fake.source(), .entity_embedder = .{ .ptr = &binding, .open = Binding.open }, .catalog_binding = .{ .ptr = &binding, .bind_fn = Binding.bind } };
     const batch = try adapter.candidateSource().beginBatch(alloc, &.{"entities"});
     defer batch.deinit(alloc);
     // Beginning a batch with no source artifact performs no metadata I/O.
@@ -742,6 +798,10 @@ test "DistributedCandidateSource system catalog batch binds once and retains the
     }
     try testing.expectEqual(@as(usize, 1), binding.calls);
     try testing.expectEqualStrings("table:old", (try batch.source.boundTable("entities")).?);
+    try testing.expectEqual(@as(usize, 0), binding.opens);
+    var receiver = batch.source.receive();
+    for (0..2) |_| try testing.expectError(error.EmbeddingIndexNotFound, receiver.sourceView().embedMentions(alloc, "entities", "name_vec", &.{"Ada"}, 4));
+    try testing.expectEqual(@as(usize, 1), binding.opens);
     const next = try adapter.candidateSource().beginBatch(alloc, &.{"entities"});
     defer next.deinit(alloc);
     try testing.expectEqualStrings("table:replacement", (try next.source.boundTable("entities")).?);

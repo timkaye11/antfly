@@ -1,10 +1,12 @@
 # OCR performance evidence
 
-The [fatbin compression receipt](fatbin-size-1331.json) records native
+The historical [fatbin compression receipt](fatbin-size-1331.json) records native
 `--compress-mode=size`: 58,185,464 to 7,942,584 bytes (86.35% smaller),
 with all seven cubin targets and the PTX fallback retained. Required symbols
 are inspected through `cuobjdump`, since compressed bytes hide their names.
-All 41 selected focused CUDA tests pass with the compressed image.
+All 41 selected focused CUDA tests pass with that compressed image. The current
+artifact recipe uses fast compression instead; see the BK consolidation report
+for its measured size/startup tradeoff.
 
 The [uncached-forward regression](uncached-forwards-1331.json) records the
 follow-up CUDA fix for null decode contexts: temporary device state owns its
@@ -191,13 +193,20 @@ library and checker on that CUDA host with PyTorch, Transformers, safetensors
 and cuDNN available. This helper is not linked into serving binaries.
 
 ```sh
-mkdir -p zig-out
+mkdir -p zig-out .zig-cache/qualification
+python3 - <<'PYOPTS'
+from pathlib import Path
+Path(".zig-cache/qualification/options.zig").write_text(
+    'pub const enable_cuda = true;\n'
+    'pub const cuda_artifacts = "fatbin";\n')
+PYOPTS
 zig build-lib -dynamic -fPIC -OReleaseFast -lc \
   -target aarch64-linux.7.0...7.0-gnu.2.39 \
   -mcpu cortex_a725+aes+sha2+sha3+sm4-perfmon-spe \
-  --dep antfly_platform \
-  -Mroot=zig/pkg/inference/src/lighton_vision_bf16_qualification.zig \
+  --dep antfly_platform --dep build_options \
+  -Mroot=zig/pkg/inference/src/encoder_block_bf16_qualification.zig \
   -Mantfly_platform=zig/lib/platform/src/root.zig \
+  -Mbuild_options=.zig-cache/qualification/options.zig \
   --cache-dir .zig-cache/local --global-cache-dir .zig-cache/global \
   -femit-bin=zig-out/libvision.so
 python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_bf16_vision.py \
@@ -212,11 +221,11 @@ PTX on a CUDA build host with the pinned NVCC version in the manifest:
 
 ```sh
 nvcc -ptx -arch=sm_80 -O3 --fmad=false -std=c++17 \
-  zig/pkg/inference/src/ops/cuda/prototypes/lighton_vision_bf16.cu \
-  -o zig/pkg/inference/src/ops/cuda/lighton_vision_bf16.ptx
+  zig/pkg/inference/src/ops/cuda/prototypes/encoder_block_phases_bf16.cu \
+  -o zig/pkg/inference/src/ops/cuda/encoder_block_phases_bf16.ptx
 python3 - <<'PYGEN'
 from pathlib import Path
-p = Path("zig/pkg/inference/src/ops/cuda/lighton_vision_bf16.ptx")
+p = Path("zig/pkg/inference/src/ops/cuda/encoder_block_phases_bf16.ptx")
 p.write_bytes(p.read_bytes().rstrip() + b"\n")
 PYGEN
 ```
@@ -226,15 +235,15 @@ manifest and normalize its final newline before building:
 
 ```sh
 nvcc --ptx -arch=compute_75 -O3 --fmad=false -std=c++17 \
-  zig/pkg/inference/src/ops/cuda/prototypes/lighton_attention_inputs.cu \
-  -o zig/pkg/inference/src/ops/cuda/lighton_attention_inputs.ptx
+  zig/pkg/inference/src/ops/cuda/prototypes/attention_inputs_partial_mrope_f32.cu \
+  -o zig/pkg/inference/src/ops/cuda/attention_inputs_partial_mrope_f32.ptx
 python3 - <<'PYGEN'
 from pathlib import Path
-p = Path("zig/pkg/inference/src/ops/cuda/lighton_attention_inputs.ptx")
+p = Path("zig/pkg/inference/src/ops/cuda/attention_inputs_partial_mrope_f32.ptx")
 p.write_bytes(p.read_bytes().rstrip() + b"\n")
 PYGEN
 python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_attention_inputs.py \
-  --runtime-root . --ptx zig/pkg/inference/src/ops/cuda/lighton_attention_inputs.ptx \
+  --runtime-root . --ptx zig/pkg/inference/src/ops/cuda/attention_inputs_partial_mrope_f32.ptx \
   --model-08 "$MODEL_08" --model-4b "$MODEL_4B" --output "$NEW_REPORT_JSON"
 ```
 
@@ -247,7 +256,7 @@ Python nor Triton. PTX 9.0 targets the qualified driver. From the repository roo
 
 ```sh
 TRITON_CACHE_DIR="$PWD/.zig-cache/triton-vision" python3 \
-  zig/pkg/inference/src/ops/cuda/prototypes/lighton_vision_gemm.py \
+  zig/pkg/inference/src/ops/cuda/prototypes/projection_gelu_bf16.py \
   --libdevice /usr/local/cuda-13.0/nvvm/libdevice/libdevice.10.bc \
   --output zig/pkg/inference/src/ops/cuda
 ```
@@ -261,21 +270,52 @@ serving requires neither Python nor Triton. Generate outside tracked source path
 
 ```sh
 TRITON_CACHE_DIR="$PWD/.zig-cache/triton-ocr" python3 \
-  zig/pkg/inference/src/ops/cuda/prototypes/lighton_head.py \
+  zig/pkg/inference/src/ops/cuda/prototypes/projection_top1_bf16.py \
   --output .zig-cache/generated-lighton-head
 cp .zig-cache/generated-lighton-head/*.ptx zig/pkg/inference/src/ops/cuda/
 TRITON_CACHE_DIR="$PWD/.zig-cache/triton-ocr" python3 \
-  zig/pkg/inference/src/ops/cuda/prototypes/lighton_vision_down.py \
+  zig/pkg/inference/src/ops/cuda/prototypes/projection_residual_bf16.py \
   --output .zig-cache/generated-lighton-down
 cp .zig-cache/generated-lighton-down/*.ptx zig/pkg/inference/src/ops/cuda/
-python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_head.py \
-  --model-dir "$MODEL_08" \
-  --partial-ptx zig/pkg/inference/src/ops/cuda/lighton_head_top1_partial.ptx \
-  --finish-ptx zig/pkg/inference/src/ops/cuda/lighton_head_top1_finish.ptx \
-  --output "$NEW_REPORT_JSON"
+cuda=zig/pkg/inference/src/ops/cuda
+refs=.zig-cache/generated-lighton-head/qualified-fixed
+mkdir -p "$refs"
+for hidden in 1024 2560; do
+  file="projection_top1_bf16_k${hidden}_n248320_partial.ptx"
+  git show 4ca640ced3383cd857391a9fccd0b1d78100a14f:"$cuda/$file" > "$refs/$file"
+  model="$MODEL_08"
+  if [ "$hidden" = 2560 ]; then model="$MODEL_4B"; fi
+  python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_head.py \
+    --model-dir "$model" --reference-dir "$refs" --timing-rounds 24 \
+    --partial-ptx "$cuda/projection_top1_bf16_runtime_k_rows128.ptx" \
+    --finish-ptx "$cuda/projection_top1_bf16_k1024_n248320_finish.ptx" \
+    --output ".zig-cache/generated-lighton-head/comparison-$hidden.json"
+done
 ```
 
-The head uses 256 threads/32 KiB shared memory plus a small reduction; vision down
-uses 128 threads/48 KiB. Both generators assert zero global/profile scratch. The
+On SM121 the H1024 head uses the shared runtime-K partial for 1–127 rows.
+At 128 rows it uses the fixed-K partial, which ran in 2.481 ms versus 2.602 ms
+with a long suppression list on GB10. H2560 uses the shared partial only for a
+BF16 cuBLASLt-eligible singleton (6.45 ms versus 7.53 ms for the library
+control). Larger H2560 batches keep the ordinary projection.
+Set `ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_K2560=0` to disable the H2560 singleton.
+The head partials use 256 threads and 32 KiB of shared memory and share the
+finish reduction. Vision down uses 128 threads and 48 KiB. Both generators assert zero global/profile scratch. The
 existing fused-vision control selects the original path when disabled;
 `ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD=1` restores dense head projection/argmax.
+
+Canonical native owners and producers now use operation/layout/precision names.
+Historical device symbols and the original qualification JSON retain their
+compatibility names. The top1 finish generator requires exactly 16 shared bytes,
+matching the serving launch, rather than accepting a larger unrelated ceiling.
+
+The paged-attention reduction takes three pointers and the row/chunk counts.
+Its launch packet is 32 bytes. The preceding attention kernel owns the page
+table and retains its original ABI. On a shared Spark GB10, the 32- and
+128-token chunk schedules, each with grouped and ungrouped queries, passed
+40 cases against CPU attention and matched the original GPU output bits.
+The maximum absolute difference from the CPU reference was 7.16e-7.
+Across 28 interleaved launch comparisons at 432, 4,029, 4,097 and 6,068
+tokens, median host submission was faster in every case (median speedup
+1.18×). Median stream time improved in 24 cases (median speedup 1.01×).
+These measurements cover the reduction alone.

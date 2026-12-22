@@ -245,15 +245,14 @@ all copies commit together, and capacity/allocation failures retain the original
 cache. This does not implement device-resident cache execution or multi-survivor
 device gather/scatter.
 
-`pipelines/seq2seq_decode.zig` provides request-owned incremental execution for
+`execution/seq2seq_runtime.zig` provides request-owned incremental execution for
 qualified merged exports with `use_cache_branch`, matching `past_key_values` /
 `present` self/cross-attention tensors, and concrete head dimensions. Generic
 seq2seq and transcription pipelines submit only newly appended tokens after
 prefill and reuse encoder K/V when subsequent outputs are empty. The adapter
-reuses `graph/onnx_kv_cache.zig`, preserves tensor lifetime/admission ownership,
-and reserves host KV residency against the existing KV ceiling before forwarding.
-Planning includes old-cache/replacement overlap. Cache state stays bound to one
-encoder context and request; it is not a second cross-request prefix cache.
+retains K/V in backend-owned storage and uses `graph/onnx_kv_cache.zig` to match
+cache input and output names. Admission accounts for overlapping previous and
+replacement K/V. Cache state belongs to a single encoder context and request.
 
 Existing native generation prefix caching and Florence incremental caching are
 unchanged. Other seq2seq layouts retain their existing path. Separate init/past
@@ -418,7 +417,7 @@ their existing boundaries. Do not infer residency merely from model family.
 | Qwen2 VL / ColQwen | Backend patch-weight reshape and spatial/temporal vision RoPE in merge order | CPU decode/resize/patch packing and metadata; unsupported attention/RoPE retains typed fallback |
 
 Gemma's audio frontend retains the 480,000-sample bound. Transient DFT/mel
-matrices are not cached as model weights. `TERMITE_GEMMA4_AUDIO_HOST_OPS=features`
+matrices are not cached as model weights. `ANTFLY_GEMMA4_AUDIO_HOST_OPS=features`
 (or `all`) restores CPU operations for diagnosis. Account for live frame/spectrum/
 mel scratch before raising concurrency. CLAP's window/head bias scratch scales
 with batch, heads and window area; small maps/masks remain host metadata.
@@ -640,11 +639,11 @@ retrying current work; future pressure retries once after the current wave.
 Codec/control/runtime failures do not retry. CPU/single-threaded execution stays
 sequential. Profiling adds synchronization and is separate from throughput.
 
-Controls: `TERMITE_METAL_DISABLE_GEMMA4_VISION_FLASH=1`,
-`TERMITE_METAL_DISABLE_GEMMA4_VISION_FRAMES=1`,
+Controls: `ANTFLY_METAL_DISABLE_GEMMA4_VISION_FLASH=1`,
+`ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES=1`,
 `ANTFLY_GEMMA4_DISABLE_IMAGE_BROKER=1`, `prepare_ahead=false` (or benchmark
 `--prepare-ahead off`). `ANTFLY_GEMMA4_IMAGE_BROKER_TRACE=1` reports cohort grids;
-`ANTFLY_GEMMA4_VISION_PROFILE=1` and `TERMITE_METAL_TRACE_DISPATCH_PROFILE=1`
+`ANTFLY_GEMMA4_VISION_PROFILE=1` and `ANTFLY_METAL_TRACE_DISPATCH_PROFILE=1`
 are diagnostic. [Measurements](../../../docs/design/inference/media-throughput-results.json)
 and [history](../../../docs/design/inference/history/gemma4/media-optimization-2026-10.md#image-and-audio-embeddings)
 retain qualification limits.

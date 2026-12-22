@@ -7,11 +7,14 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.graph_index_stats_index_type import GraphIndexStatsIndexType
+from ..models.index_readiness_reason import IndexReadinessReason
+from ..models.index_readiness_state import IndexReadinessState
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
     from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+    from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
     from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
     from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
     from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -19,8 +22,8 @@ if TYPE_CHECKING:
     from ..models.graph_index_stats_source_artifact import GraphIndexStatsSourceArtifact
     from ..models.graph_metric_runtime_stats import GraphMetricRuntimeStats
     from ..models.index_milestones import IndexMilestones
-    from ..models.index_readiness_status import IndexReadinessStatus
     from ..models.index_repair_status import IndexRepairStatus
+    from ..models.index_source_readiness_status import IndexSourceReadinessStatus
 
 
 T = TypeVar("T", bound="GraphIndexStats")
@@ -33,7 +36,11 @@ class GraphIndexStats:
 
         Attributes:
             index_type (GraphIndexStatsIndexType): Discriminator for the index stats variant.
-            readiness (IndexReadinessStatus | Unset):
+            readiness_state (IndexReadinessState | Unset): Lifecycle state for the desired index incarnation. A failed
+                desired repair may coexist with queryable=true when a separately proven serving incarnation remains available;
+                clients must use the explicit milestone booleans.
+            pending_reasons (list[IndexReadinessReason] | Unset):
+            sources (list[IndexSourceReadinessStatus] | Unset): Per-artifact readiness observations in configuration order.
             incarnation (str | Unset): Opaque identity of the desired index incarnation. Clients may compare it for equality
                 but must not interpret its contents.
             target_revision (int | Unset):
@@ -41,6 +48,9 @@ class GraphIndexStats:
             milestones (IndexMilestones | Unset):
             error (str | Unset): Error message if stats could not be retrieved
             total_edges (int | Unset): Total number of edges in the graph
+            dropped_relations (GraphIndexStatsDroppedRelations | Unset): Cumulative relation skips during materialization
+                since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation
+                counts once at its first failing endpoint.
             counts_pending (bool | Unset): True while ownership cleanup is pending on any observed shard. Counts are
                 physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
             edge_types (GraphIndexStatsEdgeTypes | Unset): Count of edges per edge type
@@ -88,7 +98,11 @@ class GraphIndexStats:
             reported_groups (int | Unset):
             fresh_groups (int | Unset):
             stale_groups (int | Unset):
-            missing_groups (int | Unset):
+            recovering_groups (int | Unset): Expected local groups opening storage without an index report. Check
+                milestones.queryable.reached for index serving.
+            primary_readable_recovering_groups (int | Unset): Subset of recovering groups offering primary document lookup
+                subject to normal authorization and consistency checks.
+            missing_groups (int | Unset): Expected groups with neither an index report nor an observed local recovery.
             unknown_remote_groups (int | Unset):
             resolution (GraphIndexStatsResolution | Unset): Artifact resolution replay diagnostics.
             promotion (GraphIndexStatsPromotion | Unset): Artifact promotion replay diagnostics.
@@ -99,13 +113,16 @@ class GraphIndexStats:
     """
 
     index_type: GraphIndexStatsIndexType
-    readiness: IndexReadinessStatus | Unset = UNSET
+    readiness_state: IndexReadinessState | Unset = UNSET
+    pending_reasons: list[IndexReadinessReason] | Unset = UNSET
+    sources: list[IndexSourceReadinessStatus] | Unset = UNSET
     incarnation: str | Unset = UNSET
     target_revision: int | Unset = UNSET
     published_revision: int | Unset = UNSET
     milestones: IndexMilestones | Unset = UNSET
     error: str | Unset = UNSET
     total_edges: int | Unset = UNSET
+    dropped_relations: GraphIndexStatsDroppedRelations | Unset = UNSET
     counts_pending: bool | Unset = UNSET
     edge_types: GraphIndexStatsEdgeTypes | Unset = UNSET
     rebuilding: bool | Unset = UNSET
@@ -146,6 +163,8 @@ class GraphIndexStats:
     reported_groups: int | Unset = UNSET
     fresh_groups: int | Unset = UNSET
     stale_groups: int | Unset = UNSET
+    recovering_groups: int | Unset = UNSET
+    primary_readable_recovering_groups: int | Unset = UNSET
     missing_groups: int | Unset = UNSET
     unknown_remote_groups: int | Unset = UNSET
     resolution: GraphIndexStatsResolution | Unset = UNSET
@@ -157,9 +176,23 @@ class GraphIndexStats:
     def to_dict(self) -> dict[str, Any]:
         index_type = self.index_type.value
 
-        readiness: dict[str, Any] | Unset = UNSET
-        if not isinstance(self.readiness, Unset):
-            readiness = self.readiness.to_dict()
+        readiness_state: str | Unset = UNSET
+        if not isinstance(self.readiness_state, Unset):
+            readiness_state = self.readiness_state.value
+
+        pending_reasons: list[str] | Unset = UNSET
+        if not isinstance(self.pending_reasons, Unset):
+            pending_reasons = []
+            for pending_reasons_item_data in self.pending_reasons:
+                pending_reasons_item = pending_reasons_item_data.value
+                pending_reasons.append(pending_reasons_item)
+
+        sources: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.sources, Unset):
+            sources = []
+            for sources_item_data in self.sources:
+                sources_item = sources_item_data.to_dict()
+                sources.append(sources_item)
 
         incarnation = self.incarnation
 
@@ -174,6 +207,10 @@ class GraphIndexStats:
         error = self.error
 
         total_edges = self.total_edges
+
+        dropped_relations: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.dropped_relations, Unset):
+            dropped_relations = self.dropped_relations.to_dict()
 
         counts_pending = self.counts_pending
 
@@ -265,6 +302,10 @@ class GraphIndexStats:
 
         stale_groups = self.stale_groups
 
+        recovering_groups = self.recovering_groups
+
+        primary_readable_recovering_groups = self.primary_readable_recovering_groups
+
         missing_groups = self.missing_groups
 
         unknown_remote_groups = self.unknown_remote_groups
@@ -292,8 +333,12 @@ class GraphIndexStats:
                 "index_type": index_type,
             }
         )
-        if readiness is not UNSET:
-            field_dict["readiness"] = readiness
+        if readiness_state is not UNSET:
+            field_dict["readiness_state"] = readiness_state
+        if pending_reasons is not UNSET:
+            field_dict["pending_reasons"] = pending_reasons
+        if sources is not UNSET:
+            field_dict["sources"] = sources
         if incarnation is not UNSET:
             field_dict["incarnation"] = incarnation
         if target_revision is not UNSET:
@@ -306,6 +351,8 @@ class GraphIndexStats:
             field_dict["error"] = error
         if total_edges is not UNSET:
             field_dict["total_edges"] = total_edges
+        if dropped_relations is not UNSET:
+            field_dict["dropped_relations"] = dropped_relations
         if counts_pending is not UNSET:
             field_dict["counts_pending"] = counts_pending
         if edge_types is not UNSET:
@@ -386,6 +433,10 @@ class GraphIndexStats:
             field_dict["fresh_groups"] = fresh_groups
         if stale_groups is not UNSET:
             field_dict["stale_groups"] = stale_groups
+        if recovering_groups is not UNSET:
+            field_dict["recovering_groups"] = recovering_groups
+        if primary_readable_recovering_groups is not UNSET:
+            field_dict["primary_readable_recovering_groups"] = primary_readable_recovering_groups
         if missing_groups is not UNSET:
             field_dict["missing_groups"] = missing_groups
         if unknown_remote_groups is not UNSET:
@@ -405,6 +456,7 @@ class GraphIndexStats:
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.graph_index_stats_algebraic_graph import GraphIndexStatsAlgebraicGraph
         from ..models.graph_index_stats_async_indexing import GraphIndexStatsAsyncIndexing
+        from ..models.graph_index_stats_dropped_relations import GraphIndexStatsDroppedRelations
         from ..models.graph_index_stats_edge_types import GraphIndexStatsEdgeTypes
         from ..models.graph_index_stats_promotion import GraphIndexStatsPromotion
         from ..models.graph_index_stats_resolution import GraphIndexStatsResolution
@@ -412,18 +464,36 @@ class GraphIndexStats:
         from ..models.graph_index_stats_source_artifact import GraphIndexStatsSourceArtifact
         from ..models.graph_metric_runtime_stats import GraphMetricRuntimeStats
         from ..models.index_milestones import IndexMilestones
-        from ..models.index_readiness_status import IndexReadinessStatus
         from ..models.index_repair_status import IndexRepairStatus
+        from ..models.index_source_readiness_status import IndexSourceReadinessStatus
 
         d = dict(src_dict)
         index_type = GraphIndexStatsIndexType(d.pop("index_type"))
 
-        _readiness = d.pop("readiness", UNSET)
-        readiness: IndexReadinessStatus | Unset
-        if isinstance(_readiness, Unset):
-            readiness = UNSET
+        _readiness_state = d.pop("readiness_state", UNSET)
+        readiness_state: IndexReadinessState | Unset
+        if isinstance(_readiness_state, Unset):
+            readiness_state = UNSET
         else:
-            readiness = IndexReadinessStatus.from_dict(_readiness)
+            readiness_state = IndexReadinessState(_readiness_state)
+
+        _pending_reasons = d.pop("pending_reasons", UNSET)
+        pending_reasons: list[IndexReadinessReason] | Unset = UNSET
+        if _pending_reasons is not UNSET:
+            pending_reasons = []
+            for pending_reasons_item_data in _pending_reasons:
+                pending_reasons_item = IndexReadinessReason(pending_reasons_item_data)
+
+                pending_reasons.append(pending_reasons_item)
+
+        _sources = d.pop("sources", UNSET)
+        sources: list[IndexSourceReadinessStatus] | Unset = UNSET
+        if _sources is not UNSET:
+            sources = []
+            for sources_item_data in _sources:
+                sources_item = IndexSourceReadinessStatus.from_dict(sources_item_data)
+
+                sources.append(sources_item)
 
         incarnation = d.pop("incarnation", UNSET)
 
@@ -441,6 +511,13 @@ class GraphIndexStats:
         error = d.pop("error", UNSET)
 
         total_edges = d.pop("total_edges", UNSET)
+
+        _dropped_relations = d.pop("dropped_relations", UNSET)
+        dropped_relations: GraphIndexStatsDroppedRelations | Unset
+        if isinstance(_dropped_relations, Unset):
+            dropped_relations = UNSET
+        else:
+            dropped_relations = GraphIndexStatsDroppedRelations.from_dict(_dropped_relations)
 
         counts_pending = d.pop("counts_pending", UNSET)
 
@@ -547,6 +624,10 @@ class GraphIndexStats:
 
         stale_groups = d.pop("stale_groups", UNSET)
 
+        recovering_groups = d.pop("recovering_groups", UNSET)
+
+        primary_readable_recovering_groups = d.pop("primary_readable_recovering_groups", UNSET)
+
         missing_groups = d.pop("missing_groups", UNSET)
 
         unknown_remote_groups = d.pop("unknown_remote_groups", UNSET)
@@ -581,13 +662,16 @@ class GraphIndexStats:
 
         graph_index_stats = cls(
             index_type=index_type,
-            readiness=readiness,
+            readiness_state=readiness_state,
+            pending_reasons=pending_reasons,
+            sources=sources,
             incarnation=incarnation,
             target_revision=target_revision,
             published_revision=published_revision,
             milestones=milestones,
             error=error,
             total_edges=total_edges,
+            dropped_relations=dropped_relations,
             counts_pending=counts_pending,
             edge_types=edge_types,
             rebuilding=rebuilding,
@@ -628,6 +712,8 @@ class GraphIndexStats:
             reported_groups=reported_groups,
             fresh_groups=fresh_groups,
             stale_groups=stale_groups,
+            recovering_groups=recovering_groups,
+            primary_readable_recovering_groups=primary_readable_recovering_groups,
             missing_groups=missing_groups,
             unknown_remote_groups=unknown_remote_groups,
             resolution=resolution,

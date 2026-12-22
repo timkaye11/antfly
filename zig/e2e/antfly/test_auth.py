@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import re
 import signal
@@ -33,6 +34,7 @@ import requests
 from conftest import (
     AUTH_BOOTSTRAP_PASSWORD,
     DEFAULT_ANTFLY_BIN,
+    E2E_BACKUP_CONNECTION,
     StatefulAntflyServer,
     _read_log_tail,
     _standalone_stateful_command,
@@ -269,6 +271,7 @@ class StandaloneAuthServer:
                 command.extend(["--storage-engine", storage_engine])
                 if storage_engine == "lite":
                     command.extend(["--storage-path", str(root / "db.aflite")])
+            self.command = tuple(command)
             self.proc: subprocess.Popen[str] | None = None
             setup.pop_all()
         try:
@@ -307,6 +310,30 @@ class StandaloneAuthServer:
     def debug_logs(self) -> str:
         self.log_file.flush()
         return _read_log_tail(self.log_path)
+
+    def restart(self) -> None:
+        """Crash and reopen the same owned database without removing its root."""
+        assert self.proc is not None
+        self.proc.kill()
+        self.proc.wait(timeout=10)
+        self.proc = subprocess.Popen(
+            self.command,
+            env={
+                **os.environ,
+                "ANTFLY_BOOTSTRAP_ADMIN_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+            },
+            stdout=self.log_file,
+            stderr=subprocess.STDOUT,
+            cwd=self.root,
+        )
+        if not wait_for_server(
+            self.api_url, allow_unauthorized=True, processes=[("server", self.proc)]
+        ):
+            raise RuntimeError(f"Auth standalone restart failed\n{self.debug_logs()}")
+        if not _wait_for_admin_auth(AuthApi._auth_url_from_db_url(self.api_url)):
+            raise RuntimeError(
+                f"Auth standalone restart authentication failed\n{self.debug_logs()}"
+            )
 
     def _poll_metadata_admin_url(self) -> str:
         deadline = time.monotonic() + 5.0
@@ -423,6 +450,8 @@ def test_standalone_auth_user_and_api_key_flow(auth_api: AuthApi):
         },
     )
     assert created["username"] == "alice"
+    assert "password_hash" not in created
+    assert "password_hash" not in auth_api.get("/auth/v1/users/alice")
 
     row_filter = auth_api.put(
         "/auth/v1/users/alice/row-filters/docs", {"term": {"tier": "gold"}}
@@ -450,6 +479,265 @@ def test_standalone_auth_user_and_api_key_flow(auth_api: AuthApi):
         and permission["type"] == "read"
         for permission in me["permissions"]
     )
+
+
+def test_authenticated_cli_backup_restore(auth_api: AuthApi, tmp_path: Path):
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    token = auth_api.post("/auth/v1/users/admin/api-keys", {"name": "archive"})[
+        "encoded"
+    ]
+    auth_api.create_table(
+        "archive_test",
+        {
+            "num_shards": 1,
+            "schema": {
+                "default_type": "doc",
+                "document_schemas": {
+                    "doc": {
+                        "schema": {
+                            "type": "object",
+                            "properties": {"body": {"type": "text"}},
+                        }
+                    }
+                },
+            },
+        },
+    )
+    auth_api.batch_write(
+        "archive_test",
+        {"inserts": {"a": {"body": "original"}}, "sync_level": "full_index"},
+    )
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    args = [
+        "--tables",
+        "archive_test",
+        "--backup-id",
+        "scheduled",
+        "--connection",
+        E2E_BACKUP_CONNECTION,
+        "--location",
+        archive.as_uri(),
+    ]
+    env = {
+        **os.environ,
+        "ANTFLY_URL": auth_api.url.removesuffix("/db/v1"),
+        "ANTFLY_TOKEN": token,
+    }
+    for name in ("ANTFLY_USERNAME", "ANTFLY_PASSWORD"):
+        env.pop(name, None)
+    rejected = subprocess.run(
+        [binary, "backup", *args],
+        env={**env, "ANTFLY_TOKEN": "invalid"},
+        capture_output=True,
+        timeout=30,
+    )
+    assert rejected.returncode != 0
+    subprocess.run([binary, "backup", *args], env=env, check=True, timeout=90)
+    auth_api.batch_write(
+        "archive_test",
+        {"inserts": {"a": {"body": "changed"}}, "sync_level": "full_index"},
+    )
+    assert auth_api.lookup_key("archive_test", "a")["body"] == "changed"
+    subprocess.run(
+        [binary, "restore", *args, "--mode", "overwrite", "--wait"],
+        env=env,
+        check=True,
+        timeout=90,
+    )
+    assert auth_api.lookup_key("archive_test", "a")["body"] == "original"
+
+
+def test_v04_request_spellings(auth_api: AuthApi):
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    for field, value in (
+        ("ttl_field", "created"),
+        ("ttl_duration_ns", 10),
+        ("ttl_duration", "1d"),
+    ):
+        response = auth_api.s.post(
+            f"{auth_api.url}/tables/ttl_test",
+            json={"schema": {field: value}},
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+    auth_api.create_table(
+        "ttl_test", {"num_shards": 1, "schema": {"ttl": {"duration": "1d"}}}
+    )
+    assert auth_api.get("/tables/ttl_test")["schema"]["ttl"]["duration"] == "1d"
+    path = f"{auth_api.url}/tables/ttl_test/indexes"
+    for field in (
+        "query_input_type",
+        "document_input_type",
+        "query_instruction",
+        "input_type",
+    ):
+        response = auth_api.s.post(
+            f"{path}/vectors",
+            json={
+                "type": "embeddings",
+                "dimension": 3,
+                "embedder": {"provider": "cohere", "model": "embed-v4.0", field: "old"},
+            },
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+        assert "embedder.retrieval" in response.text, response.text
+    decision = {
+        "version": "v1",
+        "decider": {
+            "decision_method": "embedding_similarity",
+            "embedder": "dense",
+            "embedding_options": {"dimensions": 3},
+        },
+        "embedders": {
+            "dense": {
+                "provider": "cohere",
+                "model": "embed-v4.0",
+                "dimensions": 3,
+                "input_type": "classification",
+            }
+        },
+        "questions": [
+            {
+                "name": "route",
+                "type": "choice",
+                "instructions": "Choose.",
+                "choices": [{"value": "a"}, {"value": "b"}],
+            }
+        ],
+    }
+    endpoint = f"{auth_api.url}/tables/ttl_test/artifacts/route/enrichment"
+    recipe = {
+        "kind": "asset",
+        "field": "body",
+        "content_type": "application/json",
+        "producer": {"type": "decision", "config": decision},
+    }
+    response = auth_api.s.put(endpoint, json=recipe, timeout=10)
+    assert response.status_code == 400, response.text
+    assert "embedder.retrieval" in response.text, response.text
+    dense = decision["embedders"]["dense"]
+    role = dense.pop("input_type")
+    dense["retrieval"] = {"query_input_type": role, "document_input_type": role}
+    response = auth_api.s.put(endpoint, json=recipe, timeout=10)
+    assert response.ok, response.text
+    for field in ("embedding_name", "source_artifact_name"):
+        response = auth_api.s.post(
+            f"{path}/vectors",
+            json={"type": "embeddings", "dimension": 3, field: "old"},
+            timeout=10,
+        )
+        assert response.status_code == 400, response.text
+    response = auth_api.s.post(
+        f"{path}/edges", json={"type": "graph", "ttl_duration": "1d"}, timeout=10
+    )
+    assert response.status_code == 400, response.text
+    auth_api.post(
+        "/tables/ttl_test/indexes/edges", {"type": "graph", "ttl": {"duration": "1d"}}
+    )
+    assert (
+        auth_api.get("/tables/ttl_test/indexes/edges")["config"]["ttl"]["duration"]
+        == "1d"
+    )
+    for step in ("classification", "generation", "followup", "confidence"):
+        response = auth_api.s.post(
+            f"{auth_api.url}/agents/retrieval",
+            json={
+                "query": "find docs",
+                "stream": False,
+                "steps": {step: {"enabled": False}},
+                "queries": [
+                    {
+                        "table": "ttl_test",
+                        "full_text_search": {"match": "docs", "field": "body"},
+                    }
+                ],
+            },
+            timeout=10,
+        )
+        assert response.status_code == 400, (step, response.text)
+
+
+def test_service_credential_query_timing(auth_api: AuthApi):
+    """Set ANTFLY_AUTH_SAMPLES to qualify a release build with paired requests."""
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    auth_api.create_table("docs")
+    auth_api.batch_write(
+        "docs",
+        {
+            "inserts": {"allowed": {"tier": "gold"}, "hidden": {"tier": "silver"}},
+            "sync_level": "full_index",
+        },
+    )
+    read_docs = {"resource_type": "table", "resource": "docs", "type": "read"}
+    auth_api.post(
+        "/auth/v1/users/reader",
+        {"password": "reader", "initial_policies": [read_docs]},
+    )
+    auth_api.put("/auth/v1/users/reader/row-filters/docs", {"term": {"tier": "gold"}})
+    key = auth_api.post(
+        "/auth/v1/users/reader/api-keys",
+        {"name": "benchmark", "permissions": [read_docs]},
+    )
+    credentials = [
+        ("basic", _basic_auth("reader", "reader")),
+        ("api_key", f"Bearer {key['encoded']}"),
+    ]
+    query = {"full_text_search": {"match_all": {}}, "limit": 2}
+    samples = int(os.environ.get("ANTFLY_AUTH_SAMPLES", "1"))
+    assert samples >= 1
+    durations = {
+        name: {"auth_ms": [], "query_ms": [], "client_ms": []}
+        for name, _ in credentials
+    }
+    for trial in range(samples + 1):
+        for name, credential in (
+            credentials if trial % 2 == 0 else reversed(credentials)
+        ):
+            headers = {"Authorization": credential}
+            if trial:
+                headers["X-Antfly-Server-Timing"] = "1"
+            start = time.perf_counter_ns()
+            response = auth_api.request_raw(
+                "POST", "/tables/docs/query", headers=headers, json=query, timeout=30
+            )
+            client_ms = (time.perf_counter_ns() - start) / 1e6
+            response.raise_for_status()
+            result = response.json()["responses"][0]
+            assert [hit["_id"] for hit in result["hits"]["hits"]] == ["allowed"]
+            timing = response.headers.get("Server-Timing")
+            if trial == 0:  # Warm each credential and check the default response.
+                assert timing is None
+                continue
+            match = re.fullmatch(r"auth;dur=(\d+\.\d{3})", timing or "")
+            assert match, timing
+            durations[name]["auth_ms"].append(float(match[1]))
+            durations[name]["query_ms"].append(result["took"])
+            durations[name]["client_ms"].append(client_ms)
+
+    # Invalid credentials must not expose a verifier timing.
+    rejected = auth_api.request_raw(
+        "POST",
+        "/tables/docs/query",
+        json=query,
+        timeout=30,
+        headers={
+            "Authorization": _basic_auth("reader", "wrong"),
+            "X-Antfly-Server-Timing": "1",
+        },
+    )
+    assert rejected.status_code == 401
+    assert "Server-Timing" not in rejected.headers
+
+    if samples > 1:
+        for name, phases in durations.items():
+            for phase, values in phases.items():
+                values.sort()
+                p50 = values[math.ceil(samples * 0.50) - 1]
+                p95 = values[math.ceil(samples * 0.95) - 1]
+                print(f"{name} {phase} n={samples} p50={p50:.3f} p95={p95:.3f}")
 
 
 def test_standalone_auth_api_keys_follow_owner_permissions(auth_api: AuthApi):
@@ -581,11 +869,18 @@ def test_standalone_auth_enforces_row_filters_on_lookup_and_scan(auth_api: AuthA
                     "title": "gold doc",
                     "body": "visible body",
                     "tier": "gold",
+                    "tenant_id": "a",
+                },
+                "doc:other": {
+                    "title": "other tenant",
+                    "tier": "gold",
+                    "tenant_id": "b",
                 },
                 "doc:silver": {
                     "title": "silver doc",
                     "body": "hidden body",
                     "tier": "silver",
+                    "tenant_id": "a",
                 },
             },
             "sync_level": "full_index",
@@ -604,6 +899,7 @@ def test_standalone_auth_enforces_row_filters_on_lookup_and_scan(auth_api: AuthA
             ],
         },
     )
+    auth_api.put("/auth/v1/users/reader/row-filters/*", {"term": {"tenant_id": "a"}})
     auth_api.put("/auth/v1/users/reader/row-filters/docs", {"term": {"tier": "gold"}})
 
     auth_api.s.headers["Authorization"] = _basic_auth("reader", "reader")
@@ -631,6 +927,66 @@ def test_standalone_auth_enforces_row_filters_on_lookup_and_scan(auth_api: AuthA
     assert [entry["_id"] for entry in scan_result] == ["doc:gold"]
     assert scan_result[0]["tier"] == "gold"
     assert scan_result[0]["title"] == "gold doc"
+
+    query = auth_api.post(
+        "/tables/docs/query",
+        {"full_text_search": {"match_all": {}}, "limit": 10},
+    )["responses"][0]
+    assert [hit["_id"] for hit in query["hits"]["hits"]] == ["doc:gold"]
+    hidden = auth_api.request_raw("GET", "/tables/docs/documents/doc:other")
+    assert hidden.status_code == 404, hidden.text
+
+    # Admission limits apply to each policy, including when the combined
+    # executable predicate exceeds a single policy's node/depth allowance.
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    auth_api.put(
+        "/auth/v1/users/reader/row-filters/docs",
+        {"terms": {"tier": ["gold"] * 9000}},
+    )
+    deep = {"term": {"tenant_id": "a"}}
+    for _ in range(30):
+        deep = {"conjuncts": [deep]}
+    for global_policy in ({"terms": {"tenant_id": ["a"] * 9000}}, deep):
+        auth_api.s.headers["Authorization"] = _basic_auth(
+            "admin", AUTH_BOOTSTRAP_PASSWORD
+        )
+        auth_api.put("/auth/v1/users/reader/row-filters/*", global_policy)
+        auth_api.s.headers["Authorization"] = _basic_auth("reader", "reader")
+        response = auth_api.post(
+            "/tables/docs/query",
+            {"full_text_search": {"match_all": {}}, "limit": 10},
+        )["responses"][0]
+        assert [hit["_id"] for hit in response["hits"]["hits"]] == ["doc:gold"]
+
+    # The explicit aggregate cap is an authorization denial on every read
+    # surface, including handlers that resolve policies before dispatch.
+    auth_api.s.headers["Authorization"] = _basic_auth("admin", AUTH_BOOTSTRAP_PASSWORD)
+    for scope, field, value in (
+        ("*", "tenant_id", "a"),
+        ("docs", "tier", "gold"),
+        ("*?database=default&namespace=public&all_tables=true", "tenant_id", "a"),
+    ):
+        auth_api.put(
+            f"/auth/v1/users/reader/row-filters/{scope}",
+            {"terms": {field: [value] * 12000}},
+        )
+    auth_api.s.headers["Authorization"] = _basic_auth("reader", "reader")
+    denied = auth_api.request_raw(
+        "POST",
+        "/tables/docs/query",
+        json={"full_text_search": {"match_all": {}}, "limit": 10},
+        timeout=30,
+    )
+    assert denied.status_code == 403, denied.text
+    denied = auth_api.request_raw("GET", "/tables/docs/documents/doc:gold", timeout=30)
+    assert denied.status_code == 403, denied.text
+    denied = auth_api.request_raw(
+        "POST",
+        "/tables/docs/documents",
+        json={"from": "doc:", "to": "doc;", "inclusive_from": True},
+        timeout=30,
+    )
+    assert denied.status_code == 403, denied.text
 
 
 def test_stateful_auth_uses_configured_admin_password(stateful_auth_api: AuthApi):
@@ -786,7 +1142,11 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
         api.post(
             path + "/batch",
             {
-                "inserts": {"gold": {"tier": "gold"}, "silver": {"tier": "silver"}},
+                "inserts": {
+                    "gold": {"tier": "gold", "tenant_id": "a"},
+                    "silver": {"tier": "silver", "tenant_id": "a"},
+                    "other": {"tier": "gold", "tenant_id": "b"},
+                },
                 "sync_level": "full_index",
             },
         )
@@ -807,13 +1167,23 @@ def test_system_catalog_scoped_permissions_and_row_filters(request, fixture_name
             ],
         },
     )
+    # This policy must not leak into the unrelated tenant namespace when its
+    # tables are bound to opaque storage IDs.
+    api.put(
+        "/auth/v1/users/reader/row-filters/*?database=default&namespace=public&all_tables=true",
+        {"term": {"visibility": "public"}},
+    )
+    api.put(
+        "/auth/v1/users/reader/row-filters/*?database=tenant&namespace=allowed&all_tables=true",
+        {"term": {"tenant_id": "a"}},
+    )
     api.put(
         "/auth/v1/users/reader/row-filters/events?database=tenant&namespace=allowed",
         {"term": {"tier": "gold"}},
     )
     api.s.headers["Authorization"] = _basic_auth("reader", "reader")
     for path in ("/databases/tenant/namespaces/allowed/tables/events",):
-        assert api.get(path + "/documents/gold") == {"tier": "gold"}
+        assert api.get(path + "/documents/gold") == {"tier": "gold", "tenant_id": "a"}
         hidden = api.s.get(api.url + path + "/documents/silver", timeout=30)
         assert hidden.status_code == 404, hidden.text
         result = api.post(
@@ -1339,11 +1709,30 @@ def test_memory_evaluation_pages_and_indexed_candidates_with_admin_key(storage_e
             }
             for task in tasks
         ]
-        call(
-            "POST",
-            space + "/evaluations/run/verdicts",
-            {"expected_revision": revision(), "verdicts": verdicts, "model": judge},
-        )
+        # External-evaluation maintenance can advance the space while the
+        # caller assembles a verdict. Refresh a rejected space CAS while keeping
+        # the task's pinned case revisions and fingerprints.
+        for attempt in range(4):
+            try:
+                call(
+                    "POST",
+                    space + "/evaluations/run/verdicts",
+                    {
+                        "expected_revision": revision(),
+                        "verdicts": verdicts,
+                        "model": judge,
+                    },
+                )
+                break
+            except requests.HTTPError as error:
+                response = error.response
+                if (
+                    response is None
+                    or response.status_code != 409
+                    or response.json().get("code") != "MemoryRevisionConflict"
+                    or attempt == 3
+                ):
+                    raise
         assert call("GET", space + "/evaluations/run")["identity"]["accuracy"] == 1
         assert len(call("GET", space + "/evaluations/run/results")["items"]) == 3
         claims = [
@@ -1517,3 +1906,88 @@ def test_privacy_scoped_routes_and_permissions(request, fixture_name):
         assert response.status_code == 202, response.text
         assert api.get(path + "/scans/" + saved["scan_id"])["phase"] == "superseded"
     assert api.get(path)["policy_version"] == saved["policy_version"]
+
+
+def test_malformed_credentials_are_unauthorized(auth_api):
+    root = auth_api.url.removesuffix("/db/v1")
+    for scheme in ("Basic", "Bearer", "ApiKey"):
+        for token in ("garbage", "!!!!", "YQ==", ""):
+            for method, path, body in [
+                ("GET", "/auth/v1/me", None),
+                ("GET", "/db/v1/tables", None),
+                (
+                    "POST",
+                    "/mcp/v1",
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "regression", "version": "1"},
+                        },
+                    },
+                ),
+            ]:
+                response = requests.request(
+                    method,
+                    root + path,
+                    json=body,
+                    headers={"Authorization": f"{scheme} {token}"},
+                    timeout=10,
+                )
+                assert response.status_code == 401, response.text
+
+
+def test_auth_create_file_owns_nested_strings(auth_api, tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    source = tmp_path / "user.json"
+    source.write_text(
+        json.dumps(
+            {
+                "password": "file-password-123",
+                "metadata": {"tenant_id": "acme"},
+                "initial_policies": [
+                    {"resource": "docs", "resource_type": "table", "type": "read"}
+                ],
+            }
+        )
+    )
+    root = auth_api.url.removesuffix("/db/v1")
+    result = subprocess.run(
+        [
+            binary,
+            "--no-agent",
+            "auth",
+            "users",
+            "create",
+            "file-user",
+            "--file",
+            str(source),
+            "--url",
+            root,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env={
+            **os.environ,
+            "ANTFLY_USERNAME": "admin",
+            "ANTFLY_PASSWORD": AUTH_BOOTSTRAP_PASSWORD,
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    user = requests.get(
+        root + "/auth/v1/users/file-user",
+        auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+        timeout=10,
+    )
+    assert user.status_code == 200, user.text
+    assert user.json()["metadata"]["tenant_id"] == "acme"
+    assert "password_hash" not in user.json()
+    me = requests.get(
+        root + "/auth/v1/me", auth=("file-user", "file-password-123"), timeout=10
+    )
+    assert me.status_code == 200, me.text
+    assert any(p["resource"] == "docs" for p in me.json()["permissions"])

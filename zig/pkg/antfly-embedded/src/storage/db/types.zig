@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("query/predicate.zig");
 const Allocator = std.mem.Allocator;
 /// Shared transient/permanent classification and operator hints for
 /// enrichment and repair failures.
@@ -57,16 +58,21 @@ pub const GeoShapeRelation = enum {
 };
 
 pub const SyncLevel = @import("mutation_values.zig").SyncLevel;
+pub const CommitRequires = @import("mutation_values.zig").CommitRequires;
+pub const parseCommitRequires = @import("mutation_values.zig").parseCommitRequires;
 pub const parsePublicSyncLevelText = @import("mutation_values.zig").parsePublicSyncLevelText;
 pub const parsePublicSyncLevelJson = @import("mutation_values.zig").parsePublicSyncLevelJson;
 pub const publicSyncLevelText = @import("mutation_values.zig").publicSyncLevelText;
 
 test "public sync level text accepts full_index and rejects removed aknn alias" {
+    try std.testing.expectEqual(SyncLevel.full_text, parsePublicSyncLevelText("query").?);
+    try std.testing.expectEqual(SyncLevel.full_text, parsePublicSyncLevelText("full_text").?);
     try std.testing.expect(parsePublicSyncLevelText("aknn") == null);
     try std.testing.expectEqual(SyncLevel.full_index, parsePublicSyncLevelText("full_index").?);
     try std.testing.expectEqualStrings("full_index", publicSyncLevelText(.full_index));
 }
 
+pub const write_stall_trace = @import("write_stall_trace.zig");
 pub const BatchWrite = @import("mutation_values.zig").BatchWrite;
 pub const cloneJsonNullFields = @import("mutation_values.zig").cloneJsonNullFields;
 pub const TransformOpType = @import("mutation_values.zig").TransformOpType;
@@ -89,6 +95,7 @@ pub const SplitReplicationCheckpoint = struct {
     range_start: []const u8 = "",
     range_end: []const u8 = "",
     delta_sequence: u64,
+    history_policy: ?@import("../committed_history.zig").Policy = null,
 };
 
 /// Identity inherited by an unpublished split destination. Every replicated
@@ -125,6 +132,7 @@ pub const SplitTransitionMutation = struct {
         start,
         finalize,
         rollback,
+        cancel,
     };
 
     kind: Kind,
@@ -151,7 +159,7 @@ pub const MergeSourceTransitionMutation = struct {
 
 /// Receiver-persisted fencing identity for one copy, ordered by the donor's
 /// elected Raft term and then its per-process attempt sequence.
-pub const MergeCopyAttempt = @import("relational_integrity_handoff_contract.zig").MergeCopyAttempt;
+pub const MergeCopyAttempt = @import("relational/integrity/handoff_contract.zig").MergeCopyAttempt;
 
 /// Replay identity for receiver-side merge copy batches. Unlike an ordinary
 /// write, these entries must reopen the already-provisioned receiver from its
@@ -177,6 +185,7 @@ pub const MergeReplicationCheckpoint = struct {
         bootstrap_complete,
         finalize,
         rollback,
+        qualify_cutover,
     };
 
     kind: Kind,
@@ -203,8 +212,15 @@ pub const MergeReplicationCheckpoint = struct {
 /// Private data-Raft command used by the distributed transaction protocol.
 /// Every value that can affect durable state is carried in the command so
 /// replay is deterministic on followers and after restart.
+pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
+
 pub const TransactionMutation = union(enum) {
     begin: struct {
+        document_revision_scope: ?@import("../document_revision_reservation.zig").Scope = null,
+        sql_locks: ?@import("../pessimistic_lock/transaction.zig").Ref = null,
+        external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
+        ordinary_producer: bool = false,
+        legacy_producer: bool = false,
         txn_id: TxnId,
         begin_timestamp: u64,
         created_at_ns: u64,
@@ -214,26 +230,67 @@ pub const TransactionMutation = union(enum) {
         /// use the shorter ordinary recovery retention.
         retain_terminal: bool = false,
         participants: []const []const u8,
+        /// Exact checksummed frozen plan; encoded only as begin_completion_v1.
+        completion_admission: ?[]const u8 = null,
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+        source_purpose: ?[32]u8 = null,
+        source_scope: ?@import("../source_scope.zig").Reference = null,
+        source_checkpoint: bool = false,
+        source_checkpoint_receipts: bool = false,
     },
     prepare: struct {
+        dag_source_seal_version: ?u64 = null,
+        dag_publication_upload: ?@import("artifact_publication_transport.zig").DagSeal = null,
+        dag_source_provisional: bool = false,
+        replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
+        document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
+        publication_capture: ?@import("../../system_catalog/logical_replication_capture.zig").Demand = null,
         txn_id: TxnId,
         topology_epoch: u64,
+        dag_domains: []const DagDomainPrepare = &.{},
+        external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
+        external_activation: bool = false,
+        external_vote_admitted_at_ns: u64 = 0,
+        ordinary_producer: bool = false,
+        legacy_producer: bool = false,
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+        source_purpose: ?[32]u8 = null,
+        source_scope: ?@import("../source_scope.zig").Reference = null,
+        source_checkpoint: ?@import("../source_checkpoint.zig").Command = null,
     },
     resolve: struct {
+        dag_source_acceptances: []const DagSourceAcceptance = &.{},
+        dag_publication_cycle: bool = false,
+        replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+        source_purpose: ?[32]u8 = null,
+        source_scope: ?@import("../source_scope.zig").Reference = null,
         txn_id: TxnId,
         status: TxnStatus,
         commit_version: u64,
+        external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
+    },
+    /// Private completion controls, isolated from row effects.
+    publish_completion: struct {
+        txn_id: TxnId,
+        completion_owner: @import("../transaction_completion.zig").RoutedOwner,
+        certificate: []const u8 = "",
+        release: ?CompletionRelease = null,
+        ordinary_release: ?@import("../transaction_completion.zig").OrdinaryRelease = null,
     },
     /// Coordinator-side acknowledgement that one participant has durably
     /// learned the terminal decision. This must be ordered by coordinator
     /// Raft rather than written by a replica-local recovery worker.
     acknowledge: struct {
+        external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
         txn_id: TxnId,
         participant: []const u8,
     },
     /// A bounded coordinator acknowledgement set, replicated atomically after
     /// each member has independently proved terminal resolution.
     acknowledge_many: struct {
+        replication_source_ack: ?@import("../../api/replication_source_apply.zig").AckCompletion = null,
+        external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
         txn_id: TxnId,
         participants: []const []const u8,
     },
@@ -251,7 +308,71 @@ pub const TransactionMutation = union(enum) {
 /// decode as legacy. The admission timestamp is separate from the revision.
 pub const DocumentVersionScheme = enum { legacy, revision_v1, admit_current };
 
+/// Process-local receiver of a write's per-item seed outcomes (#1791). The
+/// proposing Raft leader reports the outcomes of its seed preparation packet
+/// (`{"seeds":[...]}` items, as JSON) through it, and a forwarding receiver
+/// relays them. Borrowed for the synchronous call: never serialized (it
+/// encodes as null and refuses a non-null decode).
+pub const SeedReportSink = struct {
+    ptr: *anyopaque,
+    report: *const fn (ptr: *anyopaque, seeds_json: []const u8) void,
+
+    pub fn jsonStringify(_: @This(), jw: anytype) !void {
+        try jw.write(null);
+    }
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        try source.skipValue();
+        return error.UnexpectedToken;
+    }
+    pub fn jsonParseFromValue(_: std.mem.Allocator, _: std.json.Value, _: std.json.ParseOptions) !@This() {
+        return error.UnexpectedToken;
+    }
+};
+
 pub const BatchRequest = struct {
+    // The default struct parser reserves temporaries for every control in
+    // one stack frame. Decode a single field per call so a small replay
+    // packet also fits on a normal storage-worker stack in checked builds.
+    pub fn jsonParse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !BatchRequest {
+        if (try source.next() != .object_begin) return error.UnexpectedToken;
+        var result: BatchRequest = .{};
+        const Field = std.meta.FieldEnum(BatchRequest);
+        var seen: std.EnumSet(Field) = .{};
+        while (true) {
+            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const name = switch (token) {
+                .object_end => return result,
+                inline .string, .allocated_string => |s| s,
+                else => return error.UnexpectedToken,
+            };
+            const field = std.meta.stringToEnum(Field, name);
+            if (token == .allocated_string) alloc.free(token.allocated_string);
+            if (field) |key| {
+                const duplicate = seen.contains(key);
+                if (duplicate and options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                switch (key) {
+                    inline else => |tag| try parseField(@tagName(tag), &result, alloc, source, options, !duplicate or options.duplicate_field_behavior == .use_last),
+                }
+                seen.insert(key);
+            } else if (options.ignore_unknown_fields) {
+                try source.skipValue();
+            } else return error.UnknownField;
+        }
+    }
+
+    noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
+        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        if (keep) @field(result, name) = value;
+    }
+
+    /// See `SeedReportSink`; set only on a single-group public write.
+    seed_report: ?SeedReportSink = null,
+    graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
+    /// Private owner-leader checked lock control; never public batch JSON.
+    sql_lock: ?@import("../pessimistic_lock/control.zig").Command = null,
+    /// Trusted origin carried by a separate private versioned envelope.
+    /// Public mutation promotion and older transport preserve unlabelled.
+    source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
     /// Private ordered curator decision; never accepted from public batch JSON.
     resolver_review: ?@import("resolver_review.zig").Command = null,
     /// Trusted ingress attaches a signed write principal and the admission
@@ -261,6 +382,14 @@ pub const BatchRequest = struct {
     row_policy_principal_proof: []const u8 = "",
     row_policy_database: []const u8 = "",
     row_policy_admitted_at_seconds: i64 = 0,
+    /// Private statement-produced effects and independently signed native
+    /// preparation grant. Public mutation JSON cannot populate these fields.
+    trigger_receipts: []const @import("../../sql/trigger_handoff.zig").Receipt = &.{},
+    trigger_preparation_proof: []const u8 = "",
+    trigger_preparation_group_id: u64 = 0,
+    trigger_preparation_command_digest: ?[32]u8 = null,
+    trigger_preparation_admitted_at_seconds: i64 = 0,
+
     normalized_graph_rows: bool = false,
     /// Exact metadata read-index snapshot fetched and validated by the owner
     /// leader before proposal. Followers consume these committed bytes locally;
@@ -276,6 +405,11 @@ pub const BatchRequest = struct {
     online_source: ?@import("online_source_contract.zig").Command = null,
     /// Ordered complete artifact catalog; accepted only by private Raft ingress.
     artifact_catalog: ?@import("artifact_inventory.zig").Command = null,
+    dag_source_fence: ?@import("../../graph/dag_authority.zig").SourceFenceCommand = null,
+    /// Leader-planned context-dependency effects or delivered change notices
+    /// (see enrichment/context_dependency_command.zig). Private Raft ingress
+    /// only; replicas validate the read set and apply verbatim.
+    context_dependency: ?@import("enrichment/context_dependency_command.zig").Command = null,
     /// Private grouped-source control; public batch JSON cannot populate it.
     group_source: ?@import("group_source_contract.zig").Command = null,
     /// Exact producer result; only authenticated owner-leader Raft ingress.
@@ -293,10 +427,10 @@ pub const BatchRequest = struct {
     /// Private metadata lookup identity, authenticated together with the scope.
     restore_staging_plan_id: ?[16]u8 = null,
     /// Authenticated owner lifecycle control; never populated by public JSON.
-    relational_topology: ?@import("relational_integrity_topology_contract.zig").Command = null,
+    relational_topology: ?@import("relational/integrity/topology_contract.zig").Command = null,
     /// Bounded, exact-CAS inverse-reference cleanup after generation retirement.
     /// Only the current owner leader may propose this private Raft command.
-    relational_generation_gc: ?@import("relational_integrity_generation_retirement.zig").GcCommand = null,
+    relational_generation_gc: ?@import("relational/integrity/generation_retirement.zig").GcCommand = null,
     /// Metadata-authorized policy generation identifier. The Raft payload
     /// never contains caller-supplied policy expressions or role claims.
     row_policy_publication: ?@import("../../system_catalog/policies.zig").InstallRequest = null,
@@ -318,15 +452,20 @@ pub const BatchRequest = struct {
     predicates: []const TransactionVersionPredicate = &.{},
     /// Internal transaction-only effects; never accepted from public batch JSON.
     integrity: []const TransactionIntegrityOperation = &.{},
-    integrity_commands: []const @import("relational_integrity_contract.zig").Command = &.{},
-    relational_activation: ?@import("relational_integrity_activation_contract.zig").Command = null,
-    relational_retirement: ?@import("relational_integrity_retirement_contract.zig").Command = null,
-    relational_index_maintenance: ?@import("relational_index_maintenance_contract.zig").Command = null,
+    integrity_commands: []const @import("relational/integrity/contract.zig").Command = &.{},
+    relational_activation: ?@import("relational/integrity/activation_contract.zig").Command = null,
+    relational_retirement: ?@import("relational/integrity/retirement_contract.zig").Command = null,
+    relational_index_maintenance: ?@import("relational/indexes/maintenance_contract.zig").Command = null,
+    /// Private ordered owner control. Never admitted from public batch JSON.
+    relational_index_owner_control: ?@import("relational/indexes/raft_contract.zig").Command = null,
     timestamp_ns: u64 = 0,
     /// `admit_current` is local admission only. Persisted commands explicitly
     /// select revision_v1; an absent wire field always decodes as legacy.
     document_version_scheme: DocumentVersionScheme = .admit_current,
     sync_level: SyncLevel = .write,
+    commit_requires: ?CommitRequires = null,
+    /// Private immutable producer effects. Never accepted by public codecs.
+    prepared_enrichments_json: ?[]const u8 = null,
     /// Internal single-participant transaction contract. Transform expansion
     /// still runs under the DB apply lock, but the batch is rejected before
     /// mutation if it would emit graph projection deltas that the distributed
@@ -356,10 +495,142 @@ pub const BatchRequest = struct {
     merge_artifacts: []const BatchWrite = &.{},
     /// Internal 2PC phase. Public batch parsing never accepts this field.
     transaction: ?TransactionMutation = null,
+    logical_publication_control: ?@import("../../system_catalog/logical_replication_capture.zig").Control = null,
+    logical_publication_gc: ?@import("../../system_catalog/logical_replication_publisher.zig").GcPermission = null,
+
+    /// Restrict application decisions that cover only the ordinary document
+    /// mutation. Private control or effect fields must use their own path.
+    pub fn hasOnlyOrdinaryDocumentEffects(self: @This()) bool {
+        if ((self.source_producer != .ordinary and self.source_producer != .unlabelled) or
+            (self.writes.len == 0 and self.deletes.len == 0 and self.transforms.len == 0)) return false;
+        const rows: @This() = .{
+            .writes = self.writes,
+            .deletes = self.deletes,
+            .transforms = self.transforms,
+            .source_producer = self.source_producer,
+            .timestamp_ns = self.timestamp_ns,
+            .sync_level = self.sync_level,
+            .document_version_scheme = self.document_version_scheme,
+        };
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            const actual = @field(self, name);
+            const expected = @field(rows, name);
+            if (comptime @typeInfo(@TypeOf(actual)) == .pointer and @typeInfo(@TypeOf(actual)).pointer.size == .slice) {
+                if (actual.len != expected.len) return false;
+            } else if (!std.meta.eql(actual, expected)) return false;
+        }
+        return true;
+    }
+
+    /// Freeze an ingress default only when the request carries row effects.
+    /// Explicit replay/import schemes retain their original contract, while
+    /// effect-free controls never acquire a document revision envelope.
+    pub fn admittedDocumentVersionScheme(self: @This(), revisions_supported: bool) DocumentVersionScheme {
+        if (self.document_version_scheme != .admit_current) return self.document_version_scheme;
+        // Planned graph cleanup carries only independently guarded internal
+        // retirement keys. Its hint never authorizes user row deletion.
+        const row_effects = !self.graph_endpoint_cleanup and (self.writes.len != 0 or self.deletes.len != 0 or self.transforms.len != 0);
+        return if (revisions_supported and row_effects) .revision_v1 else .legacy;
+    }
+
+    /// Phase-two activation may use the already admitted external owner only
+    /// when it carries no new effects. Check every field so newly introduced
+    /// mutation channels cannot accidentally inherit this control authority.
+    pub fn replicationSourcePermit(self: @This()) ?@import("../../api/replication_source_apply.zig").Permit {
+        return switch (self.transaction orelse return null) {
+            .prepare => |command| command.replication_source_permit,
+            .resolve => |command| command.replication_source_permit,
+            .acknowledge_many => |command| if (command.replication_source_ack) |ack| ack.permit else null,
+            else => null,
+        };
+    }
+
+    pub fn externalActivationOwner(self: @This()) ?@import("../transactions.zig").ExternalDecisionOwner {
+        const transaction = self.transaction orelse return null;
+        if (transaction != .prepare or !transaction.prepare.external_activation or transaction.prepare.document_revision_handoff != null) return null;
+        const owner = transaction.prepare.external_decision_owner orelse return null;
+        if (!self.hasNoExternalControlEffects()) return null;
+        return owner;
+    }
+
+    pub fn externalDecisionControlOwner(self: @This()) ?@import("../transactions.zig").ExternalDecisionOwner {
+        const transaction = self.transaction orelse return null;
+        const owner = switch (transaction) {
+            .prepare => return self.externalActivationOwner(),
+            .resolve => |value| value.external_decision_owner,
+            .acknowledge => |value| value.external_decision_owner,
+            .acknowledge_many => |value| value.external_decision_owner,
+            else => null,
+        } orelse return null;
+        if (!self.hasNoExternalControlEffects()) return null;
+        return owner;
+    }
+
+    pub fn validateMergeCutoverReceipt(self: @This()) !bool {
+        const checkpoint = self.merge_checkpoint orelse return false;
+        if (checkpoint.kind != .qualify_cutover) return false;
+        var rest = self;
+        rest.merge_checkpoint = null;
+        rest.merge_replication = null;
+        if (self.transaction != null or !rest.hasNoExternalControlEffects() or
+            checkpoint.page_source != null or checkpoint.page_receiver_namespace != null or
+            checkpoint.page_source_catalogs != null)
+            return error.InvalidBatchRequest;
+        return true;
+    }
+
+    fn hasNoExternalControlEffects(self: @This()) bool {
+        if (self.source_producer != .unlabelled) return false;
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            // The scheme only interprets row effects, all of which this guard
+            // independently rejects. Control-only retries cannot change the
+            // revision mode frozen by the original prepare.
+            if (comptime std.mem.eql(u8, name, "document_version_scheme")) continue;
+            if (comptime std.mem.eql(u8, name, "transaction") or
+                std.mem.eql(u8, name, "timestamp_ns") or std.mem.eql(u8, name, "sync_level")) continue;
+            if (comptime std.mem.eql(u8, name, "source_producer")) continue;
+            const value = @field(self, name);
+            switch (@typeInfo(@TypeOf(value))) {
+                .optional => if (value != null) return false,
+                .pointer => |info| {
+                    if (comptime info.size != .slice) @compileError("activation must classify new batch field: " ++ name);
+                    if (value.len != 0) return false;
+                },
+                .bool => if (value) return false,
+                .int => if (value != 0) return false,
+                else => @compileError("activation must classify new batch field: " ++ name),
+            }
+        }
+        return true;
+    }
+
+    pub fn requireAtomicIntentShape(self: @This()) !void {
+        if (!self.reject_graph_transform_projections or self.restore_staging_scope != null or self.restore_staging_plan_id != null) return error.InvalidBatchRequest;
+        if (self.source_producer != .unlabelled and self.source_producer != .ordinary) return error.InvalidBatchRequest;
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime @hasField(TransactionIntentRequest, name) or std.mem.eql(u8, name, "sync_level") or std.mem.eql(u8, name, "reject_graph_transform_projections")) continue;
+            // The caller owns the synchronous reply sink. It carries no intent
+            // fields and is omitted from both the owner wire and transaction state.
+            if (comptime std.mem.eql(u8, name, "source_producer") or std.mem.eql(u8, name, "seed_report")) continue;
+            const value = @field(self, name);
+            switch (@typeInfo(@TypeOf(value))) {
+                .optional => if (value != null) return error.InvalidBatchRequest,
+                .pointer => |info| {
+                    if (comptime info.size != .slice) @compileError("atomic endpoint must classify batch field: " ++ name);
+                    if (value.len != 0) return error.InvalidBatchRequest;
+                },
+                .bool => if (value) return error.InvalidBatchRequest,
+                .int => if (value != 0) return error.InvalidBatchRequest,
+                else => @compileError("atomic endpoint must classify batch field: " ++ name),
+            }
+        }
+    }
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
+            // Process-local; the wire carries no field for it.
+            if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
             try jw.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "relational_integrity_generation_set") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
                 if (@field(self, reflected_name)) |digest| {
@@ -378,7 +649,7 @@ pub const BatchRequest = struct {
             {
                 // Lifecycle ranges and physical artifacts are opaque bytes,
                 // including when replayed through the native HA envelope.
-                try @import("relational_integrity_json.zig").write(@field(self, reflected_name), jw);
+                try @import("relational/integrity/json.zig").write(@field(self, reflected_name), jw);
             } else if (comptime std.mem.eql(u8, reflected_name, "writes") or std.mem.eql(u8, reflected_name, "deletes")) {
                 // Final transaction effects can contain binary private keys
                 // and values in live HA as well as staged restore. Preserve
@@ -387,7 +658,7 @@ pub const BatchRequest = struct {
                 for (@field(self, reflected_name)) |item| {
                     const key = if (comptime std.mem.eql(u8, reflected_name, "writes")) item.key else item;
                     if (std.mem.startsWith(u8, key, "\x00\x00__metadata__:"))
-                        try @import("relational_integrity_json.zig").write(item, jw)
+                        try @import("relational/integrity/json.zig").write(item, jw)
                     else
                         try jw.write(item);
                 }
@@ -401,7 +672,7 @@ pub const BatchRequest = struct {
 /// Promote a borrowed public view without copying or granting private authority.
 /// The caller retains every buffer through the synchronous mutation call.
 pub fn fromPublicMutation(req: @import("mutation_values.zig").PublicBatchRequest) BatchRequest {
-    return .{ .writes = req.writes, .deletes = req.deletes, .transforms = req.transforms, .graph_writes = req.graph_writes, .graph_deletes = req.graph_deletes, .sync_level = req.sync_level };
+    return .{ .writes = req.writes, .deletes = req.deletes, .transforms = req.transforms, .graph_writes = req.graph_writes, .graph_deletes = req.graph_deletes, .sync_level = req.sync_level, .commit_requires = req.commit_requires };
 }
 
 pub fn validateMergeArtifacts(req: BatchRequest) !void {
@@ -635,16 +906,23 @@ pub const EnrichmentConfig = struct {
     content_type: []const u8 = "",
     producer_json: []const u8 = "",
     neighbor_context: ?EnrichmentNeighborContextConfig = null,
+    /// Canonical context-source declaration (see
+    /// `enrichment/context_sources.zig`); public `context_sources`/`refresh`
+    /// objects are canonicalized into this form at the API edge.
+    context_sources_json: []const u8 = "",
     execution: ?EnrichmentExecutionConfig = null,
+    /// Canonical artifact seed field mapping (`artifact_seeds.Mapping`); the
+    /// public `seed` object is canonicalized into this form at the API edge.
+    seed_json: []const u8 = "",
 
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json" }) |field| @field(out, field) = "";
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| @field(out, field) = "";
         out.source = null;
         out.prior_context = null;
         out.neighbor_context = null;
         errdefer out.deinit(alloc);
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json" }) |field| {
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| {
             const value = @field(cfg, field);
             if (value.len > 0) @field(out, field) = try alloc.dupe(u8, value);
         }
@@ -665,6 +943,8 @@ pub const EnrichmentConfig = struct {
         if (self.chunker_json.len > 0) alloc.free(self.chunker_json);
         if (self.content_type.len > 0) alloc.free(self.content_type);
         if (self.producer_json.len > 0) alloc.free(self.producer_json);
+        if (self.context_sources_json.len > 0) alloc.free(self.context_sources_json);
+        if (self.seed_json.len > 0) alloc.free(self.seed_json);
         if (self.neighbor_context) |*context| context.deinit(alloc);
         self.* = undefined;
     }
@@ -710,6 +990,9 @@ pub const EnrichmentNeighborContextConfig = struct {
 };
 
 pub const EnrichmentExecutionConfig = struct {
+    max_encoded_bytes_per_attachment: ?u64 = null,
+    max_ocr_recovery_regions: ?u8 = null,
+    max_output_tokens_per_item: ?u32 = null,
     batch_items: ?u32 = null,
     batch_bytes: ?u64 = null,
     max_document_pages: ?u32 = null,
@@ -744,6 +1027,7 @@ pub fn enrichmentConfigHash(cfg: EnrichmentConfig) u64 {
         hashLengthPrefixedBytes(&hasher, @tagName(context.direction));
         hashU32(&hasher, context.limit);
     }
+    if (cfg.context_sources_json.len != 0) hashLengthPrefixedBytes(&hasher, cfg.context_sources_json);
     return hasher.final();
 }
 
@@ -911,6 +1195,44 @@ pub const DocumentArtifactChildRangePlacementUpdate = struct {
     split_eligible: ?bool = null,
 };
 
+/// Durable intent read alongside the currently published artifact. Worker
+/// progress is scoped to the owning shard and is sampled independently.
+pub const DocumentArtifactReprocessAcceptance = struct {
+    handled: bool,
+    accepted_sequence: ?u64 = null,
+};
+
+pub const DocumentArtifactReprocessStatus = struct {
+    pub const AdmissionBlock = enum { document_workset, backlog_ticket_limit, backlog_byte_limit };
+
+    pub const Backlog = struct {
+        active_tickets: u32 = 0,
+        sleeping_tickets: u32 = 0,
+        oldest_unresolved_sequence: ?u64 = null,
+        admission_blocked_by: ?AdmissionBlock = null,
+    };
+
+    pub const Worker = struct {
+        scanned_sequence: u64,
+        applied_sequence: u64,
+        target_sequence: u64,
+        retry_queue_full: bool,
+        backlog: ?Backlog = null,
+        retrying: bool,
+        next_retry_at_ms: ?u64 = null,
+        failed: bool,
+        last_error_code: ?RuntimeErrorName = null,
+        last_progress_at_ms: ?u64 = null,
+        background_running: bool,
+    };
+
+    requested_generation: u64,
+    accepted_sequence: ?u64 = null,
+    status: enum { pending, published, superseded, unverified },
+    worker: ?Worker = null,
+    last_retry: ?@import("artifact_reprocess_intent.zig").RetryObservation = null,
+};
+
 pub const DocumentArtifactManifest = struct {
     document_id: []u8,
     artifact_name: []u8,
@@ -941,6 +1263,8 @@ pub const DocumentArtifactManifest = struct {
     merge_operation_count: usize = 0,
     last_error_code: ?[]u8 = null,
     last_error_message: ?[]u8 = null,
+
+    reprocess: ?DocumentArtifactReprocessStatus = null,
 
     pub fn deinit(self: *DocumentArtifactManifest, alloc: Allocator) void {
         alloc.free(self.document_id);
@@ -977,6 +1301,8 @@ pub const DocumentArtifactManifestList = struct {
 };
 
 pub const TextBoolQuery = struct {
+    /// Retains query-string semantics through worker transport.
+    query_string: ?struct { text: []const u8, boost: f32 } = null,
     must: []const TextQuery = &.{},
     should: []const TextQuery = &.{},
     must_not: []const TextQuery = &.{},
@@ -1204,6 +1530,7 @@ pub const TextQuery = union(enum) {
                 if (shape.polygons.len > 0) alloc.free(shape.polygons);
             },
             .bool_query => |bool_query| {
+                if (bool_query.query_string) |source| alloc.free(source.text);
                 for (bool_query.must) |*query| {
                     var owned = query.*;
                     owned.deinit(alloc);
@@ -1359,7 +1686,28 @@ pub const Query = union(enum) {
     graph: graph_query_mod.GraphQuery,
 };
 
+/// A scoped integrity proof may authorize full-primary observations directly
+/// or inside a bounded integrity-job batch. Transport still requires explicit
+/// service authentication; native row reads verify the signed owner/purpose.
+pub fn supportsIntegrityReadProof(include_primary_digest: bool, jobs_json: []const u8) bool {
+    return include_primary_digest or jobs_json.len != 0;
+}
+
+/// Rendering of reserved artifact fields on reads. `seed` emits exactly the
+/// `_artifacts`/`_chunks` write shapes (`artifact_seed_view.zig`).
+pub const ArtifactView = enum {
+    descriptive,
+    seed,
+
+    pub fn parse(text: []const u8) ?ArtifactView {
+        return std.meta.stringToEnum(ArtifactView, text);
+    }
+};
+
 pub const LookupOptions = struct {
+    /// Borrowed trusted preparation authority. Routing binds it to the exact
+    /// captured native descriptor; it is never serialized on lookup wires.
+    relation_owner_minter: ?@import("../../common/relation_owner_authority.zig").Minter = null,
     /// Private compiler-certified nullness projection; authorization uses original rows.
     cypher_presence_fields: []const []const u8 = &.{},
     cypher_projection_json: []const u8 = "",
@@ -1374,17 +1722,18 @@ pub const LookupOptions = struct {
     /// Local output allocation policy; never parsed from public requests.
     /// Raw copies and flat native projections already allocate exact bodies.
     output_exact: bool = false,
+    /// Preserve stored number tokens when projecting a typed SQL value.
+    preserve_json_numbers: bool = false,
     row_policy_principal_proof: []const u8 = "",
     row_policy_database: []const u8 = "",
     /// Private metadata-coordinator probe. Public HTTP lookup parsing must
     /// never populate this field; it exposes no row data.
-    row_policy_receipt: ?struct {
-        generation: u64,
-        phase: @import("../../system_catalog/policies.zig").Publication.Phase,
-    } = null,
+    row_policy_receipt: ?RowPolicyReceipt = null,
     /// Private optimistic observation: captures version and SHA256 of the
     /// exact primary bytes from one snapshot, regardless of JSON projection.
     include_primary_digest: bool = false,
+    /// Internal typed observation only; the outer owner job carries provenance in its bounded body.
+    include_json_null_fields: bool = false,
     restore_staging_scope: ?[32]u8 = null,
     restore_staging_plan_id: ?[16]u8 = null,
     /// Authenticated group-local control read; never accepted by public lookup parsing.
@@ -1395,6 +1744,8 @@ pub const LookupOptions = struct {
     relational_index_status_json: []const u8 = "",
     /// Authenticated private grouped-source control read.
     group_source_query_json: []const u8 = "",
+    /// Authenticated native lock observation, never accepted by public lookup.
+    sql_lock_query_json: []const u8 = "",
     relational_topology_json: []const u8 = "",
     /// Local FK source-control capability. Never parsed from HTTP or encoded
     /// on the lookup wire; only the authenticated owner receiver sets it.
@@ -1402,12 +1753,21 @@ pub const LookupOptions = struct {
     /// Set only by the local read wrapper after its strict Raft read-index
     /// barrier, before entering structural read admission. Not on any wire.
     fk_generation_source_read_index_certified: bool = false,
+    /// Process-local proof of a completed strict lock-control read index.
+    sql_lock_read_index_certified: bool = false,
     /// The published handoff receipt's read-index was completed by the local
     /// read wrapper before it entered structural admission. This proof is
     /// never parsed or serialized on either HTTP or storage-kernel wires.
     generation_handoff_install_read_index_certified: bool = false,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    /// How selected `_artifacts`/`_chunks` render: descriptive metadata, or
+    /// the seed write shapes (vectors included) that round-trip as a write.
+    artifact_view: ArtifactView = .descriptive,
+    /// Private seed planning request (`artifact_seed_plan.zig`): the owner
+    /// plans the batch subset and answers with per-seed outcomes instead of a
+    /// document. Public lookup parsers never populate it.
+    seed_plan_json: []const u8 = "",
     /// Internal, absolute monotonic deadline used by routed lookups. It is not
     /// part of the public lookup projection contract and is never serialized.
     execution_deadline_ns: ?u64 = null,
@@ -1415,6 +1775,13 @@ pub const LookupOptions = struct {
     /// Borrowed request cancellation source. Callers must keep it alive for
     /// the synchronous lookup call.
     cancellation: ?CancellationToken = null,
+
+    // Native layout fingerprints include field type names. Give this payload
+    // a stable nominal identity across independently compiled owner archives.
+    pub const RowPolicyReceipt = struct {
+        generation: u64,
+        phase: @import("../../system_catalog/policies.zig").Publication.Phase,
+    };
 
     pub fn executionNowNs(self: LookupOptions) u64 {
         const borrow = self.execution_io orelse return @import("antfly_platform").time.monotonicNs();
@@ -1427,9 +1794,12 @@ pub const LookupResult = struct {
     json: []u8,
     version: ?u64 = null,
     expected_content_digest: ?[32]u8 = null,
+    json_null_fields: []const []const u8 = &.{},
 
     pub fn deinit(self: *LookupResult, alloc: Allocator) void {
         alloc.free(self.json);
+        for (self.json_null_fields) |name| alloc.free(name);
+        if (self.json_null_fields.len != 0) alloc.free(self.json_null_fields);
         self.* = undefined;
     }
 };
@@ -1477,6 +1847,7 @@ pub const ColumnarScanStats = struct {
 /// Borrowed typed request for native callers. Encoded only at an archive or
 /// network boundary; fields and JSON operands must outlive the synchronous scan.
 pub const RelationalRowQuery = struct {
+    pub const ExpressionEquality = @import("../relational_index.zig").ExpressionEqualityHint;
     pub const Bound = struct { values: []const std.json.Value, inclusive: bool = true };
     pub const Condition = struct {
         column: []const u8,
@@ -1484,6 +1855,23 @@ pub const RelationalRowQuery = struct {
         value: ?std.json.Value = null,
         collation: ?[]const u8 = null,
     };
+    /// Exact, unranked SQL predicate. Every owner must understand this field;
+    /// retained-read admission requires an explicit predicate digest from
+    /// every owner before rows. No LIMIT/top-K bound is part of membership.
+    pub const TextFilter = struct {
+        query: []const u8,
+        index: ?[]const u8 = null,
+        config_hash: ?u64 = null,
+        memory_bytes: usize = 32 * 1024 * 1024,
+    };
+    text_filter: ?TextFilter = null,
+    /// Private mutation preparation: exposed RETURNING postimages must pass
+    /// the same owner-side SELECT policy and mandatory filter as a read.
+    /// Ordinary write normalization deliberately does not require visibility.
+    require_normalized_visibility: bool = false,
+    /// Internal normalization context captured by the SQL transaction owner.
+    /// Never replaces read authority, schema fences or the authenticated policy.
+    normalization_transaction_micros: ?i64 = null,
     /// Retained typed readers bound bytes as well as rows. Transported with
     /// the query so every owner uses the same requested page envelope.
     /// Private compiler-certified nullness projection; authorization uses original rows.
@@ -1501,10 +1889,20 @@ pub const RelationalRowQuery = struct {
     lower: ?Bound = null,
     upper: ?Bound = null,
     conditions: []const Condition = &.{},
+    /// Internal access hints, not filters. The caller must retain the logical
+    /// predicate, including when no READY matching index exists. Ignoring a
+    /// hint always leaves a correct primary scan with that residual predicate.
+    expression_equalities: []const ExpressionEquality = &.{},
     schema_version: ?u32 = null,
 };
 
+pub const sql_view_index_requirements = @import("../../common/sql_view_index_requirement.zig");
+
 pub const ScanOptions = struct {
+    /// Trusted owner input for a definition-bound SQL document view.
+    required_sql_indexes: []const @import("../../common/sql_view_index_requirement.zig").Requirement = &.{},
+    /// Trusted local authority capsule; transport serializers never emit it.
+    relation_owner_minter: ?@import("../../common/relation_owner_authority.zig").Minter = null,
     /// Private compiler-certified nullness projection; authorization uses original rows.
     cypher_presence_fields: []const []const u8 = &.{},
     cypher_projection_json: []const u8 = "",
@@ -1541,6 +1939,7 @@ pub const ScanOptions = struct {
     limit: u32 = 0,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    artifact_view: ArtifactView = .descriptive,
     filter_query_json: []const u8 = "",
     /// Internal Cypher visitation only. Reserved document identities consume
     /// progress but must not be decoded by a user row filter. Never serialized.
@@ -1651,7 +2050,10 @@ pub const DocumentArtifactReprocessShardResume = struct {
     limit: u32 = 0,
 };
 
+pub const ArtifactReprocessSelection = enum { all, incomplete };
+
 pub const DocumentArtifactTableReprocessRequest = struct {
+    selection: ArtifactReprocessSelection = .all,
     from_key: []const u8 = "",
     to_key: []const u8 = "",
     limit: u32 = 100,
@@ -1665,7 +2067,7 @@ pub const DocumentArtifactTableReprocessRequest = struct {
         // Preserve the legacy initial-request envelope. Only actual resumes
         // add the marker; an empty cursor remains distinct from an open bound.
         inline for (comptime std.meta.fieldNames(@This())) |name| {
-            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else true;
+            const emit = if (comptime std.mem.eql(u8, name, "resume_from_key")) self.resume_from_key else if (comptime std.mem.eql(u8, name, "selection")) self.selection != .all else true;
             if (emit) {
                 try writer.objectField(name);
                 try writer.write(@field(self, name));
@@ -1737,34 +2139,84 @@ pub const GraphPath = paths_mod.Path;
 pub const TransactionWrite = BatchWrite;
 
 pub const TransactionVersionPredicate = struct {
+    /// Private SQL command provenance; public batch parsers never populate it.
+    row_policy_requirement: @import("../../usermgr/row_policy_authority.zig").MutationRequirement = .native,
     key: []const u8,
     expected_version: u64,
     /// Internal observation guard. TTL timestamps need not change on updates.
     /// SHA-256 binds the exact primary row read before planning FK actions.
     expected_content_digest: ?[32]u8 = null,
+    /// Exact primary mutation identity for a historical row's write witness.
+    expected_mutation_revision: ?u64 = null,
     /// A server-authored INSERT identity constraint, rather than an observed read.
     unique_absence: bool = false,
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            const omit = (comptime std.mem.eql(u8, field, "expected_mutation_revision")) and self.expected_mutation_revision == null;
+            if (!omit) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
 };
 
 /// Server-compiled integrity effects. The logical routing key is separate from
 /// the protected physical key: routing a metadata prefix would concentrate all
 /// claims on the first shard. Public mutation parsers must never populate this
 /// envelope directly. Participants validate its namespace before admission.
-pub const TransactionIntegrityOperation = @import("relational_integrity_contract.zig").Operation;
+pub const TransactionIntegrityOperation = @import("relational/integrity/contract.zig").Operation;
 
 pub const TransactionIntentRequest = struct {
+    dag_source_provisional: bool = false,
+    dag_domains: []const DagDomainPrepare = &.{},
+    replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
+    document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
+    publication_capture: ?@import("../../system_catalog/logical_replication_capture.zig").Demand = null,
+    graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
+    /// Leader-materialized time for deterministic new-vote admission.
+    timestamp_ns: u64 = 0,
+    external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
+    external_activation: bool = false,
+    external_vote_admitted_at_ns: u64 = 0,
+    /// Trusted private origin. Missing labels on older requests stay absent.
+    completion_ordinary_producer: bool = false,
+    completion_legacy_producer: bool = false,
+    completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+    /// Trusted digest computed from canonical private PREPARE before native
+    /// materialization. A frozen v2 plan rejects omission or substitution.
+    completion_input_digest: ?[32]u8 = null,
+    /// Whole-source ownership only; root-local checkpoint admission stays separate.
+    completion_source_purpose: ?[32]u8 = null,
+    completion_source_scope: ?@import("../source_scope.zig").Reference = null,
+    completion_source_checkpoint: ?@import("../source_checkpoint.zig").Command = null,
+    /// Trusted source transaction metadata; public mutation JSON never sets it.
+    source_admission: ?@import("../source_admission.zig").Command = null,
+    commit_requires: ?CommitRequires = null,
+    prepared_enrichments_json: ?[]const u8 = null,
     document_version_scheme: DocumentVersionScheme = .admit_current,
     row_policy_principal_proof: []const u8 = "",
     row_policy_database: []const u8 = "",
     row_policy_admitted_at_seconds: i64 = 0,
+    /// Private statement-produced effects and independently signed native
+    /// preparation grant. Public mutation JSON cannot populate these fields.
+    trigger_receipts: []const @import("../../sql/trigger_handoff.zig").Receipt = &.{},
+    trigger_preparation_proof: []const u8 = "",
+    trigger_preparation_group_id: u64 = 0,
+    trigger_preparation_command_digest: ?[32]u8 = null,
+    trigger_preparation_admitted_at_seconds: i64 = 0,
+
     normalized_graph_rows: bool = false,
     range_guards: []const @import("../range_protection.zig").Proof = &.{},
     schema_version: ?u32 = null,
-    relational_index_maintenance: ?@import("relational_index_maintenance_contract.zig").Command = null,
+    relational_index_maintenance: ?@import("relational/indexes/maintenance_contract.zig").Command = null,
     restore_staging_scope: ?[32]u8 = null,
     restore_staging_plan_id: ?[16]u8 = null,
-    relational_activation: ?@import("relational_integrity_activation_contract.zig").Command = null,
-    relational_retirement: ?@import("relational_integrity_retirement_contract.zig").Command = null,
+    relational_activation: ?@import("relational/integrity/activation_contract.zig").Command = null,
+    relational_retirement: ?@import("relational/integrity/retirement_contract.zig").Command = null,
     relational_schema_version: ?u32 = null,
     relational_integrity_generation_set: ?[32]u8 = null,
     relational_repair: bool = false,
@@ -1775,7 +2227,111 @@ pub const TransactionIntentRequest = struct {
     graph_deletes: []const GraphEdgeDelete = &.{},
     predicates: []const TransactionVersionPredicate = &.{},
     integrity: []const TransactionIntegrityOperation = &.{},
-    integrity_commands: []const @import("relational_integrity_contract.zig").Command = &.{},
+    integrity_commands: []const @import("relational/integrity/contract.zig").Command = &.{},
+
+    /// Borrow the complete prepared contract without allocating or reparsing.
+    /// Every added intent field must have a transport mapping at compile time.
+    /// A stateless, single-owner commit has no transaction decision controls.
+    /// Keep the complete checked intent contract and fail compilation when a
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (!(comptime std.mem.eql(u8, name, "replication_source_permit")) or self.replication_source_permit != null) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
+            }
+        }
+        try writer.endObject();
+    }
+
+    /// new field lacks a mapping, exactly as the prepare transport does.
+    pub fn asAtomicBatch(self: @This()) !BatchRequest {
+        if (self.replication_source_permit != null or self.document_revision_handoff != null or self.external_decision_owner != null or self.external_activation or self.external_vote_admitted_at_ns != 0 or self.publication_capture != null or self.completion_owner != null or self.completion_ordinary_producer or self.completion_legacy_producer or self.completion_source_purpose != null or self.completion_source_scope != null or self.completion_source_checkpoint != null or self.source_admission != null or self.completion_input_digest != null) return error.InvalidTxnRequest;
+        var batch: BatchRequest = .{};
+        @setEvalBranchQuota(2000);
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (!@hasField(BatchRequest, name)) @compileError("atomic intent field requires batch transport: " ++ name);
+            @field(batch, name) = @field(self, name);
+        }
+        batch.reject_graph_transform_projections = true;
+        return batch;
+    }
+
+    pub fn fromAtomicBatch(batch: BatchRequest) !@This() {
+        try batch.requireAtomicIntentShape();
+        var request: @This() = .{};
+        @setEvalBranchQuota(2000);
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (!@hasField(BatchRequest, name)) @compileError("atomic intent field requires batch transport: " ++ name);
+            @field(request, name) = @field(batch, name);
+        }
+        return request;
+    }
+
+    pub fn asBatch(self: @This(), txn_id: TxnId, topology_epoch: u64) BatchRequest {
+        var batch: BatchRequest = .{ .transaction = .{ .prepare = .{ .dag_domains = self.dag_domains, .dag_source_provisional = self.dag_source_provisional, .replication_source_permit = self.replication_source_permit, .txn_id = txn_id, .topology_epoch = topology_epoch, .external_decision_owner = self.external_decision_owner, .external_activation = self.external_activation, .external_vote_admitted_at_ns = self.external_vote_admitted_at_ns, .document_revision_handoff = self.document_revision_handoff, .publication_capture = self.publication_capture, .completion_owner = self.completion_owner, .ordinary_producer = self.completion_ordinary_producer, .legacy_producer = self.completion_legacy_producer, .source_purpose = self.completion_source_purpose, .source_scope = self.completion_source_scope, .source_checkpoint = self.completion_source_checkpoint } } };
+        @setEvalBranchQuota(2000);
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (!@hasField(BatchRequest, name)) @compileError("transaction intent field requires batch transport: " ++ name);
+            @field(batch, name) = @field(self, name);
+        }
+        return batch;
+    }
+
+    pub fn fromBatch(batch: BatchRequest) !@This() {
+        const transaction = batch.transaction orelse return error.InvalidBatchRequest;
+        if (transaction != .prepare) return error.InvalidBatchRequest;
+        var request: @This() = .{ .dag_domains = transaction.prepare.dag_domains, .dag_source_provisional = transaction.prepare.dag_source_provisional, .replication_source_permit = transaction.prepare.replication_source_permit, .external_decision_owner = transaction.prepare.external_decision_owner, .external_activation = transaction.prepare.external_activation, .external_vote_admitted_at_ns = transaction.prepare.external_vote_admitted_at_ns, .document_revision_handoff = transaction.prepare.document_revision_handoff, .publication_capture = transaction.prepare.publication_capture, .completion_owner = transaction.prepare.completion_owner, .completion_ordinary_producer = transaction.prepare.ordinary_producer, .completion_legacy_producer = transaction.prepare.legacy_producer, .completion_source_purpose = transaction.prepare.source_purpose, .completion_source_scope = transaction.prepare.source_scope, .completion_source_checkpoint = transaction.prepare.source_checkpoint };
+        @setEvalBranchQuota(2000);
+        inline for (@typeInfo(@This()).@"struct".field_names) |name| {
+            if (comptime std.mem.eql(u8, name, "dag_domains") or std.mem.eql(u8, name, "dag_source_provisional") or std.mem.eql(u8, name, "replication_source_permit") or std.mem.eql(u8, name, "external_decision_owner") or std.mem.eql(u8, name, "external_activation") or std.mem.eql(u8, name, "external_vote_admitted_at_ns") or std.mem.eql(u8, name, "document_revision_handoff") or std.mem.eql(u8, name, "publication_capture") or std.mem.eql(u8, name, "completion_owner") or std.mem.eql(u8, name, "completion_ordinary_producer") or std.mem.eql(u8, name, "completion_legacy_producer") or std.mem.eql(u8, name, "completion_source_purpose") or std.mem.eql(u8, name, "completion_source_scope") or std.mem.eql(u8, name, "completion_source_checkpoint") or std.mem.eql(u8, name, "source_admission") or std.mem.eql(u8, name, "completion_input_digest")) continue;
+            if (!@hasField(BatchRequest, name)) @compileError("transaction intent field requires batch transport: " ++ name);
+            @field(request, name) = @field(batch, name);
+        }
+        return request;
+    }
+
+    pub fn sourcePurpose(self: @This()) !?[32]u8 {
+        if ((self.completion_ordinary_producer and self.completion_legacy_producer) or ((self.completion_ordinary_producer or self.completion_legacy_producer) and (self.completion_source_purpose != null or self.completion_source_scope != null or self.completion_source_checkpoint != null or self.source_admission != null))) return error.SourceTransactionIdentityConflict;
+        if (self.completion_source_scope) |scope| {
+            try scope.validate();
+            if (self.completion_source_purpose == null or self.completion_owner == null or self.source_admission != null) return error.InvalidSourceAdmission;
+            if (self.completion_source_checkpoint) |checkpoint| {
+                if (checkpoint.receipt_window == 0 or !std.mem.eql(u8, &scope.binding, &checkpoint.binding) or scope.sequence != checkpoint.sequence) return error.SourceTransactionIdentityConflict;
+            }
+        }
+        if (self.completion_source_checkpoint) |checkpoint| {
+            try checkpoint.validate();
+            const purpose = self.completion_source_purpose orelse return error.InvalidSourceAdmission;
+            if (!std.mem.eql(u8, &checkpoint.purpose, &purpose)) return error.SourceTransactionIdentityConflict;
+        }
+        if (self.completion_source_purpose) |purpose| {
+            if (self.source_admission != null or self.completion_owner == null or std.mem.allEqual(u8, &purpose, 0)) return error.InvalidSourceAdmission;
+            return purpose;
+        }
+        return if (self.source_admission) |command| command.fingerprint() else null;
+    }
+
+    /// Compile the complete authenticated intent before freezing its input
+    /// digest. A source command requires its global checkpoint participant;
+    /// dropping it into a root-local PREPARE would lose acknowledgement safety.
+    pub fn completionBatch(self: @This(), txn_id: TxnId, begin_timestamp: u64, topology_epoch: u64) !BatchRequest {
+        if (self.source_admission != null) return error.UnsupportedOperation;
+        _ = try self.sourcePurpose();
+        if (self.completion_input_digest != null) return error.InvalidBatchRequest;
+        if (self.restore_staging_scope != null or self.restore_staging_plan_id != null or self.external_decision_owner != null or self.external_activation) return error.UnsupportedOperation;
+        const owner = self.completion_owner orelse return error.InvalidBatchRequest;
+        try owner.validate();
+        if (begin_timestamp == 0 or topology_epoch != owner.topology_epoch) return error.TopologyChanged;
+        var request = self.asBatch(txn_id, topology_epoch);
+        request.timestamp_ns = begin_timestamp;
+        request.sync_level = .write;
+        request.document_version_scheme = .revision_v1;
+        return request;
+    }
 };
 
 pub const SplitState = struct {
@@ -1834,10 +2390,7 @@ pub const ExecutionContext = struct {
 /// API transport metadata retained alongside the canonical graph execution
 /// plan. Compatibility is deliberately represented only at this wire boundary;
 /// graph executors continue to consume `NamedGraphQuery` exclusively.
-pub const GraphQueryWireDialect = enum { canonical, legacy };
-
 pub const GraphQueryTransport = struct {
-    dialect: GraphQueryWireDialect,
     /// Owned, normalized JSON object containing only the admitted named graph
     /// operations. It is safe to embed directly after a JSON field name.
     operations_json: []const u8,
@@ -1930,14 +2483,47 @@ pub const GraphQueryDiagnosticSink = struct {
     record_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) void,
 };
 
+pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
+pub const QueryInferenceBinding = struct {
+    connections: *const @import("../../common/config.zig").Config.ConnectionsConfig,
+    principal: ?[]const u8 = null,
+    metadata_json: []const u8 = "",
+};
+
+/// A failed dispatch can already own retained cuts on a subset of shards.
+pub const QueryReadiness = struct {
+    captured: bool = false,
+
+    pub fn canRetry(self: QueryReadiness, timeout_ns: u64) bool {
+        return timeout_ns != 0 and !self.captured;
+    }
+};
+
 pub const SearchRequest = struct {
+    pub fn usesInferenceBinding(self: @This()) bool {
+        if (self.evaluation_limit > 0) return true;
+        const reranker = self.reranker orelse return false;
+        return std.mem.startsWith(u8, reranker.model, "connections/");
+    }
+
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
 
+    pub fn relationAggregationsNeedWindow(self: @This()) bool {
+        return self.relation_aggregation_sources.candidates or self.relation_aggregation_sources.fused;
+    }
+
+    pub fn relationAggregationsNeedLists(self: @This()) bool {
+        return self.relation_aggregation_sources.retrievers;
+    }
+
     /// Private authoritative metadata assertion. Zero means no active masking;
     /// a nonzero value must match the installed policy before reading data.
+    index_alias_fences: []const IndexAliasFence = &.{},
     privacy_policy_version: ?[64]u8 = null,
+    // Borrowed from the trusted query coordinator. Never serialized.
+    inference_binding: ?QueryInferenceBinding = null,
     /// Trusted graph admission workspace; never part of the public wire DSL.
     graph_work_budget: ?*@import("../../graph/work_budget.zig").WorkBudget = null,
     /// Trusted request-local preparation, never decoded from public input.
@@ -1946,6 +2532,8 @@ pub const SearchRequest = struct {
     /// Retained after native filters are consumed; never encoded on the wire.
     value_search_candidate_keys: []const []const u8 = &.{},
     value_search_work: ?*@import("../../search/value_query.zig").Work = null,
+    /// Selected under the read lease. Never trust a caller-supplied plan.
+    primary_value_scan: bool = false,
     value_search_scope: ?@import("../../search/value_membership.zig").Scope = null,
     native_text_tie_rank: ?@import("../../search/scorer.zig").TieRank = null,
     text_navigation_plan: ?*const @import("../../search/search.zig").TextNavigationPlan = null,
@@ -1960,6 +2548,8 @@ pub const SearchRequest = struct {
     /// Allocation policy captured before synchronization obscures the owner.
     /// Exact bodies use reclaimable encoding scratch; never serialized.
     document_output_exact: bool = false,
+    /// Embedded SQL reads projected JSONB at its stored precision and scale.
+    preserve_json_numbers: bool = false,
     /// Immutable local projection borrowed until synchronous search completion.
     /// Never serialized or populated by a public request.
     document_projection_plan: ?@import("document_query.zig").BorrowedSpanProjection = null,
@@ -1984,6 +2574,8 @@ pub const SearchRequest = struct {
     response_table_name: ?[]const u8 = null,
     /// Trusted coordinator response annotation. Never accepted from public JSON.
     response_live_read: bool = false,
+    /// A peer with the v0.3.0 strict query decoder requires the original reply shape.
+    omit_resolved_indexes: bool = false,
     /// Borrowed physical name of the queried table, set by the API read
     /// source together with `graph_index_complete_snapshot`. Graph executors
     /// canonicalize a `target_table` tag naming this table to the local
@@ -2021,6 +2613,14 @@ pub const SearchRequest = struct {
         through: ?struct { table_id: u64, object_generation: u64, wal_lsn: u64 } = null,
     } = null,
     aggregations_json: []const u8 = "",
+    /// Aggregations a caller will compute over this result's hits. When each
+    /// field they read is a typed doc-value column, hits carry those values
+    /// as their stored body instead of the stored document
+    /// (`aggregation_doc_values.zig`); otherwise stored documents load as usual.
+    doc_value_aggregations_json: []const u8 = "",
+    /// Set by the local storage owner after selecting a column-backed
+    /// aggregation plan. Derived membership may then rely on live identity.
+    aggregation_doc_value_scan: bool = false,
     count_only: bool = false,
     profile: bool = false,
     full_text: ?TextQuery = null,
@@ -2032,6 +2632,14 @@ pub const SearchRequest = struct {
     exclusion_text: ?TextQuery = null,
     filter_query_json: []const u8 = "",
     exclusion_query_json: []const u8 = "",
+    /// Parse-once views of the two filter strings (`query/predicate.zig`),
+    /// set by admission and shard decode and borrowed like the strings.
+    /// Each serves only the exact string it was parsed from.
+    parsed_filter: ?*const filter_predicate.Parsed = null,
+    parsed_exclusion: ?*const filter_predicate.Parsed = null,
+    /// The request's other filters (per-list, bindings, graph node filters),
+    /// parsed once and found by content.
+    parsed_filters: ?*const filter_predicate.ParsedSet = null,
     /// Trusted request-local row authorization predicate. Public request
     /// parsing never populates this field. The HTTP authorization boundary
     /// records it separately from retrieval filters so canonical graph MATCH
@@ -2047,6 +2655,11 @@ pub const SearchRequest = struct {
     dense_queries: []const NamedDenseQuery = &.{},
     sparse_queries: []const NamedSparseQuery = &.{},
     graph_queries: []const NamedGraphQuery = &.{},
+    /// Ranked traversals fused with the other retrieval lists, and their
+    /// `_graph_retrievers` wire form, forwarded verbatim to shards.
+    graph_retrievers: []const NamedGraphRetriever = &.{},
+    graph_retrievers_json: []const u8 = "",
+    list_filters: []const ListFilter = &.{},
     graph_metric_queries: []const NamedGraphMetricQuery = &.{},
     graph_metric_rerank: ?GraphMetricRerank = null,
     /// Trusted operator-owned graph admission ceilings. Public request parsing
@@ -2062,8 +2675,21 @@ pub const SearchRequest = struct {
     merge_config: ?MergeConfig = null,
     reranker: ?reranking_mod.Config = null,
     reranker_query_text: []const u8 = "",
+    /// Order of the coordinator rerank stages, from the request's `rerank`
+    /// list. Matters only when both a `reranker` and an `evaluate` stage run.
+    rerank_order: RerankOrder = .{},
+    /// Internal: a shard returns its fused union with per-list scores so the
+    /// coordinator can fuse every shard's lists once (`_fusion_union`).
+    fusion_union: bool = false,
+    /// Coordinator only, never on the shard wire: aggregations over a named
+    /// relation (`aggregations.<name>.from`), as the `_relation_aggregations`
+    /// object `{name: {"from": <result set>, "aggregation": {...}}}`.
+    relation_aggregations_json: []const u8 = "",
+    relation_aggregation_sources: RelationAggregationSources = .{},
+    /// Coordinator only: every relation beyond the page an aggregation `from`
+    /// or a graph `result_ref` reads, by result set name.
+    captured_relations: []const []const u8 = &.{},
     pruner: ?fusion_mod.Pruner = null,
-    expand_strategy: ?graph_query_mod.ExpandStrategy = null,
     return_mode: ReturnMode = .parent,
     max_chunks_per_parent: u32 = 0,
     hierarchy_include_source: bool = false,
@@ -2080,6 +2706,8 @@ pub const SearchRequest = struct {
     /// Private coordinator proof: source predicates were evaluated on the
     /// same retained table cut before fanout to independent member owners.
     hierarchy_parent_admitted: bool = false,
+    /// Process-local continuation within a SQL cursor's still-held QueryReadLease.
+    hierarchy_lease_continuation: bool = false,
     defer_hierarchy_child_hydration: bool = false,
     hierarchy_source_fields: []const []const u8 = &.{},
     hierarchy_source_include_all_fields: bool = true,
@@ -2124,6 +2752,8 @@ pub const SearchRequest = struct {
     graph_query_diagnostic_sink: ?GraphQueryDiagnosticSink = null,
     identity_read_generation: ?u64 = null,
     execution_deadline_ns: ?u64 = null,
+    /// Local coordinator clock, used to include query planning in response timing.
+    public_query_started_ns: ?u64 = null,
     /// Borrowed listener lifecycle signal. It is request-local and must never
     /// be retained by asynchronous work after query execution returns.
     cancellation: ?CancellationToken = null,
@@ -2160,6 +2790,7 @@ const hierarchy_children_validated_fields = [_][]const u8{
 };
 
 const hierarchy_children_supported_internal_fields = [_][]const u8{
+    "index_alias_fences",
     "privacy_policy_version",
     "graph_work_budget",
     // Conditional delivery runs after child authorization and retrieval.
@@ -2168,14 +2799,17 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "field_projection_transport",
     "value_search_candidate_keys",
     "value_search_work",
+    "primary_value_scan",
     "value_search_scope",
     "document_authority_mode",
     "document_authority_group",
     "document_output_allocator",
     "document_output_exact",
+    "preserve_json_numbers",
     "document_projection_plan",
     "response_table_name",
     "response_live_read",
+    "omit_resolved_indexes",
     "prepared_read_table_id",
     "native_query_cut",
     // The public retained capability accompanies the authenticated physical cut.
@@ -2183,8 +2817,12 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "document_lookup_groups",
     "filter_query_json",
     "exclusion_query_json",
+    "parsed_filter",
+    "parsed_exclusion",
+    "parsed_filters",
     "authorization_filter_query_json",
     "hierarchy_parent_admitted",
+    "hierarchy_lease_continuation",
     "defer_hierarchy_child_hydration",
     "defer_stored_projection",
     "filter_doc_ids",
@@ -2195,6 +2833,7 @@ const hierarchy_children_supported_internal_fields = [_][]const u8{
     "resolved_doc_filter_wire_context",
     "identity_read_generation",
     "execution_deadline_ns",
+    "public_query_started_ns",
     "cancellation",
     "graph_query_diagnostic_sink",
     "graph_execution_limits",
@@ -2215,6 +2854,8 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "primary_text_index_name",
     "lake_read",
     "aggregations_json",
+    "doc_value_aggregations_json",
+    "aggregation_doc_value_scan",
     "count_only",
     "profile",
     "full_text",
@@ -2230,11 +2871,19 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "graph_metric_queries",
     "graph_metric_rerank",
     "graph_query_transport",
+    "graph_retrievers",
+    "graph_retrievers_json",
+    "list_filters",
     "merge_config",
     "reranker",
+    "rerank_order",
+    "fusion_union",
+    "relation_aggregations_json",
+    "relation_aggregation_sources",
+    "captured_relations",
     "reranker_query_text",
+    "inference_binding",
     "pruner",
-    "expand_strategy",
     "max_chunks_per_parent",
     "hierarchy_include_source",
     "hierarchy_include_unit",
@@ -2294,6 +2943,7 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     @setEvalBranchQuota(100_000);
     comptime auditHierarchyChildrenSearchRequestFields();
     const children = req.hierarchy_children orelse return !req.hierarchy_parent_admitted;
+    if (children.literal_hint) |hint| if (children.artifact_name == null or !hint.valid()) return false;
     if (req.hierarchy_parent_admitted and children.artifact_name == null) return false;
     if (children.parent_level != .source or children.level != .unit) return false;
     if (children.parent_ids.len != 0) {
@@ -2311,7 +2961,15 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     // authorization constraints and lifecycle controls remain supported.
     const defaults = SearchRequest{};
     inline for (hierarchy_children_rejected_fields) |field_name| {
-        if (!std.meta.eql(@field(req, field_name), @field(defaults, field_name))) return false;
+        const value = @field(req, field_name);
+        const info = @typeInfo(@TypeOf(value));
+        if (comptime info == .pointer and info.pointer.size == .slice) {
+            // std.meta.eql compares slice addresses. Empty controls can come
+            // from another compiled owner or an allocator's empty sentinel;
+            // neither changes the request. Nonempty controls remain rejected.
+            comptime std.debug.assert(@field(defaults, field_name).len == 0);
+            if (value.len != 0) return false;
+        } else if (!std.meta.eql(value, @field(defaults, field_name))) return false;
     }
     if (req.limit == 0 or req.limit > max_canonical_hierarchy_groups) return false;
     if (req.offset != 0 or req.count_only or req.aggregations_json.len > 0) return false;
@@ -2328,6 +2986,32 @@ pub fn canonicalHierarchyChildrenRequestIsValid(req: SearchRequest) bool {
     return req.search_after.len == 2 and
         req.search_after[0] == .string and
         req.search_after[1] == .string;
+}
+
+test "db canonical hierarchy traversal rejects typed retrieval controls with distinct empty owners" {
+    const order = [_]SortField{ .{ .field = "_hierarchy.position" }, .{ .field = "_id" } };
+    const base: SearchRequest = .{
+        .hierarchy_children = .{ .parent_id = "source" },
+        .return_mode = .unit,
+        .order_by = &order,
+        .include_all_fields = false,
+        .fields = &.{"text"},
+        .limit = 1,
+    };
+    try std.testing.expect(canonicalHierarchyExecutionWithinBudget(base));
+    inline for (hierarchy_children_rejected_fields) |name| {
+        const info = @typeInfo(@FieldType(SearchRequest, name));
+        if (comptime info == .pointer and info.pointer.size == .slice) {
+            // Deliberately give each empty control a real backing address,
+            // rather than the validator owner's default literal/sentinel.
+            var backing: [1]info.pointer.child = undefined;
+            var req = base;
+            @field(req, name) = backing[0..0];
+            try std.testing.expect(canonicalHierarchyExecutionWithinBudget(req));
+            @field(req, name) = &backing;
+            try std.testing.expect(!canonicalHierarchyExecutionWithinBudget(req));
+        }
+    }
 }
 
 pub fn canonicalHierarchyExecutionWithinBudget(req: SearchRequest) bool {
@@ -2380,7 +3064,6 @@ pub fn canonicalGroupedMatchExpansionRequest(
     match_req.filter_doc_ids = parent_filter;
     match_req.filter_doc_ids_positive = true;
     match_req.clearGraphQueries();
-    match_req.expand_strategy = null;
     match_req.aggregations_json = "";
     match_req.count_only = false;
     match_req.profile = false;
@@ -2425,6 +3108,7 @@ pub const GraphTableReadAuthorization = struct {
 pub const GraphTableReadAuthorizer = struct {
     const NativeCallbacks = struct { authorize_table: @FieldType(GraphTableReadAuthorizer, "authorize_table") };
     const NativeBoundary = @import("../named_callback.zig").Boundary(NativeCallbacks);
+    response_names: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
 
     ctx: ?*const anyopaque,
@@ -2482,7 +3166,23 @@ pub const HierarchyGroupLevel = enum {
     unit,
 };
 
+pub const MemberLiteralHint = struct {
+    index: []const u8,
+    field: []const u8,
+    contains: []const u8,
+
+    pub fn valid(self: @This()) bool {
+        return validLength(self.index, 1, 256) and validLength(self.field, 1, 256) and validLength(self.contains, 3, 4096);
+    }
+
+    fn validLength(value: []const u8, min: usize, max: usize) bool {
+        if (value.len < min or value.len > max * 4) return false;
+        const length = std.unicode.utf8CountCodepoints(value) catch return false;
+        return length >= min and length <= max;
+    }
+};
 pub const HierarchyChildrenRequest = struct {
+    literal_hint: ?MemberLiteralHint = null,
     artifact_name: ?[]const u8 = null,
     parent_id: []const u8 = "",
     parent_ids: []const []const u8 = &.{},
@@ -2490,9 +3190,165 @@ pub const HierarchyChildrenRequest = struct {
     level: HierarchyGroupLevel = .unit,
 };
 
+pub const RerankStage = enum { graph_metric, model, evaluate };
+
+/// The order of the rerank stages, from the request's `rerank` list. The
+/// graph metric blend runs inside retrieval when it precedes every other
+/// stage present; otherwise the coordinator applies it at its position.
+pub const RerankOrder = struct {
+    stages: [3]RerankStage = .{ .graph_metric, .model, .evaluate },
+    /// Coordinator only, never on the wire: retrieval fused globally, so a
+    /// leading graph metric blend runs after fusion at the coordinator
+    /// instead of inside each shard's retrieval.
+    graph_metric_at_coordinator: bool = false,
+
+    pub fn isDefault(self: RerankOrder) bool {
+        return std.meta.eql(self.stages, (RerankOrder{}).stages);
+    }
+
+    /// Parses a comma-separated stage list ("evaluate,model"); stages left
+    /// out follow in the default order.
+    pub fn parse(text: []const u8) ?RerankOrder {
+        var out: RerankOrder = .{};
+        var count: usize = 0;
+        var seen: [3]bool = @splat(false);
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |name| {
+            const stage = std.meta.stringToEnum(RerankStage, name) orelse return null;
+            if (seen[@backingInt(stage)] or count == 3) return null;
+            seen[@backingInt(stage)] = true;
+            out.stages[count] = stage;
+            count += 1;
+        }
+        for (RerankOrder.default_stages) |stage| if (!seen[@backingInt(stage)]) {
+            out.stages[count] = stage;
+            count += 1;
+        };
+        return out;
+    }
+
+    const default_stages = [_]RerankStage{ .graph_metric, .model, .evaluate };
+
+    pub fn writeAlloc(self: RerankOrder, alloc: Allocator) ![]u8 {
+        return std.fmt.allocPrint(alloc, "{s},{s},{s}", .{ @tagName(self.stages[0]), @tagName(self.stages[1]), @tagName(self.stages[2]) });
+    }
+
+    /// The present stages, in order.
+    pub fn present(self: RerankOrder, req: anytype, out: *[3]RerankStage) []const RerankStage {
+        var n: usize = 0;
+        for (self.stages) |stage| {
+            const has = switch (stage) {
+                .graph_metric => req.graph_metric_rerank != null,
+                .model => req.reranker != null,
+                .evaluate => req.evaluation_limit > 0,
+            };
+            if (has) {
+                out[n] = stage;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
+    /// Each present stage's window: how many of its input it reranks. The
+    /// first stage's window is the retrieval window, and each later stage
+    /// reranks the top of its predecessor's output. A first stage without a
+    /// `candidate_count` covers what the stages after it need (so a model
+    /// reranker before `evaluate` orders every evaluated candidate); a later
+    /// one reranks everything its predecessor kept.
+    pub fn windows(self: RerankOrder, req: anytype, out: *[3]u32) []const u32 {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var specs: [3]Window = undefined;
+        for (stages, 0..) |stage, i| specs[i] = .{
+            .explicit = explicitStageWindow(req, stage),
+            .fallback = defaultStageWindow(req, stage),
+        };
+        return resolveWindows(specs[0..stages.len], out);
+    }
+
+    pub fn retrievalWindow(self: RerankOrder, req: SearchRequest) ?u32 {
+        var staged = req;
+        if (req.evaluation_graph) staged.evaluation_limit = 0;
+        var buf: [3]u32 = undefined;
+        const counts = self.windows(staged, &buf);
+        return if (counts.len > 0) counts[0] else null;
+    }
+
+    pub const Window = struct { explicit: ?u32, fallback: u32 };
+
+    pub fn resolveWindows(specs: []const Window, out: *[3]u32) []const u32 {
+        var i = specs.len;
+        while (i > 0) {
+            i -= 1;
+            const later = if (i + 1 < specs.len) out[i + 1] else 0;
+            out[i] = specs[i].explicit orelse @max(specs[i].fallback, later);
+        }
+        for (specs, 0..) |spec, j| {
+            if (j > 0 and spec.explicit == null) out[j] = out[j - 1];
+        }
+        return out[0..specs.len];
+    }
+
+    /// A later stage cannot rerank candidates an earlier stage dropped.
+    pub fn validateWindows(self: RerankOrder, req: anytype) !void {
+        var stage_buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &stage_buf);
+        var window_buf: [3]u32 = undefined;
+        const counts = self.windows(req, &window_buf);
+        if (stages.len > 1) for (stages[1..], 1..) |stage, j| {
+            if (explicitStageWindow(req, stage)) |count| if (count > counts[j - 1]) return error.InvalidQueryRequest;
+        };
+    }
+
+    fn explicitStageWindow(req: anytype, stage: RerankStage) ?u32 {
+        return switch (stage) {
+            .graph_metric => req.graph_metric_rerank.?.candidate_count,
+            .model => if (req.reranker.?.candidate_count) |count| std.math.cast(u32, count) orelse std.math.maxInt(u32) else null,
+            .evaluate => req.evaluation_limit,
+        };
+    }
+
+    fn defaultStageWindow(req: anytype, stage: RerankStage) u32 {
+        return switch (stage) {
+            .graph_metric => graphMetricRerankCandidateCount(req.graph_metric_rerank.?, req.offset, req.limit),
+            .model, .evaluate => req.offset +| req.limit,
+        };
+    }
+
+    /// Whether retrieval applies the graph metric blend (it is first).
+    pub fn graphMetricInRetrieval(self: RerankOrder, req: anytype) bool {
+        if (self.graph_metric_at_coordinator) return false;
+        var buf: [3]RerankStage = undefined;
+        const stages = self.present(req, &buf);
+        return stages.len == 0 or stages[0] == .graph_metric;
+    }
+};
+
 pub const NamedGraphQuery = struct {
     name: []const u8,
     query: graph_query_mod.GraphQuery,
+};
+
+/// A structured filter that applies to one retrieval list only, on top of the
+/// request's shared filter. `list` is a named text list or `$full_text_results`
+/// for text, and the index name for dense and sparse lists.
+pub const ListFilter = struct {
+    list: []const u8,
+    filter_query_json: []const u8,
+};
+
+/// A traversal that ranks: it starts from another retrieval list, and each
+/// reached node scores 1 / (1 + path distance) (hop count when unweighted),
+/// so the list fuses with text and vector lists.
+pub const NamedGraphRetriever = struct {
+    name: []const u8,
+    /// Executor name of the ranked list the traversal starts from.
+    start_set: []const u8,
+    query: graph_query_mod.GraphQuery,
+    /// The retriever's `score` as JSON (`api/traverse_score.zig`); empty
+    /// for the default `path_cost`.
+    score_json: []const u8 = "",
 };
 
 pub const GraphMetricFreshness = enum {
@@ -2545,6 +3401,10 @@ pub const graph_metric_rerank_default_oversample: u32 = 4;
 
 pub fn graphMetricRerankCandidateCount(rerank: GraphMetricRerank, offset: u32, limit: u32) u32 {
     if (rerank.candidate_count) |count| return count;
+    return defaultGraphMetricWindow(offset, limit);
+}
+
+pub fn defaultGraphMetricWindow(offset: u32, limit: u32) u32 {
     const page_boundary = offset +| limit;
     const adaptive = offset +| (limit *| graph_metric_rerank_default_oversample);
     return @min(graph_metric_rerank_max_candidates, @max(page_boundary, adaptive));
@@ -3035,6 +3895,7 @@ pub const SortProfileField = struct {
 };
 
 pub const SortProfile = struct {
+    text_ranking_passes: u32 = 0,
     plan: []const u8 = "",
     exactness: []const u8 = "",
     source: []const u8 = "",
@@ -3119,6 +3980,35 @@ pub const SearchResult = struct {
     graph_results: []GraphSearchResult = &.{},
     graph_metric_results: []GraphMetricResult = &.{},
     graph_metric_rerank_status: ?GraphMetricStatus = null,
+    /// Coordinator only: the members of relations that aggregations read
+    /// (`SearchRequest.relation_aggregations_json`), captured where each
+    /// relation exists, before later stages narrow the hits.
+    relation_members: []RelationMembers = &.{},
+
+    pub fn relationMembers(self: *const SearchResult, name: []const u8) ?[]const []const u8 {
+        for (self.relation_members) |members| if (std.mem.eql(u8, members.name, name)) return members.ids;
+        return null;
+    }
+
+    /// Records a relation's member ids once; the first capture wins.
+    pub fn recordRelationMembers(self: *SearchResult, name: []const u8, hits: []const SearchHit) !void {
+        if (self.relationMembers(name) != null) return;
+        const ids = try self.alloc.alloc([]u8, hits.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (ids[0..initialized]) |id| self.alloc.free(id);
+            self.alloc.free(ids);
+        }
+        for (hits, ids) |hit, *id| {
+            id.* = try self.alloc.dupe(u8, hit.id);
+            initialized += 1;
+        }
+        const owned_name = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned_name);
+        const grown = try self.alloc.realloc(self.relation_members, self.relation_members.len + 1);
+        grown[grown.len - 1] = .{ .name = owned_name, .ids = ids };
+        self.relation_members = grown;
+    }
 
     /// Clone all profile strings in one allocation. Reflection keeps future
     /// string fields in the ownership contract without a second field list.
@@ -3160,7 +4050,40 @@ pub const SearchResult = struct {
         if (self.graph_metric_results.len > 0) self.alloc.free(self.graph_metric_results);
         if (self.graph_metric_rerank_status) |*status| status.deinit(self.alloc);
         if (self.shard_identity_read_generations.len > 0) self.alloc.free(self.shard_identity_read_generations);
+        for (self.relation_members) |members| members.deinit(self.alloc);
+        if (self.relation_members.len > 0) self.alloc.free(self.relation_members);
         self.* = undefined;
+    }
+};
+
+pub const RelationAggregationSources = packed struct {
+    candidates: bool = false,
+    fused: bool = false,
+    retrievers: bool = false,
+};
+
+/// A retriever's list: `$full_text_results[.name]`, `$embeddings_results`,
+/// `$aknn_results.<index>` or `$retriever_results.<name>`.
+pub fn isRetrieverListRelation(name: []const u8) bool {
+    return std.mem.eql(u8, name, "$full_text_results") or std.mem.eql(u8, name, "$embeddings_results") or
+        std.mem.startsWith(u8, name, "$full_text_results.") or std.mem.startsWith(u8, name, "$aknn_results.") or
+        std.mem.startsWith(u8, name, "$retriever_results.");
+}
+
+/// Relations the coordinator captures for later readers: retriever lists,
+/// the fused window and the candidate window.
+pub fn isCapturedRelationName(name: []const u8) bool {
+    return isRetrieverListRelation(name) or std.mem.eql(u8, name, "$fused_results") or std.mem.eql(u8, name, "$candidates");
+}
+
+pub const RelationMembers = struct {
+    name: []u8,
+    ids: [][]u8,
+
+    pub fn deinit(self: RelationMembers, alloc: Allocator) void {
+        alloc.free(self.name);
+        for (self.ids) |id| alloc.free(id);
+        alloc.free(self.ids);
     }
 };
 
@@ -3638,6 +4561,7 @@ pub const ResolverReplayObservation = struct {
 };
 
 pub const ResolverReplayDiagnostic = struct {
+    candidate_key_prefix: []const u8 = "",
     name: []const u8 = "",
     config_generation: u64 = 0,
     effective_generation: u64 = 0,
@@ -3648,6 +4572,26 @@ pub const ResolverReplayDiagnostic = struct {
     table: []const u8 = "",
     source_artifact: []const u8 = "",
     resolution_artifact: []const u8 = "",
+
+    // Diagnostics cross cache/snapshot ownership boundaries. Keep all textual
+    // fields in one cloning contract so adding a fence cannot introduce a
+    // borrowed pointer into an otherwise owned snapshot.
+    pub fn clone(self: @This(), alloc: Allocator) !@This() {
+        var owned = self;
+        inline for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |name, T| {
+            if (T == []const u8) @field(owned, name) = "";
+        }
+        errdefer owned.deinit(alloc);
+        inline for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |name, T| {
+            if (T == []const u8) @field(owned, name) = try alloc.dupe(u8, @field(self, name));
+        }
+        return owned;
+    }
+    pub fn deinit(self: @This(), alloc: Allocator) void {
+        inline for (@typeInfo(@This()).@"struct".field_names, @typeInfo(@This()).@"struct".field_types) |name, T| {
+            if (T == []const u8) alloc.free(@field(self, name));
+        }
+    }
 };
 
 pub const ResolverReplayDiagnostics = struct {
@@ -3691,6 +4635,7 @@ pub const TextMergeStats = struct {
     enabled: bool = false,
     active_indexes: u64 = 0,
     active_segments: u64 = 0,
+    active_level0_segments: u64 = 0,
     max_active_segments_per_index: u64 = 0,
     pending_indexes: u64 = 0,
     pending_segments: u64 = 0,
@@ -3843,6 +4788,7 @@ pub fn accumulateTextMergeStats(dst: *TextMergeStats, src: TextMergeStats) void 
     dst.enabled = dst.enabled or src.enabled;
     dst.active_indexes +|= src.active_indexes;
     dst.active_segments +|= src.active_segments;
+    dst.active_level0_segments +|= src.active_level0_segments;
     dst.max_active_segments_per_index = @max(dst.max_active_segments_per_index, src.max_active_segments_per_index);
     dst.pending_indexes +|= src.pending_indexes;
     dst.pending_segments +|= src.pending_segments;
@@ -3969,6 +4915,33 @@ pub const ColumnarMaintenanceStats = struct {
 };
 
 pub const DBStats = struct {
+    /// Required owner facts for evaluating an alias milestone. Missing fields
+    /// must not acquire the idle/empty defaults of a diagnostic DBStats.
+    pub const AliasObservation = struct {
+        indexes: []DBIndexStats,
+        source_doc_count: u64,
+        async_indexing: AsyncIndexingStats,
+        enrichment: EnrichmentStats,
+        graph_metric_runtime: GraphMetricRuntimeStats,
+        resolution: ReplayStageStats,
+        promotion: ReplayStageStats,
+        resolver_replay: ResolverReplayDiagnostics,
+
+        pub fn fromStats(stats: *const DBStats) AliasObservation {
+            var observation: AliasObservation = undefined;
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(observation, name) = @field(stats.*, name);
+            return observation;
+        }
+
+        pub fn asStats(self: *const AliasObservation) DBStats {
+            var stats: DBStats = .{};
+            inline for (@typeInfo(AliasObservation).@"struct".field_names) |name|
+                @field(stats, name) = @field(self.*, name);
+            return stats;
+        }
+    };
+
     columnar_maintenance: ColumnarMaintenanceStats = .{},
     /// Process-local identity of the resident DB owner that sampled this
     /// status. Cache merge logic uses it only with an exact table root and
@@ -4245,6 +5218,8 @@ pub const ArtifactRepairRunRequest = struct {
     /// the pass. Automatic and structural repair never set it, so they make
     /// no model calls.
     operator_initiated: bool = false,
+    observe_index_repair: bool = false,
+    resume_document_repair: bool = false,
 };
 
 pub const RepairCancelCheck = struct {
@@ -4334,10 +5309,30 @@ pub const RepairCapacityCheck = struct {
 };
 
 pub const ArtifactRepairRunOptions = struct {
+    /// Local control-plane fence. Providers supporting staged startup must
+    /// enter it before opening or mutating an owner. Never sent over the wire.
+    startup_publication: ?struct {
+        ptr: *anyopaque,
+        try_begin: *const fn (*anyopaque) bool,
+        /// Release any acquired publication admission before retiring an unpublished owner.
+        abandon: ?*const fn (*anyopaque) void = null,
+        cold_open: ?struct {
+            try_begin: *const fn (*anyopaque) bool,
+            end: *const fn (*anyopaque) void,
+        } = null,
+    } = null,
+    /// Coordinator-only filter for already-dispatched index repair work.
+    observe_index_groups: ?[]const u64 = null,
+    expected_repair_groups: ?u64 = null,
+    /// Continue exactly one shard from its parked document-ledger cursor.
+    resume_document_page: bool = false,
     /// Lite's live coordinator may enqueue a bounded source page or retire a
     /// proven canonical initial build. It must never construct/activate a
     /// shadow while holding the short connection publication fence.
     source_replay_only: bool = false,
+    /// A mounted replica may maintain projections of its own committed rows.
+    /// Provider-backed work requires separate, replicated publisher authority.
+    replica_local_only: bool = false,
     /// Absolute local catalog-admission deadline in the source routing clock.
     /// Background admission must not consume the quantum waiting for metadata.
     admission_deadline_ns: ?u64 = null,
@@ -4405,6 +5400,64 @@ pub const IndexRepairWake = union(enum) {
 };
 
 /// Exact ordered mutation receipt persisted atomically with primary effects.
+/// One borrowed, synchronous native resolution authority. Ordered replay
+/// supplies its own receipt; public commit bodies cannot construct this value.
+pub const CompletionRelease = struct {
+    decision_owner: @import("../transactions.zig").ExternalDecisionOwner,
+    certificate_digest: @import("../transaction_completion.zig").Digest,
+
+    pub fn validate(self: @This(), owner: @import("../transaction_completion.zig").RoutedOwner) !void {
+        try self.decision_owner.validate();
+        try owner.validate();
+        if (!std.mem.eql(u8, &self.decision_owner.metadata_incarnation, &owner.metadata_incarnation) or
+            std.mem.allEqual(u8, &self.certificate_digest, 0)) return error.InvalidHistoryAdmission;
+    }
+};
+
+pub const CompletionCollectionAuthority = union(enum) {
+    external: CompletionRelease,
+    ordinary: @import("../transaction_completion.zig").OrdinaryRelease,
+
+    pub fn validate(self: @This(), owner: @import("../transaction_completion.zig").RoutedOwner) !void {
+        switch (self) {
+            inline else => |binding| try binding.validate(owner),
+        }
+    }
+};
+
+pub const ExternalTransactionBegin = struct {
+    completion_admission: ?[]const u8 = null,
+    completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+    document_revision_scope: ?@import("../document_revision_reservation.zig").Scope = null,
+    sql_locks: ?@import("../pessimistic_lock/transaction.zig").Ref = null,
+    txn_id: TxnId,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    begin_timestamp: u64,
+    created_at_ns: u64,
+    participants: []const []const u8,
+    coordinator: bool,
+    restore_staging_scope: ?[32]u8 = null,
+    ordered_receipt: ?OrderedApplyReceipt = null,
+    admission_timestamp_ns: u64 = 0,
+};
+
+pub const DagSourceAcceptance = @import("dag_graph_effects.zig").PreparedSource.Acceptance;
+
+pub const ExternalTransactionResolution = struct {
+    dag_source_acceptances: []const DagSourceAcceptance = &.{},
+    dag_publication_cycle: bool = false,
+    completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+    replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
+    txn_id: TxnId,
+    owner: @import("../transactions.zig").ExternalDecisionOwner,
+    status: TxnStatus,
+    commit_version: u64,
+    sync_level: SyncLevel = .write,
+    visibility_cancellation: CancellationToken = .none,
+    ordered_receipt: ?OrderedApplyReceipt = null,
+    resolved_participant: ?[]const u8 = null,
+};
+
 pub const OrderedApplyReceipt = struct {
     term: u64,
     index: u64,
@@ -4431,7 +5484,24 @@ pub const ArtifactRepairResult = struct {
     has_more: bool = false,
     debt_remaining: bool = false,
 
+    /// The document-replay subset of in_progress. Document replay stays on
+    /// its ledger cursor while generation work can be observed by shard.
+    document_replay_in_progress: u64 = 0,
+    /// Coordinator-owned group IDs that still need index repair observation.
+    pending_index_groups: ?[]u64 = null,
+    pending_document_pages: ?[][]u8 = null,
+    terminal_error: ?[]u8 = null,
+    observed_only: bool = false,
+    observation_changed: bool = false,
+    repair_groups: ?u64 = null,
+
     pub fn deinit(self: *ArtifactRepairResult, alloc: Allocator) void {
+        if (self.pending_index_groups) |groups| alloc.free(groups);
+        if (self.pending_document_pages) |pages| {
+            for (pages) |page| alloc.free(page);
+            alloc.free(pages);
+        }
+        if (self.terminal_error) |message| alloc.free(message);
         if (self.next_cursor) |value| alloc.free(value);
         self.* = undefined;
     }
@@ -4590,6 +5660,8 @@ pub const IndexLifecycleWorkClass = enum {
     repair,
 };
 
+pub const GraphRelationDrops = index_repair_status.GraphRelationDrops;
+
 pub const DBIndexStats = struct {
     name: []const u8,
     kind: IndexKind,
@@ -4636,6 +5708,7 @@ pub const DBIndexStats = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: GraphRelationDrops = .{},
     root_node: u64 = 0,
     // Exact physical artifact cardinality owned by this index incarnation.
     // Unlike source coverage, this remains correct for chunked projections
@@ -4726,6 +5799,8 @@ pub const DBIndexStats = struct {
     replay_target_sequence: u64 = 0,
     source_replay: []IndexSourceReplayStatus = &.{},
     checkpoint_replay_tail_sequence_count: u64 = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
     catch_up_active: bool = false,
     catch_up_phase: DenseCatchUpStats.Phase = .idle,
@@ -5166,6 +6241,7 @@ pub const DerivedWorkerStats = struct {
     workers: u64 = 0,
     failed_workers: u64 = 0,
     workers_with_replay_debt: u64 = 0,
+    workers_waiting_for_replay_input: u64 = 0,
     max_replay_lag_sequences: u64 = 0,
     recoverable_retries: u64 = 0,
     writer_locked_retries: u64 = 0,
@@ -5323,6 +6399,7 @@ pub fn accumulateAsyncIndexingStats(dst: *AsyncIndexingStats, src: AsyncIndexing
     dst.derived_workers.workers_with_replay_debt += src.derived_workers.workers_with_replay_debt;
     dst.derived_workers.max_replay_lag_sequences = @max(dst.derived_workers.max_replay_lag_sequences, src.derived_workers.max_replay_lag_sequences);
     dst.derived_workers.failed_workers += src.derived_workers.failed_workers;
+    dst.derived_workers.workers_waiting_for_replay_input += src.derived_workers.workers_waiting_for_replay_input;
     dst.derived_workers.recoverable_retries += src.derived_workers.recoverable_retries;
     dst.derived_workers.writer_locked_retries += src.derived_workers.writer_locked_retries;
     dst.derived_workers.resource_budget_retries += src.derived_workers.resource_budget_retries;
@@ -5333,12 +6410,7 @@ pub fn accumulateAsyncIndexingStats(dst: *AsyncIndexingStats, src: AsyncIndexing
 }
 
 pub fn freeResolverReplayDiagnostics(alloc: Allocator, stats: ResolverReplayDiagnostics) void {
-    for (stats.resolvers) |resolver| {
-        alloc.free(resolver.name);
-        alloc.free(resolver.table);
-        alloc.free(resolver.source_artifact);
-        alloc.free(resolver.resolution_artifact);
-    }
+    for (stats.resolvers) |resolver| resolver.deinit(alloc);
     if (stats.resolvers.len > 0) alloc.free(stats.resolvers);
 }
 
@@ -5445,6 +6517,78 @@ pub const IndexTargetVisibility = struct {
     serving_set_effect: ServingSetEffect = .may_reduce,
 };
 
+/// Revision-bound scalar replacement changes the effect language even
+/// though it uses the existing batch envelope. A catalog with the new floor
+/// must pass the same all-member barrier before any opaque upload can use it.
+pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
+    if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
+}
+
+pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
+    if (req.online_source) |source| if (source == .admit) {
+        if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    };
+    if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    return false;
+}
+
+/// New dense envelopes use formerly reserved bits. Gate the complete transport
+/// before proposal, including fragmented uploads whose header is not visible.
+/// Legacy commands retain their original minimum and remain replayable.
+pub fn requiresDenseArtifactFlagsProtocol(req: BatchRequest) bool {
+    const floor = @import("artifact_inventory.zig").dense_artifact_flags_protocol;
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
+    if (req.group_source) |group| if (group.action == .activate_catalog) return true;
+    if (req.online_source) |source| if (source == .admit) {
+        if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    };
+    if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    if (req.leann_record != null) return true; // apply may emit an int8 stub
+    if (req.artifact_publication_transport) |transport| switch (transport.action) {
+        .begin, .chunk, .finalize => return true,
+        .prune, .abandon, .discard => {},
+    };
+    for (req.writes) |write| if (hasDenseArtifactFlags(write.value)) return true;
+    for (req.merge_artifacts) |write| if (hasDenseArtifactFlags(write.value)) return true;
+    if (req.artifact_publication) |command| for (command.mutations) |mutation| {
+        if (mutation.value) |value| if (hasDenseArtifactFlags(value)) return true;
+    };
+    if (req.merge_page) |page| {
+        if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+        for (page.artifact_effects) |effect| if (effect.value) |value| if (hasDenseArtifactFlags(value)) return true;
+        if (page.chunk) |chunk| if (chunk.payload == .artifact and @import("../internal_keys.zig").isEmbeddingArtifactKey(chunk.row_key)) return true;
+    }
+    return false;
+}
+
+fn hasDenseArtifactFlags(value: []const u8) bool {
+    const codec = @import("enrichment/artifact_codec.zig");
+    const header = codec.decodeHeaderPrefix(value) catch return false;
+    return header.kind == .dense_embedding and (header.flags.text_input or header.flags.int8_payload);
+}
+
+test "leann dense artifact flags require a distinct all-replica protocol floor" {
+    const a = std.testing.allocator;
+    const codec = @import("enrichment/artifact_codec.zig");
+    const old = try codec.encodeDenseEmbeddingAlloc(a, 7, &.{ 1, 2 });
+    defer a.free(old);
+    const text = try codec.encodeProducedDenseEmbeddingAlloc(a, 7, true, &.{ 1, 2 });
+    defer a.free(text);
+    const media = try codec.encodeInt8ElidedDenseEmbeddingAlloc(a, try codec.decodeHeader(old), &.{ 1, 2 }, 9);
+    defer a.free(media);
+    try std.testing.expect(!requiresDenseArtifactFlagsProtocol(.{ .writes = &.{.{ .key = "vector", .value = old }} }));
+    for ([_][]const u8{ text, media }) |value| try std.testing.expect(requiresDenseArtifactFlagsProtocol(.{ .writes = &.{.{ .key = "vector", .value = value }} }));
+    // Partial/base64 upload bytes cannot be reliably identified as an envelope.
+    try std.testing.expect(requiresDenseArtifactFlagsProtocol(.{ .artifact_publication_transport = .{ .action = .chunk } }));
+    try std.testing.expect(requiresDenseArtifactFlagsProtocol(.{ .leann_record = .{ .index_name = "idx", .record = "r" } }));
+    // Model a legacy validator: new bits were all reserved on old replicas.
+    try std.testing.expect((text[11] & 0xe0) != 0);
+    try std.testing.expect((old[11] & 0xe0) == 0);
+}
+
 /// New relationship keys and durable endpoint retirements require peers that
 /// understand their complete identities before any primary rows are applied.
 pub fn requiresGraphRelationshipProtocol(req: BatchRequest) bool {
@@ -5471,6 +6615,7 @@ pub fn requiresGraphRelationshipProtocol(req: BatchRequest) bool {
 /// Shared binary-safe planner response and ordered maintenance request.
 /// Missing afterimages decode as an empty page for historical planners.
 pub const GraphEndpointCleanupStatus = struct {
+    dag_activation_pending: bool = false,
     pending: bool = false,
     guards: []const @import("../graph_cleanup_contract.zig").Guard = &.{},
     graph_deletes: []const GraphEdgeDelete = &.{},
@@ -5510,15 +6655,14 @@ pub const LeannPlanStatus = struct {
 /// Upper bound for one record: writes plus an inline generation.
 pub const leann_record_max_bytes: usize = 8 << 20;
 
-/// A LEANN record is a standalone private command: it carries no other
-/// effect, so replicas never apply part of a batch.
-pub fn validateLeannRecordCommand(req: BatchRequest) !void {
-    const command = req.leann_record orelse return;
-    if (command.index_name.len == 0 or command.index_name.len > 1024) return error.InvalidBatchRequest;
-    if (command.record.len == 0 or command.record.len > leann_record_max_bytes) return error.InvalidBatchRequest;
+/// A context-dependency command is standalone, like a LEANN record.
+pub fn validateContextDependencyCommand(req: BatchRequest) !void {
+    const command = req.context_dependency orelse return;
+    command.validate() catch return error.InvalidBatchRequest;
     const defaults = BatchRequest{};
     inline for (@typeInfo(BatchRequest).@"struct".field_names, @typeInfo(BatchRequest).@"struct".field_types) |field_name, field_type| {
-        if (comptime !std.mem.eql(u8, field_name, "leann_record") and !std.mem.eql(u8, field_name, "timestamp_ns") and !std.mem.eql(u8, field_name, "sync_level")) {
+        if (comptime std.mem.eql(u8, field_name, "document_version_scheme")) continue;
+        if (comptime !std.mem.eql(u8, field_name, "context_dependency") and !std.mem.eql(u8, field_name, "timestamp_ns") and !std.mem.eql(u8, field_name, "sync_level")) {
             const value = @field(req, field_name);
             if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
                 if (value.len != 0) return error.InvalidBatchRequest;
@@ -5527,8 +6671,29 @@ pub fn validateLeannRecordCommand(req: BatchRequest) !void {
     }
 }
 
+/// A LEANN record is a standalone private command: it carries no other
+/// effect, so replicas never apply part of a batch.
+pub fn validateLeannRecordCommand(req: BatchRequest) !void {
+    const command = req.leann_record orelse return;
+    if (command.index_name.len == 0 or command.index_name.len > 1024) return error.InvalidBatchRequest;
+    if (command.record.len == 0 or command.record.len > leann_record_max_bytes) return error.InvalidBatchRequest;
+    const defaults = BatchRequest{};
+    inline for (@typeInfo(BatchRequest).@"struct".field_names, @typeInfo(BatchRequest).@"struct".field_types) |field_name, field_type| {
+        if (comptime std.mem.eql(u8, field_name, "document_version_scheme")) continue;
+        if (comptime !std.mem.eql(u8, field_name, "leann_record") and !std.mem.eql(u8, field_name, "timestamp_ns") and !std.mem.eql(u8, field_name, "sync_level")) {
+            const value = @field(req, field_name);
+            if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
+                if (value.len != 0) return error.InvalidBatchRequest;
+            } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(field_name, value, @field(defaults, field_name))) return error.InvalidBatchRequest;
+        }
+    }
+}
+
 test "leann record command must stand alone" {
     try validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "idx", .record = "r" }, .sync_level = .write });
+    try validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "idx", .record = "r" }, .document_version_scheme = .legacy });
+    // Version tags have no document effect on this standalone control.
+    try validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "idx", .record = "r" }, .document_version_scheme = .revision_v1 });
     try std.testing.expectError(error.InvalidBatchRequest, validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "", .record = "r" } }));
     try std.testing.expectError(error.InvalidBatchRequest, validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "idx", .record = "" } }));
     try std.testing.expectError(error.InvalidBatchRequest, validateLeannRecordCommand(.{ .leann_record = .{ .index_name = "idx", .record = "r" }, .deletes = &.{"doc"} }));
@@ -5547,6 +6712,7 @@ pub fn validateGraphEndpointCleanupCommand(req: BatchRequest) !void {
     if (req.graph_endpoint_cleanup_planned) try validatePlannedGraphEndpointCleanup(req);
     const defaults = BatchRequest{};
     inline for (@typeInfo(BatchRequest).@"struct".field_names, @typeInfo(BatchRequest).@"struct".field_types) |field_name, field_type| {
+        if (comptime std.mem.eql(u8, field_name, "document_version_scheme")) continue;
         if (comptime !std.mem.eql(u8, field_name, "graph_endpoint_cleanup") and !std.mem.eql(u8, field_name, "graph_endpoint_cleanup_planned") and !std.mem.eql(u8, field_name, "timestamp_ns") and !std.mem.eql(u8, field_name, "sync_level")) {
             if (comptime std.mem.eql(u8, field_name, "deletes") or std.mem.eql(u8, field_name, "graph_deletes") or std.mem.eql(u8, field_name, "graph_endpoint_cleanup_guards") or std.mem.eql(u8, field_name, "merge_artifacts")) {
                 if (!req.graph_endpoint_cleanup_planned and @field(req, field_name).len != 0) return error.InvalidBatchRequest;
@@ -5554,7 +6720,7 @@ pub fn validateGraphEndpointCleanupCommand(req: BatchRequest) !void {
                 const value = @field(req, field_name);
                 if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
                     if (value.len != 0) return error.InvalidBatchRequest;
-                } else if (!std.meta.eql(value, @field(defaults, field_name))) return error.InvalidBatchRequest;
+                } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(field_name, value, @field(defaults, field_name))) return error.InvalidBatchRequest;
             }
         }
     }
@@ -5613,4 +6779,107 @@ test "graph relationship protocol gates document effects before extraction" {
         "{}",
     }) |document| try std.testing.expect(requiresGraphRelationshipProtocol(.{ .writes = &.{.{ .key = "a", .value = document }} }));
     try std.testing.expect(!requiresGraphRelationshipProtocol(.{}));
+}
+
+test "batch request decoding preserves duplicate and unknown field policies" {
+    const alloc = std.testing.allocator;
+    const duplicates = "{\"timestamp_ns\":1,\"timestamp_ns\":2}";
+    try std.testing.expectError(error.DuplicateField, std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{}));
+    var first = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_first });
+    defer first.deinit();
+    try std.testing.expectEqual(@as(u64, 1), first.value.timestamp_ns);
+    var last = try std.json.parseFromSlice(BatchRequest, alloc, duplicates, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    try std.testing.expectEqual(@as(u64, 2), last.value.timestamp_ns);
+    try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(BatchRequest, alloc, "{\"timestamp_ns\":1,\"timestamp_ns\":[]}", .{ .duplicate_field_behavior = .use_first }));
+    const unknown = "{\"future_control\":[{\"x\":1}],\"timestamp_ns\":3}";
+    try std.testing.expectError(error.UnknownField, std.json.parseFromSlice(BatchRequest, alloc, unknown, .{}));
+    var compatible = try std.json.parseFromSlice(BatchRequest, alloc, unknown, .{ .ignore_unknown_fields = true });
+    defer compatible.deinit();
+    try std.testing.expectEqual(@as(u64, 3), compatible.value.timestamp_ns);
+    try std.testing.expectEqual(SyncLevel.write, compatible.value.sync_level);
+}
+
+test "time series intent document scheme survives canonical prepare and atomic conversions" {
+    for ([_]DocumentVersionScheme{ .admit_current, .legacy, .revision_v1 }) |scheme| {
+        const request: TransactionIntentRequest = .{ .document_version_scheme = scheme };
+        const batch = request.asBatch(@splat(7), 11);
+        try std.testing.expectEqual(scheme, batch.document_version_scheme);
+        try std.testing.expectEqual(scheme, (try TransactionIntentRequest.fromBatch(batch)).document_version_scheme);
+        const atomic = try request.asAtomicBatch();
+        try std.testing.expectEqual(scheme, atomic.document_version_scheme);
+        try std.testing.expectEqual(scheme, (try TransactionIntentRequest.fromAtomicBatch(atomic)).document_version_scheme);
+    }
+}
+
+test "document revision admission preserves explicit schemes and excludes isolated controls" {
+    for ([_]bool{ false, true }) |supported| {
+        const control: BatchRequest = .{ .activate_range_tracking = true };
+        try std.testing.expectEqual(DocumentVersionScheme.legacy, control.admittedDocumentVersionScheme(supported));
+        const cleanup: BatchRequest = .{ .graph_endpoint_cleanup = true, .graph_endpoint_cleanup_planned = true, .deletes = &.{"doc"} };
+        try std.testing.expectEqual(DocumentVersionScheme.legacy, cleanup.admittedDocumentVersionScheme(supported));
+        // The classification hint cannot make an unguarded document deletion
+        // a valid cleanup command.
+        try std.testing.expectError(error.InvalidBatchRequest, validateGraphEndpointCleanupCommand(cleanup));
+        const write: BatchRequest = .{ .writes = &.{.{ .key = "a", .value = "{}" }} };
+        try std.testing.expectEqual(if (supported) DocumentVersionScheme.revision_v1 else .legacy, write.admittedDocumentVersionScheme(supported));
+        var frozen = write;
+        frozen.document_version_scheme = .legacy;
+        try std.testing.expectEqual(DocumentVersionScheme.legacy, frozen.admittedDocumentVersionScheme(supported));
+        frozen.document_version_scheme = .revision_v1;
+        try std.testing.expectEqual(DocumentVersionScheme.revision_v1, frozen.admittedDocumentVersionScheme(supported));
+    }
+}
+
+fn testResolverDiagnosticOwnership(a: Allocator) !void {
+    const original = ResolverReplayDiagnostic{ .name = "facts", .table = "entities", .source_artifact = "input", .resolution_artifact = "output", .candidate_key_prefix = "source/ours/", .config_generation = 42 };
+    const copy = try original.clone(a);
+    defer copy.deinit(a);
+    try std.testing.expectEqualStrings(original.candidate_key_prefix, copy.candidate_key_prefix);
+    try std.testing.expect(copy.candidate_key_prefix.ptr != original.candidate_key_prefix.ptr);
+    try std.testing.expectEqual(original.config_generation, copy.config_generation);
+}
+
+test "resolver diagnostics cloning owns every textual fence under allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testResolverDiagnosticOwnership, .{});
+}
+
+/// Fixed administrator inspection limits, shared by storage and HTTP errors.
+pub const dense_index_inspection_limits = .{
+    .producers = 16,
+    .vectors = 128,
+    .float_values = 65536,
+    .source_bytes = 1048576,
+    .identity_bytes = 4096,
+    .producer_config_bytes = 1048576,
+    .scan_visits = 512,
+    .scan_bytes = 2097152,
+};
+
+test "rerank orders parse, list present stages and place the graph metric blend" {
+    const order = RerankOrder.parse("evaluate,graph_metric").?;
+    try std.testing.expectEqual(RerankStage.evaluate, order.stages[0]);
+    try std.testing.expectEqual(RerankStage.graph_metric, order.stages[1]);
+    try std.testing.expectEqual(RerankStage.model, order.stages[2]);
+    try std.testing.expect(RerankOrder.parse("model,model") == null);
+    try std.testing.expect(RerankOrder.parse("cosine") == null);
+    try std.testing.expect((RerankOrder.parse("graph_metric,model,evaluate").?).isDefault());
+
+    const both: SearchRequest = .{ .graph_metric_rerank = .{ .index_name = "g", .metric_name = "pagerank" }, .evaluation_limit = 5, .rerank_order = order };
+    var buf: [3]RerankStage = undefined;
+    const present = order.present(both, &buf);
+    try std.testing.expectEqual(@as(usize, 2), present.len);
+    try std.testing.expect(!order.graphMetricInRetrieval(both));
+    // Alone, or first, the blend stays in retrieval.
+    var alone = both;
+    alone.evaluation_limit = 0;
+    try std.testing.expect(order.graphMetricInRetrieval(alone));
+    try std.testing.expect((RerankOrder{}).graphMetricInRetrieval(both));
+    // After global fusion the coordinator runs a leading blend itself.
+    const deferred: RerankOrder = .{ .graph_metric_at_coordinator = true };
+    try std.testing.expect(deferred.isDefault());
+    try std.testing.expect(!deferred.graphMetricInRetrieval(alone));
+    const text = try order.writeAlloc(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.meta.eql(RerankOrder.parse(text).?, order));
 }

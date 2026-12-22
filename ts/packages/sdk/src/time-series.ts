@@ -73,41 +73,56 @@ export function fixedDurationNanoseconds(text: string): bigint {
     w: 604_800_000_000_000n,
   };
   let total = 0n;
-  let end = 0;
-  for (const match of text.matchAll(/(\d+)(ns|us|ms|s|m|h|d|w)/g)) {
-    if (match.index !== end) throw new TypeError("Invalid fixed duration");
-    const amount = match[1],
-      suffix = match[2];
-    if (amount === undefined || suffix === undefined || units[suffix] === undefined)
-      throw new TypeError("Invalid fixed duration");
-    total += BigInt(amount) * units[suffix];
-    end += match[0].length;
+  const max = 18_446_744_073_709_551_615n;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = pos;
+    let amount = 0n;
+    while (pos < text.length) {
+      const digit = text.charCodeAt(pos) - 48;
+      if (digit < 0 || digit > 9) break;
+      amount = amount * 10n + BigInt(digit);
+      if (amount > max) throw new TypeError("Fixed duration exceeds uint64 range");
+      pos++;
+    }
+    if (pos === start) throw new TypeError("Invalid fixed duration");
+    const pair = text.slice(pos, pos + 2);
+    const suffix = pair === "ms" || pair === "ns" || pair === "us" ? pair : text.charAt(pos);
+    const unit = units[suffix];
+    if (unit === undefined) throw new TypeError("Invalid fixed duration");
+    pos += suffix.length;
+    total += amount * unit;
+    if (total > max) throw new TypeError("Fixed duration exceeds uint64 range");
   }
-  if (end !== text.length || total <= 0n || total > 18_446_744_073_709_551_615n)
+  if (total === 0n)
     throw new TypeError("Fixed duration must be a positive uint64 nanosecond duration");
   return total;
 }
 
+// Series membership is a non-scoring filter: `bool.filter` constrains without
+// ranking, which is the shape the server's temporal materializations recognize.
 function rangeFilter(range: SeriesRange) {
   if (!range.timestamp || instant(range.start) >= instant(range.end))
     throw new TypeError("A timestamp field and increasing [start, end) range are required");
   return {
-    conjuncts: [
-      {
-        field: range.timestamp,
-        start: range.start,
-        end: range.end,
-        inclusive_start: true,
-        inclusive_end: false,
-      },
-      ...Object.entries(range.dimensions ?? {}).map(([field, equals]) => ({ field, equals })),
-    ],
+    bool: {
+      filter: [
+        {
+          field: range.timestamp,
+          start: range.start,
+          end: range.end,
+          inclusive_start: true,
+          inclusive_end: false,
+        },
+        ...Object.entries(range.dimensions ?? {}).map(([field, equals]) => ({ field, equals })),
+      ],
+    },
   };
 }
 
 /** Builds an ordinary JSON query; no separate time-series endpoint is needed. */
 export function seriesQuery(options: SeriesQueryOptions): GlobalQueryRequest {
-  const filter_query = rangeFilter(options);
+  const query = rangeFilter(options);
   if (options.bucket.every !== undefined && options.bucket.calendar !== undefined)
     throw new TypeError("Choose a fixed or calendar interval, not both");
   if (
@@ -169,7 +184,7 @@ export function seriesQuery(options: SeriesQueryOptions): GlobalQueryRequest {
     table: options.table,
     timeout_ms: 30000,
     profile: options.profile,
-    filter_query,
+    query,
     limit: 0,
     aggregations: groupBy.length
       ? {
@@ -199,7 +214,7 @@ export function seriesRead(
     throw new RangeError("limit must be between 1 and 1000");
   return {
     table: options.table,
-    filter_query: rangeFilter(options),
+    query: rangeFilter(options),
     limit,
     order_by: [{ field: options.timestamp, desc: options.descending ?? true }],
     search_after: options.continuation?.search_after,
@@ -334,7 +349,7 @@ function ownFieldPath(document: unknown, path: string): unknown {
       !value ||
       typeof value !== "object" ||
       Array.isArray(value) ||
-      !Object.prototype.hasOwnProperty.call(value, segment)
+      !Object.hasOwn(value, segment)
     )
       return undefined;
     value = (value as Record<string, unknown>)[segment];
@@ -372,12 +387,19 @@ export function seriesBatch(
   return { inserts };
 }
 
+export interface SeriesSQLOptions {
+  fieldPaths?: Record<string, readonly string[]>;
+  /** Explicit output name for the time bucket. Must not overlap a group or measure.
+   * By default, uses "bucket", appending underscores to avoid collisions. */
+  bucketAlias?: string;
+}
+
 /** Parameterized SQL equivalent for populated buckets (empty filling is a JSON
  * presentation option). Identifier quoting preserves names without SQL injection.
  */
 export function seriesSQL(
   options: SeriesQueryOptions,
-  sqlOptions: { fieldPaths?: Record<string, readonly string[]> } = {}
+  sqlOptions: SeriesSQLOptions = {}
 ): SQLRequest {
   // SQL emits populated buckets, so JSON presentation limits do not apply.
   seriesQuery({ ...options, emptyBuckets: false });
@@ -388,11 +410,32 @@ export function seriesSQL(
     return `$${parameters.length}`;
   };
   const groupBy = options.groupBy ?? [];
+  const outputNames = new Set(groupBy);
+  if (outputNames.size !== groupBy.length)
+    throw new TypeError("SQL group fields must have distinct output names");
+  for (const name of Object.keys(options.measures)) {
+    if (outputNames.has(name))
+      throw new TypeError(
+        `SQL measurement output name ${JSON.stringify(name)} overlaps a group field`
+      );
+    outputNames.add(name);
+  }
+  let bucketAlias = sqlOptions.bucketAlias ?? "bucket";
+  if (sqlOptions.bucketAlias !== undefined) {
+    if (typeof sqlOptions.bucketAlias !== "string" || !bucketAlias || outputNames.has(bucketAlias))
+      throw new TypeError(
+        "SQL bucketAlias must be nonempty and distinct from group and measurement output names"
+      );
+  } else {
+    while (outputNames.has(bucketAlias)) bucketAlias += "_";
+  }
+
   const used = new Set([
     options.table,
     options.timestamp,
     ...groupBy,
     ...Object.keys(options.measures),
+    bucketAlias,
   ]);
   const internal = (base: string) => {
     let name = base;
@@ -448,9 +491,9 @@ export function seriesSQL(
   const columns = [
     ...groupBy.map((field) => {
       const expression = column(field, `${source}.`);
-      return segments(field).length > 1 ? `${expression} AS ${quote(field)}` : expression;
+      return `${expression} AS ${quote(field)}`;
     }),
-    `${bucket} AS "bucket"`,
+    `${bucket} AS ${quote(bucketAlias)}`,
     ...Object.entries(options.measures).map(([name, metric]) => {
       const argument = metric.op === "count" ? "*" : column(metric.field, `${source}.`);
       const aggregate = `${metric.op.toUpperCase()}(${metric.op !== "count" && segments(metric.field).length > 1 ? `(${argument})::double precision` : argument})`;
@@ -464,12 +507,12 @@ export function seriesSQL(
     fields.length === 1
       ? fields[0]
       : `concat('[', ${fields.map((field) => `COALESCE(to_jsonb(${field})::text, 'null')`).join(", ',', ")}, ']')`;
-  const topDimensions = groupBy.map((field) => column(field));
-  const selectedDimensions = groupBy.map((field, i) =>
-    segments(field).length > 1 ? `${topDimensions[i]} AS ${quote(field)}` : topDimensions[i]
-  );
+  // Qualified CTE keys cannot bind an output alias when a remapped physical
+  // column has the same name as the internal count (especially in ORDER BY).
+  const topDimensions = dimensions;
+  const selectedDimensions = groupBy.map((field, i) => `${topDimensions[i]} AS ${quote(field)}`);
   const cte = groupBy.length
-    ? `WITH ${selected} AS (SELECT ${selectedDimensions.join(", ")}, COUNT(*) AS ${selectedCount} FROM ${quote(options.table)} WHERE ${predicates()} GROUP BY ${topDimensions.join(", ")} ORDER BY COUNT(*) DESC, ${key(topDimensions)} ASC LIMIT ${parameter(options.maxSeries ?? 100)}) `
+    ? `WITH ${selected} AS (SELECT ${selectedDimensions.join(", ")}, COUNT(*) AS ${selectedCount} FROM ${quote(options.table)} AS ${source} WHERE ${predicates(`${source}.`)} GROUP BY ${topDimensions.join(", ")} ORDER BY COUNT(*) DESC, ${key(topDimensions)} ASC LIMIT ${parameter(options.maxSeries ?? 100)}) `
     : "";
   const join = groupBy.length
     ? ` JOIN ${selected} ON ${groupBy.map((field) => `${column(field, `${source}.`)} IS NOT DISTINCT FROM ${selected}.${quote(field)}`).join(" AND ")}`

@@ -82,6 +82,12 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     errdefer if (out.extraction_status) |value| alloc.free(value);
     out.source_sha256 = try dupeOptional(alloc, unit.source_sha256);
     errdefer if (out.source_sha256) |value| alloc.free(value);
+    out.reader_model = try dupeOptional(alloc, unit.reader_model);
+    errdefer if (out.reader_model) |value| alloc.free(value);
+    out.reader_revision = try dupeOptional(alloc, unit.reader_revision);
+    errdefer if (out.reader_revision) |value| alloc.free(value);
+    out.reader_provenance_json = try dupeOptional(alloc, unit.reader_provenance_json);
+    errdefer if (out.reader_provenance_json) |value| alloc.free(value);
     out.ocr_failure_stage = try dupeOptional(alloc, unit.ocr_failure_stage);
     errdefer if (out.ocr_failure_stage) |value| alloc.free(value);
     out.ocr_trigger_reasons = try dupeOptional(alloc, unit.ocr_trigger_reasons);
@@ -92,6 +98,10 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     errdefer if (out.ocr_output_quality) |value| alloc.free(value);
     out.extraction_warning = try dupeOptional(alloc, unit.extraction_warning);
     errdefer if (out.extraction_warning) |value| alloc.free(value);
+    if (unit.page_review) |review| out.page_review = try review.clone(alloc);
+    errdefer if (out.page_review) |review| alloc.free(review.reviewer);
+    out.tables_json = try dupeOptional(alloc, unit.tables_json);
+    errdefer if (out.tables_json) |value| alloc.free(value);
     out.page_label = try dupeOptional(alloc, unit.page_label);
     errdefer if (out.page_label) |value| alloc.free(value);
     out.transcript_spans = if (unit.transcript_spans.len == 0) &.{} else try alloc.dupe(extraction.TranscriptSpan, unit.transcript_spans);
@@ -245,11 +255,34 @@ pub fn extractDownloadedStreamingWithLimitsWithFailure(
     sink: extraction.UnitSink,
     out_failure: *abi.FailureIdentity,
 ) !void {
+    return extractDownloadedStreamingControlled(alloc, downloaded, source_url, config_json, raw_document_json, pdf_decode_limits, sink, out_failure, null);
+}
+
+fn extractDownloadedStreamingControlled(
+    alloc: Allocator,
+    downloaded: anytype,
+    source_url: []const u8,
+    config_json: []const u8,
+    raw_document_json: []const u8,
+    pdf_decode_limits: @TypeOf((extraction.Config{}).pdf_decode_limits),
+    sink: extraction.UnitSink,
+    out_failure: *abi.FailureIdentity,
+    control: ?@import("antfly_inference_execution_context").RequestContext,
+) !void {
     out_failure.* = .{};
     var context = Context{ .alloc = alloc, .sink = sink };
     var failure: abi.FailureIdentity = .{};
     const allocator = abi.Allocator.fromStd(&alloc);
+    const Control = struct {
+        fn canceled(raw: ?*const anyopaque) callconv(.c) u8 {
+            const ctx: *const ?@import("antfly_inference_execution_context").RequestContext = @ptrCast(@alignCast(raw.?));
+            if (ctx.*) |value| value.check() catch return 1;
+            return 0;
+        }
+    };
+    if (control) |value| try value.check();
     const status = abi.antfly_enrichment_extract_stream(&.{
+        .cancellation = .{ .context = &control, .is_cancelled = Control.canceled },
         .allocator = &allocator,
         .downloaded = .fromSlice(downloaded.data),
         .downloaded_content_type = .fromSlice(downloaded.content_type),
@@ -330,6 +363,16 @@ pub fn extractDownloadedAllocWithLimitsWithFailure(
         out_failure,
     );
     return try collector.finish();
+}
+
+pub fn extractDownloadedControlledAlloc(alloc: Allocator, downloaded: anytype, source_url: []const u8, config_json: []const u8, raw_document_json: []const u8, limits: @TypeOf((extraction.Config{}).pdf_decode_limits), out_failure: *abi.FailureIdentity, control: ?@import("antfly_inference_execution_context").RequestContext) !extraction.Result {
+    var collector = ResultCollector{ .alloc = alloc };
+    defer collector.deinit();
+    extractDownloadedStreamingControlled(alloc, downloaded, source_url, config_json, raw_document_json, limits, collector.sink(), out_failure, control) catch |err| {
+        if (control) |value| try value.check();
+        return err;
+    };
+    return collector.finish();
 }
 
 pub fn renderPdfPagePngAdaptiveAlloc(

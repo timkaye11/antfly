@@ -22,6 +22,7 @@ Uses tiny shared-library fixtures, not a system OpenBLAS installation. Pass
 
 import argparse
 import os
+import platform
 from pathlib import Path
 import subprocess
 import tempfile
@@ -52,90 +53,6 @@ void cblas_sgemm(int layout, int ta, int tb, int m, int n, int k,
 }
 #endif
 """
-PROBE = r"""
-const std = @import("std");
-const native = @import("native");
-const linalg = @import("inference_linalg");
-test "concurrent first use publishes one complete BLAS policy" {
-    const expected = std.mem.eql(u8, std.mem.span(std.c.getenv("EXPECT_BLAS").?), "true");
-    var runtime = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer runtime.deinit();
-    var group: std.Io.Group = .init;
-    defer group.cancel(runtime.io());
-    var results: [16]bool = undefined;
-    for (&results) |*result| group.async(runtime.io(), struct {
-        fn run(out: *bool) void { out.* = native.useBlas(); }
-    }.run, .{result});
-    try group.await(runtime.io());
-    for (results) |result| try std.testing.expectEqual(expected, result);
-    if (expected) {
-        const count = try std.fmt.parseInt(usize, std.mem.span(std.c.getenv("EXPECT_THREADS").?), 10);
-        if (count == 0) {
-            try std.testing.expect(native.openblas.threadLimit() == null);
-        } else try std.testing.expectEqual(@min(count, linalg.pool.cachedCpuCount()), native.openblas.threadLimit().?);
-    }
-}
-test "concurrent matrix calls keep independent outputs" {
-    var runtime = std.Io.Threaded.init(std.testing.allocator, .{});
-    defer runtime.deinit();
-    var group: std.Io.Group = .init;
-    defer group.cancel(runtime.io());
-    var results: [8]bool = undefined;
-    for (&results) |*result| group.async(runtime.io(), struct {
-        fn run(ok: *bool) void {
-            const a: [64 * 128]f32 = @splat(1);
-            const b: [128 * 64]f32 = @splat(1);
-            var out: [64 * 64]f32 = undefined;
-            native.sgemmSync(64, 64, 128, 1, &a, &b, 0, &out);
-            ok.* = true;
-            for (out) |value| if (value != 128) { ok.* = false; };
-        }
-    }.run, .{result});
-    try group.await(runtime.io());
-    for (results) |ok| try std.testing.expect(ok);
-}
-test "GEMM transpose variants preserve alpha beta and layout" {
-    const a = [_]f32{1,2,3,4,5,6}; // 2 x 3
-    const at = [_]f32{1,4,2,5,3,6};
-    const b = [_]f32{7,8,9,10,11,12}; // 3 x 2
-    const bt = [_]f32{7,9,11,8,10,12};
-    const expected = [_]f32{29.5,32.5,70,77.5};
-    var out: [4]f32 = @splat(2);
-    native.sgemmSync(2,2,3,0.5,&a,&b,0.25,&out);
-    for (out,expected) |actual,want| try std.testing.expectApproxEqAbs(want,actual,1e-5);
-    out = .{2,2,2,2};
-    native.sgemmTransBSync(2,2,3,0.5,&a,&bt,0.25,&out);
-    for (out,expected) |actual,want| try std.testing.expectApproxEqAbs(want,actual,1e-5);
-    out = .{2,2,2,2};
-    native.sgemmTransA(2,2,3,0.5,&at,&b,0.25,&out);
-    for (out,expected) |actual,want| try std.testing.expectApproxEqAbs(want,actual,1e-5);
-}
-test "empty reductions scale output without reading inputs" {
-    var out: [6]f32 = @splat(4);
-    native.sgemmSync(2,3,0,1,&.{},&.{},0.5,&out);
-    for (out) |v| try std.testing.expectEqual(@as(f32,2),v);
-    native.sgemmTransBSync(2,3,0,1,&.{},&.{},0.5,&out);
-    for (out) |v| try std.testing.expectEqual(@as(f32,1),v);
-    native.sgemmTransA(2,3,0,1,&.{},&.{},0,&out);
-    for (out) |v| try std.testing.expectEqual(@as(f32,0),v);
-    native.sgemmSync(0,0,0,1,&.{},&.{},0,&.{});
-}
-test "strided output preserves padding and empty reduction" {
-    const a = [_]f32{ 1, -2, 3, 4, 5, -6 };
-    const b = [_]f32{ 1, 2, 3, -4, 5, 6, 7, 8, -9 };
-    var out: [13]f32 = @splat(17);
-    try native.sgemmTransBStrided(null, 2, 3, 3, 0.5, &a, &b, 0.25, out[1..], 6);
-    for (0..2) |row| for (0..3) |col| {
-        var expected: f32 = 17 * 0.25;
-        for (0..3) |k| expected += 0.5 * a[row*3+k] * b[col*3+k];
-        try std.testing.expectApproxEqAbs(expected, out[1+row*6+col], 1e-5);
-    };
-    for ([_]usize{0,4,5,6,10,11,12}) |i| try std.testing.expectEqual(@as(f32,17),out[i]);
-    try native.sgemmTransBStrided(null, 2, 3, 0, 1, &.{}, &.{}, 0, out[1..], 6);
-    for (0..2) |row| for (0..3) |col| { try std.testing.expectEqual(@as(f32,0),out[1+row*6+col]); };
-}
-test { std.testing.refAllDecls(native); std.testing.refAllDecls(native.openblas); }
-"""
 
 
 def run(argv, env=None, success=True):
@@ -159,7 +76,19 @@ def main():
     parser.add_argument("--openblas-library")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    with tempfile.TemporaryDirectory(prefix="antfly-openblas-test-") as tmp:
+    arch = {
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+        "aarch64": "aarch64",
+        "arm64": "aarch64",
+    }.get(platform.machine().lower())
+    if platform.system() != "Linux" or arch is None:
+        parser.error("run on Linux x86-64 or Arm64 (the probes execute natively)")
+    # Zig never evicts caches: keep fixture builds in this checkout, clean
+    # them on exit, and never put a throwaway build cache under /tmp.
+    fixture_root = root / ".zig-cache" / "openblas-fixtures"
+    fixture_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="run-", dir=fixture_root) as tmp:
         out = Path(tmp)
         (out / "fixture.c").write_text(FIXTURE)
         libs = {}
@@ -182,31 +111,38 @@ def main():
                     libs[name],
                 ]
             )
-        (out / "probe.zig").write_text(PROBE)
         cache = ["--cache-dir", out / "cache", "--global-cache-dir", out / "global"]
         run([args.zig, "test", root / "pkg/inference/build/blas.zig", *cache])
-        obj = out / "avx2.o"
-        run(
-            [
-                args.zig,
-                "build-obj",
-                root / "lib/linalg/src/x86_avx2.zig",
-                "-target",
-                "x86_64-linux-gnu",
-                "-mcpu=baseline+avx+avx2+fma+f16c",
-                "-O",
-                "fast",
-                "-fPIC",
-                f"-femit-bin={obj}",
-                *cache,
-            ]
-        )
+        objects = []
+        if arch == "x86_64":
+            # linalg dispatch references both x86 kernel objects.
+            for name, features in (
+                ("avx2", "+avx+avx2+fma+f16c"),
+                ("avx512", "+avx+avx2+fma+f16c+avx512f+avx512bw+avx512dq+avx512vl"),
+            ):
+                obj = out / f"{name}.o"
+                run(
+                    [
+                        args.zig,
+                        "build-obj",
+                        root / f"lib/linalg/src/x86_{name}.zig",
+                        "-target",
+                        f"{arch}-linux-gnu",
+                        f"-mcpu=baseline{features}",
+                        "-O",
+                        "fast",
+                        "-fPIC",
+                        f"-femit-bin={obj}",
+                        *cache,
+                    ]
+                )
+                objects.append(obj)
         for abi, enabled in (("gnu", True), ("gnu", False), ("musl", True)):
             active = enabled and abi == "gnu"
             (out / "options.zig").write_text(
-                "pub const enable_system_blas = false;\npub const enable_runtime_openblas = "
-                + str(enabled).lower()
-                + ";\n"
+                "pub const enable_metal = false;\n"
+                "pub const enable_system_blas = false;\n"
+                "pub const enable_runtime_openblas = " + str(enabled).lower() + ";\n"
             )
             binary = out / f"probe-{abi}-{enabled}"
             run(
@@ -214,30 +150,35 @@ def main():
                     args.zig,
                     "test",
                     "-lc",
-                    obj,
+                    *objects,
                     "-target",
-                    f"x86_64-linux-{abi}",
+                    f"{arch}-linux-{abi}",
                     "-mcpu=baseline",
                     "-O",
                     "safe",
                     "--dep",
-                    "native",
-                    "--dep",
-                    "inference_linalg",
-                    f"-Mroot={out / 'probe.zig'}",
-                    "--dep",
                     "build_options",
                     "--dep",
                     "inference_linalg",
-                    f"-Mnative={root / 'pkg/inference/src/backends/native.zig'}",
+                    "--dep",
+                    "antfly_platform",
+                    f"-Mroot={root / 'pkg/inference/src/openblas_probe_test.zig'}",
                     f"-Mbuild_options={out / 'options.zig'}",
+                    "--dep",
+                    "antfly_tile",
                     f"-Minference_linalg={root / 'lib/linalg/src/mod.zig'}",
+                    f"-Mantfly_tile={root / 'lib/tile/src/mod.zig'}",
+                    f"-Mantfly_platform={root / 'lib/platform/src/root.zig'}",
+                    "--test-filter",
+                    "OpenBLAS probe:",
                     "--test-no-exec",
                     f"-femit-bin={binary}",
                     *cache,
                 ]
             )
             scenarios = [
+                # Unset policy keeps native kernels even with a good library.
+                ("good", None, None, False, 0),
                 ("good", "auto", None, active, 2),
                 ("good", "off", None, False, 0),
                 ("good", "auto", "1", active, 1),
@@ -256,12 +197,14 @@ def main():
                 env = dict(
                     os.environ,
                     ANTFLY_OPENBLAS_LIBRARY=str(libs.get(name, out / "absent.so")),
-                    ANTFLY_INFERENCE_BLAS=policy,
                     ANTFLY_INFERENCE_CPU_THREADS="2",
                     EXPECT_BLAS=str(expected).lower(),
                     EXPECT_THREADS=str(count),
                 )
                 env.pop("OPENBLAS_NUM_THREADS", None)
+                env.pop("ANTFLY_INFERENCE_BLAS", None)
+                if policy is not None:
+                    env["ANTFLY_INFERENCE_BLAS"] = policy
                 if threads is not None:
                     env["OPENBLAS_NUM_THREADS"] = threads
                 result = run([binary], env)
@@ -290,7 +233,9 @@ def main():
 
         # Existing link-time BLAS must not initialize a second runtime library.
         (out / "options.zig").write_text(
-            "pub const enable_system_blas = true;\npub const enable_runtime_openblas = true;\n"
+            "pub const enable_metal = false;\n"
+            "pub const enable_system_blas = true;\n"
+            "pub const enable_runtime_openblas = true;\n"
         )
         linked = out / "linked.o"
         run([args.cc, "-c", "-fPIC", out / "fixture.c", "-o", linked])
@@ -300,25 +245,28 @@ def main():
                 args.zig,
                 "test",
                 "-lc",
-                obj,
+                *objects,
                 linked,
                 "-target",
-                "x86_64-linux-gnu",
+                f"{arch}-linux-gnu",
                 "-mcpu=baseline",
                 "-O",
                 "safe",
                 "--dep",
-                "native",
-                "--dep",
-                "inference_linalg",
-                f"-Mroot={out / 'probe.zig'}",
-                "--dep",
                 "build_options",
                 "--dep",
                 "inference_linalg",
-                f"-Mnative={root / 'pkg/inference/src/backends/native.zig'}",
+                "--dep",
+                "antfly_platform",
+                f"-Mroot={root / 'pkg/inference/src/openblas_probe_test.zig'}",
                 f"-Mbuild_options={out / 'options.zig'}",
+                "--dep",
+                "antfly_tile",
                 f"-Minference_linalg={root / 'lib/linalg/src/mod.zig'}",
+                f"-Mantfly_tile={root / 'lib/tile/src/mod.zig'}",
+                f"-Mantfly_platform={root / 'lib/platform/src/root.zig'}",
+                "--test-filter",
+                "OpenBLAS probe:",
                 "--test-no-exec",
                 f"-femit-bin={binary}",
                 *cache,

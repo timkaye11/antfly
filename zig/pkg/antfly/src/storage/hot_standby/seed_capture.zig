@@ -44,10 +44,10 @@ const lifecycle_receipt_ledger = @import("lifecycle_receipt_ledger.zig");
 const local_generation_gc = @import("local_generation_gc.zig");
 const mutation_barrier = @import("antfly_runtime_abi").mutation_barrier;
 const object_storage = @import("antfly_local_sources").storage_object_storage;
-const primary_mod = @import("primary.zig");
+const primary_mod = @import("../../replication/hot_standby/primary.zig");
 const replication_log = @import("replication_log.zig");
 const seed_artifact = @import("seed_artifact.zig");
-const standby_mod = @import("standby.zig");
+const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const validation = @import("validation.zig");
 
 pub const legacy_format_version: u16 = 1;
@@ -345,9 +345,7 @@ fn validatePublishedGCManifest(manifest: backup_manifest.ManifestView, receipt: 
 }
 
 fn validateRemoteAgainstCapture(remote: seed_artifact.Receipt, local: CaptureReceipt, local_json: []const u8) !void {
-    if (remote.format_version != seed_artifact.chunked_format_version and
-        remote.format_version != seed_artifact.topology_format_version and
-        remote.format_version != seed_artifact.format_version)
+    if (!seed_artifact.supportsArtifactVersion(remote.format_version))
         return error.LocalGCRequiresArtifactV2;
     if (!std.mem.eql(u8, remote.generation, local.generation) or
         !std.mem.eql(u8, remote.slot_name, local.slot_name) or

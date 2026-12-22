@@ -44,6 +44,8 @@ pub const default_mcp_max_tool_result_bytes: u32 = 96 * 1024;
 pub const minimum_mcp_max_tool_result_bytes: u32 = 512;
 pub const default_backup_operation_timeout_ms: u64 = 60 * 60 * 1_000;
 pub const max_backup_operation_timeout_ms: u64 = 24 * 60 * 60 * 1_000;
+pub const provider_recipe_migration = @import("provider_recipe_migration.zig");
+pub const provider_transport_route = @import("provider_transport_route.zig");
 pub const default_inference_connection_id = "default-inference";
 pub const named_inference_connection_id = "named-inference";
 pub const local_inference_connection_id = "local-inference";
@@ -74,7 +76,7 @@ pub const Config = struct {
     health_enabled: bool = true,
     health_port: ?u16 = null,
     log: ?logging_openapi.Config = null,
-    tls: ?TlsConfig = null,
+    server_tls_configured: bool = false,
     cors: ?CorsConfig = null,
     resources: platform.resource_policy.Resources = .{},
     mcp: McpConfig = .{},
@@ -129,7 +131,22 @@ pub const Config = struct {
         bind_host: ?[]const u8 = null,
         bind_port: u16 = 5432,
         max_connections: u16 = 32,
+        max_transactions: u16 = 8,
+        max_transaction_waiters: u16 = 32,
+        max_session_bytes: u32 = 256 << 20,
+        max_retained_bytes: u32 = 128 << 20,
+        transaction_wait_timeout_ms: u32 = 5000,
+        idle_transaction_timeout_ms: u32 = 60000,
         externally_protected_transport: bool = false,
+        /// Publication selected at slot creation for native no-snapshot mode.
+        /// START_REPLICATION must request the same bound publication.
+        replication_publication: ?[]const u8 = null,
+        replication_spool: ?ReplicationSpool = null,
+
+        pub const ReplicationSpool = struct {
+            directory: []const u8,
+            namespace: [32]u8,
+        };
     };
 
     pub const BackupConfig = struct {
@@ -180,22 +197,11 @@ pub const Config = struct {
         }
     };
 
-    pub const TlsConfig = struct {
-        cert: ?[]u8 = null,
-        key: ?[]u8 = null,
-
-        pub fn deinit(self: *TlsConfig, alloc: std.mem.Allocator) void {
-            if (self.cert) |value| alloc.free(value);
-            if (self.key) |value| alloc.free(value);
-            self.* = undefined;
-        }
-    };
-
     /// The Zig HTTP server currently relies on trusted reverse-proxy TLS
     /// termination. Every role must reject a configured server TLS block
     /// instead of silently serving plaintext.
-    pub fn validateServerTlsConfig(tls: ?TlsConfig) !void {
-        if (tls != null) return error.ServerTlsUnsupported;
+    pub fn validateServerTlsConfig(configured: bool) !void {
+        if (configured) return error.ServerTlsUnsupported;
     }
 
     pub const LakeCacheConfig = struct {
@@ -222,8 +228,16 @@ pub const Config = struct {
         navigation_warming: struct { enabled: bool = true } = .{},
         query_cursors: struct {
             retention_ms: u64 = 300_000,
+            /// Per-shard disposable local cursor cache.
             max_native_cuts: usize = 64,
             max_native_retained_bytes: u64 = 64 * 1024 * 1024 * 1024,
+            /// Store-wide durable bindings and conservative inventory bytes.
+            max_durable_native_cuts: usize = 4096,
+            max_durable_native_bytes: u64 = 64 * 1024 * 1024 * 1024,
+            /// One optional local checkpoint; never a speculative durable upload.
+            max_native_warm_bytes: u64 = 256 * 1024 * 1024,
+            /// Explicit opt-in only. Serverless immutable reads use their own pins.
+            background_warming: ?bool = null,
         } = .{},
         text_cache: struct {
             /// Maximum corpus admitted by one streaming ranking window.
@@ -240,6 +254,11 @@ pub const Config = struct {
             max_marked: usize = 262144,
             max_read_bytes: u64 = 512 * 1024 * 1024,
         } = .{},
+
+        pub fn nativeSnapshotWarmingEnabled(self: LakeIndexConfig, deployment: DeploymentMode) bool {
+            _ = deployment;
+            return self.query_cursors.background_warming orelse false;
+        }
     };
 
     pub const StorageConfig = struct {
@@ -303,14 +322,7 @@ pub const Config = struct {
         max_savepoints: usize = 64,
     };
 
-    /// Hot-standby settings, read from the `hot_standby` config section (or the
-    /// deprecated `ha` alias, accepted for one minor release; if both are
-    /// present `hot_standby` wins and `ha` is ignored). Every field mirrors an
-    /// `antfly standalone --ha-*` flag; the runtime fills flags that were not
-    /// given from here, and `antfly ha --config` reads the same section to find
-    /// the node's HA state and admin endpoint. Enum-valued sync fields are kept
-    /// as strings and parsed by the runtime's flag parsers so both surfaces
-    /// accept exactly the same spellings.
+    /// Settings shared by standalone startup and the standby admin CLI.
     pub const HotStandbyConfig = struct {
         admin_url: ?[]const u8 = null,
         admin_token_env: ?[]const u8 = null,
@@ -457,7 +469,6 @@ pub const Config = struct {
         memorilla: platform.inference_settings.Memorilla = .{},
         max_loaded_models: ?i64 = null,
         http_max_body_mb: usize = 10,
-        pool_size: usize = 2,
 
         pub fn deinit(self: *InferenceConfig, alloc: std.mem.Allocator) void {
             self.memorilla.deinit(alloc);
@@ -584,25 +595,93 @@ pub const Config = struct {
     pub const InferenceConnectionConfig = struct {
         provider: []u8,
         url: ?[]u8 = null,
+        discovery_url: ?[]u8 = null,
         api_key: ?[]u8 = null,
+        tls_ca_file: ?[]u8 = null,
+        allow_private_ips: ?bool = null,
+        headers: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+        attribution: ?InferenceAttribution = null,
+
         region: ?[]u8 = null,
         project_id: ?[]u8 = null,
         location: ?[]u8 = null,
         credentials_path: ?[]u8 = null,
         workspace_id: ?[]u8 = null,
+        account_id: ?[]u8 = null,
+        gateway_id: ?[]u8 = null,
         max_image_input_tokens: ?u64 = null,
         names: []const []u8 = &.{},
         configured_model_types: []const []u8 = &.{},
 
+        pub const InferenceAttribution = struct {
+            header: []u8,
+            principals: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+            workloads: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+            tenants: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+            projects: std.StringArrayHashMapUnmanaged([]u8) = .empty,
+
+            fn deinit(self: *InferenceAttribution, alloc: std.mem.Allocator) void {
+                alloc.free(self.header);
+                deinitInferenceHeaderMap(alloc, &self.principals);
+                deinitInferenceHeaderMap(alloc, &self.workloads);
+                deinitInferenceHeaderMap(alloc, &self.tenants);
+                deinitInferenceHeaderMap(alloc, &self.projects);
+            }
+        };
+
+        /// Resolve per-invocation secrets into a supplied arena, then bind the
+        /// caller's transport limits to this operator-configured destination.
+        pub fn clientConfig(self: InferenceConnectionConfig, arena: std.mem.Allocator, secret_store: ?*secrets.FileStore, base: @import("httpx").ClientConfig) !@import("httpx").ClientConfig {
+            return self.clientConfigForPrincipal(arena, secret_store, base, null);
+        }
+
+        pub fn clientConfigForPrincipal(self: InferenceConnectionConfig, arena: std.mem.Allocator, secret_store: ?*secrets.FileStore, base: @import("httpx").ClientConfig, principal: ?[]const u8) !@import("httpx").ClientConfig {
+            return self.clientConfigForIdentity(arena, secret_store, base, if (principal) |name| .{ .principal = name } else null);
+        }
+
+        pub fn clientConfigForIdentity(self: InferenceConnectionConfig, arena: std.mem.Allocator, secret_store: ?*secrets.FileStore, base: @import("httpx").ClientConfig, identity: ?InferenceAttributionIdentity) !@import("httpx").ClientConfig {
+            return self.clientConfigForIdentityWithDefaultURL(arena, secret_store, base, identity, null);
+        }
+
+        pub fn clientConfigForIdentityWithDefaultURL(self: InferenceConnectionConfig, arena: std.mem.Allocator, secret_store: ?*secrets.FileStore, base: @import("httpx").ClientConfig, identity: ?InferenceAttributionIdentity, default_url: ?[]const u8) !@import("httpx").ClientConfig {
+            var config = try self.transportConfigWithDefaultURL(base, default_url);
+            config.default_headers = try resolveInferenceHeadersForIdentity(arena, secret_store, self.headers, self.attribution, identity);
+            return config;
+        }
+
+        pub fn transportConfig(self: InferenceConnectionConfig, base: @import("httpx").ClientConfig) !@import("httpx").ClientConfig {
+            return self.transportConfigWithDefaultURL(base, null);
+        }
+
+        pub fn transportConfigWithDefaultURL(self: InferenceConnectionConfig, base: @import("httpx").ClientConfig, default_url: ?[]const u8) !@import("httpx").ClientConfig {
+            const url = self.url orelse default_url orelse return error.ConnectionURLMissing;
+            if (!validInferenceURL(url)) return error.InvalidConnectionURL;
+            var config = base;
+            config.equivalent_route = try @import("provider_transport_route.zig").configured();
+            config.request_origin = @import("httpx").Uri.parse(url) catch return error.InvalidConnectionURL;
+            config.base_url = null;
+            config.tls_ca_file = self.tls_ca_file;
+            config.address_filter = inferenceAddressFilter(self.allow_private_ips) orelse config.address_filter;
+            config.verify_ssl = true;
+            config.cookies_enabled = false;
+            return config;
+        }
+
         pub fn deinit(self: *InferenceConnectionConfig, alloc: std.mem.Allocator) void {
             alloc.free(self.provider);
             if (self.url) |value| alloc.free(value);
+            if (self.discovery_url) |value| alloc.free(value);
             if (self.api_key) |value| alloc.free(value);
+            if (self.tls_ca_file) |value| alloc.free(value);
             if (self.region) |value| alloc.free(value);
             if (self.project_id) |value| alloc.free(value);
             if (self.location) |value| alloc.free(value);
             if (self.credentials_path) |value| alloc.free(value);
             if (self.workspace_id) |value| alloc.free(value);
+            if (self.account_id) |value| alloc.free(value);
+            if (self.gateway_id) |value| alloc.free(value);
+            deinitInferenceHeaderMap(alloc, &self.headers);
+            if (self.attribution) |*attribution| attribution.deinit(alloc);
             freeOwnedStringSlice(alloc, self.names);
             freeOwnedStringSlice(alloc, self.configured_model_types);
             self.* = undefined;
@@ -793,6 +872,7 @@ pub const Config = struct {
             else => return error.InvalidConfig,
         };
 
+        if (raw_root.contains("ha")) return error.InvalidConfig;
         if (raw_root.get("secrets")) |value| {
             var secret_config = try secrets.parseConfig(alloc, value);
             secret_config.deinit();
@@ -935,28 +1015,75 @@ pub const Config = struct {
         errdefer memorilla.deinit(alloc);
         var pgwire: ?PgwireConfig = null;
         if (root.get("pgwire")) |value| {
-            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "externally_protected_transport" });
+            try validateObjectMemberFields(root, "pgwire", &.{ "enabled", "bind_host", "bind_port", "max_connections", "max_transactions", "max_transaction_waiters", "max_session_bytes", "max_retained_bytes", "transaction_wait_timeout_ms", "idle_transaction_timeout_ms", "externally_protected_transport", "replication_publication", "replication_spool" });
             const object = switch (value) {
                 .object => |object| object,
                 else => return error.InvalidConfig,
             };
             const port = try optionalU32Field(object, "bind_port") orelse 5432;
             const connections_count = try optionalU32Field(object, "max_connections") orelse 32;
+            const defaults = PgwireConfig{};
+            const transactions = try optionalU32Field(object, "max_transactions") orelse defaults.max_transactions;
+            const waiters = try optionalU32Field(object, "max_transaction_waiters") orelse defaults.max_transaction_waiters;
+            const session_bytes = try optionalU32Field(object, "max_session_bytes") orelse defaults.max_session_bytes;
+            const retained_bytes = try optionalU32Field(object, "max_retained_bytes") orelse defaults.max_retained_bytes;
+            if (session_bytes == 0 or retained_bytes == 0) return error.InvalidConfig;
+            const wait_ms = try optionalU32Field(object, "transaction_wait_timeout_ms") orelse defaults.transaction_wait_timeout_ms;
+            const idle_transaction_ms = try optionalU32Field(object, "idle_transaction_timeout_ms") orelse defaults.idle_transaction_timeout_ms;
+            if (idle_transaction_ms == 0) return error.InvalidConfig;
+            if (transactions == 0 or transactions > 65535 or waiters > 65535 or wait_ms == 0) return error.InvalidConfig;
             if (port == 0 or port > 65535 or connections_count == 0 or connections_count > 65535) return error.InvalidConfig;
             const host = if (object.get("bind_host")) |host| switch (host) {
                 .string => |string| string,
                 else => return error.InvalidConfig,
             } else null;
             if (host) |name| if (name.len == 0 or name.len > 253) return error.InvalidConfig;
+            const publication = if (object.get("replication_publication")) |name| switch (name) {
+                .string => |string| string,
+                else => return error.InvalidConfig,
+            } else null;
+            if (publication) |name| {
+                if (name.len == 0 or name.len > 63 or !std.unicode.utf8ValidateSlice(name) or std.mem.indexOfScalar(u8, name, 0) != null)
+                    return error.InvalidConfig;
+            }
+            const spool: ?PgwireConfig.ReplicationSpool = if (object.get("replication_spool")) |spool_value| spool_config: {
+                try validateObjectMemberFields(object, "replication_spool", &.{ "directory", "namespace" });
+                const fields = spool_value.object;
+                const directory = fields.get("directory") orelse return error.InvalidConfig;
+                const namespace = fields.get("namespace") orelse return error.InvalidConfig;
+                if (directory != .string or namespace != .string or
+                    !std.fs.path.isAbsolute(directory.string) or directory.string.len > 4096 or
+                    std.mem.indexOfScalar(u8, directory.string, 0) != null or namespace.string.len != 64)
+                    return error.InvalidConfig;
+                var id: [32]u8 = undefined;
+                _ = std.fmt.hexToBytes(&id, namespace.string) catch return error.InvalidConfig;
+                if (std.mem.allEqual(u8, &id, 0)) return error.InvalidConfig;
+                break :spool_config .{ .directory = try alloc.dupe(u8, directory.string), .namespace = id };
+            } else null;
+            errdefer if (spool) |parsed_spool| alloc.free(parsed_spool.directory);
+            const owned_publication = if (publication) |name| try alloc.dupe(u8, name) else null;
+            errdefer if (owned_publication) |name| alloc.free(name);
             pgwire = .{
                 .enabled = try optionalBoolField(object, "enabled") orelse false,
                 .bind_port = @intCast(port),
                 .max_connections = @intCast(connections_count),
+                .max_transactions = @intCast(transactions),
+                .max_transaction_waiters = @intCast(waiters),
+                .max_session_bytes = session_bytes,
+                .max_retained_bytes = retained_bytes,
+                .transaction_wait_timeout_ms = wait_ms,
+                .idle_transaction_timeout_ms = idle_transaction_ms,
                 .externally_protected_transport = try optionalBoolField(object, "externally_protected_transport") orelse false,
                 .bind_host = if (host) |name| try alloc.dupe(u8, name) else null,
+                .replication_publication = owned_publication,
+                .replication_spool = spool,
             };
         }
-        errdefer if (pgwire) |wire| if (wire.bind_host) |host| alloc.free(host);
+        errdefer if (pgwire) |wire| {
+            if (wire.bind_host) |host| alloc.free(host);
+            if (wire.replication_publication) |publication| alloc.free(publication);
+            if (wire.replication_spool) |spool| alloc.free(spool.directory);
+        };
         return .{
             .pgwire = pgwire,
             .connectors = connectors,
@@ -973,10 +1100,7 @@ pub const Config = struct {
             else
                 default_health_port,
             .log = validated.value.log,
-            .tls = if (validated.value.tls) |tls| .{
-                .cert = if (tls.cert) |value| try alloc.dupe(u8, value) else null,
-                .key = if (tls.key) |value| try alloc.dupe(u8, value) else null,
-            } else null,
+            .server_tls_configured = if (root.get("tls")) |v| v != .null else false,
             .cors = if (validated.value.cors) |cors| try corsFromOpenApi(alloc, cors) else null,
             .resources = resources,
             .mcp = .{ .max_tool_result_bytes = mcp_max_tool_result_bytes },
@@ -990,10 +1114,7 @@ pub const Config = struct {
             .lake_cache = lake_cache,
             .lake_indexes = lake_indexes,
             .transaction_sessions = try transactionSessionConfigFromOpenApi(validated.value.transaction_sessions),
-            // `hot_standby` is the current config key; `ha` is accepted for one
-            // minor release as a deprecated alias. If both are set, `hot_standby`
-            // wins and `ha` is silently ignored (no conflict error).
-            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby orelse validated.value.ha),
+            .ha = try hotStandbyConfigFromOpenApi(alloc, validated.value.hot_standby),
             .inference = if (validated.value.inference) |inference| .{
                 .api_url = if (inference.api_url) |url| (if (url.len > 0) try alloc.dupe(u8, url) else null) else null,
                 .api_key = try rawOptionalStringField(alloc, raw_root.get("inference"), "api_key"),
@@ -1010,7 +1131,6 @@ pub const Config = struct {
                 .memorilla = memorilla,
                 .max_loaded_models = inference.max_loaded_models,
                 .http_max_body_mb = if (inference.http_max_body_mb) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 10,
-                .pool_size = if (inference.pool_size) |value| std.math.cast(usize, value) orelse return error.InvalidConfig else 2,
             } else .{},
             .remote_content = try remoteContentForConnections(alloc, raw_root.get("remote_content"), &connections),
             .connections = connections,
@@ -1181,7 +1301,7 @@ pub const Config = struct {
         const has_lite = value.lite != null;
         const has_local = value.local != null;
         const has_object = value.object != null;
-        const selected_count: u8 = @intFromBool(has_lite) + @intFromBool(has_local) + @intFromBool(has_object);
+        const selected_count: u8 = @as(u8, @intFromBool(has_lite)) + @as(u8, @intFromBool(has_local)) + @as(u8, @intFromBool(has_object));
         if (selected_count > 1) return error.InvalidConfig;
 
         switch (engine) {
@@ -1231,8 +1351,11 @@ pub const Config = struct {
     }
 
     pub fn deinit(self: *Config) void {
-        if (self.pgwire) |wire| if (wire.bind_host) |host| self.registry.allocator.free(host);
-        if (self.tls) |*tls| tls.deinit(self.registry.allocator);
+        if (self.pgwire) |wire| {
+            if (wire.bind_host) |host| self.registry.allocator.free(host);
+            if (wire.replication_publication) |publication| self.registry.allocator.free(publication);
+            if (wire.replication_spool) |spool| self.registry.allocator.free(spool.directory);
+        }
         if (self.cors) |*cors| cors.deinit(self.registry.allocator);
         self.metadata.deinit(self.registry.allocator);
         self.storage.deinit(self.registry.allocator);
@@ -1453,6 +1576,14 @@ fn optionalU64Field(root: std.json.ObjectMap, field_name: []const u8) !?u64 {
         .integer => std.math.cast(u64, value.integer) orelse error.InvalidConfig,
         else => error.InvalidConfig,
     };
+}
+
+test "common config rejects multiple storage engines without integer overflow" {
+    for ([_][]const u8{
+        "{\"storage\":{\"engine\":\"local\",\"local\":{},\"object\":{\"connection\":\"data\",\"bucket\":\"data\"}}}",
+        "{\"storage\":{\"engine\":\"local\",\"local\":{},\"lite\":{\"path\":\"data.aflite\"}}}",
+        "{\"storage\":{\"engine\":\"local\",\"local\":{},\"lite\":{\"path\":\"data.aflite\"},\"object\":{\"connection\":\"data\",\"bucket\":\"data\"}}}",
+    }) |raw| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, raw));
 }
 
 test "common config keeps Lite as a storage engine independent of standalone topology" {
@@ -1838,26 +1969,111 @@ pub fn remoteContentSecurityJsonAlloc(
     return try std.json.Stringify.valueAlloc(alloc, security, .{});
 }
 
-/// Preserve scoped GCS content connections as well as destination policy
-/// across the storage-owner boundary. Secret references stay unresolved until
-/// the destination has passed connection selection and scope validation.
+/// Preserve destination policy and every scoped credential (S3, HTTP and GCS)
+/// across the storage-owner boundary, where table enrichments render remote
+/// templates. Secret references stay unresolved until the destination has
+/// passed credential selection and scope validation.
 pub fn remoteContentSnapshotJsonAlloc(
     alloc: std.mem.Allocator,
     remote_content: *const scraping.RemoteContentConfig,
 ) ![]u8 {
     var snapshot = try remote_content.acquire();
     defer snapshot.deinit();
-    const config = snapshot.config;
-    const entries = try alloc.alloc(scraping.RemoteContentSnapshotData.NamedGcsConnection, config.gcs_connections.count());
-    defer alloc.free(entries);
-    var it = config.gcs_connections.iterator();
-    var index: usize = 0;
-    while (it.next()) |entry| : (index += 1) {
-        entries[index] = .{ .name = entry.key_ptr.*, .connection = entry.value_ptr.* };
+    return remoteContentConfigJsonAlloc(alloc, snapshot.config);
+}
+
+pub const RemoteContentSnapshotUpdate = struct {
+    revision: [32]u8,
+    /// Null means the caller's revision still names the acquired publication.
+    json: ?[]u8 = null,
+};
+
+test "remote content snapshot updates hash mutable configurations and roll back allocation failures" {
+    const Harness = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var data = try std.json.parseFromSlice(scraping.RemoteContentSnapshotData, alloc,
+                \\{"default_s3":"r2","s3":[{"name":"r2","credential":{"buckets":["media"],"secret_access_key":"${secret:key}"}}],"http":[{"name":"github","base_url":"https://api.github.com/","headers":[{"name":"Authorization","value":"${secret:token}"}]}]}
+            , .{ .allocate = .alloc_always });
+            defer data.deinit();
+            var config = try data.value.configAlloc(alloc);
+            defer scraping.RemoteContentSnapshotData.deinitConfig(&config, alloc);
+            const facade = &config;
+            const initial = try remoteContentSnapshotUpdateAlloc(alloc, facade, null);
+            defer alloc.free(initial.json.?);
+            const same = try remoteContentSnapshotUpdateAlloc(alloc, facade, &initial.revision);
+            try std.testing.expect(same.json == null);
+            facade.http.getPtr("github").?.headers.clearRetainingCapacity();
+            // Removed strings still belong to the parsed snapshot arena.
+            const changed = try remoteContentSnapshotUpdateAlloc(alloc, facade, &initial.revision);
+            defer alloc.free(changed.json.?);
+            try std.testing.expect(!std.mem.eql(u8, &initial.revision, &changed.revision));
+            var parsed = try std.json.parseFromSlice(scraping.RemoteContentSnapshotData, alloc, changed.json.?, .{ .allocate = .alloc_always });
+            defer parsed.deinit();
+            var restored = try parsed.value.configAlloc(alloc);
+            defer scraping.RemoteContentSnapshotData.deinitConfig(&restored, alloc);
+            try std.testing.expectEqualStrings("${secret:key}", restored.getS3("r2").?.secret_access_key.?);
+            try std.testing.expectEqual(@as(usize, 0), restored.getHttp("github").?.headers.count());
+        }
+    };
+    try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+}
+
+/// Check the identity held by the same lease as the configuration. A separate
+/// health read could race a reload and associate bytes with the wrong revision.
+/// Publishers without immutable identities retain the safe serialize/hash path.
+/// That fallback costs O(serialized configuration bytes) even when unchanged;
+/// a cheap warm path requires a revision bound to an immutable publication.
+pub fn remoteContentSnapshotUpdateAlloc(
+    alloc: std.mem.Allocator,
+    remote_content: *const scraping.RemoteContentConfig,
+    previous: ?*const [32]u8,
+) !RemoteContentSnapshotUpdate {
+    var snapshot = try remote_content.acquire();
+    defer snapshot.deinit();
+    if (snapshot.revision) |revision| {
+        if (previous) |old| if (std.mem.eql(u8, old, &revision)) return .{ .revision = revision };
     }
-    return try std.json.Stringify.valueAlloc(alloc, scraping.RemoteContentSnapshotData{
+    const json = try remoteContentConfigJsonAlloc(alloc, snapshot.config);
+    const revision = snapshot.revision orelse blk: {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(json, &hash, .{});
+        break :blk hash;
+    };
+    if (previous) |old| if (std.mem.eql(u8, old, &revision)) {
+        alloc.free(json);
+        return .{ .revision = revision };
+    };
+    return .{ .revision = revision, .json = json };
+}
+
+fn remoteContentConfigJsonAlloc(alloc: std.mem.Allocator, config: *const scraping.RemoteContentConfig) ![]u8 {
+    const Data = scraping.RemoteContentSnapshotData;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+
+    const s3 = try scratch.alloc(Data.NamedS3Credential, config.s3.count());
+    for (config.s3.keys(), config.s3.values(), s3) |name, credential, *out| {
+        out.* = .{ .name = name, .credential = credential };
+    }
+    const http = try scratch.alloc(Data.NamedHttpCredential, config.http.count());
+    for (config.http.keys(), config.http.values(), http) |name, credential, *out| {
+        const headers = try scratch.alloc(Data.NamedHttpCredential.Header, credential.headers.count());
+        for (credential.headers.keys(), credential.headers.values(), headers) |header_name, value, *header| {
+            header.* = .{ .name = header_name, .value = value };
+        }
+        out.* = .{ .name = name, .base_url = credential.base_url, .headers = headers, .security = credential.security };
+    }
+    const gcs = try scratch.alloc(Data.NamedGcsConnection, config.gcs_connections.count());
+    for (config.gcs_connections.keys(), config.gcs_connections.values(), gcs) |name, connection, *out| {
+        out.* = .{ .name = name, .connection = connection };
+    }
+    return try std.json.Stringify.valueAlloc(alloc, Data{
         .security = config.security orelse .{},
-        .gcs_connections = entries,
+        .default_s3 = config.default_s3,
+        .s3 = s3,
+        .http = http,
+        .gcs_connections = gcs,
     }, .{});
 }
 
@@ -2113,24 +2329,367 @@ fn parseConnectionConfig(alloc: std.mem.Allocator, value: std.json.Value) !Confi
     return connection;
 }
 
+pub const InferenceModelReference = struct {
+    connection: []const u8,
+    model: []const u8,
+
+    pub fn parse(id: []const u8) !?InferenceModelReference {
+        const prefix = "connections/";
+        if (!std.mem.startsWith(u8, id, prefix)) return null;
+        const rest = id[prefix.len..];
+        const separator = std.mem.indexOf(u8, rest, "/models/") orelse return error.InvalidModelIdentity;
+        const connection = rest[0..separator];
+        const model = rest[separator + "/models/".len ..];
+        if (connection.len == 0 or model.len == 0 or std.mem.indexOfScalar(u8, connection, '/') != null) return error.InvalidModelIdentity;
+        try validateInferenceModelPath(model);
+        return .{ .connection = connection, .model = model };
+    }
+};
+
+pub fn validateInferenceModelPath(model: []const u8) !void {
+    for (model) |byte| {
+        if (std.ascii.isControl(byte) or std.mem.indexOfScalar(u8, "?%#\\", byte) != null)
+            return error.InvalidModelIdentity;
+    }
+    var segments = std.mem.splitScalar(u8, model, '/');
+    while (segments.next()) |segment| {
+        if (segment.len == 0 or std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, ".."))
+            return error.InvalidModelIdentity;
+    }
+}
+
+test "connection model references preserve qualified model names and reject unsafe paths" {
+    const valid = (try InferenceModelReference.parse("connections/aws/models/vendor/model:0")).?;
+    try std.testing.expectEqualStrings("vendor/model:0", valid.model);
+    for ([_][]const u8{ "a/../b", "a//b", "a?b", "a%2fb", "a\x00b" }) |model| {
+        try std.testing.expectError(error.InvalidModelIdentity, validateInferenceModelPath(model));
+    }
+}
+
+pub fn resolveInferenceConnection(connections: *const Config.ConnectionsConfig, id: []const u8, capability: []const u8) !Config.InferenceConnectionConfig {
+    const connection = connections.get(id) orelse return error.ConnectionNotFound;
+    if (connection.kind != .inference) return error.ConnectionNotInference;
+    try requireInferenceCapability(connection.capabilities, capability);
+    return connection.inference orelse error.InvalidConfig;
+}
+
+pub fn requireInferenceCapability(capabilities: []const []const u8, required: []const u8) !void {
+    for (capabilities) |capability| {
+        if (std.mem.eql(u8, capability, required)) return;
+    }
+    return error.ConnectionCapabilityMissing;
+}
+
+pub fn inferenceAddressFilter(allow_private_ips: ?bool) ?@import("httpx").AddressFilter {
+    if (allow_private_ips == false) return scraping.globalAddressFilter();
+    return null;
+}
+
+pub fn validInferenceURL(raw_url: []const u8) bool {
+    if (std.mem.indexOfAny(u8, raw_url, "?#") != null) return false;
+    const parsed = std.Uri.parse(raw_url) catch return false;
+    return parsed.host != null and parsed.user == null and parsed.password == null and
+        (std.ascii.eqlIgnoreCase(parsed.scheme, "http") or std.ascii.eqlIgnoreCase(parsed.scheme, "https"));
+}
+
+// The allocator belongs to the invocation or discovery request arena.
+pub fn resolveInferenceHeaders(
+    arena: std.mem.Allocator,
+    secret_store: ?*secrets.FileStore,
+    raw_headers: std.StringArrayHashMapUnmanaged([]u8),
+) ![]const [2][]const u8 {
+    if (raw_headers.count() == 0) return &.{};
+    if (raw_headers.count() > max_inference_connection_headers) return error.InvalidConfig;
+    const headers = try arena.alloc([2][]const u8, raw_headers.count());
+    for (raw_headers.keys(), raw_headers.values(), headers) |name, raw, *header| {
+        const value = try secrets.resolveReferenceOwned(arena, secret_store, raw);
+        if (!validInferenceHeaderValue(value)) return error.InvalidConfig;
+        header.* = .{ name, value };
+    }
+    return headers;
+}
+
+fn deinitInferenceHeaderMap(alloc: std.mem.Allocator, headers: *std.StringArrayHashMapUnmanaged([]u8)) void {
+    for (headers.keys(), headers.values()) |key, value| {
+        alloc.free(key);
+        alloc.free(value);
+    }
+    headers.deinit(alloc);
+}
+
+pub const InferenceAttributionScope = struct { tenant: []const u8, project: ?[]const u8 = null };
+
+pub const InferenceAttributionIdentity = union(enum) {
+    principal: []const u8,
+    scope: InferenceAttributionScope,
+    workload: Workload,
+
+    pub const Workload = struct {
+        operation: enum { index_embed, index_extract, index_generate, index_decide, index_transcribe, index_read },
+        physical_table: []const u8,
+    };
+
+    pub fn billingScope(identity: ?InferenceAttributionIdentity) ?InferenceAttributionScope {
+        return switch (identity orelse return null) {
+            .scope => |value| value,
+            else => null,
+        };
+    }
+};
+
+/// The caller supplies metadata from an authenticated identity. The slices
+/// borrow the supplied arena and are suitable for an admission-time snapshot.
+pub fn inferenceScopeFromAuthenticatedMetadata(arena: std.mem.Allocator, metadata_json: []const u8) !?InferenceAttributionScope {
+    if (metadata_json.len == 0) return null;
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, metadata_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    if (value != .object) return null;
+    const tenant = value.object.get("tenant_id");
+    const project = value.object.get("project_id");
+    if (tenant == null and project == null) return null;
+    // An explicitly malformed scope must fail the scope lookup rather than
+    // letting a mixed policy charge a different username billing account.
+    if (tenant == null or tenant.? != .string or (project != null and project.? != .string))
+        return .{ .tenant = "" };
+    return .{ .tenant = tenant.?.string, .project = if (project) |attribute| attribute.string else null };
+}
+
+pub fn authenticatedInferenceAttribution(
+    mapping: ?Config.InferenceConnectionConfig.InferenceAttribution,
+    principal: ?[]const u8,
+    scope: ?InferenceAttributionScope,
+) ?InferenceAttributionIdentity {
+    const rules = mapping orelse return null;
+    const username = principal orelse return null;
+    if (scope) |value| {
+        if (rules.tenants.count() != 0 or rules.projects.count() != 0) return .{ .scope = value };
+    }
+    return .{ .principal = username };
+}
+
+pub fn resolveAttributedInferenceHeaders(
+    arena: std.mem.Allocator,
+    secret_store: ?*secrets.FileStore,
+    static: std.StringArrayHashMapUnmanaged([]u8),
+    attribution: ?Config.InferenceConnectionConfig.InferenceAttribution,
+    principal: ?[]const u8,
+) ![]const [2][]const u8 {
+    return resolveInferenceHeadersForIdentity(arena, secret_store, static, attribution, if (principal) |name| .{ .principal = name } else null);
+}
+
+pub fn resolveInferenceHeadersForIdentity(
+    arena: std.mem.Allocator,
+    secret_store: ?*secrets.FileStore,
+    static: std.StringArrayHashMapUnmanaged([]u8),
+    attribution: ?Config.InferenceConnectionConfig.InferenceAttribution,
+    identity: ?InferenceAttributionIdentity,
+) ![]const [2][]const u8 {
+    const mapping = attribution orelse return resolveInferenceHeaders(arena, secret_store, static);
+    const raw = try selectInferenceAttribution(arena, mapping, identity);
+    const value = try secrets.resolveReferenceOwned(arena, secret_store, raw);
+    if (!validInferenceHeaderValue(value)) return error.InvalidConfig;
+    const fixed = try resolveInferenceHeaders(arena, secret_store, static);
+    const header = [_][2][]const u8{.{ mapping.header, value }};
+    return std.mem.concat(arena, [2][]const u8, &.{ fixed, &header });
+}
+
+fn validAttributionScopeComponent(value: []const u8) bool {
+    if (value.len == 0) return false;
+    for (value) |byte| if (byte == '/' or std.ascii.isControl(byte)) return false;
+    return true;
+}
+
+pub fn selectInferenceAttribution(
+    scratch: std.mem.Allocator,
+    mapping: Config.InferenceConnectionConfig.InferenceAttribution,
+    identity: ?InferenceAttributionIdentity,
+) ![]const u8 {
+    return switch (identity orelse return error.InferenceAttributionDenied) {
+        .principal => |username| mapping.principals.get(username),
+        .scope => |scope| blk: {
+            if (!validAttributionScopeComponent(scope.tenant)) return error.InferenceAttributionDenied;
+            const project = scope.project orelse break :blk mapping.tenants.get(scope.tenant);
+            if (!validAttributionScopeComponent(project)) return error.InferenceAttributionDenied;
+            const key = try std.fmt.allocPrint(scratch, "{s}/{s}", .{ scope.tenant, project });
+            break :blk mapping.projects.get(key);
+        },
+        .workload => |workload| blk: {
+            if (workload.physical_table.len == 0) return error.InferenceAttributionDenied;
+            const key = try std.fmt.allocPrint(scratch, "{s}/{s}", .{ @tagName(workload.operation), workload.physical_table });
+            break :blk mapping.workloads.get(key);
+        },
+    } orelse return error.InferenceAttributionDenied;
+}
+
+pub const InferenceRequestHeaders = struct {
+    fixed: std.StringArrayHashMapUnmanaged([]u8),
+    billing: ?[2][]const u8,
+    secret_store: ?*secrets.FileStore,
+
+    /// Retain the authorized unresolved references. The immutable connection
+    /// config and secret store outlive the client holding this source.
+    pub fn init(arena: std.mem.Allocator, connection: Config.InferenceConnectionConfig, secret_store: ?*secrets.FileStore, identity: ?InferenceAttributionIdentity) !InferenceRequestHeaders {
+        const billing: ?[2][]const u8 = if (connection.attribution) |mapping|
+            .{ mapping.header, try selectInferenceAttribution(arena, mapping, identity) }
+        else
+            null;
+        return .{ .fixed = connection.headers, .billing = billing, .secret_store = secret_store };
+    }
+
+    pub fn source(self: *const InferenceRequestHeaders) @import("httpx").RequestHeaders {
+        return .{ .context = self, .apply = apply };
+    }
+
+    fn apply(raw: *const anyopaque, out: *@import("httpx").Headers) !void {
+        const self: *const InferenceRequestHeaders = @ptrCast(@alignCast(raw));
+        for (self.fixed.keys(), self.fixed.values()) |name, reference| {
+            try self.applyOne(out, name, reference);
+        }
+        if (self.billing) |billing| try self.applyOne(out, billing[0], billing[1]);
+    }
+
+    fn applyOne(self: *const InferenceRequestHeaders, out: *@import("httpx").Headers, name: []const u8, reference: []const u8) !void {
+        if (secrets.parseSecretReference(reference) == null) {
+            if (!validInferenceHeaderValue(reference)) return error.InvalidConfig;
+            return out.set(name, reference);
+        }
+        const value = try secrets.resolveReferenceOwned(out.allocator, self.secret_store, reference);
+        defer {
+            std.crypto.secureZero(u8, value);
+            out.allocator.free(value);
+        }
+        if (!validInferenceHeaderValue(value)) return error.InvalidConfig;
+        try out.set(name, value);
+    }
+};
+
+fn parseInferenceAttribution(alloc: std.mem.Allocator, value: std.json.Value) !Config.InferenceConnectionConfig.InferenceAttribution {
+    if (value != .object or !objectContainsOnly(value.object, &.{ "header", "principals", "workloads", "tenants", "projects" })) return error.InvalidConfig;
+    var result: Config.InferenceConnectionConfig.InferenceAttribution = .{ .header = try requiredStringFieldDup(alloc, value.object, "header") };
+    errdefer result.deinit(alloc);
+    if (!validInferenceHeaderName(result.header)) return error.InvalidConfig;
+    if (value.object.get("principals")) |principals| try parseInferenceAttributionMap(alloc, principals, &result.principals);
+    if (value.object.get("workloads")) |workloads| try parseInferenceAttributionMap(alloc, workloads, &result.workloads);
+    if (value.object.get("tenants")) |tenants| try parseInferenceAttributionMap(alloc, tenants, &result.tenants);
+    if (value.object.get("projects")) |projects| try parseInferenceAttributionMap(alloc, projects, &result.projects);
+    if (result.principals.count() == 0 and result.workloads.count() == 0 and result.tenants.count() == 0 and result.projects.count() == 0) return error.InvalidConfig;
+    return result;
+}
+
+fn parseInferenceAttributionMap(alloc: std.mem.Allocator, value: std.json.Value, result: *std.StringArrayHashMapUnmanaged([]u8)) !void {
+    if (value != .object) return error.InvalidConfig;
+    for (value.object.keys(), value.object.values()) |name, raw| {
+        if (name.len == 0 or raw != .string or !validInferenceHeaderValue(raw.string)) return error.InvalidConfig;
+        const key = try alloc.dupe(u8, name);
+        errdefer alloc.free(key);
+        const billing_value = try alloc.dupe(u8, raw.string);
+        errdefer alloc.free(billing_value);
+        try result.put(alloc, key, billing_value);
+    }
+}
+
+pub const max_inference_connection_headers = 16;
+
 fn parseInferenceConnectionConfig(alloc: std.mem.Allocator, value: std.json.Value) !Config.InferenceConnectionConfig {
     if (value != .object) return error.InvalidConfig;
-    if (!objectContainsOnly(value.object, &.{ "provider", "url", "api_key", "region", "project_id", "location", "credentials_path", "workspace_id", "names", "configured_model_types", "max_image_input_tokens" })) return error.InvalidConfig;
+    if (!objectContainsOnly(value.object, &.{ "provider", "url", "discovery_url", "api_key", "tls_ca_file", "allow_private_ips", "headers", "attribution", "region", "project_id", "location", "credentials_path", "workspace_id", "account_id", "gateway_id", "names", "configured_model_types", "max_image_input_tokens" })) return error.InvalidConfig;
     const image_tokens = try optionalU64Field(value.object, "max_image_input_tokens");
     if (image_tokens == 0) return error.InvalidConfig;
-    return .{
-        .max_image_input_tokens = image_tokens,
+    var cfg: Config.InferenceConnectionConfig = .{
         .provider = try requiredStringFieldDup(alloc, value.object, "provider"),
-        .url = try optionalStringFieldDup(alloc, value.object, "url"),
-        .api_key = try optionalStringFieldDup(alloc, value.object, "api_key"),
-        .region = try optionalStringFieldDup(alloc, value.object, "region"),
-        .project_id = try optionalStringFieldDup(alloc, value.object, "project_id"),
-        .location = try optionalStringFieldDup(alloc, value.object, "location"),
-        .credentials_path = try optionalStringFieldDup(alloc, value.object, "credentials_path"),
-        .workspace_id = try optionalStringFieldDup(alloc, value.object, "workspace_id"),
-        .names = try optionalStringArrayField(alloc, value.object, "names") orelse &.{},
-        .configured_model_types = try optionalStringArrayField(alloc, value.object, "configured_model_types") orelse &.{},
+        .max_image_input_tokens = image_tokens,
     };
+    errdefer cfg.deinit(alloc);
+    cfg.url = try optionalStringFieldDup(alloc, value.object, "url");
+    cfg.discovery_url = try optionalStringFieldDup(alloc, value.object, "discovery_url");
+    if (cfg.discovery_url) |url| {
+        if (!std.mem.eql(u8, cfg.provider, "cloudflare") or !validInferenceURL(url)) return error.InvalidConfig;
+    }
+    cfg.api_key = try optionalStringFieldDup(alloc, value.object, "api_key");
+    cfg.allow_private_ips = try optionalBoolField(value.object, "allow_private_ips");
+    cfg.tls_ca_file = try optionalStringFieldDup(alloc, value.object, "tls_ca_file");
+    if (cfg.tls_ca_file) |path| {
+        if (!std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return error.InvalidConfig;
+        const url = cfg.url orelse return error.InvalidConfig;
+        const uri = std.Uri.parse(url) catch return error.InvalidConfig;
+        if (!std.ascii.eqlIgnoreCase(uri.scheme, "https") or uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null) return error.InvalidConfig;
+    }
+    cfg.region = try optionalStringFieldDup(alloc, value.object, "region");
+    cfg.project_id = try optionalStringFieldDup(alloc, value.object, "project_id");
+    cfg.location = try optionalStringFieldDup(alloc, value.object, "location");
+    cfg.credentials_path = try optionalStringFieldDup(alloc, value.object, "credentials_path");
+    cfg.workspace_id = try optionalStringFieldDup(alloc, value.object, "workspace_id");
+    cfg.account_id = try optionalStringFieldDup(alloc, value.object, "account_id");
+    cfg.gateway_id = try optionalStringFieldDup(alloc, value.object, "gateway_id");
+    if (std.mem.eql(u8, cfg.provider, "cloudflare")) {
+        const routing = @import("antfly_embeddings").cloudflare;
+        routing.identifier(cfg.account_id orelse return error.InvalidConfig) catch return error.InvalidConfig;
+        if (cfg.gateway_id) |gateway| routing.identifier(gateway) catch return error.InvalidConfig;
+    } else if (cfg.account_id != null or cfg.gateway_id != null) return error.InvalidConfig;
+    cfg.names = try optionalStringArrayField(alloc, value.object, "names") orelse &.{};
+    cfg.configured_model_types = try optionalStringArrayField(alloc, value.object, "configured_model_types") orelse &.{};
+
+    if (value.object.get("headers")) |headers| {
+        if (headers != .object or headers.object.count() > max_inference_connection_headers) return error.InvalidConfig;
+        for (headers.object.keys(), headers.object.values()) |name, raw| {
+            if (!validInferenceHeaderName(name) or raw != .string or !validInferenceHeaderValue(raw.string)) return error.InvalidConfig;
+            for (cfg.headers.keys()) |existing| {
+                if (std.ascii.eqlIgnoreCase(existing, name)) return error.InvalidConfig;
+            }
+            const key = try alloc.dupe(u8, name);
+            errdefer alloc.free(key);
+            const header_value = try alloc.dupe(u8, raw.string);
+            errdefer alloc.free(header_value);
+            try cfg.headers.put(alloc, key, header_value);
+        }
+    }
+    if (value.object.get("attribution")) |raw| {
+        cfg.attribution = try parseInferenceAttribution(alloc, raw);
+        if (cfg.headers.count() == max_inference_connection_headers) return error.InvalidConfig;
+        for (cfg.headers.keys()) |name| {
+            if (std.ascii.eqlIgnoreCase(name, cfg.attribution.?.header)) return error.InvalidConfig;
+        }
+    }
+    if (cfg.headers.count() > 0 or cfg.tls_ca_file != null or cfg.attribution != null or cfg.allow_private_ips != null) {
+        if (cfg.url) |url| {
+            if (!validInferenceURL(url)) return error.InvalidConfig;
+        } else if (std.mem.eql(u8, cfg.provider, "antfly")) return error.InvalidConfig;
+        const supported = [_][]const u8{ "antfly", "openai", "anthropic", "openrouter", "ollama", "cohere", "gemini", "vertex", "bedrock", "cloudflare", "jev", "elevenlabs", "pioneer" };
+        for (supported) |provider| {
+            if (std.mem.eql(u8, cfg.provider, provider)) break;
+        } else return error.InvalidConfig;
+    }
+    return cfg;
+}
+
+fn validInferenceHeaderName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", byte) == null) return false;
+    }
+    if (std.ascii.startsWithIgnoreCase(name, "x-antfly-") or std.ascii.startsWithIgnoreCase(name, "proxy-")) return false;
+    for ([_][]const u8{
+        "authorization",     "host",              "content-length",         "content-type",    "content-encoding",
+        "transfer-encoding", "connection",        "upgrade",                "keep-alive",      "te",
+        "trailer",           "anthropic-version", "anthropic-workspace-id", "anthropic-beta",  "expect",
+        "cookie",            "set-cookie",        "forwarded",              "accept-encoding", "x-api-key",
+        "cf-aig-gateway-id",
+    }) |reserved| {
+        if (std.ascii.eqlIgnoreCase(name, reserved)) return false;
+    }
+    return !std.ascii.startsWithIgnoreCase(name, "x-forwarded-") and
+        !std.ascii.startsWithIgnoreCase(name, "x-goog-") and
+        !std.ascii.startsWithIgnoreCase(name, "x-amz-");
+}
+
+pub fn validInferenceHeaderValue(value: []const u8) bool {
+    if (value.len > 4096) return false;
+    for (value) |byte| {
+        if (byte < 0x20 or byte > 0x7e) return false;
+    }
+    return true;
 }
 
 fn parseWebSearchConnectionConfig(alloc: std.mem.Allocator, value: std.json.Value) !Config.WebSearchConnectionConfig {
@@ -2636,7 +3195,7 @@ fn resolveSecretReferencesInValue(
                     .config_root => if (std.mem.eql(u8, entry.key_ptr.*, "connections")) .connections else if (std.mem.eql(u8, entry.key_ptr.*, "inference")) .inference_root else .normal,
                     .connections => .connection,
                     .connection => if (std.mem.eql(u8, entry.key_ptr.*, "external_io")) .external_io else if (std.mem.eql(u8, entry.key_ptr.*, "inference") or std.mem.eql(u8, entry.key_ptr.*, "web_search")) .inference_connection else .normal,
-                    .inference_connection => if (std.mem.eql(u8, entry.key_ptr.*, "api_key")) continue else .normal,
+                    .inference_connection => if (std.mem.eql(u8, entry.key_ptr.*, "api_key") or std.mem.eql(u8, entry.key_ptr.*, "headers") or std.mem.eql(u8, entry.key_ptr.*, "attribution")) continue else .normal,
                     .inference_root => if (std.mem.eql(u8, entry.key_ptr.*, "api_key") or std.mem.eql(u8, entry.key_ptr.*, "s3_credentials")) continue else .normal,
                     .external_io => if (std.mem.eql(u8, entry.key_ptr.*, "credentials")) continue else .normal,
                     .normal => .normal,
@@ -3261,8 +3820,7 @@ test "common config preserves tls and cors fields" {
     var cfg = try Config.parseFromSlice(alloc, raw);
     defer cfg.deinit();
 
-    try std.testing.expectEqualStrings("/tmp/server.crt", cfg.tls.?.cert.?);
-    try std.testing.expectEqualStrings("/tmp/server.key", cfg.tls.?.key.?);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(cfg.server_tls_configured));
     try std.testing.expectEqual(@as(?bool, true), cfg.cors.?.enabled);
     try std.testing.expectEqualStrings("https://example.com", cfg.cors.?.allowed_origins.?[0]);
     try std.testing.expectEqualStrings("DELETE", cfg.cors.?.allowed_methods.?[3]);
@@ -3744,8 +4302,8 @@ test "common config can disable health server" {
 }
 
 test "common config rejects unsupported built-in server TLS" {
-    try Config.validateServerTlsConfig(null);
-    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(.{}));
+    try Config.validateServerTlsConfig(false);
+    try std.testing.expectError(error.ServerTlsUnsupported, Config.validateServerTlsConfig(true));
 }
 
 test "common config accepts partial metadata and storage objects" {
@@ -3798,12 +4356,12 @@ test "common config rejects removed top-level storage backend fields" {
     ));
 }
 
-test "common config parses the ha section" {
+test "common config parses the standby section" {
     const alloc = std.testing.allocator;
     var cfg = try Config.parseFromSlice(alloc,
         \\{
-        \\  "ha": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\  "hot_standby": {
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" },
         \\    "sync": { "mode": "remote-apply", "selection": "all", "standbys": ["standby-a", "standby-b"], "failure": "block" },
@@ -3815,7 +4373,7 @@ test "common config parses the ha section" {
     defer cfg.deinit();
     const ha = cfg.ha.?;
     try std.testing.expectEqualStrings("http://127.0.0.1:8080", ha.admin_url.?);
-    try std.testing.expectEqualStrings("ANTFLY_HA_ADMIN_TOKEN", ha.admin_token_env.?);
+    try std.testing.expectEqualStrings("ANTFLY_STANDBY_ADMIN_TOKEN", ha.admin_token_env.?);
     try std.testing.expectEqual(@as(u64, 7), ha.cluster_id.?);
     try std.testing.expect(ha.shard_id == null);
     try std.testing.expectEqual(@as(u64, 3), ha.timeline_id.?);
@@ -3840,14 +4398,14 @@ test "common config parses the ha section" {
     ));
 }
 
-test "common config parses the hot_standby section and the deprecated ha alias" {
+test "common config accepts hot_standby and rejects the removed ha key" {
     const alloc = std.testing.allocator;
 
     // `hot_standby` parses exactly like the legacy `ha` section did.
     var via_hot_standby = try Config.parseFromSlice(alloc,
         \\{
         \\  "hot_standby": {
-        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_HA_ADMIN_TOKEN" },
+        \\    "admin": { "url": "http://127.0.0.1:8080", "token_env": "ANTFLY_STANDBY_ADMIN_TOKEN" },
         \\    "identity": { "cluster_id": 7, "timeline_id": 3, "epoch": 2 },
         \\    "primary": { "log": "/var/lib/antfly/ha/primary.wal", "slots": "/var/lib/antfly/ha/slots", "node_id": "primary-a" }
         \\  }
@@ -3859,40 +4417,47 @@ test "common config parses the hot_standby section and the deprecated ha alias" 
     try std.testing.expectEqual(@as(u64, 7), hs.cluster_id.?);
     try std.testing.expectEqualStrings("primary-a", hs.primary_node_id.?);
 
-    // The legacy `ha` key is still accepted (deprecated alias).
-    var via_ha = try Config.parseFromSlice(alloc,
-        \\{ "ha": { "identity": { "cluster_id": 9 } } }
-    );
-    defer via_ha.deinit();
-    try std.testing.expectEqual(@as(u64, 9), via_ha.ha.?.cluster_id.?);
-
-    // When both are present, `hot_standby` wins and `ha` is ignored (no
-    // conflict error).
-    var both = try Config.parseFromSlice(alloc,
-        \\{
-        \\  "ha": { "identity": { "cluster_id": 1 } },
-        \\  "hot_standby": { "identity": { "cluster_id": 2 } }
-        \\}
-    );
-    defer both.deinit();
-    try std.testing.expectEqual(@as(u64, 2), both.ha.?.cluster_id.?);
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(alloc, "{\"ha\":{}}"));
 }
 
 test "common config parses bounded pgwire listener policy" {
     var config = try Config.parseFromSlice(std.testing.allocator,
-        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8}}
+        \\{"pgwire":{"enabled":true,"bind_host":"127.0.0.1","bind_port":15432,"max_connections":8,"max_transactions":2,"max_transaction_waiters":0,"transaction_wait_timeout_ms":450,"max_session_bytes":2097152,"max_retained_bytes":262144,"idle_transaction_timeout_ms":750,"replication_publication":"changes","replication_spool":{"directory":"/mnt/cdc","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
     );
     defer config.deinit();
     try std.testing.expect(config.pgwire.?.enabled);
     try std.testing.expectEqualStrings("127.0.0.1", config.pgwire.?.bind_host.?);
     try std.testing.expectEqual(@as(u16, 15432), config.pgwire.?.bind_port);
+    try std.testing.expectEqual(@as(u16, 2), config.pgwire.?.max_transactions);
+    try std.testing.expectEqual(@as(u16, 0), config.pgwire.?.max_transaction_waiters);
+    try std.testing.expectEqual(@as(u32, 2097152), config.pgwire.?.max_session_bytes);
+    try std.testing.expectEqual(@as(u32, 262144), config.pgwire.?.max_retained_bytes);
+    try std.testing.expectEqual(@as(u32, 450), config.pgwire.?.transaction_wait_timeout_ms);
+    try std.testing.expectEqual(@as(u32, 750), config.pgwire.?.idle_transaction_timeout_ms);
     try std.testing.expect(!config.pgwire.?.externally_protected_transport);
+    try std.testing.expectEqualStrings("changes", config.pgwire.?.replication_publication.?);
+    try std.testing.expectEqualStrings("/mnt/cdc", config.pgwire.?.replication_spool.?.directory);
+    try std.testing.expectEqual(@as([32]u8, @splat(0x42)), config.pgwire.?.replication_spool.?.namespace);
     for ([_][]const u8{
+        \\{"pgwire":{"max_transactions":0}}
+        ,
+        \\{"pgwire":{"max_transaction_waiters":65536}}
+        ,
+        \\{"pgwire":{"transaction_wait_timeout_ms":0}}
+        ,
+        \\{"pgwire":{"idle_transaction_timeout_ms":0}}
+        ,
         \\{"pgwire":{"max_connections":0}}
         ,
         \\{"pgwire":{"bind_port":65536}}
         ,
         \\{"pgwire":{"allow_insecure":true}}
+        ,
+        \\{"pgwire":{"replication_spool":[]}}
+        ,
+        \\{"pgwire":{"replication_spool":{"directory":"/mnt/cdc","namespace":"00"}}}
+        ,
+        \\{"pgwire":{"replication_spool":{"directory":"relative","namespace":"4242424242424242424242424242424242424242424242424242424242424242"}}}
     }) |raw| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(std.testing.allocator, raw));
 }
 
@@ -4000,9 +4565,30 @@ fn parseLakeIndexConfig(a: std.mem.Allocator, value: ?std.json.Value) !Config.La
     if (text.admission_window_segments == 0 or text.admission_window_segments > 64 or text.admission_window_bytes == 0 or text.admission_window_bytes > 32 * 1024 * 1024) return error.InvalidConfig;
     const cursors = parsed.value.query_cursors;
     if (cursors.retention_ms < 1000 or cursors.retention_ms > std.time.ms_per_hour or cursors.max_native_cuts == 0 or cursors.max_native_cuts > 4096 or cursors.max_native_retained_bytes == 0 or cursors.max_native_retained_bytes > 1024 * 1024 * 1024 * 1024) return error.InvalidConfig;
+    if (cursors.max_durable_native_cuts == 0 or cursors.max_durable_native_cuts > 4096 or cursors.max_durable_native_bytes == 0 or cursors.max_durable_native_bytes > 1024 * 1024 * 1024 * 1024 or cursors.max_native_warm_bytes == 0 or cursors.max_native_warm_bytes > 1024 * 1024 * 1024 * 1024) return error.InvalidConfig;
     const gc = parsed.value.artifact_gc;
     if (gc.interval_ms < 1000 or gc.interval_ms > std.time.ms_per_day or gc.max_deleted == 0 or gc.max_deleted > 65536 or gc.max_marked == 0 or gc.max_marked > 1048576 or gc.max_read_bytes == 0 or gc.max_read_bytes > 1024 * 1024 * 1024) return error.InvalidConfig;
     return parsed.value;
+}
+
+test "external lake native snapshot warming defaults by deployment and accepts explicit overrides" {
+    const a = std.testing.allocator;
+    var defaults = try Config.parseFromSlice(a, "{}");
+    defer defaults.deinit();
+    try std.testing.expect(defaults.lake_indexes.query_cursors.background_warming == null);
+    inline for (std.meta.tags(DeploymentMode)) |deployment| {
+        try std.testing.expect(!defaults.lake_indexes.nativeSnapshotWarmingEnabled(deployment));
+    }
+    for ([_]bool{ false, true }) |enabled| {
+        const bytes = try std.json.Stringify.valueAlloc(a, .{ .lake_indexes = .{ .query_cursors = .{ .background_warming = enabled } } }, .{});
+        defer a.free(bytes);
+        var config = try Config.parseFromSlice(a, bytes);
+        defer config.deinit();
+        inline for (std.meta.tags(DeploymentMode)) |deployment| {
+            try std.testing.expectEqual(enabled, config.lake_indexes.nativeSnapshotWarmingEnabled(deployment));
+        }
+    }
+    try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, "{\"lake_indexes\":{\"query_cursors\":{\"background_warming\":\"false\"}}}"));
 }
 
 test "external lake native artifact collection config validates bounded operator controls" {
@@ -4064,6 +4650,10 @@ test "external lake cursor retention and capacity policy reject unbounded admiss
         "{\"lake_indexes\":{\"query_cursors\":{\"retention_ms\":0}}}",
         "{\"lake_indexes\":{\"query_cursors\":{\"retention_ms\":3600001}}}",
         "{\"lake_indexes\":{\"query_cursors\":{\"max_native_cuts\":0}}}",
+        "{\"lake_indexes\":{\"query_cursors\":{\"max_durable_native_cuts\":0}}}",
+        "{\"lake_indexes\":{\"query_cursors\":{\"max_durable_native_cuts\":4097}}}",
+        "{\"lake_indexes\":{\"query_cursors\":{\"max_durable_native_bytes\":0}}}",
+        "{\"lake_indexes\":{\"query_cursors\":{\"max_native_warm_bytes\":0}}}",
         "{\"lake_indexes\":{\"query_cursors\":{\"max_native_retained_bytes\":0}}}",
     }) |bytes| try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, bytes));
 }
@@ -4099,6 +4689,224 @@ test "provider registry gateway connection image token bounds are positive and o
         const input = try std.fmt.allocPrint(a, "{{\"connections\":{{\"vendor\":{{\"kind\":\"inference\",\"capabilities\":[\"models.decide\"],\"inference\":{{\"provider\":\"openai\",\"max_image_input_tokens\":{s}}}}}}}}}", .{bound});
         defer a.free(input);
         try std.testing.expectError(error.InvalidConfig, Config.parseFromSlice(a, input));
+    }
+}
+
+test "inference connection admits policy headers on managed Cloudflare routing" {
+    const a = std.testing.allocator;
+    var config = try Config.parseFromSlice(a,
+        \\{"connections":{"workers":{"kind":"inference","capabilities":["models.rerank"],"inference":{"provider":"cloudflare","url":"https://gateway.internal/rerank","account_id":"account","gateway_id":"gateway","headers":{"X-Billing-Team":"workers"}}}}}
+    );
+    defer config.deinit();
+    const connection = config.connections.get("workers").?.inference.?;
+    try std.testing.expectEqualStrings("gateway", connection.gateway_id.?);
+    try std.testing.expectEqualStrings("workers", connection.headers.get("X-Billing-Team").?);
+}
+
+test "inference connection rejects invalid Cloudflare routing configuration" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"provider":"cloudflare"}
+        ,
+        \\{"provider":"cloudflare","account_id":"../account"}
+        ,
+        \\{"provider":"cloudflare","account_id":"account","gateway_id":"bad/id"}
+        ,
+        \\{"provider":"openai","account_id":"account"}
+        ,
+    }) |raw| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidConfig, parseInferenceConnectionConfig(a, parsed.value));
+    }
+}
+
+test "native inference connection validates operator headers" {
+    const a = std.testing.allocator;
+    var config = try Config.parseFromSlice(a,
+        \\{"connections":{"gateway":{"kind":"inference","capabilities":["models.generate"],"inference":{"provider":"antfly","url":"https://gateway.internal","headers":{"X-Billing-Team":"search","X-Gateway-Token":"${secret:gateway.token}"}}}}}
+    );
+    defer config.deinit();
+    const headers = config.connections.get("gateway").?.inference.?.headers;
+    try std.testing.expectEqualStrings("search", headers.get("X-Billing-Team").?);
+    try std.testing.expectEqualStrings("${secret:gateway.token}", headers.get("X-Gateway-Token").?);
+
+    for ([_][]const u8{
+        \\{"cf-aig-gateway-id":"override"}
+        ,
+        \\{"Authorization":"override"}
+        ,
+        \\{"x-antfly-inference-timeout-ms":"500"}
+        ,
+        \\{"X-Billing":"a","x-billing":"b"}
+        ,
+        \\{"X-Billing":"a\r\nb"}
+        ,
+        \\{"Bad Header":"value"}
+        ,
+        \\{"X-Billing":123}
+        ,
+    }) |invalid_headers| {
+        const raw = try std.fmt.allocPrint(a, "{{\"provider\":\"antfly\",\"url\":\"https://gateway.internal\",\"headers\":{s}}}", .{invalid_headers});
+        defer a.free(raw);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidConfig, parseInferenceConnectionConfig(a, parsed.value));
+    }
+}
+
+test "inference connection attribution resolves only mapped authenticated usernames" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"provider":"openai","url":"https://gateway.internal","headers":{"X-Product":"search"},"attribution":{"header":"X-Billing-Team","principals":{"alice":"team-17","bob":"team-23"}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    var cfg = try parseInferenceConnectionConfig(a, parsed.value);
+    defer cfg.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scoped = try cfg.clientConfigForPrincipal(arena.allocator(), null, .{}, "alice");
+    const headers = scoped.default_headers.?;
+    try std.testing.expectEqual(@as(usize, 2), headers.len);
+    try std.testing.expectEqualStrings("X-Billing-Team", headers[1][0]);
+    try std.testing.expectEqualStrings("team-17", headers[1][1]);
+    try std.testing.expectError(error.InferenceAttributionDenied, cfg.clientConfigForPrincipal(arena.allocator(), null, .{}, null));
+    try std.testing.expectError(error.InferenceAttributionDenied, cfg.clientConfigForPrincipal(arena.allocator(), null, .{}, "team-17"));
+}
+
+test "inference attribution distinguishes tenants, projects, and usernames" {
+    const a = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"header":"X-Billing-Team","principals":{"acme":"user"},"tenants":{"acme":"tenant"},"projects":{"acme/search":"project"}}
+    , .{});
+    defer parsed.deinit();
+    var attribution = try parseInferenceAttribution(a, parsed.value);
+    defer attribution.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try std.testing.expectEqualStrings("user", try selectInferenceAttribution(scratch, attribution, .{ .principal = "acme" }));
+    try std.testing.expectEqualStrings("tenant", try selectInferenceAttribution(scratch, attribution, .{ .scope = .{ .tenant = "acme" } }));
+    try std.testing.expectEqualStrings("project", try selectInferenceAttribution(scratch, attribution, .{ .scope = .{ .tenant = "acme", .project = "search" } }));
+    const malformed = try inferenceScopeFromAuthenticatedMetadata(scratch, "{\"tenant_id\":\"acme\",\"project_id\":42}");
+    try std.testing.expectError(error.InferenceAttributionDenied, selectInferenceAttribution(scratch, attribution, authenticatedInferenceAttribution(attribution, "acme", malformed)));
+    try std.testing.expectError(error.InferenceAttributionDenied, selectInferenceAttribution(scratch, attribution, .{ .scope = .{ .tenant = "other", .project = "search" } }));
+    try std.testing.expectError(error.InferenceAttributionDenied, selectInferenceAttribution(scratch, attribution, .{ .scope = .{ .tenant = "acme", .project = "missing" } }));
+}
+
+test "inference connection workload grants do not authorize public principals" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"provider":"openai","url":"https://gateway.internal","attribution":{"header":"X-Billing-Team","workloads":{"index_embed/physical-docs":"index-team","index_extract/physical-docs":"extraction-team","index_generate/physical-docs":"generation-team"}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    var cfg = try parseInferenceConnectionConfig(a, parsed.value);
+    defer cfg.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const embedding = try cfg.clientConfigForIdentity(scratch, null, .{}, .{ .workload = .{ .operation = .index_embed, .physical_table = "physical-docs" } });
+    const extraction = try cfg.clientConfigForIdentity(scratch, null, .{}, .{ .workload = .{ .operation = .index_extract, .physical_table = "physical-docs" } });
+    try std.testing.expectEqualStrings("index-team", embedding.default_headers.?[0][1]);
+    try std.testing.expectEqualStrings("extraction-team", extraction.default_headers.?[0][1]);
+    const generation = try cfg.clientConfigForIdentity(scratch, null, .{}, .{ .workload = .{ .operation = .index_generate, .physical_table = "physical-docs" } });
+    try std.testing.expectEqualStrings("generation-team", generation.default_headers.?[0][1]);
+    try std.testing.expectError(error.InferenceAttributionDenied, cfg.clientConfigForPrincipal(scratch, null, .{}, "index_embed/physical-docs"));
+    try std.testing.expectError(error.InferenceAttributionDenied, cfg.clientConfigForIdentity(scratch, null, .{}, .{ .workload = .{ .operation = .index_embed, .physical_table = "another-table" } }));
+}
+
+test "inference connection request headers observe workload secret rotation" {
+    const a = std.testing.allocator;
+    const path = try std.fmt.allocPrint(a, ".zig-cache/test-inference-header-rotation-{d}.json", .{platform.time.monotonicNs()});
+    defer a.free(path);
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    defer std.Io.Dir.cwd().deleteFile(io_impl.io(), path) catch {};
+    var store = try secrets.FileStore.init(a, path);
+    defer store.deinit();
+    const raw =
+        \\{"provider":"openai","url":"https://gateway.internal","attribution":{"header":"X-Billing-Team","workloads":{"index_embed/docs":"${secret:index.team}"}}}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+    defer parsed.deinit();
+    var cfg = try parseInferenceConnectionConfig(a, parsed.value);
+    defer cfg.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const resolver = try InferenceRequestHeaders.init(arena.allocator(), cfg, &store, .{ .workload = .{ .operation = .index_embed, .physical_table = "docs" } });
+    const source = resolver.source();
+    for ([_][]const u8{ "before-rotation", "after-rotation" }) |value| {
+        var stored = try store.put(a, "index.team", value);
+        defer stored.deinit(a);
+        var outbound = @import("httpx").Headers.init(a);
+        defer outbound.deinit();
+        try source.apply(source.context, &outbound);
+        try std.testing.expectEqualStrings(value, outbound.get("X-Billing-Team").?);
+    }
+}
+
+test "inference connection transport binds headers to its effective origin" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const parsed = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"provider":"openai","allow_private_ips":false,"headers":{"X-Billing-Team":"search"}}
+    , .{});
+    defer parsed.deinit();
+    var cfg = try parseInferenceConnectionConfig(a, parsed.value);
+    defer cfg.deinit(a);
+
+    const default_url = "https://api.openai.com/v1";
+    try std.testing.expectError(error.ConnectionURLMissing, cfg.transportConfig(.{}));
+    const standard = try cfg.clientConfigForIdentityWithDefaultURL(scratch, null, .{}, null, default_url);
+    try std.testing.expectEqualStrings("api.openai.com", standard.request_origin.?.host.?);
+    try std.testing.expectEqualStrings("search", standard.default_headers.?[0][1]);
+    try std.testing.expect(standard.address_filter != null);
+    try std.testing.expect(standard.verify_ssl);
+
+    cfg.url = try a.dupe(u8, "https://gateway.internal/v1");
+    const custom = try cfg.clientConfigForIdentityWithDefaultURL(scratch, null, .{}, null, default_url);
+    try std.testing.expectEqualStrings("gateway.internal", custom.request_origin.?.host.?);
+    try std.testing.expectEqualStrings("search", custom.default_headers.?[0][1]);
+}
+
+test "inference connection public-only policy rejects loopback and private addresses" {
+    const filter = inferenceAddressFilter(false).?;
+    for ([_][]const u8{ "127.0.0.1", "10.0.0.12", "169.254.169.254", "::1", "fd00::1" }) |literal| {
+        try std.testing.expect(!filter.accepts(try std.Io.net.IpAddress.parse(literal, 443)));
+    }
+    try std.testing.expect(filter.accepts(try std.Io.net.IpAddress.parse("8.8.8.8", 443)));
+    try std.testing.expect(inferenceAddressFilter(true) == null);
+    try std.testing.expect(inferenceAddressFilter(null) == null);
+}
+
+test "inference connection CA bundle requires an absolute path and explicit HTTPS origin" {
+    const a = std.testing.allocator;
+    const accepted =
+        \\{"provider":"openai","url":"https://gateway.internal/v1","tls_ca_file":"/etc/antfly/private-gateway.pem"}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, accepted, .{});
+    defer parsed.deinit();
+    var cfg = try parseInferenceConnectionConfig(a, parsed.value);
+    defer cfg.deinit(a);
+    try std.testing.expectEqualStrings("/etc/antfly/private-gateway.pem", cfg.tls_ca_file.?);
+
+    for ([_][]const u8{
+        \\{"provider":"openai","url":"https://gateway.internal","tls_ca_file":"relative.pem"}
+        ,
+        \\{"provider":"openai","url":"http://gateway.internal","tls_ca_file":"/ca.pem"}
+        ,
+        \\{"provider":"openai","url":"https://user@gateway.internal","tls_ca_file":"/ca.pem"}
+        ,
+        \\{"provider":"openai","tls_ca_file":"/ca.pem"}
+        ,
+    }) |rejected| {
+        const invalid = try std.json.parseFromSlice(std.json.Value, a, rejected, .{});
+        defer invalid.deinit();
+        try std.testing.expectError(error.InvalidConfig, parseInferenceConnectionConfig(a, invalid.value));
     }
 }
 

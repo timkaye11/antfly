@@ -106,9 +106,9 @@ it does not describe scenes. Use [LightOnOCR-3](/docs/guides/models/lightonocr3)
 documents with tables and formulas, or a vision-capable generator to describe
 images.
 
-To try it interactively, open **Inference → Reader Playground** in Antfarm on a
-server built with Apple providers, pick the **Local inference** connection and
-**Apple Vision OCR**, then upload an image or choose **Load Sample**. The first
+To try it interactively, open **Model playground → Read image** (`/playground/read`) in
+Antfarm on a server built with Apple providers, choose **Apple Vision OCR** as the
+reader, then add an image or use the **Sample invoice** sample. The first
 request can take noticeably longer while macOS initializes Vision.
 
 ## Index Scanned PDFs
@@ -199,6 +199,20 @@ enrichment:
 System instructions and alternating user and assistant turns keep their roles.
 Tools, image or audio attachments, and other sampling options are rejected.
 
+Non-streaming Apple generation verifies natural completion for every caller,
+including `/generate`. Foundation Models does not distinguish a token-cap stop
+from a natural stop, so Antfly lets the response complete and checks its budget.
+An over-budget or incomplete response returns `InferenceOutputIncomplete` rather
+than partial text labeled `stop`. macOS 27 checks reported output tokens; macOS 26
+uses a conservative bounded byte limit because token usage is unavailable.
+
+Apple token budgets must be integers from 1 through 2,147,483,647, matching the
+generation API's integer range. This range is a numeric safety bound, not a
+promise that the model can generate that many tokens: model context, response
+bytes, and request deadlines still apply. Configuration and request overrides
+are validated before bridge invocation; the bridge independently validates
+direct ABI calls and computes its byte cap without overflowing.
+
 macOS must have Apple Intelligence enabled and its model downloaded; on macOS 27
 the setting is under **Siri**. Antfly never downloads the model or falls back to
 the cloud. `AppleModelNotReady` means the model isn't available yet, and
@@ -227,6 +241,12 @@ instructions use the same cleanup prompts as Whisper. Without a cleanup generato
 or with `style: verbatim`, the raw transcript is returned. Apple rejects
 Whisper-specific recognition hints, VAD tuning, and audio-context options.
 
+For WebM/Opus recordings from `MediaRecorder`, send the original bytes to
+`POST /ai/v1/dictate` as base64 in the JSON `audio` field or as an
+`audio/webm` framed attachment with `"audio": "attachment:0"` in the metadata.
+Antfly converts WebM to mono PCM WAV for SpeechAnalyzer. If you switch to a
+different transcriber, check which audio formats that provider accepts.
+
 With `stream: true`, the raw transcript arrives before cleanup. Provider cleanup
 can emit the entire result as one delta; this does not enable live Apple
 transcription. Model discovery exposes named transcriber dictation capabilities,
@@ -251,5 +271,6 @@ without an error ([maximumResponseTokens](https://developer.apple.com/documentat
 For dictation cleanup, the bridge therefore allows natural completion under the
 request deadline and a streaming byte bound of eight times the token budget.
 macOS 27 additionally checks measured output tokens against the budget. Failed
-or incomplete cleanup never replaces the raw transcript. Other generation calls
-retain their configured token cap.
+or incomplete cleanup never replaces the raw transcript. All Apple generation
+calls use these completion checks; exceeding a configured budget fails instead
+of returning partial text labeled as complete.

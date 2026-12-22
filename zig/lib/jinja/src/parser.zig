@@ -672,21 +672,30 @@ pub const Parser = struct {
                 .lbracket => {
                     _ = self.nextToken(); // consume [
 
-                    const start: ?*Expr = if (self.peekToken().kind == .colon) null else try self.parseExpr();
-                    const node = try self.allocExpr();
+                    const start: ?*Expr = if (self.peekToken().kind == .colon)
+                        null
+                    else
+                        try self.parseExpr();
+                    if (self.peekToken().kind != .colon) {
+                        _ = try self.expect(.rbracket);
+                        const node = try self.allocExpr();
+                        node.* = .{ .get_item = .{ .obj = expr, .key = start.? } };
+                        expr = node;
+                        continue;
+                    }
+                    _ = self.nextToken(); // first :
+                    const stop: ?*Expr = if (self.peekToken().kind == .colon or self.peekToken().kind == .rbracket)
+                        null
+                    else
+                        try self.parseExpr();
+                    var step: ?*Expr = null;
                     if (self.peekToken().kind == .colon) {
                         _ = self.nextToken();
-                        const stop: ?*Expr = if (self.peekToken().kind == .rbracket or self.peekToken().kind == .colon) null else try self.parseExpr();
-                        var step: ?*Expr = null;
-                        if (self.peekToken().kind == .colon) {
-                            _ = self.nextToken();
-                            if (self.peekToken().kind != .rbracket) step = try self.parseExpr();
-                        }
-                        node.* = .{ .slice = .{ .obj = expr, .start = start, .stop = stop, .step = step } };
-                    } else {
-                        node.* = .{ .get_item = .{ .obj = expr, .key = start.? } };
+                        if (self.peekToken().kind != .rbracket) step = try self.parseExpr();
                     }
                     _ = try self.expect(.rbracket);
+                    const node = try self.allocExpr();
+                    node.* = .{ .slice = .{ .obj = expr, .start = start, .stop = stop, .step = step } };
                     expr = node;
                 },
                 .lparen => {

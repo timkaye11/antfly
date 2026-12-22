@@ -16,6 +16,7 @@
 //! Stable failure policy shared by durable document owners and provider adapters.
 const std = @import("std");
 const A = std.mem.Allocator;
+pub const max_envelope_bytes = 4096;
 pub const Failure = struct {
     retryable: bool,
     code: []const u8,
@@ -23,24 +24,51 @@ pub const Failure = struct {
     cause: ?anyerror = null,
 };
 const terminal = .{
-    error.DocumentStorageNotConfigured,       error.DocumentModelRevisionMismatch,
-    error.DocumentBudgetExhausted,            error.UnsupportedMediaTokenBudget,
-    error.InvalidDocumentCheckpoint,          error.InvalidDocumentSource,
-    error.UnsupportedDocumentFormat,          error.DocumentSourceLimitExceeded,
-    error.DocumentOutputTooLarge,             error.DocumentPageLimitExceeded,
-    error.DocumentPixelLimitExceeded,         error.DocumentMediaTypeMismatch,
-    error.DocumentTokenLimitExceeded,         error.InvalidDocumentSelection,
-    error.DuplicateDocumentSource,            error.DocumentUnresolved,
-    error.DocumentCapabilityMismatch,         error.UnsupportedDocumentRequestField,
-    error.ModelNotFound,                      error.RemoteDocumentModelDenied,
-    error.CloudflareCredentialMissing,        error.InvalidCloudflareConfig,
-    error.UnsupportedCloudflareModel,         error.UnsupportedCloudflareSchema,
-    error.CloudflareAuthenticationFailed,     error.InvalidExtractorResponse,
-    error.UnsupportedExtractionSchemaVersion, error.InvalidInferenceRequest,
-    error.InferenceEndpointAccessDenied,      error.DocumentArtifactNotFound,
-    error.DocumentArtifactExpired,            error.UnsupportedAudioReadCapability,
-    error.AudioTooLong,                       error.UnsupportedAudioInput,
-    error.InvalidTranscriptionLanguage,       error.SpeakerModelUnavailable,
+    error.InferenceAttributionDenied,
+    error.DocumentStorageNotConfigured,
+    error.DocumentModelRevisionMismatch,
+    error.DocumentBudgetExhausted,
+    error.UnsupportedMediaTokenBudget,
+    error.InvalidDocumentCheckpoint,
+    error.InvalidDocumentSource,
+    error.UnsupportedDocumentFormat,
+    error.ReadRequestFailed,
+    error.ReaderRequestTooLarge,
+    error.DocumentSourceLimitExceeded,
+    error.ImageTooLarge,
+    error.ImageBatchTooLarge,
+    error.DocumentOutputTooLarge,
+    error.DocumentPageLimitExceeded,
+    error.DocumentPixelLimitExceeded,
+    error.DocumentMediaTypeMismatch,
+    error.DocumentTokenLimitExceeded,
+    error.InvalidDocumentSelection,
+    error.DuplicateDocumentSource,
+    error.DocumentUnresolved,
+    error.DocumentCapabilityMismatch,
+    error.UnsupportedDocumentRequestField,
+    error.ModelNotFound,
+    error.RemoteDocumentModelDenied,
+    error.CloudflareCredentialMissing,
+    error.InvalidCloudflareConfig,
+    error.UnsupportedCloudflareModel,
+    error.UnsupportedCloudflareSchema,
+    error.CloudflareAuthenticationFailed,
+    error.InvalidExtractorResponse,
+    error.UnsupportedExtractionSchemaVersion,
+    error.InvalidInferenceRequest,
+    error.InferenceEndpointAccessDenied,
+    error.DocumentArtifactNotFound,
+    error.DocumentArtifactExpired,
+    error.UnsupportedAudioReadCapability,
+    error.InvalidReadCacheDType,
+    error.UnsupportedReadCacheDType,
+    error.AudioTooLong,
+    error.UnsupportedAudioInput,
+    error.InvalidTranscriptionLanguage,
+    error.SpeakerModelUnavailable,
+    error.ResourceLimitExceeded,
+    error.MemoryBudgetExceeded,
     error.ReadOutputTruncated,
 };
 const transient = .{
@@ -59,15 +87,64 @@ pub fn fromError(err: anyerror) Failure {
 /// Decode only a bounded, recognized error envelope. Protocol errors retain
 /// their native meaning even when a peer maps them to a generic HTTP status.
 pub fn recognized(a: A, body: []const u8) ?Failure {
-    if (body.len > 4096) return null;
+    if (body.len > max_envelope_bytes) return null;
     var parsed = std.json.parseFromSlice(struct { @"error": []const u8 = "" }, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return null;
     defer parsed.deinit();
     // /read's image endpoint predates the native error-name envelope.
+    if (std.mem.eql(u8, parsed.value.@"error", "IMAGE_TOO_LARGE")) return fromError(error.ImageTooLarge);
+    if (std.mem.eql(u8, parsed.value.@"error", "IMAGE_BATCH_TOO_LARGE")) return fromError(error.ImageBatchTooLarge);
     if (std.mem.eql(u8, parsed.value.@"error", "OUTPUT_TRUNCATED")) return fromError(error.ReadOutputTruncated);
+    if (std.mem.eql(u8, parsed.value.@"error", "MODEL_NOT_FOUND")) return fromError(error.ModelNotFound);
+    if (std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_LIMIT")) return fromError(error.ResourceLimitExceeded);
+    if (std.mem.eql(u8, parsed.value.@"error", "MEMORY_BUDGET_EXCEEDED")) return fromError(error.MemoryBudgetExceeded);
     inline for (terminal ++ transient) |err| if (std.mem.eql(u8, parsed.value.@"error", @errorName(err))) return fromError(err);
     return null;
 }
+/// An admission refusal precedes model execution and must retain its capacity
+/// identity. Neither an arbitrary retryable flag nor an authentication failure
+/// can claim this exemption from a document's execution-attempt budget.
+pub fn capacityRefusal(a: A, status: u16, body: []const u8) bool {
+    return captureCapacityRefusal(a, status, body, null);
+}
+
+pub fn captureCapacityRefusal(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u64) bool {
+    return capacityReason(a, status, body, retry_after_ms) != null;
+}
+
+pub const CapacityReason = enum { inference_starting, model_resource_busy, inference_admission };
+
+pub fn capacityReason(a: A, status: u16, body: []const u8, retry_after_ms: ?*?u64) ?CapacityReason {
+    if (status != 503 or body.len > max_envelope_bytes) return null;
+    const Envelope = struct {
+        @"error": std.json.Value = .null,
+        retryable: bool = false,
+        reason: std.json.Value = .null,
+        retry_after_ms: std.json.Value = .null,
+    };
+    var parsed = std.json.parseFromSlice(Envelope, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return null;
+    defer parsed.deinit();
+    if (!parsed.value.retryable or parsed.value.@"error" != .string) return null;
+    const code = parsed.value.@"error".string;
+    const reason = parsed.value.reason;
+    const admission: CapacityReason = if (std.mem.eql(u8, code, "INFERENCE_STARTING"))
+        .inference_starting
+    else if (std.mem.eql(u8, code, "MODEL_RESOURCE_BUSY"))
+        .model_resource_busy
+    else if (std.mem.eql(u8, code, "SERVICE_UNAVAILABLE") and reason == .string and std.mem.eql(u8, reason.string, "inference_admission"))
+        .inference_admission
+    else
+        return null;
+    // A framed final carries the native delay in its body because its outer
+    // HTTP headers have already been sent. Ignore invalid optional metadata.
+    if (retry_after_ms) |out| {
+        const value = parsed.value.retry_after_ms;
+        if (value == .integer and value.integer >= 0) out.* = @max(out.* orelse 0, @as(u64, @intCast(value.integer)));
+    }
+    return admission;
+}
+
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
+    if (capacityRefusal(a, status, body)) return fromError(error.InferenceCapacityUnavailable);
     if (recognized(a, body)) |failure| return failure;
     return switch (status) {
         408, 425, 429 => .{ .retryable = true, .code = "InferenceUpstreamTemporarilyUnavailable" },
@@ -94,4 +171,40 @@ test "document failure classification preserves native error identity across HTT
     try std.testing.expect(recognized(a, "{\"error\":\"unrecognized user-controlled error\"}") == null);
     try std.testing.expect(recognized(a, "{\"error\":\"Timeout\",\"error\":\"DocumentBudgetExhausted\"}") == null);
     try std.testing.expect(recognized(a, &@as([4097]u8, @splat(' '))) == null);
+}
+
+test "cold start and resource refusal require bounded explicit protocol evidence" {
+    const a = std.testing.allocator;
+    const starting = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true,\"phase\":\"starting_gpu\",\"retry_after_ms\":30000}";
+    try std.testing.expectEqual(CapacityReason.inference_starting, capacityReason(a, 503, starting, null).?);
+    try std.testing.expectEqual(CapacityReason.model_resource_busy, capacityReason(a, 503, "{\"error\":\"MODEL_RESOURCE_BUSY\",\"retryable\":true}", null).?);
+    try std.testing.expectEqual(fromError(error.InferenceCapacityUnavailable), fromResponse(a, 503, starting));
+    for ([_]u16{ 200, 400, 401, 403, 429, 500 }) |status| try std.testing.expect(!capacityRefusal(a, status, starting));
+    for ([_][]const u8{
+        "{}",
+        "{\"error\":\"INFERENCE_STARTING\"}",
+        "{\"error\":\"INFERENCE_STARTING\",\"retryable\":false}",
+        "{\"error\":\"UNKNOWN\",\"retryable\":true}",
+        "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true,\"retryable\":false}",
+        "{\"error\":\"INFERENCE_STARTING\",\"retryable\":\"true\"}",
+    }) |body| try std.testing.expect(!capacityRefusal(a, 503, body));
+    try std.testing.expect(!capacityRefusal(a, 503, &@as([4097]u8, @splat(' '))));
+}
+
+test "only the native weighted admission envelope exempts service unavailable from document retries" {
+    const a = std.testing.allocator;
+    const denied =
+        \\{"error":"SERVICE_UNAVAILABLE","message":"server at capacity, try again later","reason":"inference_admission","retryable":true,"retry_after_ms":1000}
+    ;
+    try std.testing.expectEqual(CapacityReason.inference_admission, capacityReason(a, 503, denied, null).?);
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, fromResponse(a, 503, denied).cause.?);
+    // Older refusal codes do not constrain provider-specific reason metadata.
+    try std.testing.expect(capacityRefusal(a, 503,
+        \\{"error":"MODEL_RESOURCE_BUSY","reason":{"resource":"memory"},"retryable":true}
+    ));
+    for ([_][]const u8{
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true}",
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"other\",\"retryable\":true}",
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"inference_admission\",\"retryable\":false}",
+    }) |body| try std.testing.expect(!capacityRefusal(a, 503, body));
 }

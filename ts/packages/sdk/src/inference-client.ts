@@ -1,3 +1,4 @@
+import { trimTrailingSlashes } from "./trim-trailing-slashes.js";
 /**
  * Inference SDK Client
  * Provides a high-level interface for interacting with the Inference ML inference API
@@ -44,6 +45,7 @@ import type {
   TransientCapacityError,
 } from "./inference-types.js";
 import type { components, paths } from "./public-api.js";
+import { RequestAdmission } from "./request-admission.js";
 import { parseSSEFrames } from "./sse.js";
 import { awaitResponse, decodedResponseStream } from "./streaming-response.js";
 
@@ -82,7 +84,10 @@ export class InferenceAPIError extends Error {
     readonly retryable: boolean | undefined,
     readonly inputIndex?: number,
     readonly stage?: string,
-    readonly responseHeaders?: Record<string, string>
+    readonly responseHeaders?: Record<string, string>,
+    readonly budget?: string,
+    readonly requiredBytes?: number,
+    readonly limitBytes?: number
   ) {
     super(`inference request failed (${status}): ${detail}`);
     this.name = "InferenceAPIError";
@@ -174,10 +179,14 @@ const TRANSIENT_TRANSPORT_CODES = new Set([
   "UND_ERR_BODY_TIMEOUT",
 ]);
 
-async function fetchInference(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+async function fetchInference(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  send: typeof fetch = globalThis.fetch
+): Promise<Response> {
   const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
   try {
-    return await globalThis.fetch(input, init);
+    return await send(input, init);
   } catch (error) {
     signal?.throwIfAborted();
     throw InferenceTransportError.from(error) ?? error;
@@ -192,8 +201,10 @@ export class InferenceClient {
   private baseUrl: string;
   private headers: Record<string, string>;
   private maxBinaryResponseBytes: number;
+  private readonly admission: RequestAdmission;
 
   constructor(config: InferenceConfig) {
+    this.admission = RequestAdmission.forClient(config.requestAdmission);
     this.baseUrl = normalizeBaseUrl(config.baseUrl);
     this.headers = {
       "Content-Type": "application/json",
@@ -205,14 +216,23 @@ export class InferenceClient {
       throw new Error("maxBinaryResponseBytes must be a positive safe integer");
     }
 
-    this.client = createClient<paths, "application/json">({
-      baseUrl: this.baseUrl,
-      headers: {
-        ...this.headers,
-        Accept: "application/json",
-      },
-      fetch: (request) => fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes),
-    });
+    this.client = this.admission.wrapClient(
+      createClient<paths, "application/json">({
+        baseUrl: this.baseUrl,
+        headers: {
+          ...this.headers,
+          Accept: "application/json",
+        },
+        fetch: (request) =>
+          fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes, (input, init) =>
+            fetchInference(input, init, this.admission.fetch)
+          ),
+      }),
+      (send) => (request) =>
+        fetchLimitedInferenceResponse(request, this.maxBinaryResponseBytes, (input, init) =>
+          fetchInference(input, init, send)
+        )
+    );
   }
 
   /** Each call owns its headers; protocol negotiation stays with the selected decoder. */
@@ -225,17 +245,27 @@ export class InferenceClient {
     return headers;
   }
 
+  /** Close the admission owner. Explicitly shared owners close for every client. */
+  close(): void {
+    this.admission.close();
+  }
+
   /** Generate one non-streaming chat completion. */
   async generate(
     request: Omit<GenerateRequest, "stream">,
     options?: RequestOptions
   ): Promise<GenerateResponse> {
-    const response = await fetchInference(`${this.baseUrl}/ai/v1/generate`, {
-      method: "POST",
-      headers: this.requestHeaders(options?.headers, "application/json"),
-      body: JSON.stringify({ ...request, stream: false }),
-      signal: options?.signal,
-    });
+    const response = await this.admission.prepare(
+      options?.signal ?? undefined,
+      (send) =>
+        send(`${this.baseUrl}/ai/v1/generate`, {
+          method: "POST",
+          headers: this.requestHeaders(options?.headers, "application/json"),
+          body: JSON.stringify({ ...request, stream: false }),
+          signal: options?.signal,
+        }),
+      fetchInference
+    );
     if (!response.ok) throw await inferenceAPIErrorResponse(response);
     const { text, truncated } = await readLimitedResponseText(
       response,
@@ -266,12 +296,17 @@ export class InferenceClient {
     request: ContextPrepareRequest,
     options?: RequestOptions
   ): Promise<ContextPrepareResponse> {
-    const response = await fetchInference(`${this.baseUrl}/ai/v1/generate/context/prepare`, {
-      method: "POST",
-      headers: this.requestHeaders(options?.headers, "application/json"),
-      body: JSON.stringify(request),
-      signal: options?.signal,
-    });
+    const response = await this.admission.prepare(
+      options?.signal ?? undefined,
+      (send) =>
+        send(`${this.baseUrl}/ai/v1/generate/context/prepare`, {
+          method: "POST",
+          headers: this.requestHeaders(options?.headers, "application/json"),
+          body: JSON.stringify(request),
+          signal: options?.signal,
+        }),
+      fetchInference
+    );
     if (!response.ok) throw await inferenceAPIErrorResponse(response);
     const { text, truncated } = await readLimitedResponseText(
       response,
@@ -297,12 +332,17 @@ export class InferenceClient {
   ): Promise<ReadableStream<GenerateChunk>> {
     options?.signal?.throwIfAborted();
     const response = await awaitResponse(
-      fetchInference(`${this.baseUrl}/ai/v1/generate`, {
-        method: "POST",
-        headers: this.requestHeaders(options?.headers, "text/event-stream"),
-        body: JSON.stringify({ ...request, stream: true }),
-        signal: options?.signal,
-      }),
+      this.admission.prepare(
+        options?.signal ?? undefined,
+        (send) =>
+          send(`${this.baseUrl}/ai/v1/generate`, {
+            method: "POST",
+            headers: this.requestHeaders(options?.headers, "text/event-stream"),
+            body: JSON.stringify({ ...request, stream: true }),
+            signal: options?.signal,
+          }),
+        fetchInference
+      ),
       options?.signal
     );
     if (!response.ok) throw await inferenceAPIErrorResponse(response, options?.signal);
@@ -354,7 +394,7 @@ export class InferenceClient {
       request.context_management !== undefined || request.kv_cache !== undefined;
     let sawContextAttestation = false;
     for await (const frame of parseSSEFrames(body)) {
-      if (frame.event === "error") throw new Error(`Generation stream failed: ${frame.data}`);
+      if (frame.event === "error") throw inferenceStreamError(frame.data);
       if (frame.data.trim() === "[DONE]") {
         if (requiresContextAttestation && !sawContextAttestation) {
           throw new Error("Generation server did not attest the requested context policy");
@@ -453,20 +493,25 @@ export class InferenceClient {
    * ```
    */
   async embedDense(model: string, input: EmbedInput, options?: EmbedOptions): Promise<number[][]> {
-    const response = await fetchInference(`${this.baseUrl}/ai/v1/embed`, {
-      method: "POST",
-      signal: options?.signal,
-      headers: this.requestHeaders(options?.headers, NUMERIC_RESPONSE_ACCEPT),
-      body: JSON.stringify({
-        model,
-        input,
-        truncate: options?.truncate,
-        task_type: options?.task_type,
-        dimensions: options?.dimensions,
-        instruction: options?.instruction,
-        error_policy: options?.error_policy,
-      }),
-    });
+    const response = await this.admission.prepare(
+      options?.signal ?? undefined,
+      (send) =>
+        send(`${this.baseUrl}/ai/v1/embed`, {
+          method: "POST",
+          signal: options?.signal,
+          headers: this.requestHeaders(options?.headers, NUMERIC_RESPONSE_ACCEPT),
+          body: JSON.stringify({
+            model,
+            input,
+            truncate: options?.truncate,
+            task_type: options?.task_type,
+            dimensions: options?.dimensions,
+            instruction: options?.instruction,
+            error_policy: options?.error_policy,
+          }),
+        }),
+      fetchInference
+    );
 
     if (!response.ok) throw await inferenceAPIErrorResponse(response);
 
@@ -568,12 +613,17 @@ export class InferenceClient {
     request: ChunkEmbeddingRequest,
     options?: RequestOptions
   ): AsyncGenerator<ChunkEmbeddingStreamEvent> {
-    const response = await fetchInference(`${this.baseUrl}/ai/v1/chunk`, {
-      method: "POST",
-      headers: this.requestHeaders(options?.headers, "application/x-ndjson"),
-      body: JSON.stringify({ ...request, stream: true }),
-      signal: options?.signal,
-    });
+    const response = await this.admission.prepare(
+      options?.signal ?? undefined,
+      (send) =>
+        send(`${this.baseUrl}/ai/v1/chunk`, {
+          method: "POST",
+          headers: this.requestHeaders(options?.headers, "application/x-ndjson"),
+          body: JSON.stringify({ ...request, stream: true }),
+          signal: options?.signal,
+        }),
+      fetchInference
+    );
     if (!response.ok)
       throw inferenceAPIError(
         response.status,
@@ -582,8 +632,10 @@ export class InferenceClient {
     if (
       response.headers.get("content-type")?.split(";", 1)[0]?.trim() !== "application/x-ndjson" ||
       !response.body
-    )
+    ) {
+      await response.body?.cancel().catch(() => {});
       throw new Error("Expected chunk embedding NDJSON stream");
+    }
     let plan: string | undefined = request.continuation?.slice(0, 64);
     let next: number | undefined = request.continuation
       ? Number(request.continuation.slice(65))
@@ -920,12 +972,17 @@ export class InferenceClient {
     request: Omit<components["schemas"]["InferenceDictateRequest"], "stream">,
     options?: RequestOptions
   ): AsyncGenerator<components["schemas"]["InferenceDictationEvent"], void, void> {
-    const response = await fetch(`${this.baseUrl}/ai/v1/dictate`, {
-      method: "POST",
-      headers: this.requestHeaders(options?.headers, "text/event-stream"),
-      body: JSON.stringify({ ...request, stream: true }),
-      signal: options?.signal,
-    });
+    const response = await this.admission.prepare(
+      options?.signal ?? undefined,
+      (send) =>
+        send(`${this.baseUrl}/ai/v1/dictate`, {
+          method: "POST",
+          headers: this.requestHeaders(options?.headers, "text/event-stream"),
+          body: JSON.stringify({ ...request, stream: true }),
+          signal: options?.signal,
+        }),
+      fetchInference
+    );
     if (!response.ok) throw await inferenceAPIErrorResponse(response);
     if (!response.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream")) {
       await response.body?.cancel();
@@ -939,8 +996,9 @@ export class InferenceClient {
         if (!completed) throw new Error("Dictation stream ended before completion");
         return;
       }
+      if (frame.event === "error") throw inferenceStreamError(frame.data);
       const event = JSON.parse(frame.data) as components["schemas"]["InferenceDictationEvent"];
-      if (frame.event === "error" || event.type === "error") {
+      if (event.type === "error") {
         throw new Error(event.message ?? event.error ?? "Dictation failed");
       }
       if (event.type === "dictation.transcript") {
@@ -1082,6 +1140,23 @@ function validateExtractionV2Response(
   }
 }
 
+function inferenceStreamError(data: string): Error {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(data);
+  } catch {
+    // Older servers and unclassified errors retain plain-text SSE frames.
+  }
+  if (typeof payload === "object" && payload !== null) {
+    const error = payload as Partial<InferenceError>;
+    if (typeof error.error === "string" || typeof error.message === "string") {
+      // The transport has already returned 200; classification is in the body.
+      return inferenceAPIError(200, error);
+    }
+  }
+  return new Error(`Generation stream failed: ${data}`);
+}
+
 function inferenceAPIError(
   status: number,
   error: InferenceError | unknown,
@@ -1125,7 +1200,21 @@ function inferenceAPIError(
       ? payload.input_index
       : undefined;
   const stage = typeof payload.stage === "string" ? payload.stage : undefined;
-  return new InferenceAPIError(status, code, detail, retryable, inputIndex, stage, responseHeaders);
+  const budget = typeof payload.budget === "string" ? payload.budget : undefined;
+  const validBytes = (value: unknown): number | undefined =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  return new InferenceAPIError(
+    status,
+    code,
+    detail,
+    retryable,
+    inputIndex,
+    stage,
+    responseHeaders,
+    budget,
+    validBytes(payload.required_bytes),
+    validBytes(payload.limit_bytes)
+  );
 }
 
 // Retain only valid retry metadata, never arbitrary response headers or bodies.
@@ -1183,9 +1272,10 @@ function requestAcceptsEventStream(request: Request): boolean {
 
 async function fetchLimitedInferenceResponse(
   request: Request,
-  maxBinaryResponseBytes: number
+  maxBinaryResponseBytes: number,
+  fetchRequest: typeof globalThis.fetch
 ): Promise<Response> {
-  const response = await fetchInference(request);
+  const response = await fetchRequest(request);
   if (!response.body) return response;
 
   const mediaType = responseMediaType(response);
@@ -1305,7 +1395,7 @@ function parseStructureField(field: string): [string, string] {
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.trim().replace(/\/+$/, "");
+  const trimmed = trimTrailingSlashes(baseUrl.trim());
 
   if (trimmed === "" || trimmed === "/") {
     return "";

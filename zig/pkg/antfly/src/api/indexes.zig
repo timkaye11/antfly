@@ -55,6 +55,7 @@ pub fn parseCreateIndexRequest(alloc: std.mem.Allocator, body: []const u8) ![]u8
         .object => {},
         else => return error.InvalidCreateIndexRequest,
     }
+    try coverage_policy_mod.validateIndexRecipeFields(parsed.value);
     coverage_policy_mod.validateIndexConfig(parsed.value) catch return error.InvalidCreateIndexRequest;
     return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(parsed.value, .{})});
 }
@@ -81,19 +82,60 @@ pub fn addIndexToTableIndexesJsonWithIo(
     index_name: []const u8,
     index_json: []const u8,
 ) ![]u8 {
-    try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, index_name);
-    try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, index_json);
-    if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.InvalidCreateIndexRequest;
+    // Compose new physical consumers with the current privacy graph in the
+    // same table CAS. Existing protected consumers are immutable through this
+    // endpoint; migration creates B, waits for completeness, then swaps A's alias.
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    try privacy.validateUserConfiguration(alloc, index_json);
+    if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name) or
+        !@import("antfly_local_sources").api_index_metadata.isValidIndexName(index_name)) return error.InvalidCreateIndexRequest;
     var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
     defer current.deinit();
+    if (current.value != .object) return error.InvalidTableIndexMetadata;
     var config = try std.json.parseFromSlice(std.json.Value, alloc, index_json, .{});
     defer config.deinit();
+    if (config.value != .object) return error.InvalidCreateIndexRequest;
+    if (try privacy.current(alloc, current.value)) |owned| {
+        var resource = owned;
+        defer resource.deinit();
+        if (resource.value.policy.mode == .redact_for_search_and_ai) {
+            if (std.mem.startsWith(u8, index_name, "_privacy_") or
+                @import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.PrivacyManagedGraph;
+            if (current.value.object.contains(index_name)) {
+                var logical_root = try std.json.parseFromSlice(std.json.Value, alloc, resource.value.unprotected_indexes_json, .{});
+                defer logical_root.deinit();
+                const existing = logical_root.value.object.get(index_name) orelse return error.PrivacyManagedGraph;
+                if (!try equivalentIndexConfigValues(alloc, index_name, existing, config.value)) return error.PrivacyManagedGraph;
+                return alloc.dupe(u8, current_indexes_json);
+            }
+            if (current.value.object.get(@import("antfly_local_sources").api_index_metadata.aliases.key)) |bindings| {
+                if (bindings != .object) return error.InvalidTableIndexMetadata;
+                if (bindings.object.contains(index_name)) return error.IndexAliasNameConflict;
+            }
+            const logical = try addIndexToTableIndexesJsonWithIo(alloc, io, resource.value.unprotected_indexes_json, index_name, index_json);
+            defer alloc.free(logical);
+            var replacement = resource.value;
+            replacement.unprotected_indexes_json = logical;
+            return try privacy.install(alloc, current_indexes_json, replacement);
+        }
+    }
+    try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, index_name);
+    if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.InvalidCreateIndexRequest;
 
     const root = switch (current.value) {
         .object => |object| object,
         else => return error.InvalidTableIndexMetadata,
     };
     if (config.value != .object) return error.InvalidCreateIndexRequest;
+    if (root.get(index_name)) |existing| {
+        if (!try equivalentIndexConfigValues(alloc, index_name, existing, config.value))
+            try @import("antfly_local_sources").api_index_metadata.aliases.ensureUnreferenced(alloc, current_indexes_json, index_name);
+    }
+    if (root.get(@import("antfly_local_sources").api_index_metadata.aliases.key)) |aliases| {
+        if (aliases != .object) return error.InvalidTableIndexMetadata;
+        if (aliases.object.contains(index_name)) return error.IndexAliasNameConflict;
+    }
+
     const stored_config = storedIndexConfigForMutationAlloc(
         alloc,
         io,
@@ -140,6 +182,16 @@ fn storedIndexConfigForMutationAlloc(
         return try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(requested, .{})});
     }
     if (existing) |current| {
+        if (@import("antfly_local_sources").api_index_metadata.declaresDag(requested)) {
+            const old = try table_index_config.extractIndexConfigJson(alloc, index_name, current);
+            defer alloc.free(old);
+            const next = try table_index_config.extractIndexConfigJson(alloc, index_name, requested);
+            defer alloc.free(next);
+            if (try @import("antfly_local_sources").api_index_metadata.isDagPromotion(alloc, old, next)) {
+                const generation = coverage_policy_mod.incarnation(current) orelse internal_keys.derivedCoverageGeneration(old);
+                return coverage_policy_mod.withIncarnationAlloc(alloc, requested, generation);
+            }
+        }
         if (coverage_policy_mod.incarnation(current)) |current_incarnation| {
             const exact_match = try equivalentIndexConfigValues(alloc, index_name, current, requested);
             const output_match = if (exact_match)
@@ -197,6 +249,35 @@ pub fn removeIndexFromTableIndexesJson(
     current_indexes_json: []const u8,
     index_name: []const u8,
 ) !?[]u8 {
+    try @import("antfly_local_sources").api_index_metadata.aliases.ensureUnreferenced(alloc, current_indexes_json, index_name);
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    var live = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
+    defer live.deinit();
+    if (try privacy.current(alloc, live.value)) |owned| {
+        var resource = owned;
+        defer resource.deinit();
+        if (resource.value.policy.mode == .redact_for_search_and_ai) {
+            if (std.mem.startsWith(u8, index_name, "_privacy_") or
+                @import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.PrivacyManagedGraph;
+            if (!live.value.object.contains(index_name)) return null;
+            var declarations = try std.json.parseFromSlice(std.json.Value, alloc, resource.value.unprotected_indexes_json, .{});
+            defer declarations.deinit();
+            // Synthesized serving guards are owned by privacy, not by index DDL.
+            if (!declarations.value.object.contains(index_name)) return error.PrivacyManagedGraph;
+            const logical = (try removeIndexFromTableIndexesJson(alloc, resource.value.unprotected_indexes_json, index_name)) orelse return null;
+            defer alloc.free(logical);
+            var replacement = resource.value;
+            replacement.unprotected_indexes_json = logical;
+            const updated = try privacy.install(alloc, current_indexes_json, replacement);
+            errdefer alloc.free(updated);
+            var result = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+            defer result.deinit();
+            if (result.value.object.contains(index_name)) return error.PrivacyManagedGraph;
+            try validateArtifactEnrichmentsForTableIndexesJson(alloc, updated);
+            try @import("antfly_local_sources").api_index_metadata.aliases.validateDependencyMutation(alloc, current_indexes_json, updated);
+            return updated;
+        }
+    }
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, index_name);
     if (@import("antfly_local_sources").api_index_metadata.isOpaqueEntry(index_name)) return error.ExtensionOwnedObject;
     var current = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
@@ -261,12 +342,60 @@ fn inheritedInlineEmbeddingProducerAlloc(alloc: std.mem.Allocator, root: std.jso
     return inherited;
 }
 
+fn isPdfPageProducer(config: std.json.Value) bool {
+    if (config != .object) return false;
+    const input = config.object.get("embedding_input") orelse return false;
+    return input == .string and std.mem.eql(u8, input.string, "pdf_page_images");
+}
+
+// The table definition CAS must reject a change that its existing shard
+// indexes cannot apply. Include declarations installed inline with an index.
+fn validateEmbeddingCardinality(root: std.json.ObjectMap, name: []const u8, replacement: std.json.Value) !void {
+    const kind = replacement.object.get("kind") orelse return;
+    if (kind != .string or !std.mem.eql(u8, kind.string, "embedding")) return;
+    var consumed = false;
+    var previous_pdf = false;
+    var entries = root.iterator();
+    while (entries.next()) |entry| {
+        const value = entry.value_ptr.*;
+        const definitions = if (value == .object) value.object.get("enrichments") else if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) value else null;
+        if (definitions) |items| if (items == .array) {
+            for (items.array.items) |config| if (enrichmentValueNameEquals(config, name)) {
+                previous_pdf = previous_pdf or isPdfPageProducer(config);
+            };
+        };
+        if (value != .object or inferIndexType(entry.key_ptr.*, value) != .embeddings or embeddingsIsSparse(value)) continue;
+        var sources: [64][]const u8 = undefined;
+        for (configuredArtifactSourceNames(entry.key_ptr.*, value, .embeddings, &sources)) |source| {
+            if (std.mem.eql(u8, source, name)) consumed = true;
+        }
+    }
+    if (consumed and previous_pdf != isPdfPageProducer(replacement)) return error.EnrichmentInUse;
+}
+
 pub fn addEnrichmentToTableIndexesJson(
     alloc: std.mem.Allocator,
     current_indexes_json: []const u8,
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    alloc.free(admitted.enrichment_json);
+    return admitted.indexes_json;
+}
+
+pub const AdmittedEnrichment = struct {
+    indexes_json: []u8,
+    enrichment_json: []u8,
+};
+
+pub fn addEnrichmentWithProviderBinding(
+    alloc: std.mem.Allocator,
+    current_indexes_json: []const u8,
+    enrichment_name: []const u8,
+    enrichment_json: []const u8,
+    binding: ?@import("httpx").EquivalentRoute,
+) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
@@ -280,11 +409,16 @@ pub fn addEnrichmentToTableIndexesJson(
         else => return error.InvalidTableIndexMetadata,
     };
     if (config.value != .object) return error.InvalidExtensionEnrichment;
+    try validateEmbeddingCardinality(root, enrichment_name, config.value);
+    try @import("enrichment_catalog_update.zig").inheritProducer(config.arena.allocator(), root, enrichment_name, &config.value);
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
     defer if (inherited_producer) |value| alloc.free(value);
     if (inherited_producer) |value| try config.value.object.put(config.arena.allocator(), "producer_json", .{ .string = value });
+    if (binding) |b| try @import("enrichment_catalog_update.zig").reuseProducer(config.arena.allocator(), root, enrichment_name, &config.value, .{ .logical = b.logical, .transport = b.transport });
     _ = @import("enrichment_catalog_update.zig").replaceInline(root, enrichment_name, config.value);
 
+    const admitted_json = try std.json.Stringify.valueAlloc(alloc, config.value, .{});
+    errdefer alloc.free(admitted_json);
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -300,7 +434,7 @@ pub fn addEnrichmentToTableIndexesJson(
             wrote_enrichments = true;
             try appendJsonString(alloc, &out, "enrichments");
             try out.append(alloc, ':');
-            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, config.value);
+            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, admitted_json);
             continue;
         }
 
@@ -313,12 +447,12 @@ pub fn addEnrichmentToTableIndexesJson(
         if (!first) try out.append(alloc, ',');
         try appendJsonString(alloc, &out, "enrichments");
         try out.appendSlice(alloc, ":[");
-        try appendJsonValue(alloc, &out, config.value);
+        try out.appendSlice(alloc, admitted_json);
         try out.append(alloc, ']');
     }
 
     try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
+    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json };
 }
 
 pub fn removeEnrichmentFromTableIndexesJson(
@@ -453,13 +587,22 @@ pub fn validateArtifactEnrichmentsForTableIndexesJson(
     alloc: std.mem.Allocator,
     indexes_json: []const u8,
 ) !void {
-    const enrichments = try collectArtifactEnrichmentsFromTableIndexesJson(alloc, indexes_json);
+    return validateArtifactEnrichmentsForTableIndexesJsonWithOptions(alloc, indexes_json, .{});
+}
+
+pub fn validateArtifactEnrichmentsForTableIndexesJsonWithOptions(
+    alloc: std.mem.Allocator,
+    indexes_json: []const u8,
+    options: managed_embedder.InitOptions,
+) !void {
+    const enrichments = try collectArtifactEnrichmentsFromTableIndexesJsonWithOptions(alloc, indexes_json, options);
     defer db_mod.types.freeEnrichmentConfigs(alloc, enrichments);
     try validateArtifactEnrichmentConfigs(alloc, enrichments);
 
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(indexes_json), .{});
     defer parsed.deinit();
     try validateArtifactIndexReferences(alloc, parsed.value, enrichments);
+    try @import("antfly_local_sources").api_index_metadata.aliases.validateReferences(parsed.value);
 }
 
 /// Validate only properties that can be decided from one create-index request.
@@ -730,6 +873,33 @@ pub fn encodeIndexList(
     table_name: []const u8,
     local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
 ) !?[]u8 {
+    return encodeIndexListWithDagStatus(alloc, snapshot, table_name, local_statuses, null);
+}
+
+/// Capture the same metadata generation used to render each index. The
+/// request arena owns these copies after the parsed catalog is released.
+pub const DagStatusQueries = struct {
+    arena: std.mem.Allocator,
+    bytes: usize = 0,
+    items: std.ArrayList(@import("antfly_local_sources").storage_db_dag_activation_contract.IndexStatusRequest) = .empty,
+
+    fn collect(self: *DagStatusQueries, table_id: u64, name: []const u8, config: std.json.Value, identity: IndexRuntimeIdentity) !void {
+        const contract = @import("antfly_local_sources").storage_db_dag_activation_contract;
+        if (self.items.items.len >= contract.max_status_indexes) return error.GraphConstraintCapacity;
+        const stored = try table_index_config.extractIndexConfigJson(self.arena, name, config);
+        self.bytes +|= stored.len +| name.len;
+        if (self.bytes > contract.max_lookup_control_bytes) return error.GraphConstraintCapacity;
+        try self.items.append(self.arena, .{ .table_id = table_id, .name = try self.arena.dupe(u8, name), .generation = identity.incarnation, .config = stored });
+    }
+};
+
+pub fn encodeIndexListWithDagStatus(
+    alloc: std.mem.Allocator,
+    snapshot: *const metadata_api.AdminSnapshot,
+    table_name: []const u8,
+    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
+    dag: ?*DagStatusQueries,
+) !?[]u8 {
     const table = tables_api.findTableByName(snapshot, table_name) orelse return null;
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, indexesJsonSource(table.indexes_json), .{});
     defer parsed.deinit();
@@ -751,7 +921,12 @@ pub fn encodeIndexList(
         if (isReservedIndexMetadataEntry(entry.key_ptr.*)) continue;
         if (!first) try out.append(alloc, ',');
         first = false;
-        try appendIndexStatus(alloc, &out, entry.key_ptr.*, entry.value_ptr.*, expected_group_ids, local_statuses, &status_lookup);
+        const name = entry.key_ptr.*;
+        const config = entry.value_ptr.*;
+        const identity = try indexRuntimeIdentity(alloc, name, config);
+        if (dag) |queries| if (@import("antfly_local_sources").api_index_metadata.declaresDag(config))
+            try queries.collect(table.table_id, name, config, identity.?);
+        try appendIndexStatusWithIdentity(alloc, &out, name, config, identity, expected_group_ids, local_statuses, &status_lookup);
     }
     try out.append(alloc, ']');
     return try out.toOwnedSlice(alloc);
@@ -762,7 +937,7 @@ fn isRetryableLakeBuildFailure(reason: []const u8) bool {
     // reacquires its fence and resumes verified checkpoints after backoff.
     // In particular, an ambiguous TLS write must not be blindly replayed.
     if (@import("httpx").isRetryableTransportErrorName(reason)) return true;
-    inline for (.{ "Canceled", "Cancelled", "DeadlineExceeded", "Timeout", "TlsTransportReadFailed", "RateLimited", "RemoteUnavailable", "StorageReadTemporarilyUnavailable" }) |name| {
+    inline for (.{ "Canceled", "Cancelled", "DeadlineExceeded", "Timeout", "TlsTransportReadFailed", "RateLimited", "RemoteUnavailable", "StorageReadTemporarilyUnavailable", "ConcurrencyUnavailable", "ResourceTemporarilyUnavailable", "SystemResources", "ProcessFdQuotaExceeded", "SystemFdQuotaExceeded" }) |name| {
         if (std.mem.eql(u8, reason, name)) return true;
     }
     return false;
@@ -774,7 +949,7 @@ pub fn encodeLakeIndexResource(alloc: std.mem.Allocator, table: metadata_table_m
     const lake = @import("antfly_local_sources").metadata_lake_index_catalog;
     var state = try lake.parse(alloc, table.lake_index_catalog_json);
     defer state.deinit();
-    const desired = lake.desiredFingerprint(table);
+    const desired = try lake.desiredFingerprint(alloc, table);
     const failure = if (state.value.failure) |value| if (std.mem.eql(u8, &value.desired, &desired)) value else null else null;
     const published: ?u64 = if (state.value.published) |value| published: {
         if (!std.mem.eql(u8, &value.signature.desired, &desired)) break :published null;
@@ -803,18 +978,16 @@ pub fn encodeLakeIndexResource(alloc: std.mem.Allocator, table: metadata_table_m
     // Reconciliation retries interruptions and transient transport failures
     // after durable backoff. Queryability still requires the independent proof.
     const terminal_failure = if (failure) |value| !isRetryableLakeBuildFailure(value.reason) else false;
-    const readiness: indexes_openapi.IndexReadinessStatus = .{
-        .state = if (serving_ready) .ready else if (terminal_failure) .failed else .pending,
-        .queryable = serving_ready,
-        .complete = serving_ready,
-        .target_revision = if (state.value.generation > 0) state.value.generation else null,
-        .published_revision = published,
-        .pending_reasons = if (serving_ready) &.{} else if (terminal_failure) &.{.load_failure} else &.{.publication},
+    const milestone: indexes_openapi.IndexMilestoneStatus = .{
+        .reached = serving_ready,
+        .blockers = if (serving_ready) &.{} else if (terminal_failure) &.{"failure"} else &.{"publication"},
     };
     const status = try std.json.Stringify.valueAlloc(alloc, .{
         .index_type = indexTypeName(inferIndexType(index_name, config) orelse return error.InvalidTableIndexMetadata),
-        .readiness = readiness,
-        .target_revision = readiness.target_revision,
+        .milestones = indexes_openapi.IndexMilestones{ .queryable = milestone, .complete = milestone },
+        .readiness_state = @as(indexes_openapi.IndexReadinessState, if (serving_ready) .ready else if (terminal_failure) .failed else .pending),
+        .pending_reasons = @as([]const indexes_openapi.IndexReadinessReason, if (serving_ready) &.{} else if (terminal_failure) &.{.load_failure} else &.{.publication}),
+        .target_revision = if (state.value.generation > 0) @as(?u64, state.value.generation) else null,
         .published_revision = published,
         .@"error" = if (failure) |value| @as(?[]const u8, value.reason) else null,
     }, .{ .emit_null_optional_fields = false });
@@ -845,7 +1018,7 @@ pub fn encodeLakeIndexListWithProof(alloc: std.mem.Allocator, table: metadata_ta
         defer columns.deinit();
         if (schema.relational_indexes) |definitions| for (definitions.value) |definition| {
             if (configs.object.contains(definition.name)) return error.InvalidTableIndexMetadata;
-            const json = try @import("relational_index_mutation.zig").configForDefinition(a, definition, &columns);
+            const json = try @import("relational_index/mutation.zig").configForDefinition(a, definition, &columns);
             try configs.object.put(a, definition.name, try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{}));
         };
     }
@@ -1131,12 +1304,54 @@ pub fn expectedTableGroupIds(
     return group_ids;
 }
 
+test "query joins cold owner recovery and reads status without inheriting cached queryability" {
+    const a = std.testing.allocator;
+    const table = metadata_table_manager.TableRecord{ .table_id = 1, .name = "docs", .schema_json = "{}", .indexes_json = "{\"dense\":{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}}" };
+    var indexes = [_]db_mod.types.DBIndexStats{.{ .name = "dense", .kind = .dense_vector }};
+    var reports = [_]runtime_status.LocalTableRuntimeStatus{.{
+        .group_id = 2,
+        .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+        .stats = .{ .indexes = &indexes },
+    }};
+    const statuses = runtime_status.LocalTableRuntimeStatuses{
+        .items = &reports,
+        .opening = .{ .slots = .{
+            .{ .id = 2, .primary_readable = false },
+            .{ .id = 4, .primary_readable = true },
+        } },
+    };
+    const Response = struct {
+        status: struct {
+            reported_groups: usize,
+            recovering_groups: usize,
+            primary_readable_recovering_groups: usize,
+            missing_groups: usize,
+            milestones: struct { queryable: struct { reached: bool } },
+        },
+    };
+    // Group 6 is genuinely missing. A topology change removing 4 must
+    // immediately stop counting its primary even if its lease has not drained.
+    for ([_][]const u64{ &.{ 2, 6 }, &.{ 2, 4, 6 } }, 0..) |ids, i| {
+        const encoded = (try encodeSingleIndexForTableWithTopology(a, &table, "dense", ids, &statuses)).?;
+        defer a.free(encoded);
+        var parsed = try std.json.parseFromSlice(Response, a, encoded, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const status = parsed.value.status;
+        try std.testing.expectEqual(0, status.reported_groups);
+        try std.testing.expectEqual(1 + i, status.recovering_groups);
+        try std.testing.expectEqual(i, status.primary_readable_recovering_groups);
+        try std.testing.expectEqual(1, status.missing_groups);
+        try std.testing.expect(!status.milestones.queryable.reached);
+    }
+}
+
 const RuntimeStatusLookup = struct {
     const IndexMap = std.StringHashMapUnmanaged(*const db_mod.types.DBIndexStats);
 
     alloc: std.mem.Allocator,
     expected_group_indexes: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     runtime_indexes: []IndexMap = &.{},
+    opening: runtime_status.OpeningGroups = .{},
 
     fn init(
         alloc: std.mem.Allocator,
@@ -1150,11 +1365,16 @@ const RuntimeStatusLookup = struct {
             lookup.expected_group_indexes.putAssumeCapacity(group_id, i);
         }
 
+        if (local_statuses) |runtime| lookup.opening = runtime.opening;
         const statuses = if (local_statuses) |runtime| runtime.items else &.{};
         if (statuses.len == 0) return lookup;
         lookup.runtime_indexes = try alloc.alloc(IndexMap, statuses.len);
         @memset(lookup.runtime_indexes, .empty);
         for (statuses, 0..) |*status, runtime_index| {
+            // A recovering local owner cannot inherit the previous owner's
+            // cached queryability. A currently reporting remote owner still
+            // supplies its own independent runtime facts.
+            if (lookup.opening.find(status.group_id) != null and status.metadata.source != .remote_store) continue;
             const map = &lookup.runtime_indexes[runtime_index];
             try map.ensureTotalCapacity(alloc, @intCast(status.stats.indexes.len));
             for (status.stats.indexes) |*item| map.putAssumeCapacity(item.name, item);
@@ -1179,28 +1399,6 @@ const RuntimeStatusLookup = struct {
         return (self.runtime_indexes[runtime_index].get(index_name) orelse return null).*;
     }
 };
-
-fn appendIndexStatus(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    index_name: []const u8,
-    config: std.json.Value,
-    expected_group_ids: []const u64,
-    local_statuses: ?*const runtime_status.LocalTableRuntimeStatuses,
-    status_lookup: *const RuntimeStatusLookup,
-) !void {
-    const runtime_identity = try indexRuntimeIdentity(alloc, index_name, config);
-    return try appendIndexStatusWithIdentity(
-        alloc,
-        out,
-        index_name,
-        config,
-        runtime_identity,
-        expected_group_ids,
-        local_statuses,
-        status_lookup,
-    );
-}
 
 fn appendIndexStatusWithIdentity(
     alloc: std.mem.Allocator,
@@ -1403,9 +1601,17 @@ fn appendPublicIndexConfig(
         try out.appendSlice(alloc, "}]");
     }
 
-    // `embedding_name` and `source_artifact_name` shipped in v0.2. Keep
-    // those single-source read fields alongside canonical `sources` so a
-    // v0.2 client can still inspect and round-trip the effective config.
+    // v0.3 stored a graph's duration directly on the index.
+    if (index_type == .graph and !config.object.contains("ttl")) {
+        if (config.object.get("ttl_duration")) |duration| {
+            if (duration == .string and duration.string.len > 0) {
+                try out.appendSlice(alloc, ",\"ttl\":{\"duration\":");
+                try appendJsonString(alloc, out, duration.string);
+                try out.append(alloc, '}');
+            }
+        }
+    }
+    // Some stored v0.3 embeddings recipes still carry the original artifact names.
     var it = config.object.iterator();
     while (it.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, "name") or
@@ -1635,17 +1841,7 @@ fn embeddingsCoveragePolicyRequiresTableCoverage(policy: EmbeddingsCoveragePolic
 }
 
 fn embeddingsCoveragePolicy(config: std.json.Value) EmbeddingsCoveragePolicy {
-    if (config != .object) return .strict;
-    if (config.object.get("external")) |external| {
-        switch (external) {
-            .bool => |value| if (value) return .external,
-            else => {},
-        }
-    }
-    if (config.object.get("coverage_policy")) |policy| {
-        return coverage_policy_mod.parse(policy) catch .strict;
-    }
-    return .strict;
+    return coverage_policy_mod.embeddingsPolicy(config, .public_index) catch .strict;
 }
 
 fn embeddingsIsSparse(config: std.json.Value) bool {
@@ -1699,7 +1895,7 @@ fn appendEnrichmentArrayWithReplacement(
     out: *std.ArrayListUnmanaged(u8),
     value: std.json.Value,
     enrichment_name: []const u8,
-    replacement: std.json.Value,
+    replacement_json: []const u8,
 ) !void {
     if (value != .array) return error.InvalidTableIndexMetadata;
     try out.append(alloc, '[');
@@ -1711,7 +1907,7 @@ fn appendEnrichmentArrayWithReplacement(
         try appendJsonValue(alloc, out, item);
     }
     if (!first) try out.append(alloc, ',');
-    try appendJsonValue(alloc, out, replacement);
+    try out.appendSlice(alloc, replacement_json);
     try out.append(alloc, ']');
 }
 
@@ -1819,10 +2015,11 @@ fn appendIndexRuntimeStatus(
             }
         }
         if (expected_group_ids.len > 0) {
-            var missing = missingAggregateIndexStatus(1);
-            canonicalizeConfiguredSourceReplay(&missing, configured_sources);
             for (expected_group_ids, 0..) |group_id, i| {
                 if (emitted_expected[i]) continue;
+                var missing = missingAggregateIndexStatus(1);
+                canonicalizeConfiguredSourceReplay(&missing, configured_sources);
+                if (status_lookup.opening.find(group_id)) |opening| recordOpening(&missing, opening);
                 if (emitted) try out.append(alloc, ',');
                 emitted = true;
                 const key = try std.fmt.allocPrint(alloc, "{d}", .{group_id});
@@ -1850,6 +2047,17 @@ fn appendIndexRuntimeStatus(
         try appendMinimalIndexRuntimeStatus(alloc, out, index_type, configured_sources);
         return;
     };
+    for (status_lookup.opening.slots) |slot| {
+        const opening = slot orelse continue;
+        if (status_lookup.expectedGroupIndex(expected_group_ids, opening.id) == null) continue;
+        if (local_statuses) |runtime| {
+            const reported = for (runtime.items, 0..) |entry, i| {
+                if (entry.group_id == opening.id and status_lookup.findIndex(i, index_name) != null and runtime_status.statusHasRuntimeFacts(entry)) break true;
+            } else false;
+            if (reported) continue;
+        }
+        recordOpening(&item, opening);
+    }
     canonicalizeConfiguredSourceReplay(&item, configured_sources);
     try appendSingleIndexRuntimeStatusWithGraphMetricRuntime(alloc, out, index_type, item, item.table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash, item.async_indexing, if (index_type == .embeddings) item.enrichment else null, item.graph_metric_runtime, item.resolution, item.promotion, item.resolver_replay, null, item.runtime_present);
 }
@@ -1862,9 +2070,9 @@ fn appendMinimalIndexRuntimeStatus(
 ) !void {
     try out.appendSlice(alloc, "{\"index_type\":");
     try appendJsonString(alloc, out, indexTypeName(index_type));
-    try out.appendSlice(alloc, ",\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"pending_reasons\":[\"runtime_unavailable\"]");
+    try out.appendSlice(alloc, ",\"milestones\":{\"queryable\":{\"reached\":false,\"blockers\":[\"runtime_observation\"]},\"complete\":{\"reached\":false,\"blockers\":[\"runtime_observation\"]}},\"readiness_state\":\"pending\",\"pending_reasons\":[\"runtime_unavailable\"]");
     try appendConfiguredSourceReadinessStatuses(alloc, out, configured_sources, false, false, false);
-    try out.appendSlice(alloc, "}}");
+    try out.append(alloc, '}');
 }
 
 /// Collapse the durable repair state machine into the small vocabulary that is
@@ -1996,31 +2204,12 @@ fn publicShardIndexRuntimeView(
     // this after aggregation can erase unrelated live catch-up on a sibling.
     if (publicIndexRepairState(item) != null and repairActiveGenerationServiceable(item)) return view;
 
+    // Worker progress has no index identity. It may annotate an already
+    // active consumer's phase, but cannot create debt or rewrite watermarks.
     const dense_catch_up = async_indexing.dense_catch_up;
-    if (!dense_catch_up.active) return view;
-    view.catch_up_active = true;
-    view.catch_up_phase = dense_catch_up.phase;
-    view.catch_up_applied_sequence = @max(view.catch_up_applied_sequence, dense_catch_up.current_sequence);
-    view.catch_up_target_sequence = @max(view.catch_up_target_sequence, dense_catch_up.current_target_sequence);
+    if (view.catch_up_active and view.catch_up_phase == .idle and dense_catch_up.active)
+        view.catch_up_phase = dense_catch_up.phase;
 
-    // The DB-wide snapshot can lead the per-index overlay briefly. Only use it
-    // as a replay-watermark fallback when the index has published no replay
-    // facts of its own; explicit per-index watermarks remain authoritative.
-    const index_replay_present = view.replay_applied_sequence != 0 or
-        view.replay_target_sequence != 0 or view.replay_catch_up_required;
-    if (!index_replay_present) {
-        view.replay_catch_up_required = true;
-        view.backfill_active = true;
-        view.replay_target_sequence = dense_catch_up.current_target_sequence;
-        view.replay_applied_sequence = dense_catch_up.current_sequence;
-        if (view.replay_target_sequence > 0) {
-            view.backfill_progress = @min(
-                0.999,
-                @as(f64, @floatFromInt(view.replay_applied_sequence)) /
-                    @as(f64, @floatFromInt(view.replay_target_sequence)),
-            );
-        }
-    }
     return view;
 }
 
@@ -2143,6 +2332,7 @@ const AggregatedIndexStatus = struct {
     edge_count: u64 = 0,
     node_count: u64 = 0,
     graph_counts_pending: bool = false,
+    graph_relation_drops: index_repair_status.GraphRelationDrops = .{},
     root_node: u64 = 0,
     publication_target_count: u64 = 0,
     publication_target_ready: bool = false,
@@ -2164,7 +2354,12 @@ const AggregatedIndexStatus = struct {
     replay_target_sequence: u64 = 0,
     source_replay: [64]db_mod.types.IndexSourceReplayStatus = @as([64]db_mod.types.IndexSourceReplayStatus, @splat(.{ .artifact_name = "" })),
     source_replay_count: usize = 0,
+    capacity_blocked: bool = false,
+    floor_shortfall_bytes: ?u64 = null,
     replay_catch_up_required: bool = false,
+    // All observed physical consumers retain their own checkpoint fence;
+    // shard-wide producer telemetry cannot establish this proof.
+    scoped_checkpoint_complete: bool = true,
     catch_up_active: bool = false,
     catch_up_phase: db_mod.types.DenseCatchUpStats.Phase = .idle,
     catch_up_applied_sequence: u64 = 0,
@@ -2186,6 +2381,8 @@ const AggregatedIndexStatus = struct {
     target_observation_group_count: u64 = 0,
     stale_group_count: u64 = 0,
     missing_group_count: u64 = 0,
+    recovering_group_count: u64 = 0,
+    primary_readable_recovering_group_count: u64 = 0,
     remote_unknown_group_count: u64 = 0,
     unknown_group_count: u64 = 0,
     runtime_present: bool = false,
@@ -2265,6 +2462,14 @@ fn expectedGroupIndex(expected_group_ids: []const u64, group_id: u64) ?usize {
 fn expectedGroupAllowsStatus(expected_group_ids: []const u64, group_id: u64) bool {
     if (expected_group_ids.len == 0) return true;
     return expectedGroupIndex(expected_group_ids, group_id) != null;
+}
+
+// Keep missing_group_count as the conservative internal coverage deficit.
+// Splitting its public explanation must never upgrade readiness.
+fn recordOpening(item: *AggregatedIndexStatus, opening: runtime_status.OpeningGroups.Group) void {
+    if (item.recovering_group_count >= item.missing_group_count) return;
+    item.recovering_group_count += 1;
+    if (opening.primary_readable) item.primary_readable_recovering_group_count += 1;
 }
 
 fn missingAggregateIndexStatus(expected_group_count: usize) AggregatedIndexStatus {
@@ -2750,6 +2955,7 @@ fn aggregateIndexStatusIndexed(
         aggregate.doc_count += item.doc_count;
         aggregate.term_count += item.term_count;
         aggregate.edge_count += item.edge_count;
+        aggregate.graph_relation_drops.add(item.graph_relation_drops);
         aggregate.graph_counts_pending = aggregate.graph_counts_pending or item.graph_counts_pending;
         aggregate.node_count += item.node_count;
         aggregate.root_node = if (materialization_count == 1) item.root_node else 0;
@@ -2766,9 +2972,15 @@ fn aggregateIndexStatusIndexed(
                 aggregate.embedding_activity.merge(runtime.group_id, item.embedding_activity);
             }
         }
+        aggregate.scoped_checkpoint_complete = aggregate.scoped_checkpoint_complete and
+            std.mem.eql(u8, public_item.projection_checkpoint_status, "clean");
         aggregate.replay_applied_sequence += public_item.replay_applied_sequence;
         aggregate.replay_target_sequence += public_item.replay_target_sequence;
         for (public_item.source_replay) |source| accumulateSourceReplayStatus(&aggregate, source);
+        if (item.capacity_blocked) {
+            aggregate.capacity_blocked = true;
+            if (item.floor_shortfall_bytes) |n| aggregate.floor_shortfall_bytes = @max(aggregate.floor_shortfall_bytes orelse 0, n);
+        }
         if (public_item.replay_catch_up_required) aggregate.replay_catch_up_required = true;
         if (item.enrichment_failed) aggregate.enrichment_failed = true;
         if (item.repair_degraded) aggregate.repair_degraded = true;
@@ -2892,6 +3104,15 @@ fn coverageIdentityMatches(item: anytype, expected_generation: u64, expected_con
     return true;
 }
 
+/// Physical checkpoint completion is independent of materialization counts
+/// and producer telemetry. Aggregates carry the conjunction of their shards.
+fn consumerCheckpointComplete(item: anytype) bool {
+    const Item = @TypeOf(item);
+    if (@hasField(Item, "projection_checkpoint_status") and !std.mem.eql(u8, item.projection_checkpoint_status, "clean")) return false;
+    if (@hasField(Item, "scoped_checkpoint_complete") and !item.scoped_checkpoint_complete) return false;
+    return true;
+}
+
 fn normalizeReadyEmbeddingsAggregate(aggregate: *AggregatedIndexStatus) void {
     const kind = aggregate.kind orelse return;
     if (kind != .dense_vector and kind != .sparse_vector) return;
@@ -2902,6 +3123,11 @@ fn normalizeReadyEmbeddingsAggregate(aggregate: *AggregatedIndexStatus) void {
         aggregate.remote_unknown_group_count > 0 or
         aggregate.expected_group_count != aggregate.fresh_group_count) return;
     if (aggregate.load_error != null or aggregate.repair_degraded or aggregate.enrichment_failed) return;
+    if (!consumerCheckpointComplete(aggregate.*)) {
+        aggregate.backfill_active = true;
+        aggregate.backfill_progress = @min(aggregate.backfill_progress, 0.999);
+        return;
+    }
     if (aggregate.dense_vector_projection_pending) return;
     const enrichment_blocked = aggregate.enrichment.enabled and (aggregate.enrichment.retrying or aggregate.enrichment.worker_failed);
     if (enrichment_blocked) return;
@@ -3460,8 +3686,10 @@ fn appendCoverageIncompleteReasons(
     if (!runtime_present) reasons.insert(.runtime_unavailable);
     if (runtime_present and !authority.convergence_authoritative)
         reasons.insert(.target_observation);
-    if (@hasField(Item, "missing_group_count") and item.missing_group_count > 0)
-        reasons.insert(.missing_group);
+    if (@hasField(Item, "missing_group_count")) {
+        if (item.missing_group_count > item.recovering_group_count) reasons.insert(.missing_group);
+        if (item.recovering_group_count != 0) reasons.insert(.runtime_unavailable);
+    }
     if ((@hasField(Item, "unknown_group_count") and item.unknown_group_count > 0) or
         (metadata != null and metadata.?.freshness == .unknown))
         reasons.insert(.unknown_group);
@@ -3505,7 +3733,19 @@ fn appendCoverageFingerprint(alloc: std.mem.Allocator, out: *std.ArrayListUnmana
 
 fn embeddingsArtifactVisible(item: anytype, sparse: bool) bool {
     if (sparse) return item.doc_count > 0;
+    // Current owners explicitly certify their serving snapshot. LEANN can
+    // serve an exact pending buffer before it has graph nodes; HBC root/node
+    // counts are only a compatibility fallback for older observations.
+    if (@hasField(@TypeOf(item), "serving_snapshot_ready"))
+        return item.doc_count > 0 and item.serving_snapshot_ready;
     return item.doc_count > 0 and (item.node_count > 0 or item.root_node > 0);
+}
+
+test "certified dense exact buffers are visible without HBC roots" {
+    const Observation = struct { doc_count: u64 = 3, node_count: u64 = 0, root_node: u64 = 0, serving_snapshot_ready: bool };
+    try std.testing.expect(embeddingsArtifactVisible(Observation{ .serving_snapshot_ready = true }, false));
+    try std.testing.expect(!embeddingsArtifactVisible(Observation{ .serving_snapshot_ready = false, .node_count = 1, .root_node = 1 }, false));
+    try std.testing.expect(embeddingsArtifactVisible(.{ .doc_count = @as(u64, 3), .node_count = @as(u64, 1), .root_node = @as(u64, 1) }, false));
 }
 
 fn embeddingsArtifactPublishComplete(item: anytype, sparse: bool, expected_doc_count: u64) bool {
@@ -3642,6 +3882,23 @@ fn appendEnrichmentRuntimeStatus(alloc: std.mem.Allocator, out: *std.ArrayListUn
     try out.append(alloc, '}');
 }
 
+/// A fresh, complete physical consumer proof supersedes shard-wide producer
+/// telemetry for readiness. Missing/stale topology, source debt and publication
+/// debt keep the conservative producer fence; diagnostics remain unmodified.
+fn independentConsumerComplete(item: anytype, observation: IndexReadinessObservation, table_doc_count: u64, coverage_policy: EmbeddingsCoveragePolicy, sparse: bool, generation: u64, config_hash: u64) bool {
+    const Item = @TypeOf(item);
+    if (!@hasField(Item, "coverage_produced_count") or !@hasField(Item, "coverage_skipped_count") or !@hasField(Item, "coverage_terminal_failed_count")) return false;
+    if (!observation.completionFencesClear()) return false;
+    if (!consumerCheckpointComplete(item)) return false;
+    if (@hasField(Item, "dense_vector_projection_pending") and item.dense_vector_projection_pending) return false;
+    if (aggregateRuntimeCoverageIncomplete(item, generation, config_hash)) return false;
+    if (!coverageReplayCurrent(item.replay_applied_sequence, item.replay_target_sequence, item.replay_catch_up_required)) return false;
+    if (item.coverage_terminal_failed_count != 0) return false;
+    if (!coverageCountersValid(table_doc_count, item.coverage_produced_count, item.coverage_skipped_count, item.coverage_terminal_failed_count)) return false;
+    if (coverage_policy != .external and !coverageAllSourcesTerminal(table_doc_count, item.coverage_produced_count, item.coverage_skipped_count, item.coverage_terminal_failed_count)) return false;
+    return embeddingsArtifactPublishComplete(item, sparse, item.coverage_produced_count);
+}
+
 fn appendSingleIndexRuntimeStatus(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -3722,13 +3979,19 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     const visible_edge_count = if (embeddings_materialization_current) item.edge_count else 0;
     const visible_node_count = if (embeddings_materialization_current) item.node_count else 0;
     const visible_root_node = if (embeddings_materialization_current) item.root_node else 0;
+    const readiness_observation = indexReadinessObservation(item, authority, coverage_generation);
+    const visible_enrichment = if (embeddings_materialization_current) enrichment else null;
+    const readiness_enrichment = if (index_type == .embeddings and independentConsumerComplete(public_item, readiness_observation, table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash)) null else visible_enrichment;
     const embeddings_view = if (index_type == .embeddings)
-        embeddingsRuntimeView(public_item, table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash, enrichment, coverage_runtime_present)
+        embeddingsRuntimeView(public_item, table_doc_count, embeddings_coverage_policy, embeddings_sparse, coverage_generation, coverage_config_hash, readiness_enrichment, coverage_runtime_present)
     else
         null;
-    const visible_enrichment = if (embeddings_materialization_current) enrichment else null;
     var backfill_active = if (embeddings_view) |view| view.backfill_active else item.backfill_active;
     var backfill_progress = if (embeddings_view) |view| view.backfill_progress else item.backfill_progress;
+    if (!consumerCheckpointComplete(public_item)) {
+        backfill_active = true;
+        backfill_progress = @min(backfill_progress, 0.999);
+    }
     // Coverage can be authoritative before the serving incarnation is. Keep
     // that useful coverage visible, but never project the lifecycle as ready
     // while the exact incarnation still lacks a readiness proof.
@@ -3765,25 +4028,16 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     var catch_up_active = if (embeddings_materialization_current) public_item.catch_up_active else false;
     var catch_up_phase = if (embeddings_materialization_current) public_item.catch_up_phase else .idle;
     var catch_up_applied_sequence = if (embeddings_materialization_current) public_item.catch_up_applied_sequence else 0;
-    var catch_up_target_sequence = if (embeddings_materialization_current) public_item.catch_up_target_sequence else 0;
-    if (index_type == .embeddings) {
-        if (embeddings_materialization_current and dense_catch_up.active and
-            !active_generation_serviceable and
-            (dense_catch_up.current_target_sequence > dense_catch_up.current_sequence or
-                embeddings_view == null or embeddings_view.?.backfill_active))
-        {
-            catch_up_active = true;
-            catch_up_phase = dense_catch_up.phase;
-            catch_up_applied_sequence = @max(catch_up_applied_sequence, dense_catch_up.current_sequence);
-            catch_up_target_sequence = @max(catch_up_target_sequence, dense_catch_up.current_target_sequence);
-        } else if (embeddings_view) |view| {
-            if (!view.backfill_active) {
-                catch_up_active = false;
-                catch_up_phase = .idle;
-                catch_up_applied_sequence = @max(catch_up_applied_sequence, catch_up_target_sequence);
-            }
+    const catch_up_target_sequence = if (embeddings_materialization_current) public_item.catch_up_target_sequence else 0;
+    if (index_type == .embeddings and catch_up_active and catch_up_phase == .idle and dense_catch_up.active)
+        catch_up_phase = dense_catch_up.phase;
+    if (index_type == .embeddings) if (embeddings_view) |view| {
+        if (!view.backfill_active) {
+            catch_up_active = false;
+            catch_up_phase = .idle;
+            catch_up_applied_sequence = @max(catch_up_applied_sequence, catch_up_target_sequence);
         }
-    }
+    };
     const catch_up_pending = catch_up_active or catch_up_target_sequence > catch_up_applied_sequence;
     if (catch_up_pending) {
         replay_catch_up_required = true;
@@ -3871,7 +4125,7 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     const index_activity_pending = index_type == .embeddings and
         item.embedding_activity.epoch != 0 and
         item.embedding_activity.effectivePhase() != .idle;
-    const supervised_coverage_pending = if (visible_enrichment) |stats|
+    const supervised_coverage_pending = if (readiness_enrichment) |stats|
         stats.enabled and !stats.worker_failed and
             (if (embeddings_view) |view| view.coverage_pending else false)
     else
@@ -3890,16 +4144,15 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     const enrichment_degraded = index_type == .embeddings and
         ((embeddings_materialization_current and item.enrichment_failed and !enrichment_work_pending) or coverage_degraded);
     const terminal_enrichment_failure = enrichment_degraded or
-        (if (visible_enrichment) |stats| stats.worker_failed else false);
+        (if (readiness_enrichment) |stats| stats.worker_failed else false);
     const terminal_load_failure = load_error != null and raw_load_error_matches_desired_incarnation;
-    const readiness_observation = indexReadinessObservation(item, authority, coverage_generation);
     // Progress is a completion fraction, not merely a pulse from an active
-    // worker. Full-text runtime snapshots can legitimately retain their last
+    // worker. Graph and full-text snapshots can retain their last
     // cursor value after the worker settles; once the exact incarnation is
     // authoritative and every lifecycle fence is clear, expose the completed
     // state as 1.0. This keeps `ready`, indexed cardinality, and progress
     // mutually consistent for CLI/UI consumers.
-    if (index_type == .full_text and
+    if ((index_type == .full_text or (index_type == .graph and !item.graph_counts_pending)) and
         readiness_observation.completionFencesClear() and
         !backfill_active and
         !replay_catch_up_required and
@@ -3933,6 +4186,13 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
             try out.appendSlice(alloc, if (item.graph_counts_pending) "true" else "false");
             try out.appendSlice(alloc, ",\"total_edges\":");
             try appendIntValue(alloc, out, visible_edge_count);
+            try out.appendSlice(alloc, ",\"dropped_relations\":{\"unmatched\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unmatched);
+            try out.appendSlice(alloc, ",\"ambiguous\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.ambiguous);
+            try out.appendSlice(alloc, ",\"unresolved\":");
+            try appendIntValue(alloc, out, item.graph_relation_drops.unresolved);
+            try out.append(alloc, '}');
         },
     }
     if (index_type == .embeddings) {
@@ -3944,6 +4204,14 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     try out.append(alloc, ',');
     try appendJsonString(alloc, out, "backfill_active");
     try out.appendSlice(alloc, if (backfill_active) ":true" else ":false");
+    if (@hasField(@TypeOf(item), "capacity_blocked") and item.capacity_blocked) {
+        try out.appendSlice(alloc, ",\"blocked_reason\":\"CapacityUnavailable\"");
+        if (item.floor_shortfall_bytes) |n| {
+            const amount = try std.fmt.allocPrint(alloc, ",\"floor_shortfall_bytes\":{d}", .{n});
+            defer alloc.free(amount);
+            try out.appendSlice(alloc, amount);
+        }
+    }
     try out.appendSlice(alloc, ",\"backfill_progress\":");
     const progress = try std.fmt.allocPrint(alloc, "{d:.3}", .{backfill_progress});
     defer alloc.free(progress);
@@ -3956,7 +4224,7 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
     } else if (repair_blocks_readiness and repair_state != null and std.mem.eql(u8, repair_state.?, "waiting")) {
         try appendJsonString(alloc, out, "retrying");
     } else {
-        try appendJsonString(alloc, out, backfillState(index_type, backfill_active, enrichment_degraded, replay_applied_sequence, replay_target_sequence, visible_enrichment));
+        try appendJsonString(alloc, out, backfillState(index_type, backfill_active, enrichment_degraded, replay_applied_sequence, replay_target_sequence, readiness_enrichment));
     }
     if (load_error) |err_name| {
         const msg = try std.fmt.allocPrint(alloc, "load failed: {s}", .{err_name});
@@ -4275,7 +4543,11 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         try out.appendSlice(alloc, ",\"stale_groups\":");
         try appendIntValue(alloc, out, item.stale_group_count);
         try out.appendSlice(alloc, ",\"missing_groups\":");
-        try appendIntValue(alloc, out, item.missing_group_count);
+        try appendIntValue(alloc, out, item.missing_group_count - item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"recovering_groups\":");
+        try appendIntValue(alloc, out, item.recovering_group_count);
+        try out.appendSlice(alloc, ",\"primary_readable_recovering_groups\":");
+        try appendIntValue(alloc, out, item.primary_readable_recovering_group_count);
         try out.appendSlice(alloc, ",\"unknown_remote_groups\":");
         try appendIntValue(alloc, out, item.remote_unknown_group_count);
     }
@@ -4302,7 +4574,7 @@ fn appendSingleIndexRuntimeStatusWithGraphMetricRuntime(
         backfill_active,
         terminal_load_failure,
         terminal_enrichment_failure,
-        (if (visible_enrichment) |stats| stats.worker_failed else false),
+        (if (readiness_enrichment) |stats| stats.worker_failed else false),
         repair_state,
         repair_action_required,
         repair_lifecycle.blocks_queryable,
@@ -4373,13 +4645,20 @@ fn appendIndexReadinessStatus(
     // revoke an already admitted immutable snapshot. Load/repair failures have
     // their own active-generation fence; enrichment uses the exact serving
     // snapshot proof so threshold waits can still consume published results.
+    const full_text_serviceable = index_type == .full_text and
+        (active_generation_serviceable or
+            (observation.observation_available and consumerCheckpointComplete(item) and
+                !repair_blocks_queryable));
     const serving_failed = aggregate_query_blocked or
         ((terminal_load_failure or repair_failed) and
             (!active_generation_serviceable or repair_blocks_queryable)) or
-        (terminal_enrichment_failure and !serving_snapshot_ready);
-    const publication_pending = index_type == .embeddings and incarnation_current and
-        (replay_target_sequence > replay_applied_sequence or artifact_publish_pending or
-            !serving_snapshot_ready);
+        // A producer supervisor failure still leaves a valid full-text
+        // checkpoint readable. Storage/load and repair admission above own
+        // serving failures; producer failures own extraction completeness.
+        (terminal_enrichment_failure and !serving_snapshot_ready and !full_text_serviceable);
+    const publication_pending = incarnation_current and
+        (!consumerCheckpointComplete(item) or (index_type == .embeddings and
+            (replay_target_sequence > replay_applied_sequence or artifact_publish_pending or !serving_snapshot_ready)));
     const coverage_pending = index_type == .embeddings and embeddings_coverage_policy != .external and
         !source_coverage_complete;
     const sources_complete = observation.sources_complete;
@@ -4393,6 +4672,11 @@ fn appendIndexReadinessStatus(
     // from repair lifecycle or result count here.
     const partial_generation_serviceable = if (index_type == .embeddings)
         serving_snapshot_ready
+    else if (index_type == .full_text)
+        // Full-text reads the existing checkpoint while producers and replay
+        // advance. Source coverage gates completion, not that read path. The
+        // common evaluator still requires a fresh, matching shard observation.
+        full_text_serviceable
     else
         active_generation_serviceable;
     const completion_fences = IndexCompletionFences{
@@ -4468,22 +4752,8 @@ fn appendIndexReadinessStatus(
     }
     try out.appendSlice(alloc, "]}}");
 
-    try out.appendSlice(alloc, ",\"readiness\":{\"state\":");
+    try out.appendSlice(alloc, ",\"readiness_state\":");
     try appendJsonString(alloc, out, @tagName(readiness.state));
-    try out.appendSlice(alloc, ",\"queryable\":");
-    try out.appendSlice(alloc, if (readiness.queryable) "true" else "false");
-    try out.appendSlice(alloc, ",\"complete\":");
-    try out.appendSlice(alloc, if (readiness.complete) "true" else "false");
-    if (coverage_generation != 0) {
-        const incarnation = try std.fmt.allocPrint(alloc, "g-{x:0>16}", .{coverage_generation});
-        defer alloc.free(incarnation);
-        try out.appendSlice(alloc, ",\"incarnation\":");
-        try appendJsonString(alloc, out, incarnation);
-    }
-    try out.appendSlice(alloc, ",\"target_revision\":");
-    try appendIntValue(alloc, out, replay_target_sequence);
-    try out.appendSlice(alloc, ",\"published_revision\":");
-    try appendIntValue(alloc, out, replay_applied_sequence);
     try out.appendSlice(alloc, ",\"pending_reasons\":[");
     var emitted = false;
     const appendReason = struct {
@@ -4534,7 +4804,6 @@ fn appendIndexReadinessStatus(
             );
         }
     }
-    try out.append(alloc, '}');
 }
 
 fn indexSourcesComplete(
@@ -4665,6 +4934,8 @@ fn appendResolverReplayDiagnosticsStatus(alloc: std.mem.Allocator, out: *std.Arr
         try appendJsonString(alloc, out, "resolution_artifact");
         try out.appendSlice(alloc, ":");
         try appendJsonString(alloc, out, resolver.resolution_artifact);
+        try out.appendSlice(alloc, ",\"candidate_key_prefix\":");
+        try appendJsonString(alloc, out, resolver.candidate_key_prefix);
         try out.appendSlice(alloc, "}");
     }
     try out.appendSlice(alloc, "]}");
@@ -5127,7 +5398,10 @@ fn expectCreatedObjectAllowlistCovers(
     shape: public_index_contract.CreatedObjectShape,
 ) !void {
     inline for (comptime std.meta.fieldNames(T)) |reflected_name| {
-        try std.testing.expect(public_index_contract.isAllowedCreatedObjectField(shape, reflected_name));
+        if (!public_index_contract.isAllowedCreatedObjectField(shape, reflected_name)) {
+            std.debug.print("CreatedIndex response shape {s} omits generated field {s}\n", .{ @tagName(shape), reflected_name });
+            return error.TestUnexpectedResult;
+        }
     }
 }
 
@@ -5137,6 +5411,69 @@ fn consumerTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "implementation_tests_only") and test_owner_root.implementation_tests_only) return struct {};
     const Suite = struct {
+        test "full-text queryability is independent of source extraction coverage" {
+            const a = std.testing.allocator;
+            const metadata: runtime_status.RuntimeStatusMetadata = .{ .source = .live_writer_publish, .freshness = .fresh };
+            var sources = [_]db_mod.types.IndexSourceReplayStatus{.{ .artifact_name = "pages", .published_sequence = 9, .target_sequence = 9, .producer_complete = false, .repair_summary_ready = true, .observation_count = 1 }};
+            var item: db_mod.types.DBIndexStats = .{
+                .name = "text",
+                .kind = .full_text,
+                .coverage_generation = 7,
+                .coverage_config_hash = 41,
+                .coverage_identity_ready = true,
+                .replay_applied_sequence = 9,
+                .replay_target_sequence = 9,
+                .projection_checkpoint_status = "clean",
+                .source_replay = &sources,
+            };
+            var encoded: std.ArrayListUnmanaged(u8) = .empty;
+            defer encoded.deinit(a);
+            // Empty and nonempty full-text snapshots are both valid. Neither
+            // cardinality nor a producer's terminal failure is read admission.
+            for ([_]u64{ 0, 25 }) |count| {
+                item.doc_count = count;
+                for ([_]bool{ false, true }) |failed| {
+                    sources[0].failed = failed;
+                    encoded.clearRetainingCapacity();
+                    try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+                    try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"sources\":[{\"artifact\":\"pages\",\"complete\":false}]}", encoded.items);
+                }
+            }
+            // Even a failed producer supervisor cannot revoke a readable
+            // full-text checkpoint. It does keep source completion failed.
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, .{ .enabled = true, .worker_failed = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
+            // Preserve the existing serving proof for a repair retaining its
+            // old checkpoint while the candidate checkpoint is rebuilding.
+            var repairing = item;
+            repairing.index_lifecycle_work_class = .repair;
+            repairing.index_repair_status = .rebuilding;
+            repairing.index_repair_active_generation_serviceable = true;
+            repairing.projection_checkpoint_status = "rebuilding";
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, repairing, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
+            // New replay work changes the desired cut, not the readability of
+            // the existing full-text checkpoint.
+            item.replay_target_sequence = 10;
+            item.replay_catch_up_required = true;
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
+            // Serviceability does not override physical publication, stale
+            // observations, a missing runtime, or a different definition.
+            for (0..4) |fault| {
+                var unavailable = item;
+                if (fault == 0) unavailable.runtime_observation_stale = true;
+                if (fault == 1) unavailable.coverage_generation = 6;
+                if (fault == 2) unavailable.projection_checkpoint_status = "rebuilding";
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, unavailable, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, fault != 3);
+                try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}}}", encoded.items);
+            }
+        }
+
         test "public media pass admits named outputs from model chunks (#1210)" {
             const a = std.testing.allocator;
             const recipe =
@@ -5639,7 +5976,7 @@ fn consumerTests() type {
                 null,
                 aggregate.runtime_present,
             );
-            try std.testing.expect(std.mem.indexOf(u8, aggregate_status.items, "\"readiness\":{\"state\":\"failed\"") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"failed\"}", aggregate_status.items);
 
             var reasons = std.ArrayListUnmanaged(u8).empty;
             defer reasons.deinit(std.testing.allocator);
@@ -5789,7 +6126,7 @@ fn consumerTests() type {
             );
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"error\":\"load failed: InvalidIndexConfig\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"repair\":{\"state\":\"failed\",\"action_required\":true,\"blocks_queryable\":true,\"blocks_complete\":true,\"reason\":\"activation_manifest_missing\"}") != null);
-            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"readiness\":{\"state\":\"failed\"") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"failed\"}", encoded.items);
 
             var corrupt = failed;
             corrupt.index_repair_id = null;
@@ -5890,7 +6227,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"milestones\":{\"queryable\":{\"reached\":false,\"blockers\":[\"repair\",\"publication\"]},\"complete\":{\"reached\":false,\"blockers\":[\"repair\",\"publication\"]}},\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"pending_reasons\":[\"repair\",\"backfill\",\"publication\"]}}",
+                "{\"milestones\":{\"queryable\":{\"reached\":false,\"blockers\":[\"repair\",\"publication\"]},\"complete\":{\"reached\":false,\"blockers\":[\"repair\",\"publication\"]}},\"readiness_state\":\"pending\",\"pending_reasons\":[\"repair\",\"backfill\",\"publication\"]}",
                 encoded.items,
             );
         }
@@ -6081,7 +6418,7 @@ fn consumerTests() type {
             );
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"error\":\"load failed: CandidateManifestInvalid\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"repair\":{\"state\":\"failed\",\"action_required\":true,\"blocks_queryable\":false,\"blocks_complete\":true,\"reason\":\"activation_manifest_missing\"}") != null);
-            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"readiness\":{\"state\":\"failed\",\"queryable\":true,\"complete\":false") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"failed\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"pending_reasons\":[\"load_failure\",\"repair\"]") != null);
         }
 
@@ -6121,7 +6458,7 @@ fn consumerTests() type {
                 true,
             );
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"repair\":{\"state\":\"rebuilding\",\"action_required\":false,\"blocks_queryable\":false,\"blocks_complete\":false}") != null);
-            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"queryable_partial\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"pending_reasons\":[\"backfill\"]") != null);
         }
 
@@ -6179,7 +6516,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false,\"incarnation\":\"g-000000000000002a\"},\"coverage\":{\"source_total\":2,\"covered\":0,\"complete\":false}}",
+                "{\"coverage\":{\"source_total\":2,\"covered\":0,\"complete\":false},\"readiness_state\":\"queryable_partial\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"incarnation\":\"g-000000000000002a\"}",
                 encoded.items,
             );
         }
@@ -6227,7 +6564,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"incarnation\":\"g-000000000000002a\",\"searchable_vectors\":266,\"activity\":null,\"source_coverage\":{\"covered\":64,\"observation_complete\":false,\"observation_incomplete_reasons\":[\"target_observation\"]},\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false,\"blockers\":[\"target_observation\",\"source_coverage\",\"publication\"]}},\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false,\"pending_reasons\":[\"target_observation\",\"backfill\",\"coverage\",\"publication\"]}}",
+                "{\"incarnation\":\"g-000000000000002a\",\"searchable_vectors\":266,\"activity\":null,\"source_coverage\":{\"covered\":64,\"observation_complete\":false,\"observation_incomplete_reasons\":[\"target_observation\"]},\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false,\"blockers\":[\"target_observation\",\"source_coverage\",\"publication\"]}},\"readiness_state\":\"queryable_partial\",\"pending_reasons\":[\"target_observation\",\"backfill\",\"coverage\"]}",
                 encoded.items,
             );
         }
@@ -6277,7 +6614,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"incarnation\":\"g-000000000000002a\"},\"coverage\":{\"source_total\":2,\"covered\":0,\"complete\":false}}",
+                "{\"coverage\":{\"source_total\":2,\"covered\":0,\"complete\":false},\"readiness_state\":\"pending\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}},\"incarnation\":\"g-000000000000002a\"}",
                 encoded.items,
             );
 
@@ -6307,7 +6644,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"searchable_vectors\":0,\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false,\"incarnation\":\"g-000000000000002a\"}}",
+                "{\"searchable_vectors\":0,\"readiness_state\":\"queryable_partial\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"incarnation\":\"g-000000000000002a\"}",
                 encoded.items,
             );
         }
@@ -6360,7 +6697,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"searchable_vectors\":440,\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false},\"milestones\":{\"queryable\":{\"reached\":true,\"blockers\":[]}}}",
+                "{\"searchable_vectors\":440,\"milestones\":{\"queryable\":{\"reached\":true,\"blockers\":[]},\"complete\":{\"reached\":false}},\"readiness_state\":\"queryable_partial\"}",
                 encoded.items,
             );
         }
@@ -6427,7 +6764,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false,\"pending_reasons\":[\"backfill\",\"coverage\"]}}",
+                "{\"readiness_state\":\"queryable_partial\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}},\"pending_reasons\":[\"backfill\",\"coverage\"]}",
                 encoded.items,
             );
         }
@@ -6498,7 +6835,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"total_indexed\":2,\"coverage\":{\"observation_complete\":true,\"produced\":2,\"complete\":true},\"runtime_freshness\":\"catching_up\",\"readiness\":{\"state\":\"ready\",\"queryable\":true,\"complete\":true}}",
+                "{\"total_indexed\":2,\"coverage\":{\"observation_complete\":true,\"produced\":2,\"complete\":true},\"runtime_freshness\":\"catching_up\",\"readiness_state\":\"ready\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":true}}}",
                 shard_status.items,
             );
 
@@ -6528,7 +6865,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"total_indexed\":0,\"coverage\":{\"observation_complete\":false,\"observation_incomplete_reasons\":[\"stale_group\"]},\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false}}",
+                "{\"total_indexed\":0,\"coverage\":{\"observation_complete\":false,\"observation_incomplete_reasons\":[\"stale_group\"]},\"readiness_state\":\"pending\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}}}",
                 fenced_shard_status.items,
             );
         }
@@ -6775,7 +7112,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false,\"pending_reasons\":[\"runtime_unavailable\",\"shard_observation_incomplete\",\"incarnation_pending\",\"backfill\",\"replay\"]}}",
+                "{\"readiness_state\":\"pending\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}},\"pending_reasons\":[\"runtime_unavailable\",\"shard_observation_incomplete\",\"incarnation_pending\",\"backfill\",\"replay\"]}",
                 encoded.items,
             );
         }
@@ -6831,6 +7168,12 @@ fn consumerTests() type {
                 .coverage_config_hash = 99,
                 .coverage_identity_ready = true,
                 .coverage_summary_ready = true,
+                .replay_applied_sequence = 7,
+                .replay_target_sequence = 11,
+                .replay_catch_up_required = true,
+                .catch_up_active = true,
+                .catch_up_applied_sequence = 7,
+                .catch_up_target_sequence = 11,
                 .projection_checkpoint_status = "clean",
                 .projection_checkpoint_applied_sequence = 7,
                 .projection_checkpoint_generation = 42,
@@ -6844,9 +7187,8 @@ fn consumerTests() type {
                     .doc_count = 1,
                     .index_count = 1,
                     .indexes = indexes[0..],
-                    // The table-level worker snapshot can lead the per-index replay
-                    // overlay briefly. The already-published physical generation
-                    // remains queryable while the later revision catches up.
+                    // This index owns replay debt; the published prefix remains
+                    // queryable while its later revision catches up.
                     .async_indexing = .{ .dense_catch_up = .{
                         .active = true,
                         .phase = .replay,
@@ -6888,12 +7230,12 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"rebuilding\":true,\"backfill_active\":true,\"dense_replay_applied_sequence\":7,\"dense_replay_target_sequence\":11,\"replay_catch_up_required\":true,\"catch_up_phase\":\"replay\",\"readiness\":{\"state\":\"queryable_partial\",\"queryable\":true,\"complete\":false}}",
+                "{\"rebuilding\":true,\"backfill_active\":true,\"dense_replay_applied_sequence\":7,\"dense_replay_target_sequence\":11,\"replay_catch_up_required\":true,\"catch_up_phase\":\"replay\",\"readiness_state\":\"queryable_partial\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}",
                 encoded.items,
             );
         }
 
-        test "serviceable repair preserves sibling shard dense catch-up fallback" {
+        test "serviceable repair preserves sibling shard dense catch-up" {
             var repair_indexes = [_]db_mod.types.DBIndexStats{.{
                 .name = "thumbnail",
                 .kind = .dense_vector,
@@ -6927,6 +7269,12 @@ fn consumerTests() type {
                 .coverage_config_hash = 99,
                 .coverage_identity_ready = true,
                 .coverage_summary_ready = true,
+                .replay_applied_sequence = 7,
+                .replay_target_sequence = 11,
+                .replay_catch_up_required = true,
+                .catch_up_active = true,
+                .catch_up_applied_sequence = 7,
+                .catch_up_target_sequence = 11,
             }};
             const runtimes = [_]runtime_status.LocalTableRuntimeStatus{
                 .{
@@ -6955,8 +7303,7 @@ fn consumerTests() type {
                         .doc_count = 1,
                         .index_count = 1,
                         .indexes = live_indexes[0..],
-                        // This shard's table-level snapshot leads its per-index
-                        // overlay and remains authoritative public readiness debt.
+                        // This shard owns explicit per-index replay debt.
                         .async_indexing = .{ .dense_catch_up = .{
                             .active = true,
                             .phase = .replay,
@@ -6977,7 +7324,7 @@ fn consumerTests() type {
             try std.testing.expectEqualStrings("rebuilding", aggregate.repair_state.?);
             try std.testing.expect(aggregate.repair_active_generation_serviceable);
             // The repair shard contributes its active-generation 2 -> 2 boundary;
-            // the sibling contributes the live 7 -> 11 fallback.
+            // the sibling contributes the live 7 -> 11 index ledger.
             try std.testing.expectEqual(@as(u64, 9), aggregate.replay_applied_sequence);
             try std.testing.expectEqual(@as(u64, 13), aggregate.replay_target_sequence);
             try std.testing.expect(aggregate.replay_catch_up_required);
@@ -7098,7 +7445,7 @@ fn consumerTests() type {
             );
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"error\":\"load failed: CorruptMetadata\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"repair\":{\"state\":\"rebuilding\",\"action_required\":false,\"blocks_queryable\":false") != null);
-            try std.testing.expect(std.mem.indexOf(u8, encoded.items, "\"readiness\":{\"state\":\"failed\",\"queryable\":false,\"complete\":false") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"failed\",\"milestones\":{\"queryable\":{\"reached\":false},\"complete\":{\"reached\":false}}}", encoded.items);
 
             failed_indexes[0].load_error = null;
             failed_indexes[0].enrichment_failed = true;
@@ -7137,7 +7484,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"readiness\":{\"state\":\"pending\",\"queryable\":false,\"complete\":false},\"milestones\":{\"queryable\":{\"blockers\":[\"source_coverage\",\"publication\"]}}}",
+                "{\"milestones\":{\"queryable\":{\"blockers\":[\"source_coverage\",\"publication\"],\"reached\":false},\"complete\":{\"reached\":false}},\"readiness_state\":\"pending\"}",
                 encoded.items,
             );
         }
@@ -7217,7 +7564,7 @@ fn consumerTests() type {
                 aggregate.runtime_present,
             );
             try std.testing.expect(std.mem.indexOf(u8, aggregate_status.items, "\"error\":\"load failed: OldIncarnationLoadFailure\"") != null);
-            try std.testing.expect(std.mem.indexOf(u8, aggregate_status.items, "\"readiness\":{\"state\":\"pending\"") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"pending\"}", aggregate_status.items);
             try std.testing.expect(std.mem.indexOf(u8, aggregate_status.items, "\"incarnation_pending\"") != null);
 
             var shard_status = std.ArrayListUnmanaged(u8).empty;
@@ -7268,7 +7615,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, shard_status.items, "\"hbc_posting\":{\"scanned_nodes\":0,\"scanned_postings\":0,\"dirty_postings\":0") != null);
             try std.testing.expect(std.mem.indexOf(u8, shard_status.items, "\"enrichment_runtime\":{\"enabled\":false,\"target_sequence\":0,\"applied_sequence\":0") != null);
             try std.testing.expect(std.mem.indexOf(u8, shard_status.items, "\"error\":\"load failed: OldIncarnationLoadFailure\"") != null);
-            try std.testing.expect(std.mem.indexOf(u8, shard_status.items, "\"readiness\":{\"state\":\"pending\"") != null);
+            try ant_json.testing.expectSubsetJsonText(std.testing.allocator, "{\"readiness_state\":\"pending\"}", shard_status.items);
             try std.testing.expect(std.mem.indexOf(u8, shard_status.items, "\"incarnation_pending\"") != null);
         }
 
@@ -7358,6 +7705,9 @@ fn consumerTests() type {
             try std.testing.expect(pending.backfill_active);
             item.doc_count = 50;
             item.node_count = 1;
+            const uncertified = embeddingsRuntimeView(item, 200, .external, false, 7, 41, null, true);
+            try std.testing.expect(uncertified.backfill_active);
+            item.serving_snapshot_ready = true;
             const ready = embeddingsRuntimeView(item, 200, .external, false, 7, 41, null, true);
             try std.testing.expect(!ready.backfill_active);
             try std.testing.expectEqual(@as(f64, 1.0), ready.backfill_progress);
@@ -7368,6 +7718,7 @@ fn consumerTests() type {
                 .name = "vec",
                 .kind = .dense_vector,
                 .doc_count = 1,
+                .serving_snapshot_ready = true,
                 .node_count = 1,
                 .coverage_produced_count = 1,
                 .publication_target_count = 1,
@@ -7409,6 +7760,99 @@ fn consumerTests() type {
             normalizeReadyEmbeddingsAggregate(&aggregate);
             try std.testing.expect(aggregate.backfill_active);
             try std.testing.expect(aggregate.dense_vector_projection_pending);
+        }
+
+        test "protected consumer public status ignores unrelated worker debt and preserves source fences" {
+            const a = std.testing.allocator;
+            var sources = [_]db_mod.types.IndexSourceReplayStatus{.{ .artifact_name = "A", .published_sequence = 9, .target_sequence = 9, .producer_complete = true, .repair_summary_ready = true, .observation_count = 1 }};
+            var item: db_mod.types.DBIndexStats = .{
+                .name = "A",
+                .kind = .dense_vector,
+                .doc_count = 1,
+                .node_count = 1,
+                .root_node = 1,
+                .serving_snapshot_ready = true,
+                .publication_target_ready = true,
+                .publication_target_count = 1,
+                .coverage_produced_count = 1,
+                .coverage_generation = 7,
+                .coverage_config_hash = 41,
+                .coverage_identity_ready = true,
+                .coverage_summary_ready = true,
+                .backfill_progress = 1,
+                .replay_applied_sequence = 9,
+                .replay_target_sequence = 9,
+                .catch_up_applied_sequence = 9,
+                .catch_up_target_sequence = 9,
+                .projection_checkpoint_status = "clean",
+                .projection_checkpoint_applied_sequence = 9,
+                .projection_checkpoint_generation = 7,
+                .projection_checkpoint_config_hash = 41,
+                .source_replay = &sources,
+            };
+            const worker: db_mod.types.AsyncIndexingStats = .{ .dense_catch_up = .{ .active = true, .phase = .replay, .current_sequence = 2, .current_target_sequence = 100 } };
+            const metadata: runtime_status.RuntimeStatusMetadata = .{ .source = .live_writer_publish, .freshness = .fresh };
+            const view = publicShardIndexRuntimeView(item, worker);
+            try std.testing.expect(!view.catch_up_active);
+            try std.testing.expectEqual(@as(u64, 9), view.catch_up_target_sequence);
+            var encoded: std.ArrayListUnmanaged(u8) = .empty;
+            defer encoded.deinit(a);
+            for ([_]bool{ false, true }) |failed| {
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, view, 1, .strict, false, 7, 41, worker, .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = !failed, .worker_failed = failed }, null, null, .{}, metadata, true);
+                try ant_json.testing.expectSubsetJsonText(a, "{\"rebuilding\":false,\"backfill_active\":false,\"dense_replay_applied_sequence\":9,\"dense_replay_target_sequence\":9,\"readiness_state\":\"ready\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":true}}}", encoded.items);
+            }
+            // External coverage may intentionally omit vectors, while its
+            // own physical publication and zero-producer identity are complete.
+            var external = item;
+            external.source_replay = &.{};
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, external, 10, .external, false, 7, 41, worker, .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"rebuilding\":false,\"milestones\":{\"complete\":{\"reached\":true}}}", encoded.items);
+            // The same worker diagnostics cannot discharge A's own source debt.
+            sources[0].producer_complete = false;
+            item.source_replay = &sources;
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, item, 1, .strict, false, 7, 41, worker, .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"complete\":{\"reached\":false}}}", encoded.items);
+            sources[0].producer_complete = true;
+            item.runtime_observation_stale = true;
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, item, 1, .strict, false, 7, 41, worker, .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"complete\":{\"reached\":false}}}", encoded.items);
+            item.runtime_observation_stale = false;
+            item.runtime_target_observation_complete = false;
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, item, 1, .strict, false, 7, 41, worker, .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"milestones\":{\"complete\":{\"reached\":false}}}", encoded.items);
+            item.runtime_target_observation_complete = true;
+            item.projection_checkpoint_status = "rebuilding";
+            const producer_states = [_]?db_mod.types.EnrichmentStats{
+                .{ .enabled = true, .applied_sequence = 2, .target_sequence = 100, .retrying = true },
+                .{ .enabled = true, .applied_sequence = 100, .target_sequence = 100 },
+                null,
+            };
+            for (producer_states) |producer| {
+                for ([_]ApiIndexType{ .full_text, .graph }) |kind| {
+                    var projection = item;
+                    projection.kind = if (kind == .full_text) .full_text else .graph;
+                    encoded.clearRetainingCapacity();
+                    try appendSingleIndexRuntimeStatus(a, &encoded, kind, projection, 1, .strict, false, 7, 41, worker, producer, null, null, .{}, metadata, true);
+                    try ant_json.testing.expectSubsetJsonText(a, "{\"rebuilding\":true,\"backfill_active\":true,\"milestones\":{\"complete\":{\"reached\":false}}}", encoded.items);
+                }
+                for ([_]EmbeddingsCoveragePolicy{ .strict, .external }) |coverage_policy| {
+                    encoded.clearRetainingCapacity();
+                    try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, item, 1, coverage_policy, false, 7, 41, worker, producer, null, null, .{}, metadata, true);
+                    try ant_json.testing.expectSubsetJsonText(a, "{\"rebuilding\":true,\"backfill_active\":true,\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
+                    var dirty_indexes = [_]db_mod.types.DBIndexStats{item};
+                    const dirty_runtimes = [_]runtime_status.LocalTableRuntimeStatus{.{ .group_id = 7, .metadata = metadata, .stats = .{ .source_doc_count = 1, .doc_count = 1, .index_count = 1, .indexes = &dirty_indexes, .async_indexing = worker, .enrichment = producer orelse .{} } }};
+                    const dirty_aggregate = aggregateIndexStatusIndexed(&dirty_runtimes, "A", &.{7}, 7, 41, null).?;
+                    try std.testing.expect(!dirty_aggregate.scoped_checkpoint_complete);
+                    encoded.clearRetainingCapacity();
+                    try appendSingleIndexRuntimeStatus(a, &encoded, .embeddings, dirty_aggregate, 1, coverage_policy, false, 7, 41, worker, producer, null, null, .{}, null, true);
+                    try ant_json.testing.expectSubsetJsonText(a, "{\"rebuilding\":true,\"backfill_active\":true,\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":false}}}", encoded.items);
+                }
+            }
         }
 
         test "table-wide native vector work does not block an independently ready index" {
@@ -7500,7 +7944,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"searchable_vectors\":2176,\"publication\":{\"target_vectors\":2500,\"searchable_vectors\":2176,\"complete\":false},\"milestones\":{\"complete\":{\"reached\":false,\"blockers\":[\"publication\"]}},\"readiness\":{\"queryable\":true,\"complete\":false,\"pending_reasons\":[\"backfill\",\"publication\"]}}",
+                "{\"searchable_vectors\":2176,\"publication\":{\"target_vectors\":2500,\"searchable_vectors\":2176,\"complete\":false},\"milestones\":{\"complete\":{\"reached\":false,\"blockers\":[\"publication\"]},\"queryable\":{\"reached\":true}},\"pending_reasons\":[\"backfill\",\"publication\"]}",
                 pending.items,
             );
 
@@ -7527,7 +7971,7 @@ fn consumerTests() type {
             );
             try ant_json.testing.expectSubsetJsonText(
                 std.testing.allocator,
-                "{\"publication\":{\"target_vectors\":2500,\"searchable_vectors\":2500,\"complete\":true},\"milestones\":{\"complete\":{\"reached\":true,\"blockers\":[]}},\"readiness\":{\"state\":\"ready\",\"queryable\":true,\"complete\":true,\"pending_reasons\":[]}}",
+                "{\"publication\":{\"target_vectors\":2500,\"searchable_vectors\":2500,\"complete\":true},\"milestones\":{\"complete\":{\"reached\":true,\"blockers\":[]},\"queryable\":{\"reached\":true}},\"readiness_state\":\"ready\",\"pending_reasons\":[]}",
                 complete.items,
             );
         }
@@ -7665,7 +8109,7 @@ fn consumerTests() type {
             );
             try encoded.append(alloc, '}');
             try ant_json.testing.expectSubsetJsonText(alloc,
-                \\{"milestones":{"queryable":{"reached":true,"blockers":[]},"complete":{"reached":false,"blockers":["failure","source_coverage"]}},"readiness":{"state":"failed","queryable":true,"complete":false,"incarnation":"g-000000000000002a","pending_reasons":["enrichment_failure","coverage"]}}
+                \\{"milestones":{"queryable":{"reached":true,"blockers":[]},"complete":{"reached":false,"blockers":["failure","source_coverage"]}},"readiness_state":"failed","incarnation":"g-000000000000002a","pending_reasons":["enrichment_failure","coverage"]}
             , encoded.items);
         }
 
@@ -7783,13 +8227,13 @@ fn consumerTests() type {
                 var parsed = try std.json.parseFromSlice(std.json.Value, a, out.items, .{});
                 defer parsed.deinit();
                 const aggregate = parsed.value.object.get("status").?.object;
-                const readiness = aggregate.get("readiness").?.object;
-                try std.testing.expectEqual(phase == 2, readiness.get("complete").?.bool);
-                try std.testing.expectEqual(@as(usize, 1), readiness.get("sources").?.array.items.len);
+                try std.testing.expect(aggregate.get("readiness") == null);
+                try std.testing.expectEqual(phase == 2, aggregate.get("milestones").?.object.get("complete").?.object.get("reached").?.bool);
+                try std.testing.expectEqual(@as(usize, 1), aggregate.get("sources").?.array.items.len);
                 try std.testing.expectEqual(phase == 2, aggregate.get("milestones").?.object.get("complete").?.object.get("reached").?.bool);
                 for ([_][]const u8{ "1", "2" }) |group| {
                     const shard = parsed.value.object.get("shard_status").?.object.get(group).?.object;
-                    try std.testing.expectEqual(phase == 2, shard.get("readiness").?.object.get("complete").?.bool);
+                    try std.testing.expectEqual(phase == 2, shard.get("milestones").?.object.get("complete").?.object.get("reached").?.bool);
                 }
             }
         }
@@ -7881,6 +8325,7 @@ fn consumerTests() type {
         test "created nested response allowlists cover generated schemas" {
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedProviderConfig, .provider);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedEnrichmentConfig, .enrichment);
+            try expectCreatedObjectAllowlistCovers(indexes_openapi.GraphTtlConfig, .graph_ttl);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedGraphArtifactSourceConfig, .graph_source);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.CreatedGraphArtifactProducerConfig, .graph_artifact);
             try expectCreatedObjectAllowlistCovers(indexes_openapi.GraphArtifactProducerSourceConfig, .graph_artifact_producer_source);
@@ -7901,6 +8346,7 @@ fn consumerTests() type {
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.MediaChunkPolicy, .chunker_policy);
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.ChunkOutputs, .chunker_outputs);
             try expectCreatedObjectAllowlistCovers(chunking_api_openapi.ChunkOutputTarget, .chunker_output_target);
+            try expectCreatedObjectAllowlistCovers(chunking_api_openapi.DiarizationConfig, .chunker_diarization);
             // Inline skip-window items are generated as std.json.Value. Their
             // closed projection is exercised through the response encoder below.
             try expectCreatedObjectAllowlistCovers(indexes_openapi.IndexExecutionConfig, .index_execution);
@@ -7910,7 +8356,9 @@ fn consumerTests() type {
                 try std.testing.expect(public_index_contract.isAllowedGraphArtifactRequestField(reflected_name));
             }
             inline for (comptime std.meta.fieldNames(indexes_openapi.EnrichmentConfig)) |reflected_name| {
-                try std.testing.expect(public_index_contract.isAllowedEnrichmentRequestField(reflected_name));
+                // Context dependencies and refresh policy require the artifact endpoint.
+                const endpoint_only = std.mem.eql(u8, reflected_name, "context_sources") or std.mem.eql(u8, reflected_name, "refresh");
+                try std.testing.expectEqual(!endpoint_only, public_index_contract.isAllowedEnrichmentRequestField(reflected_name));
             }
 
             inline for (.{
@@ -7934,6 +8382,7 @@ fn consumerTests() type {
                 .chunker_outputs,
                 .chunker_output_targets,
                 .chunker_output_target,
+                .chunker_diarization,
                 .chunker_output_windows,
                 .chunker_output_window,
                 .index_execution,
@@ -7943,7 +8392,7 @@ fn consumerTests() type {
                 try std.testing.expect(!public_index_contract.isAllowedCreatedObjectField(shape, "settings"));
             }
             const config =
-                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","embedding":{"model":"encoder","dimensions":2,"execute":false,"allow_partial":true,"client_value":"private"},"policy":{"max_frames":8,"target_tokens":"invalid","settings":"private"}}}
+                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","embedding":{"model":"encoder","dimensions":2,"execute":false,"allow_partial":true,"client_value":"private"},"text":{"target_tokens":64,"min_chars":32,"client_value":"private"},"policy":{"max_frames":8,"target_tokens":"invalid","settings":"private"}}}
             ;
             const created = try encodeCreatedIndexConfig(std.testing.allocator, "media", config);
             defer std.testing.allocator.free(created);
@@ -7956,6 +8405,11 @@ fn consumerTests() type {
             try std.testing.expect(!embedding.get("execute").?.bool);
             try std.testing.expect(embedding.get("allow_partial").?.bool);
             try std.testing.expect(!embedding.contains("client_value"));
+            const text = chunker.get("text").?.object;
+            try std.testing.expectEqual(@as(i64, 32), text.get("min_chars").?.integer);
+            try std.testing.expectEqual(@as(i64, 64), text.get("target_tokens").?.integer);
+            try std.testing.expect(!text.contains("client_value"));
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_text, "min_chars", .{ .string = "32" }));
             const policy = chunker.get("policy").?.object;
             try std.testing.expectEqual(@as(i64, 8), policy.get("max_frames").?.integer);
             try std.testing.expect(!policy.contains("target_tokens"));
@@ -7965,7 +8419,7 @@ fn consumerTests() type {
         test "public index config encoders preserve named media outputs with closed nested schemas" {
             const a = std.testing.allocator;
             const config =
-                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","outputs":{"boundary_model":"embedding","api_key":"private-root","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT","settings":{"token":"private-settings"}},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarize":true,"api_key":"private-target"},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295,"client_value":"private-window"}]}]}}}
+                \\{"type":"embeddings","dimension":2,"chunker":{"provider":"antfly","model":"model-aware","outputs":{"boundary_model":"embedding","api_key":"private-root","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT","settings":{"token":"private-settings"}},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarization":{},"api_key":"private-target"},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295,"client_value":"private-window"}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_speakers":4,"api_key":"private-key","settings":{"secret":"private-setting"}}}]}}}
             ;
             const encoded = try encodeCreatedIndexConfig(a, "media", config);
             defer a.free(encoded);
@@ -7975,9 +8429,16 @@ fn consumerTests() type {
             const actual = try std.json.Stringify.valueAlloc(a, outputs, .{});
             defer a.free(actual);
             try ant_json.testing.expectEqualJsonText(a,
-                \\{"boundary_model":"embedding","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT"},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarize":true},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295}]}]}
+                \\{"boundary_model":"embedding","targets":[{"name":"embedding","kind":"embedding","model":"encoder","dimensions":2,"execute":false,"required":true,"task_type":"RETRIEVAL_DOCUMENT"},{"name":"transcript","kind":"transcribe","model":"asr","language":"en","diarization":{}},{"name":"labels","kind":"classify","model":"classifier","top_k":3,"skip_windows":[{"ordinal":18446744073709551615,"sub_index":4294967295}]},{"name":"speakers","kind":"diarize","model":"speaker","diarization":{"model":"speaker","model_identity":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","max_speakers":4}}]}
             , actual);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "private-") == null);
+            // The optional nested model has no minLength in the public schema.
+            try std.testing.expect(public_index_contract.createdFieldValueMatches(.chunker_diarization, "model", .{ .string = "" }));
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "max_speakers", .{ .integer = 0 }));
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "max_speakers", .{ .integer = 9 }));
+            // The `diarize: bool` shorthand and the CAM++ fields are gone.
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_output_target, "diarize", .{ .bool = true }));
+            try std.testing.expect(!public_index_contract.createdFieldValueMatches(.chunker_diarization, "similarity_threshold", .{ .float = 1.1 }));
 
             // A persisted malformed required target cannot become a partial
             // public output recipe. Keep the surrounding valid chunker config.
@@ -8062,6 +8523,24 @@ fn consumerTests() type {
             const stored = (try encodeSingleIndexConfig(std.testing.allocator, indexes_json, "relations_graph")).?;
             defer std.testing.allocator.free(stored);
             try ant_json.testing.expectEqualJsonText(std.testing.allocator, expected, stored);
+        }
+
+        test "graph topology promotion keeps accepted edge incarnation until a producer changes" {
+            var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const old = try addIndexToTableIndexesJson(a, "{}", "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents"}]}
+            );
+            const promoted = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"parents","topology":"dag"}]}
+            );
+            const replaced = try addIndexToTableIndexesJson(a, old, "g",
+                \\{"type":"graph","edge_types":[{"name":"r","field":"new_parents","topology":"dag"}]}
+            );
+            const original = coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, old, "g")).?.config).?;
+            try std.testing.expectEqual(original, coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, promoted, "g")).?.config).?);
+            try std.testing.expect(original != coverage_policy_mod.incarnation((try lookupSingleIndexConfig(a, replaced, "g")).?.config).?);
         }
 
         test "identical index mutation retries preserve coverage incarnation" {
@@ -8291,6 +8770,30 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"default\"") != null);
         }
 
+        test "artifact replacement retains exact legacy producer bytes in the persisted catalog" {
+            const a = std.testing.allocator;
+            const pinned = "reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const old = "{ \"type\":\"document_extraction\", \"config\":{\"ocr\":{\"reader\":{\"model\":\"" ++ pinned ++ "\",\"provider\":\"antfly\",\"url\":\"https://public.test/ai/v1\"}}}}";
+            const declaration = .{ .name = "units", .kind = "asset", .field = "url", .producer_json = old };
+            const catalog = try std.json.Stringify.valueAlloc(a, .{ .text = .{ .type = "full_text", .enrichments = .{declaration} } }, .{});
+            defer a.free(catalog);
+            const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
+            const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
+            defer a.free(replacement);
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            defer a.free(result.indexes_json);
+            defer a.free(result.enrichment_json);
+            var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});
+            defer local.deinit();
+            try std.testing.expectEqualStrings(old, local.value.object.get("producer_json").?.string);
+            var reopened = try std.json.parseFromSlice(std.json.Value, a, result.indexes_json, .{});
+            defer reopened.deinit();
+            const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
+            for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {
+                try std.testing.expectEqualStrings(old, defs.array.items[0].object.get("producer_json").?.string);
+            }
+        }
+
         test "artifact replacement repairs obsolete inline extraction without dropping its index" {
             const alloc = std.testing.allocator;
             const original =
@@ -8307,6 +8810,16 @@ fn consumerTests() type {
             var parsed = try std.json.parseFromSlice(std.json.Value, alloc, repaired, .{});
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.object.get("enrichments").?.array.items.len);
+            const policy_only = try addEnrichmentToTableIndexesJson(alloc, repaired, "units",
+                \\{"name":"units","kind":"asset","field":"url","content_type":"application/json","execution":{"max_output_tokens_per_item":8192}}
+            );
+            defer alloc.free(policy_only);
+            try validateArtifactEnrichmentsForTableIndexesJson(alloc, policy_only);
+            var policy_parsed = try std.json.parseFromSlice(std.json.Value, alloc, policy_only, .{});
+            defer policy_parsed.deinit();
+            const declaration = policy_parsed.value.object.get("enrichments").?.array.items[0];
+            try std.testing.expectEqualStrings("{\"type\":\"document_extraction\",\"config\":{}}", declaration.object.get("producer_json").?.string);
+            try std.testing.expectEqual(@as(i64, 8192), declaration.object.get("execution").?.object.get("max_output_tokens_per_item").?.integer);
             const dropped = (try removeIndexFromTableIndexesJson(alloc, repaired, "document_text")).?;
             defer alloc.free(dropped);
             try validateArtifactEnrichmentsForTableIndexesJson(alloc, dropped);
@@ -8516,6 +9029,21 @@ fn consumerTests() type {
             );
         }
 
+        test "embedding enrichment replacement retains ownership through allocation failures" {
+            const Run = struct {
+                fn run(alloc: std.mem.Allocator, item: std.json.Value) !void {
+                    var config = try @import("antfly_local_sources").api_local_indexes.parseArtifactEnrichment(alloc, item, "effective");
+                    defer config.deinit(alloc);
+                    try std.testing.expectEqualStrings("effective", config.producer_json);
+                }
+            };
+            const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator,
+                \\{"name":"vectors","kind":"embedding","producer_json":"stored"}
+            , .{});
+            defer parsed.deinit();
+            try std.testing.checkAllAllocationFailures(std.testing.allocator, Run.run, .{parsed.value});
+        }
+
         test "multi-source embedding enrichments receive a shared semantic producer identity" {
             const configs = try collectArtifactEnrichmentsFromTableIndexesJson(std.testing.allocator,
                 \\{"vectors":{"type":"embeddings","dimension":3,"embedder":{"provider":"openai","model":"embed-v1","url":"https://models.example/v1","api_key":"secret"},"sources":[{"artifact":"title_dense_v1"},{"artifact":"body_dense_v1"}],"enrichments":[{"name":"title_dense_v1","kind":"embedding","field":"title"},{"name":"body_dense_v1","kind":"embedding","field":"body"}]}}
@@ -8579,10 +9107,16 @@ fn consumerTests() type {
             try std.testing.expectError(error.InvalidEnrichmentConfig, validateArtifactEnrichmentsForTableIndexesJson(std.testing.allocator,
                 \\{"enrichments":[{"name":"echo","kind":"asset","source_artifact_name":"missing"}]}
             ));
-            // Consuming assets read produced bytes; a field cannot also be set.
-            try std.testing.expectError(error.InvalidEnrichmentConfig, validateArtifactEnrichmentsForTableIndexesJson(std.testing.allocator,
+            // A field selects structured produced bytes; retain both parts of
+            // that lineage rather than mistaking it for a primary-row field.
+            const selected =
                 \\{"enrichments":[{"name":"summary_text","kind":"asset","field":"summary"},{"name":"echo","kind":"asset","field":"summary","source_artifact_name":"summary_text"}]}
-            ));
+            ;
+            try validateArtifactEnrichmentsForTableIndexesJson(std.testing.allocator, selected);
+            const configs = try collectArtifactEnrichmentsFromTableIndexesJson(std.testing.allocator, selected);
+            defer db_mod.types.freeEnrichmentConfigs(std.testing.allocator, configs);
+            try std.testing.expectEqualStrings("summary", configs[1].field);
+            try std.testing.expectEqualStrings("summary_text", configs[1].source_artifact_name);
             // Media-locator producers dereference the source as a URL and
             // stay closed to artifact consumption.
             try std.testing.expectError(error.InvalidEnrichmentConfig, validateArtifactEnrichmentsForTableIndexesJson(std.testing.allocator,
@@ -8764,6 +9298,7 @@ fn consumerTests() type {
                 .name = try alloc.dupe(u8, "graph_idx"),
                 .kind = .graph,
                 .edge_count = 12,
+                .graph_relation_drops = .{ .unmatched = 1, .ambiguous = 2, .unresolved = 3 },
                 .node_count = 7,
                 .doc_count = 7,
                 .algebraic_graph_traversal_attempt_count = 3,
@@ -8804,6 +9339,7 @@ fn consumerTests() type {
             const encoded = (try encodeSingleIndex(alloc, &snapshot, "docs", "graph_idx", &local_status)).?;
             defer alloc.free(encoded);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"total_edges\":12") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "\"dropped_relations\":{\"unmatched\":1,\"ambiguous\":2,\"unresolved\":3}") != null);
             try std.testing.expect(std.mem.indexOf(u8, encoded, "\"algebraic_graph\":{\"traversal\":{\"attempted\":3,\"proven\":2,\"rejected\":1,\"fallback\":4,\"result_nodes\":9}}") != null);
         }
 
@@ -9135,8 +9671,8 @@ fn consumerTests() type {
             defer std.testing.allocator.free(incarnation);
             const expected_identity = try std.fmt.allocPrint(
                 std.testing.allocator,
-                "{{\"status\":{{\"incarnation\":\"{s}\",\"readiness\":{{\"incarnation\":\"{s}\"}}}}}}",
-                .{ incarnation, incarnation },
+                "{{\"status\":{{\"incarnation\":\"{s}\"}}}}",
+                .{incarnation},
             );
             defer std.testing.allocator.free(expected_identity);
             try ant_json.testing.expectSubsetJsonText(std.testing.allocator, expected_identity, encoded);
@@ -9191,7 +9727,7 @@ fn consumerTests() type {
             const encoded = (try encodeSingleIndex(alloc, &snapshot, "docs", "search_idx", &local_status)).?;
             defer alloc.free(encoded);
             try ant_json.testing.expectSubsetJsonText(alloc,
-                \\{"status":{"incarnation":"g-000000000000002a","total_indexed":0,"milestones":{"queryable":{"reached":false}},"readiness":{"state":"pending","queryable":false,"incarnation":"g-000000000000002a"}},"shard_status":{"7":{"incarnation":"g-000000000000002a","milestones":{"queryable":{"reached":false,"blockers":["incarnation"]}},"readiness":{"state":"pending","queryable":false,"incarnation":"g-000000000000002a","pending_reasons":["incarnation_pending"]}}}}
+                \\{"status":{"incarnation":"g-000000000000002a","total_indexed":0,"milestones":{"queryable":{"reached":false}},"readiness_state":"pending"},"shard_status":{"7":{"incarnation":"g-000000000000002a","milestones":{"queryable":{"reached":false,"blockers":["runtime_observation","incarnation"]}},"readiness_state":"pending","pending_reasons":["runtime_unavailable","incarnation_pending"]}}}
             , encoded);
         }
 
@@ -9254,7 +9790,7 @@ fn consumerTests() type {
                     defer parsed.deinit();
                     try std.testing.expect(parsed.value.object.get("coverage") == null);
                     if (scenario != 2) {
-                        const source = parsed.value.object.get("readiness").?.object.get("sources").?.array.items[0].object;
+                        const source = parsed.value.object.get("sources").?.array.items[0].object;
                         try std.testing.expectEqualStrings(if (scenario == 1) "failed" else "ready", source.get("state").?.string);
                         try std.testing.expectEqual(scenario == 0, source.get("complete").?.bool);
                     }
@@ -9309,7 +9845,7 @@ fn consumerTests() type {
             defer alloc.free(encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"total_indexed\":10000,\"backfill_progress\":1.0,\"readiness\":{\"state\":\"ready\",\"queryable\":true,\"complete\":true}}}",
+                "{\"status\":{\"total_indexed\":10000,\"backfill_progress\":1.0,\"readiness_state\":\"ready\",\"milestones\":{\"queryable\":{\"reached\":true},\"complete\":{\"reached\":true}}}}",
                 encoded,
             );
         }
@@ -9654,7 +10190,7 @@ fn consumerTests() type {
                 \\    "complete": { "reached": false, "blockers": ["replay", "publication"] }
                 \\  },
                 \\  "source_coverage": {
-                \\    "policy": "strict",
+                \\    "policy": "partial",
                 \\    "total": 1,
                 \\    "pending": 0,
                 \\    "covered": 1,
@@ -9859,7 +10395,7 @@ fn consumerTests() type {
             defer alloc.free(progressing_encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"backfill_state\":\"retrying\",\"readiness\":{\"state\":\"pending\"},\"enrichment_runtime\":{\"retrying\":true,\"worker_failed\":false}}}",
+                "{\"status\":{\"backfill_state\":\"retrying\",\"enrichment_runtime\":{\"retrying\":true,\"worker_failed\":false},\"readiness_state\":\"pending\"}}",
                 progressing_encoded,
             );
 
@@ -9873,7 +10409,7 @@ fn consumerTests() type {
             defer alloc.free(between_batches_encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"backfill_state\":\"running\",\"readiness\":{\"state\":\"pending\"},\"source_coverage\":{\"pending\":1,\"failed\":0}}}",
+                "{\"status\":{\"backfill_state\":\"running\",\"source_coverage\":{\"pending\":1,\"failed\":0},\"readiness_state\":\"pending\"}}",
                 between_batches_encoded,
             );
 
@@ -9883,7 +10419,7 @@ fn consumerTests() type {
             defer alloc.free(failed_encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"backfill_state\":\"degraded\",\"readiness\":{\"state\":\"failed\"},\"enrichment_runtime\":{\"worker_failed\":false}}}",
+                "{\"status\":{\"backfill_state\":\"degraded\",\"enrichment_runtime\":{\"worker_failed\":false},\"readiness_state\":\"failed\"}}",
                 failed_encoded,
             );
 
@@ -9900,7 +10436,7 @@ fn consumerTests() type {
             defer alloc.free(recovering_encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"backfill_state\":\"running\",\"readiness\":{\"state\":\"pending\"}}}",
+                "{\"status\":{\"backfill_state\":\"running\",\"readiness_state\":\"pending\"}}",
                 recovering_encoded,
             );
 
@@ -9909,7 +10445,7 @@ fn consumerTests() type {
             defer alloc.free(worker_failed_encoded);
             try ant_json.testing.expectSubsetJsonText(
                 alloc,
-                "{\"status\":{\"backfill_state\":\"failed\",\"readiness\":{\"state\":\"failed\"},\"enrichment_runtime\":{\"worker_failed\":true}}}",
+                "{\"status\":{\"backfill_state\":\"failed\",\"enrichment_runtime\":{\"worker_failed\":true},\"readiness_state\":\"failed\"}}",
                 worker_failed_encoded,
             );
         }
@@ -10118,7 +10654,7 @@ fn consumerTests() type {
         }
 
         test "managed embeddings skipped terminal sources complete backfill without fabricating replay debt" {
-            const config_json = "{\"type\":\"embeddings\",\"field\":\"semantic_content\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
+            const config_json = "{\"type\":\"embeddings\",\"coverage_policy\":\"strict\",\"field\":\"semantic_content\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"antflydb/clipclap\"},\"_coverage_incarnation\":42}";
             var parsed_config = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, config_json, .{});
             defer parsed_config.deinit();
             const config_hash = try expectedCoverageConfigHash(std.testing.allocator, "semantic_idx", parsed_config.value);
@@ -10201,6 +10737,7 @@ fn consumerTests() type {
                 .name = try std.testing.allocator.dupe(u8, "vec"),
                 .kind = .dense_vector,
                 .doc_count = 50_000,
+                .serving_snapshot_ready = true,
                 .publication_target_ready = true,
                 .publication_target_count = 50_000,
                 .node_count = 24,
@@ -11342,8 +11879,8 @@ test "external lake native interrupted publication is pending while integrity an
     var config = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"full_text\"}", .{});
     defer config.deinit();
     var table: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "events", .indexes_json = "{\"body_text\":{\"type\":\"full_text\"}}" };
-    const desired = lake.desiredFingerprint(table);
-    const pending_errors = [_][]const u8{ "Canceled", "Cancelled", "DeadlineExceeded", "Timeout", "TlsTransportReadFailed", "NameServerFailure", "ConnectionReset", "ConnectionResetByPeer", "ConnectionAborted", "ConnectionTimedOut", "ConnectionTimeout", "BrokenPipe", "ConnectionClosed", "ConnectionRefused", "Closed", "NotConnected", "EndOfStream", "UnexpectedEof", "ReadFailed", "WriteFailed", "RecvFailed", "SendFailed", "RateLimited", "RemoteUnavailable", "StorageReadTemporarilyUnavailable" };
+    const desired = try lake.desiredFingerprint(a, table);
+    const pending_errors = [_][]const u8{ "ConcurrencyUnavailable", "ResourceTemporarilyUnavailable", "SystemResources", "ProcessFdQuotaExceeded", "SystemFdQuotaExceeded", "Canceled", "Cancelled", "DeadlineExceeded", "Timeout", "TlsTransportReadFailed", "NameServerFailure", "ConnectionReset", "ConnectionResetByPeer", "ConnectionAborted", "ConnectionTimedOut", "ConnectionTimeout", "BrokenPipe", "ConnectionClosed", "ConnectionRefused", "Closed", "NotConnected", "EndOfStream", "UnexpectedEof", "ReadFailed", "WriteFailed", "RecvFailed", "SendFailed", "RateLimited", "RemoteUnavailable", "StorageReadTemporarilyUnavailable" };
     const terminal_errors = [_][]const u8{ "ArtifactIntegrityMismatch", "SqlProgramLimitExceeded", "TlsBadRecordMac", "TlsAlert", "AccessDenied", "Unauthorized", "PreconditionFailed" };
     for (pending_errors ++ terminal_errors, 0..) |reason, i| {
         const catalog_json = try lake.encode(a, .{ .generation = 1, .failure = .{ .generation = 1, .desired = desired, .reason = reason, .retry_at_ms = 1000 } });
@@ -11354,17 +11891,18 @@ test "external lake native interrupted publication is pending while integrity an
         var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
         defer parsed.deinit();
         const status = parsed.value.object.get("status").?;
-        const readiness = status.object.get("readiness").?;
-        try std.testing.expectEqualStrings(if (i < pending_errors.len) "pending" else "failed", readiness.object.get("state").?.string);
-        try std.testing.expect(!readiness.object.get("queryable").?.bool);
-        try std.testing.expectEqualStrings(if (i < pending_errors.len) "publication" else "load_failure", readiness.object.get("pending_reasons").?.array.items[0].string);
+        try std.testing.expect(status.object.get("readiness") == null);
+        try std.testing.expectEqualStrings(if (i < pending_errors.len) "pending" else "failed", status.object.get("readiness_state").?.string);
+        try std.testing.expect(!status.object.get("milestones").?.object.get("queryable").?.object.get("reached").?.bool);
+        try std.testing.expectEqualStrings(if (i < pending_errors.len) "publication" else "load_failure", status.object.get("pending_reasons").?.array.items[0].string);
         try std.testing.expectEqualStrings(reason, status.object.get("error").?.string);
     }
 }
 
 test "ordered artifact inventory enrichment list owns configs through allocation failures" {
     const Harness = struct {
-        fn run(a: std.mem.Allocator) !void {
+        fn run(a: std.mem.Allocator, storage: *std.heap.FixedBufferAllocator) !void {
+            storage.reset();
             const recipe =
                 \\{"enrichments":[{"name":"first","kind":"chunk","field":"body","chunk_size":10},{"name":"second","kind":"chunk","field":"body","chunk_size":10}]}
             ;
@@ -11372,5 +11910,95 @@ test "ordered artifact inventory enrichment list owns configs through allocation
             defer a.free(listed);
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    // Reuse the same addresses for each trial. Arena alignment padding can
+    // otherwise change which nested JSON allocation needs another arena block.
+    const buffer = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(buffer);
+    var storage = std.heap.FixedBufferAllocator.init(buffer);
+    try std.testing.checkAllAllocationFailures(storage.allocator(), Harness.run, .{&storage});
+}
+
+test "privacy new index migration preserves protected serving generations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
+    const index = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":2,\"embedder\":{\"provider\":\"antfly\",\"model\":\"fixture\"}}";
+    const logical = try addIndexToTableIndexesJson(a, "{}", "a", index);
+    const resource = try privacy.next(a, null, .{ .mode = .redact_for_search_and_ai, .fields = &.{"body"} }, null);
+    const initial = try privacy.install(a, logical, resource);
+    var pinned = (try std.json.parseFromSlice(std.json.Value, a, initial, .{})).value;
+    try pinned.object.put(a, aliases.key, (try std.json.parseFromSlice(std.json.Value, a, "{\"search\":{\"index\":\"a\"}}", .{})).value);
+    const before = try std.json.Stringify.valueAlloc(a, pinned, .{});
+    const updated = try addIndexToTableIndexesJson(a, before, "b", index);
+    try aliases.validateDependencyMutation(a, before, updated);
+    try validateArtifactEnrichmentsForTableIndexesJson(a, updated);
+    const after = (try std.json.parseFromSlice(std.json.Value, a, updated, .{})).value;
+    try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, pinned.object.get("a").?, .{}), try std.json.Stringify.valueAlloc(a, after.object.get("a").?, .{}));
+    const b = after.object.get("b").?;
+    try std.testing.expect(b.object.get("embedder") == null);
+    try std.testing.expect(std.mem.startsWith(u8, b.object.get("sources").?.array.items[0].object.get("artifact").?.string, "_privacy_"));
+    try std.testing.expectEqualStrings(updated, try addIndexToTableIndexesJson(a, updated, "b", index));
+    try std.testing.expectError(error.PrivacyManagedGraph, addIndexToTableIndexesJson(a, updated, "a", "{\"type\":\"full_text\"}"));
+    try std.testing.expectError(error.IndexAliasNameConflict, addIndexToTableIndexesJson(a, updated, "search", index));
+    try std.testing.expectError(error.PrivacyExternalEmbeddingsUnsupported, addIndexToTableIndexesJson(a, updated, "external", "{\"type\":\"embeddings\",\"external\":true,\"dimension\":2}"));
+    try std.testing.expectError(error.PrivacyUnsupportedIndexType, addIndexToTableIndexesJson(a, updated, "graph", "{\"type\":\"graph\"}"));
+    const stored = (try privacy.current(a, after)).?.value;
+    const disabled = try privacy.next(a, stored, .{ .mode = .monitor, .fields = &.{"body"} }, try privacy.etag(a, stored));
+    const restored = (try std.json.parseFromSlice(std.json.Value, a, try privacy.install(a, updated, disabled), .{})).value;
+    try std.testing.expect(restored.object.get("b").?.object.contains("embedder"));
+}
+
+test "privacy model migration retires only unreferenced consumers and their private producers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const privacy = @import("antfly_local_sources").privacy_catalog;
+    const aliases = @import("antfly_local_sources").api_index_metadata.aliases;
+    const index = "{\"type\":\"embeddings\",\"field\":\"body\",\"dimension\":2,\"embedder\":{\"provider\":\"antfly\",\"model\":\"fixture\"}}";
+    const raw = try privacy.install(a, try addIndexToTableIndexesJson(a, "{}", "a", index), try privacy.next(a, null, .{ .mode = .redact_for_search_and_ai, .fields = &.{"body"} }, null));
+    var root = (try std.json.parseFromSlice(std.json.Value, a, try addIndexToTableIndexesJson(a, raw, "b", index), .{})).value;
+    try root.object.put(a, aliases.key, (try std.json.parseFromSlice(std.json.Value, a, "{\"search\":{\"index\":\"a\"}}", .{})).value);
+    try std.testing.expectError(error.IndexReferencedByAlias, removeIndexFromTableIndexesJson(a, try std.json.Stringify.valueAlloc(a, root, .{}), "a"));
+    try root.object.getPtr(aliases.key).?.object.getPtr("search").?.object.put(a, "index", .{ .string = "b" });
+    const before = try std.json.Stringify.valueAlloc(a, root, .{});
+    const updated = (try removeIndexFromTableIndexesJson(a, before, "a")).?;
+    const result = (try std.json.parseFromSlice(std.json.Value, a, updated, .{})).value;
+    try std.testing.expect(!result.object.contains("a"));
+    try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(a, root.object.get("b").?, .{}), try std.json.Stringify.valueAlloc(a, result.object.get("b").?, .{}));
+    try std.testing.expectEqual(root.object.get("enrichments").?.array.items.len - 2, result.object.get("enrichments").?.array.items.len);
+    try std.testing.expectError(error.PrivacyManagedGraph, removeIndexFromTableIndexesJson(a, updated, "full_text_index_v0"));
+    try std.testing.expectError(error.IndexReferencedByAlias, removeIndexFromTableIndexesJson(a, updated, "b"));
+    try aliases.validateDependencyMutation(a, before, updated);
+    try validateArtifactEnrichmentsForTableIndexesJson(a, updated);
+}
+
+test "privacy new index targeted activation installs only its root producer closure" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/target-closure", .{tmp.sub_path});
+    defer a.free(path);
+    var db = try db_mod.DB.open(a, path, .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+    defer db.close();
+    const reconcile = @import("antfly_local_sources").metadata_local_index_reconcile;
+    _ = try reconcile.reconcileDbIndexesWithOptions(a, &db, "{\"serving\":{\"type\":\"full_text\"}}", .{});
+    const desired =
+        \\{"serving":{"type":"full_text"},"target":{"type":"full_text","artifact_name":"chunks"},"sibling":{"type":"full_text","artifact_name":"unrelated"},"enrichments":[{"name":"units","kind":"asset","field":"url","content_type":"application/json","producer_json":"{\"type\":\"document_extraction\",\"config\":{}}"},{"name":"chunks","kind":"chunk","source_artifact_name":"units","field":"text","chunk_size":128},{"name":"unrelated","kind":"chunk","field":"body","chunk_size":128}]}
+    ;
+    const added = try reconcile.reconcileDbIndexTargetWithOptions(a, &db, desired, "target", .{});
+    try std.testing.expectEqual(@as(usize, 2), added.enrichments_added);
+    const configs = try db.listEnrichments(a);
+    defer {
+        for (configs) |*cfg| cfg.deinit(a);
+        a.free(configs);
+    }
+    try std.testing.expectEqual(@as(usize, 2), configs.len);
+    for (configs) |cfg| try std.testing.expect(!std.mem.eql(u8, cfg.name, "unrelated"));
+    const again = try reconcile.reconcileDbIndexTargetWithOptions(a, &db, desired, "target", .{});
+    try std.testing.expectEqual(@as(usize, 0), again.enrichments_added);
+    const indexes = try db.listIndexes(a);
+    defer db_mod.types.freeIndexConfigs(a, indexes);
+    try std.testing.expectEqual(@as(usize, 2), indexes.len);
 }

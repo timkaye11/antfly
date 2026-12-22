@@ -186,16 +186,22 @@ break silently. The recurring traps:
   `localhost` resolves to IPv6 first on some systems.
 - The local inference provider is `antfly` (not `termite`); the CLI namespace is
   `antfly inference` and the local server command is `antfly standalone`.
-- Fusion is configured with `merge_config: {strategy, weights, window_size,
-  rank_constant}`. `strategy` is `rrf` (default) or `rsf`; `failover` parses but is
-  rejected with a 422. There is no `merge_strategy` field.
-- A `reranker` takes `provider`, `field` (or `template`), `candidate_count` (the
+- Queries use the stage keys: named `retrievers` (`text`, `semantic`,
+  `graph_metric`, `traverse`), `fusion`, `rerank`, `graph`, and a `query` that only
+  filters when retrievers are present. Write examples in that shape; the older
+  top-level fields (`full_text_search`, `semantic_search`, `indexes`,
+  `filter_query`, `exclusion_query`, `merge_config`, `reranker`, `graph_queries`)
+  are deprecated v0.4 aliases and no guide should lead with them. Join
+  `right_filters` and context sources take `query` too.
+- Fusion is configured with `fusion: {method, weights, window_size, k}`. `method`
+  is `rrf` (default) or `rsf`; `weights` are keyed by retriever name.
+- A `model` rerank stage takes `provider`, `field` (or `template`), `candidate_count` (the
   scoring window, at least `offset + limit`, capped at 1,000 and at 200 on Vertex),
   and `model`, which the `antfly` provider can omit when one reranker is installed.
   The providers that execute are `antfly`, `cohere`, and `vertex`. Pruning runs
   after fusion and reranking and before `offset` and `limit`.
 - The preferred models, and so the ones every guide should use: embedding
-  `google/embeddinggemma-2:bf16-safetensors-bundle-v1` (text and images, 768
+  `google/embeddinggemma-2:bf16-safetensors-bundle-v1` (text, images, audio, and video, 768
   dimensions), reranking `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0`,
   extraction `fastino/gliner2.5-base-v1` (pull the pinned
   `:safetensors@54785d51df8d86a0d8f2eb212fec15871aad2c4d` revision), OCR
@@ -205,7 +211,7 @@ break silently. The recurring traps:
 - Retrieval-agent generation runs via `steps.generation` and accepts providers
   `gemini`, `vertex`, `openai`, `ollama`, `antfly` only; `stream` defaults to
   `true`, so responses are SSE unless `stream: false`.
-- `semantic_search` requires `indexes: [...]`; omitting it is an HTTP 422.
+- A `semantic` retriever names exactly one `index`.
 - `sync_level: "full_index"` for read-after-write vector queries.
 - Model refs are owner-qualified; a bare name is rejected.
 

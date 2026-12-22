@@ -160,14 +160,6 @@ pub const DeviceHead = struct {
         defer cb.free(logits);
         const data = try cb.toFloat32(logits, a);
         defer a.free(data);
-        if (data.len != n * 2) return error.InvalidMemorillaStates;
-        const start = try a.alloc(f32, n);
-        errdefer a.free(start);
-        const end = try a.alloc(f32, n);
-        for (start, end, 0..) |*s, *e, i| {
-            s.* = data[2 * i];
-            e.* = data[2 * i + 1];
-        }
-        return .{ .allocator = a, .start = start, .end = end };
+        return span.Logits.fromInterleaved(a, data, n);
     }
 };

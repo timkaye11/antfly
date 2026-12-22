@@ -24,7 +24,7 @@ on:
         required: true
         type: string
       channel:
-        description: "auto, stable, next, or nightly"
+        description: "auto or a policy-defined release channel"
         required: true
         type: string
       build_controller_commit:
@@ -45,10 +45,14 @@ jobs:
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
       build_contract_schema: ${{ steps.source-contract.outputs.build_contract_schema }}
-      embedded_zig_source: ${{ steps.source-contract.outputs.embedded_zig_source }}
-      runtime_products: ${{ steps.source-contract.outputs.runtime_products }}
+      embedded_zig_source: ${{ steps.profile.outputs.embedded_zig_source }}
+      runtime_products: ${{ steps.profile.outputs.runtime_products }}
       apple_provider_bundle: ${{ steps.source-contract.outputs.apple_provider_bundle }}
+      build_profile: ${{ steps.profile.outputs.build_profile }}
+      build_cli_snapshot: ${{ steps.profile.outputs.build_cli_snapshot }}
       channel: ${{ steps.channel.outputs.channel }}
+      publish_homebrew: ${{ steps.channel.outputs.publish_homebrew }}
+      publish_embedded: ${{ steps.channel.outputs.publish_embedded }}
       build_controller_commit: ${{ steps.controller.outputs.commit }}
       python_build: ${{ steps.toolchain.outputs.python_build }}
       zig_version: ${{ steps.toolchain.outputs.zig_version }}
@@ -60,7 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.build_controller_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Validate pinned release build controller
         id: controller
@@ -115,10 +119,21 @@ jobs:
             --tag "$RELEASE_TAG" \
             --channel "$REQUESTED_CHANNEL" \
             --github-output "$GITHUB_OUTPUT"
+      - name: Resolve release build profile
+        id: profile
+        env:
+          RELEASE_CHANNEL: ${{ steps.channel.outputs.channel }}
+          BUILD_CONTRACT_SCHEMA: ${{ steps.source-contract.outputs.build_contract_schema }}
+        run: |
+          python scripts/release/release_profiles.py \
+            --channel "$RELEASE_CHANNEL" --build-contract-schema "$BUILD_CONTRACT_SCHEMA" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Validate and export release platforms
         id: platforms
+        env:
+          BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
         run: |
-          matrix="$(python scripts/release/release_platforms.py github-matrix)"
+          matrix="$(python scripts/release/release_platforms.py github-matrix --build-profile "$BUILD_PROFILE")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build-zig-runtime-archives:
@@ -144,7 +159,7 @@ jobs:
       - name: Check out pinned dependency preparation tools
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.build_controller_commit }}
+          ref: ${{ github.sha }}
           path: release-controller
           persist-credentials: false
           sparse-checkout: |
@@ -161,7 +176,7 @@ jobs:
 
       - name: Install Nix
         if: ${{ matrix.os == 'linux' }}
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           nix_path: nixpkgs=https://github.com/NixOS/nixpkgs/archive/${{ needs.release-plan.outputs.zig_nixpkgs_revision }}.tar.gz
 
@@ -266,6 +281,7 @@ jobs:
           if-no-files-found: warn
 
   test-macos-homebrew:
+    if: ${{ needs.release-plan.outputs.publish_homebrew == 'true' }}
     name: Test Apple Silicon Homebrew install and upgrade
     needs:
       - release-plan
@@ -274,7 +290,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-plan.outputs.build_controller_commit }}
+          ref: ${{ github.sha }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: antfly-zig-*
@@ -291,35 +307,52 @@ jobs:
           bash scripts/packaging/test_homebrew_install.sh \
             dist/antfly.rb dist/release-archives "$version"
 
-      - name: Qualify in-place upgrade from released v0.2.5 data
-        if: ${{ inputs.release_line == '0.3' || inputs.release_line == 'nightly' }}
+  test-linux-upgrade:
+    name: Qualify Linux server and Lite upgrades
+    if: ${{ inputs.release_line == '0.3' || inputs.release_line == '0.4' || inputs.release_line == 'nightly' }}
+    needs: build-zig-runtime-archives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-zig-linux-amd64-gnu
+          path: dist/release-archives
+      - name: Qualify in-place upgrade from released v0.3.0 data
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
         run: |
           set -euo pipefail
-          stage="$RUNNER_TEMP/v02-upgrade"
+          stage="$RUNNER_TEMP/v03-upgrade"
           mkdir -p "$stage/old" "$stage/new"
           curl --fail --location --retry 3 \
-            https://github.com/antflydb/antfly/releases/download/v0.2.5/antfly_0.2.5_Darwin_arm64.tar.gz \
+            https://github.com/antflydb/antfly/releases/download/v0.3.0/antfly_0.3.0_Linux_x86_64_gnu.tar.gz \
             -o "$stage/old.tar.gz"
-          echo "4fc5a948be9e14cefc8393de22ce1ea6e35b927aa79cc35b7d80bef55b712ac8  $stage/old.tar.gz" | shasum -a 256 --check --strict
+          echo "3ac909e8a4ba5dee9187a1a427e86d347eb9d18861e68ce3a611dffa03bfeedb  $stage/old.tar.gz" | shasum -a 256 --check --strict
           tar -xzf "$stage/old.tar.gz" -C "$stage/old"
-          tar -xzf "dist/release-archives/antfly_${RELEASE_TAG#v}_Darwin_arm64.tar.gz" -C "$stage/new"
-          python3 scripts/ci/qualify-v02-server-upgrade.py \
-            --old-bin "v0.2.5=$stage/old/antfly" \
+          tar -xzf "dist/release-archives/antfly_${RELEASE_TAG#v}_Linux_x86_64_gnu.tar.gz" -C "$stage/new"
+          python3 scripts/ci/qualify-v03-server-upgrade.py \
+            --old-bin "v0.3.0=$stage/old/antfly" \
             --new-bin "$stage/new/antfly" \
             --work-dir "$stage/evidence"
+          python3 scripts/ci/qualify-v03-server-upgrade.py --lite-only \
+            --old-bin "v0.3.0=$stage/old/antfly" \
+            --new-bin "$stage/new/antfly" \
+            --work-dir "$stage/evidence/lite"
 
       - name: Upload in-place upgrade evidence
-        if: ${{ always() && (inputs.release_line == '0.3' || inputs.release_line == 'nightly') }}
+        if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           retention-days: 14
-          name: release-v02-upgrade-evidence
-          path: ${{ runner.temp }}/v02-upgrade/evidence
+          name: release-v03-upgrade-evidence
+          path: ${{ runner.temp }}/v03-upgrade/evidence
           if-no-files-found: warn
 
   package-cli-artifacts:
+    if: ${{ needs.release-plan.outputs.build_cli_snapshot == 'true' }}
     name: Build immutable CLI package snapshot
     needs:
       - release-plan
@@ -337,14 +370,17 @@ jobs:
       zig_x86_64_linux_sha256: ${{ needs.release-plan.outputs.zig_x86_64_linux_sha256 }}
 
   package-embedded-artifacts:
-    if: ${{ needs.release-plan.outputs.build_contract_schema != '1' }}
+    if: ${{ needs.release-plan.outputs.build_contract_schema != '1' && needs.release-plan.outputs.build_profile != 'prerelease' }}
     name: Build Apache Embedded packages
     needs:
       - release-plan
       - build-zig-runtime-archives
     uses: ./.github/workflows/embedded-package.yml
+    permissions:
+      contents: read
+      actions: read
     with:
-      retain_snapshot: ${{ needs.release-plan.outputs.channel == 'stable' }}
+      retain_snapshot: ${{ needs.release-plan.outputs.publish_embedded == 'true' }}
       version: ${{ inputs.tag_name }}
       source_commit: ${{ inputs.source_commit }}
       python_build: ${{ needs.release-plan.outputs.python_build }}
@@ -360,7 +396,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-plan.outputs.build_controller_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
@@ -387,7 +423,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-plan.outputs.build_controller_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - name: Stage exact source objects
         run: |
@@ -413,11 +449,12 @@ jobs:
       - package-embedded-zig-source
       - package-release-source
       - test-macos-homebrew
+      - test-linux-upgrade
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.release-plan.outputs.build_controller_commit }}
+          ref: ${{ github.sha }}
       - name: Write request
         env:
           RELEASE_TAG: ${{ inputs.tag_name }}
@@ -428,6 +465,7 @@ jobs:
           BUILD_CONTROLLER_COMMIT: ${{ needs.release-plan.outputs.build_controller_commit }}
           RELEASE_CHANNEL: ${{ needs.release-plan.outputs.channel }}
           BUILD_CONTRACT_SCHEMA: ${{ needs.release-plan.outputs.build_contract_schema }}
+          BUILD_PROFILE: ${{ needs.release-plan.outputs.build_profile }}
         run: |
           mkdir -p dist/release-request
           python scripts/release/release_channels.py spec \
@@ -439,6 +477,7 @@ jobs:
             --source-ref-head "$SOURCE_REF_HEAD" \
             --build-controller-commit "$BUILD_CONTROLLER_COMMIT" \
             --build-contract-schema "$BUILD_CONTRACT_SCHEMA" \
+            --build-profile "$BUILD_PROFILE" \
             > dist/release-request/release-request.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -13,10 +13,13 @@ from .client import (
     GraphQueryInput,
     IndexEmbedderConfig,
     IndexOperations,
+    SchemaValidationState,
+    SchemaValidationStatus,
     SQLExecutionError,
     antfly_embedder,
 )
 from .client_generated.models import (
+    CommitRequires,
     CreateAlgebraicIndexRequest,
     CreateAlgebraicIndexRequestType,
     CreatedAlgebraicIndex,
@@ -62,6 +65,11 @@ from .client_generated.models import (
     IndexMaintenanceOwnerProof,
     IndexMaintenanceRequest,
     IndexMaintenanceResponse,
+    IndexPublicationFailure,
+    IndexPublicationPhase,
+    IndexPublicationState,
+    IndexPublicationStatus,
+    IndexPublicationStatusIndexType,
     ReadReceipt,
     ReadRequirements,
     ReadRequirementsVisibility,
@@ -93,16 +101,26 @@ from .client_generated.models import (
     RelationalScalarExpression,
     RelationalUniqueConstraint,
     RelationalUniqueConstraintOrigin,
+    SchemaValidationFailure,
+    SchemaValidationPhase,
     SQLArrayColumnSchema,
     SQLArrayColumnSchemaType,
     SQLArrayDimension,
     SQLArrayElementType,
     SQLArrayValue,
     SQLBuiltinType,
+    SQLCatalogObjectKind,
+    SQLCatalogOperationKind,
+    SQLCatalogOperationReceipt,
+    SQLCatalogOperationState,
+    SQLCatalogRecoveryRequest,
     SQLColumn,
     SQLColumnType,
     SQLDiagnostic,
     SQLMutationOutcome,
+    SQLNotification,
+    SQLNotificationPage,
+    SQLNotificationPollRequest,
     SQLParameterDescriptor,
     SQLPreparedExecutionRequest,
     SQLPreparedResponse,
@@ -116,6 +134,7 @@ from .exceptions import (
     AntflyAuthError,
     AntflyConnectionError,
     AntflyException,
+    ClientCapacityError,
     IndexMutationTemporarilyUnavailableError,
     InferenceAPIError,
     InferenceCapacityError,
@@ -149,11 +168,12 @@ from .index_config import (
 )
 from .native_kv import NativeKvCheckpoint
 
-__version__ = "0.2.1"
+__version__ = "0.4.0"
 
 from .read_requirements import read_after_write
 
 __all__ = [
+    "CommitRequires",
     "GraphCatalogEntry",
     "GraphDefinition",
     "GraphLabelMapping",
@@ -200,14 +220,31 @@ __all__ = [
     "ReadReceipt",
     "ReadRequirements",
     "ReadRequirementsVisibility",
+    "SQLNotification",
+    "SQLNotificationPage",
+    "SQLNotificationPollRequest",
     "SQLRequest",
     "SQLPrepareRequest",
     "SQLPreparedExecutionRequest",
     "SQLPreparedResponse",
     "SQLResponse",
+    "SQLCatalogOperationReceipt",
+    "SQLCatalogOperationState",
+    "SQLCatalogOperationKind",
+    "SQLCatalogObjectKind",
+    "SQLCatalogRecoveryRequest",
     "IndexMaintenanceRequest",
     "IndexMaintenanceResponse",
     "IndexMaintenanceOwnerProof",
+    "IndexPublicationFailure",
+    "IndexPublicationPhase",
+    "IndexPublicationState",
+    "SchemaValidationState",
+    "SchemaValidationStatus",
+    "SchemaValidationPhase",
+    "SchemaValidationFailure",
+    "IndexPublicationStatus",
+    "IndexPublicationStatusIndexType",
     "AntflyClient",
     "IndexOperations",
     "CreateIndexRequest",
@@ -264,6 +301,7 @@ __all__ = [
     "EmbedderProvider",
     "antfly_embedder",
     "AntflyException",
+    "ClientCapacityError",
     "IndexMutationTemporarilyUnavailableError",
     "AntflyConnectionError",
     "AntflyAuthError",
@@ -361,3 +399,7 @@ __all__ += ["AntflyHTTPError", "AntflyNotFoundError", "AntflyResponseError"]
 from .time_series import fixed_duration_nanoseconds, series_query
 
 __all__ += ["fixed_duration_nanoseconds", "series_query"]
+
+from .document_tables import TableColumn, project_table_rows
+
+__all__ += ["TableColumn", "project_table_rows"]

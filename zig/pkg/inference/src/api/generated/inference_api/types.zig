@@ -109,6 +109,8 @@ pub const AudioReadMetadata = struct {
     language_source: ?[]const u8 = null,
     segments: OpenApiOptionalNullable([]const AudioReadSegment) = .absent,
     speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
+    /// Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
+    speakers_saturated: OpenApiOptionalNullable(bool) = .absent,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -117,6 +119,7 @@ pub const AudioReadMetadata = struct {
         .{ "language_source", "language_source", true },
         .{ "segments", "segments", false },
         .{ "speakers", "speakers", false },
+        .{ "speakers_saturated", "speakers_saturated", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -168,6 +171,17 @@ pub const AudioReadMetadata = struct {
                 try jw.write(value);
             },
         }
+        switch (self.speakers_saturated) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers_saturated");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers_saturated");
+                try jw.write(value);
+            },
+        }
         try jw.endObject();
     }
 };
@@ -186,8 +200,10 @@ pub const AudioReadSegment = struct {
     text_start: i64,
     /// Exclusive end UTF-8 byte offset in the containing read result text.
     text_end: i64,
-    /// Speaker label when diarization was requested and established.
+    /// Dominant speaker of the segment when diarization was requested and established.
     speaker: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
+    speakers: OpenApiOptionalNullable([]const []const u8) = .absent,
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
@@ -220,6 +236,17 @@ pub const AudioReadSegment = struct {
             },
             .value => |value| {
                 try jw.objectField("speaker");
+                try jw.write(value);
+            },
+        }
+        switch (self.speakers) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("speakers");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("speakers");
                 try jw.write(value);
             },
         }
@@ -417,6 +444,8 @@ pub const ChatMessage = struct {
     tool_calls: ?[]const antfly_generating_openapi.ToolCall = null,
     /// ID of the tool call this message is responding to (only for role=tool)
     tool_call_id: ?[]const u8 = null,
+    /// Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
+    reasoning_content: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -425,6 +454,7 @@ pub const ChatMessage = struct {
         .{ "content", "content", false },
         .{ "tool_calls", "tool_calls", true },
         .{ "tool_call_id", "tool_call_id", true },
+        .{ "reasoning_content", "reasoning_content", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -456,6 +486,10 @@ pub const ChatMessage = struct {
         }
         if (self.tool_call_id) |value| {
             try jw.objectField("tool_call_id");
+            try jw.write(value);
+        }
+        if (self.reasoning_content) |value| {
+            try jw.objectField("reasoning_content");
             try jw.write(value);
         }
         try jw.endObject();
@@ -585,6 +619,8 @@ pub const ChunkObject = struct {
     object: []const u8,
     /// Position of this chunk object in the response data array.
     index: i64,
+    /// Zero-based separator section containing the start of a text chunk, including empty sections.
+    section_index: ?i64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -600,6 +636,7 @@ pub const ChunkObject = struct {
         .{ "mime_type", "mime_type", true },
         .{ "object", "object", false },
         .{ "index", "index", false },
+        .{ "section_index", "section_index", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -656,6 +693,10 @@ pub const ChunkObject = struct {
         try jw.write(self.object);
         try jw.objectField("index");
         try jw.write(self.index);
+        if (self.section_index) |value| {
+            try jw.objectField("section_index");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -1105,6 +1146,39 @@ pub const ContextToolEvidence = struct {
     tool_name: []const u8,
     /// Compacted evidence attributed to this completed tool call.
     facts: []const u8,
+    /// Exact source identities attributed to this tool result. Optional for legacy checkpoints; summaries must preserve server-supplied identities without shortening or substitution.
+    source_ids: ?[]const []const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "tool_call_id", "tool_call_id", false },
+        .{ "tool_name", "tool_name", false },
+        .{ "facts", "facts", false },
+        .{ "source_ids", "source_ids", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("tool_call_id");
+        try jw.write(self.tool_call_id);
+        try jw.objectField("tool_name");
+        try jw.write(self.tool_name);
+        try jw.objectField("facts");
+        try jw.write(self.facts);
+        if (self.source_ids) |value| {
+            try jw.objectField("source_ids");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const ContextToolResultOutcome = struct {
@@ -1227,6 +1301,8 @@ pub const DictateRequest = struct {
     style: ?DictationStyle = null,
     /// Preferred spellings for names and terms the recognizer tends to miss.
     dictionary: ?[]const []const u8 = null,
+    /// Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency diarizer profile and sends labels only on finished segments, never revising them; a speaker change closes the open segment. A single response uses the offline profile.
+    diarization: ?antfly_chunking_api_openapi.DiarizationConfig = null,
     /// Where the text will be inserted, for example "email to a customer". Steers tone and formatting.
     context: ?[]const u8 = null,
     /// Extra cleanup instructions appended to the built-in rules.
@@ -1250,6 +1326,7 @@ pub const DictateRequest = struct {
         .{ "cleanup_model", "cleanup_model", true },
         .{ "style", "style", true },
         .{ "dictionary", "dictionary", true },
+        .{ "diarization", "diarization", false },
         .{ "context", "context", true },
         .{ "instructions", "instructions", true },
         .{ "transcript_prompt", "transcript_prompt", true },
@@ -1296,6 +1373,13 @@ pub const DictateRequest = struct {
         if (self.dictionary) |value| {
             try jw.objectField("dictionary");
             try jw.write(value);
+        }
+        if (self.diarization) |value| {
+            try jw.objectField("diarization");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("diarization");
+            try jw.write(@as(?u8, null));
         }
         if (self.context) |value| {
             try jw.objectField("context");
@@ -1473,8 +1557,10 @@ pub const DictationSegment = struct {
     end_ms: i64,
     /// Word spans estimated inside the phrase by distributing its duration over word lengths.
     words: []const DictationWord,
-    /// Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+    /// Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
     speaker: ?[]const u8 = null,
+    /// Every speaker heard during the phrase; more than one for overlapping speech. Absent without diarization.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -1483,6 +1569,7 @@ pub const DictationSegment = struct {
         .{ "end_ms", "end_ms", false },
         .{ "words", "words", false },
         .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1505,6 +1592,10 @@ pub const DictationSegment = struct {
         try jw.write(self.words);
         if (self.speaker) |value| {
             try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -1706,6 +1797,205 @@ pub const DocumentClassificationResult = struct {
     score: f32,
 };
 
+pub const DocumentMarkupBlock = struct {
+    kind: []const u8,
+    /// Inclusive UTF-8 byte offset in text.
+    start: i64,
+    /// Exclusive UTF-8 byte offset in text.
+    end: i64,
+    table_id: ?i64 = null,
+    /// Original reader-supplied region label.
+    grounding_label: ?[]const u8 = null,
+    /// Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom).
+    bbox_1000: ?[]const i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "kind", "kind", false },
+        .{ "start", "start", false },
+        .{ "end", "end", false },
+        .{ "table_id", "table_id", true },
+        .{ "grounding_label", "grounding_label", true },
+        .{ "bbox_1000", "bbox_1000", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        try jw.objectField("start");
+        try jw.write(self.start);
+        try jw.objectField("end");
+        try jw.write(self.end);
+        if (self.table_id) |value| {
+            try jw.objectField("table_id");
+            try jw.write(value);
+        }
+        if (self.grounding_label) |value| {
+            try jw.objectField("grounding_label");
+            try jw.write(value);
+        }
+        if (self.bbox_1000) |value| {
+            try jw.objectField("bbox_1000");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const DocumentTable = struct {
+    id: i64,
+    rows: i64,
+    columns: i64,
+    cells: []const DocumentTableCell,
+    origin: ?[]const u8 = null,
+    region_id: OpenApiOptionalNullable(i64) = .absent,
+    projection: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "rows", "rows", false },
+        .{ "columns", "columns", false },
+        .{ "cells", "cells", false },
+        .{ "origin", "origin", true },
+        .{ "region_id", "region_id", false },
+        .{ "projection", "projection", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        try jw.objectField("rows");
+        try jw.write(self.rows);
+        try jw.objectField("columns");
+        try jw.write(self.columns);
+        try jw.objectField("cells");
+        try jw.write(self.cells);
+        if (self.origin) |value| {
+            try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.region_id) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("region_id");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("region_id");
+                try jw.write(value);
+            },
+        }
+        if (self.projection) |value| {
+            try jw.objectField("projection");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const DocumentTableCell = struct {
+    row: i64,
+    column: i64,
+    row_span: ?i64 = null,
+    column_span: ?i64 = null,
+    /// Literal transcription or displayed cell text.
+    text: []const u8,
+    header: ?bool = null,
+    formula: ?[]const u8 = null,
+    /// Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+    shared_formula_id: ?i64 = null,
+    /// Native worksheet scalar or cached formula result.
+    value: ?std.json.Value = null,
+    bbox: OpenApiOptionalNullable([]const f64) = .absent,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "row", "row", false },
+        .{ "column", "column", false },
+        .{ "row_span", "row_span", true },
+        .{ "column_span", "column_span", true },
+        .{ "text", "text", false },
+        .{ "header", "header", true },
+        .{ "formula", "formula", true },
+        .{ "shared_formula_id", "shared_formula_id", true },
+        .{ "value", "value", true },
+        .{ "bbox", "bbox", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("row");
+        try jw.write(self.row);
+        try jw.objectField("column");
+        try jw.write(self.column);
+        if (self.row_span) |value| {
+            try jw.objectField("row_span");
+            try jw.write(value);
+        }
+        if (self.column_span) |value| {
+            try jw.objectField("column_span");
+            try jw.write(value);
+        }
+        try jw.objectField("text");
+        try jw.write(self.text);
+        if (self.header) |value| {
+            try jw.objectField("header");
+            try jw.write(value);
+        }
+        if (self.formula) |value| {
+            try jw.objectField("formula");
+            try jw.write(value);
+        }
+        if (self.shared_formula_id) |value| {
+            try jw.objectField("shared_formula_id");
+            try jw.write(value);
+        }
+        if (self.value) |value| {
+            try jw.objectField("value");
+            try jw.write(value);
+        }
+        switch (self.bbox) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("bbox");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("bbox");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 pub const DocumentTokenBox = struct {
     text: []const u8,
     /// Bounding box normalized to the same 0-1000 layout space used by training
@@ -1838,8 +2128,6 @@ pub const EmbedRequest = struct {
     task_type: ?[]const u8 = null,
     /// Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper ("Instruct: {instruction}\nQuery:{input}"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support.
     instruction: ?[]const u8 = null,
-    /// Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-    input_type: ?[]const u8 = null,
     /// Controls how dense embedding requests report per-input failures. `fail_fast` preserves OpenAI-compatible all-or-error behavior. `per_item` returns successful embeddings in `data` and indexed permanent/transient failures in `errors` without failing the entire HTTP request.
     error_policy: ?[]const u8 = null,
 
@@ -1853,7 +2141,6 @@ pub const EmbedRequest = struct {
         .{ "dimensions", "dimensions", true },
         .{ "task_type", "task_type", true },
         .{ "instruction", "instruction", true },
-        .{ "input_type", "input_type", true },
         .{ "error_policy", "error_policy", true },
     };
 
@@ -1893,10 +2180,6 @@ pub const EmbedRequest = struct {
         }
         if (self.instruction) |value| {
             try jw.objectField("instruction");
-            try jw.write(value);
-        }
-        if (self.input_type) |value| {
-            try jw.objectField("input_type");
             try jw.write(value);
         }
         if (self.error_policy) |value| {
@@ -2161,6 +2444,12 @@ pub const Error = struct {
     input_index: ?i64 = null,
     /// Extraction failure stage, when known
     stage: ?[]const u8 = null,
+    /// Blocking inference budget (host, backend, combined, scratch, or kv), when known
+    budget: ?[]const u8 = null,
+    /// Required working-set bytes, including resident resources, for the blocking budget
+    required_bytes: ?u64 = null,
+    /// Configured bytes allowed by the blocking budget
+    limit_bytes: ?u64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2171,6 +2460,9 @@ pub const Error = struct {
         .{ "retry_after_ms", "retry_after_ms", true },
         .{ "input_index", "input_index", true },
         .{ "stage", "stage", true },
+        .{ "budget", "budget", true },
+        .{ "required_bytes", "required_bytes", true },
+        .{ "limit_bytes", "limit_bytes", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -2207,6 +2499,18 @@ pub const Error = struct {
         }
         if (self.stage) |value| {
             try jw.objectField("stage");
+            try jw.write(value);
+        }
+        if (self.budget) |value| {
+            try jw.objectField("budget");
+            try jw.write(value);
+        }
+        if (self.required_bytes) |value| {
+            try jw.objectField("required_bytes");
+            try jw.write(value);
+        }
+        if (self.limit_bytes) |value| {
+            try jw.objectField("limit_bytes");
             try jw.write(value);
         }
         try jw.endObject();
@@ -2877,6 +3181,8 @@ pub const GenerateRequest = struct {
     compiled_target: ?[]const u8 = null,
     /// Controls how the model uses tools
     tool_choice: ?ToolChoice = null,
+    /// Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+    reasoning_effort: ?std.json.Value = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -2913,6 +3219,7 @@ pub const GenerateRequest = struct {
         .{ "mode", "mode", true },
         .{ "compiled_target", "compiled_target", true },
         .{ "tool_choice", "tool_choice", true },
+        .{ "reasoning_effort", "reasoning_effort", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3051,6 +3358,10 @@ pub const GenerateRequest = struct {
         }
         if (self.tool_choice) |value| {
             try jw.objectField("tool_choice");
+            try jw.write(value);
+        }
+        if (self.reasoning_effort) |value| {
+            try jw.objectField("reasoning_effort");
             try jw.write(value);
         }
         try jw.endObject();
@@ -3348,38 +3659,6 @@ pub const KvCachePolicy = struct {
             try jw.write(value);
         }
         try jw.endObject();
-    }
-};
-
-/// Logging verbosity level
-pub const Level = enum {
-    debug,
-    info,
-    warn,
-    @"error",
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .debug => "debug",
-            .info => "info",
-            .warn => "warn",
-            .@"error" => "error",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "debug", .debug },
-            .{ "info", .info },
-            .{ "warn", .warn },
-            .{ "error", .@"error" },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
     }
 };
 
@@ -4207,6 +4486,14 @@ pub const ReadObject = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -4216,7 +4503,8 @@ pub const ReadObject = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
+    blocks: ?[]const DocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -4238,11 +4526,16 @@ pub const ReadObject = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -4300,6 +4593,43 @@ pub const ReadObject = struct {
             try jw.objectField("status");
             try jw.write(value);
         }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
+            try jw.write(value);
+        }
         if (self.origin) |value| {
             try jw.objectField("origin");
             try jw.write(value);
@@ -4325,6 +4655,10 @@ pub const ReadObject = struct {
         }
         if (self.tables) |value| {
             try jw.objectField("tables");
+            try jw.write(value);
+        }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
             try jw.write(value);
         }
         if (self.findings) |value| {
@@ -4358,6 +4692,8 @@ pub const ReadObject = struct {
 
 /// Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
 pub const ReadRequest = struct {
+    /// Return document source fingerprints and page counts without processing pages.
+    metadata_only: ?bool = null,
     /// Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
     model: []const u8,
     audio_options: ?AudioReadOptions = null,
@@ -4373,9 +4709,12 @@ pub const ReadRequest = struct {
     prompt: ?[]const u8 = null,
     /// Maximum output tokens per page. When omitted, the selected reader model supplies its default, bounded by deployment limits. Explicit values override the model default and must fit model and server limits. Audio generator backends accept this option; Whisper uses its recognition and execution budgets and rejects an explicit max_tokens.
     max_tokens: ?i64 = null,
+    /// Optional attention cache format for a native LightOnOCR-3 image reader. The default is selected by the model and backend. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. They reduce cache memory and can change the extracted text.
+    cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "metadata_only", "metadata_only", true },
         .{ "model", "model", false },
         .{ "audio_options", "audio_options", false },
         .{ "audio", "audio", true },
@@ -4384,6 +4723,7 @@ pub const ReadRequest = struct {
         .{ "images", "images", true },
         .{ "prompt", "prompt", true },
         .{ "max_tokens", "max_tokens", true },
+        .{ "cache_dtype", "cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -4396,6 +4736,10 @@ pub const ReadRequest = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.metadata_only) |value| {
+            try jw.objectField("metadata_only");
+            try jw.write(value);
+        }
         try jw.objectField("model");
         try jw.write(self.model);
         if (self.audio_options) |value| {
@@ -4427,6 +4771,10 @@ pub const ReadRequest = struct {
         }
         if (self.max_tokens) |value| {
             try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        if (self.cache_dtype) |value| {
+            try jw.objectField("cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();
@@ -4507,6 +4855,14 @@ pub const ReadResult = struct {
     /// Speaker notes, separate from slide text.
     notes: ?[]const u8 = null,
     status: ?[]const u8 = null,
+    /// Reader alias reported for the page.
+    model: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+    base_reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported the accepted page or the retained base text of a mixed page.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Default provenance for page text; mapped region origins override it.
     origin: ?[]const u8 = null,
     /// Coordinate space of regions; PDF points, slide EMUs or image pixels.
@@ -4516,7 +4872,8 @@ pub const ReadResult = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
+    blocks: ?[]const DocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -4535,11 +4892,16 @@ pub const ReadResult = struct {
         .{ "native_text", "native_text", true },
         .{ "notes", "notes", true },
         .{ "status", "status", true },
+        .{ "model", "model", false },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "base_reader_attribution", "base_reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "origin", "origin", true },
         .{ "coordinate_space", "coordinate_space", true },
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -4595,6 +4957,43 @@ pub const ReadResult = struct {
             try jw.objectField("status");
             try jw.write(value);
         }
+        switch (self.model) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("model");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("model");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        switch (self.base_reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("base_reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
+            try jw.write(value);
+        }
         if (self.origin) |value| {
             try jw.objectField("origin");
             try jw.write(value);
@@ -4622,6 +5021,10 @@ pub const ReadResult = struct {
             try jw.objectField("tables");
             try jw.write(value);
         }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
+            try jw.write(value);
+        }
         if (self.findings) |value| {
             try jw.objectField("findings");
             try jw.write(value);
@@ -4647,6 +5050,53 @@ pub const ReadResult = struct {
     }
 };
 
+/// Immutable identity of the reader that supplied the attributed text or evidence.
+pub const ReaderAttribution = struct {
+    /// Concrete model identifier including its artifact variant when configured.
+    model: []const u8,
+    /// Model revision captured from the binding or verified installation.
+    revision: []const u8,
+    /// Evidence used to determine the executed revision.
+    revision_source: []const u8,
+};
+
+pub const ReaderEvidence = struct {
+    kind: []const u8,
+    /// Verifier binding, when corroborated by an independent reader.
+    reader_alias: OpenApiOptionalNullable([]const u8) = .absent,
+    /// Concrete verifier identity, when available.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        switch (self.reader_alias) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_alias");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_alias");
+                try jw.write(value);
+            },
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 pub const RerankObject = struct {
     object: []const u8,
     /// Original prompt index.
@@ -4660,43 +5110,8 @@ pub const RerankRequest = struct {
     model: []const u8,
     /// Search query for relevance scoring
     query: []const u8,
-    /// Documents to rerank. Each entry is a string or an array of text and image content parts. Exactly one of `documents` and `prompts` is required.
-    documents: ?[]const antfly_generating_openapi.ChatMessageContent = null,
-    /// Deprecated text-only form of `documents`. Accepted so older clients keep working; send `documents` instead. Exactly one of `documents` and `prompts` is required.
-    prompts: ?[]const []const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "model", "model", false },
-        .{ "query", "query", false },
-        .{ "documents", "documents", true },
-        .{ "prompts", "prompts", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("model");
-        try jw.write(self.model);
-        try jw.objectField("query");
-        try jw.write(self.query);
-        if (self.documents) |value| {
-            try jw.objectField("documents");
-            try jw.write(value);
-        }
-        if (self.prompts) |value| {
-            try jw.objectField("prompts");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
+    /// Documents to rerank. Each entry is a string or an array of text and image content parts. An empty array is invalid.
+    documents: []const antfly_generating_openapi.ChatMessageContent,
 };
 
 pub const RerankResponse = struct {
@@ -4779,52 +5194,23 @@ pub const SparseVector = struct {
     values: []const f32,
 };
 
-/// Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-pub const Style = enum {
-    terminal,
-    json,
-    logfmt,
-    noop,
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .terminal => "terminal",
-            .json => "json",
-            .logfmt => "logfmt",
-            .noop => "noop",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "terminal", .terminal },
-            .{ "json", .json },
-            .{ "logfmt", .logfmt },
-            .{ "noop", .noop },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
 /// Options specific to text chunking.
 pub const TextChunkOptions = struct {
     /// Target number of tokens per chunk.
     target_tokens: ?i64 = null,
-    /// Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+    /// Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
     overlap_tokens: ?i64 = null,
-    /// Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+    /// Preferred split point. Short sections may share a chunk by default.
     separator: ?[]const u8 = null,
+    /// Prevent packing and overlap across the separator in fixed text chunk requests.
+    hard_separator: ?bool = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "target_tokens", "target_tokens", true },
         .{ "overlap_tokens", "overlap_tokens", true },
         .{ "separator", "separator", true },
+        .{ "hard_separator", "hard_separator", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -4849,6 +5235,10 @@ pub const TextChunkOptions = struct {
             try jw.objectField("separator");
             try jw.write(value);
         }
+        if (self.hard_separator) |value| {
+            try jw.objectField("hard_separator");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -4870,6 +5260,10 @@ pub const TextRegion = struct {
     id: ?i64 = null,
     /// Default provenance of this region; nested region origins override it.
     origin: ?[]const u8 = null,
+    /// Accepted reader for this region. Explicit child attribution overrides it.
+    reader_attribution: OpenApiOptionalNullable(ReaderAttribution) = .absent,
+    /// Evidence that supported this region's accepted text.
+    reader_evidence: ?[]const ReaderEvidence = null,
     /// Start UTF-8 byte offset in the containing page text; null when unmapped.
     text_start: OpenApiOptionalNullable(i64) = .absent,
     /// Exclusive end UTF-8 byte offset in the containing page text.
@@ -4877,7 +5271,7 @@ pub const TextRegion = struct {
     /// Accepted subregions in the same source coordinate space and page text offsets.
     children: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
     /// Tables owned by this region, including cells and provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
     /// Structured output owned by this region.
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
@@ -4888,11 +5282,15 @@ pub const TextRegion = struct {
     confidence: ?f64 = null,
     /// Semantic label from layout analysis (e.g., text, title, table)
     label: ?[]const u8 = null,
+    /// Coordinate convention reported by the reader for this region of the supplied image.
+    coordinate_space: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "id", "id", true },
         .{ "origin", "origin", true },
+        .{ "reader_attribution", "reader_attribution", false },
+        .{ "reader_evidence", "reader_evidence", true },
         .{ "text_start", "text_start", false },
         .{ "text_end", "text_end", false },
         .{ "children", "children", true },
@@ -4902,6 +5300,7 @@ pub const TextRegion = struct {
         .{ "bbox", "bbox", false },
         .{ "confidence", "confidence", true },
         .{ "label", "label", true },
+        .{ "coordinate_space", "coordinate_space", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -4920,6 +5319,21 @@ pub const TextRegion = struct {
         }
         if (self.origin) |value| {
             try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.reader_attribution) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("reader_attribution");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("reader_attribution");
+                try jw.write(value);
+            },
+        }
+        if (self.reader_evidence) |value| {
+            try jw.objectField("reader_evidence");
             try jw.write(value);
         }
         switch (self.text_start) {
@@ -4973,6 +5387,10 @@ pub const TextRegion = struct {
         }
         if (self.label) |value| {
             try jw.objectField("label");
+            try jw.write(value);
+        }
+        if (self.coordinate_space) |value| {
+            try jw.objectField("coordinate_space");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5167,6 +5585,10 @@ pub const TranscriptionEvent = struct {
     language: ?[]const u8 = null,
     /// Word spans on the session timeline. Empty for partial events.
     words: ?[]const DictationWord = null,
+    /// Dominant speaker of a final event when the session diarizes. Absent on partial events.
+    speaker: ?[]const u8 = null,
+    /// Every speaker heard during a final event; more than one for overlapping speech.
+    speakers: ?[]const []const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -5179,6 +5601,8 @@ pub const TranscriptionEvent = struct {
         .{ "end_ms", "end_ms", false },
         .{ "language", "language", true },
         .{ "words", "words", true },
+        .{ "speaker", "speaker", true },
+        .{ "speakers", "speakers", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5211,6 +5635,14 @@ pub const TranscriptionEvent = struct {
         }
         if (self.words) |value| {
             try jw.objectField("words");
+            try jw.write(value);
+        }
+        if (self.speaker) |value| {
+            try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        if (self.speakers) |value| {
+            try jw.objectField("speakers");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5309,6 +5741,8 @@ pub const TranscriptionSessionRequest = struct {
     partial_interval_ms: ?i64 = null,
     /// Continuous speech that forces a segment boundary. Default 25000.
     max_segment_ms: ?i64 = null,
+    /// Label final events with their speaker using the 1.04 s low-latency diarizer profile. Partial events carry no speaker; final events carry it once the diarizer has heard past the segment end, and labels are never revised. A speaker change closes the open segment like silence does.
+    diarization: ?antfly_chunking_api_openapi.DiarizationConfig = null,
     /// Emit partial hypotheses for the open segment.
     emit_partials: ?bool = null,
     /// Preferred spellings for names and terms; joined into the recognizer's preceding-context prompt.
@@ -5326,6 +5760,7 @@ pub const TranscriptionSessionRequest = struct {
         .{ "audio_context", "audio_context", true },
         .{ "partial_interval_ms", "partial_interval_ms", true },
         .{ "max_segment_ms", "max_segment_ms", true },
+        .{ "diarization", "diarization", false },
         .{ "emit_partials", "emit_partials", true },
         .{ "dictionary", "dictionary", true },
         .{ "transcript_prompt", "transcript_prompt", true },
@@ -5363,6 +5798,13 @@ pub const TranscriptionSessionRequest = struct {
         if (self.max_segment_ms) |value| {
             try jw.objectField("max_segment_ms");
             try jw.write(value);
+        }
+        if (self.diarization) |value| {
+            try jw.objectField("diarization");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("diarization");
+            try jw.write(@as(?u8, null));
         }
         if (self.emit_partials) |value| {
             try jw.objectField("emit_partials");
@@ -5516,39 +5958,6 @@ pub const VadConfig = struct {
         }
         if (self.speech_pad_ms) |value| {
             try jw.objectField("speech_pad_ms");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Legacy inference-local logging configuration. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-pub const SchemasConfig = struct {
-    level: ?Level = null,
-    style: ?Style = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "level", "level", true },
-        .{ "style", "style", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.level) |value| {
-            try jw.objectField("level");
-            try jw.write(value);
-        }
-        if (self.style) |value| {
-            try jw.objectField("style");
             try jw.write(value);
         }
         try jw.endObject();

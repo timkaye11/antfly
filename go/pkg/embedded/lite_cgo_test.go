@@ -326,6 +326,84 @@ func TestLiteCAPIProvisionsDefaultFullTextIndex(t *testing.T) {
 	}
 }
 
+func TestLiteCAPIBatchWire(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "go-batch-wire.aflite")
+	db, err := CreateWithOptions(path, OpenOptions{
+		Mode:    OpenModeWriter,
+		Profile: ProfileNative,
+		NoSync:  true,
+	})
+	if err != nil {
+		t.Fatalf("create Lite database: %v", err)
+	}
+	defer db.Close()
+
+	payload, err := EncodeBatchWire([]WriteIntent{
+		{Key: "doc:wire-a", Value: []byte(`{"title":"go batch wire a"}`)},
+		{Key: "doc:wire-b", Value: []byte(`{"title":"go batch wire b"}`)},
+	}, SyncWrite)
+	if err != nil {
+		t.Fatalf("encode batch wire: %v", err)
+	}
+	result, err := db.BatchWire(payload)
+	if err != nil {
+		t.Fatalf("batch wire: %v", err)
+	}
+	if !bytes.Contains(result, []byte(`"inserted":2`)) {
+		t.Fatalf("batch wire result %q did not report 2 inserted", result)
+	}
+
+	lookup, err := db.LookupJSON("doc:wire-a")
+	if err != nil {
+		t.Fatalf("lookup doc:wire-a: %v", err)
+	}
+	if !bytes.Contains(lookup, []byte("go batch wire a")) {
+		t.Fatalf("lookup JSON %q did not contain the binary-batch-written document", lookup)
+	}
+
+	for _, transforms := range [][]byte{nil, []byte(`[{"key":"doc:wire-a","operations":[{"op":"$set","path":"title","value":"transformed"}]}]`)} {
+		wire, err := EncodeBatchWireWithTransforms(nil, transforms, SyncWrite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.BatchWire(wire); err != nil {
+			t.Fatalf("apply v2 batch with transforms %s: %v", transforms, err)
+		}
+	}
+	lookup, err = db.LookupJSON("doc:wire-a")
+	if err != nil || !bytes.Contains(lookup, []byte("transformed")) {
+		t.Fatalf("lookup after wire transform: %s, %v", lookup, err)
+	}
+
+	// A write and a delete in the same wire batch, matching BatchJSON's
+	// combined inserts+deletes shape.
+	deletePayload, err := EncodeBatchWire([]WriteIntent{
+		{Key: "doc:wire-c", Value: []byte(`{"title":"go batch wire c"}`)},
+		{Key: "doc:wire-a", Delete: true},
+	}, SyncWrite)
+	if err != nil {
+		t.Fatalf("encode batch wire delete: %v", err)
+	}
+	result, err = db.BatchWire(deletePayload)
+	if err != nil {
+		t.Fatalf("batch wire delete: %v", err)
+	}
+	if !bytes.Contains(result, []byte(`"inserted":1`)) || !bytes.Contains(result, []byte(`"deleted":1`)) {
+		t.Fatalf("batch wire result %q did not report 1 inserted and 1 deleted", result)
+	}
+	if _, err := db.LookupJSON("doc:wire-a"); err == nil {
+		t.Fatalf("doc:wire-a should have been deleted by the wire batch")
+	}
+
+	// A malformed wire buffer (bad magic) must be rejected, not silently
+	// misinterpreted, just as a malformed JSON batch is.
+	badPayload := append([]byte{}, payload...)
+	badPayload[0] ^= 0xff
+	if _, err := db.BatchWire(badPayload); err == nil {
+		t.Fatalf("batch wire with corrupted magic should have failed")
+	}
+}
+
 func TestLiteCAPI(t *testing.T) {
 	if got := ABIVersion(); got != SupportedABIVersion {
 		t.Fatalf("ABI version = %d, want %d", got, SupportedABIVersion)
@@ -1365,7 +1443,7 @@ func TestLiteCAPILocalEmbeddedInferenceVariant(t *testing.T) {
 		t.Fatalf("add dense vector index: %v", err)
 	}
 
-	enrichmentJSON := []byte(`{"name":"go_body_embedder","kind":"embedding","field":"body","vector_space":"go_body_embedding","producer_json":"{\"type\":\"embedder\",\"config\":{\"provider\":\"antfly\",\"model\":\"Qwen/Qwen3-Embedding-0.6B-GGUF\"}}"}`)
+	enrichmentJSON := []byte(`{"name":"go_body_embedder","kind":"embedding","field":"body","vector_space":"go_body_embedding","producer":{"type":"embedder","config":{"provider":"antfly","model":"Qwen/Qwen3-Embedding-0.6B-GGUF"}}}`)
 	if err := db.AddEnrichmentJSON(enrichmentJSON); err != nil {
 		t.Fatalf("add embedding enrichment: %v", err)
 	}
@@ -1718,7 +1796,7 @@ func knowledgeGraphIndexJSONForTest(indexName, artifactName, apiURL string) ([]b
 				"value": "body",
 			},
 			"content_type": "application/json",
-			"producer_json": map[string]any{
+			"producer": map[string]any{
 				"type": "extractor",
 				"config": map[string]any{
 					"provider": "antfly",
@@ -2176,7 +2254,6 @@ func TestLiteNativeArtifactSourcedDenseVectorChunkPipeline(t *testing.T) {
 	chunkQuery, err := json.Marshal(map[string]any{
 		"full_text_search": map[string]any{"match": map[string]any{"field": "body", "text": "gamma"}},
 		"full_text_index":  "document_text_chunks",
-		"hierarchy":        map[string]any{"return_level": "chunk"},
 		"limit":            5,
 	})
 	if err != nil {
@@ -2199,7 +2276,6 @@ func TestLiteNativeArtifactSourcedDenseVectorChunkPipeline(t *testing.T) {
 		"semantic_search":  bodyA,
 		"indexes":          []string{"document_vectors"},
 		"merge_config":     map[string]any{"strategy": "rrf"},
-		"hierarchy":        map[string]any{"return_level": "chunk"},
 		"limit":            5,
 	})
 	if err != nil {
@@ -2383,7 +2459,6 @@ func TestLiteNativeDogfoodShapedChunkVectorsAndKnowledgeGraphConverge(t *testing
 	semanticQuery, err := json.Marshal(map[string]any{
 		"semantic_search": targetBody,
 		"indexes":         []string{"chunk_vectors"},
-		"hierarchy":       map[string]any{"return_level": "chunk"},
 		"limit":           5,
 	})
 	if err != nil {
@@ -2497,11 +2572,11 @@ func TestLiteNativeStandaloneAssetEnrichmentDrainsWithoutOwningIndex(t *testing.
 		t.Fatalf("marshal extractor producer config: %v", err)
 	}
 	enrichment, err := json.Marshal(map[string]any{
-		"name":          "standalone_relations_v1",
-		"kind":          "asset",
-		"field":         "body",
-		"content_type":  "application/json",
-		"producer_json": string(producerJSON),
+		"name":         "standalone_relations_v1",
+		"kind":         "asset",
+		"field":        "body",
+		"content_type": "application/json",
+		"producer":     json.RawMessage(producerJSON),
 	})
 	if err != nil {
 		t.Fatalf("marshal standalone asset enrichment: %v", err)
@@ -2697,7 +2772,7 @@ func TestLiteLocalResolverEmbedsMentionsAndMatchesStoredCanonicalEntity(t *testi
 		"source":     map[string]any{"artifact": "kg", "format": "extraction_graph", "mention_edge_type": "mentions"},
 		"artifact":   map[string]any{"name": "kg", "kind": "asset", "source": map[string]any{"type": "field", "value": "kg"}, "content_type": "application/json"},
 		"edge_types": []any{map[string]any{"name": "mentions"}},
-		"resolvers":  []any{map[string]any{"name": "concepts", "table": "entities", "source_artifact": "kg", "resolution_artifact": "resolved", "key_template": "concept/{{ uslug _entity.text }}", "candidate_search": "ann", "candidate_ann_index": "names", "candidate_limit": 1, "name_embedding": "names", "name_embedding_dims": 1024, "scorer_json": scorer, "config_generation": 1}},
+		"resolvers":  []any{map[string]any{"name": "concepts", "table": "entities", "source_artifact": "kg", "resolution_artifact": "resolved", "key_template": "concept/{{ uslug _entity.text }}", "candidate_search": "ann", "candidate_ann_index": "names", "candidate_limit": 1, "name_embedding": "names", "name_embedding_dims": 1024, "scorer": json.RawMessage(scorer), "config_generation": 1}},
 	}
 	raw, err := json.Marshal(config)
 	if err != nil {

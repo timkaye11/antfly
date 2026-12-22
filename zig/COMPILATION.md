@@ -1,6 +1,6 @@
 # Antfly Zig compilation architecture
 
-Last updated: 2026-11-02
+Last updated: 2026-11-10
 
 This is the living design and operating guide for Antfly's Zig compilation
 architecture. The complete chronological investigation, including rejected
@@ -86,6 +86,39 @@ response files, and (for `antfly`) an unstripped ELF symbol/section report.
 not a separate `-Dstrip=true` compilation qualification. No release or functional
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
+
+On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
+production physical storage engine and server adapter each emit LLVM bitcode
+and then package machine code and native C inputs in a second process. The
+archive audit uses shared image and lake operations. Stripped functional CI
+uses ordinary single-pass compilation. Local unstripped inline-lake API builds
+retain their existing 17 GiB bitcode and 19.5 GiB machine-code reservations.
+
+The storage comparison used the pinned x86_64 Linux Zig 0.17.0 compiler under
+local emulation, four CPUs and disabled swap. Each owner started with cold
+compiler outputs and the same generated inputs. Single-pass compiles had a
+22 GiB container limit, and each staged compile had a 19 GiB limit. Times
+below sum serial compiler processes for one archive.
+
+| Unstripped shared owner | Single-pass compiler peak | Bitcode peak | Machine-code peak | Single-pass time | Staged time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Physical storage engine | 18.97 GiB | 12.63 GiB | 15.90 GiB | 4m 56s | 6m 07s |
+| Server storage adapter | 18.75 GiB | 12.48 GiB | 15.17 GiB | 3m 56s | 4m 33s |
+
+Both archives preserved their external symbol inventories, function-section
+counts and DWARF, and linked and ran their C consumers. The shared-lake API
+previously peaked at 17.02 GiB for machine code and the inline API at 17.63 GiB.
+The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
+engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
+machine code. The serial production archive job admits 19 GiB. This job
+qualifies the unstripped Debug archives. The release packager builds the
+server and embedded downloads with `-Doptimize=fast -Dstrip=true`.
+
+On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
+10.76 GiB and passed the same C consumer check. In the stripped functional
+CI configuration, compiler RSS peaked at 11.01 GiB for the physical engine,
+10.80 GiB for the adapter and 12.28 GiB for the API. That build reserves
+13 GiB for the adapter and uses an 18 GiB CI compiler budget.
 
 Local equivalents, run from the repository/worktree root:
 
@@ -224,11 +257,8 @@ The work has two related objectives:
   independently testable commands or modes even when some are co-generated.
 - The public C API is the `capi` build target and `libantfly` shared library.
   It must not retain unrelated server or runtime roots.
-- LSM is the production backend. The public Zig package, embedded library,
-  WASM bundle, and linked runtime disable LMDB. The standalone Zig LMDB port
-  and vendored C oracle remain available to explicit test/benchmark fixtures.
 - Runtime boundaries are coarse. They never cross per record, posting, edge,
-  LMDB operation, or vector candidate.
+  or vector candidate.
 - Allocation ownership, cancellation, deadlines, operation state, callbacks,
   and error translation are explicit at every compiled boundary.
 - Declared failures retain stable semantic identities across every nested
@@ -302,7 +332,7 @@ python3 zig/tools/check_query_owner_cache.py --report .benchmark-results/compile
 |---|---|---|
 | Physical storage | Table/shard lifetime, DB/LSM/index loops, local plans, batches, transactions, snapshots, restore, maintenance, Lite and public CAPI exports | HTTP, auth, cluster routing, remote topology, model execution |
 | Server storage adapter | Server/Raft adaptation over the physical owner, live DB ownership and admission | Complete local-query code generation |
-| Local query owner | Complete search/graph/text/algebraic/preflight operations, parsing, read-generation leases, aggregations and response ownership | DB lifetime, per-record cross-owner callbacks, a second index implementation |
+| Local query dispatcher | Checked whole-operation dispatch through the opaque query ABI | Physical query implementations, storage layouts, DB lifetime or per-record cross-owner callbacks |
 | Distributed/standalone | Table routing, topology, leadership, fanout, merge, distributed transactions, HA control, standalone startup/shutdown | Physical DB, index-manager, LSM, enrichment implementation or a second inference implementation |
 | API kernel | HTTP, auth, public validation, request translation and protocol handlers | Provisioned DB ownership, physical query execution or Raft apply |
 | Serverless | Published-artifact orchestration and serverless requests | Provisioned storage ownership, physical index execution or cluster Raft apply |
@@ -360,6 +390,19 @@ Explicit side effects force test execution on every invocation; inventories
 remain cacheable and server-protocol runners retain Zig's execution policy.
 Existing memory reservations still bound concurrent tests. A two-process
 barrier regression verifies overlap, repeated execution, and retained output.
+Functional E2E CI builds the API and storage with `-Doptimize=debug -Dstrip=true`.
+Debug assertions remain enabled. For file and line information in a local panic,
+run `ANTFLY_CI_ZIG_STRIP=false ANTFLY_CI_BUILD_CAPI=true scripts/ci/zig-build-e2e-binaries.sh`
+on the same revision and target. The production archive ownership audit uses `-Dstrip=false` to read
+private codec, PDF, and lake implementation names from every archive.
+
+The Lite model gate strips both reader libraries and the resolver tests. Run
+`python3 scripts/ci/prepare_lite_previous_reader.py` without `--strip` for
+a local build of the pinned reader with debug information. The compile-only
+storage and graph benchmarks and the full integration, scale, recall, and
+chaos gates also use `-Dstrip=true` in CI. Use `-Dstrip=false` with the
+same build targets to reproduce failures with source locations.
+
 CI requests `--summary all` for unit and E2E builds to report each compilation
 and run step's duration and available peak-memory measurements.
 
@@ -370,6 +413,22 @@ admission policy separately from runtime construction. Its lightweight tests
 check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
+
+Release reservations use measurements from the pinned Nix compiler, including
+the Darwin archive cross-compiled on Linux with SDK 26.1. The same build uses
+the same reservations regardless of where Zig is installed. For a local build
+with different memory needs, pass `-Dmemory-overrides=inference=36GiB,antfly-storage-engine=24GiB`.
+The names come from `--summary all`, with `inference` as shorthand for
+`antfly-inference-core`. The archive script accepts the same list through
+`--memory-overrides`. Each name must identify one compiler. If a name is
+ambiguous, configuration lists the matching steps, groups identical descriptions
+with a count, and exits.
+`--maxrss` sets the aggregate compiler budget.
+
+On native ARM64 GNU/Linux, a stripped fast product build reserves 16 GiB for
+inference when the inference modules also use fast optimization and
+ThreadSanitizer is off. Other inference modes or ThreadSanitizer use the
+36 GiB fallback for that product build.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
@@ -385,46 +444,28 @@ warm builds, then verifies these source changes:
 
 | Changed source | Required rebuild | Required reuse |
 |---|---|---|
-| Read coordination | Distributed and local-query archives, affected consumer objects/links | Storage adapter and unrelated runtime/test objects |
+| Read coordination | `antfly-storage-kernel` and distributed archives, affected consumer objects/links | Opaque local-query dispatcher and unrelated runtime/test objects |
 | Write coordination | Distributed runtime and affected consumer objects/links | Other runtime archives and unrelated test objects |
-| Query-provider implementation | Local-query archive and final links | Storage adapter and consumer objects |
+| Opaque query dispatcher | Local-query archive and final links | Storage adapter, physical storage and consumer objects |
 | Storage-adapter implementation | Storage adapter and final links | Local-query archive and consumer objects |
-| Physical DB/local query | Storage and local-query archives and final test links | Unrelated runtime archives and consumer/owner test objects |
+| Physical DB/query implementation | `antfly-storage-kernel` archive and final test links | Opaque local-query dispatcher, unrelated runtime archives and consumer/owner test objects |
 | Owner or consumer test root | Its test object and final link | Every runtime archive and unrelated test objects |
-| Storage ABI contract | Storage, distributed runtime, owner tests | CLI, inference, enrichment |
+| Storage ABI contract | Storage, distributed runtime, owner tests | Opaque local-query dispatcher, CLI, inference, enrichment |
 
 This expensive check runs with `zig-full / build-cache`. The lightweight
 configuration fixtures remain useful for option and generator dependencies.
 
-The native Linux audit has a separate scheduling envelope from production
-builds. [Run 40380791678](https://github.com/antflydb/antfly/actions/runs/40380791678)
-completed its cold build in 1,364.871 seconds (1,637.813 CPU seconds), with a
-7,656,402,944-byte peak summed process RSS. The preceding run timed out at
-1,800 seconds with a similar 7.47 GB peak. Both used the immutable Nix
-`3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0` compiler, linked to glibc.
+The cold build exports the largest memory reservation in the actual audit
+graph. The audit clones both warmed caches into a new workspace and verifies
+cache hits there before it mutates any source, including in single-worker CI.
+The audit explicitly selects a baseline CPU and stripped Debug CPU inference.
+The x86_64 GNU target adds CX16. All compilers use the production reservations.
 
-For that exact compiler on native x86_64 Linux, the audit tool explicitly
-selects baseline GNU Debug, stripped symbols, CPU inference, and Debug inference
-dependencies. Its overlay caps larger reservations at **9 GiB per compile**,
-retains smaller authored claims, and keeps the **20 GiB** aggregate admission
-budget and **two-job** limit. The cap is over 25% above the largest sampled
-whole-build process RSS. Two large claims leave **2 GiB** for ready auxiliary
-work, whose reservation can precede its actual execution. They also fit the
-host-aware fallback budget (80% of a 24 GiB pod).
-
-[Run 40395513767](https://github.com/antflydb/antfly/actions/runs/40395513767)
-qualified the compiler/profile selection and diagnostics but timed out at
-1,800 seconds. Its previous 10 GiB caps still spent most samples on one
-compiler; the final API archive completed just before the timeout, and the
-source-owner fixture had only started. Peak summed process RSS was
-7,477,886,976 bytes; sampled anonymous memory peaked at 6,827,483,136 bytes,
-file cache at 8,177,479,680 bytes, and total cgroup memory at 14.01 GiB.
-This was active compilation, not an OOM. The tighter 9 GiB envelope retains
-measured headroom while reserving space for auxiliary work; its paired timing
-and memory qualification is pending CI. It affects only the audit's transitive
-compilation graph, not production reservations. Other compiler derivations
-retain existing claims until measured. No runner capacity or timeout was
-increased.
+By default one workspace uses both compiler slots. With `--case-workers 2`
+the audit divides both the compiler slots and the total memory budget between
+two independent Zig schedulers. If either share cannot admit the production
+graph, it runs the mutations in one relocated workspace using the full budget.
+The former 9 GiB per-step override was measured before Lite required CX16.
 
 Audit reports retain periodic active-process CPU time, state, RSS, artifact
 name and source root (including Zig response files). A timeout captures this
@@ -770,7 +811,7 @@ compiled runtime island.
 - One ABI call performs one complete local operation: group query, batch,
   transaction phase, restore publication, maintenance quantum, inference batch,
   or bounded extraction operation.
-- No ABI crosses per document, posting, edge, backend call, LMDB operation,
+- No ABI crosses per document, posting, edge, backend call,
   token, or vector candidate.
 - Logical/public validation remains with control. Local physical planning and
   execution stay together in the owning provider.
@@ -932,7 +973,7 @@ Repeat this loop until the exit criteria are satisfied:
    operation moves inside.
 3. Implement it within the split runtime graph while preserving the product
    and ABI constraints above.
-4. Validate behavior in production-LSM and LMDB compatibility configurations.
+4. Validate behavior with the production storage configuration.
 5. Run graph gates, cross-archive ABI tests, symbol/artifact audits, and a
    genuinely cold local ARM64 comparison.
 6. Send only a locally credible candidate to the unchanged normal runner.
@@ -1001,7 +1042,6 @@ Run validation in proportion to the moved code. A production-boundary change
 normally needs:
 
 - linked native Debug with production LSM-only sources;
-- linked native Debug with LMDB compatibility enabled;
 - affected data, metadata, serverless, standalone, Lite, API, inference, and
   CAPI tests;
 - cross-archive provider/consumer ownership and failure-identity tests;
@@ -1010,7 +1050,7 @@ normally needs:
 - backup/restore integrity, rollback, and idempotency tests;
 - maintenance and structural reconciliation tests;
 - graph-analyzer tests and source-selection gates;
-- symbol audits for LMDB and private CAPI exports;
+- symbol audits for private CAPI exports;
 - a cold local ARM64 Linux musl `ReleaseFast` comparison; and
 - a cold normal-runner build for any candidate considered for acceptance.
 
@@ -1032,8 +1072,7 @@ zig build antfly capi \
   -Dstrip=true \
   -Dcpu=baseline \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 ```
 
 The production packaging script at
@@ -1054,8 +1093,7 @@ zig build antfly capi \
   -Dstrip=true \
   -Dcpu=baseline \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 ```
 
 Use `.zig-cache/cold/baseline-local` and `.zig-cache/cold/baseline-global` in
@@ -1068,19 +1106,13 @@ Remove the cold directories afterward (`rm -rf .zig-cache/cold`).
 zig build antfly capi \
   -Doptimize=debug \
   -Dmetal=false \
-  -Dsystem-blas=false \
-  -Dproduction-lsm-only=true
+  -Dsystem-blas=false
 
 zig build capi-test capi-smoke antfly-standalone-runtime-test \
   -Doptimize=debug \
   -Dmetal=false \
   -Dsystem-blas=false
 
-zig build \
-  -Doptimize=debug \
-  -Dproduction-lsm-only=false
-
-zig build lmdb-test antfly-storage-lmdb-test
 ```
 
 ### Graph gates
@@ -1143,7 +1175,6 @@ zig build antfly capi \
   -Dcpu=baseline \
   -Dmetal=false \
   -Dsystem-blas=false \
-  -Dproduction-lsm-only=true \
   --time-report \
   --webui=127.0.0.1:19125
 ```
@@ -1853,15 +1884,27 @@ individual compile reservations.
 Native Apple Silicon CPU Debug qualification on 2026-10-16 (Zig 0.17.0,
 macOS SDK 26.3.1) measured public-api-parity at 18,029,035,520 bytes,
 exceeding its 15 GiB authored reservation. Its native Darwin Debug floor
-is now 22 GiB, retaining more than 25% headroom. The floor never lowers an
-authored claim and does not apply to cross-host builds, release modes or
-other test objects. A 30 GiB local compiler budget can still overlap it
-with smaller work, but cannot admit another 15 GiB API compile alongside it.
+was raised to 22 GiB, retaining more than 25% headroom. Qualification on
+2026-11-02 with SDK 26.5 measured 23,968,071,680 bytes for the expanded
+public API graph, raising that floor to 28 GiB with at least 25% headroom.
+The floor never lowers an authored claim and does not apply to cross-host
+builds, release modes or other test objects. A 30 GiB local compiler budget can
+still overlap it with 2 GiB work, but cannot admit another 15 GiB API compile
+alongside it.
 The same qualification measured the API document identity/restore root at
 14,373,978,112 bytes against its former 12 GiB claim. Its native Darwin Debug
 floor is 18 GiB with the same profile guards and headroom. The object now has
 the explicit name `api-docid-tests` for attribution and can be qualified via
 `zig build antfly-api-docid-test` without rebuilding unrelated unit roots.
+A subsequent full native Apple Silicon Debug unit gate on 2026-11-10 with
+Zig 0.17.0 / SDK 27.0 reached 19,627,360,256 bytes and exceeded that claim.
+A separate cold compile completed in 208 seconds at `0e93ceb9b6`, with
+20,845,002,752 bytes of child RSS high-water and a sampled lifetime physical
+high-water of 20,843,347,968 bytes. The native Darwin Debug floor is now
+21,888 MiB: the larger complete peak plus 10%, rounded up to 128 MiB. This
+still permits a 7 GiB sibling within the default 28.8 GiB compiler budget on
+a 36 GiB host. Linux, optimized and cross-compiled profiles retain their
+existing reservations.
 The API auth and derived-coverage roots measured 13,895,155,712 and
 14,097,039,360 bytes. Both receive a 17 GiB native Darwin Debug floor under
 the same guards; they retain their existing focused targets and now use
@@ -1970,7 +2013,7 @@ successful compile steps successful. The declarations still govern aggregate
 admission, so an understated claim can permit excessive overlap.
 
 Qualification used Zig 0.17.0, SDK 27.0 on macOS 27.0.1, baseline aarch64,
-unstripped Debug tests, the default Zig LMDB fixture selection, CPU inference
+unstripped Debug tests, CPU inference
 with Accelerate, and model execution dependencies in ReleaseFast. Production/test source was
 `a975e59463`; the previously anonymous root artifact now has the stable
 `root-unit-tests` label. Each isolated trial started with empty compiler
@@ -2015,7 +2058,7 @@ larger aggregate budget were added.
 
 Physical partitions previously inherited their consumers' reservations.
 They now use independent claims only after the build verifies the native
-Zig 0.17.0 / SDK 27.0 baseline CPU profile, default threaded Zig LMDB,
+Zig 0.17.0 / SDK 27.0 baseline CPU profile,
 Accelerate, ReleaseFast inference dependencies, and the absence of stripping, thread sanitization,
 TLA tracing, Metal, CUDA and PJRT inference. Other partition configurations
 retain their inherited fallback. Consumer floors preserve larger authored claims; Linux,
@@ -2294,3 +2337,59 @@ headroom. With a 32 GiB aggregate budget, distributed work can overlap the
 API, while the storage archive must wait. Other owners, build modes,
 backends, custom CPU targets and sanitizer profiles retain their claims.
 The build policy regression checks the measured margin and overlap limits.
+
+### Public API contract and integration compiler owners (2026-11-14)
+
+The public API unit gate compiles transport/SQL contracts and its six native
+cluster integration fixtures as separate objects. Both remain part of the
+aggregate unit gate. The previous combined object reached 22,614,532,096 bytes
+against a 20 GiB claim in run 43565377975. Splitting separates fixture
+ownership, but does not by itself qualify the unstripped unit memory budget.
+
+`zig build public-api-parity-test` runs both owners. Runtime filters are checked
+against their combined inventory, including rejection of unmatched filters.
+The aggregate unit and integration gates use that same audited owner group,
+so a filter selecting only one shard does not fail in its empty sibling.
+An explicit `-Dtest-filter` retains the single-owner focused compile path so
+the selected test is not compiled and executed in both owners. The dedicated
+`inference-evaluation-graph-test` also follows the moved integration fixture.
+
+`zig build public-api-parity-compile` compiles both default owners without
+running their fixtures. The opt-in compile-cost workflow supports this target
+and uses the same pinned glibc-linked Nix Zig as production Linux CI. Select
+Debug with `strip: true` when qualifying CI unit reservations. Use
+`strip: false` to measure local Debug builds with symbols; those peaks have
+separate reservations and must not qualify the stripped CI profile. The workflow keeps
+its disposable output on the ARC cache volume and removes it after retaining
+the measurements. Focused CAPI and storage-owner-source profiles additionally
+accept a literal `test_filter` and retain per-test timing output.
+
+The paired native Linux measurements show why symbol configuration must be
+part of admission qualification:
+
+| Profile run | Symbols | Contract object peak | Integration object peak |
+| --- | --- | ---: | ---: |
+| 43621672224 | stripped Debug | 11,473,981,440 B | 11,961,499,648 B |
+| 43624778060 | unstripped Debug | 21,511,946,240 B | 21,357,522,944 B |
+| 43634863201 | stripped Debug, refreshed after main merge | 11,489,120,256 B | 11,489,062,912 B |
+
+Both use baseline x86_64 GNU/Linux and pinned glibc-linked Nix Zig 0.17.0.
+The stripped result cannot qualify an unstripped reservation. CI now explicitly
+uses `-Doptimize=debug -Dstrip=true`: safety checks, error-return tracing and test
+selection remain enabled, while DWARF is omitted. CI stack dumps consequently
+have less symbol detail; reproduce a failure locally with `-Dstrip=false` for
+source-level debugging. Local build defaults remain unstripped.
+
+The matched stripped contract/integration reservations are 12/13 GiB, each
+covering its measured peak plus 10%, rounded up. Both allow a 7 GiB owner to
+overlap within the existing 20 GiB budget. Unstripped native Linux Debug instead
+reserves 23/22 GiB from its own measurements; it needs an aggregate budget that
+can admit those objects. Other host/optimization profiles keep their prior
+fallbacks. No runner resources or CI aggregate budget were increased.
+
+The large resolver curation fixture keeps 17 profiles, 17,000 aliases and both
+at-most-eight edge-visit assertions, including reopen. Transactional warm
+projection setup avoids draining unrelated empty producers; the separate
+small legacy-adoption fixture retains the complete maintenance lifecycle.
+Matched local CPU Debug runs (`-Dmetal=false -Dstrip=true`) measured 94.6 s
+before this fixture isolation and 12.6 s afterward, excluding compilation.

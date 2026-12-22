@@ -35,6 +35,31 @@ pub fn namespaceFromBytes(value: Namespace) @import("doc_identity_namespace.zig"
     return .{ .table_id = std.mem.readInt(u64, value[0..8], .big), .shard_id = std.mem.readInt(u64, value[8..16], .big), .range_id = std.mem.readInt(u64, value[16..24], .big) };
 }
 pub const Family = enum { base_vector, derived_vector, document_artifact, resolution, graph };
+/// A scoped dense result owns one parent and one embedding consumer. Live
+/// outputs use either the scalar or window layout. Tombstones can retire either.
+pub fn isRevisionBoundChunkVectorSet(scope: []const u8, artifact: []const u8, effects: anytype) bool {
+    if (!keys.isChunkArtifactRecordKey(scope) or keys.mediaWindowIndex(scope) != null) return false;
+    var scalar_live = false;
+    var window_live = false;
+    for (effects) |effect| {
+        if (effect.family != .derived_vector or effect.source_index != 0 or
+            !std.mem.startsWith(u8, effect.key, scope) or effect.key.len <= scope.len or
+            !keys.matchesDerivedEmbeddingArtifactName(effect.key, artifact)) return false;
+        const live = if (comptime @hasField(@TypeOf(effect), "value")) effect.value != null else effect.value_digest != null;
+        switch (effect.key[scope.len]) {
+            keys.derived_embedding_kind => scalar_live = scalar_live or live,
+            keys.media_window_kind => window_live = window_live or live,
+            else => return false,
+        }
+    }
+    return !(scalar_live and window_live);
+}
+
+pub fn executionIdentityEffectProtocol(scope: []const u8, effects: usize) u16 {
+    if (effects > 1) return @import("artifact_inventory.zig").scalar_window_retirement_protocol;
+    return if (scope.len == 0) 17 else 18;
+}
+
 pub const authority_key = "\x00\x00__artifact_publication__:authority";
 pub const Authority = struct { namespace: Namespace, epoch: u64, catalog_digest: Digest };
 
@@ -44,6 +69,13 @@ pub fn authority(txn: anytype) !?Authority {
         else => return err,
     };
     return try decodeAuthority(raw);
+}
+
+pub fn requireCommandAuthority(txn: anytype, command: Command) !Authority {
+    const current = (try authority(txn)) orelse return error.ArtifactCatalogDrift;
+    if (current.epoch != command.authority_epoch or !std.mem.eql(u8, &current.namespace, &command.namespace) or
+        !std.mem.eql(u8, &current.catalog_digest, &command.catalog_digest)) return error.ArtifactCatalogDrift;
+    return current;
 }
 
 pub fn decodeAuthority(raw: []const u8) !Authority {
@@ -376,9 +408,20 @@ pub const Command = struct {
     /// codecs and catalog consumer authorization are checked by the owner too.
     pub fn validate(self: Command, alloc: std.mem.Allocator) !void {
         if (self.execution_identity != null) {
-            if (self.mode != .publish or self.producer_kind != .index or
+            // Index vectors bind the deployed model revision; enrichment
+            // assets built from context sources bind the rendered context.
+            const family: @FieldType(Mutation, "family") = switch (self.producer_kind) {
+                .index => if (self.producer_scope_key.len == 0) .base_vector else .derived_vector,
+                .enrichment => .document_artifact,
+                else => return error.InvalidBatchRequest,
+            };
+            if (self.mode != .publish) return error.InvalidBatchRequest;
+            if (self.mutations.len > 1) {
+                if (self.producer_kind != .index or self.mutation_preconditions.len != self.mutations.len or
+                    !isRevisionBoundChunkVectorSet(self.producer_scope_key, self.producer_artifact_name, self.mutations)) return error.InvalidBatchRequest;
+            } else if ((self.producer_kind == .enrichment and self.producer_scope_key.len != 0) or
                 (self.producer_scope_key.len == 0 and self.sources.len != 1) or self.mutation_preconditions.len != 1 or self.mutations.len != 1 or
-                self.mutations[0].family != (if (self.producer_scope_key.len == 0) @as(@FieldType(Mutation, "family"), .base_vector) else @as(@FieldType(Mutation, "family"), .derived_vector)) or !std.mem.eql(u8, self.mutations[0].key, self.mutation_preconditions[0].key)) return error.InvalidBatchRequest;
+                self.mutations[0].family != family or !std.mem.eql(u8, self.mutations[0].key, self.mutation_preconditions[0].key)) return error.InvalidBatchRequest;
         }
         if (self.authority_epoch == 0 or std.mem.allEqual(u8, &self.namespace, 0) or
             std.mem.allEqual(u8, &self.catalog_digest, 0)) return error.InvalidBatchRequest;
@@ -512,8 +555,147 @@ pub const Command = struct {
     }
 };
 
+pub const history_limit: u64 = 4096;
+const history_head_key = "\x00\x00__artifact_publication__:history-head";
+const history_prefix = "\x00\x00__artifact_publication__:history:";
+pub const HistoryEvent = struct {
+    sequence: u64,
+    namespace: Namespace,
+    authority_epoch: u64,
+    producer_generation: u64,
+    source_count: u32,
+    catalog_digest: Digest,
+    publication_digest: Digest,
+    source_digest: Digest,
+};
+
+pub const HistoryRead = struct {
+    namespace: Namespace,
+    root_generation: u64,
+    after: ?u64 = null,
+
+    pub fn validateObservation(self: HistoryRead, value: HistoryObservation, minimum_applied_index: ?u64) !void {
+        if (self.root_generation != value.root_generation or !std.mem.eql(u8, &self.namespace, &value.namespace))
+            return error.HistoryResynchronizationRequired;
+        if (minimum_applied_index) |minimum| {
+            if (minimum == 0 or (value.applied_index orelse 0) < minimum) return error.StorageReadTemporarilyUnavailable;
+        } else if (value.applied_index != null) return error.HistoryCorrupt;
+        const after = self.after orelse {
+            if (value.event != null) return error.HistoryCorrupt;
+            return;
+        };
+        if (after > value.latest or after < value.latest -| history_limit) return error.ChangefeedResynchronizationRequired;
+        if (after == value.latest) {
+            if (value.event != null) return error.HistoryCorrupt;
+            return;
+        }
+        const event = value.event orelse return error.HistoryCorrupt;
+        if (event.sequence != after + 1 or !std.mem.eql(u8, &event.namespace, &self.namespace) or
+            event.authority_epoch == 0 or event.producer_generation == 0 or event.source_count == 0 or event.source_count > max_source_documents or
+            std.mem.allEqual(u8, &event.catalog_digest, 0) or std.mem.allEqual(u8, &event.publication_digest, 0) or std.mem.allEqual(u8, &event.source_digest, 0))
+            return error.HistoryCorrupt;
+    }
+};
+pub const OrderedHistoryRead = struct { request: HistoryRead, minimum_applied_index: u64 };
+pub const max_history_read_bytes = 4096;
+pub const HistoryObservation = struct {
+    namespace: Namespace,
+    root_generation: u64,
+    latest: u64,
+    applied_index: ?u64,
+    event: ?HistoryEvent,
+};
+
+fn historyKey(sequence: u64) [history_prefix.len + 8]u8 {
+    var key: [history_prefix.len + 8]u8 = undefined;
+    @memcpy(key[0..history_prefix.len], history_prefix);
+    std.mem.writeInt(u64, key[history_prefix.len..], sequence, .big);
+    return key;
+}
+
+pub fn historyHead(txn: anytype) !u64 {
+    const bytes_ = txn.get(history_head_key) catch |err| switch (err) {
+        error.NotFound => return 0,
+        else => return err,
+    };
+    if (bytes_.len != 8) return error.ArtifactCatalogCorrupt;
+    return std.mem.readInt(u64, bytes_[0..8], .big);
+}
+
+pub fn historyAfter(a: std.mem.Allocator, txn: anytype, after: u64) !?HistoryEvent {
+    const latest = try historyHead(txn);
+    if (after > latest or after < latest -| history_limit) return error.ChangefeedResynchronizationRequired;
+    if (after == latest) return null;
+    const key = historyKey(after + 1);
+    const encoded = txn.get(&key) catch |err| switch (err) {
+        error.NotFound => return error.ArtifactCatalogCorrupt,
+        else => return err,
+    };
+    const event = std.json.parseFromSliceLeaky(HistoryEvent, a, encoded, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.ArtifactCatalogCorrupt,
+    };
+    if (event.sequence != after + 1 or event.authority_epoch == 0 or event.producer_generation == 0 or event.source_count == 0)
+        return error.ArtifactCatalogCorrupt;
+    return event;
+}
+
+/// Append only after all stable-source, catalog and final-output checks have
+/// succeeded. The same write transaction makes output and history visible.
+pub fn stageHistory(a: std.mem.Allocator, txn: anytype, command: Command) !void {
+    if (command.mode != .publish) return error.InvalidBatchRequest;
+    const sequence = try std.math.add(u64, try historyHead(txn), 1);
+    var scope = std.crypto.hash.Blake3.init(.{});
+    scope.update("antfly:artifact-history-sources:v1");
+    const output = try command.outputSources();
+    var docs = output.iterator(.{});
+    while (docs.next()) |index| {
+        const source = command.sources[index];
+        bytes(&scope, source.document_key);
+        scope.update(&source.content_digest);
+        var stamp: [8]u8 = undefined;
+        std.mem.writeInt(u64, &stamp, source.timestamp, .big);
+        scope.update(&stamp);
+    }
+    var source_digest: Digest = undefined;
+    scope.final(&source_digest);
+    const event: HistoryEvent = .{
+        .sequence = sequence,
+        .namespace = command.namespace,
+        .authority_epoch = command.authority_epoch,
+        .producer_generation = command.producer_generation,
+        .source_count = @intCast(output.count()),
+        .catalog_digest = command.catalog_digest,
+        .publication_digest = command.publication_digest,
+        .source_digest = source_digest,
+    };
+    const body = try std.json.Stringify.valueAlloc(a, event, .{});
+    defer a.free(body);
+    try txn.put(&historyKey(sequence), body);
+    if (sequence > history_limit) try txn.delete(&historyKey(sequence - history_limit));
+    var head: [8]u8 = undefined;
+    std.mem.writeInt(u64, &head, sequence, .big);
+    try txn.put(history_head_key, &head);
+}
+
 pub const Receipt = struct { publication_digest: Digest, sequence: u64 };
-pub const Rejection = enum(u8) { stale_source = 1, stale_catalog = 2, sealed_source = 3, invalid_output = 4, baseline_pending = 5 };
+pub const Rejection = enum(u8) {
+    stale_source = 1,
+    stale_catalog = 2,
+    sealed_source = 3,
+    invalid_output = 4,
+    baseline_pending = 5,
+    graph_cycle = 6,
+    graph_constraint_capacity = 7,
+    graph_constraint_pending = 8,
+
+    pub fn preservesUpload(self: Rejection) bool {
+        return switch (self) {
+            .baseline_pending, .graph_constraint_capacity, .graph_constraint_pending => true,
+            else => false,
+        };
+    }
+};
 pub const Rejected = struct { publication_digest: Digest, applied_index: u64, reason: Rejection };
 const receipt_prefix = "\x00\x00__artifact_publication__:receipt:";
 const receipt_bytes = 4 + 32 + 32 + 8 + 8 + Position.encoded_len + 32 + 32;
@@ -608,6 +790,25 @@ pub fn artifactRevisionKey(namespace: Namespace, artifact_key: []const u8) [arti
     return result;
 }
 
+const producer_scope_prefix = "\x00\x00__artifact_publication__:producer-scope-revision:v1:";
+pub const ProducerScopeRevisionKey = [producer_scope_prefix.len + 32]u8;
+pub fn producerScopeRevisionKey(namespace: Namespace, document: []const u8, stream: []const u8) ProducerScopeRevisionKey {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(&namespace);
+    bytes(&hash, document);
+    bytes(&hash, stream);
+    var key: ProducerScopeRevisionKey = undefined;
+    @memcpy(key[0..producer_scope_prefix.len], producer_scope_prefix);
+    hash.final(key[producer_scope_prefix.len..][0..32]);
+    return key;
+}
+pub fn producerScopeRevision(txn: anytype, namespace: Namespace, document: []const u8, stream: []const u8) !?Position {
+    const raw = txn.get(&producerScopeRevisionKey(namespace, document, stream)) catch |err| if (err == error.NotFound) return null else return err;
+    const position = try Position.decode(raw);
+    try position.requireNamespace(namespaceFromBytes(namespace));
+    return position;
+}
+
 pub fn artifactRevision(txn: anytype, namespace: Namespace, artifact_key: []const u8) !?Position {
     const raw = txn.get(&artifactRevisionKey(namespace, artifact_key)) catch |err| switch (err) {
         error.NotFound => return null,
@@ -647,6 +848,10 @@ pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifa
 }
 
 pub fn guardedArtifactKey(key_bytes: []const u8) bool {
+    return guardedOutputKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
+}
+
+pub fn guardedOutputKey(key_bytes: []const u8) bool {
     if (@import("artifact_vector_set.zig").isKey(key_bytes)) return true;
     if (@import("group_source_identity.zig").isUnitContextEpochKey(key_bytes)) return true;
     // Head bytes are valid read-set witnesses, not generic artifact mutations.
@@ -699,7 +904,12 @@ test "ordered artifact inventory generation heads are read guards not generic mu
 }
 
 pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource) !void {
+    return validateArtifactSourcesWithBudget(alloc, txn, namespace, sources, artifact_sources, null);
+}
+
+pub fn validateArtifactSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource, budget: ?*@import("../../graph/dag_validation.zig").Budget) !void {
     for (artifact_sources) |source| {
+        if (budget) |limit| try limit.checkpoint();
         if (source.source_index >= sources.len or !guardedArtifactKey(source.key)) return error.InvalidBatchRequest;
         const document = try @import("artifact_publication_owner.zig").documentAlloc(alloc, source.key);
         defer alloc.free(document);
@@ -711,6 +921,7 @@ pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace
         };
         if (raw) |value| {
             const expected = source.content_digest orelse return error.EnrichmentSourceChanged;
+            if (budget) |limit| try limit.consume(.bytes, value.len);
             var actual: Digest = undefined;
             std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
             if (!std.mem.eql(u8, &expected, &actual)) return error.EnrichmentSourceChanged;
@@ -768,7 +979,10 @@ pub fn inputRevisionKey(namespace: Namespace, document: []const u8) [input_prefi
 }
 
 pub fn inputRevision(txn: anytype, namespace: Namespace, document: []const u8) !?Position {
-    const key = inputRevisionKey(namespace, document);
+    return inputRevisionAt(txn, namespace, inputRevisionKey(namespace, document));
+}
+
+pub fn inputRevisionAt(txn: anytype, namespace: Namespace, key: @TypeOf(inputRevisionKey(@splat(0), ""))) !?Position {
     const raw = txn.get(&key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
@@ -784,7 +998,10 @@ fn positionBytes(position: ?Position) [Position.encoded_len]u8 {
 
 /// One slot per namespace/producer incarnation/document, not one slot per
 /// attempt. Retrying a lost response does not grow an unbounded receipt log.
-pub fn receiptKey(command: Command, source: Source) [receipt_prefix.len + 32]u8 {
+pub const ReceiptKey = [receipt_prefix.len + 32]u8;
+pub const RejectionKey = [receipt_prefix.len + 33]u8;
+
+pub fn receiptKey(command: Command, source: Source) ReceiptKey {
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly-artifact-publication-receipt-v1\x00");
     hash.update(&command.namespace);
@@ -801,17 +1018,30 @@ pub fn receiptKey(command: Command, source: Source) [receipt_prefix.len + 32]u8 
     return result;
 }
 
-fn rejectionKey(command: Command) [receipt_prefix.len + 33]u8 {
-    const source: Source = if (command.sources.len != 0) command.sources[0] else .{
+const RejectionSlot = enum(u8) { retry = 0xff, cycle = 0xfe, output_cycle = 0xfd };
+
+fn responseSource(command: Command) Source {
+    return if (command.sources.len != 0) command.sources[0] else .{
         .document_key = "",
         .content_digest = @splat(0),
         .timestamp = 0,
         .input_position = null,
     };
+}
+
+fn rejectionKeyForSource(command: Command, source: Source, slot: RejectionSlot) [receipt_prefix.len + 33]u8 {
     var key: [receipt_prefix.len + 33]u8 = undefined;
     @memcpy(key[0 .. key.len - 1], &receiptKey(command, source));
-    key[key.len - 1] = 0xff;
+    key[key.len - 1] = @backingInt(slot);
     return key;
+}
+
+pub fn rejectionKey(command: Command) RejectionKey {
+    return rejectionSlotKey(command, .retry);
+}
+
+fn rejectionSlotKey(command: Command, slot: RejectionSlot) [receipt_prefix.len + 33]u8 {
+    return rejectionKeyForSource(command, responseSource(command), slot);
 }
 
 /// A separate bounded response slot must never overwrite accepted provenance
@@ -824,11 +1054,111 @@ pub fn stageRejection(txn: anytype, command: Command, index: u64, reason: Reject
     @memcpy(raw[5..37], &command.publication_digest);
     std.mem.writeInt(u64, raw[37..45], index, .little);
     std.crypto.hash.Blake3.hash(raw[0..45], raw[45..77], .{});
-    try txn.put(&rejectionKey(command), &raw);
+    if (reason != .graph_cycle) return txn.put(&rejectionSlotKey(command, .retry), &raw);
+    _ = try stageCycleSlot(txn, command, responseSource(command), .cycle, index, &raw);
+    if (command.producer_kind != .graph) return;
+    const owners = try command.outputSources();
+    for (command.sources, 0..) |source, source_index| {
+        if (!owners.isSet(source_index)) continue;
+        if (!try stageCycleSlot(txn, command, source, .output_cycle, index, &raw)) continue;
+        // Epochs change on unrelated catalog updates. A held downstream
+        // certificate must still observe a later rejection of this output.
+        _ = try stageCycleSlot(txn, graphOutputScope(command), source, .output_cycle, index, &raw);
+        try @import("artifact_graph_failure.zig").stage(txn, command, source, index);
+    }
+}
+
+fn stageCycleSlot(txn: anytype, command: Command, source: Source, slot: RejectionSlot, index: u64, raw: *const [77]u8) !bool {
+    const key = rejectionKeyForSource(command, source, slot);
+    if (try readRejectionSlot(txn, &key, slot)) |existing| {
+        // Preserve the first terminal response and keep newer source failures.
+        if (std.mem.eql(u8, &existing.publication_digest, &command.publication_digest) or existing.applied_index >= index) return false;
+    }
+    try txn.put(&key, raw);
+    return true;
+}
+
+/// Read the last terminal DAG rejection for the command's response slot.
+pub fn latestGraphCycle(txn: anytype, command: Command) !?Rejected {
+    return readRejectionSlot(txn, &rejectionSlotKey(command, .cycle), .cycle);
+}
+
+pub fn latestGraphCycleForSource(txn: anytype, command: Command, source: Source) !?Rejected {
+    return readRejectionSlot(txn, &rejectionKeyForSource(command, source, .output_cycle), .output_cycle);
+}
+
+fn graphOutputScope(command: Command) Command {
+    var scope = command;
+    // Real publication authorities always have a positive epoch.
+    scope.authority_epoch = 0;
+    return scope;
+}
+
+/// Point fence for a previously accepted graph output in this Raft history.
+pub const GraphOutputFence = struct {
+    rejection_key: RejectionKey,
+    scope_key: RejectionKey,
+    accepted_index: u64,
+
+    pub fn init(command: Command, source: Source, position: Position) ?GraphOutputFence {
+        if (command.producer_kind != .graph or position != .raft) return null;
+        return .{
+            .rejection_key = rejectionKeyForSource(command, source, .output_cycle),
+            .scope_key = rejectionKeyForSource(graphOutputScope(command), source, .output_cycle),
+            .accepted_index = position.raft.index,
+        };
+    }
+
+    pub fn requireCurrent(self: GraphOutputFence, txn: anytype) !void {
+        // Older stored failures have only the epoch-bound slot.
+        for ([_]*const RejectionKey{ &self.scope_key, &self.rejection_key }) |key| {
+            const rejection = (try readRejectionSlot(txn, key, .output_cycle)) orelse continue;
+            if (rejection.applied_index >= self.accepted_index) return error.EnrichmentSourceChanged;
+        }
+    }
+};
+
+fn matchingGraphCycle(txn: anytype, command: Command) !?Rejected {
+    if (try latestGraphCycle(txn, command)) |cycle| {
+        if (std.mem.eql(u8, &command.publication_digest, &cycle.publication_digest)) return cycle;
+    }
+    if (command.producer_kind != .graph or command.mode != .publish) return null;
+    const owners = try command.outputSources();
+    for (command.sources, 0..) |source, source_index| {
+        if (!owners.isSet(source_index)) continue;
+        if (try latestGraphCycleForSource(txn, command, source)) |cycle| {
+            if (std.mem.eql(u8, &command.publication_digest, &cycle.publication_digest)) return cycle;
+        }
+    }
+    return null;
+}
+
+pub fn requireUnrejectedGraphCandidate(txn: anytype, command: Command) !void {
+    if (command.producer_kind == .graph and try matchingGraphCycle(txn, command) != null) return error.GraphCycle;
 }
 
 pub fn rejected(txn: anytype, command: Command) !?Rejected {
-    const raw = txn.get(&rejectionKey(command)) catch |err| switch (err) {
+    if (try matchingGraphCycle(txn, command)) |cycle| return cycle;
+    return matchingRetryRejection(txn, command);
+}
+
+fn matchingRetryRejection(txn: anytype, command: Command) !?Rejected {
+    const response = (try readRejectionSlot(txn, &rejectionSlotKey(command, .retry), .retry)) orelse return null;
+    return if (std.mem.eql(u8, &command.publication_digest, &response.publication_digest)) response else null;
+}
+
+pub fn rejectedAt(txn: anytype, key: RejectionKey, publication_digest: Digest) !?Rejected {
+    var cycle_key = key;
+    cycle_key[cycle_key.len - 1] = @backingInt(RejectionSlot.cycle);
+    if (try readRejectionSlot(txn, &cycle_key, .cycle)) |cycle| {
+        if (std.mem.eql(u8, &cycle.publication_digest, &publication_digest)) return cycle;
+    }
+    const response = (try readRejectionSlot(txn, &key, .retry)) orelse return null;
+    return if (std.mem.eql(u8, &response.publication_digest, &publication_digest)) response else null;
+}
+
+fn readRejectionSlot(txn: anytype, key: []const u8, slot: RejectionSlot) !?Rejected {
+    const raw = txn.get(key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
     };
@@ -839,7 +1169,7 @@ pub fn rejected(txn: anytype, command: Command) !?Rejected {
     const reason = std.enums.fromInt(Rejection, raw[4]) orelse return error.ArtifactCatalogCorrupt;
     const index = std.mem.readInt(u64, raw[37..45], .little);
     if (index == 0) return error.ArtifactCatalogCorrupt;
-    if (!std.mem.eql(u8, &command.publication_digest, raw[5..37])) return null;
+    if ((reason == .graph_cycle) != (slot != .retry)) return error.ArtifactCatalogCorrupt;
     return .{ .publication_digest = raw[5..37].*, .applied_index = index, .reason = reason };
 }
 
@@ -861,10 +1191,40 @@ pub const ReceiptSet = struct {
     pub fn read(self: ReceiptSet, txn: anytype, source: Source) !?Receipt {
         return readReceiptWithDigest(txn, self.command, source, self.input_digest);
     }
+
+    /// Compare every output owner's accepted receipt at one storage cut.
+    /// Other inputs can be read dependencies without owning an output.
+    pub fn alreadyPublished(self: ReceiptSet, txn: anytype) !bool {
+        const owners = try self.command.outputSources();
+        var complete = true;
+        for (self.command.sources, 0..) |source, index| {
+            if (!owners.isSet(index)) continue;
+            const receipt = (try self.read(txn, source)) orelse {
+                complete = false;
+                continue;
+            };
+            if (!std.mem.eql(u8, &receipt.publication_digest, &self.command.publication_digest))
+                return error.EnrichmentSourceChanged;
+        }
+        return complete;
+    }
 };
 
 fn readReceiptWithDigest(txn: anytype, command: Command, source: Source, input_digest: Digest) !?Receipt {
-    const key = receiptKey(command, source);
+    const raw = (try verifiedReceiptBytes(txn, receiptKey(command, source))) orelse return null;
+    if (!std.mem.eql(u8, raw[36..68], &source.content_digest) or
+        std.mem.readInt(u64, raw[68..76], .little) != source.timestamp or
+        !std.mem.eql(u8, raw[84 .. 84 + Position.encoded_len], &positionBytes(source.input_position)) or
+        !std.mem.eql(u8, raw[84 + Position.encoded_len ..][0..32], &input_digest)) return null;
+    return try receiptFromVerifiedBytes(raw);
+}
+
+pub fn receiptAt(txn: anytype, key: ReceiptKey) !?Receipt {
+    const raw = (try verifiedReceiptBytes(txn, key)) orelse return null;
+    return try receiptFromVerifiedBytes(raw);
+}
+
+fn verifiedReceiptBytes(txn: anytype, key: ReceiptKey) !?[]const u8 {
     const raw = txn.get(&key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
@@ -873,10 +1233,10 @@ fn readReceiptWithDigest(txn: anytype, command: Command, source: Source, input_d
     var digest: Digest = undefined;
     std.crypto.hash.Blake3.hash(raw[0 .. receipt_bytes - 32], &digest, .{});
     if (!std.mem.eql(u8, raw[receipt_bytes - 32 ..], &digest)) return error.ArtifactCatalogCorrupt;
-    if (!std.mem.eql(u8, raw[36..68], &source.content_digest) or
-        std.mem.readInt(u64, raw[68..76], .little) != source.timestamp or
-        !std.mem.eql(u8, raw[84 .. 84 + Position.encoded_len], &positionBytes(source.input_position)) or
-        !std.mem.eql(u8, raw[84 + Position.encoded_len ..][0..32], &input_digest)) return null;
+    return raw;
+}
+
+fn receiptFromVerifiedBytes(raw: []const u8) !Receipt {
     const sequence = std.mem.readInt(u64, raw[76..84], .little);
     if (sequence == 0) return error.ArtifactCatalogCorrupt;
     return .{ .publication_digest = raw[4..36].*, .sequence = sequence };
@@ -893,6 +1253,7 @@ pub fn stageReceipts(txn: anytype, command: Command, sequence: u64) !void {
 /// revalidate inputs and postimages in this same writer transaction.
 pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Digest, owners: std.StaticBitSet(max_source_documents), sequence: u64) !void {
     if (sequence == 0 or command.sources.len > max_source_documents) return error.InvalidBatchRequest;
+    const track_dag = command.producer_kind == .graph and try LocalDagBinding.hasBindings(txn);
     for (command.sources, 0..) |source, source_index| {
         if (!owners.isSet(source_index)) continue;
         const key = receiptKey(command, source);
@@ -906,10 +1267,11 @@ pub fn stageSelectedReceipts(txn: anytype, command: Command, input_digest: Diges
         @memcpy(raw[84 + Position.encoded_len ..][0..32], &input_digest);
         std.crypto.hash.Blake3.hash(raw[0 .. receipt_bytes - 32], raw[receipt_bytes - 32 ..], .{});
         try txn.put(&key, &raw);
+        if (track_dag) try @import("artifact_graph_failure.zig").stageAcceptance(txn, command, source, sequence);
     }
     // A successful retry supersedes its temporary rejection, atomically with
     // acceptance. Do not erase another command's response in the shared slot.
-    if (try rejected(txn, command) != null) try txn.delete(&rejectionKey(command));
+    if (try matchingRetryRejection(txn, command) != null) try txn.delete(&rejectionSlotKey(command, .retry));
 }
 
 pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
@@ -917,12 +1279,13 @@ pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
     try command.validate(alloc);
     const defaults: @TypeOf(request) = .{};
     inline for (@typeInfo(@TypeOf(request)).@"struct".field_names, @typeInfo(@TypeOf(request)).@"struct".field_types) |reflected_name, field_type| {
+        if (comptime std.mem.eql(u8, reflected_name, "document_version_scheme")) continue;
         if (comptime !std.mem.eql(u8, reflected_name, "artifact_publication") and
             !std.mem.eql(u8, reflected_name, "sync_level") and !std.mem.eql(u8, reflected_name, "timestamp"))
         {
             if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
                 if (@field(request, reflected_name).len != 0) return error.InvalidBatchRequest;
-            } else if (!std.meta.eql(@field(request, reflected_name), @field(defaults, reflected_name))) return error.InvalidBatchRequest;
+            } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(reflected_name, @field(request, reflected_name), @field(defaults, reflected_name))) return error.InvalidBatchRequest;
         }
     }
 }
@@ -930,7 +1293,12 @@ pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
 /// Must run inside the same writer transaction as final publication. An empty
 /// artifact source guard is never interpreted as a missing document permission.
 pub fn validateSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source) !void {
+    return validateSourcesWithBudget(alloc, txn, namespace, sources, null);
+}
+
+pub fn validateSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, budget: ?*@import("../../graph/dag_validation.zig").Budget) !void {
     for (sources) |source| {
+        if (budget) |limit| try limit.checkpoint();
         if (!std.meta.eql(try inputRevision(txn, namespace, source.document_key), source.input_position)) return error.EnrichmentSourceChanged;
         const primary_key = try keys.documentKeyAlloc(alloc, source.document_key);
         defer alloc.free(primary_key);
@@ -950,6 +1318,7 @@ pub fn validateSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namesp
         }
         if (primary != null and relational != null) return error.EnrichmentSourceChanged;
         const raw = primary orelse relational orelse return error.EnrichmentSourceChanged;
+        if (budget) |limit| try limit.consume(.bytes, raw.len);
         var digest: Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
         if (!std.mem.eql(u8, &digest, &source.content_digest)) return error.EnrichmentSourceChanged;
@@ -980,6 +1349,10 @@ pub const UploadRecovery = struct {
     recover: *const fn (*anyopaque, UploadRecoveryInvocation) anyerror!bool,
 };
 
+const owner_abi = @import("kernel_owner_abi");
+pub const DispatchReceipt = owner_abi.ArtifactDispatchReceipt;
+pub const WorkToken = owner_abi.ArtifactWorkToken;
+
 pub const Dispatcher = struct {
     const named = @import("../named_callback.zig");
     const native = @import("antfly_runtime_abi").native_abi;
@@ -1006,6 +1379,47 @@ pub const Dispatcher = struct {
     /// Compiled owner callbacks must transport stable semantic statuses.
     /// Zig's process-local error integers cannot cross compilation units.
     enqueue_status: ?*const fn (*anyopaque, *const Namespace, [*]const u8, usize) callconv(.c) @import("kernel_error_identity").Status = null,
+    enqueue_tracked_status: ?*const fn (*anyopaque, *const Namespace, [*]const u8, usize, *DispatchReceipt) callconv(.c) @import("kernel_error_identity").Status = null,
+    applied_fn: ?*const fn (*anyopaque, *DispatchReceipt.Applied) callconv(.c) void = null,
+
+    acquire_work_status: ?*const fn (*anyopaque, *WorkToken) callconv(.c) owner_abi.Status = null,
+    enqueue_owned_status: ?*const fn (*anyopaque, *const Namespace, [*]const u8, usize, *const WorkToken, *DispatchReceipt) callconv(.c) owner_abi.Status = null,
+    work_token: ?WorkToken = null,
+
+    /// Run before provider execution and outside storage/apply locks.
+    pub fn acquireWork(self: Dispatcher) !?WorkToken {
+        const acquire = self.acquire_work_status orelse return null;
+        var token: WorkToken = @splat(0);
+        @import("kernel_error_identity").statusToError(acquire(self.ptr, &token)) catch |err|
+            return submissionError(err);
+        return if (std.mem.allEqual(u8, &token, 0)) null else token;
+    }
+
+    pub fn appliedPosition(self: Dispatcher) DispatchReceipt.Applied {
+        var applied: DispatchReceipt.Applied = .{};
+        if (self.applied_fn) |observe| observe(self.ptr, &applied);
+        return applied;
+    }
+
+    pub fn submitTracked(self: Dispatcher, namespace: Namespace, command: []const u8) !DispatchReceipt {
+        if (self.work_token) |*token| {
+            const enqueue = self.enqueue_owned_status orelse return error.ArtifactPublicationPending;
+            var receipt: DispatchReceipt = .{};
+            errdefer receipt.release();
+            @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, token, &receipt)) catch |err|
+                return submissionError(err);
+            return receipt;
+        }
+        const enqueue = self.enqueue_tracked_status orelse {
+            try self.submit(namespace, command);
+            return .{};
+        };
+        var receipt: DispatchReceipt = .{};
+        errdefer receipt.release();
+        @import("kernel_error_identity").statusToError(enqueue(self.ptr, &namespace, command.ptr, command.len, &receipt)) catch |err|
+            return submissionError(err);
+        return receipt;
+    }
 
     pub fn enqueueCommand(self: Dispatcher, namespace: Namespace, command: []const u8) !void {
         if (self.enqueue_status) |enqueue|
@@ -1027,10 +1441,14 @@ pub const Dispatcher = struct {
     /// that inference failed or that this stream completed. Keep that boundary
     /// shared across asset, vector, graph and resolver callbacks.
     pub fn submit(self: Dispatcher, namespace: Namespace, command: []const u8) !void {
-        self.enqueueCommand(namespace, command) catch |err| switch (err) {
-            error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable, error.NotLeader => return error.ArtifactPublicationPending,
-            error.Canceled => return error.EnrichmentRetryAborted,
-            else => return err,
+        self.enqueueCommand(namespace, command) catch |err| return submissionError(err);
+    }
+
+    fn submissionError(err: anyerror) anyerror {
+        return switch (err) {
+            error.ResourceLimitExceeded, error.ResourceBudgetExceeded, error.ResourceTemporarilyUnavailable, error.NotLeader => error.ArtifactPublicationPending,
+            error.Canceled => error.EnrichmentRetryAborted,
+            else => err,
         };
     }
 };
@@ -1084,19 +1502,316 @@ test "privacy publication callback carries stable backpressure statuses" {
 pub const PreparedEffects = struct {
     arena: std.heap.ArenaAllocator,
     batch: @import("derived/derived_types.zig").DerivedBatch,
+    graph_publication_digest: ?Digest = null,
     coverage: []const Coverage = &.{},
     chunk_fence: ?@import("artifact_chunk_publication.zig").Fence = null,
     chunk_vector_fence: ?@import("artifact_chunk_vector_publication.zig").Fence = null,
     asset_upstream_fences: []@import("artifact_asset_publication.zig").UpstreamFence = &.{},
     target_hints: ?[]const @import("derived/change_journal.zig").TargetHint = null,
+    /// Derive authority inputs from the authenticated final graph replay
+    /// effects. The caller supplies the constrained index and edge type.
+    pub fn dagReplacements(self: *@This(), index: []const u8, edge_type: []const u8) ![]const @import("../../graph/dag_authority.zig").Contributions.Replacement {
+        return @import("dag_graph_effects.zig").collect(self.arena.allocator(), index, edge_type, self.batch.graph_writes, self.batch.graph_deletes);
+    }
+
+    /// Construct the authority vote for this immutable publication and
+    /// reserved domain revision from the exact physical writer preview.
+    /// The coordinator owns the pinned owner route.
+    pub fn dagPrepare(
+        self: *@This(),
+        command: Command,
+        table_identity: [16]u8,
+        edge_type: []const u8,
+        source: @import("dag_graph_effects.zig").PreparedSource,
+        owner_epoch: u64,
+        revision: u64,
+    ) !?@import("../transactions.zig").DagDomainPrepare {
+        const dag = @import("../../graph/dag_authority.zig");
+        if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
+        const prepared_digest = self.graph_publication_digest orelse return error.InvalidBatchRequest;
+        const versions = command.digest();
+        if (!std.mem.eql(u8, &versions, &command.publication_digest) or
+            !std.mem.eql(u8, &versions, &prepared_digest)) return error.InvalidBatchRequest;
+        const domain_id = try dag.domain(table_identity, command.producer_generation, command.producer_name, edge_type);
+        const effects = @import("dag_graph_effects.zig");
+        const transaction = effects.publicationTransaction(versions);
+        if (!std.mem.eql(u8, &source.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+        const image = try effects.mergePreparedSources(self.arena.allocator(), domain_id, transaction, &.{source});
+        if (image.replacements.len == 0) return null;
+        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, transaction, image.versions, image.replacements);
+    }
+
+    /// Bind the guarded publication to the physical writer. Authority validation
+    /// runs once, after the writer has staged all final primary effects.
+    pub fn bindDagPublication(self: *const @This(), txn: anytype, command: Command) !void {
+        if (command.mode != .publish or command.producer_kind != .graph) return;
+        const bound = txn.artifact_inputs.dag_bindings orelse try LocalDagBinding.hasBindings(txn);
+        txn.artifact_inputs.dag_bindings = bound;
+        if (!bound) return;
+        const prepared_digest = self.graph_publication_digest orelse return error.InvalidBatchRequest;
+        if (!std.mem.eql(u8, &prepared_digest, &command.publication_digest) or
+            !std.mem.eql(u8, &prepared_digest, &command.digest())) return error.InvalidBatchRequest;
+        if (txn.artifact_inputs.dag_publication != null) return error.InvalidBatchRequest;
+        txn.artifact_inputs.dag_publication = prepared_digest;
+    }
+
+    /// Join a generated publication to accepted authority votes before
+    /// allowing its physical writer to install artifacts and coverage.
+    /// Remote receipts must come from a trusted, route-fenced authority read.
+    pub fn bindAcceptedDagPublication(self: *const @This(), txn: anytype, command: Command, source: @import("dag_graph_effects.zig").PreparedSource, acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance) !void {
+        const effects = @import("dag_graph_effects.zig");
+        if (command.mode != .publish or command.producer_kind != .graph or
+            !std.mem.eql(u8, &source.transaction, &effects.publicationTransaction(command.publication_digest)) or
+            !std.mem.eql(u8, &source.namespace, &command.namespace))
+            return error.GraphConstraintAttemptConflict;
+        if (txn.artifact_inputs.dag_expected_source != null) return error.GraphConstraintAttemptConflict;
+        try source.requireAcceptances(txn, acceptances);
+        var image = source.image();
+        image.authority_binding_digest = try source.authorityBindingDigest();
+        try self.bindDagPublication(txn, command);
+        if (txn.artifact_inputs.dag_publication == null) return error.GraphConstraintNotReady;
+        txn.artifact_inputs.dag_expected_source = image;
+    }
+
     pub fn deinit(self: *@This()) void {
         self.arena.deinit();
         self.* = undefined;
     }
 };
 
+const local_dag_prefix = "\x00\x00__metadata__:dag-publication-owner:";
+const local_dag_max_bytes = 64 * 1024;
+
+/// The catalog installs this binding in the same transaction as the co-located
+/// authority. Shard-separated owners use transaction enlistment.
+pub const LocalDagBinding = struct {
+    const Field = @import("../../graph/dag_authority.zig").SourceFenceCommand.Field;
+    fields: ?[]const Field = null,
+    table_identity: [16]u8,
+    edge_types: []const []const u8,
+    authority_namespace: ?[24]u8 = null,
+
+    const present_key = "\x00\x00__metadata__:dag-publication-owner-present";
+
+    const fields_key = present_key ++ "/fields";
+    pub fn hasFieldBindings(txn: anytype) !bool {
+        return hasMarker(txn, fields_key);
+    }
+
+    pub fn hasBindings(txn: anytype) !bool {
+        return hasMarker(txn, present_key);
+    }
+
+    fn hasMarker(txn: anytype, key: []const u8) !bool {
+        const raw = txn.get(key) catch |err| {
+            if (err == error.NotFound) return false;
+            return err;
+        };
+        if (!std.mem.eql(u8, raw, "1")) return error.InvalidDagAuthority;
+        return true;
+    }
+
+    fn read(alloc: std.mem.Allocator, txn: anytype, command: Command) !?std.json.Parsed(LocalDagBinding) {
+        return readForProducer(alloc, txn, command.namespace, command.producer_name, command.producer_generation);
+    }
+
+    pub fn readForProducer(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64) !?std.json.Parsed(LocalDagBinding) {
+        const raw = txn.get(&localDagBindingKeyFor(namespace, name, generation)) catch |err| {
+            if (err == error.NotFound) return null;
+            return err;
+        };
+        if (raw.len > local_dag_max_bytes) return error.InvalidDagAuthority;
+        const parsed = std.json.parseFromSlice(LocalDagBinding, alloc, raw, .{ .allocate = .alloc_always }) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return error.InvalidDagAuthority;
+        };
+        errdefer parsed.deinit();
+        try parsed.value.validate();
+        return parsed;
+    }
+
+    /// Catalog refreshes can reuse a binding for the same incarnation, but
+    /// every declared type must still have an active certified authority.
+    pub fn requireDeclared(alloc: std.mem.Allocator, txn: anytype, command: Command, config_json: []const u8) !void {
+        return requireDeclaredForProducer(alloc, txn, command.namespace, command.producer_name, command.producer_generation, config_json);
+    }
+
+    pub fn requireDeclaredForProducer(alloc: std.mem.Allocator, txn: anytype, source_namespace: [24]u8, producer_name: []const u8, generation: u64, config_json: []const u8) !void {
+        const syntax = try std.json.parseFromSlice(std.json.Value, alloc, config_json, .{ .parse_numbers = false });
+        defer syntax.deinit();
+        var constrained: usize = 0;
+        const edges = if (syntax.value == .object) syntax.value.object.get("edge_types") else null;
+        if (edges) |edge_types| {
+            if (edge_types == .array) for (edge_types.array.items) |edge| {
+                if (edge != .object) continue;
+                const topology = edge.object.get("topology") orelse continue;
+                if (topology == .string and std.mem.eql(u8, topology.string, "dag")) constrained += 1;
+            };
+        }
+        if (constrained == 0 and !try hasBindings(txn)) return;
+        const parsed = (try readForProducer(alloc, txn, source_namespace, producer_name, generation)) orelse {
+            if (constrained == 0) return;
+            return error.GraphConstraintNotReady;
+        };
+        // A certified generation keeps its original domain membership.
+        // Publishing a replacement configuration requires a new generation.
+        defer parsed.deinit();
+        if (constrained != parsed.value.edge_types.len) return error.InvalidDagDomain;
+        var config = try @import("catalog/index_manager.zig").parseGraphActivationConfig(alloc, config_json);
+        defer config.deinit(alloc);
+        const remote = parsed.value.authority_namespace;
+        if (remote) |namespace| {
+            if (std.mem.eql(u8, &namespace, &source_namespace) or
+                !std.mem.eql(u8, namespace[0..8], source_namespace[0..8]))
+                return error.InvalidDagDomain;
+        }
+        const dag = @import("../../graph/dag_authority.zig");
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology != .dag) continue;
+            const found = for (parsed.value.edge_types) |name| {
+                if (std.mem.eql(u8, name, edge.name)) break true;
+            } else false;
+            if (!found) return error.InvalidDagDomain;
+            const certified_field = for (parsed.value.fields orelse &.{}) |field| {
+                if (std.mem.eql(u8, field.edge_type, edge.name)) break field.field_name;
+            } else null;
+            if ((certified_field == null) != (edge.field_name == null) or
+                (certified_field != null and !std.mem.eql(u8, certified_field.?, edge.field_name.?))) return error.InvalidDagDomain;
+            const id = try dag.domain(parsed.value.table_identity, generation, producer_name, edge.name);
+            // A remote source binding was installed under the activation
+            // fence. Catalog refresh preserves that binding while mutations
+            // still require read-indexed evidence from its authority root.
+            if (remote == null) _ = try dag.Storage.requireActive(txn, id);
+        }
+    }
+
+    fn validate(self: LocalDagBinding) !void {
+        if (self.edge_types.len == 0 or self.edge_types.len > 64) return error.InvalidDagAuthority;
+        if (self.fields) |fields| {
+            if (fields.len == 0 or fields.len > self.edge_types.len) return error.InvalidDagAuthority;
+            for (fields, 0..) |field, i| {
+                if (i != 0 and !Field.before({}, fields[i - 1], field)) return error.InvalidDagAuthority;
+                for (self.edge_types) |name| {
+                    if (std.mem.eql(u8, name, field.edge_type)) break;
+                } else return error.InvalidDagAuthority;
+            }
+        }
+        for (self.edge_types, 0..) |edge_type, i| {
+            if (edge_type.len == 0) return error.InvalidDagAuthority;
+            if (i != 0 and std.mem.order(u8, self.edge_types[i - 1], edge_type) != .lt) return error.InvalidDagAuthority;
+        }
+    }
+
+    pub const Activation = struct {
+        edge_type: []const u8,
+        owner_epoch: u64,
+        proof: union(enum) {
+            empty,
+            scanned: struct { snapshot: Digest, after: []const u8 },
+        },
+    };
+
+    /// Finish exactly the constrained types declared for this incarnation and
+    /// install their publication binding in the same writer. The catalog must
+    /// already fence source writes and prove empty input or scan completion.
+    pub fn stageFromConfig(alloc: std.mem.Allocator, txn: anytype, command: Command, table_identity: [16]u8, config_json: []const u8, activations: []const Activation) !void {
+        var config = try @import("catalog/index_manager.zig").parseGraphActivationConfig(alloc, config_json);
+        defer config.deinit(alloc);
+        var edge_types: std.ArrayList([]const u8) = .empty;
+        defer edge_types.deinit(alloc);
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology == .dag) try edge_types.append(alloc, edge.name);
+        }
+        if (edge_types.items.len != activations.len) return error.InvalidDagMutation;
+        if (edge_types.items.len == 0) return;
+        std.mem.sort([]const u8, edge_types.items, {}, struct {
+            fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.order(u8, left, right) == .lt;
+            }
+        }.lessThan);
+        if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
+        for (edge_types.items, activations) |edge_type, activation| {
+            if (!std.mem.eql(u8, edge_type, activation.edge_type)) return error.InvalidDagMutation;
+        }
+        const dag = @import("../../graph/dag_authority.zig");
+        for (activations) |activation| {
+            const domain = try dag.domain(table_identity, command.producer_generation, command.producer_name, activation.edge_type);
+            switch (activation.proof) {
+                .empty => try dag.Storage.activateNewIncarnation(txn, domain, activation.owner_epoch),
+                .scanned => |scan| try dag.Contributions.finishActivation(txn, domain, activation.owner_epoch, scan.snapshot, scan.after),
+            }
+        }
+        var fields: std.ArrayList(Field) = .empty;
+        defer fields.deinit(alloc);
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology != .dag) continue;
+            if (edge.field_name) |field| try fields.append(alloc, .{ .edge_type = edge.name, .field_name = field });
+        }
+        std.mem.sort(Field, fields.items, {}, Field.before);
+        try (LocalDagBinding{ .table_identity = table_identity, .edge_types = edge_types.items, .fields = if (fields.items.len != 0) fields.items else null }).stage(alloc, txn, command);
+    }
+
+    pub fn stage(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, command: Command) !void {
+        if (self.authority_namespace != null) return error.InvalidDagAuthority;
+        if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
+        try self.validate();
+        const dag = @import("../../graph/dag_authority.zig");
+        for (self.edge_types) |edge_type| {
+            const domain = try dag.domain(self.table_identity, command.producer_generation, command.producer_name, edge_type);
+            _ = try dag.Storage.requireActive(txn, domain);
+        }
+        try self.save(alloc, txn, localDagBindingKey(command));
+    }
+
+    /// Install the discovery and capture binding on a remote source whose
+    /// input cut is still fenced. The activation publisher supplies the
+    /// authority namespace after certifying that exact generation.
+    pub fn stageRemoteSource(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, fence: @import("../../graph/dag_authority.zig").SourceFence) !void {
+        const dag = @import("../../graph/dag_authority.zig");
+        const remote = self.authority_namespace orelse return error.InvalidDagAuthority;
+        if (name.len == 0 or generation == 0 or std.mem.eql(u8, &namespace, &remote) or !std.mem.eql(u8, namespace[0..8], remote[0..8]))
+            return error.InvalidDagDomain;
+        const actual = try txn.get(&@import("../internal_keys.zig").identity_namespace_key);
+        if (!std.mem.eql(u8, actual, &namespace)) return error.GraphConstraintOwnerChanged;
+        try self.validate();
+        const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(current, fence)) return error.GraphConstraintAttemptConflict;
+        try self.save(alloc, txn, localDagBindingKeyFor(namespace, name, generation));
+    }
+
+    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
+        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
+        defer alloc.free(raw);
+        if (raw.len > local_dag_max_bytes) return error.GraphConstraintCapacity;
+        if (txn.get(&key)) |old| {
+            if (!std.mem.eql(u8, old, raw)) return error.GraphConstraintAttemptConflict;
+        } else |err| {
+            if (err != error.NotFound) return err;
+            try txn.put(&key, raw);
+        }
+        if (!try hasBindings(txn)) try txn.put(present_key, "1");
+        if (self.fields != null and !try hasFieldBindings(txn)) try txn.put(fields_key, "1");
+    }
+};
+
+fn localDagBindingKey(command: Command) [local_dag_prefix.len + 32]u8 {
+    return localDagBindingKeyFor(command.namespace, command.producer_name, command.producer_generation);
+}
+
+fn localDagBindingKeyFor(namespace: [24]u8, name: []const u8, generation: u64) [local_dag_prefix.len + 32]u8 {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(local_dag_prefix);
+    hash.update(&namespace);
+    bytes(&hash, name);
+    number(&hash, generation);
+    var key: [local_dag_prefix.len + 32]u8 = undefined;
+    key[0..local_dag_prefix.len].* = local_dag_prefix.*;
+    hash.final(key[local_dag_prefix.len..]);
+    return key;
+}
+
 pub const PreparedBaseVectors = PreparedEffects;
-pub const Coverage = struct { index_name: []const u8, generation: u64, document_key: []const u8, artifact_names: []const []const u8 = &.{}, artifact_keys: []const []const u8 = &.{}, outcome: ?enum { produced, skipped } = null };
+pub const Coverage = struct { index_name: []const u8, generation: u64, document_key: []const u8, artifact_names: []const []const u8 = &.{}, artifact_keys: []const []const u8 = &.{}, outcome: ?enum { produced, skipped, terminal_failed } = null };
 
 pub fn prepareEffects(alloc: std.mem.Allocator, command: Command, catalogs: @import("artifact_inventory.zig").Catalogs) !PreparedEffects {
     return switch (command.producer_kind) {
@@ -1215,7 +1930,11 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
                 break;
             }
         }
-        const target: ?usize = if (tombstonedSource(command.sources, item.document_key)) null else if (item.outcome) |outcome| (if (outcome == .produced) @as(usize, 0) else 1) else if (produced) 0 else 1;
+        const target: ?usize = if (tombstonedSource(command.sources, item.document_key)) null else if (item.outcome) |outcome| switch (outcome) {
+            .produced => 0,
+            .skipped => 1,
+            .terminal_failed => 2,
+        } else if (produced) 0 else 1;
         const marker = try epoch.marker(alloc, scope, item.index_name, item.generation, item.document_key);
         defer alloc.free(marker);
         const previous_raw = txn.get(marker) catch |err| switch (err) {
@@ -1254,6 +1973,32 @@ pub fn stageCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command, c
         }
         if (target) |index| try txn.put(marker, outcomes[index]) else try txn.delete(marker);
     }
+}
+
+/// A cyclic candidate never changes accepted artifacts. Its output owners
+/// still become incomplete for coordinated publication until a repair succeeds.
+pub fn stageGraphCycleCoverage(alloc: std.mem.Allocator, txn: anytype, command: Command) !void {
+    if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
+    const owners = try command.outputSources();
+    const coverage = try alloc.alloc(Coverage, owners.count());
+    defer alloc.free(coverage);
+    var count: usize = 0;
+    for (command.sources, 0..) |source, source_index| {
+        if (!owners.isSet(source_index)) continue;
+        coverage[count] = .{
+            .index_name = command.producer_name,
+            .generation = command.producer_generation,
+            .document_key = source.document_key,
+            .outcome = .terminal_failed,
+        };
+        count += 1;
+    }
+    stageCoverage(alloc, txn, command, coverage) catch |err| switch (err) {
+        // All items share the same counter baseline. An absent baseline
+        // blocks publication on its own and leaves receipts inspectable.
+        error.ArtifactCoverageBaselinePending => {},
+        else => return err,
+    };
 }
 
 fn tombstonedSource(sources: []const Source, document: []const u8) bool {
@@ -1321,6 +2066,30 @@ test "ordered artifact inventory publication binds exact sources families values
     try command.validate(alloc);
     command.mutation_preconditions = &.{};
     command.publication_digest = command.digest();
+    var history_arena = std.heap.ArenaAllocator.init(alloc);
+    defer history_arena.deinit();
+    const ha = history_arena.allocator();
+    const HistoryTxn = struct {
+        a: std.mem.Allocator,
+        entries: std.StringHashMapUnmanaged([]const u8) = .empty,
+        pub fn get(self: *@This(), name: []const u8) anyerror![]const u8 {
+            return self.entries.get(name) orelse error.NotFound;
+        }
+        pub fn put(self: *@This(), name: []const u8, value: []const u8) !void {
+            try self.entries.put(self.a, try self.a.dupe(u8, name), try self.a.dupe(u8, value));
+        }
+        pub fn delete(self: *@This(), name: []const u8) !void {
+            _ = self.entries.remove(name);
+        }
+    };
+    var history: HistoryTxn = .{ .a = ha };
+    try std.testing.expect((try historyAfter(ha, &history, 0)) == null);
+    try stageHistory(ha, &history, command);
+    const published = (try historyAfter(ha, &history, 0)).?;
+    try std.testing.expectEqual(command.producer_generation, published.producer_generation);
+    try std.testing.expectEqual(command.publication_digest, published.publication_digest);
+    try std.testing.expectEqual(@as(u32, 1), published.source_count);
+    try std.testing.expect((try historyAfter(ha, &history, 1)) == null);
     const first_receipt = receiptKey(command, command.sources[0]);
     command.producer_artifact_name = "second-model";
     try std.testing.expect(!std.mem.eql(u8, &first_receipt, &receiptKey(command, command.sources[0])));
@@ -1564,6 +2333,17 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
     try std.testing.expectEqualStrings("produced", try txn.get(marker));
     const missing = try epoch.counter(alloc, scope, "shared", 1, "terminal_failed");
     defer alloc.free(missing);
+    var failed_graph = command;
+    failed_graph.producer_kind = .graph;
+    failed_graph.sources = &.{.{ .document_key = "doc", .content_digest = @splat(3), .timestamp = 1, .input_position = null }};
+    try stageGraphCycleCoverage(alloc, &txn, failed_graph);
+    try stageGraphCycleCoverage(alloc, &txn, failed_graph);
+    try std.testing.expectEqualStrings("existing sibling output", try txn.get(second));
+    try std.testing.expectEqualStrings("terminal_failed", try txn.get(marker));
+    try std.testing.expectEqual(@as(u64, 1), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(missing)));
+    try stageCoverage(alloc, &txn, command, &transitions);
+    try std.testing.expectEqualStrings("produced", try txn.get(marker));
+    try std.testing.expectEqual(@as(u64, 0), try keys.decodeDerivedCoverageOutcomeCount(try txn.get(missing)));
     try txn.delete(missing);
     try std.testing.expectError(error.ArtifactCoverageBaselinePending, stageCoverage(alloc, &txn, command, &transitions));
     try txn.put(missing, &@as([8]u8, @splat(0)));
@@ -1607,6 +2387,89 @@ test "ordered artifact inventory publication coverage is point bounded idempoten
     try stageRejection(&txn, changed, 9, .stale_source);
     try stageReceipts(&txn, command, 10);
     try std.testing.expect((try rejected(&txn, changed)) != null);
+    try stageRejection(&txn, changed, 11, .graph_cycle);
+    try stageRejection(&txn, changed, 12, .baseline_pending);
+    try stageRejection(&txn, changed, 13, .graph_cycle);
+    try stageReceipts(&txn, command, 14);
+    const cycle = (try rejected(&txn, changed)).?;
+    try std.testing.expectEqual(.graph_cycle, cycle.reason);
+    try std.testing.expectEqual(@as(u64, 11), cycle.applied_index);
+    try std.testing.expectEqualDeep(cycle, (try latestGraphCycle(&txn, command)).?);
+    try std.testing.expect((try rejected(&txn, command)) == null);
+    var graph = changed;
+    graph.producer_kind = .graph;
+    graph.publication_digest = graph.digest();
+    try stageRejection(&txn, graph, 14, .graph_constraint_capacity);
+    const capacity = (try rejected(&txn, graph)).?;
+    try std.testing.expectEqual(.graph_constraint_capacity, capacity.reason);
+    try std.testing.expect(capacity.reason.preservesUpload());
+    try requireUnrejectedGraphCandidate(&txn, graph);
+    try stageRejection(&txn, graph, 15, .graph_cycle);
+    try stageRejection(&txn, graph, 16, .graph_constraint_pending);
+    try std.testing.expectEqual(.graph_cycle, (try rejected(&txn, graph)).?.reason);
+    try std.testing.expectError(error.GraphCycle, requireUnrejectedGraphCandidate(&txn, graph));
+    try std.testing.expect((try latestGraphCycleForSource(&txn, graph, sources[1])) == null);
+    var multi = graph;
+    multi.mutations = &.{
+        graph.mutations[0],
+        .{ .family = .graph, .key = second, .value = null, .source_index = 1 },
+    };
+    multi.publication_digest = multi.digest();
+    const prior_position: Position = .{ .raft = .{ .term = 1, .index = 16 } };
+    const prior_output = GraphOutputFence.init(multi, sources[1], prior_position).?;
+    try prior_output.requireCurrent(&txn);
+    try stageRejection(&txn, multi, 17, .graph_cycle);
+    try std.testing.expectError(error.EnrichmentSourceChanged, prior_output.requireCurrent(&txn));
+    const repaired_position: Position = .{ .raft = .{ .term = 2, .index = 18 } };
+    try GraphOutputFence.init(multi, sources[1], repaired_position).?.requireCurrent(&txn);
+    var dependency_first = multi;
+    dependency_first.producer_scope_key = "another-scope";
+    dependency_first.mutations = multi.mutations[1..];
+    dependency_first.publication_digest = dependency_first.digest();
+    try stageRejection(&txn, dependency_first, 17, .graph_cycle);
+    try GraphOutputFence.init(dependency_first, sources[0], prior_position).?.requireCurrent(&txn);
+    try std.testing.expectError(error.EnrichmentSourceChanged, GraphOutputFence.init(dependency_first, sources[1], prior_position).?.requireCurrent(&txn));
+    try std.testing.expectEqual(multi.publication_digest, (try latestGraphCycleForSource(&txn, multi, sources[1])).?.publication_digest);
+    // Updating the first source's response slot keeps the second source's
+    // terminal response available to a retry of the original batch.
+    try stageRejection(&txn, graph, 18, .graph_cycle);
+    try std.testing.expectError(error.GraphCycle, requireUnrejectedGraphCandidate(&txn, multi));
+    try std.testing.expectEqual(@as(u64, 17), (try rejected(&txn, multi)).?.applied_index);
+    var second_owner_only = multi;
+    second_owner_only.mutations = multi.mutations[1..];
+    second_owner_only.publication_digest = second_owner_only.digest();
+    try stageRejection(&txn, second_owner_only, 19, .graph_cycle);
+    try std.testing.expectError(error.GraphCycle, requireUnrejectedGraphCandidate(&txn, graph));
+
+    // Keep last-good status and semantic failure provenance across unrelated
+    // catalog changes, even though each epoch has a different receipt key.
+    const inspection = @import("artifact_graph_failure.zig");
+    try txn.put(LocalDagBinding.present_key, "1");
+    var new_epoch = graph;
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageReceipts(&txn, new_epoch, 20);
+    const held = GraphOutputFence.init(new_epoch, sources[0], .{ .raft = .{ .term = 2, .index = 20 } }).?;
+    try held.requireCurrent(&txn);
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageRejection(&txn, new_epoch, 21, .graph_cycle);
+    try std.testing.expectError(error.EnrichmentSourceChanged, held.requireCurrent(&txn));
+    var stale = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
+    defer stale.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, stale.manifest_json, "\"output_status\":\"stale\"") != null);
+    new_epoch.authority_epoch += 1;
+    new_epoch.publication_digest = new_epoch.digest();
+    try stageReceipts(&txn, new_epoch, 22);
+    try std.testing.expectError(error.EnrichmentSourceChanged, held.requireCurrent(&txn));
+    try GraphOutputFence.init(new_epoch, sources[0], .{ .raft = .{ .term = 2, .index = 22 } }).?.requireCurrent(&txn);
+    var repaired = (try inspection.inspect(alloc, &txn, graph.namespace, graph.producer_generation, graph.producer_name, sources[0].document_key)).?;
+    defer repaired.deinit(alloc);
+    try std.testing.expect(repaired.last_error_code == null);
+    try std.testing.expect(std.mem.indexOf(u8, repaired.manifest_json, "\"output_status\":\"repaired\"") != null);
+
+    graph.publication_digest = @splat(92);
+    try requireUnrejectedGraphCandidate(&txn, graph);
 }
 
 test "ordered artifact inventory producer dispatch preserves foreign named failures" {

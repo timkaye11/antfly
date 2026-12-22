@@ -1,9 +1,24 @@
 // Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0
 export type WeightPrecision = "q8_0" | "q4_k" | "q4_0" | "fp32" | "fp16_encoder" | "fp16" | "bf16";
 export type Backend = "auto" | "wasm" | "webgpu";
-export type RuntimeArchitecture = "span" | "boundary" | "modernbert" | "embedding";
-export type ModelFamily = "gliner2" | "gliner25" | "decide" | "laya" | "opendecider" | "embedding";
-export type InferenceTask = "extract" | "decide";
+export type RuntimeArchitecture =
+  | "span"
+  | "boundary"
+  | "modernbert"
+  | "embedding"
+  | "whisper"
+  | "parakeet";
+export type ModelFamily =
+  | "gliner2"
+  | "gliner25"
+  | "decide"
+  | "laya"
+  | "opendecider"
+  | "embedding"
+  | "glide"
+  | "whisper"
+  | "parakeet";
+export type InferenceTask = "extract" | "decide" | "embed" | "transcribe";
 export type DecisionKind = "choice" | "multi_choice" | "score" | "predicate";
 export type ModelCapabilities = Readonly<{
   tasks: readonly string[];
@@ -349,12 +364,6 @@ export type CatalogModel = {
   qualification: "pending" | "passed";
   license: string;
 };
-/** @deprecated Use WeightPrecision. */
-export type Precision = WeightPrecision;
-/** @deprecated Use InferenceProgress. */
-export type Progress = InferenceProgress;
-/** @deprecated Use InferenceRequest. */
-export type Request = InferenceRequest;
 
 /** The native /decisions named-question contract. */
 export type EmbeddingDecisionOptions = {
@@ -432,6 +441,60 @@ export type DecisionResponse = {
   | { answers: DecisionAnswer[]; data?: never }
   | { answers?: never; data: { input_index: number; id?: string; answers: DecisionAnswer[] }[] }
 );
+/** EmbeddingGemma2 task prompts; queries and documents use different prefixes. */
+export type EmbeddingTaskType =
+  | "RETRIEVAL_QUERY"
+  | "RETRIEVAL_DOCUMENT"
+  | "QUESTION_ANSWERING"
+  | "FACT_VERIFICATION"
+  | "CODE_RETRIEVAL_QUERY"
+  | "CLASSIFICATION"
+  | "CLUSTERING"
+  | "SEMANTIC_SIMILARITY";
+/**
+ * Up to 32 texts and 16,384 encoded tokens per request. Each input is
+ * truncated to `max_tokens` (8-2048, default 512); `dimensions` keeps the
+ * leading Matryoshka components (1-768, default 768).
+ */
+export type EmbeddingRequest = {
+  inputs: string[];
+  task_type?: EmbeddingTaskType;
+  dimensions?: number;
+  max_tokens?: number;
+};
+export type EmbeddingResponse = {
+  model_identity: string;
+  task_type: EmbeddingTaskType;
+  dimensions: number;
+  embeddings: number[][];
+  usage: { input_tokens: number; output_tokens: number };
+};
+/** Text-only greedy transcription of one audio window, at most 30 seconds.
+ * Whisper's default budget is 96 new tokens, bounded by target positions.
+ * Whisper treats `prompt` as preceding text: earlier transcript, or names and
+ * terms to expect. It biases spelling and style and is not returned. Only its
+ * last tokens are used, up to half the target positions less one (223 for
+ * OpenAI checkpoints), and they count against `max_tokens`'s bound. The runtime
+ * reads the last 8,192 UTF-16 code units and rejects control tokens within it.
+ * Parakeet rejects both `prompt` and `max_tokens`; use `dictionary` with TDT. */
+export type TranscribeRequest = {
+  audio: Blob | ArrayBuffer | Uint8Array;
+  max_tokens?: number;
+  prompt?: string;
+  /** Names and terms for Parakeet TDT, for this request only. Up to 1,024
+   * entries of at most 128 UTF-8 bytes each; single-token entries are skipped. */
+  dictionary?: readonly string[];
+};
+/** Parakeet TDT accepts audio and a dictionary, not Whisper decoder controls. */
+export type ParakeetTranscribeRequest = Omit<TranscribeRequest, "max_tokens" | "prompt"> & {
+  max_tokens?: never;
+  prompt?: never;
+};
+export type TranscribeResponse = {
+  text: string;
+  /** Entries the decoder could use after filtering; present for Parakeet. */
+  dictionary_entries_used?: number;
+};
 export type ModelInspection = {
   family: ModelFamily;
   architecture: RuntimeArchitecture | "embedding";

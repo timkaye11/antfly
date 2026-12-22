@@ -316,7 +316,7 @@ pub fn main(init: std.process.Init) !void {
     var pipeline = model.embeddingPipeline(allocator);
     pipeline.execution_control = cold_control;
     pipeline.config.resident_projection_required = opts.backend != .native;
-    if (opts.backend != .native and !pipeline.config.resident_text_encoder) {
+    if (opts.backend != .native and !pipeline.residentTextEncoderEnabled()) {
         return error.ResidentTextEncoderUnavailable;
     }
 
@@ -597,7 +597,7 @@ fn ensureBackendAvailable(backend: BackendChoice) !void {
 
 fn setSpecializedAttention(backend: BackendChoice, enabled: bool) !void {
     const result = switch (backend) {
-        .metal => setenv("TERMITE_METAL_DISABLE_BERT_PREFILL_ATTENTION", if (enabled) "0" else "1", 1),
+        .metal => setenv("ANTFLY_METAL_DISABLE_BERT_PREFILL_ATTENTION", if (enabled) "0" else "1", 1),
         .cuda => setenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION", if (enabled) "1" else "0", 1),
         .native => return error.SpecializedAttentionRequiresGpu,
     };

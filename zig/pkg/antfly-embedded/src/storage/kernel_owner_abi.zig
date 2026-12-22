@@ -19,9 +19,76 @@
 const failure_abi = @import("runtime_failure_abi");
 
 // Storage layouts evolve independently of the shared failure envelope.
+// Includes main v89 aggregation budgets, checked DB borrows and policy fences.
+// The schema-validation preflight projection appends after the existing
+// job, retained-history, and native snapshot projections.
+// v116 also versions JSON semantics: v115 accepts the existing receipt-v3
+// wrapper but can ignore its new graph_preparation root. Engine descriptors
+// stay inside the provider and cannot protect this opaque JSON boundary.
+// Context/Open/Batch request versions must reject a v115 provider before any
+// graph-bearing work, even when no fixed field layout changed.
+pub const prepared_graph_effects_abi_version: u32 = 116;
+/// Older providers ignore SchemaPair inside the opaque policy install snapshot.
+pub const coupled_schema_policy_abi_version: u32 = 117;
+/// Typed native retained-state status extends both fixed request/result layouts.
+pub const native_retention_status_abi_version: u32 = 118;
+/// Strict private transition-read selector derives native retirement authority
+/// in the receiver. Older providers must reject before opening this operation.
+pub const native_retirement_status_abi_version: u32 = 119;
+// The combined provider also enforces main privacy read fences.
+pub const privacy_schema_policy_abi_version: u32 = 120;
+/// The combined graph and SQL provider decodes both private lookup families.
+pub const cypher_schema_policy_abi_version: u32 = 121;
+/// Checked isolated read handles and borrowed batch contracts.
+pub const isolated_read_owner_abi_version: u32 = 122;
+/// Combined main direct effects/commit prerequisites and SQL read/owner layouts.
+pub const merged_main_owner_abi_version: u32 = 123;
 // Version 89 combines aggregation budgets with checked DB borrows and policy fences.
 // Older owners must reject their operation identifiers before dispatch.
-pub const abi_version: u32 = 89;
+// Version 90 also fences certified graph document-key descriptor domains.
+// Version 91 fences selected-role merge-readiness projection responses.
+// Version 92 adds ordered history control and its stable retention failures.
+// Version 93 adds bounded binary retained-history pages at an ordered read cut.
+// Version 94 adds read-only exact retained-history outcome recovery.
+// Version 95 adds request-bound read-only retained grant observations.
+// Version 96 adds cut-bound immutable participant resolution reads.
+// Version 105 fences source-checkpoint failure statuses across owner calls.
+// Version 106 adds source checkpoint receipt-window mutation layouts.
+// Version 107 adds qualified checkpoint receipt observations.
+// Version 109 adds qualified source-scope registry observations.
+// Version 110 adds ordered source-scope controls and exact outcome recovery.
+// Version 111 adds ordered source retirement and exact outcome recovery.
+// Version 112 fences explicit ordinary completion transaction phases.
+// Version 113 fences private row batch producer envelopes.
+// Version 114 fences legacy completion transaction producer layouts.
+// Version 115 fences explicit table transaction origin contracts.
+// Version 116 fences native/ordered non-history producer admission.
+// Version 117 fences native producer pre-decision context layouts.
+// Version 118 adds apply-only physical producer closure.
+// Version 119 adds read-only producer closure snapshots.
+// Version 120 adds apply-only original terminal legacy resolution.
+// Version 121 returns durable original-terminal recovery outcomes.
+// Version 122 adds read-only original-terminal outcome observations.
+// Version 125 includes immutable direct preparation and retained history.
+// Version 127 includes retained metadata session snapshot ranges and counts.
+// Version 128 adds source recovery scope lookup to the metadata owner.
+// Version 129 supports first source binding after an ordered native drain check.
+// Version 130 decodes native PostgreSQL bootstrap certification in metadata apply.
+// Version 131 exposes the private retained native snapshot page read.
+// Version 132 combines CDC and SQL native-owner request and projection layouts.
+// Version 133 adds an optional lifetime receipt for artifact dispatch.
+// Version 134 carries accepted Raft positions in artifact dispatch receipts.
+// Version 135 certifies superseded suffixes using the applied Raft term.
+// Version 140 exposes resolver publication admission in replay status.
+// Version 141 distinguishes deferred graph installation from an admitted write plan.
+/// Reconciliation returns whether a durably advanced repair is ready for another slice.
+// The immutable state header and DB maintenance owners have new lifetime metadata.
+// Version 144 adds replica-local repair controls and the storage-owner table point projection.
+// Version 145 adds the committed work assignment for a QuePaxa data shard.
+// Version 146 carries pre-compute artifact work authority across the owner ABI.
+// Version 147 holds a recovery context for one transaction record across the owner ABI.
+// Version 148 combines startup publication fencing with replica-local repair controls.
+pub const abi_version: u32 = 148;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -64,10 +131,17 @@ pub const WalOpenResult = extern struct {
     next_lsn: u64 = 1,
 };
 
+/// Values 0 and 1 retain the original reposition flag encoding. Older
+/// owners reject unknown modes before appending.
+pub const WalAppendMode = enum(u8) { ordinary = 0, positioned = 1, synced = 2, synced_pair = 3, synced_triple = 4, _ };
+
 pub const WalAppendRequest = extern struct {
     version: u32 = abi_version,
-    reposition_if_empty: u8 = 0,
+    mode: WalAppendMode = .ordinary,
     _reserved0: [3]u8 = @splat(0),
+    // For grouped appends, this is the first frame length in bytes.
+    // A synced_triple prefixes the concatenated frames with a little-endian
+    // u64 containing the second frame length.
     expected_next_lsn: u64 = 1,
     data: BorrowedBytes = .{},
 };
@@ -299,9 +373,30 @@ pub const ContextMetricsResult = extern struct {
     resource_memory: ContextResourceBudgetStats = .{},
     resource_slice_count: u32 = 0,
     resource_slices: [context_resource_slice_capacity]ContextResourceBudgetStats = @splat(ContextResourceBudgetStats{}),
+    /// Generated inside the compiled storage context, independently of SQL
+    /// connection issuers and catalog descriptors. Never supplied by a caller.
+    execution_instance: [16]u8 = @splat(0),
 };
 
 pub const context_resource_slice_capacity: usize = 64;
+
+pub const RelationLifetimeContextAction = enum(u8) { observe = 0, begin_drain = 1, _ };
+pub const RelationLifetimeContextRequest = extern struct {
+    version: u32 = abi_version,
+    action: RelationLifetimeContextAction = .observe,
+    _reserved: [3]u8 = @splat(0),
+    execution_instance: [16]u8,
+};
+pub const RelationLifetimeContextResult = extern struct {
+    version: u32 = abi_version,
+    admission_closed: u8 = 0,
+    _reserved: [3]u8 = @splat(0),
+    execution_instance: [16]u8 = @splat(0),
+    live_owners: u64 = 0,
+    opening_owners: u64 = 0,
+    failed_closes: u64 = 0,
+    clean_digest: [32]u8 = @splat(0),
+};
 
 pub const ContextResourceBudgetStats = extern struct {
     used_bytes: u64 = 0,
@@ -480,13 +575,27 @@ pub const MetadataProjectionKind = enum(u32) {
     resolver_namespace_replacement_matches = 69,
     resolver_catalog_read = 70,
     resolver_projection_valid = 71,
+    /// Opaque binary AFSC bytes (empty = absent), unlike JSON projections.
+    secret_collection = 42,
     job_state = 72,
     job_state_scan = 73,
     job_owner_count = 74,
     /// Compact lake authority, including an explicit unowned-source record.
     lake_source_owner = 75,
-    /// Opaque binary AFSC bytes (empty = absent), unlike JSON projections.
-    secret_collection = 42,
+    /// Nonwaiting observation/reconciliation of the shared durable HA outbox.
+    poll_ha_outbox = 76,
+    catalog_table_projection = 77,
+    native_snapshot_rows = 78,
+    native_snapshot_capture = 79,
+    native_root_producer_cohort = 80,
+    native_root_producer_cohort_sealed = 81,
+    /// Raw binary schema-publication command; read-only preflight returns JSON
+    /// acceptance intent. No ASVI frame is escaped into a JSON envelope.
+    schema_validation_preflight = 82,
+    verify_query_catalog_indexes = 83,
+    catalog_table_definition = 84,
+    next_active_split_transition = 85,
+    shard_placement_intents = 86,
 };
 
 pub const MetadataHABindRequest = extern struct {
@@ -605,6 +714,26 @@ pub const DataApplyBatchRequest = extern struct {
     entries: BorrowedBytes = .{},
 };
 
+/// Inspect or publish one committed identified data entry. The serialized
+/// Raft apply lane owns the entry between these two calls.
+pub const DataApplyIdentifiedRequest = extern struct {
+    version: u32 = abi_version,
+    operation: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [6]u8 = @splat(0),
+    group_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    entry: BorrowedBytes = .{},
+};
+
+pub const DataApplyIdentifiedResult = extern struct {
+    version: u32 = abi_version,
+    decision: u8 = 0,
+    result: [5]u8 = @splat(0),
+    _reserved: [2]u8 = @splat(0),
+};
+
 pub const DataApplySnapshotRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -614,8 +743,10 @@ pub const DataApplySnapshotRequest = extern struct {
 };
 
 pub const DataApplyPrepareSnapshotRequest = extern struct {
+    pub const retain_source_history: u32 = 1;
+
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    flags: u32 = 0,
     group_id: u64 = 0,
     applied_index: u64 = 0,
 };
@@ -625,6 +756,7 @@ pub const DataApplyPreparedSnapshotResult = extern struct {
     _reserved0: u32 = 0,
     path: OwnedBytes = .{},
     size: u64 = 0,
+    application_manifest: OwnedBytes = .{},
 };
 
 pub const DataApplyGroupRequest = extern struct {
@@ -669,6 +801,17 @@ pub const DataApplyProjectionKind = enum(u32) {
     group_state_keys_page = 7,
     topology_rejection = 8,
     merge_membership = 9,
+    /// Raw retained normal entry; after_sequence=index, through_sequence=term.
+    committed_normal_entry = 10,
+    quepaxa_work_assignment = 11,
+    /// after_sequence=cut, through_sequence=completed apply, after_key=plan digest.
+    verify_raft_return_receipts = 12,
+    /// after_key=bounded return receipt lookup envelope.
+    raft_return_receipt = 13,
+    /// Verify the same receipt set and the published native primary.
+    verify_native_raft_return = 14,
+    /// after_sequence=cut, after_key=approved import origin.
+    verify_native_raft_import = 15,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -803,6 +946,15 @@ pub const TransactionRecoveryResolveFn = *const fn (
     TxnStatus,
     u64,
 ) callconv(.c) Status;
+/// External resolution carries the canonical fixed-width decision admission.
+pub const TransactionRecoveryResolveExternalFn = *const fn (
+    ?*anyopaque,
+    *const TxnId,
+    BorrowedBytes,
+    TxnStatus,
+    u64,
+    BorrowedBytes,
+) callconv(.c) Status;
 pub const TransactionRecoveryOwnsFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) u8;
 pub const TransactionRecoveryAcknowledgeFn = *const fn (
     ?*anyopaque,
@@ -827,6 +979,12 @@ pub const TransactionRecoveryCleanupFn = *const fn (
 
 /// Distributed control callbacks retained by a live owner for transaction
 /// recovery. Callback byte slices are borrowed only for each synchronous call.
+pub const TransactionRecoveryCompletionFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) Status;
+/// On success a null context skips the record. Otherwise mutation callbacks
+/// receive the scoped context until close_scope_fn releases it.
+pub const TransactionRecoveryOpenScopeFn = *const fn (?*anyopaque, u64, BorrowedBytes, *?*anyopaque) callconv(.c) Status;
+pub const TransactionRecoveryCloseScopeFn = *const fn (*anyopaque) callconv(.c) void;
+
 pub const TransactionRecoveryConfig = extern struct {
     enabled: u8 = 0,
     lease_owned: u8 = 0,
@@ -842,6 +1000,11 @@ pub const TransactionRecoveryConfig = extern struct {
     acknowledge_participant_fn: ?TransactionRecoveryAcknowledgeFn = null,
     acknowledge_participants_fn: ?TransactionRecoveryAcknowledgeManyFn = null,
     cleanup_transaction_fn: ?TransactionRecoveryCleanupFn = null,
+    resolve_external_participant_fn: ?TransactionRecoveryResolveExternalFn = null,
+    enqueue_completion_fn: ?TransactionRecoveryCompletionFn = null,
+    completion_ctx: ?*anyopaque = null,
+    open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
+    close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -958,11 +1121,87 @@ pub const CoordinatedTtlRequest = extern struct {
 /// The receiver must clone all borrowed bytes before returning acceptance.
 pub const CoordinatedTtlEnqueueFn = *const fn (?*anyopaque, *const CoordinatedTtlRequest) callconv(.c) u8;
 
+/// Receives one response of a context call; bytes are borrowed for the
+/// duration of the callback only.
+pub const ContextConsumeFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) Status;
+/// One context-dependency host operation (see storage/db/context_host_json.zig
+/// for `op` and the JSON request/response shapes) for the owner of
+/// `group_id`/`table_name`. Must not reenter the owner synchronously except
+/// for `propose`, which returns once the command applied on this replica.
+pub const ContextCallFn = *const fn (
+    ctx: ?*anyopaque,
+    op: u32,
+    group_id: u64,
+    table_name: BorrowedBytes,
+    request: BorrowedBytes,
+    consume_ctx: ?*anyopaque,
+    consume: ContextConsumeFn,
+) callconv(.c) Status;
+
+pub const ContextHooksConfig = extern struct {
+    callback_ctx: ?*anyopaque = null,
+    call_fn: ?ContextCallFn = null,
+};
+
+pub const ArtifactDispatchReceipt = extern struct {
+    pub const State = enum(u8) { active, abandoned, ordered, upload, _ };
+    pub const Applied = extern struct {
+        index: u64 = 0,
+        term: u64 = 0,
+    };
+    pub const Observation = extern struct {
+        index: u64 = 0,
+        term: u64 = 0,
+        state: State = .active,
+
+        pub fn resolvedBy(self: Observation, applied: Applied) bool {
+            // Advancing through the index settles the attempt regardless of
+            // which entry won. An applied higher-term prefix also rules out
+            // an older suffix even when it ends before the old index.
+            return self.index != 0 and applied.index != 0 and (applied.index >= self.index or
+                (self.term != 0 and applied.term > self.term));
+        }
+    };
+
+    ctx: ?*anyopaque = null,
+    observe_fn: ?*const fn (?*anyopaque, *Observation) callconv(.c) void = null,
+    release_fn: ?*const fn (?*anyopaque) callconv(.c) void = null,
+
+    pub fn observe(self: ArtifactDispatchReceipt) ?Observation {
+        const callback = self.observe_fn orelse return null;
+        var observation: Observation = .{};
+        callback(self.ctx, &observation);
+        return observation;
+    }
+
+    pub fn abandoned(self: ArtifactDispatchReceipt) bool {
+        const observed = self.observe() orelse return false;
+        return observed.state == .abandoned;
+    }
+
+    pub fn release(self: ArtifactDispatchReceipt) void {
+        if (self.release_fn) |callback| callback(self.ctx);
+    }
+};
+
+/// Opaque copy of the assignment observed by the server. An all-zero value
+/// signals a shard whose producer follows the existing Raft admission path.
+pub const ArtifactWorkToken = [104]u8;
+pub const ArtifactWorkHooks = extern struct {
+    acquire: ?*const fn (?*anyopaque, u64, *ArtifactWorkToken) callconv(.c) Status = null,
+    enqueue: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes, *const ArtifactWorkToken, *ArtifactDispatchReceipt) callconv(.c) Status = null,
+};
+
 pub const RuntimeHooksConfig = extern struct {
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
     /// durable receipt before reporting output or coverage as complete.
     artifact_publication_enqueue_fn: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes) callconv(.c) Status = null,
+    /// Returns an owned handle to this exact queue attempt. It does not
+    /// certify ordered apply. A null handle leaves the result unknown.
+    artifact_publication_enqueue_tracked_fn: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes, *ArtifactDispatchReceipt) callconv(.c) Status = null,
+    /// Nonblocking local Raft apply watermark for the dispatcher's group.
+    artifact_publication_applied_fn: ?*const fn (?*anyopaque, u64, *ArtifactDispatchReceipt.Applied) callconv(.c) void = null,
     native_authority_ctx: ?*const anyopaque = null,
     native_authority_fn: ?NativeAuthorityFn = null,
     resolution_candidates: ResolutionCandidateConfig = .{},
@@ -971,6 +1210,9 @@ pub const RuntimeHooksConfig = extern struct {
     promotion_owner_fn: ?PromotionOwnerFn = null,
     coordinated_ttl_ctx: ?*anyopaque = null,
     coordinated_ttl_enqueue_fn: ?CoordinatedTtlEnqueueFn = null,
+    /// Context-source dependencies across groups and tables (Raft owners).
+    context: ContextHooksConfig = .{},
+    artifact_work: ArtifactWorkHooks = .{},
 };
 
 /// Unspecified legacy callers retain the persisted table policy. Explicit
@@ -1020,6 +1262,26 @@ pub const RestoreAdmission = extern struct {
     native_manifest_sha256: BorrowedBytes = .{},
 };
 
+pub const OwnerCatalogMode = enum(u8) {
+    descriptor = 0,
+    /// Existing durable catalog only, unpublished and without autonomous
+    /// replay/derived workers. No schema/index/bootstrap hints are accepted.
+    durable_only = 1,
+    /// Signed metadata Boot recovery, with an exact old primary stamp and no
+    /// autonomous producer/replay workers. Ordinary opens cannot set its guard.
+    lifetime_recovery = 2,
+    _,
+};
+
+pub const OpeningLookup = *const fn (?*anyopaque, *const JsonOperationRequest, *VersionedOwnedBytes) callconv(.c) Status;
+
+pub const OpeningLookupObserver = extern struct {
+    ctx: ?*anyopaque = null,
+    // A null function withdraws the capability and drains its borrowers
+    // synchronously before the opening owner's stack frame can unwind.
+    change: ?*const fn (?*anyopaque, ?*anyopaque, ?OpeningLookup) callconv(.c) void = null,
+};
+
 pub const OpenRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
@@ -1036,6 +1298,11 @@ pub const OpenRequest = extern struct {
     schema_json: BorrowedBytes = .{},
     indexes_json: BorrowedBytes = .{},
     dense_embedding_storage: DenseEmbeddingStorage = .persisted,
+    /// Metadata-bound local lifetime and real host/boot admission. These are
+    /// private native-owner fields, never public row-request options.
+    sql_persistence_json: BorrowedBytes = .{},
+    sql_persistence_context_json: BorrowedBytes = .{},
+    persistence_boot_json: BorrowedBytes = .{},
     /// Exact private metadata-authorized hidden owner bootstrap. Never set by
     /// ordinary public catalog opens; durable scope is checked before adoption.
     restore_bootstrap_json: BorrowedBytes = .{},
@@ -1052,7 +1319,10 @@ pub const OpenRequest = extern struct {
     /// Optional result: the physical owner opened for exact topology control
     /// while current-catalog index reconciliation remains fence-deferred.
     owner_catalog_deferred_out: ?*u8 = null,
-    _restore_reserved: [4]u8 = @splat(0),
+    /// Set when a current descriptor names a graph that could not yet be installed.
+    missing_graph_index_out: ?*u8 = null,
+    catalog_mode: OwnerCatalogMode = .descriptor,
+    _restore_reserved: [3]u8 = @splat(0),
     target_observer: TargetObserver = .{},
     transaction_recovery: TransactionRecoveryConfig = .{},
     runtime_hooks: RuntimeHooksConfig = .{},
@@ -1064,8 +1334,12 @@ pub const OpenRequest = extern struct {
     /// Immutable owner-local verifier for authenticated, statement-scoped
     /// row-policy principal proofs. Absent for Lite and legacy runtimes, which
     /// must reject active-policy reads and writes rather than assume a role.
+    /// Dedicated SQL preparation USER grant verifier; never public RLS auth.
+    sql_preparation_secret: BorrowedBytes = .{},
+    sql_preparation_issuer: BorrowedBytes = .{},
     row_policy_authority_secret: BorrowedBytes = .{},
     row_policy_authority_issuer: BorrowedBytes = .{},
+    opening_lookup: OpeningLookupObserver = .{},
 };
 
 pub const JsonOperationRequest = extern struct {
@@ -1087,6 +1361,13 @@ pub const ReplicatedBatchAtRaftEntryRequest = extern struct {
     raft_index: u64 = 0,
 };
 
+pub const TimestampedBatchAtRaftEntryRequest = extern struct {
+    entry: ReplicatedBatchAtRaftEntryRequest = .{},
+    committed_at_ns: i64 = 0,
+};
+
+pub extern fn antfly_storage_owner_timestamped_batch_at_raft_entry(owner: ?*anyopaque, request: *const TimestampedBatchAtRaftEntryRequest) callconv(.c) Status;
+
 /// Metadata-authorized hidden-child control on a native owner. This is a
 /// local operation receipt, never a data-Raft entry or source watermark.
 pub const NativeInitialChildControlRequest = extern struct {
@@ -1104,6 +1385,301 @@ pub const NativeFkGenerationControlRequest = extern struct {
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
 };
+
+/// Private compiled-owner entry point. The receiving server independently
+/// obtains metadata permission; this bounded observation is read-only and
+/// contains only facts from one actual Raft owner snapshot.
+pub const RaftIndexOwnerObservationRequest = extern struct {
+    pub const operation: u32 = 1;
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    identity_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+
+pub extern fn antfly_storage_owner_raft_index_observation_json(
+    owner: ?*anyopaque,
+    request: *const RaftIndexOwnerObservationRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+/// Private compiled-owner entry point. The receiving server independently
+/// authenticates the coordinator and obtains a fresh metadata owner decision.
+/// Admission supplies raw immutable inputs; physical IDs are chosen locally.
+pub const NativeIndexOwnerOperation = enum(u32) { admit = 1, fence = 2, reserve = 3, inspect = 4, receipt = 5, cancel_intent = 6, cancel_cleanup = 7, cancel_gc_page = 8, cancel_admit = 9, cancel_fence = 10, cancel_reserve = 11, cancel_inspect = 12, cancel_claim_gc_page = 13, claims = 14, build = 15, source = 16, consume = 17, install = 18, release = 19, cancel_complete = 20, cancel_release = 21, _ };
+
+/// Read-only preparation; accepts raw bounded immutable inputs, not physical
+/// IDs or caller positions. The result neither reserves nor admits a job.
+pub const RaftIndexOwnerPreparationRequest = extern struct {
+    pub const operation: u32 = 2;
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    admission_json: BorrowedBytes = .{},
+    manifest: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+
+pub extern fn antfly_storage_owner_raft_index_preparation_json(
+    owner: ?*anyopaque,
+    request: *const RaftIndexOwnerPreparationRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+/// Read-only bounded page preparation or retained progress. No apply cut or
+/// permission bit crosses this boundary; consensus proposal is server-owned.
+pub const RaftIndexOwnerBuildRequest = extern struct {
+    pub const operation: u32 = 3;
+    version: u32 = abi_version,
+    prepare: u32 = 1,
+    table_name: BorrowedBytes = .{},
+    request_json: BorrowedBytes = .{},
+    /// Mode 2 performs a bounded root-local audit; only its receiving server
+    /// supplies this local signing-root scope, never a public RPC body.
+    audit_root_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_index_build_json(
+    owner: ?*anyopaque,
+    request: *const RaftIndexOwnerBuildRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+pub const RaftIndexOwnerSourceRequest = extern struct {
+    pub const operation: u32 = 4;
+    version: u32 = abi_version,
+    consumed_only: u8 = 0,
+    _reserved: [3]u8 = @splat(0),
+    table_name: BorrowedBytes = .{},
+    identity_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_index_source_json(
+    owner: ?*anyopaque,
+    request: *const RaftIndexOwnerSourceRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+pub const RaftIndexOwnerClaimsRequest = extern struct {
+    pub const operation: u32 = 5;
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    command_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_index_claims_json(
+    owner: ?*anyopaque,
+    request: *const RaftIndexOwnerClaimsRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+pub const RaftIndexOwnerLifecycleRequest = extern struct {
+    pub const operation: u32 = 6;
+    version: u32 = abi_version,
+    prepare: u32 = 1,
+    table_name: BorrowedBytes = .{},
+    request_json: BorrowedBytes = .{},
+    audit_root_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_index_lifecycle_json(owner: ?*anyopaque, request: *const RaftIndexOwnerLifecycleRequest, out_response: *OwnedBytes, out_failure: *FailureIdentity) callconv(.c) Status;
+
+pub const NativeIndexOwnerControlRequest = extern struct {
+    version: u32 = abi_version,
+    operation: NativeIndexOwnerOperation,
+    table_name: BorrowedBytes = .{},
+    request_json: BorrowedBytes = .{},
+    /// Raw immutable inputs for admission; bounded host-selected AuditRoot
+    /// JSON for validation/installation. Remote callers never select this filesystem scope.
+    manifest: BorrowedBytes = .{},
+    /// Used by bounded build/source/consume/install operations; callbacks are never retained.
+    control: ControlledJsonOperationRequest = .{},
+};
+
+pub const RaftIndexOwnerCancellationRequest = extern struct {
+    pub const operation: u32 = 7;
+    version: u32 = abi_version,
+    prepare: u32 = 1,
+    table_name: BorrowedBytes = .{},
+    request_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_index_cancellation_json(owner: ?*anyopaque, request: *const RaftIndexOwnerCancellationRequest, out_response: *OwnedBytes, out_failure: *FailureIdentity) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_native_index_control_json(
+    owner: ?*anyopaque,
+    request: *const NativeIndexOwnerControlRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Trusted committed-entry ingress only. Command bytes carry no position;
+/// term/index are supplied by the applying state machine, never ordinary RPC.
+pub const RaftSchemaOwnerApplyRequest = extern struct {
+    pub const operation: u32 = 3;
+    version: u32 = abi_version,
+    _reserved: u32 = 0,
+    table_name: BorrowedBytes = .{},
+    command: BorrowedBytes = .{},
+    term: u64 = 0,
+    index: u64 = 0,
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_apply_raft_schema_control(
+    owner: ?*anyopaque,
+    request: *const RaftSchemaOwnerApplyRequest,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+/// Control-lane preparation owns all retained command data and pins the exact
+/// owner generation. Only one outstanding preparation per owner is admitted.
+/// Call destroy on the control lane BEFORE closing/releasing that owner. The
+/// prepare request's callbacks are borrowed only for the prepare invocation.
+pub const RaftSchemaOwnerPreparationResult = extern struct {
+    version: u32 = abi_version,
+    _reserved: u32 = 0,
+    prepared: ?*anyopaque = null,
+    root_generation: u64 = 0,
+    physical_root_incarnation_le: [16]u8 = @splat(0),
+};
+pub extern fn antfly_storage_owner_prepare_raft_schema_control(
+    owner: ?*anyopaque,
+    request: *const RaftSchemaOwnerApplyRequest,
+    out_prepared: *RaftSchemaOwnerPreparationResult,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+pub const RaftSchemaOwnerPreparedApplyRequest = extern struct {
+    pub const operation: u32 = 4;
+    version: u32 = abi_version,
+    _reserved: u32 = 0,
+    prepared: ?*anyopaque = null,
+    /// Must match the actual committed entry used for preparation. A ticket
+    /// cannot be rebound to a different entry, owner, or physical generation.
+    term: u64 = 0,
+    index: u64 = 0,
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_apply_prepared_raft_schema_control(
+    owner: ?*anyopaque,
+    request: *const RaftSchemaOwnerPreparedApplyRequest,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+/// Idempotent for stale/foreign IDs. Waits for entered apply invocations;
+/// potentially large prepared-buffer destruction never runs on node progress.
+pub extern fn antfly_storage_owner_destroy_raft_schema_preparation(prepared: ?*anyopaque) callconv(.c) void;
+
+/// Read-only native schema progress. No caller-selected root, receipt position,
+/// publication flag or opaque mutation payload is accepted by this port.
+pub const NativeSchemaOwnerObservationRequest = extern struct {
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    binding_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_native_schema_observation_json(
+    owner: ?*anyopaque,
+    request: *const NativeSchemaOwnerObservationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Actual committed owner observation; no request watermark or root identity.
+/// ABI 98 also decodes the terminal schema-publication release control.
+pub const RaftSchemaOwnerObservationRequest = extern struct {
+    pub const operation: u32 = 8;
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    binding_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_raft_schema_observation_json(
+    owner: ?*anyopaque,
+    request: *const RaftSchemaOwnerObservationRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+/// Trusted native owner control. Descriptor and raw immutable payload are
+/// separate so schema-sized inputs never become JSON/base64 byte arrays.
+/// Empty page payload asks the owner to prepare one bounded page locally.
+pub const NativeSchemaOwnerControlRequest = extern struct {
+    pub const operation: u32 = 9;
+    version: u32 = abi_version,
+    records: u32 = 1024,
+    time_ns: u64 = 5_000_000,
+    table_name: BorrowedBytes = .{},
+    descriptor_json: BorrowedBytes = .{},
+    payload: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+/// Read-only independently compiled candidate and actual owner cut. Raw ASVI
+/// inputs are separate from the bounded descriptor, never JSON/base64 arrays.
+pub const SchemaOwnerPreparationRequest = extern struct {
+    pub const operation: u32 = 10;
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    descriptor_json: BorrowedBytes = .{},
+    inputs: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+/// Read-only preparation of a deterministic Raft page/debt command. No term,
+/// index, row payload or caller-selected commit position is accepted.
+pub const SchemaOwnerProposalRequest = extern struct {
+    pub const operation: u32 = 12;
+    version: u32 = abi_version,
+    records: u32 = 1024,
+    time_ns: u64 = 5_000_000,
+    table_name: BorrowedBytes = .{},
+    descriptor_json: BorrowedBytes = .{},
+    control: ControlledJsonOperationRequest = .{},
+};
+pub const SchemaOwnerProposalResult = extern struct {
+    version: u32 = abi_version,
+    _reserved: u32 = 0,
+    root_generation: u64 = 0,
+    physical_root_incarnation_le: [16]u8 = @splat(0),
+    /// Owned raw ASVR bytes, not JSON/base64. Empty means reconciliation has
+    /// no outstanding page; the caller must reobserve, never invent progress.
+    command: OwnedBytes = .{},
+};
+pub extern fn antfly_storage_owner_prepare_schema_proposal(
+    owner: ?*anyopaque,
+    request: *const SchemaOwnerProposalRequest,
+    out_response: *SchemaOwnerProposalResult,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+pub extern fn antfly_storage_owner_schema_preparation_json(
+    owner: ?*anyopaque,
+    request: *const SchemaOwnerPreparationRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+/// Bounded full-image audit. Only the trusted owner adapter selects the local
+/// signing root; raw immutable inputs never become JSON/base64 byte arrays.
+pub const SchemaOwnerAuditRequest = extern struct {
+    pub const operation: u32 = 11;
+    version: u32 = abi_version,
+    records: u32 = 1024,
+    time_ns: u64 = 5_000_000,
+    table_name: BorrowedBytes = .{},
+    binding_json: BorrowedBytes = .{},
+    inputs: BorrowedBytes = .{},
+    signing_root_dir: BorrowedBytes = .{},
+    signing_root_incarnation_le: [16]u8 = @splat(0),
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_schema_audit_json(
+    owner: ?*anyopaque,
+    request: *const SchemaOwnerAuditRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_native_schema_control_json(
+    owner: ?*anyopaque,
+    request: *const NativeSchemaOwnerControlRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
 
 pub extern fn antfly_storage_owner_native_fk_generation_control_json(
     owner: ?*anyopaque,
@@ -1123,7 +1699,7 @@ pub const HASeedOperation = enum(u32) {
 /// Private owner discovery is physical metadata, not public catalog routing.
 pub const HiddenRestoreRequest = extern struct {
     version: u32 = abi_version,
-    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4 },
+    operation: enum(u32) { read_bootstrap = 0, capture_snapshot = 1, capture_public_snapshot = 2, read_initial_child = 3, cancel_initial_child_retirement = 4, inspect_native_root = 5, replace_native_empty = 6 },
     context: ?*anyopaque = null,
     path: BorrowedBytes = .{},
     table_name: BorrowedBytes = .{},
@@ -1131,6 +1707,8 @@ pub const HiddenRestoreRequest = extern struct {
     scope: [32]u8 = @splat(0),
     snapshot_token: BorrowedBytes = .{},
     destination_root: BorrowedBytes = .{},
+    native_inspection_json: BorrowedBytes = .{},
+    native_image_json: BorrowedBytes = .{},
 };
 
 pub extern fn antfly_storage_owner_hidden_restore_json(owner: ?*anyopaque, request: *const HiddenRestoreRequest, out_result: *OwnedBytes) Status;
@@ -1245,6 +1823,12 @@ pub const ReconcileState = enum(u32) {
 
 /// Advance one bounded schema/index/restore desired-state quantum. The target
 /// index is optional; an empty slice reconciles the complete table contract.
+/// A staged request requires a successful publication callback before any
+/// mutation. Older owners reject this request version before inspecting it.
+pub const staged_reconcile_version = abi_version ^ 0x4000_0000;
+/// A shared inspection must never fall through to ordinary configuration.
+pub const inspect_reconcile_version = abi_version ^ 0x2000_0000;
+
 pub const ReconcileRequest = extern struct {
     version: u32 = abi_version,
     advance_index_repair: u8 = 0,
@@ -1270,6 +1854,7 @@ pub const RepairControls = extern struct {
     estimated_candidate_bytes: u64 = 0,
     max_activation_gap_sequences: u64 = 200,
     max_convergence_rounds: u32 = 32,
+    replica_local_only: u8 = 0,
     max_activation_pause_ms: u64 = 250,
 };
 
@@ -1287,6 +1872,7 @@ pub const ReconcileResult = extern struct {
     repair_paused: u64 = 0,
     repair_busy: u64 = 0,
     repair_disk_waits: u64 = 0,
+    repair_continuation: u64 = 0,
     next_retry_at_ms: u64 = 0,
     restore_repair_attempted: u64 = 0,
     restore_repair_progressed: u64 = 0,
@@ -1300,6 +1886,10 @@ pub const WriteAdmissionRequest = extern struct {
     /// Empty probes return the compiled owner's grouping capability without
     /// serializing or parsing ordinary writes on tables that have no groups.
     request_json: BorrowedBytes = .{},
+    execution_deadline_ns: u64 = 0,
+    has_execution_deadline: u8 = 0,
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
 };
 
 pub const TableRequest = extern struct {
@@ -1345,16 +1935,30 @@ pub const MaintenanceResult = extern struct {
     next_wake_delay_ns: u64 = 0,
 };
 
+pub const max_retention_participants_bytes: usize = 1024 * 1024;
 pub const TransactionStatusRequest = extern struct {
     version: u32 = abi_version,
     _reserved0: u32 = 0,
     table_name: BorrowedBytes = .{},
     txn_id: TxnId = .{},
+    /// Private exact existing-participant owner, fixed canonical 88 bytes.
+    external_owner: BorrowedBytes = .{},
+    include_retention: u32 = 0,
+    _reserved1: u32 = 0,
+    retention_group_id: u64 = 0,
+    retention_native_pin: BorrowedBytes = .{},
 };
 
 pub const TransactionStatusResult = extern struct {
     version: u32 = abi_version,
     status: TxnStatus = .pending,
+    retention_included: u32 = 0,
+    coordinator: u32 = 0,
+    prepared: u32 = 0,
+    intents_resolved: u32 = 0,
+    participant_count: u32 = 0,
+    _reserved0: u32 = 0,
+    participants_json: OwnedBytes = .{},
 };
 
 pub const BulkProgressPhase = enum(u32) {
@@ -1584,6 +2188,7 @@ pub extern fn antfly_storage_owner_restore_control_json(
 /// of JSON: process-local callbacks and absolute monotonic deadlines must not
 /// be lost or reconstructed as a fresh timeout at a compiled boundary.
 pub const QueryOperationRequest = query_abi.QueryOperationRequest;
+pub const query_request_version = query_abi.query_request_version;
 
 pub const ArtifactOperation = enum(u32) {
     corrupt_embedding = 0,
@@ -1619,6 +2224,8 @@ pub extern fn antfly_storage_context_create(
 /// Returns `busy` while any owner still borrows the context. Null destruction
 /// is idempotent and succeeds.
 pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) Status;
+/// Interrupt optional physical maintenance before the context owner joins its workers.
+pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed
 /// enrichment workers. Attachment is allowed only before table owners open.
@@ -1638,6 +2245,7 @@ pub extern fn antfly_storage_context_configure_native_queries(context: ?*anyopaq
 /// the configured secret facade per request. Configure before opening any
 /// table owner; empty values clear the defaults.
 pub extern fn antfly_storage_context_configure_inference_defaults(context: ?*anyopaque, api_url: BorrowedBytes, api_key: BorrowedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_context_configure_inference_connections(context: ?*anyopaque, connections: ?*const anyopaque) callconv(.c) Status;
 
 /// Replaces the context-owned remote-content security snapshot before any
 /// table owner opens. The payload is a ContentSecurityConfig JSON object.
@@ -1650,6 +2258,8 @@ pub extern fn antfly_storage_context_metrics(
     context: ?*anyopaque,
     out_result: *ContextMetricsResult,
 ) callconv(.c) Status;
+pub extern fn antfly_storage_context_relation_lifetime(context: ?*anyopaque, request: *const RelationLifetimeContextRequest, out_result: *RelationLifetimeContextResult) callconv(.c) Status;
+pub extern fn antfly_storage_owner_close_fallible(owner: ?*anyopaque) callconv(.c) Status;
 
 /// Retires process-wide decoded storage state after an atomic generation
 /// replacement. Existing borrowers remain valid; subsequent owners must load
@@ -1666,6 +2276,7 @@ pub extern fn antfly_storage_system_store_close(store: ?*anyopaque) callconv(.c)
 pub extern fn antfly_storage_system_store_sync(store: ?*anyopaque, force: u8) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_read(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_store_begin_current_scan(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_storage_system_store_writes_serialized(store: ?*anyopaque) callconv(.c) u8;
 pub extern fn antfly_storage_system_store_begin_write(store: ?*anyopaque, out_txn: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_get(txn: ?*anyopaque, key: BorrowedBytes, out_value: *BorrowedBytes) callconv(.c) Status;
 pub extern fn antfly_storage_system_read_open_cursor(txn: ?*anyopaque, out_cursor: *?*anyopaque) callconv(.c) Status;
@@ -1720,10 +2331,26 @@ pub extern fn antfly_metadata_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const MetadataApplyBatchRequest,
 ) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_enroll_quepaxa_group(
+    store: ?*anyopaque,
+    request: *const MetadataApplyGroupRequest,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_apply_quepaxa_entry(
+    store: ?*anyopaque,
+    request: *const MetadataApplyBatchRequest,
+    prior: *const [32]u8,
+    next: *const [32]u8,
+) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_build_snapshot(
     store: ?*anyopaque,
     request: *const MetadataApplyGroupRequest,
     out_snapshot: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_metadata_apply_store_install_quepaxa_snapshot(
+    store: ?*anyopaque,
+    request: *const MetadataApplySnapshotRequest,
+    prior: ?*const [32]u8,
+    next: *const [32]u8,
 ) callconv(.c) Status;
 pub extern fn antfly_metadata_apply_store_install_snapshot(
     store: ?*anyopaque,
@@ -1745,17 +2372,25 @@ pub extern fn antfly_metadata_apply_store_projection(
     request: *const MetadataProjectionRequest,
     out_json: *OwnedBytes,
 ) callconv(.c) Status;
-pub const MetadataSessionReadOperation = enum(u32) { get, first, last, next, prev, seek_at_or_after, seek_at_or_before };
+/// Stored receipts may exceed one Raft frame after a bounded splice.
+pub const metadata_session_max_value_bytes = (32 << 20) + (64 << 10);
+pub const MetadataSessionReadOperation = enum(u32) { get, first, last, next, prev, seek_at_or_after, seek_at_or_before, get_range, count_prefix, prefix_page, probe_prefix };
 pub const MetadataSessionReadRequest = extern struct {
     version: u32 = abi_version,
     operation: MetadataSessionReadOperation,
     key: BorrowedBytes = .{},
+    offset: u64 = 0,
+    length: u32 = 0,
 };
 /// A retained, namespace-scoped metadata read. Concrete transactions remain
 /// kernel-owned; cursor replies are binary key-length/key/value envelopes.
 pub extern fn antfly_metadata_session_read_open(store: ?*anyopaque, request: *const MetadataApplyGroupRequest, out_read: *?*anyopaque) callconv(.c) Status;
 pub extern fn antfly_metadata_session_read_invoke(read: ?*anyopaque, request: *const MetadataSessionReadRequest, out_value: *OwnedBytes) callconv(.c) Status;
 pub extern fn antfly_metadata_session_read_close(read: ?*anyopaque) callconv(.c) void;
+pub extern fn antfly_metadata_session_cursor_open(read: ?*anyopaque, out_cursor: *?*anyopaque) callconv(.c) Status;
+pub extern fn antfly_metadata_session_cursor_invoke(cursor: ?*anyopaque, request: *const MetadataSessionReadRequest, out_value: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_metadata_session_cursor_close(cursor: ?*anyopaque) callconv(.c) void;
+
 pub extern fn antfly_metadata_apply_store_add_listeners(
     store: ?*anyopaque,
     request: *const MetadataListenerRequest,
@@ -1781,6 +2416,12 @@ pub extern fn antfly_data_apply_store_close(store: ?*anyopaque) callconv(.c) voi
 pub extern fn antfly_data_apply_store_apply_batch(
     store: ?*anyopaque,
     request: *const DataApplyBatchRequest,
+) callconv(.c) Status;
+
+pub extern fn antfly_data_apply_store_identified_entry(
+    store: ?*anyopaque,
+    request: *const DataApplyIdentifiedRequest,
+    out_result: *DataApplyIdentifiedResult,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_build_snapshot(
@@ -1908,6 +2549,12 @@ pub extern fn antfly_storage_owner_configure(
     request: *const ConfigureRequest,
 ) callconv(.c) Status;
 
+/// The table has grouped enrichment sources (request JSON is validated).
+pub const write_admission_has_groups: u8 = 1;
+/// The table has enrichment field mappings (`seed: {field, ...}`): any
+/// document write may carry artifact seeds (#1791).
+pub const write_admission_has_seed_mappings: u8 = 2;
+
 pub extern fn antfly_storage_owner_reconcile(
     owner: ?*anyopaque,
     request: *const ReconcileRequest,
@@ -1916,11 +2563,18 @@ pub extern fn antfly_storage_owner_reconcile(
 
 /// Checks the resident owner's complete write-admission policy before a
 /// distributed leader commits work to Raft. A busy result means the write is
-/// currently backpressured and must not be proposed.
+/// currently backpressured and must not be proposed. `out_flags` carries
+/// `write_admission_has_groups` and `write_admission_has_seed_mappings`.
 pub extern fn antfly_storage_owner_preflight_write_admission(
     owner: ?*anyopaque,
     request: *const WriteAdmissionRequest,
-    out_has_groups: *u8,
+    out_flags: *u8,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_prepare_enrichments(
+    owner: ?*anyopaque,
+    request: *const WriteAdmissionRequest,
+    out_command: *OwnedBytes,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_owner_find_median_key(
@@ -1969,6 +2623,122 @@ pub extern fn antfly_storage_owner_replicated_batch_at_raft_entry_json(
     out_response: *OwnedBytes,
 ) callconv(.c) Status;
 
+/// Additive source-plan operations reuse the stable JSON headers. Only trusted
+/// native-owner callers may invoke them after qualifying the physical root.
+pub extern fn antfly_storage_owner_native_source_plan_control(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_plan_control(owner: ?*anyopaque, request: *const ReplicatedBatchAtRaftEntryRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_scope_control(owner: ?*anyopaque, request: *const ReplicatedBatchAtRaftEntryRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_scope_outcome(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_legacy_terminal_resolution(owner: ?*anyopaque, request: *const ReplicatedBatchAtRaftEntryRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_producer_closure(owner: ?*anyopaque, request: *const ReplicatedBatchAtRaftEntryRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_retirement(owner: ?*anyopaque, request: *const ReplicatedBatchAtRaftEntryRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_retirement_outcome(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_legacy_recovery_inventory(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_legacy_terminal_outcome(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_producer_closure_observation(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_scope_observation(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_checkpoint_observation(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_plan_observation(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_source_plan_chunk(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_source_plan_outcome(owner: ?*anyopaque, request: *const JsonOperationRequest, out_response: *OwnedBytes) callconv(.c) Status;
+
+/// Private committed retention command. Uses the same immutable entry identity
+/// header; its request/response JSON are typed history command/outcome values.
+pub extern fn antfly_storage_owner_ordered_history_control_json(
+    owner: ?*anyopaque,
+    request: *const ReplicatedBatchAtRaftEntryRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Read-only exact outcome lookup; request and response are bounded typed JSON.
+pub extern fn antfly_storage_owner_ordered_history_outcome(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Read-only native/ordered lease observation, bound to the exact request.
+pub extern fn antfly_storage_owner_history_grant(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Coherent retained coordinator record/admission read; owned bounded JSON.
+pub extern fn antfly_storage_owner_history_decision(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Read-only native completion admission preconditions at the actual root.
+pub extern fn antfly_storage_owner_history_admission(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_history_publication(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_history_resolution(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+/// Private page request JSON contains the retained position and required cut;
+/// the response is the bounded HPG1 binary page envelope, not JSON.
+pub extern fn antfly_storage_owner_artifact_publication_history(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+pub const SplitImportProgress = extern struct {
+    transition_id: u64 = 0,
+    attempt_epoch: u64 = 0,
+    source_group_id: u64 = 0,
+    destination_group_id: u64 = 0,
+    sequence: u64 = 0,
+    complete: u8 = 0,
+    _reserved: [7]u8 = @splat(0),
+};
+
+pub extern fn antfly_storage_owner_split_import_progress(
+    owner: ?*anyopaque,
+    expected_start: BorrowedBytes,
+    expected_end: BorrowedBytes,
+    out_progress: *SplitImportProgress,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_split_history_policy(
+    owner: ?*anyopaque,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_storage_owner_split_history_cut(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_storage_owner_merge_history_cut(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_history_page(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+pub extern fn antfly_storage_owner_ordered_history_bootstrap_page(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
+    out_response: *OwnedBytes,
+) callconv(.c) Status;
+
 pub extern fn antfly_storage_owner_native_initial_child_control_json(
     owner: ?*anyopaque,
     request: *const NativeInitialChildControlRequest,
@@ -2009,6 +2779,12 @@ pub extern fn antfly_storage_owner_source_artifact_json(
     out: *OwnedBytes,
 ) Status;
 
+pub extern fn antfly_data_apply_store_begin_staged_group(
+    store: ?*anyopaque,
+    request: *const DataApplyGroupRequest,
+    out_transition: *?*anyopaque,
+) Status;
+
 pub extern fn antfly_storage_owner_online_merge_io_json(
     owner: ?*anyopaque,
     request: *const ControlledJsonOperationRequest,
@@ -2025,6 +2801,12 @@ pub extern fn antfly_storage_backup_pin_reclaim_json(
     context: ?*anyopaque,
     request: *const BackupPinReclaimRequest,
     out_response: *OwnedBytes,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_snapshot_prepare_import(
+    request: *const SnapshotPrepareRequest,
+    origin: *const [32]u8,
+    out_snapshot: *?*anyopaque,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_snapshot_prepare(
@@ -2093,6 +2875,13 @@ pub extern fn antfly_storage_owner_scan_stream(
 pub extern fn antfly_storage_owner_scan_ndjson(
     owner: ?*anyopaque,
     request: *const ControlledJsonOperationRequest,
+    out_response: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_sql_maintenance_json(
+    owner: ?*anyopaque,
+    request: *const JsonOperationRequest,
     out_response: *OwnedBytes,
     out_failure: *FailureIdentity,
 ) callconv(.c) Status;
@@ -2228,6 +3017,13 @@ pub extern fn antfly_storage_wal_open(
 
 pub extern fn antfly_storage_wal_close(wal: ?*anyopaque) callconv(.c) void;
 
+/// Static append admission; does not reserve space or advance the WAL.
+pub extern fn antfly_storage_wal_admit_append_bytes(
+    wal: ?*anyopaque,
+    version: u32,
+    data_len: u64,
+) callconv(.c) Status;
+
 pub extern fn antfly_storage_wal_append(
     wal: ?*anyopaque,
     request: *const WalAppendRequest,
@@ -2289,6 +3085,18 @@ pub const RelationalTransitionReadRequest = extern struct {
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
 };
+pub const NativePublicationCaptureControlRequest = extern struct {
+    pub const operation: u32 = 13;
+    version: u32 = abi_version,
+    control: ControlledJsonOperationRequest = .{},
+};
+pub extern fn antfly_storage_owner_native_publication_capture_control(
+    owner: ?*anyopaque,
+    request: *const NativePublicationCaptureControlRequest,
+    out_result: *OwnedBytes,
+    out_failure: *FailureIdentity,
+) callconv(.c) Status;
+
 pub extern fn antfly_storage_owner_relational_transition_read(
     owner: ?*anyopaque,
     request: *const RelationalTransitionReadRequest,
@@ -2317,3 +3125,15 @@ pub extern fn antfly_storage_wal_append_idempotent(
 
 /// Snapshot JSON uses an independent version so cache/budget ABI layouts do not change.
 pub extern fn antfly_storage_context_pipeline_metrics_json(context: ?*anyopaque, version: u32, out_json: *OwnedBytes) callconv(.c) Status;
+
+test "metadata schema preflight appends after published projection ordinals" {
+    const std = @import("std");
+    try std.testing.expectEqual(@as(u32, 76), @backingInt(MetadataProjectionKind.poll_ha_outbox));
+    try std.testing.expectEqual(@as(u32, 77), @backingInt(MetadataProjectionKind.catalog_table_projection));
+    try std.testing.expectEqual(@as(u32, 78), @backingInt(MetadataProjectionKind.native_snapshot_rows));
+    try std.testing.expectEqual(@as(u32, 79), @backingInt(MetadataProjectionKind.native_snapshot_capture));
+    try std.testing.expectEqual(@as(u32, 80), @backingInt(MetadataProjectionKind.native_root_producer_cohort));
+    try std.testing.expectEqual(@as(u32, 81), @backingInt(MetadataProjectionKind.native_root_producer_cohort_sealed));
+    try std.testing.expectEqual(@as(u32, 82), @backingInt(MetadataProjectionKind.schema_validation_preflight));
+    try std.testing.expectEqual(@as(u32, 84), @backingInt(MetadataProjectionKind.catalog_table_definition));
+}

@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import struct
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -69,12 +70,25 @@ def _export_table(table, root):
     def put(key, payload):
         path = objects / key
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(
+        encoded = (
             b"AFOBJ001"
             + struct.pack("<QI", len(payload), 0)
             + hashlib.sha256(payload).hexdigest().encode()
             + payload
         )
+        # Model object PUT semantics: readers see a complete old or new object.
+        # Immutable warehouse objects must also retain their bytes and identity
+        # across exports instead of invalidating every cached manifest.
+        if path.exists() and path.read_bytes() == encoded:
+            return
+        output = tempfile.NamedTemporaryFile(dir=root, prefix=".export-", delete=False)
+        staging = Path(output.name)
+        try:
+            with output:
+                output.write(encoded)
+            os.replace(staging, path)
+        finally:
+            staging.unlink(missing_ok=True)
 
     avro_files = []
     exported_lengths = {}
@@ -96,6 +110,7 @@ def _export_table(table, root):
                         if not k.startswith("avro.")
                     },
                     records,
+                    hashlib.sha256(payload).digest()[:16],
                 )
             )
             continue
@@ -104,12 +119,19 @@ def _export_table(table, root):
         put(path.relative_to(directory).as_posix(), payload)
     # Manifest-list lengths describe the rewritten Avro payloads exactly.
     avro_files.sort(key=lambda entry: bool(entry[4] and "manifest_path" in entry[4][0]))
-    for path, schema, codec, metadata, records in avro_files:
+    for path, schema, codec, metadata, records, sync_marker in avro_files:
         for record in records:
             if "manifest_path" in record:
                 record["manifest_length"] = exported_lengths[record["manifest_path"]]
         out = io.BytesIO()
-        fastavro.writer(out, schema, records, codec=codec, metadata=metadata)
+        fastavro.writer(
+            out,
+            schema,
+            records,
+            codec=codec,
+            metadata=metadata,
+            sync_marker=sync_marker,
+        )
         payload = out.getvalue()
         key = path.relative_to(directory).as_posix()
         exported_lengths["object://antfly/" + key] = len(payload)
@@ -122,6 +144,94 @@ def _export_table(table, root):
     put("metadata/version-hint.text", b"1\n")
 
 
+def test_iceberg_export_preserves_immutable_objects_across_refresh(tmp_path):
+    fastavro = pytest.importorskip("fastavro")
+    warehouse = tmp_path / "warehouse"
+    metadata = warehouse / "metadata"
+    metadata.mkdir(parents=True)
+    manifest = metadata / "manifest.avro"
+    manifest_list = metadata / "list.avro"
+    with manifest.open("wb") as output:
+        fastavro.writer(
+            output,
+            {
+                "type": "record",
+                "name": "Entry",
+                "fields": [{"name": "data_file", "type": "string"}],
+            },
+            [{"data_file": (warehouse / "part.parquet").as_uri()}],
+        )
+    with manifest_list.open("wb") as output:
+        fastavro.writer(
+            output,
+            {
+                "type": "record",
+                "name": "Manifest",
+                "fields": [
+                    {"name": "manifest_path", "type": "string"},
+                    {"name": "manifest_length", "type": "long"},
+                ],
+            },
+            [
+                {
+                    "manifest_path": manifest.as_uri(),
+                    "manifest_length": manifest.stat().st_size,
+                }
+            ],
+        )
+    first_metadata = metadata / "0001.metadata.json"
+    first_metadata.write_text(
+        json.dumps({"snapshot": 1, "manifest-list": manifest_list.as_uri()})
+    )
+
+    class Table:
+        metadata_location = first_metadata.as_uri()
+
+        def location(self):
+            return warehouse.as_uri()
+
+    table = Table()
+    root = tmp_path / "objects"
+    _export_table(table, root)
+    objects = root / "buckets" / "antfly" / "objects"
+    before = {
+        path.relative_to(objects): (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in objects.rglob("*")
+        if path.is_file()
+    }
+    _export_table(table, root)
+    for relative, (payload, modified) in before.items():
+        assert (objects / relative).read_bytes() == payload
+        assert (objects / relative).stat().st_mtime_ns == modified
+    records = list(
+        fastavro.reader(io.BytesIO((objects / "metadata/list.avro").read_bytes()[84:]))
+    )
+    assert records == [
+        {
+            "manifest_path": "object://antfly/metadata/manifest.avro",
+            "manifest_length": len((objects / "metadata/manifest.avro").read_bytes())
+            - 84,
+        }
+    ]
+    second_metadata = metadata / "0002.metadata.json"
+    second_metadata.write_text(
+        json.dumps({"snapshot": 2, "manifest-list": manifest_list.as_uri()})
+    )
+    table.metadata_location = second_metadata.as_uri()
+    _export_table(table, root)
+    for relative, (payload, modified) in before.items():
+        if relative == Path("metadata/v1.metadata.json"):
+            continue  # Only the publication alias advances to the new snapshot.
+        assert (objects / relative).read_bytes() == payload
+        assert (objects / relative).stat().st_mtime_ns == modified
+    assert (
+        json.loads((objects / "metadata/v1.metadata.json").read_bytes()[84:])[
+            "snapshot"
+        ]
+        == 2
+    )
+
+
 def test_real_iceberg_snapshots_schema_ids_partitions_deletes_and_restart(tmp_path):
     # e2e-full installs these extras. Missing dependencies must fail that suite.
     if not os.environ.get("ANTFLY_E2E_FULL_LAKE"):
@@ -131,6 +241,7 @@ def test_real_iceberg_snapshots_schema_ids_partitions_deletes_and_restart(tmp_pa
         pytest.importorskip("psycopg")
     import psycopg
     import pyarrow as pa
+    import pyarrow.parquet as pq
     from pyiceberg.catalog.sql import SqlCatalog
     from pyiceberg.partitioning import PartitionField, PartitionSpec
     from pyiceberg.schema import Schema
@@ -268,10 +379,67 @@ def test_real_iceberg_snapshots_schema_ids_partitions_deletes_and_restart(tmp_pa
             )
             assert response.ok, response.text + server.debug_logs()
             resource = response.json()
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
+
+        parquet_root = tmp_path / "external-parquet"
+        objects = parquet_root / "buckets" / "antfly" / "objects"
+        objects.mkdir(parents=True)
+        stream = pa.BufferOutputStream()
+        pq.write_table(pa.table({"id": [1]}), stream)
+        payload = stream.getvalue().to_pybytes()
+        (objects / "rows.parquet").write_bytes(
+            b"AFOBJ001"
+            + struct.pack("<QI", len(payload), 0)
+            + hashlib.sha256(payload).hexdigest().encode()
+            + payload
+        )
+        request(
+            "/tables/parquet_events",
+            {
+                "num_shards": 1,
+                "schema": {
+                    "storage_mode": "relational",
+                    "base_source": {
+                        "kind": "external",
+                        "table_id": "parquet_events",
+                        "format": "parquet",
+                        "uri": parquet_root.as_uri(),
+                    },
+                },
+            },
+        )
+        assert sql("SELECT id FROM parquet_events") == [["1"]]
+        for name in ("ice_events", "parquet_events"):
+            status = requests.get(
+                f"{server.api_url}/tables/{name}/sources/managed",
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                timeout=30,
+            )
+            assert status.ok, status.text
+            source_status = status.json()
+            assert not source_status["cdc_supported"]
+            destination = source_status["destination_contract"]
+            assert destination["input"] == (
+                "committed_snapshots" if name == "ice_events" else "unavailable"
+            )
+            assert destination["committed_history"] == "unavailable"
+            assert not destination["outbound"]["document_committed"]
+            row_feed = requests.post(
+                server.api_url + "/changefeeds",
+                auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+                headers={"Idempotency-Key": f"{name}-row-bootstrap"},
+                json={
+                    "tables": [name],
+                    "start": "snapshot_then_changes",
+                    "include": "rows",
+                },
+                timeout=30,
+            )
+            assert row_feed.status_code == 501, row_feed.text + server.debug_logs()
+            assert row_feed.json()["error"] == "changefeed_capability_unsupported"
 
         for cold in (False, True):
             if cold:
@@ -321,6 +489,33 @@ def test_real_iceberg_snapshots_schema_ids_partitions_deletes_and_restart(tmp_pa
                 assert connection.execute(
                     "SELECT id, title FROM ice_events WHERE region = 'east' ORDER BY id"
                 ).fetchall() == [(4, "four"), (6, "six")]
+        before_rewrite = sql("SELECT id, title FROM ice_events ORDER BY id")
+        previous_snapshot = table.current_snapshot().snapshot_id
+        table.overwrite(table.scan().to_arrow())
+        rewritten_snapshot = table.current_snapshot().snapshot_id
+        assert rewritten_snapshot != previous_snapshot
+        _export_table(table, root)
+
+        detail = requests.get(
+            server.api_url + "/tables/ice_events",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            timeout=30,
+        )
+        detail.raise_for_status()
+        reconciled = request(
+            "/tables/ice_events/lake/reconcile", {"table_id": detail.json()["table_id"]}
+        )
+        assert str(reconciled["snapshot_id"]) == str(rewritten_snapshot)
+        assert sql("SELECT id, title FROM ice_events ORDER BY id") == before_rewrite
+        rewritten_feed = requests.post(
+            server.api_url + "/changefeeds",
+            auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
+            headers={"Idempotency-Key": "external-iceberg-rewritten-snapshot"},
+            json={"tables": ["ice_events"], "include": "rows"},
+            timeout=30,
+        )
+        assert rewritten_feed.status_code == 501, rewritten_feed.text
+        assert rewritten_feed.json()["error"] == "changefeed_capability_unsupported"
         failed = False
     finally:
         server.stop(test_failed=failed)
@@ -443,9 +638,9 @@ def test_indexed_metadata_conjunctions_preserve_sort_and_cursor_pages(
             sparse_resource = call("GET", "/tables/sort_pages/indexes/sparse_native")
             dense_resource = call("GET", "/tables/sort_pages/indexes/dense_native")
             if (
-                resource["status"]["readiness"]["queryable"]
-                and sparse_resource["status"]["readiness"]["queryable"]
-                and dense_resource["status"]["readiness"]["queryable"]
+                resource["status"]["milestones"]["queryable"]["reached"]
+                and sparse_resource["status"]["milestones"]["queryable"]["reached"]
+                and dense_resource["status"]["milestones"]["queryable"]["reached"]
             ):
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
@@ -828,7 +1023,7 @@ def test_fragmented_text_hierarchy_preserves_boolean_scores_and_restart(
         deadline = time.monotonic() + 300
         while True:
             resource = call("GET", "/tables/fragmented/indexes/body_text")
-            if resource["status"]["readiness"]["queryable"]:
+            if resource["status"]["milestones"]["queryable"]["reached"]:
                 break
             assert time.monotonic() < deadline, str(resource) + server.debug_logs()
             time.sleep(0.1)
@@ -1197,6 +1392,14 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
     failed = True
     try:
 
+        def publication_pending(response):
+            # Fresh receipt-constrained reads can race publication's binding
+            # replacement. Rebind only this exact conflict; keep all deadlines.
+            return response.status_code == 503 or (
+                response.status_code == 409
+                and response.json() == {"error": "catalog changed during query binding"}
+            )
+
         def call(method, path, body=None):
             response = requests.request(
                 method,
@@ -1318,7 +1521,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
         deadline = time.monotonic() + 120
         while True:
             index = call("GET", "/tables/wal_windows/indexes/body_text")
-            if index["status"]["readiness"]["queryable"]:
+            if index["status"]["milestones"]["queryable"]["reached"]:
                 probe = call(
                     "POST",
                     "/tables/wal_windows/query",
@@ -1380,7 +1583,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
             )
             if response.ok:
                 break
-            assert response.status_code == 503 and time.monotonic() < deadline, (
+            assert publication_pending(response) and time.monotonic() < deadline, (
                 response.text + server.debug_logs()
             )
             time.sleep(0.1)
@@ -1516,6 +1719,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
         assert len(next_page["hits"]["hits"]) == 5, next_page
         hybrid_request = None
         hybrid_first = None
+        stale_sparse_request = None
         if vector_kind:
             embeddings = {}
             if vector_kind in ("dense", "hybrid"):
@@ -1537,7 +1741,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                         value["responses"][0] if "responses" in value else value
                     )
                     break
-                assert response.status_code == 503 and time.monotonic() < deadline, (
+                assert publication_pending(response) and time.monotonic() < deadline, (
                     response.text + server.debug_logs()
                 )
                 time.sleep(0.1)
@@ -1564,6 +1768,24 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                 enrichment
             )
             hybrid_request["remote_snapshot"] = hybrid_first["remote_snapshot"]
+
+            # A retained cut covers the recipes selected when it was issued.
+            # Capture the sparse recipe at this same accepted watermark rather
+            # than adding it later to a dense-only cut. Reuse it after updates
+            # and restart to check stale-vector suppression at the pinned cut.
+            stale_sparse_request = dict(
+                query,
+                embeddings={"sparse_native": {"indices": [1], "values": [1]}},
+                filter_query={"term": {"path": "/id", "value": 0}},
+                fields=["id"],
+            )
+            stale_sparse_request.pop("full_text_search")
+            stale_sparse_request.pop("highlight")
+            stale_sparse = call(
+                "POST", "/tables/wal_windows/query", stale_sparse_request
+            )
+            assert stale_sparse["hits"]["hits"] == [], stale_sparse
+            stale_sparse_request["remote_snapshot"] = stale_sparse["remote_snapshot"]
 
             def retained_artifact(artifact_id, *, raw=False):
                 checksum = artifact_id.split(":")[1]
@@ -1647,7 +1869,7 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                     latest = response.json()
                     latest = latest["responses"][0] if "responses" in latest else latest
                     break
-                assert response.status_code == 503 and time.monotonic() < deadline, (
+                assert publication_pending(response) and time.monotonic() < deadline, (
                     response.text + server.debug_logs()
                 )
                 time.sleep(0.1)
@@ -1721,12 +1943,9 @@ def test_native_iceberg_accepted_text_windows_and_retained_cut_restart(
                 }, selected
                 # Replacement vectors use a different coordinate, so querying
                 # the old sparse coordinate cannot return the archived image.
-                stale_vector = dict(
-                    vector_only,
-                    embeddings={"sparse_native": {"indices": [1], "values": [1]}},
-                    filter_query={"term": {"path": "/id", "value": 0}},
+                selected = call(
+                    "POST", "/tables/wal_windows/query", stale_sparse_request
                 )
-                selected = call("POST", "/tables/wal_windows/query", stale_vector)
                 assert selected["hits"]["hits"] == [], selected
             repeated = call("POST", "/tables/wal_windows/query", pinned)
             assert repeated["hits"] == first["hits"]
@@ -1892,8 +2111,8 @@ def test_cold_indexed_iceberg_queries_use_publication_file_navigation(
         )
         deadline = time.monotonic() + 300
         while not call("GET", "/tables/cold_navigation/indexes/body_text")["status"][
-            "readiness"
-        ]["queryable"]:
+            "milestones"
+        ]["queryable"]["reached"]:
             assert time.monotonic() < deadline, server.debug_logs()
             time.sleep(0.1)
         for path in (root / "buckets/antfly/objects/metadata").glob("*.avro"):

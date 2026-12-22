@@ -65,6 +65,24 @@ security: []
 
 components:
   schemas:
+    AudioDiarizationOptions:
+      type: object
+      additionalProperties: false
+      description: "Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it."
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: "Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization."
+        model_identity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: "Optional SHA-256 pin of the diarization model revision."
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
     Error:
       type: object
       required:
@@ -292,9 +310,11 @@ components:
     # Reranking Types
     RerankRequest:
       type: object
+      additionalProperties: false
       required:
         - model
         - query
+        - documents
       properties:
         model:
           type: string
@@ -305,26 +325,18 @@ components:
           description: Search query for relevance scoring
           example: "machine learning applications"
         documents:
+          minItems: 1
           type: array
           items:
             $ref: "#/components/schemas/ChatMessageContent"
           description: |
             Documents to rerank. Each entry is a string or an array of text and image
-            content parts. Exactly one of `documents` and `prompts` is required.
+            content parts. An empty array is invalid.
           example:
             [
               "Introduction to machine learning...",
               "Deep learning fundamentals...",
             ]
-        prompts:
-          type: array
-          deprecated: true
-          items:
-            type: string
-          description: |
-            Deprecated text-only form of `documents`. Accepted so older clients keep
-            working; send `documents` instead.
-
     RerankResponse:
       type: object
       required:
@@ -438,7 +450,7 @@ components:
     AudioReadOptions:
       type: object
       additionalProperties: false
-      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option.
+      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option.
       properties:
         language:
           type: string
@@ -449,9 +461,9 @@ components:
           x-go-type-skip-optional-pointer: false
           description: Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment.
         diarization:
-          type: boolean
           x-go-type-skip-optional-pointer: false
-          description: Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding.
+          description: Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error.
+          $ref: '#/components/schemas/AudioDiarizationOptions'
     AudioReadSegment:
       type: object
       required: [text, start_ms, end_ms, text_start, text_end]
@@ -462,7 +474,12 @@ components:
         end_ms: {type: integer, format: int64, minimum: 0, description: Exclusive end in milliseconds relative to the original recording.}
         text_start: {type: integer, format: int64, minimum: 0, description: Start UTF-8 byte offset in the containing read result text.}
         text_end: {type: integer, format: int64, minimum: 0, description: Exclusive end UTF-8 byte offset in the containing read result text.}
-        speaker: {type: string, nullable: true, description: Speaker label when diarization was requested and established.}
+        speaker: {type: string, nullable: true, description: Dominant speaker of the segment when diarization was requested and established.}
+        speakers:
+          type: array
+          nullable: true
+          items: {type: string}
+          description: Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
     AudioReadMetadata:
       type: object
       required: [duration_ms]
@@ -479,6 +496,10 @@ components:
           type: array
           nullable: true
           items: {type: string}
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     ReadRequest:
       type: object
       required:
@@ -599,6 +620,10 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum: [unknown, image_pixels_top_left]
+          description: Coordinate convention reported by the reader for this region of the supplied image.
     ReadResult:
       type: object
       required:
@@ -2142,38 +2167,11 @@ components:
             Defaults to 10.
           default: 10
           example: 3
-        pool_size:
-          type: integer
-          description: |
-            Legacy compatibility field. The current Zig inference runtime does not
-            create per-model pipeline pools from this setting; configuring it has no effect.
-          deprecated: true
         prompt_cache:
           $ref: "#/components/schemas/PromptCacheConfig"
           description: Native generator prompt KV cache settings.
         kernel_jit:
           $ref: "#/components/schemas/KernelJitConfig"
-        backend_priority:
-          type: array
-          items:
-            type: string
-          description: |
-            Legacy compatibility field. The current Zig inference runtime selects a
-            backend from model metadata, explicit preload settings, and compiled capabilities;
-            configuring this list has no effect.
-          deprecated: true
-        max_queue_size:
-          type: integer
-          description: |
-            Legacy Go-runtime queue setting. The current Zig runtime does not retain
-            excess inference requests in memory and ignores this field.
-          deprecated: true
-        request_timeout:
-          type: string
-          description: |
-            Legacy Go-runtime queue/request timeout. The current Zig runtime ignores
-            this field; its HTTP listener applies a separate fixed transport timeout.
-          deprecated: true
         preload:
           type: array
           description: |
@@ -2192,12 +2190,6 @@ components:
               backend: metal
               format: gguf
               quantization: q4_k
-        max_memory_mb:
-          type: integer
-          description: |
-            Legacy compatibility field. The current Zig runtime uses explicit host,
-            backend, combined, KV, and scratch budgets instead and ignores this field.
-          deprecated: true
         model_strategies:
           type: object
           additionalProperties:
@@ -2216,24 +2208,6 @@ components:
           example:
             BAAI/bge-small-en-v1.5: eager
             mirth/chonky-mmbert-small-multilingual-1: lazy
-        allow_downloads:
-          type: boolean
-          description: |
-            Legacy compatibility field controlling whether dashboards show model
-            download commands. It defaults to true for standalone deployments;
-            managed deployments historically set it to false. Download-command
-            availability is a build-time setting in the current Zig runtime, so
-            configuring this field has no effect.
-          default: true
-          deprecated: true
-        log:
-          description: |
-            Legacy inference-local logging field. The current unified Zig runtime
-            ignores it; configure the top-level `log` object instead.
-          deprecated: true
-          allOf:
-            - $ref: "../shared/logging.yaml#/components/schemas/Config"
-
 paths:
   /embed:
     post:

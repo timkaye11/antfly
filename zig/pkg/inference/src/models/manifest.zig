@@ -19,6 +19,7 @@
 // config.json, tokenizer_config.json, and optional model_manifest.json.
 
 const std = @import("std");
+pub const inkling2_architecture = "inkling2_loop";
 const Dir = std.Io.Dir;
 const bert = @import("bert.zig");
 const deberta = @import("deberta.zig");
@@ -29,7 +30,7 @@ const gliner_boundary = @import("gliner_boundary.zig");
 const gliner_qualification = @import("gliner_boundary_qualification.zig");
 const specialty_qualification = @import("gliner_specialty_qualification.zig");
 const memorilla_qualification = @import("memorilla_qualification.zig");
-const boundary_bundle = @import("gliner_boundary_bundle.zig");
+const boundary_bundle = @import("gliner_boundary_receipt.zig");
 const compat = @import("../io/compat.zig");
 const c_file = @import("../util/c_file.zig");
 const gguf_format = @import("../gguf/format.zig");
@@ -37,6 +38,8 @@ const gguf_metadata = @import("../gguf/metadata.zig");
 const managed_receipt = @import("../registry/managed_receipt.zig");
 const build_options = @import("build_options");
 const jinja = @import("jinja");
+const glide = @import("glide.zig");
+const safetensors = @import("safetensors.zig");
 
 pub const qwen3_vl_gguf_bundle_family = "qwen3_vl_gguf_bundle/v1";
 pub const qwen3_vl_safetensors_bundle_family = "qwen3_vl_safetensors_bundle/v1";
@@ -250,6 +253,8 @@ pub const Sparse3DOutputLayout = enum {
 pub const NativeArchHint = enum {
     none,
     whisper,
+    parakeet,
+    nemotron3_diarization,
     clip,
     clap,
     florence,
@@ -302,6 +307,12 @@ pub const listing_compatibility_sidecars = [_][]const u8{
     "config_sentence_transformers.json",
     "processor_config.json",
     "tokenizer_config.json",
+    // GLiDE detection: the readout's presence, the decision config, and the
+    // NVFP4 marker that makes a checkpoint unsupported.
+    glide.decision_config_file,
+    glide.joint_config_file,
+    glide.readout_file,
+    "quant_config.json",
 };
 
 /// Resolved model configuration loaded from a model directory.
@@ -322,6 +333,11 @@ pub const ModelManifest = struct {
     onnx_logical_path: ?[]const u8 = null,
     safetensors_path: ?[]const u8 = null,
     safetensors_index_path: ?[]const u8 = null,
+    // Borrowed from the native construction snapshot's authenticated paths.
+    inkling2_shard_path: ?[]const u8 = null,
+    inkling2_draft_path: ?[]const u8 = null,
+    inkling2_adapter_config_path: ?[]const u8 = null,
+    inkling2_adapter_weights_path: ?[]const u8 = null,
     gguf_path: ?[]const u8 = null,
     gguf_projector_path: ?[]const u8 = null,
     gliner_head_gguf_path: ?[]const u8 = null,
@@ -392,6 +408,7 @@ pub const ModelManifest = struct {
     model_manifest_declarations: ModelManifestDeclarations = .{},
     sparse_3d_output_layout: ?Sparse3DOutputLayout = null,
     native_arch_hint: NativeArchHint = .none,
+    diarization_slots: u8 = @import("nemotron3_diarization.zig").max_speakers,
     /// Fixed spatial input owned by the resolved vision preprocessor. These
     /// remain null for dynamic or unrecognized processors; callers must never
     /// infer a default merely from image modality.
@@ -431,6 +448,18 @@ pub const ModelManifest = struct {
     gliner_span_special_tokens_digest: ?boundary_bundle.Digest = null,
     /// The config declares a valid ModernBERT Laya decision head.
     laya_declared: bool = false,
+    /// Decision checkpoint with a separate 255-way readout. Format 1 is
+    /// GLiDE. Format 2 additionally requires Decider's joint_config.json.
+    glide_declared: bool = false,
+    glide_backbone: glide.Backbone = .decoder,
+    glide_vision: bool = false,
+    glide_midloop: bool = false,
+    decider_joint: bool = false,
+    /// GLiDE sidecars are present but the variant is not servable (looped,
+    /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
+    /// does not match the declaration). Such checkpoints stay decide-only and
+    /// are reported incompatible rather than served as a plain backbone.
+    glide_unsupported: bool = false,
     gliner_default_labels: [][]const u8 = &.{},
     gliner_relation_labels: [][]const u8 = &.{},
     gliner_relation_threshold: f32 = 0.0,
@@ -673,6 +702,43 @@ pub const ModelManifest = struct {
             self.hasCapability("lightonocr3");
     }
 
+    pub fn hasLightOnOcr3GgufProjector(self: *const ModelManifest) bool {
+        return self.isLightOnOcr3() and self.usesGgufWeights() and self.gguf_projector_path != null;
+    }
+
+    pub fn hasQwen3VlGgufProjector(self: *const ModelManifest) bool {
+        return self.isQwen3VlGgufBundle() and self.usesGgufWeights() and self.gguf_projector_path != null;
+    }
+
+    /// Readers whose vision and text decoder execute through generation,
+    /// shared by HTTP, embedded reads and the standalone reader command.
+    /// Use the same input contract for generation discovery and media adapters.
+    /// A manifest with explicit inputs owns that declaration. Legacy bundles
+    /// with known artifact layouts can supply their missing input metadata.
+    pub fn generationInputs(self: *const ModelManifest) []const []const u8 {
+        if (self.isDiffusionGemmaGguf()) {
+            return if (self.gguf_projector_path != null) &.{ "text", "image", "video" } else &.{"text"};
+        }
+        const gemma4 = self.gguf_generator_gemma4 or std.mem.eql(u8, self.config_model_arch, "gemma4");
+        if (gemma4 and self.usesGgufWeights() and self.gguf_projector_path == null) return &.{"text"};
+        if (self.inputs.len != 0) return self.inputs;
+        if (gemma4 and self.gguf_projector_path != null) return &.{ "text", "image" };
+        if (self.isQwen3VlGgufBundle() and !self.isQwen3VlReranker()) return &.{ "text", "image" };
+        if (self.isInkling2()) {
+            return if (self.usesGgufWeights() and self.gguf_projector_path == null) &.{"text"} else &.{ "text", "image" };
+        }
+        return &.{};
+    }
+
+    pub fn isGenerativeReader(self: *const ModelManifest) bool {
+        if (self.isLightOnOcr3() and self.hasTask("read")) return true;
+        if (self.model_type != .generator or self.isQwen3VlReranker()) return false;
+        for (self.generationInputs()) |input| {
+            if (std.mem.eql(u8, input, "image")) return true;
+        }
+        return false;
+    }
+
     pub fn hasTask(self: *const ModelManifest, task: []const u8) bool {
         if (!self.hasSupportedGlinerRuntime()) return false;
         for (self.tasks) |candidate| {
@@ -804,8 +870,12 @@ pub const ModelManifest = struct {
     }
 
     pub fn verifyBoundarySidecar(self: *const ModelManifest, name: []const u8, bytes: []const u8) !void {
-        if (self.gliner_boundary_bundle) |receipt|
-            try boundary_bundle.verifyBytes(try boundary_bundle.pinFor(receipt.value.files, name), bytes, null);
+        if (self.gliner_boundary_bundle) |receipt| {
+            const pin = try boundary_bundle.pinFor(receipt.value.files, name);
+            if (bytes.len != pin.size_bytes or bytes.len > try boundary_bundle.fileLimit(name))
+                return error.GlinerBoundaryArtifactMismatch;
+            try boundary_bundle.Digest.of(bytes).verify(pin);
+        }
         if (self.gliner_architecture == .boundary) {
             const expected = if (std.mem.eql(u8, name, "config.json")) self.gliner_boundary_config_digest else if (std.mem.eql(u8, name, "encoder_config/config.json")) self.gliner_boundary_encoder_digest else if (std.mem.eql(u8, name, "tokenizer.json")) self.gliner_boundary_tokenizer_digest else if (std.mem.eql(u8, name, "tokenizer_config.json")) self.gliner_boundary_tokenizer_config_digest else return error.InvalidGlinerBoundaryBundle;
             if (expected) |digest| try boundary_bundle.Digest.of(bytes).verify(.{ .path = name, .size_bytes = digest.size_bytes, .sha256 = &digest.sha256 });
@@ -891,6 +961,23 @@ pub const ModelManifest = struct {
 
     pub fn isQwen3VlRerankerSafetensorsBundle(self: *const ModelManifest) bool {
         return std.mem.eql(u8, self.inference_bundle_family, qwen3_vl_reranker_safetensors_bundle_family);
+    }
+
+    pub fn isDiffusionGemmaGguf(self: *const ModelManifest) bool {
+        return self.usesGgufWeights() and (std.mem.eql(u8, self.config_model_arch, "diffusion_gemma") or
+            std.mem.eql(u8, self.config_model_arch, "diffusion-gemma"));
+    }
+
+    pub fn isQwen4(self: *const ModelManifest) bool {
+        return std.mem.eql(u8, self.config_model_arch, "qwen4_moe") or std.mem.eql(u8, self.config_model_arch, "qwen4exp");
+    }
+
+    pub fn hasQwen4CudaWeights(self: *const ModelManifest) bool {
+        return self.usesGgufWeights() or self.nativeWeightArtifactKind() == .sharded_safetensors;
+    }
+
+    pub fn isInkling2(self: *const ModelManifest) bool {
+        return std.mem.eql(u8, self.config_model_arch, inkling2_architecture);
     }
 
     pub fn isQwen3VlGenerationSafetensorsBundle(self: *const ModelManifest) bool {
@@ -1366,6 +1453,12 @@ test "optional metadata preserves non-missing open failures" {
 
 /// Load a model manifest by inspecting the directory contents and parsing configs.
 pub fn loadFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
+    return loadDirectory(allocator, model_dir_path, .execution);
+}
+
+pub const MetadataPurpose = enum { execution, listing, reader_admission };
+
+fn loadDirectory(allocator: std.mem.Allocator, model_dir_path: []const u8, purpose: MetadataPurpose) !ModelManifest {
     if (std.mem.endsWith(u8, model_dir_path, ".gguf")) {
         var direct = try DirectGgufArtifact.init(allocator, model_dir_path);
         defer direct.deinit();
@@ -1386,7 +1479,7 @@ pub fn loadFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !Mo
 
     var catalog = try ArtifactCatalog.initPublished(allocator, model_dir_path);
     defer catalog.deinit();
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, purpose);
 }
 
 /// Discover a directory source with physical IO and logical task hints kept
@@ -1396,17 +1489,25 @@ pub fn loadFromDirectorySource(allocator: std.mem.Allocator, physical_dir: []con
     var catalog = try ArtifactCatalog.initPublished(allocator, physical_dir);
     defer catalog.deinit();
     catalog.model_dir_path = requested_dir;
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, .execution);
 }
 
 /// Parse execution/admission metadata under the same construction fence as
 /// weights. A receipt captured before a rename cannot authenticate sidecars
 /// reopened from the replacement installation.
 pub fn loadBoundFromDir(a: std.mem.Allocator, io: std.Io, path: []const u8, expected: ?[32]u8, comptime listing: bool) !ModelManifest {
+    return loadBoundMetadata(a, io, path, expected, if (listing) .listing else .execution);
+}
+
+pub fn loadBoundMetadata(a: std.mem.Allocator, io: std.Io, path: []const u8, expected: ?[32]u8, purpose: MetadataPurpose) !ModelManifest {
     var lease = try @import("../registry/publication_lease.zig").Lease.shared(a, io, path);
     defer lease.deinit(io);
     if (!std.meta.eql(expected, try managed_receipt.publicationGeneration(a, io, path))) return error.ModelArtifactsChanging;
-    var manifest = if (listing) try loadListingFromDir(a, path) else try loadFromDir(a, path);
+    var manifest = switch (purpose) {
+        .listing => try loadListingFromDir(a, path),
+        .execution => try loadDirectory(a, path, .execution),
+        .reader_admission => try loadDirectory(a, path, .reader_admission),
+    };
     errdefer manifest.deinit();
     if (!std.meta.eql(expected, manifest.managed_publication) or !std.meta.eql(expected, try managed_receipt.publicationGeneration(a, io, path))) return error.ModelArtifactsChanging;
     return manifest;
@@ -1449,7 +1550,7 @@ test "declared capability probe does not parse architecture or tokenizer sidecar
 pub fn loadFromManagedPlanDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
     var catalog = try ArtifactCatalog.initPlan(allocator, model_dir_path);
     defer catalog.deinit();
-    return loadFromCatalog(allocator, &catalog);
+    return loadFromCatalog(allocator, &catalog, .execution);
 }
 
 fn parseBoundaryConfigFromCatalog(
@@ -1604,7 +1705,7 @@ fn validateGlinerSpecialtySidecars(manifest: *const ModelManifest) !void {
         return error.UnsupportedGlinerSpecialtyArtifact;
 }
 
-fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !ModelManifest {
+fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog, purpose: MetadataPurpose) !ModelManifest {
     const model_dir_path = catalog.model_dir_path;
     var manifest = ModelManifest{ .allocator = allocator, .managed_publication = if (catalog.receipt) |value| value.publication_generation else null };
     errdefer manifest.deinit();
@@ -1625,6 +1726,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
             try parseSpanEncoderConfigFromCatalog(&manifest, allocator, catalog, config_bytes);
         }
     }
+    try detectGlideFromCatalog(&manifest, allocator, catalog);
     if (manifest.gliner_architecture != .boundary and manifest.native_arch_hint == .none and manifest.max_position_embeddings == 512 and manifest.hidden_size == 768) {
         if (try catalog.readOptional("clip_config.json")) |config_bytes| {
             defer allocator.free(config_bytes);
@@ -1649,7 +1751,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
     // embedders cannot silently fall back to symmetric raw-text behavior.
     if (try catalog.readOptional("model_manifest.json")) |manifest_bytes| {
         defer allocator.free(manifest_bytes);
-        try parseModelManifestJson(&manifest, allocator, manifest_bytes);
+        try parseDirectoryModelManifest(&manifest, allocator, manifest_bytes, if (catalog.receipt) |receipt| receipt.parsed.value.source else null);
     }
 
     if (try catalog.readOptional("antfly_inference_bundle.json")) |bundle_bytes| {
@@ -1692,7 +1794,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
     try discoverJinaRetrievalAdapter(&manifest, catalog);
     if (manifest.config_path == null) manifest.config_path = try findFileInSubdirs(allocator, catalog, &.{"config.json"}, &.{""});
     if (manifest.model_manifest_path == null) manifest.model_manifest_path = try findFileInSubdirs(allocator, catalog, &.{"model_manifest.json"}, &.{""});
-    if (manifest.tokenizer_json_path == null) manifest.tokenizer_json_path = try findFileInSubdirs(allocator, catalog, &.{"tokenizer.json"}, &.{""});
+    if (manifest.tokenizer_json_path == null) manifest.tokenizer_json_path = try findFileInSubdirs(allocator, catalog, &.{"tokenizer.json"}, if (manifest.isQwen4()) &.{ "", "tokenizer-compat" } else &.{""});
     if (manifest.vocab_txt_path == null) manifest.vocab_txt_path = try findFileInSubdirs(allocator, catalog, &.{"vocab.txt"}, &.{""});
     if (manifest.tokenizer_config_path == null) manifest.tokenizer_config_path = try findFileInSubdirs(allocator, catalog, &.{"tokenizer_config.json"}, &.{""});
     if (manifest.special_tokens_map_path == null) manifest.special_tokens_map_path = try findFileInSubdirs(allocator, catalog, &.{"special_tokens_map.json"}, &.{""});
@@ -1704,7 +1806,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
     try fillAutoDetectedGgufPaths(&manifest, allocator, catalog);
 
     // Auto-detect tokenizer
-    if (try catalog.exists("tokenizer.json") or
+    if (manifest.tokenizer_json_path != null or
         try catalog.exists("vocab.txt") or
         try catalog.exists("vocab.json"))
     {
@@ -1722,8 +1824,15 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
         }
     }
 
-    // Load special tokens from tokenizer_config.json
-    if (try catalog.readOptional("tokenizer.json")) |tok_bytes| {
+    // The image reader consumes task, MIME and generation limits from fresh
+    // sidecars. Its admission never consumes GLiNER token IDs. Construction
+    // and any checkpoint with a GLiNER contract still inspect the vocabulary.
+    const omit_reader_markers = purpose == .reader_admission and manifest.managed_publication == null and
+        manifest.model_manifest_declarations.model_type and manifest.isGenerativeReader() and
+        manifest.gliner_architecture == .unknown and manifest.gliner_model_type.len == 0 and
+        manifest.gliner_specialty_artifact_hint == null and manifest.gliner_head_gguf_path == null and
+        manifest.gliner_head_safetensors_path == null and !hasGlinerPathHint(model_dir_path);
+    if (if (omit_reader_markers) null else try catalog.readOptional("tokenizer.json")) |tok_bytes| {
         defer allocator.free(tok_bytes);
         try manifest.verifyBoundarySidecar("tokenizer.json", tok_bytes);
         if (manifest.gliner_architecture == .boundary) manifest.gliner_boundary_tokenizer_digest = boundary_bundle.Digest.of(tok_bytes);
@@ -1766,7 +1875,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
 
 /// Load only the metadata needed to list a model in server discovery results.
 ///
-/// This intentionally avoids tokenizer parsing and GGUF metadata inspection. It
+/// This reads a GGUF architecture hint without parsing its tokenizer or tensor inventory. It
 /// still records enough artifact paths to hide obviously unloadable bundles and
 /// to expose text/image/audio listing metadata.
 pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
@@ -1778,6 +1887,8 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         defer direct.deinit();
         manifest.gguf_path = direct.takePath();
         manifest.managed_publication = if (direct.catalog.receipt) |receipt| receipt.publication_generation else null;
+        try applyListingGgufArchitecture(&manifest);
+        try applyImplicitModelTypeHints(&manifest, model_dir_path);
         return manifest;
     }
 
@@ -1804,6 +1915,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
             try parseSpanEncoderConfigFromCatalog(&manifest, allocator, &catalog, config_bytes);
         }
     }
+    try detectGlideFromCatalog(&manifest, allocator, &catalog);
     if (manifest.native_arch_hint == .none and manifest.config_model_arch.len == 0) {
         if (try catalog.readOptional("clip_config.json")) |config_bytes| {
             defer allocator.free(config_bytes);
@@ -1820,7 +1932,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         // Keep discovery and compatibility admission aligned with the full
         // loader. An invalid Antfly manifest must never be advertised as a
         // loadable model and then fail only when a session is created.
-        try parseModelManifestJson(&manifest, allocator, manifest_bytes);
+        try parseDirectoryModelManifest(&manifest, allocator, manifest_bytes, if (catalog.receipt) |receipt| receipt.parsed.value.source else null);
     }
 
     if (try catalog.readOptional("antfly_inference_bundle.json")) |bundle_bytes| {
@@ -1884,15 +1996,13 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
     try discoverJinaRetrievalAdapter(&manifest, &catalog);
     if (manifest.config_path == null) manifest.config_path = try findFileInSubdirs(allocator, &catalog, &.{"config.json"}, &.{""});
     if (manifest.model_manifest_path == null) manifest.model_manifest_path = try findFileInSubdirs(allocator, &catalog, &.{"model_manifest.json"}, &.{""});
-    if (manifest.tokenizer_json_path == null) manifest.tokenizer_json_path = try findFileInSubdirs(allocator, &catalog, &.{"tokenizer.json"}, &.{""});
+    if (manifest.tokenizer_json_path == null) manifest.tokenizer_json_path = try findFileInSubdirs(allocator, &catalog, &.{"tokenizer.json"}, if (manifest.isQwen4()) &.{ "", "tokenizer-compat" } else &.{""});
     if (manifest.vocab_txt_path == null) manifest.vocab_txt_path = try findFileInSubdirs(allocator, &catalog, &.{"vocab.txt"}, &.{""});
     if (manifest.tokenizer_config_path == null) manifest.tokenizer_config_path = try findFileInSubdirs(allocator, &catalog, &.{"tokenizer_config.json"}, &.{""});
     if (manifest.preprocessor_config_path == null) manifest.preprocessor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"preprocessor_config.json"}, &.{""});
     if (manifest.processor_config_path == null) manifest.processor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"processor_config.json"}, &.{""});
     try fillAutoDetectedGgufPaths(&manifest, allocator, &catalog);
-    if (manifest.gguf_path != null and manifest.gguf_projector_path != null and manifest.config_model_arch.len == 0) {
-        manifest.gguf_generator_gemma4 = ggufMetadataIsGemma4(manifest.gguf_path.?);
-    }
+    try applyListingGgufArchitecture(&manifest);
 
     try applyImplicitSparseOutputLayout(&manifest, &catalog);
     try applySentenceTransformersTaskSidecars(&manifest, allocator, &catalog);
@@ -2145,7 +2255,139 @@ fn applySentenceTransformersPrompts(
     }
 }
 
+/// GLiDE is recognised from its decision sidecars alone; the backbone config
+/// must agree with the declared backbone (ModernBERT encoder or Qwen3.5).
+fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator, catalog: anytype) !void {
+    if (!try catalog.exists(glide.readout_file)) return;
+    const bytes = (try catalog.readOptional(glide.decision_config_file)) orelse return;
+    defer allocator.free(bytes);
+    // Both decision sidecars exist: this is a GLiDE checkpoint whether or not
+    // this runtime can serve the variant.
+    manifest.glide_declared = true;
+    const joint = try catalog.readOptional(glide.joint_config_file);
+    defer if (joint) |data| allocator.free(data);
+    var config = glide.parseDecisionSidecars(allocator, bytes, joint) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            manifest.glide_unsupported = true;
+            return;
+        },
+    };
+    defer config.deinit(allocator);
+    manifest.glide_backbone = config.backbone;
+    manifest.glide_midloop = config.midloop;
+    manifest.decider_joint = config.joint;
+    const arch = manifest.config_model_arch;
+    const backbone_ok = switch (config.backbone) {
+        .encoder => std.mem.eql(u8, arch, "modernbert"),
+        .decoder => std.mem.eql(u8, arch, "qwen3_5") or std.mem.eql(u8, arch, "qwen3_5_text"),
+    };
+    // NVFP4 checkpoints: ModelOpt `quantization_config` in config.json, or the
+    // earlier `quant_config.json` layout. Only bf16 weights are served.
+    const quantized = blk: {
+        if (try catalog.exists("quant_config.json")) break :blk true;
+        const config_bytes = (try catalog.readOptional("config.json")) orelse break :blk false;
+        defer allocator.free(config_bytes);
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, config_bytes, .{}) catch break :blk false;
+        defer parsed.deinit();
+        break :blk switch (parsed.value) {
+            .object => |obj| obj.get("quantization_config") != null,
+            else => false,
+        };
+    };
+    if (!backbone_ok or quantized) manifest.glide_unsupported = true;
+    if (!manifest.glide_unsupported and config.midloop)
+        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog);
+}
+
+fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !bool {
+    const patch_weight = "model.visual.patch_embed.proj.weight";
+    // Match nativeWeightArtifactKind: a consolidated file takes precedence
+    // over any index left in the same directory.
+    if (try findFileInSubdirs(allocator, catalog, &safetensors_candidates, &.{""})) |path| {
+        defer allocator.free(path);
+        var budget = safetensors.MetadataBudget{ .bytes = glide.metadata_budget_bytes, .tensors = glide.metadata_budget_tensors };
+        var reader = budget.openReader(allocator, path) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer reader.deinit();
+        const bytes = reader.rawTensorBytes(patch_weight) catch return false;
+        return bytes.len != 0;
+    }
+    for (safetensors_index_candidates) |name| {
+        const path = (try catalog.resolve(name)) orelse continue;
+        defer allocator.free(path);
+        const bytes = c_file.readFileMax(allocator, path, glide.metadata_budget_bytes) catch |err| switch (err) {
+            error.FileTooLarge => return error.ResourceLimitExceeded,
+            else => return err,
+        };
+        defer allocator.free(bytes);
+        if (catalog.find(name)) |artifact| try managed_receipt.verifyArtifactBytes(artifact, bytes);
+        var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, glide.metadata_budget_tensors) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
+            else => return false,
+        };
+        defer index.deinit();
+        const shard = index.weight_map.get(patch_weight) orelse return false;
+        return catalog.exists(shard);
+    }
+    return false;
+}
+
+test "GLiDE CUDA discovers image weights in the selected consolidated or indexed checkpoint" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var catalog = try ArtifactCatalog.initPublished(a, root);
+    defer catalog.deinit();
+    const name = "model.safetensors";
+    const index_name = "model.safetensors.index.json";
+    const index = "{\"weight_map\":{\"model.visual.patch_embed.proj.weight\":\"shard.safetensors\"}}";
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "" });
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    const header = "{\"model.visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+    const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header ++ "\x01\x02" });
+    try tmp.dir.deleteFile(io, index_name);
+    try std.testing.expect(try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
+    try std.testing.expect(!try glideCatalogHasVision(a, &catalog));
+    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
+    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+    try tmp.dir.deleteFile(io, name);
+    const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
+    defer a.free(oversized);
+    @memset(oversized, ' ');
+    @memcpy(oversized[0..index.len], index);
+    try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
+    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog));
+}
+
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
+    if (manifest.glide_declared) {
+        // A GLiDE checkpoint only answers decisions: its backbone is never
+        // served for generation, embedding, or extraction.
+        try removeManifestStrings(manifest.allocator, &manifest.tasks, &.{ "generate", "chat", "embed", "extract", "classify", "rerank" });
+        try removeManifestStrings(manifest.allocator, &manifest.capabilities, &.{ "classification", "extraction", "embedding_similarity", "vision" });
+        try appendManifestStrings(manifest.allocator, &manifest.tasks, &.{"decide"});
+        try appendManifestStrings(manifest.allocator, &manifest.capabilities, &.{"typed_decisions"});
+        try setManifestInputs(manifest.allocator, manifest, if (manifest.glide_vision) &.{ "text", "image" } else &.{"text"});
+        manifest.model_type = .classifier;
+        manifest.model_type_origin = .config;
+        return;
+    }
     if (manifest.gliner_specialty_profile) |profile| {
         // Specialty contracts are independent of modern span and Decide grants.
         // Caller-provided manifests may narrow neither the architecture nor its
@@ -2247,8 +2489,14 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         return;
     }
 
-    if (manifest.native_arch_hint == .whisper) {
+    if (manifest.native_arch_hint == .whisper or manifest.native_arch_hint == .parakeet) {
         manifest.model_type = .transcriber;
+        manifest.model_type_origin = .config;
+        return;
+    }
+    // Speaker diarizers are frame classifiers over audio, like VAD models.
+    if (manifest.native_arch_hint == .nemotron3_diarization) {
+        manifest.model_type = .classifier;
         manifest.model_type_origin = .config;
         return;
     }
@@ -2274,7 +2522,7 @@ fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const
         manifest.model_type_origin == .config;
     if (architecture_may_select_role and
         manifest.config_model_arch.len > 0 and
-        gpt.isGenerativeModel(manifest.config_model_arch))
+        (manifest.isDiffusionGemmaGguf() or manifest.isQwen4() or manifest.isInkling2() or gpt.isGenerativeModel(manifest.config_model_arch)))
     {
         manifest.model_type = .generator;
         manifest.model_type_origin = .config;
@@ -2314,6 +2562,13 @@ fn inferModelTypeFromTasks(tasks: []const []const u8) ?ModelType {
 
 fn inferGlinerModelType(manifest: *const ModelManifest, model_dir_path: []const u8) ?[]const u8 {
     if (manifest.gliner_model_type.len > 0) return manifest.gliner_model_type;
+
+    // A declared span wrapper fixes its primary role in both full loading and
+    // discovery, independently of the directory name or optional vocabulary.
+    // This is a load candidate only; it grants no qualified task/head identity.
+    if (manifest.gliner_architecture == .span and manifest.gliner_span_declared and
+        manifest.gliner_classification_head == .none and
+        std.mem.eql(u8, manifest.config_model_arch, "extractor")) return "gliner2";
 
     const has_gliner_special_tokens = manifest.gliner_token_p != 0 and
         manifest.gliner_token_c != 0 and
@@ -2439,6 +2694,19 @@ fn applyGgufTokenizerMetadata(
             if (manifest.config_model_arch.len == 0) {
                 manifest.config_model_arch = try allocator.dupe(u8, arch);
             }
+            // NVIDIA's Sortformer GGUF export carries its whole configuration.
+            if (std.mem.eql(u8, arch, "sortformer") and manifest.native_arch_hint == .none) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").sortformerSlots(view);
+                manifest.native_arch_hint = .nemotron3_diarization;
+            }
+            if (std.mem.eql(u8, arch, "inkling2_loop")) {
+                inline for (.{ .{ "embedding_length", "hidden_size" }, .{ "context_length", "max_position_embeddings" }, .{ "block_count", "num_hidden_layers" }, .{ "expert_feed_forward_length", "intermediate_size" } }) |field| {
+                    if (view.getU64("inkling2_loop." ++ field[0])) |value| {
+                        if (std.math.cast(@TypeOf(@field(manifest, field[1])), value)) |geometry|
+                            @field(manifest, field[1]) = geometry;
+                    }
+                }
+            }
             if (std.mem.eql(u8, arch, "qwen3")) {
                 var key_buf: [64]u8 = undefined;
                 // Decoder GGUFs are not parsed by the BERT metadata reader.
@@ -2546,15 +2814,22 @@ fn artifactExists(
     return c_file.fileExistsInDirChecked(allocator, model_dir_path, relative_path);
 }
 
-fn ggufMetadataIsGemma4(path: []const u8) bool {
-    // Architecture metadata has no prescribed position. Skip unrelated values
-    // without materializing them; stop before tensor data, even for large files.
-    var region = c_file.MmapRegion.init(std.heap.smp_allocator, path) catch return false;
-    // Listing runs beside loaded models, whose pages must stay cached.
+fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
+    if (manifest.config_model_arch.len != 0 or !manifest.usesGgufWeights()) return;
+    const path = manifest.gguf_path orelse return;
+    // Inspect only the architecture key without materializing the tokenizer.
+    var region = c_file.MmapRegion.init(manifest.allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
-    const architecture = gguf_format.readArchitectureFromPrefix(region.data) orelse return false;
-    return std.mem.eql(u8, architecture, "gemma4");
+    const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
+    if (std.mem.eql(u8, arch, "diffusion-gemma") or std.mem.eql(u8, arch, "qwen4exp") or std.mem.eql(u8, arch, inkling2_architecture)) {
+        manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
+    } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
+        manifest.gguf_generator_gemma4 = true;
+    }
 }
 
 fn supportsGgufSentencePieceFallback(model_name: []const u8) bool {
@@ -2939,7 +3214,7 @@ fn configDeclaresLaya(obj: std.json.ObjectMap) bool {
     if (model_type != .string or
         (!std.mem.eql(u8, model_type.string, "modernbert") and !std.mem.eql(u8, model_type.string, "modern_bert"))) return false;
     const raw = obj.get("laya") orelse return false;
-    _ = @import("laya.zig").Config.parse(raw) catch return false;
+    _ = @import("laya_config.zig").Config.parse(raw) catch return false;
     return true;
 }
 
@@ -2953,12 +3228,23 @@ test "decision architecture declaration requires a Laya ModernBERT config" {
     try std.testing.expect(!configDeclaresLaya(bad.value.object));
 }
 
+fn applyInklingContext(manifest: *ModelManifest, obj: std.json.ObjectMap) void {
+    const architecture = obj.get("model_type") orelse return;
+    if (architecture != .string or !std.mem.eql(u8, architecture.string, inkling2_architecture)) return;
+    const text = obj.get("text_config") orelse return;
+    if (text != .object) return;
+    const value = text.object.get("model_max_length") orelse return;
+    const limit = jsonU32(value) orelse return;
+    if (limit > 0) manifest.max_position_embeddings = limit;
+}
+
 fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_bytes: []const u8) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidModelConfig;
     const obj = parsed.value.object;
+    applyInklingContext(manifest, obj);
     manifest.laya_declared = configDeclaresLaya(obj);
     const jina_v5_embedding_config = isJinaV5TextEmbeddingConfig(&obj);
     applyVisionTargetFromModelConfig(manifest, obj);
@@ -3072,6 +3358,11 @@ fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_
                 manifest.bert_model_type = .distilbert;
             } else if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
+            } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").speakerSlots(obj);
+                manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
@@ -3216,6 +3507,7 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
 
     if (parsed.value != .object) return error.InvalidModelConfig;
     const obj = parsed.value.object;
+    applyInklingContext(manifest, obj);
     manifest.laya_declared = configDeclaresLaya(obj);
     applyVisionTargetFromModelConfig(manifest, obj);
 
@@ -3241,6 +3533,11 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
             manifest.model_type_origin = .config;
             if (std.mem.eql(u8, s, "whisper")) {
                 manifest.native_arch_hint = .whisper;
+            } else if (@import("parakeet.zig").isParakeetModel(s)) {
+                manifest.native_arch_hint = .parakeet;
+            } else if (@import("nemotron3_diarization.zig").isNemotron3DiarizationModel(s)) {
+                manifest.diarization_slots = try @import("nemotron3_diarization.zig").speakerSlots(obj);
+                manifest.native_arch_hint = .nemotron3_diarization;
             } else if (std.mem.eql(u8, s, "florence2") or
                 std.mem.eql(u8, s, "florence-2") or
                 std.mem.startsWith(u8, s, "florence"))
@@ -4268,6 +4565,42 @@ fn applyFlorence2GgufBundle(
     arch = "";
 }
 
+const legacy_inkling_pull_manifest = "{\"type\":\"generator\",\"tasks\":[\"generate\"],\"inputs\":[\"text\"]}";
+
+fn parseDirectoryModelManifest(manifest: *ModelManifest, allocator: std.mem.Allocator, bytes: []const u8, source: ?@import("../registry/managed_receipt.zig").DownloadSource) !void {
+    try parseModelManifestJson(manifest, allocator, bytes);
+    // Early managed pulls omitted the vision tower from synthesized inputs.
+    // Preserve the published receipt and any explicitly authored manifests.
+    const origin = source orelse return;
+    if (manifest.isInkling2() and std.mem.eql(u8, origin.owner, "thinkingmachines") and
+        std.mem.eql(u8, origin.name, "Inkling-2-Mini") and
+        std.mem.eql(u8, bytes, legacy_inkling_pull_manifest))
+        try setManifestInputs(allocator, manifest, &.{ "text", "image" });
+}
+
+test "Inkling directory metadata repairs legacy managed pulls" {
+    const a = std.testing.allocator;
+    const architecture = inkling2_architecture;
+    var local: ModelManifest = .{ .allocator = a };
+    defer local.deinit();
+    const config = try std.json.Stringify.valueAlloc(a, .{
+        .model_type = architecture,
+        .text_config = .{ .model_max_length = 1048576 },
+    }, .{});
+    defer a.free(config);
+    try parseListingConfigJson(&local, a, config);
+    try std.testing.expectEqual(@as(u32, 1048576), local.max_position_embeddings);
+    try parseDirectoryModelManifest(&local, a, legacy_inkling_pull_manifest, null);
+    try std.testing.expectEqual(@as(usize, 1), local.inputs.len);
+    try parseDirectoryModelManifest(&local, a, legacy_inkling_pull_manifest, .{
+        .owner = "thinkingmachines",
+        .name = "Inkling-2-Mini",
+        .variant = "safetensors",
+    });
+    try std.testing.expectEqual(@as(usize, 2), local.inputs.len);
+    try std.testing.expectEqualStrings("image", local.inputs[1]);
+}
+
 fn setManifestInputs(allocator: std.mem.Allocator, manifest: *ModelManifest, inputs: []const []const u8) !void {
     if (manifest.inputs.len > 0) {
         for (manifest.inputs) |input| allocator.free(input);
@@ -5059,6 +5392,43 @@ test "explicit GLiNER label-marker decision head supports typed decisions" {
     try std.testing.expect(manifest.hasTask("decide"));
     try std.testing.expect(manifest.hasCapability("typed_decisions"));
     try std.testing.expectEqual(GlinerClassificationHead.label_marker_mlp, manifest.gliner_classification_head);
+}
+
+test "raw declared span listing preserves extractor role without granting a decision head" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data =
+        \\{"model_type":"extractor","architecture":"span","architecture_version":1,"architectures":["SpanExtractor"],"config_version":3,"span_head":{"span_mode":"markerV0"},"counting_layer":"count_lstm","token_pooling":"first"}
+    });
+    try tmp.dir.createDirPath(io, "encoder_config");
+    try tmp.dir.writeFile(io, .{ .sub_path = "encoder_config/config.json", .data =
+        \\{"model_type":"modernbert","attention_bias":false,"mlp_bias":false,"norm_bias":false,"tie_word_embeddings":true,"hidden_size":1792,"intermediate_size":3840,"num_hidden_layers":28,"num_attention_heads":28,"vocab_size":50378,"max_position_embeddings":7999,"global_attn_every_n_layers":3,"local_attention":128,"norm_eps":0.00001,"pad_token_id":50283}
+    });
+    // This vocabulary must remain unread by candidate discovery. Its actual
+    // contents and markers are the loaded session's qualification obligation.
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "not a loaded vocabulary" });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    var listing = try loadListingFromDir(a, path);
+    defer listing.deinit();
+    try std.testing.expectEqual(ModelType.extractor, listing.model_type);
+    try std.testing.expectEqualStrings("gliner2", listing.gliner_model_type);
+    try std.testing.expect(listing.gliner_span_declared);
+    try std.testing.expectEqual(GlinerSpanEncoderFamily.modern_bert, listing.gliner_span_encoder_family);
+    try std.testing.expectEqual(GlinerClassificationHead.none, listing.gliner_classification_head);
+    try std.testing.expect(!listing.hasCapability("classification") and !listing.hasCapability("typed_decisions"));
+    try std.testing.expect(!listing.hasTask("decide"));
+    try std.testing.expectEqual(@as(i32, 0), listing.gliner_token_l);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{\"added_tokens\":[{\"id\":17,\"content\":\"[L]\"},{\"id\":18,\"content\":\"[SEP_STRUCT]\"}]}" });
+    var loaded = try loadFromDir(a, path);
+    defer loaded.deinit();
+    try std.testing.expectEqual(listing.model_type, loaded.model_type);
+    try std.testing.expectEqualStrings(listing.gliner_model_type, loaded.gliner_model_type);
+    try std.testing.expectEqual(GlinerClassificationHead.none, loaded.gliner_classification_head);
+    try std.testing.expect(!loaded.hasCapability("classification") and !loaded.hasTask("decide"));
 }
 
 test "Decide listing reads small marker sidecar for declared classification head" {
@@ -8067,7 +8437,7 @@ test "manifest prefers huggingface tokenizer from gemma4 gguf bpe metadata" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf_bytes = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf_bytes);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "gemma4-q4_0.gguf", .data = gguf_bytes });
 
@@ -8266,7 +8636,7 @@ fn buildTestGgufWithGpt2Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     return data.toOwnedSlice(allocator);
 }
 
-fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
+fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator, architecture: []const u8) ![]u8 {
     var data = std.ArrayListUnmanaged(u8).empty;
     defer data.deinit(allocator);
 
@@ -8275,7 +8645,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
     try appendTestLe(u64, allocator, &data, 0);
     try appendTestLe(u64, allocator, &data, 11);
 
-    try appendTestMetadataString(allocator, &data, "general.architecture", "gemma4");
+    try appendTestMetadataString(allocator, &data, "general.architecture", architecture);
     try appendTestMetadataString(allocator, &data, "tokenizer.ggml.model", "gemma4");
     try appendTestMetadataStringArray(allocator, &data, "tokenizer.ggml.tokens", &.{
         "<pad>",
@@ -8300,7 +8670,7 @@ fn buildTestGgufWithGemma4Tokenizer(allocator: std.mem.Allocator) ![]u8 {
 
 test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     const allocator = std.testing.allocator;
-    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator);
+    const gguf = try buildTestGgufWithGemma4Tokenizer(allocator, "gemma4");
     defer allocator.free(gguf);
     try std.testing.expectEqualStrings("gemma4", gguf_format.readArchitectureFromPrefix(gguf).?);
     try std.testing.expect(gguf_format.readArchitectureFromPrefix(gguf[0..12]) == null);
@@ -8317,6 +8687,29 @@ test "listing recognizes Gemma 4 GGUF generators from a header prefix" {
     defer manifest.deinit();
     try std.testing.expect(manifest.gguf_projector_path != null);
     try std.testing.expect(manifest.gguf_generator_gemma4);
+}
+
+test "DiffusionGemma GGUF discovery and execution infer the generator role without sidecars" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const gguf = try buildTestGgufWithGemma4Tokenizer(a, "diffusion-gemma");
+    defer a.free(gguf);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = gguf });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const file = try tmp.dir.realPathFileAlloc(io, "model.gguf", a);
+    defer a.free(file);
+
+    for ([_][]const u8{ dir, file }) |path| {
+        inline for (.{ loadListingFromDir, loadFromDir }) |load| {
+            var manifest = try load(a, path);
+            defer manifest.deinit();
+            try std.testing.expect(manifest.isDiffusionGemmaGguf());
+            try std.testing.expectEqual(ModelType.generator, manifest.model_type);
+        }
+    }
 }
 
 test "listing recognizes Gemma 4 architecture after large unrelated GGUF metadata" {
@@ -8882,6 +9275,36 @@ test "span wrapper manifest rejects unknown and malformed nested encoder contrac
     try std.testing.expectError(error.InvalidGlinerSpanEncoderConfig, loadFromDir(allocator, model_path));
 }
 
+test "reader admission reads current task metadata and leaves tokenizer markers to execution" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const path = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try dir.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("testdata/lightonocr3/config.json") });
+    try dir.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = @import("../readers/lightonocr3.zig").manifest_json });
+    try dir.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data =
+        \\{"added_tokens":[{"id":17,"content":"[L]"}]}
+    });
+    var admission = try loadBoundMetadata(a, io, path, null, .reader_admission);
+    defer admission.deinit();
+    var loaded = try loadBoundMetadata(a, io, path, null, .execution);
+    defer loaded.deinit();
+    try std.testing.expect(admission.isGenerativeReader() and loaded.isGenerativeReader());
+    try std.testing.expect(admission.hasInput("image") and admission.hasCapability("ocr"));
+    try std.testing.expectEqual(@as(i32, 0), admission.gliner_token_l);
+    try std.testing.expectEqual(@as(i32, 17), loaded.gliner_token_l);
+
+    try dir.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data =
+        \\{"type":"generator","tasks":["generate"],"inputs":["text"]}
+    });
+    var changed = try loadBoundMetadata(a, io, path, null, .reader_admission);
+    defer changed.deinit();
+    try std.testing.expect(!changed.isGenerativeReader());
+    try std.testing.expectEqual(@as(i32, 17), changed.gliner_token_l);
+}
+
 test "LightOnOCR3 reader identity requires explicit metadata and the Qwen3.5 architecture" {
     const allocator = std.testing.allocator;
     var manifest = ModelManifest{ .allocator = allocator };
@@ -9211,5 +9634,17 @@ test "model selection catalog pins metadata and graph names before an alias swit
     defer a.free(bytes);
     try std.testing.expectEqualStrings("first", bytes);
     // A switched alias is not allowed to publish the old snapshot as current.
-    try std.testing.expectError(error.ModelArtifactsChanging, loadFromCatalog(a, &catalog));
+    try std.testing.expectError(error.ModelArtifactsChanging, loadFromCatalog(a, &catalog, .execution));
+}
+
+test "diarization manifest keeps the model speaker limit in both lookup paths" {
+    const a = std.testing.allocator;
+    inline for (.{ parseConfigJson, parseListingConfigJson }) |parse| {
+        var manifest = ModelManifest{ .allocator = a };
+        defer manifest.deinit();
+        try parse(&manifest, a,
+            \\{"model_type":"nemotron3_diarization","head_config":{"num_speakers":4}}
+        );
+        try std.testing.expectEqual(4, manifest.diarization_slots);
+    }
 }

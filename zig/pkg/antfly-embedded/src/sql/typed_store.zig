@@ -20,11 +20,82 @@ const std = @import("std");
 const scalar = @import("scalar.zig");
 const Datum = scalar.Datum;
 const A = std.mem.Allocator;
+
+/// Borrowed for the statement's write phase. Published stores never poll on read.
+pub const WidenControl = struct {
+    ptr: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
+
+    fn poll(control: ?WidenControl) !void {
+        if (control) |active| try active.check(active.ptr);
+    }
+
+    const chunk_bytes = 16 * 1024;
+
+    fn hashBytes(control: ?WidenControl, seed: u64, bytes: []const u8) !u64 {
+        if (control == null or bytes.len <= chunk_bytes) return std.hash.Wyhash.hash(seed, bytes);
+        var hash = std.hash.Wyhash.init(seed);
+        var chunks = std.mem.window(u8, bytes, chunk_bytes, chunk_bytes);
+        while (chunks.next()) |chunk| {
+            try poll(control);
+            hash.update(chunk);
+        }
+        return hash.final();
+    }
+
+    fn equalBytes(control: ?WidenControl, left: []const u8, right: []const u8) !bool {
+        if (left.len != right.len) return false;
+        if (left.ptr == right.ptr) return true;
+        if (control == null or left.len <= chunk_bytes) return std.mem.eql(u8, left, right);
+        var offset: usize = 0;
+        while (offset < left.len) {
+            try poll(control);
+            const end = offset + @min(chunk_bytes, left.len - offset);
+            if (!std.mem.eql(u8, left[offset..end], right[offset..end])) return false;
+            offset = end;
+        }
+        return true;
+    }
+
+    fn dupeBytes(control: ?WidenControl, a: A, source: []const u8) ![]u8 {
+        if (control == null or source.len <= chunk_bytes) return a.dupe(u8, source);
+        const bytes = try a.alloc(u8, source.len);
+        errdefer a.free(bytes);
+        var offset: usize = 0;
+        while (offset < source.len) {
+            try poll(control);
+            const end = offset + @min(chunk_bytes, source.len - offset);
+            @memcpy(bytes[offset..end], source[offset..end]);
+            offset = end;
+        }
+        try poll(control);
+        return bytes;
+    }
+
+    fn checkpoint(control: ?WidenControl, row: usize) !void {
+        if (row % 256 == 0) if (control) |active| try active.check(active.ptr);
+    }
+
+    fn fill(control: ?WidenControl, items: anytype, value: std.meta.Elem(@TypeOf(items))) !void {
+        const active = control orelse {
+            @memset(items, value);
+            return;
+        };
+        var offset: usize = 0;
+        while (offset < items.len) {
+            try active.check(active.ptr);
+            const end = @min(items.len, offset + 256);
+            @memset(items[offset..end], value);
+            offset = end;
+        }
+    }
+};
 /// Conservative physical payload estimate before cardinality is known.
 /// Allocation admission still accounts for actual vector/hash capacity growth.
 pub fn retainedCellBytes(value: Datum) !usize {
+    if (value.read_failure != null or value.isVoid()) return 1 + @sizeOf(Extension);
     if (fixedCoefficient(value) != null) return 19;
-    return 1 +| (if (value.patterns != null) @sizeOf(?*scalar.PatternSet) else @as(usize, 0)) +| switch (value.value) {
+    return 1 +| (if (value.patterns() != null) @sizeOf(?*scalar.PatternSet) else @as(usize, 0)) +| switch (value.value) {
         .integer, .float => @as(usize, 8),
         .bool => @as(usize, 1),
         .string, .number_string => |text| @sizeOf([]const u8) +| text.len +| 32,
@@ -56,14 +127,17 @@ const Dictionary = struct {
         self.lookup.deinit(a);
         if (self.flat) |*values| values.deinit(a);
     }
-    fn append(self: *Dictionary, a: A, owned: A, value: ?[]const u8) !void {
+    fn append(self: *Dictionary, control: ?WidenControl, a: A, owned: A, value: ?[]const u8) !void {
         // High-cardinality columns revert to flat storage after a bounded
         // sample; dictionary overhead must not penalize unique identifiers.
         if (self.flat == null and self.values.items.len >= 512 and self.values.items.len > self.indices.items.len / 2) {
             var flat: std.ArrayList([]const u8) = .empty;
             errdefer flat.deinit(a);
             try flat.ensureTotalCapacity(a, self.indices.items.len + 1);
-            for (self.indices.items) |index| flat.appendAssumeCapacity(self.values.items[index]);
+            for (self.indices.items, 0..) |id, row| {
+                try WidenControl.checkpoint(control, row);
+                flat.appendAssumeCapacity(self.values.items[id]);
+            }
             self.values.clearAndFree(a);
             self.indices.clearAndFree(a);
             self.lookup.clearAndFree(a);
@@ -87,9 +161,9 @@ const Dictionary = struct {
         try self.lookup.put(a, bytes, index);
         try self.indices.append(a, index);
     }
-    fn resizeNulls(self: *Dictionary, a: A, count: usize) !void {
+    fn resizeNulls(self: *Dictionary, a: A, count: usize, control: ?WidenControl) !void {
         try self.indices.resize(a, count);
-        @memset(self.indices.items, 0);
+        try WidenControl.fill(control, self.indices.items, 0);
     }
     fn getText(self: Dictionary, row: usize) []const u8 {
         return if (self.flat) |values| values.items[row] else self.values.items[self.indices.items[row]];
@@ -119,9 +193,9 @@ fn Numeric(comptime T: type) type {
         fn get(self: @This(), row: usize) T {
             return if (self.encoded) self.values.items[self.indices.items[row]] else self.flat.items[row];
         }
-        fn resize(self: *@This(), a: A, count: usize) !void {
+        fn resize(self: *@This(), a: A, count: usize, control: ?WidenControl) !void {
             try self.flat.resize(a, count);
-            @memset(self.flat.items, 0);
+            try WidenControl.fill(control, self.flat.items, 0);
         }
         fn encodeOne(self: *@This(), a: A, value: T) !void {
             const slot = try self.lookup.getOrPut(a, key(value));
@@ -152,13 +226,16 @@ fn Numeric(comptime T: type) type {
             }
             return true;
         }
-        fn append(self: *@This(), a: A, value: T) !void {
+        fn append(self: *@This(), control: ?WidenControl, a: A, value: T) !void {
             if (!self.sampled and self.flat.items.len >= 256 and !@call(.never_inline, repeatedSample, .{self})) self.sampled = true;
             if (!self.sampled and self.flat.items.len >= 256) {
                 // Build a candidate before publishing its representation.
                 var candidate: @This() = .{ .sampled = true, .encoded = true };
                 errdefer candidate.deinit(a);
-                for (self.flat.items) |prior| try candidate.encodeOne(a, prior);
+                for (self.flat.items, 0..) |prior, row| {
+                    try WidenControl.checkpoint(control, row);
+                    try candidate.encodeOne(a, prior);
+                }
                 self.sampled = true;
                 if (candidate.values.items.len <= self.flat.items.len / 2) {
                     self.flat.deinit(a);
@@ -169,7 +246,10 @@ fn Numeric(comptime T: type) type {
                 var flat: std.ArrayList(T) = .empty;
                 errdefer flat.deinit(a);
                 try flat.ensureTotalCapacity(a, self.indices.items.len + 1);
-                for (self.indices.items) |id| flat.appendAssumeCapacity(self.values.items[id]);
+                for (self.indices.items, 0..) |id, row| {
+                    try WidenControl.checkpoint(control, row);
+                    flat.appendAssumeCapacity(self.values.items[id]);
+                }
                 self.values.clearAndFree(a);
                 self.indices.clearAndFree(a);
                 self.lookup.clearAndFree(a);
@@ -183,12 +263,12 @@ fn Numeric(comptime T: type) type {
 fn fixedCoefficient(value: Datum) ?struct { coefficient: i128, scale: u16 } {
     const number = value.numeric orelse return null;
     if (number.kind != .finite or number.scale > 38) return null;
-    const coefficient = @import("numeric_value.zig").coefficientAtScale(number.*, number.scale) orelse return null;
+    const coefficient = @import("numeric/value.zig").coefficientAtScale(number.*, number.scale) orelse return null;
     if (@abs(coefficient) >= 100000000000000000000000000000000000000) return null;
     return .{ .coefficient = coefficient, .scale = number.scale };
 }
 const Fixed = struct {
-    const Cells = std.AutoHashMapUnmanaged(usize, *const @import("numeric_value.zig").Value);
+    const Cells = std.AutoHashMapUnmanaged(usize, *const @import("numeric/value.zig").Value);
     cells: *Cells,
     values: std.ArrayList(i128) = .empty,
     scales: std.ArrayList(u16) = .empty,
@@ -198,24 +278,20 @@ const Fixed = struct {
         self.values.deinit(a);
         self.scales.deinit(a);
     }
-    /// Scalar adapters borrow their result from the consumer's region. Shared
-    /// indexes must never grow persistent per-row NUMERIC memo tables on reads.
-    fn scratchCell(self: Fixed, a: A, row: usize) !Datum {
-        var context: @import("numeric_value.zig").Context = .{ .alloc = a };
-        var owned = try @import("numeric_value.zig").fromScaledInteger(&context, self.values.items[row], self.scales.items[row]);
+    /// Construct a number in the caller's arena without changing the read cache.
+    fn materialize(self: Fixed, a: A, row: usize) !*const @import("numeric/value.zig").Value {
+        var context: @import("numeric/value.zig").Context = .{ .alloc = a };
+        var owned = try @import("numeric/value.zig").fromScaledInteger(&context, self.values.items[row], self.scales.items[row]);
         errdefer owned.deinit();
-        const number = try a.create(@import("numeric_value.zig").Value);
+        const number = try a.create(@import("numeric/value.zig").Value);
         number.* = owned.value;
-        return Datum.typedNumeric(number);
+        return number;
     }
     fn cell(self: Fixed, a: A, row: usize) !Datum {
         if (self.cells.get(row)) |number| return Datum.typedNumeric(number);
-        var context: @import("numeric_value.zig").Context = .{ .alloc = a };
-        var owned = try @import("numeric_value.zig").fromScaledInteger(&context, self.values.items[row], self.scales.items[row]);
-        errdefer owned.deinit();
-        const number = try a.create(@import("numeric_value.zig").Value);
-        number.* = owned.value;
-        try self.cells.put(a, row, number);
+        try self.cells.ensureUnusedCapacity(a, 1);
+        const number = try self.materialize(a, row);
+        self.cells.putAssumeCapacity(row, number);
         return Datum.typedNumeric(number);
     }
 };
@@ -308,6 +384,70 @@ const JsonPayload = struct {
         return Datum.json(try std.json.parseFromSliceLeaky(std.json.Value, a, self.text.?, .{ .parse_numbers = false }));
     }
 };
+/// Typed extensions share one sparse vector. The pointed-to values have at
+/// least four-byte alignment, so two low bits retain their kind without growing
+/// every retained column or the existing temporal entry width. These
+/// addresses are owned by Store.arena and never enter a persisted encoding.
+const Extension = struct {
+    bits: usize = 0,
+    fn from(value: Datum) Extension {
+        if (value.read_failure) |cause| return .{ .bits = switch (cause) {
+            .type_mismatch => 2,
+            .numeric_out_of_range => 3,
+        } };
+        // Address zero cannot name an owned extension. Reserve its range tag
+        // for the payload-free void pseudotype without growing retained cells.
+        if (value.isVoid()) return .{ .bits = 1 };
+        if (value.bytes() != null) {
+            comptime std.debug.assert(@alignOf(scalar.Bytea.Value) >= 4);
+            const address = @intFromPtr(value.extension.?);
+            std.debug.assert(address & 3 == 0);
+            return .{ .bits = address | 3 };
+        }
+        if (value.enumeration()) |atom| {
+            comptime std.debug.assert(@alignOf(@import("../common/sql_enum_value.zig").Value) >= 4);
+            const address = @intFromPtr(atom);
+            std.debug.assert(address & 3 == 0);
+            return .{ .bits = address | 2 };
+        }
+        if (value.range()) |range| {
+            comptime std.debug.assert(@alignOf(@import("range/value.zig").Value) >= 4);
+            const address = @intFromPtr(range);
+            std.debug.assert(address & 3 == 0);
+            return .{ .bits = address | 1 };
+        }
+        if (value.temporal()) |temporal| {
+            comptime std.debug.assert(@alignOf(@import("temporal/value.zig").Value) >= 4);
+            const address = @intFromPtr(temporal);
+            std.debug.assert(address & 3 == 0);
+            return .{ .bits = address };
+        }
+        return .{};
+    }
+    fn datum(self: Extension) Datum {
+        std.debug.assert(self.bits != 0);
+        if (self.bits == 1) return Datum.voidValue();
+        if (self.bits == 2) return Datum.deferredReadFailure(.type_mismatch);
+        if (self.bits == 3) return Datum.deferredReadFailure(.numeric_out_of_range);
+        return switch (self.bits & 3) {
+            0 => Datum.typedTemporal(@ptrFromInt(self.bits)),
+            1 => Datum.typedRange(@ptrFromInt(self.bits & ~@as(usize, 3))),
+            2 => Datum.typedEnum(@ptrFromInt(self.bits & ~@as(usize, 3))),
+            3 => Datum.typedBytes(@ptrFromInt(self.bits & ~@as(usize, 3))),
+            else => unreachable,
+        };
+    }
+};
+
+const EnumKey = struct {
+    type_id: u64,
+    origin_id: [16]u8,
+    symbol: u32,
+    fn from(atom: *const @import("../common/sql_enum_value.zig").Value) EnumKey {
+        return .{ .type_id = atom.type_id, .origin_id = atom.origin_id, .symbol = atom.symbol };
+    }
+};
+const EnumCache = std.AutoHashMapUnmanaged(EnumKey, *const @import("../common/sql_enum_value.zig").Value);
 const Column = struct {
     const Values = union(enum) {
         unknown,
@@ -324,8 +464,30 @@ const Column = struct {
     json_cache: ?*JsonCache = null,
     nulls: std.ArrayList(u64) = .empty,
     patterns: std.ArrayList(?*scalar.PatternSet) = .empty,
-    arrays: std.ArrayList(?*const @import("array_value.zig").Value) = .empty,
-    numerics: std.ArrayList(?*const @import("numeric_value.zig").Value) = .empty,
+    arrays: std.ArrayList(?*const @import("array/value.zig").Value) = .empty,
+    numerics: std.ArrayList(?*const @import("numeric/value.zig").Value) = .empty,
+    extensions: std.ArrayList(Extension) = .empty,
+    /// Sparse directory: all retained occurrences of a symbol share its
+    /// immutable owned payload. Primitive columns allocate no directory.
+    enum_cache: ?*EnumCache = null,
+    fn retainExtension(self: *Column, a: A, owned: A, value: Datum) !Extension {
+        if (value.enumeration()) |atom| {
+            if (self.enum_cache == null) {
+                const cache = try owned.create(EnumCache);
+                cache.* = .empty;
+                self.enum_cache = cache;
+            }
+            const key = EnumKey.from(atom);
+            if (self.enum_cache.?.get(key)) |prior| {
+                _ = try prior.compare(atom.*);
+                return Extension.from(Datum.typedEnum(prior));
+            }
+            const copy = try atom.clone(owned);
+            try self.enum_cache.?.put(a, key, copy);
+            return Extension.from(Datum.typedEnum(copy));
+        }
+        return Extension.from(try @import("operators.zig").cloneDatum(owned, value));
+    }
     fn deinit(self: *Column, a: A) void {
         if (self.fixed) |*fixed| fixed.deinit(a);
         if (self.json_bytes) |bytes| {
@@ -341,6 +503,8 @@ const Column = struct {
         self.patterns.deinit(a);
         self.arrays.deinit(a);
         self.numerics.deinit(a);
+        self.extensions.deinit(a);
+        if (self.enum_cache) |cache| cache.deinit(a);
     }
     fn isNull(self: Column, row: usize) bool {
         return self.nulls.items[row / 64] & (@as(u64, 1) << @as(u6, @intCast(row % 64))) != 0;
@@ -351,6 +515,10 @@ const Column = struct {
         if (self.json_bytes) |bytes| if (bytes.items[row]) |json| {
             return (if (json.shared) |shared| &shared.cache else self.json_cache.?).materialize(json, a);
         };
+        if (self.extensions.items.len != 0 and self.extensions.items[row].bits != 0) {
+            if ((self.patterns.items.len != 0 and self.patterns.items[row] != null) or (self.numerics.items.len != 0 and self.numerics.items[row] != null) or (self.arrays.items.len != 0 and self.arrays.items[row] != null)) return error.SqlTypeMismatch;
+            return self.extensions.items[row].datum();
+        }
         const value: std.json.Value = switch (self.values) {
             .unknown => return error.InvalidSqlBackendResponse,
             .integers => |v| .{ .integer = v.get(row) },
@@ -360,10 +528,13 @@ const Column = struct {
             .decimals => |v| .{ .number_string = v.getText(row) },
             .encoded => |v| v.items[row],
         };
-        return .{ .value = value, .sql_null = false, .patterns = if (self.patterns.items.len == 0) null else self.patterns.items[row], .array = if (self.arrays.items.len == 0) null else self.arrays.items[row], .numeric = if (self.numerics.items.len == 0) null else self.numerics.items[row] };
+        var result = Datum.fromParts(value, false, if (self.patterns.items.len == 0) null else self.patterns.items[row]);
+        result.array = if (self.arrays.items.len == 0) null else self.arrays.items[row];
+        result.numeric = if (self.numerics.items.len == 0) null else self.numerics.items[row];
+        return result;
     }
-    fn appendDictionary(self: *Column, a: A, owned: A, begin: usize, batch: @import("execution_batch.zig").Batch) !bool {
-        if (self.fixed != null or self.json_bytes != null or batch != .dictionary or self.patterns.items.len != 0 or self.arrays.items.len != 0 or self.numerics.items.len != 0) return false;
+    fn appendDictionary(self: *Column, control: ?WidenControl, a: A, owned: A, begin: usize, batch: @import("execution_batch.zig").Batch) !bool {
+        if (self.extensions.items.len != 0 or self.fixed != null or self.json_bytes != null or batch != .dictionary or self.patterns.items.len != 0 or self.arrays.items.len != 0 or self.numerics.items.len != 0) return false;
         const source = batch.dictionary;
         for (source.indices) |id| if (id >= source.values.len) return error.InvalidSqlBackendResponse;
         const remap = try a.alloc(u32, source.values.len);
@@ -376,7 +547,7 @@ const Column = struct {
         var referenced: usize = 0;
         for (source.values, remap) |value, id| {
             if (id == std.math.maxInt(u32)) continue;
-            if (value.patterns != null or value.array != null or value.numeric != null) return false;
+            if (value.read_failure != null or value.patterns() != null or value.array != null or value.numeric != null or value.temporal() != null or value.range() != null or value.enumeration() != null or value.bytes() != null or value.isVoid()) return false;
             if (value.sql_null) continue;
             const actual = std.meta.activeTag(value.value);
             if (actual != .integer and actual != .float and actual != .string and actual != .number_string) return false;
@@ -412,15 +583,18 @@ const Column = struct {
                 else => unreachable,
             };
             switch (self.values) {
-                inline .integers, .numbers => |*v| try v.resize(a, begin),
-                .strings, .decimals => |*v| try v.resizeNulls(a, begin),
+                inline .integers, .numbers => |*v| try v.resize(a, begin, control),
+                .strings, .decimals => |*v| try v.resizeNulls(a, begin, control),
                 else => unreachable,
             }
         }
         switch (self.values) {
             inline .integers, .numbers => |*v| {
                 if (!v.encoded) {
-                    for (v.flat.items) |value| try v.encodeOne(a, value);
+                    for (v.flat.items, 0..) |value, index| {
+                        try WidenControl.checkpoint(control, index);
+                        try v.encodeOne(a, value);
+                    }
                     v.flat.clearAndFree(a);
                     v.encoded = true;
                     v.sampled = true;
@@ -443,7 +617,10 @@ const Column = struct {
                     var flat: @TypeOf(v.flat) = .empty;
                     errdefer flat.deinit(a);
                     try flat.ensureTotalCapacity(a, v.indices.items.len);
-                    for (v.indices.items) |id| flat.appendAssumeCapacity(v.values.items[id]);
+                    for (v.indices.items, 0..) |id, index| {
+                        try WidenControl.checkpoint(control, index);
+                        flat.appendAssumeCapacity(v.values.items[id]);
+                    }
                     v.values.clearAndFree(a);
                     v.indices.clearAndFree(a);
                     v.lookup.clearAndFree(a);
@@ -472,7 +649,10 @@ const Column = struct {
                     var flat: std.ArrayList([]const u8) = .empty;
                     errdefer flat.deinit(a);
                     try flat.ensureTotalCapacity(a, v.indices.items.len);
-                    for (v.indices.items) |id| flat.appendAssumeCapacity(if (v.values.items.len == 0) &.{} else v.values.items[id]);
+                    for (v.indices.items, 0..) |id, index| {
+                        try WidenControl.checkpoint(control, index);
+                        flat.appendAssumeCapacity(if (v.values.items.len == 0) &.{} else v.values.items[id]);
+                    }
                     v.values.clearAndFree(a);
                     v.indices.clearAndFree(a);
                     v.lookup.clearAndFree(a);
@@ -488,31 +668,40 @@ const Column = struct {
         }
         return true;
     }
-    fn appendJson(self: *Column, a: A, owned: A, scratch: A, row: usize, payload: *JsonPayload) !void {
+    fn appendJson(self: *Column, control: ?WidenControl, a: A, owned: A, scratch: A, row: usize, payload: *JsonPayload) !void {
         if (self.json_bytes == null) {
             const values = try a.create(std.ArrayList(?*JsonPayload));
             values.* = .empty;
             self.json_bytes = values;
             try values.resize(a, row);
-            @memset(values.items, null);
+            try WidenControl.fill(control, values.items, null);
         }
-        try self.append(a, owned, scratch, row, Datum.json(.null));
+        try self.append(control, a, owned, scratch, row, Datum.json(.null));
         self.json_bytes.?.items[row] = payload;
     }
-    fn append(self: *Column, a: A, owned: A, scratch: A, row: usize, value: Datum) !void {
+    fn append(self: *Column, control: ?WidenControl, a: A, owned: A, scratch: A, row: usize, value: Datum) !void {
+        try value.validateCarrier();
+        if (value.read_failure != null or self.extensions.items.len != 0 or value.range() != null or value.enumeration() != null or value.temporal() != null or value.bytes() != null or value.isVoid()) {
+            if (self.extensions.items.len == 0) {
+                try self.extensions.resize(a, row);
+                try WidenControl.fill(control, self.extensions.items, .{});
+            }
+            const extension = Extension.from(value);
+            try self.extensions.append(a, if (extension.bits != 0) try self.retainExtension(a, owned, value) else .{});
+        }
         if (self.json_bytes) |bytes| try bytes.append(a, null);
         const coefficient = fixedCoefficient(value);
-        if (self.fixed == null and self.json_bytes == null and self.values == .unknown and self.numerics.items.len == 0 and self.arrays.items.len == 0 and self.patterns.items.len == 0 and coefficient != null) {
+        if (self.fixed == null and self.json_bytes == null and self.values == .unknown and self.extensions.items.len == 0 and self.numerics.items.len == 0 and self.arrays.items.len == 0 and self.patterns.items.len == 0 and coefficient != null) {
             const cells = try owned.create(Fixed.Cells);
             cells.* = .empty;
             self.fixed = .{ .cells = cells };
             try self.fixed.?.values.resize(a, row);
-            @memset(self.fixed.?.values.items, 0);
+            try WidenControl.fill(control, self.fixed.?.values.items, 0);
             try self.fixed.?.scales.resize(a, row);
-            @memset(self.fixed.?.scales.items, 0);
+            try WidenControl.fill(control, self.fixed.?.scales.items, 0);
         }
         if (self.fixed) |*fixed| {
-            if (value.sql_null or (coefficient != null and value.array == null and value.patterns == null)) {
+            if (value.sql_null or (coefficient != null and value.array == null and value.patterns() == null)) {
                 if (row % 64 == 0) try self.nulls.append(a, 0);
                 if (value.sql_null) self.nulls.items[row / 64] |= @as(u64, 1) << @as(u6, @intCast(row % 64));
                 if (!value.sql_null) if (coefficient) |c| {
@@ -526,40 +715,43 @@ const Column = struct {
             // Widen once, retaining exact display scales and SQL NULLs.
             try self.numerics.ensureTotalCapacity(a, row);
             for (0..row) |i| {
-                const prior = if (self.isNull(i)) Datum{} else try fixed.cell(owned, i);
-                self.numerics.appendAssumeCapacity(if (prior.numeric != null) (try @import("operators.zig").cloneDatum(owned, prior)).numeric else null);
+                try WidenControl.checkpoint(control, i);
+                // Values converted in the store arena already have the required
+                // lifetime. Reuse previously read cells without growing their cache.
+                const number = if (self.isNull(i)) null else fixed.cells.get(i) orelse try fixed.materialize(owned, i);
+                self.numerics.appendAssumeCapacity(number);
             }
             fixed.deinit(a);
             self.fixed = null;
             self.values = .{ .encoded = .empty };
             try self.values.encoded.resize(a, row);
-            @memset(self.values.encoded.items, .null);
+            try WidenControl.fill(control, self.values.encoded.items, .null);
         }
         if (self.numerics.items.len != 0 or value.numeric != null) {
             if (self.numerics.items.len == 0) {
                 try self.numerics.resize(a, row);
-                @memset(self.numerics.items, null);
+                try WidenControl.fill(control, self.numerics.items, null);
             }
             try self.numerics.append(a, if (value.numeric != null) (try @import("operators.zig").cloneDatum(owned, value)).numeric else null);
         }
         if (self.arrays.items.len != 0 or value.array != null) {
             if (self.arrays.items.len == 0) {
                 try self.arrays.resize(a, row);
-                @memset(self.arrays.items, null);
+                try WidenControl.fill(control, self.arrays.items, null);
             }
             try self.arrays.append(a, if (value.array != null) (try @import("operators.zig").cloneDatum(owned, value)).array else null);
         }
         if (row % 64 == 0) try self.nulls.append(a, 0);
         if (value.sql_null) self.nulls.items[row / 64] |= @as(u64, 1) << @as(u6, @intCast(row % 64));
-        if (self.patterns.items.len != 0 or value.patterns != null) {
+        if (self.patterns.items.len != 0 or value.patterns() != null) {
             if (self.patterns.items.len == 0) {
                 try self.patterns.resize(a, row);
-                @memset(self.patterns.items, null);
+                try WidenControl.fill(control, self.patterns.items, null);
             }
-            try self.patterns.append(a, value.patterns);
+            try self.patterns.append(a, value.patterns());
         }
-        if (self.values == .unknown and !value.sql_null) {
-            self.values = switch (value.value) {
+        if (self.values == .unknown and !value.sql_null and !value.isVoid() and value.enumeration() == null) {
+            self.values = if (self.enum_cache != null) .{ .encoded = .empty } else switch (value.value) {
                 .integer => .{ .integers = .empty },
                 .float => .{ .numbers = .empty },
                 .bool => .{ .booleans = .empty },
@@ -569,11 +761,11 @@ const Column = struct {
             };
             switch (self.values) {
                 .unknown => unreachable,
-                .strings, .decimals => |*values| try values.resizeNulls(a, row),
-                inline .integers, .numbers => |*values| try values.resize(a, row),
+                .strings, .decimals => |*values| try values.resizeNulls(a, row, control),
+                inline .integers, .numbers => |*values| try values.resize(a, row, control),
                 inline else => |*values| {
                     try values.resize(a, row);
-                    @memset(values.items, switch (@typeInfo(@TypeOf(values.items)).pointer.child) {
+                    try WidenControl.fill(control, values.items, switch (@typeInfo(@TypeOf(values.items)).pointer.child) {
                         i64, f64 => 0,
                         bool => false,
                         std.json.Value => .null,
@@ -596,6 +788,7 @@ const Column = struct {
             errdefer encoded.deinit(a);
             try encoded.ensureTotalCapacity(a, row + 1);
             for (0..row) |i| {
+                try WidenControl.checkpoint(control, i);
                 const prior = try self.cell(scratch, i);
                 encoded.appendAssumeCapacity(if (prior.sql_null) .null else prior.value);
             }
@@ -607,16 +800,17 @@ const Column = struct {
         }
         switch (self.values) {
             .unknown => {},
-            .integers => |*v| try v.append(a, if (value.sql_null) 0 else value.value.integer),
-            .numbers => |*v| try v.append(a, if (value.sql_null) 0 else value.value.float),
+            .integers => |*v| try v.append(control, a, if (value.sql_null) 0 else value.value.integer),
+            .numbers => |*v| try v.append(control, a, if (value.sql_null) 0 else value.value.float),
             .booleans => |*v| try v.append(a, !value.sql_null and value.value.bool),
-            .strings => |*v| try v.append(a, owned, if (value.sql_null) null else value.value.string),
-            .decimals => |*v| try v.append(a, owned, if (value.sql_null) null else value.value.number_string),
+            .strings => |*v| try v.append(control, a, owned, if (value.sql_null) null else value.value.string),
+            .decimals => |*v| try v.append(control, a, owned, if (value.sql_null) null else value.value.number_string),
             .encoded => |*v| try v.append(a, if (value.sql_null or value.array != null or value.numeric != null) .null else (try @import("operators.zig").cloneDatum(owned, value)).value),
         }
     }
 };
 pub const Store = struct {
+    widen_control: ?WidenControl = null,
     a: A,
     arena: std.heap.ArenaAllocator,
     columns: []Column = &.{},
@@ -665,22 +859,22 @@ pub const Store = struct {
             std.debug.assert(self.budget.live == 0);
             a.destroy(self);
         }
-        fn acquire(self: *JsonPool, key: JsonKey, payload: JsonPayload) !*JsonPayload {
-            if (self.bodies.get(key)) |owner| {
+        fn acquire(self: *JsonPool, key: JsonKey, payload: JsonPayload, control: ?WidenControl) !*JsonPayload {
+            if (try jsonGet(&self.bodies, key, control)) |owner| {
                 owner.references += 1;
                 return &owner.payload;
             }
             const a = self.budget.allocator();
             const owner = try a.create(SharedJson);
             errdefer a.destroy(owner);
-            const bytes = try a.dupe(u8, key.bytes);
+            const bytes = try WidenControl.dupeBytes(control, a, key.bytes);
             errdefer a.free(bytes);
             var owned_key = key;
             owned_key.bytes = bytes;
             owner.* = .{ .pool = self, .key = owned_key, .payload = payload, .cache = .{ .budget = .{ .backing = self.cache_budget.allocator(), .limit = JsonCache.limit }, .text_arena = .init(a), .admission = &self.cache_mutex } };
             owner.payload.shared = owner;
             if (payload.frozen != null) owner.payload.frozen.?.bytes = bytes else owner.payload.text = bytes;
-            try self.bodies.put(a, owned_key, owner);
+            _ = try jsonPut(&self.bodies, a, owned_key, owner, control);
             return &owner.payload;
         }
         fn release(self: *JsonPool, payload: *JsonPayload) void {
@@ -711,10 +905,15 @@ pub const Store = struct {
         // Local counters make hash work measurable without global test hooks.
         hashed_bytes: usize = 0,
         generation: usize = 0,
+        /// Synchronous producer-lease borrow. Never copied into retained data.
+        control: ?WidenControl = null,
         const Identity = struct { address: usize, len: usize, representation: u8 };
         const Resolution = struct { key: JsonKey, owned: ?*JsonPayload, estimated: usize = 0 };
         pub fn init(a: A) JsonLease {
-            return .{ .a = @import("memory_budget.zig").reclaimingAllocator(a) };
+            return JsonLease.initControlled(a, null);
+        }
+        pub fn initControlled(a: A, control: ?WidenControl) JsonLease {
+            return .{ .a = @import("memory_budget.zig").reclaimingAllocator(a), .control = control };
         }
         pub fn deinit(self: *JsonLease) void {
             self.identities.deinit(self.a);
@@ -728,12 +927,14 @@ pub const Store = struct {
         fn resolve(self: *JsonLease, store: *const Store, payload: JsonPayload) !*Resolution {
             const bytes = if (payload.frozen) |value| value.bytes else payload.text.?;
             const representation: u8 = if (payload.frozen) |value| (if (value.lossless_text) @as(u8, 3) else 2) else 1;
-            const slot = try self.identities.getOrPut(self.a, .{ .address = @intFromPtr(bytes.ptr), .len = bytes.len, .representation = representation });
-            if (!slot.found_existing) {
-                const key: JsonKey = .{ .representation = representation, .bytes = bytes, .hash = std.hash.Wyhash.hash(representation, bytes) };
-                self.hashed_bytes +|= bytes.len;
-                slot.value_ptr.* = .{ .key = key, .owned = store.json_payloads.get(key) };
-            }
+            const identity: Identity = .{ .address = @intFromPtr(bytes.ptr), .len = bytes.len, .representation = representation };
+            if (self.identities.getPtr(identity)) |existing| return existing;
+            // Finish interruptible work before publishing an initialized memo.
+            const key: JsonKey = .{ .representation = representation, .bytes = bytes, .hash = try WidenControl.hashBytes(self.control, representation, bytes) };
+            self.hashed_bytes +|= bytes.len;
+            const owned = try jsonGet(&store.json_payloads, key, self.control);
+            const slot = try self.identities.getOrPut(self.a, identity);
+            slot.value_ptr.* = .{ .key = key, .owned = owned };
             return slot.value_ptr;
         }
     };
@@ -745,6 +946,37 @@ pub const Store = struct {
             return left.representation == right.representation and std.mem.eql(u8, left.bytes, right.bytes);
         }
     };
+    // Hash-map equality cannot return an error. A failed comparison stops the
+    // probe as a provisional match; callers check the original error before
+    // consuming a value or publishing a key. No adapter escapes this call.
+    const JsonKeyAdapter = struct {
+        control: ?WidenControl,
+        failure: *?anyerror,
+        pub fn hash(_: @This(), key: JsonKey) u64 {
+            return key.hash;
+        }
+        pub fn eql(self: @This(), left: JsonKey, right: JsonKey) bool {
+            if (left.representation != right.representation) return false;
+            return WidenControl.equalBytes(self.control, left.bytes, right.bytes) catch |err| {
+                self.failure.* = err;
+                return true;
+            };
+        }
+    };
+    fn jsonGet(map: anytype, key: JsonKey, control: ?WidenControl) !@TypeOf(map.get(key)) {
+        var failure: ?anyerror = null;
+        const result = map.getAdapted(key, JsonKeyAdapter{ .control = control, .failure = &failure });
+        if (failure) |err| return err;
+        return result;
+    }
+    fn jsonPut(map: anytype, a: A, key: JsonKey, value: anytype, control: ?WidenControl) !bool {
+        var failure: ?anyerror = null;
+        const slot = map.getOrPutAdapted(a, key, JsonKeyAdapter{ .control = control, .failure = &failure }) catch |err| return failure orelse err;
+        if (failure) |err| return err;
+        if (!slot.found_existing) slot.key_ptr.* = key;
+        slot.value_ptr.* = value;
+        return !slot.found_existing;
+    }
     fn ownJson(self: *Store, payload: JsonPayload, lease: *JsonLease) !*JsonPayload {
         const source = if (payload.frozen) |value| value.bytes else payload.text.?;
         const resolved = if (source.len >= 256) try lease.resolve(self, payload) else null;
@@ -752,27 +984,27 @@ pub const Store = struct {
             if (entry.owned) |existing| return existing;
             // A different source address with equal content may have been
             // retained since admission. Cached hashes keep this lookup cheap.
-            if (self.json_payloads.get(entry.key)) |existing| {
+            if (try jsonGet(&self.json_payloads, entry.key, lease.control)) |existing| {
                 entry.owned = existing;
                 return existing;
             }
         }
         if (resolved) |entry| if (self.json_pool) |pool| {
-            const result = try pool.acquire(entry.key, payload);
+            const result = try pool.acquire(entry.key, payload, lease.control);
             errdefer pool.release(result);
-            try self.json_payloads.put(self.a, result.shared.?.key, result);
+            _ = try jsonPut(&self.json_payloads, self.a, result.shared.?.key, result, lease.control);
             entry.owned = result;
             return result;
         };
         const owned = self.arena.allocator();
         const result = try owned.create(JsonPayload);
         result.* = payload;
-        const bytes = try owned.dupe(u8, source);
+        const bytes = try WidenControl.dupeBytes(lease.control, owned, source);
         if (payload.frozen != null) result.frozen.?.bytes = bytes else result.text = bytes;
         if (resolved) |entry| {
             var key = entry.key;
             key.bytes = bytes;
-            try self.json_payloads.put(self.a, key, result);
+            _ = try jsonPut(&self.json_payloads, self.a, key, result, lease.control);
             entry.owned = result;
         }
         return result;
@@ -794,6 +1026,11 @@ pub const Store = struct {
     }
     pub fn init(a: A) Store {
         return .{ .a = a, .arena = .init(a) };
+    }
+    pub fn initControlled(a: A, control: ?WidenControl) Store {
+        var store = init(a);
+        store.widen_control = control;
+        return store;
     }
     pub fn deinit(self: *Store) void {
         for (self.columns) |*column| column.deinit(self.a);
@@ -831,7 +1068,7 @@ pub const Store = struct {
     pub fn physicalColumn(self: *const Store, _: A, column: usize, begin: usize, count: usize) !?@import("execution_batch.zig").PhysicalColumn {
         if (self.failed or column >= self.columns.len or begin > self.len or count > self.len - begin) return error.InvalidSqlBackendResponse;
         const stored = self.columns[column];
-        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0) return null;
+        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0 or stored.extensions.items.len != 0) return null;
         const types = @import("../storage/rowsource/types.zig");
         const values: types.ColumnValues = switch (stored.values) {
             .integers => |v| if (v.encoded) .{ .dictionary_i64 = .{ .values = v.values.items, .indices = v.indices.items[begin..][0..count] } } else .{ .i64 = v.flat.items[begin..][0..count] },
@@ -849,9 +1086,9 @@ pub const Store = struct {
         }, .element = if (stored.values == .numbers) .float64 else null };
     }
     pub fn dictionaryId(self: *const Store, row_index: usize, column: usize) !?u64 {
-        if (row_index >= self.len or column >= self.columns.len) return error.InvalidSqlBackendResponse;
+        if (self.failed or row_index >= self.len or column >= self.columns.len) return error.InvalidSqlBackendResponse;
         const stored = self.columns[column];
-        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0) return null;
+        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0 or stored.extensions.items.len != 0) return null;
         const id: u32 = switch (stored.values) {
             inline .integers, .numbers => |v| if (v.encoded) v.indices.items[row_index] else return null,
             .strings, .decimals => |v| if (v.flat == null) v.indices.items[row_index] else return null,
@@ -862,7 +1099,7 @@ pub const Store = struct {
     pub fn dictionaryBatch(self: *const Store, a: A, column: usize, begin: usize, count: usize) !?@import("execution_batch.zig").Batch {
         if (self.failed or column >= self.columns.len or begin > self.len or count > self.len - begin) return error.InvalidSqlBackendResponse;
         const stored = self.columns[column];
-        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0) return null;
+        if (stored.patterns.items.len != 0 or stored.arrays.items.len != 0 or stored.numerics.items.len != 0 or stored.extensions.items.len != 0) return null;
         switch (stored.values) {
             inline .integers, .numbers => |v| if (!v.encoded) return null,
             .strings, .decimals => |v| if (v.flat != null) return null,
@@ -904,6 +1141,10 @@ pub const Store = struct {
         var repeated = false;
         if (!value.sql_null and index < self.columns.len) {
             const column = self.columns[index];
+            if (value.enumeration()) |atom| if (column.enum_cache) |cache| if (cache.get(EnumKey.from(atom))) |prior| {
+                _ = try prior.compare(atom.*);
+                return @sizeOf(Extension) + 1;
+            };
             if (column.fixed != null and fixedCoefficient(value) != null) return 19;
             if (column.fixed != null and fixedCoefficient(value) == null) bytes +|= self.len *| 256;
             if (column.values == .strings and value.value == .string) repeated = column.values.strings.flat == null and column.values.strings.lookup.contains(value.value.string);
@@ -914,14 +1155,14 @@ pub const Store = struct {
             }
         }
         bytes +|= if (repeated) @sizeOf(u32) + 1 else try retainedCellBytes(value);
-        if (repeated and value.patterns != null) bytes +|= @sizeOf(?*scalar.PatternSet);
+        if (repeated and value.patterns() != null) bytes +|= @sizeOf(?*scalar.PatternSet);
         return bytes;
     }
     /// Estimate only new native JSON bodies, including duplicates within this
     /// batch. Keys borrow the producer's immutable lease for this call only.
     /// Per-cell descriptors and allocator growth remain separate reservations.
     pub fn batchAppendBytes(self: *const Store, a: A, batch: @import("execution_batch.zig").Batch, maximum: usize) !usize {
-        var lease = JsonLease.init(a);
+        var lease = JsonLease.initControlled(a, self.widen_control);
         defer lease.deinit();
         return self.batchAppendBytesLeased(a, batch, maximum, &lease);
     }
@@ -960,19 +1201,18 @@ pub const Store = struct {
                         const resolved = try lease.resolve(self, native);
                         if (resolved.estimated == lease.generation) continue;
                         resolved.estimated = lease.generation;
-                        if (resolved.owned == null) resolved.owned = self.json_payloads.get(resolved.key);
+                        if (resolved.owned == null) resolved.owned = try jsonGet(&self.json_payloads, resolved.key, lease.control);
                         if (resolved.owned != null) continue;
-                        if (self.json_pool) |pool| if (pool.bodies.contains(resolved.key)) continue;
+                        if (self.json_pool) |pool| if (try jsonGet(&pool.bodies, resolved.key, lease.control) != null) continue;
                         const prior_growth = if (self.json_pool) |pool| pool.growthBytes(incoming.count()) else @as(usize, 0);
-                        const entry = try incoming.getOrPut(work, resolved.key);
-                        if (entry.found_existing) continue;
+                        if (!try jsonPut(&incoming, work, resolved.key, {}, lease.control)) continue;
                         if (self.json_pool) |pool| bytes +|= pool.growthBytes(incoming.count()) -| prior_growth;
                     }
                     bytes +|= source.len +| @sizeOf(JsonPayload) +| 64;
                 } else {
                     _ = cell_region.reset(.retain_capacity);
-                    var coefficient: @import("numeric_value.zig").ScaledInteger = undefined;
-                    var number: @import("numeric_value.zig").Value = undefined;
+                    var coefficient: @import("numeric/value.zig").ScaledInteger = undefined;
+                    var number: @import("numeric/value.zig").Value = undefined;
                     const datum = if (decimal) |view| try view.cell(index, &coefficient, &number) else if (physical) |view| try view.cell(index) else try batch.cell(cell_region.allocator(), index, column);
                     bytes +|= try self.cellAppendBytes(column, datum);
                 }
@@ -984,15 +1224,10 @@ pub const Store = struct {
     }
 
     fn listGrowth(values: anytype, additional: usize) usize {
-        const required = values.items.len +| additional;
-        if (required <= values.capacity) return 0;
-        return (required *| 2 +| 8) *| @sizeOf(@TypeOf(values.items[0]));
+        return @import("memory_budget.zig").arrayListGrowthBytes(values, additional);
     }
     fn tableGrowth(table: anytype, additional: usize) usize {
-        if (additional <= table.available) return 0;
-        const required = (table.count() +| additional) *| 100 / std.hash_map.default_max_load_percentage +| 1;
-        const capacity = std.math.ceilPowerOfTwo(usize, @max(8, required)) catch return std.math.maxInt(usize);
-        return capacity *| 32 +| 64;
+        return @import("memory_budget.zig").hashTableGrowthBytes(table, additional);
     }
     /// Include replacement vector/hash capacities, not just retained cells.
     /// Numeric/string dictionary sampling may temporarily own both formats.
@@ -1045,7 +1280,7 @@ pub const Store = struct {
     /// Column-major payload admission. No per-row Datum slices or arenas;
     /// primitive and dictionary state is retained directly in each column.
     pub fn appendBatch(self: *Store, batch: @import("execution_batch.zig").Batch) !void {
-        var lease = JsonLease.init(self.a);
+        var lease = JsonLease.initControlled(self.a, self.widen_control);
         defer lease.deinit();
         return self.appendBatchLeased(batch, &lease);
     }
@@ -1064,20 +1299,20 @@ pub const Store = struct {
             if (column.fixed != null or (column.values == .unknown and column.numerics.items.len == 0 and column.arrays.items.len == 0 and column.patterns.items.len == 0)) {
                 if (try batch.decimalColumnSelected(scratch.allocator(), ordinal, null)) |decimal| {
                     for (0..batch.len()) |index| {
-                        var coefficient: @import("numeric_value.zig").ScaledInteger = undefined;
-                        var number: @import("numeric_value.zig").Value = undefined;
+                        var coefficient: @import("numeric/value.zig").ScaledInteger = undefined;
+                        var number: @import("numeric/value.zig").Value = undefined;
                         const value = try decimal.cell(index, &coefficient, &number);
-                        try column.append(self.a, self.arena.allocator(), scratch.allocator(), self.len + index, value);
+                        try column.append(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len + index, value);
                     }
                     continue;
                 }
             }
             if (try batch.dictionaryColumn(scratch.allocator(), ordinal)) |encoded| {
                 if (encoded.len() != batch.len()) return error.InvalidSqlBackendResponse;
-                if (try column.appendDictionary(self.a, self.arena.allocator(), self.len, encoded)) continue;
+                if (try column.appendDictionary(self.widen_control, self.a, self.arena.allocator(), self.len, encoded)) continue;
             }
             if (try batch.physicalColumnSelected(scratch.allocator(), ordinal, null)) |physical| {
-                for (0..batch.len()) |index| try column.append(self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try physical.cell(index));
+                for (0..batch.len()) |index| try column.append(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try physical.cell(index));
                 continue;
             }
             _ = scratch.reset(.free_all);
@@ -1085,22 +1320,22 @@ pub const Store = struct {
                 _ = scratch.reset(.retain_capacity);
                 if (try batch.frozenJson(index, ordinal)) |frozen| {
                     column.json_cache = try self.jsonCache();
-                    try column.appendJson(self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try self.ownJson(.{ .frozen = frozen }, lease));
+                    try column.appendJson(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try self.ownJson(.{ .frozen = frozen }, lease));
                     continue;
                 }
                 if (try batch.encodedJson(index, ordinal)) |bytes| {
                     column.json_cache = try self.jsonCache();
-                    try column.appendJson(self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try self.ownJson(.{ .text = bytes }, lease));
+                    try column.appendJson(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len + index, try self.ownJson(.{ .text = bytes }, lease));
                     continue;
                 }
                 const value = try batch.cell(scratch.allocator(), index, ordinal);
-                try column.append(self.a, self.arena.allocator(), scratch.allocator(), self.len + index, value);
+                try column.append(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len + index, value);
             }
         }
         self.len += batch.len();
     }
     pub fn append(self: *Store, values: []const Datum) !usize {
-        if (self.failed or (self.initialized and values.len != self.columns.len)) return error.InvalidSqlBackendResponse;
+        if (self.shared_reads or self.failed or (self.initialized and values.len != self.columns.len)) return error.InvalidSqlBackendResponse;
         errdefer self.failed = true;
         if (!self.initialized) {
             self.columns = try self.a.alloc(Column, values.len);
@@ -1109,12 +1344,13 @@ pub const Store = struct {
         }
         var scratch = std.heap.ArenaAllocator.init(self.a);
         defer scratch.deinit();
-        for (self.columns, values) |*column, value| try column.append(self.a, self.arena.allocator(), scratch.allocator(), self.len, value);
+        for (self.columns, values) |*column, value| try column.append(self.widen_control, self.a, self.arena.allocator(), scratch.allocator(), self.len, value);
         const index = self.len;
         self.len += 1;
         return index;
     }
     pub fn appendRagged(self: *Store, values: []const Datum) !usize {
+        if (self.shared_reads or self.failed) return error.InvalidSqlBackendResponse;
         if (!self.initialized or values.len == self.columns.len) return self.append(values);
         errdefer self.failed = true;
         if (values.len > self.columns.len) {
@@ -1124,7 +1360,10 @@ pub const Store = struct {
             const prior_width = self.columns.len;
             self.a.free(self.columns);
             self.columns = wider;
-            for (self.columns[prior_width..]) |*column| for (0..self.len) |index| try column.append(self.a, self.arena.allocator(), self.a, index, .{});
+            for (self.columns[prior_width..]) |*column| for (0..self.len) |index| {
+                try WidenControl.checkpoint(self.widen_control, index);
+                try column.append(self.widen_control, self.a, self.arena.allocator(), self.a, index, .{});
+            };
         }
         const padded = try self.a.alloc(Datum, self.columns.len);
         defer self.a.free(padded);
@@ -1164,7 +1403,7 @@ pub const Store = struct {
         if (self.columns[column].fixed) |fixed| {
             if (self.shared_reads) {
                 if (self.columns[column].isNull(index)) return .{};
-                return fixed.scratchCell(a, index);
+                return Datum.typedNumeric(try fixed.materialize(a, index));
             }
             const owner = @constCast(self);
             while (!owner.reader_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -1183,6 +1422,7 @@ pub const Store = struct {
     pub fn equal(self: *const Store, a: A, row_index: usize, values: []const Datum, null_equal: bool) !bool {
         if (self.failed or values.len != self.columns.len or row_index >= self.len) return error.InvalidSqlBackendResponse;
         for (values, 0..) |value, column| {
+            try value.validateTemporal();
             const stored = self.columns[column];
             const is_null = stored.isNull(row_index);
             if (is_null or value.sql_null) {
@@ -1190,12 +1430,12 @@ pub const Store = struct {
                 continue;
             }
             if (stored.fixed) |fixed| {
-                var coefficient = try @import("numeric_value.zig").ScaledInteger.init(fixed.values.items[row_index], fixed.scales.items[row_index]);
+                var coefficient = try @import("numeric/value.zig").ScaledInteger.init(fixed.values.items[row_index], fixed.scales.items[row_index]);
                 const number = coefficient.view();
                 if ((try scalar.compareDatums(Datum.typedNumeric(&number), value)) != .eq) return false;
                 continue;
             }
-            if (value.array != null or value.numeric != null or (stored.arrays.items.len != 0 and stored.arrays.items[row_index] != null) or (stored.numerics.items.len != 0 and stored.numerics.items[row_index] != null)) {
+            if (value.isVoid() or value.bytes() != null or value.range() != null or value.enumeration() != null or value.array != null or value.numeric != null or value.temporal() != null or (stored.arrays.items.len != 0 and stored.arrays.items[row_index] != null) or (stored.numerics.items.len != 0 and stored.numerics.items[row_index] != null) or (stored.extensions.items.len != 0 and stored.extensions.items[row_index].bits != 0)) {
                 if ((try scalar.compareDatums(try stored.cell(a, row_index), value)) != .eq) return false;
                 continue;
             }
@@ -1218,7 +1458,7 @@ pub const Store = struct {
 test "SQL exact NUMERIC retained columns own limbs preserve scale and reject placeholder equality" {
     const Harness = struct {
         fn run(a: A) !void {
-            const numeric = @import("numeric_value.zig");
+            const numeric = @import("numeric/value.zig");
             var context: numeric.Context = .{ .alloc = a };
             var original = try numeric.parse(&context, "9007199254740993.1200");
             defer original.deinit();
@@ -1247,7 +1487,7 @@ test "SQL exact NUMERIC retained columns own limbs preserve scale and reject pla
 test "SQL typed array retained columns preserve bounds ownership and type separation under allocation faults" {
     const Harness = struct {
         fn run(a: A) !void {
-            const arrays = @import("array_value.zig");
+            const arrays = @import("array/value.zig");
             var text: [3]u8 = "abc".*;
             var dimensions = [_]arrays.Dimension{.{ .length = 3, .lower = -2 }};
             const value = try arrays.Value.init(.text, &dimensions, &.{ Datum.json(.{ .string = &text }), .{}, Datum.json(.{ .string = "tail" }) }, .{});
@@ -1435,14 +1675,18 @@ fn nativeFixedScenario(a: A) !void {
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     const sa = scratch.allocator();
-    var context: @import("numeric_value.zig").Context = .{ .alloc = sa };
+    var context: @import("numeric/value.zig").Context = .{ .alloc = sa };
     const before = try store.cell(budget.allocator(), 0, 0);
-    try std.testing.expectEqualStrings("1.2300", try @import("numeric_value.zig").format(&context, before.numeric.?.*));
-    var work: @import("array_value.zig").Budget = .{};
+    try std.testing.expectEqualStrings("1.2300", try @import("numeric/value.zig").format(&context, before.numeric.?.*));
+    var work: @import("array/value.zig").Budget = .{};
     const wide = try scalar.numericTextLeaky(sa, "1e100", &work);
+    const read_cache = store.columns[0].fixed.?.cells;
+    const cached_rows = read_cache.count();
     _ = try store.append(&.{wide});
+    try std.testing.expectEqual(cached_rows, read_cache.count());
+    try std.testing.expectEqual(before.numeric, store.columns[0].numerics.items[0]);
     try std.testing.expect(store.columns[0].fixed == null);
-    try std.testing.expectEqualStrings("1.2300", try @import("numeric_value.zig").format(&context, (try store.cell(budget.allocator(), 0, 0)).numeric.?.*));
+    try std.testing.expectEqualStrings("1.2300", try @import("numeric/value.zig").format(&context, (try store.cell(budget.allocator(), 0, 0)).numeric.?.*));
     try std.testing.expect((try store.cell(budget.allocator(), 2, 0)).sql_null);
     try std.testing.expectEqual(@as(usize, 4), store.len);
 }
@@ -1560,7 +1804,7 @@ const SharedJsonFixture = struct {
         for (0..count) |row| {
             const value = try owned.create(JsonPayload);
             value.* = if (self.frozen) |frozen| .{ .frozen = .{ .bytes = try owned.dupe(u8, frozen.bytes), .lossless_text = frozen.lossless_text } } else .{ .text = try owned.dupe(u8, self.text) };
-            try store.columns[0].appendJson(store.a, owned, owned, row, value);
+            try store.columns[0].appendJson(null, store.a, owned, owned, row, value);
             store.len += 1;
         }
     }
@@ -1783,4 +2027,165 @@ test "native projection refinements benchmark shared JSON lease hash work" {
     try store.appendBatchLeased(batch, &lease);
     try std.testing.expectEqual(text.written().len, lease.hashed_bytes);
     std.debug.print("SHARED_JSON_HASH rows=64 wire={d} before_hash_input={d} after_hash_input={d} unique_payloads={d}\n", .{ text.written().len, 128 * text.written().len, lease.hashed_bytes, store.json_payloads.count() });
+}
+
+test "SQL range retained columns and spill own typed endpoints and preserve observable display" {
+    const ranges = @import("range/value.zig");
+    const a = std.testing.allocator;
+    const Entry = struct { kind: ranges.Kind, input: []const u8, text: ?[]const u8 = null, sqlstate: ?[]const u8 };
+    var reference = try std.json.parseFromSlice(struct { entries: []const Entry }, a, @embedFile("fixtures/sql_range_reference.json"), .{ .ignore_unknown_fields = true });
+    defer reference.deinit();
+    var store = Store.init(a);
+    defer store.deinit();
+    _ = try store.append(&.{.{}});
+    var count: usize = 1;
+    for (reference.value.entries) |entry| {
+        if (entry.sqlstate != null) continue;
+        var input = std.heap.ArenaAllocator.init(a);
+        var context: ranges.Context = .{ .alloc = input.allocator() };
+        const value = ranges.parseLeaky(&context, entry.kind, entry.input) catch |err| {
+            input.deinit();
+            return err;
+        };
+        const row = store.append(&.{Datum.typedRange(&value)}) catch |err| {
+            input.deinit();
+            return err;
+        };
+        input.deinit();
+        try std.testing.expectEqual(count, row);
+        count += 1;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        var output: ranges.Context = .{ .alloc = scratch.allocator() };
+        const retained = try store.cell(scratch.allocator(), row, 0);
+        try std.testing.expectEqual(entry.kind, retained.range().?.kind);
+        try std.testing.expectEqualStrings(entry.text.?, try ranges.formatLeaky(&output, retained.range().?.*));
+        const encoded = try @import("spill.zig").encodeDatumsAlloc(a, &.{retained}, 1 << 20);
+        defer a.free(encoded);
+        const decoded = try @import("spill.zig").decodeDatumsInArena(scratch.allocator(), encoded, 1 << 20);
+        try std.testing.expect(try store.equal(scratch.allocator(), row, decoded, true));
+        try std.testing.expectEqualStrings(entry.text.?, try ranges.formatLeaky(&output, decoded[0].range().?.*));
+    }
+    try std.testing.expect((try store.cell(a, 0, 0)).sql_null);
+    _ = try store.append(&.{.{}});
+    try std.testing.expect((try store.cell(a, count, 0)).sql_null);
+}
+
+test "SQL bytea retained buffers own binary extensions without growing compact entries" {
+    const Probe = struct {
+        fn run(a: A) !void {
+            comptime std.debug.assert(@sizeOf(Extension) == @sizeOf(usize));
+            var store = Store.init(a);
+            defer store.deinit();
+            _ = try store.append(&.{.{}});
+            const input = try a.dupe(u8, "\x00\x80\xff");
+            defer a.free(input);
+            const value: scalar.Bytea.Value = .{ .bytes = input };
+            _ = try store.append(&.{Datum.typedBytes(&value)});
+            @memset(input, 0);
+            const retained = try store.cell(a, 1, 0);
+            try std.testing.expectEqualSlices(u8, "\x00\x80\xff", retained.bytes().?);
+            try std.testing.expect((try store.cell(a, 0, 0)).sql_null);
+            const same: scalar.Bytea.Value = .{ .bytes = "\x00\x80\xff" };
+            const different: scalar.Bytea.Value = .{ .bytes = "\x00\x80\xfe" };
+            try std.testing.expect(try store.equal(a, 1, &.{Datum.typedBytes(&same)}, true));
+            try std.testing.expect(!try store.equal(a, 1, &.{Datum.typedBytes(&different)}, true));
+        }
+    };
+    try Probe.run(std.testing.allocator);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Probe.run, .{});
+}
+
+test "SQL advisory void retained columns preserve pseudotype without per cell payloads" {
+    const Harness = struct {
+        fn run(a: A) !void {
+            var store = Store.init(a);
+            defer store.deinit();
+            const input = [_]Datum{ .voidValue(), .{}, .json(.{ .string = "" }), .voidValue(), .json(.{ .string = "text" }) };
+            for (input) |cell_| _ = try store.append(&.{cell_});
+            for (input, 0..) |expected, row| {
+                const actual = try store.cell(a, row, 0);
+                try std.testing.expectEqual(expected.sql_null, actual.sql_null);
+                try std.testing.expectEqual(expected.isVoid(), actual.isVoid());
+                if (!actual.sql_null) try std.testing.expectEqualStrings(expected.value.string, actual.value.string);
+            }
+            try std.testing.expectEqual(@as(usize, 1), store.columns[0].extensions.items[0].bits);
+            try std.testing.expectEqual(@as(usize, 1), store.columns[0].extensions.items[3].bits);
+        }
+    };
+    try Harness.run(std.testing.allocator);
+    try @import("allocation_test_support.zig").checkAllAllocationFailures(Harness.run, .{});
+}
+
+test "typed retention keeps a document read failure separate from NULL and adjacent values" {
+    const a = std.testing.allocator;
+    var store = Store.init(a);
+    defer store.deinit();
+    _ = try store.append(&.{Datum.json(.{ .string = "before" })});
+    _ = try store.append(&.{Datum.deferredReadFailure(.type_mismatch)});
+    _ = try store.append(&.{Datum.json(.{ .string = "after" })});
+    try std.testing.expectEqualStrings("before", (try store.cell(a, 0, 0)).value.string);
+    const held = try store.cell(a, 1, 0);
+    try std.testing.expect(!held.sql_null);
+    try std.testing.expectError(error.SqlAssignmentTypeMismatch, held.demand());
+    try std.testing.expectEqualStrings("after", (try store.cell(a, 2, 0)).value.string);
+}
+
+test "SQL widening can stop inside retained numeric integer and null prefixes" {
+    const a = std.testing.allocator;
+    const Stop = struct {
+        checks: usize = 0,
+        fn check(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            if (self.checks == 2) return error.DeadlineExceeded;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var work: @import("array/value.zig").Budget = .{};
+    for ([_]Datum{ .{}, Datum.json(.{ .integer = 7 }), try scalar.numericTextLeaky(arena.allocator(), "1.2300", &work) }) |value| {
+        var store = Store.init(a);
+        defer store.deinit();
+        for (0..1024) |_| _ = try store.append(&.{value});
+        var stop: Stop = .{};
+        store.widen_control = .{ .ptr = &stop, .check = Stop.check };
+        try std.testing.expectError(error.DeadlineExceeded, store.append(&.{Datum.json(.{ .string = "wide" })}));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, store.cell(a, 0, 0));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, store.dictionaryId(900, 0));
+        try std.testing.expectError(error.InvalidSqlBackendResponse, store.appendRagged(&.{ .{}, .{} }));
+        try std.testing.expectEqual(@as(usize, 1), store.columns.len);
+        try std.testing.expectEqual(@as(usize, 2), stop.checks);
+        try std.testing.expectEqual(@as(usize, 1024), store.len);
+    }
+}
+
+test "SQL leased hashing matches unscoped keys across partial final chunks" {
+    const Check = struct {
+        fn call(_: *anyopaque) !void {}
+    };
+    var bytes: [3 * WidenControl.chunk_bytes + 1]u8 = undefined;
+    for (&bytes, 0..) |*byte, i| byte.* = @truncate(i);
+    const control: WidenControl = .{ .ptr = &bytes, .check = Check.call };
+    for ([_]usize{ WidenControl.chunk_bytes, WidenControl.chunk_bytes + 1, WidenControl.chunk_bytes * 2 - 1, WidenControl.chunk_bytes * 2, bytes.len }) |n|
+        try std.testing.expectEqual(try WidenControl.hashBytes(null, 2, bytes[0..n]), try WidenControl.hashBytes(control, 2, bytes[0..n]));
+}
+
+test "SQL controlled store observes cancellation while sizing and retaining a single leased cell" {
+    const Stop = struct {
+        fn check(_: *anyopaque) !void {
+            return error.StatementCancelled;
+        }
+    };
+    const a = std.testing.allocator;
+    const text = try a.alloc(u8, WidenControl.chunk_bytes + 1);
+    defer a.free(text);
+    @memset(text, 'x');
+    var fixture: SharedJsonFixture = .{ .text = text };
+    const batch: @import("execution_batch.zig").Batch = .{ .reader = .{ .ptr = &fixture, .read = SharedJsonFixture.cell, .read_json = SharedJsonFixture.json, .count = 1, .width = 1 } };
+    var store = Store.initControlled(a, .{ .ptr = &fixture, .check = Stop.check });
+    defer store.deinit();
+    try std.testing.expectError(error.StatementCancelled, store.batchAppendBytes(a, batch, std.math.maxInt(usize)));
+    try std.testing.expectError(error.StatementCancelled, store.appendBatch(batch));
+    try std.testing.expectEqual(@as(usize, 0), store.len);
 }

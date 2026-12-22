@@ -3,6 +3,8 @@
 import base64
 import json
 import math
+import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -23,6 +25,7 @@ from antfly.client_generated.models import (
     ChunkEmbeddingContext,
     ChunkEmbeddingObject,
     ChunkEmbeddingResponse,
+    CommitRequires,
     CreateAlgebraicIndexRequest,
     CreatedAlgebraicIndex,
     CreatedEmbeddingsIndex,
@@ -44,6 +47,9 @@ from antfly.client_generated.models import (
     GraphTraverseQuery,
     IndexMaintenanceRequest,
     IndexMaintenanceResponse,
+    IndexPublicationState,
+    IndexPublicationStatus,
+    IndexPublicationStatusIndexType,
     InferenceContextPrepareRequest,
     InferenceContextPrepareResponse,
     InferenceDecideRequest,
@@ -56,7 +62,12 @@ from antfly.client_generated.models import (
     OllamaEmbedderConfig,
     OpenAIEmbedderConfig,
     QueryResponses,
+    SchemaValidationState,
+    SchemaValidationStatus,
+    SQLCatalogOperationReceipt,
     SQLDiagnostic,
+    SQLNotificationPage,
+    SQLNotificationPollRequest,
     SQLPreparedExecutionRequest,
     SQLPreparedResponse,
     SQLPrepareRequest,
@@ -73,11 +84,13 @@ from antfly.client_generated.models import (
 )
 from antfly.client_generated.types import UNSET, Unset
 
+from ._admission import Admission
 from .exceptions import (
     AntflyException,
     AntflyHTTPError,
     AntflyNotFoundError,
     AntflyResponseError,
+    ClientCapacityError,
     IndexMutationTemporarilyUnavailableError,
     InferenceAPIError,
     InferenceCapacityError,
@@ -345,17 +358,20 @@ def _serialize_graph_queries(graph_queries: GraphQueriesInput) -> dict[str, Any]
             if isinstance(start, Mapping) and "result_ref" in start:
                 path = f"graph_queries[{name!r}].traverse.start"
                 result_ref = start.get("result_ref")
-                if result_ref != "$query_results":
-                    prefix = "$graph_results."
-                    if not isinstance(result_ref, str) or not result_ref.startswith(prefix):
-                        raise AntflyException(
-                            f"{path}.result_ref must be $query_results or $graph_results.<query-name>"
-                        )
-                    _require_graph_identifier(result_ref[len(prefix) :], f"{path}.result_ref query name")
+                if not isinstance(result_ref, str):
+                    raise AntflyException(f"{path}.result_ref must be a string")
+                prefix, separator, ref_name = result_ref.partition(".")
+                graph_ref = separator and prefix in ("$graph", "$graph_results")
+                if graph_ref:
+                    _require_graph_identifier(ref_name, f"{path}.result_ref query name")
+                elif result_ref not in ("$hits", "$fused", "$query_results") and not (
+                    prefix == "$retrievers" and ref_name and "." not in ref_name
+                ):
+                    raise AntflyException(f"{path}.result_ref is invalid")
                 binding = start.get("binding")
                 if binding is not None:
-                    if result_ref == "$query_results":
-                        raise AntflyException(f"{path}.binding requires a $graph_results.<query-name> reference")
+                    if not graph_ref:
+                        raise AntflyException(f"{path}.binding requires a $graph_results or $graph reference")
                     _require_graph_identifier(binding, f"{path}.binding")
             _validate_graph_hydration(traverse, f"graph_queries[{name!r}].traverse")
         for operation in ("shortest_path", "k_shortest_paths"):
@@ -419,51 +435,73 @@ def _validate_extraction_v2_response(payload: dict[str, Any], request: dict[str,
             raise ValueError(f"version 2 response item {index} id does not match the request")
 
 
-def _raise_inference_error(response: Response) -> None:
-    body, truncated = _read_limited_response(response, MAX_INFERENCE_ERROR_BYTES)
+def _inference_error_from_payload(status_code: int, payload: object, message: str) -> InferenceAPIError:
     code: str | None = None
     retryable: bool | None = None
     input_index: int | None = None
     stage: str | None = None
-    capacity: tuple[str, str, int] | None = None
+    budget: str | None = None
+    required_bytes: int | None = None
+    limit_bytes: int | None = None
+    if isinstance(payload, dict):
+        code = payload.get("error") if isinstance(payload.get("error"), str) else None
+        detail = payload.get("message")
+        if isinstance(detail, str) and detail:
+            message = f"{detail} ({code})" if code and detail != code else detail
+        elif code:
+            message = code
+        if isinstance(payload.get("retryable"), bool):
+            retryable = payload["retryable"]
+        if type(payload.get("input_index")) is int and payload["input_index"] >= 0:
+            input_index = payload["input_index"]
+        if isinstance(payload.get("stage"), str):
+            stage = payload["stage"]
+        budget = payload.get("budget") if isinstance(payload.get("budget"), str) else None
+        required_bytes = payload.get("required_bytes")
+        if type(required_bytes) is not int or required_bytes < 0:
+            required_bytes = None
+        limit_bytes = payload.get("limit_bytes")
+        if type(limit_bytes) is not int or limit_bytes < 0:
+            limit_bytes = None
+        reason = payload.get("reason")
+        retry_after_ms = payload.get("retry_after_ms")
+        if (
+            status_code == 503
+            and code is not None
+            and retryable is True
+            and isinstance(reason, str)
+            and reason in {"inference_capacity", "inference_admission", "request_queue"}
+            and type(retry_after_ms) is int
+            and retry_after_ms > 0
+        ):
+            return InferenceCapacityError(code, message, reason, retry_after_ms)
+    return InferenceAPIError(
+        status_code,
+        code,
+        message,
+        retryable,
+        input_index,
+        stage,
+        budget=budget,
+        required_bytes=required_bytes,
+        limit_bytes=limit_bytes,
+    )
+
+
+def _raise_inference_error(response: Response) -> None:
+    body, truncated = _read_limited_response(response, MAX_INFERENCE_ERROR_BYTES)
     message = body.decode("utf-8", errors="replace").strip()
+    payload: object = None
     if not truncated:
         try:
             payload = json.loads(body)
-            if isinstance(payload, dict):
-                code = payload.get("error") if isinstance(payload.get("error"), str) else None
-                detail = payload.get("message")
-                if isinstance(detail, str) and detail:
-                    message = f"{detail} ({code})" if code and detail != code else detail
-                elif code:
-                    message = code
-                if isinstance(payload.get("retryable"), bool):
-                    retryable = payload["retryable"]
-                if type(payload.get("input_index")) is int and payload["input_index"] >= 0:
-                    input_index = payload["input_index"]
-                if isinstance(payload.get("stage"), str):
-                    stage = payload["stage"]
-                reason = payload.get("reason")
-                retry_after_ms = payload.get("retry_after_ms")
-                if (
-                    response.status_code == 503
-                    and code is not None
-                    and retryable is True
-                    and reason in {"inference_capacity", "inference_admission", "request_queue"}
-                    and type(retry_after_ms) is int
-                    and retry_after_ms > 0
-                ):
-                    capacity = (code, reason, retry_after_ms)
         except (TypeError, ValueError):
             pass
     else:
         message = f"{response.reason_phrase or f'HTTP {response.status_code}'} (response body exceeded {MAX_INFERENCE_ERROR_BYTES} bytes)"
     if not message:
         message = response.reason_phrase or f"HTTP {response.status_code}"
-    if capacity is not None:
-        capacity_code, reason, retry_after_ms = capacity
-        raise InferenceCapacityError(capacity_code, message, reason, retry_after_ms)
-    raise InferenceAPIError(response.status_code, code, message, retryable, input_index, stage)
+    raise _inference_error_from_payload(response.status_code, payload, message)
 
 
 def _iter_bounded_response_lines(response: Response, max_line_bytes: int) -> Iterator[bytes]:
@@ -535,6 +573,14 @@ def _iter_generation_chunks(
     saw_context_attestation = False
     for event, data in _iter_sse_frames(response):
         if event == "error":
+            try:
+                payload = json.loads(data)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and (
+                isinstance(payload.get("error"), str) or isinstance(payload.get("message"), str)
+            ):
+                raise _inference_error_from_payload(response.status_code, payload, f"generation stream failed: {data}")
             raise AntflyException(f"generation stream failed: {data}")
         if data.strip() == "[DONE]":
             if request is not None and not saw_context_attestation:
@@ -668,6 +714,48 @@ class IndexOperations:
     def __init__(self, client: "AntflyClient") -> None:
         self._client = client
 
+    def publication(
+        self,
+        table: str,
+        name: str,
+        token: str,
+        *,
+        database: str | None = None,
+        namespace: str | None = None,
+    ) -> IndexPublicationStatus:
+        """Observe the exact retained job without replaying DDL.
+
+        Published is historical completion, not current query readiness.
+        Supply both database and namespace for an explicit catalog scope.
+        """
+        if len(token) != 171 or any(not (c.isascii() and (c.isalnum() or c in "-_")) for c in token):
+            raise ValueError("invalid index publication token")
+        if (database is None) != (namespace is None):
+            raise ValueError("database and namespace must be supplied together")
+        prefix = "/db/v1"
+        if database is not None and namespace is not None:
+            prefix += f"/databases/{quote(database, safe='')}/namespaces/{quote(namespace, safe='')}"
+        result = self._client._request(
+            "GET",
+            f"{prefix}/tables/{quote(table, safe='')}/indexes/{quote(name, safe='')}/publication",
+            headers={"X-Antfly-Index-Publication-Token": token},
+            _max_response_bytes=16 << 10,
+            _expected_status=200,
+        )
+        try:
+            status = IndexPublicationStatus.from_dict(result)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AntflyException("invalid index publication response") from exc
+        if (
+            status.publication_token != token
+            or status.index_name != name
+            or status.index_type is not IndexPublicationStatusIndexType.RELATIONAL
+            or not isinstance(status.replication_pending, bool)
+            or (status.replication_pending and status.state is not IndexPublicationState.ADMISSION_UNKNOWN)
+        ):
+            raise AntflyException("index publication response identity or confirmation mismatch")
+        return status
+
     def retry(self, table: str, name: str, request: IndexMaintenanceRequest) -> IndexMaintenanceResponse:
         """Resume failed maintenance using exact status proofs, without automatic retries.
 
@@ -753,6 +841,29 @@ class IndexOperations:
         self._client._request("DELETE", f"/db/v1/tables/{quote(table, safe='')}/indexes/{quote(name, safe='')}")
 
 
+def _sql_catalog_receipt(body: dict[str, Any]) -> SQLCatalogOperationReceipt:
+    if not isinstance(body, dict):
+        raise ValueError("Invalid SQL catalog receipt")
+    for key in ("database", "namespace", "name", "recovery_token"):
+        if not isinstance(body.get(key), str) or not body[key]:
+            raise ValueError("Invalid SQL catalog receipt identity")
+    if len(body["recovery_token"].encode("utf-8")) > 8192:
+        raise ValueError("Invalid SQL catalog recovery token")
+    for key in ("object_id", "generation", "catalog_revision"):
+        if key in body:
+            value = body[key]
+            if (
+                not isinstance(value, str)
+                or not value.isascii()
+                or not value.isdecimal()
+                or len(value) > 20
+                or str(int(value)) != value
+                or int(value) > (1 << 64) - 1
+            ):
+                raise ValueError("Invalid SQL catalog receipt integer")
+    return SQLCatalogOperationReceipt.from_dict(body)
+
+
 class GraphExecutionError(AntflyException):
     """Cypher diagnostic with UTF-8 spans and a server-confirmed write outcome."""
 
@@ -765,9 +876,12 @@ class GraphExecutionError(AntflyException):
 class SQLExecutionError(AntflyException):
     """SQLSTATE diagnostic and optional native transaction reconciliation receipt."""
 
-    def __init__(self, status_code: int, diagnostic: SQLDiagnostic) -> None:
+    def __init__(
+        self, status_code: int, diagnostic: SQLDiagnostic, catalog_receipt: SQLCatalogOperationReceipt | None = None
+    ) -> None:
         self.status_code = status_code
         self.diagnostic = diagnostic
+        self.catalog_receipt = catalog_receipt
         super().__init__(f"SQL execution failed ({diagnostic.code}): {diagnostic.message}")
 
 
@@ -785,6 +899,9 @@ class AntflyClient:
         max_write_request_bytes: int = DEFAULT_WRITE_MAX_REQUEST_BYTES,
         max_json_response_bytes: int = DEFAULT_MAX_JSON_RESPONSE_BYTES,
         max_error_response_bytes: int = DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+        max_concurrent_requests: int | None = None,
+        max_queued_requests: int = 100,
+        max_queue_wait: float = 1.0,
     ):
         """
         Initialize Antfly client.
@@ -804,9 +921,25 @@ class AntflyClient:
             max_write_request_bytes: Maximum encoded JSON bytes for write requests
             max_json_response_bytes: Maximum bytes read for a successful JSON response
             max_error_response_bytes: Maximum bytes read from an error response
+            max_concurrent_requests: Maximum operations holding HTTP responses
+            max_queued_requests: Maximum operations waiting for local admission
+            max_queue_wait: Maximum local admission wait in seconds, within timeout
         """
         if max_json_response_bytes <= 0 or max_error_response_bytes <= 0:
             raise ValueError("response byte limits must be positive")
+        if max_concurrent_requests is not None and (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout <= 0
+        ):
+            raise ValueError("timeout must be finite and positive")
+        self._admission = Admission(max_concurrent_requests, max_queued_requests, max_queue_wait)
+        self._bounded = max_concurrent_requests is not None
+        self._request_timeout = timeout
+        # The generated owner's lazy pool construction is not synchronized.
+        # Serialize construction and close, while network work remains concurrent.
+        self._transport_lock = threading.Lock()
         self.base_url = normalize_base_url(base_url)
         self.max_write_request_bytes = max_write_request_bytes
         self.max_json_response_bytes = max_json_response_bytes
@@ -854,6 +987,64 @@ class AntflyClient:
         self.entities = EntityOperations(self)
         self.curation_proposals = CurationProposalOperations(self)
 
+    def close(self) -> None:
+        """Release this client's pooled HTTP connections. May be called repeatedly."""
+        self._admission.close()
+        with self._transport_lock:
+            self._client.get_httpx_client().close()
+
+    def __enter__(self) -> "AntflyClient":
+        """Reuse one HTTP connection pool for the lifetime of this context."""
+        with self._transport_lock:
+            self._client.get_httpx_client()
+        return self
+
+    def __exit__(self, *args: Any, **kwargs: Any) -> None:
+        self.close()
+
+    @contextmanager
+    def _stream(self, method: str, path: str, **kwargs: Any) -> Iterator[Response]:
+        if not self._bounded:
+            if encode_content := kwargs.pop("_encode_content", None):
+                kwargs["content"] = encode_content()
+            with self._transport_lock:
+                transport = self._client.get_httpx_client()
+            with transport.stream(method, path, **kwargs) as response:
+                yield response
+            return
+        limits = Timeout(kwargs.pop("timeout", self._request_timeout))
+        phases = (limits.connect, limits.read, limits.write, limits.pool)
+        finite_phases = [value for value in phases if value is not None]
+        budget = min(self._request_timeout, max(finite_phases)) if finite_phases else self._request_timeout
+        deadline = time.monotonic() + budget
+        with self._admission.acquire(deadline):
+            # Large encoded bodies belong to admitted work, rather than every
+            # caller that may ultimately be refused by the bounded queue.
+            if encode_content := kwargs.pop("_encode_content", None):
+                kwargs["content"] = encode_content()
+            with self._transport_lock:
+                transport = self._client.get_httpx_client()
+            # HTTPX encodes normal json= bodies inside build_request. Sample the
+            # remaining budget after that work, immediately before transmission.
+            send_options = {key: kwargs.pop(key) for key in ("auth", "follow_redirects") if key in kwargs}
+            request = transport.build_request(method, path, **kwargs)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ClientCapacityError("deadline_exceeded")
+            # Admission never restarts the request's budget. HTTPX applies
+            # these remaining limits to its individual I/O phases.
+            request.extensions["timeout"] = Timeout(
+                connect=min(limits.connect, remaining) if limits.connect is not None else remaining,
+                read=min(limits.read, remaining) if limits.read is not None else remaining,
+                write=min(limits.write, remaining) if limits.write is not None else remaining,
+                pool=min(limits.pool, remaining) if limits.pool is not None else remaining,
+            ).as_dict()
+            response = transport.send(request, stream=True, **send_options)
+            try:
+                yield response
+            finally:
+                response.close()
+
     def _request(
         self,
         method: str,
@@ -877,7 +1068,7 @@ class AntflyClient:
         Raises:
             AntflyException: If the request fails
         """
-        with self._client.get_httpx_client().stream(method, path, **kwargs) as response:
+        with self._stream(method, path, **kwargs) as response:
             if response.status_code >= 400 or (
                 _expected_status is not None and response.status_code != _expected_status
             ):
@@ -901,10 +1092,33 @@ class AntflyClient:
                         msg = text
                     if not msg:
                         msg = response.reason_phrase or f"HTTP {response.status_code}"
+                    if (path == "/db/v1/sql" or path.startswith("/db/v1/sql/")) and error_body is not None:
+                        receipt_body = error_body.get("catalog_receipt")
+                        if isinstance(receipt_body, dict):
+                            try:
+                                receipt = _sql_catalog_receipt(receipt_body)
+                            except (KeyError, TypeError, ValueError):
+                                receipt = None
+                            if receipt is not None:
+                                diagnostic_body = receipt_body.get("diagnostic")
+                                if (
+                                    not isinstance(diagnostic_body, dict)
+                                    or not isinstance(diagnostic_body.get("code"), str)
+                                    or len(diagnostic_body["code"]) != 5
+                                    or not isinstance(diagnostic_body.get("message"), str)
+                                ):
+                                    diagnostic_body = {
+                                        "code": "40003",
+                                        "message": "SQL catalog outcome is unknown; observe the recovery token without replaying DDL",
+                                    }
+                                diagnostic_body = {**diagnostic_body, "retryable": False}
+                                raise SQLExecutionError(
+                                    response.status_code, SQLDiagnostic.from_dict(diagnostic_body), receipt
+                                )
                     if path.startswith("/db/v1/graphs/") and path.endswith("/query") and error_body is not None:
                         raise GraphExecutionError(response.status_code, error_body)
                     if (
-                        (path == "/db/v1/sql" or path.startswith("/db/v1/sql/prepared"))
+                        (path == "/db/v1/sql" or path.startswith("/db/v1/sql/"))
                         and error_body is not None
                         and isinstance(error_body.get("code"), str)
                         and len(error_body["code"]) == 5
@@ -1000,9 +1214,7 @@ class AntflyClient:
             if isinstance(request, (InferenceDecideRequest, GeneratedDecideRequest))
             else dict(request)
         )
-        with self._client.get_httpx_client().stream(
-            "POST", "/ai/v1/decisions", json=body, headers={"Accept": "application/json"}
-        ) as response:
+        with self._stream("POST", "/ai/v1/decisions", json=body, headers={"Accept": "application/json"}) as response:
             if response.status_code < 200 or response.status_code >= 300:
                 _raise_inference_error(response)
             raw, truncated = _read_limited_response(response, self.max_json_response_bytes)
@@ -1019,9 +1231,7 @@ class AntflyClient:
     def read(self, request: InferenceReadRequest | Mapping[str, Any]) -> InferenceReadResponse:
         """Read images, complete documents, or audio with a capable model."""
         body = request.to_dict() if isinstance(request, InferenceReadRequest) else dict(request)
-        with self._client.get_httpx_client().stream(
-            "POST", "/ai/v1/read", json=body, headers={"Accept": "application/json"}
-        ) as response:
+        with self._stream("POST", "/ai/v1/read", json=body, headers={"Accept": "application/json"}) as response:
             if response.status_code < 200 or response.status_code >= 300:
                 _raise_inference_error(response)
             raw, truncated = _read_limited_response(response, self.max_json_response_bytes)
@@ -1047,9 +1257,7 @@ class AntflyClient:
         body = (
             request.to_dict() if isinstance(request, (ExtractionRequest, GeneratedExtractionRequest)) else dict(request)
         )
-        with self._client.get_httpx_client().stream(
-            "POST", "/ai/v1/extract", json=body, headers={"Accept": "application/json"}
-        ) as response:
+        with self._stream("POST", "/ai/v1/extract", json=body, headers={"Accept": "application/json"}) as response:
             if response.status_code < 200 or response.status_code >= 300:
                 _raise_inference_error(response)
             limit = min(self.max_json_response_bytes, MAX_EXTRACTION_RESPONSE_BYTES)
@@ -1080,7 +1288,7 @@ class AntflyClient:
         """Generate one non-streaming chat completion."""
         body = request.to_dict()
         body["stream"] = False
-        with self._client.get_httpx_client().stream(
+        with self._stream(
             "POST",
             "/ai/v1/generate",
             json=body,
@@ -1106,7 +1314,7 @@ class AntflyClient:
 
     def prepare_chat_context(self, request: InferenceContextPrepareRequest) -> InferenceContextPrepareResponse:
         """Inspect, window, or compact chat context using the server's declared capabilities."""
-        with self._client.get_httpx_client().stream(
+        with self._stream(
             "POST",
             "/ai/v1/generate/context/prepare",
             json=request.to_dict(),
@@ -1130,7 +1338,7 @@ class AntflyClient:
         """Open a context-managed SSE generation stream."""
         body = request.to_dict()
         body["stream"] = True
-        with self._client.get_httpx_client().stream(
+        with self._stream(
             "POST",
             "/ai/v1/generate",
             json=body,
@@ -1162,7 +1370,7 @@ class AntflyClient:
 
         body = request.to_dict()
         body["stream"] = False
-        with self._client.get_httpx_client().stream(
+        with self._stream(
             "POST",
             "/ai/v1/generate/context/checkpoint",
             json=body,
@@ -1191,7 +1399,7 @@ class AntflyClient:
         try:
             with path.open("rb") as source:
                 length, chunks = checkpoint_upload(source, body)
-                with self._client.get_httpx_client().stream(
+                with self._stream(
                     "POST",
                     "/ai/v1/generate/context/resume",
                     content=chunks,
@@ -1242,9 +1450,7 @@ class AntflyClient:
         if not body.get("embedding"):
             raise ValueError("chunk embedding target is required")
         body["stream"] = False
-        with self._client.get_httpx_client().stream(
-            "POST", "/ai/v1/chunk", json=body, headers={"Accept": "application/json"}
-        ) as response:
+        with self._stream("POST", "/ai/v1/chunk", json=body, headers={"Accept": "application/json"}) as response:
             if not 200 <= response.status_code < 300:
                 _raise_inference_error(response)
             raw, truncated = _read_limited_response(response, MAX_EXTRACTION_RESPONSE_BYTES)
@@ -1268,9 +1474,7 @@ class AntflyClient:
         if not body.get("embedding"):
             raise ValueError("chunk embedding target is required")
         body["stream"] = True
-        with self._client.get_httpx_client().stream(
-            "POST", "/ai/v1/chunk", json=body, headers={"Accept": "application/x-ndjson"}
-        ) as response:
+        with self._stream("POST", "/ai/v1/chunk", json=body, headers={"Accept": "application/x-ndjson"}) as response:
             if not 200 <= response.status_code < 300:
                 _raise_inference_error(response)
             if response.headers.get("content-type", "").partition(";")[0].strip() != "application/x-ndjson":
@@ -1359,6 +1563,49 @@ class AntflyClient:
         """
         self._request("DELETE", f"/db/v1/tables/{quote(name, safe='')}")
 
+    def get_schema_validation_publication(
+        self, table: str, token: str, *, database: str | None = None, namespace: str | None = None
+    ) -> SchemaValidationStatus:
+        """Observe an exact schema job without replaying DDL; a token grants no authorization."""
+        if len(token) != 182 or any(not (c.isascii() and (c.isalnum() or c in "-_")) for c in token):
+            raise ValueError("invalid schema validation token")
+        if (database is None) != (namespace is None):
+            raise ValueError("database and namespace must be supplied together")
+        prefix = "/db/v1"
+        if database is not None and namespace is not None:
+            prefix += f"/databases/{quote(database, safe='')}/namespaces/{quote(namespace, safe='')}"
+        result = self._request(
+            "GET",
+            f"{prefix}/tables/{quote(table, safe='')}/schema/publication",
+            headers={"X-Antfly-Schema-Validation-Token": token},
+            _max_response_bytes=16 << 10,
+            _expected_status=200,
+        )
+        try:
+            status = SchemaValidationStatus.from_dict(result)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AntflyException("invalid schema validation response") from exc
+        if (
+            status.schema_validation_token != token
+            or not isinstance(status.state, SchemaValidationState)
+            or type(status.active_schema_version) is not int
+            or status.active_schema_version < 0
+            or status.active_schema_version > 0xFFFFFFFF
+            or (
+                status.state is SchemaValidationState.SUCCEEDED
+                and (
+                    status.phase != "succeeded"
+                    or type(status.owner_count) is not int
+                    or not 1 <= status.owner_count <= 4096
+                    or status.owner_count != status.ready
+                    or status.owner_count != status.installed
+                    or status.owner_count != status.released
+                )
+            )
+        ):
+            raise AntflyException("schema validation response identity or completion mismatch")
+        return status
+
     def execute_sql(self, request: SQLRequest) -> SQLResponse:
         """Execute one bound SQL statement without retrying ambiguous mutations.
 
@@ -1367,9 +1614,84 @@ class AntflyClient:
         """
         return self._sql_result(self._sql_request("POST", "/db/v1/sql", request.to_dict()))
 
+    def poll_sql_notifications(
+        self, connection_id: str, request: SQLNotificationPollRequest | None = None
+    ) -> SQLNotificationPage:
+        """Receive LISTEN events; acknowledge only a completely consumed prior page.
+
+        Lost responses are replayable. This method never executes or retries SQL.
+        Delivery waits until the connection's transaction has ended.
+        """
+        if (
+            not isinstance(connection_id, str)
+            or len(connection_id) != 32
+            or any(char not in "0123456789abcdef" for char in connection_id)
+        ):
+            raise AntflyException("SQL connection ID must be 32 lowercase hexadecimal characters")
+        value = request.to_dict() if request is not None else {}
+        cursor = value.get("acknowledge")
+        if cursor is not None and (
+            not isinstance(cursor, str) or len(cursor) != 20 or any(char not in "0123456789abcdef" for char in cursor)
+        ):
+            raise AntflyException("Invalid SQL notification acknowledgement cursor")
+        limit = value.get("limit", 128)
+        if type(limit) is not int or not 1 <= limit <= 128:
+            raise AntflyException("SQL notification limit must be between 1 and 128")
+        body = self._sql_request(
+            "POST", f"/db/v1/sql/connections/{connection_id}/notifications", value, max_response_bytes=1 << 20
+        )
+        events = body.get("notifications")
+        page_cursor = body.get("cursor")
+        if (
+            not isinstance(events, list)
+            or len(events) > limit
+            or type(body.get("pending")) is not bool
+            or (
+                page_cursor is not None
+                and (
+                    not isinstance(page_cursor, str)
+                    or len(page_cursor) != 20
+                    or any(char not in "0123456789abcdef" for char in page_cursor)
+                )
+            )
+            or (events and page_cursor is None)
+        ):
+            raise AntflyException("Invalid SQL notification page")
+        size = 0
+        for event in events:
+            if (
+                not isinstance(event, dict)
+                or not isinstance(event.get("channel"), str)
+                or not isinstance(event.get("payload"), str)
+                or "\0" in event["channel"]
+                or "\0" in event["payload"]
+                or type(event.get("sender_pid")) is not int
+                or not 1 <= event["sender_pid"] <= 2147483647
+            ):
+                raise AntflyException("Invalid SQL notification event")
+            channel_bytes = len(event["channel"].encode("utf-8"))
+            payload_bytes = len(event["payload"].encode("utf-8"))
+            size += channel_bytes + payload_bytes
+            if not 1 <= channel_bytes <= 63 or payload_bytes > 7999 or size > 65536:
+                raise AntflyException("SQL notification page exceeds delivery bounds")
+        return SQLNotificationPage.from_dict(body)
+
     def prepare_sql(self, request: SQLPrepareRequest) -> SQLPreparedResponse:
         """Create an owner-bound durable resource independent of transactions."""
         return SQLPreparedResponse.from_dict(self._sql_request("POST", "/db/v1/sql/prepared", request.to_dict()))
+
+    def get_sql_catalog_operation(self, recovery_token: str) -> SQLCatalogOperationReceipt:
+        """Observe a retained catalog outcome without resubmitting uncertain DDL."""
+        if not isinstance(recovery_token, str) or not 1 <= len(recovery_token.encode("utf-8")) <= 8192:
+            raise AntflyException("SQL recovery token must contain 1..8192 bytes")
+        body = self._sql_request("POST", "/db/v1/sql/operations/status", {"recovery_token": recovery_token})
+        try:
+            receipt = _sql_catalog_receipt(body)
+        except (KeyError, TypeError, ValueError) as error:
+            raise AntflyException("Invalid SQL catalog receipt") from error
+        if receipt.recovery_token != recovery_token:
+            raise AntflyException("SQL catalog receipt does not match recovery token")
+        return receipt
 
     def execute_prepared_sql(self, prepared_id: str, request: SQLPreparedExecutionRequest) -> SQLResponse:
         """Execute with fresh authorization, without replaying ambiguous mutations."""
@@ -1390,25 +1712,33 @@ class AntflyClient:
         )
 
     def _sql_request(
-        self, method: str, path: str, value: dict[str, Any] | None, *, connection_id: str | None = None
+        self,
+        method: str,
+        path: str,
+        value: dict[str, Any] | None,
+        *,
+        connection_id: str | None = None,
+        max_response_bytes: int = 16 << 20,
     ) -> dict[str, Any]:
         from .sql_transport import encode_sql_request
 
-        try:
-            encoded = encode_sql_request(value) if value is not None else b""
-        except (TypeError, ValueError) as error:
-            raise AntflyException(f"Invalid SQL request: {error}") from error
+        def encode() -> bytes:
+            try:
+                return encode_sql_request(value) if value is not None else b""
+            except (TypeError, ValueError) as error:
+                raise AntflyException(f"Invalid SQL request: {error}") from error
+
         return self._request(
             method,
             path,
-            content=encoded,
+            **({"_encode_content": encode} if self._bounded else {"content": encode()}),
             headers={
                 "Content-Type": "application/json",
                 **({"X-Antfly-SQL-Connection-Id": connection_id} if connection_id is not None else {}),
             },
             follow_redirects=False,
             _expected_status=200,
-            _max_response_bytes=16 << 20,
+            _max_response_bytes=max_response_bytes,
         )
 
     @staticmethod
@@ -1429,17 +1759,26 @@ class AntflyClient:
         self,
         table: str,
         *,
+        text: str | None = None,
+        vector: list[float] | None = None,
         query: dict[str, Any] | None = None,
+        retrievers: dict[str, Any] | None = None,
+        fusion: dict[str, Any] | None = None,
+        rerank: list[dict[str, Any]] | None = None,
+        computed: dict[str, Any] | None = None,
+        post_filter: dict[str, Any] | None = None,
+        graph: GraphQueriesInput | None = None,
+        execution: dict[str, Any] | None = None,
         full_text_search: dict[str, Any] | None = None,
         full_text_index: str | None = None,
         semantic_search: str | None = None,
         embedding_template: str | None = None,
         indexes: list[str] | None = None,
+        hierarchy: dict[str, Any] | None = None,
         filter_prefix: str | None = None,
         filter_query: dict[str, Any] | None = None,
         exclusion_query: dict[str, Any] | None = None,
         aggregations: dict[str, Any] | None = None,
-        facets: dict[str, Any] | None = None,
         embeddings: dict[str, Any] | None = None,
         search_effort: float | None = None,
         fields: list[str] | None = None,
@@ -1456,9 +1795,7 @@ class AntflyClient:
         count: bool | None = None,
         profile: bool | None = None,
         reranker: dict[str, Any] | None = None,
-        analyses: dict[str, Any] | None = None,
         graph_queries: GraphQueriesInput | None = None,
-        document_renderer: str | None = None,
         pruner: dict[str, Any] | None = None,
         join: dict[str, Any] | None = None,
         foreign_sources: dict[str, Any] | None = None,
@@ -1468,23 +1805,40 @@ class AntflyClient:
 
         Args:
             table: Table name
-            query: Canonical public query AST
-            full_text_search: Full-text query object
-            full_text_index: Named full-text index used by the scoring text query
-            semantic_search: Natural-language vector search query
-            embedding_template: Optional multimodal embedding template
-            indexes: Vector index names for semantic search
+            text: Shorthand for one text retriever named ``text`` matching every
+                text field. To scope a field, use ``retrievers``.
+            vector: Shorthand for one semantic retriever named ``vector`` over the
+                table's only embeddings index of its dimension. With ``text``, the
+                two lists are fused. To name the index, use ``retrievers``.
+            query: Canonical public query AST. With ``retrievers`` it decides
+                membership only.
+            retrievers: Named ranked sources (``text``, ``semantic``,
+                ``graph_metric``); replaces the full-text and semantic fields.
+            fusion: Fusion of retriever lists (``method``, ``k``, ``weights``
+                keyed by retriever name); replaces ``merge_config``.
+            rerank: Ordered rerank stages (``graph_metric``, ``model``,
+                ``evaluate``); replaces ``reranker`` and ``graph_metric_rerank``.
+            computed: Named computed values returned in ``_computed``.
+            post_filter: Predicate over computed values applied after ranking.
+            graph: Named graph operations; replaces ``graph_queries``.
+            execution: Execution controls (``timeout_ms``, ``profile``,
+                ``value_verification``).
+            full_text_search: Deprecated v0.4 alias; use ``retrievers`` (``text``) or ``text``.
+            full_text_index: Deprecated v0.4 alias; use a text retriever's ``index``.
+            semantic_search: Deprecated v0.4 alias; use a ``semantic`` retriever.
+            embedding_template: Deprecated v0.4 alias; use a semantic retriever's ``template``.
+            indexes: Deprecated v0.4 alias; name each index in a ``semantic`` retriever.
+            hierarchy: Select document hierarchy nodes, such as the units of a source document
             filter_prefix: Key prefix filter
-            filter_query: Structured or full-text filter query
-            exclusion_query: Structured or full-text exclusion query
+            filter_query: Deprecated v0.4 alias; use ``query``.
+            exclusion_query: Deprecated v0.4 alias; use ``query`` with ``bool.must_not``.
             aggregations: Aggregation requests keyed by aggregation name
-            facets: Backwards-compatible alias for ``aggregations``
-            embeddings: Pre-computed embeddings keyed by index name
-            search_effort: Vector recall/latency tradeoff
+            embeddings: Deprecated v0.4 alias; use a semantic retriever's ``vector`` or ``vector``.
+            search_effort: Deprecated v0.4 alias; use a semantic retriever's ``effort``.
             fields: Source fields to include
             limit: Maximum number of hits
             offset: Offset for shallow pagination
-            timeout_ms: Query deadline in milliseconds
+            timeout_ms: Deprecated v0.4 alias; use ``execution`` (``timeout_ms``).
             order_by: Exact sort fields. Returned hit ``_sort`` values can be
                 passed back through ``search_after`` or ``search_before``.
             search_after: Forward cursor tuple copied from the previous page's
@@ -1492,17 +1846,14 @@ class AntflyClient:
             search_before: Backward cursor tuple copied from the current page's
                 first hit ``_sort`` value.
             remote_snapshot: Replay the ordered response snapshot with its cursor.
-            distance_under: Maximum semantic distance
-            distance_over: Minimum semantic distance
-            merge_config: Hybrid merge configuration
+            distance_under: Deprecated v0.4 alias; use a semantic retriever's ``max_distance``.
+            distance_over: Deprecated v0.4 alias; use a semantic retriever's ``min_distance``.
+            merge_config: Deprecated v0.4 alias; use ``fusion``.
             count: Return only total count when true
-            profile: Include execution profile when true
-            reranker: Reranker configuration
-            analyses: Analysis configuration
-            graph_queries: Named canonical graph operations. Accepts generated graph query models,
-                ``GraphQueries``, or raw mappings.
-            document_renderer: Not supported on queries; set it on a retrieval
-                agent request instead
+            profile: Deprecated v0.4 alias; use ``execution`` (``profile``).
+            reranker: Deprecated v0.4 alias; use ``rerank`` (``model``).
+            graph_queries: Deprecated v0.4 alias; use ``graph``. Accepts generated graph query
+                models, ``GraphQueries``, or raw mappings.
             pruner: Result pruning configuration
             join: Join configuration
             foreign_sources: Query-time foreign source configuration
@@ -1511,26 +1862,36 @@ class AntflyClient:
             Generated ``QueryResponses`` model.
 
         Raises:
-            AntflyException: If the query fails or both ``aggregations`` and
-                ``facets`` are supplied.
+            AntflyException: If the query fails.
         """
-        if aggregations is not None and facets is not None:
-            raise AntflyException("query accepts either aggregations or facets, not both")
+        if graph is not None and graph_queries is not None:
+            raise ValueError("pass either graph or graph_queries, not both")
+        encoded_graph = _serialize_graph_queries(graph) if graph is not None else None
         encoded_graph_queries = _serialize_graph_queries(graph_queries) if graph_queries is not None else None
 
         body: dict[str, Any] = {}
 
         query_fields = {
+            "text": text,
+            "vector": vector,
             "query": query,
+            "retrievers": retrievers,
+            "fusion": fusion,
+            "rerank": rerank,
+            "computed": computed,
+            "post_filter": post_filter,
+            "graph": encoded_graph,
+            "execution": execution,
             "full_text_search": full_text_search,
             "full_text_index": full_text_index,
             "semantic_search": semantic_search,
             "embedding_template": embedding_template,
             "indexes": indexes,
+            "hierarchy": hierarchy,
             "filter_prefix": filter_prefix,
             "filter_query": filter_query,
             "exclusion_query": exclusion_query,
-            "aggregations": aggregations if aggregations is not None else facets,
+            "aggregations": aggregations,
             "embeddings": embeddings,
             "search_effort": search_effort,
             "fields": fields,
@@ -1547,9 +1908,7 @@ class AntflyClient:
             "count": count,
             "profile": profile,
             "reranker": reranker,
-            "analyses": analyses,
             "graph_queries": encoded_graph_queries,
-            "document_renderer": document_renderer,
             "pruner": pruner,
             "join": join,
             "foreign_sources": foreign_sources,
@@ -1560,10 +1919,10 @@ class AntflyClient:
 
         response = self._request("POST", f"/db/v1/tables/{quote(table, safe='')}/query", json=body)
         expected_graph_queries = None
-        if encoded_graph_queries is not None:
+        if encoded_graph_queries is not None or encoded_graph is not None:
             graph_dialect = "canonical"
             expected_graph_operations = None
-            expected_graph_queries = encoded_graph_queries
+            expected_graph_queries = encoded_graph_queries if encoded_graph_queries is not None else encoded_graph
         else:
             graph_dialect = "none"
             # Absence of graph_queries means graph validation is disabled, not
@@ -1671,6 +2030,99 @@ class AntflyClient:
             "DELETE",
             f"/db/v1/tables/{quote(table, safe='')}/artifacts/{quote(artifact, safe='')}/enrichment",
         )
+
+    def document_units(
+        self,
+        table: str,
+        document: str,
+        *,
+        artifact: str,
+        fields: list[str] | None = None,
+        page_size: int = 32,
+        wait_timeout: float | None = None,
+        after_generation: int | None = None,
+        expected_source_url: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield one extraction artifact's unit sources in hierarchy order.
+
+        With wait_timeout (seconds), wait for a converged publication before
+        browsing. Set after_generation when replacing a source to wait for a
+        strictly newer generation. For an immutable source URL (including data
+        URIs), expected_source_url accepts an already published copy of the
+        same input. Without wait_timeout the readiness check is immediate. A stale
+        cursor raises the server error so callers can discard a partial traversal
+        and retry from the beginning.
+        """
+        if not artifact or page_size < 1:
+            raise ValueError("artifact must be nonempty and page_size must be positive")
+        if wait_timeout is not None and (not math.isfinite(wait_timeout) or wait_timeout < 0):
+            raise ValueError("wait_timeout must be finite and nonnegative")
+        if after_generation is not None and after_generation < 0:
+            raise ValueError("after_generation must be nonnegative")
+        if expected_source_url == "":
+            raise ValueError("expected_source_url must be nonempty")
+        generation = None
+        if wait_timeout is not None or after_generation is not None or expected_source_url is not None:
+            deadline = time.monotonic() + (wait_timeout or 0)
+            while True:
+                try:
+                    manifest = self.get_document_artifact(table, document, artifact, detail="summary")
+                except AntflyNotFoundError:
+                    manifest = {}
+                same_source = expected_source_url is None or manifest.get("source_url") == expected_source_url
+                if same_source and manifest.get("generation", 0) > (after_generation or 0):
+                    if manifest.get("last_error_code"):
+                        raise AntflyException(f"{artifact} extraction failed: {manifest['last_error_code']}")
+                    if manifest.get("merge_status") == "converged":
+                        generation = manifest["generation"]
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for {table}/{document} artifact {artifact!r}")
+                time.sleep(min(remaining, 0.2))
+
+        projection = (
+            fields
+            if fields is not None
+            else [
+                "unit_id",
+                "unit_type",
+                "source_path",
+                "text",
+                "tables",
+                "blocks",
+                "findings",
+                "extraction_status",
+            ]
+        )
+        cursor = None
+        while True:
+            result = self.query(
+                table,
+                hierarchy={"children": {"parent": {"level": "source", "id": document}, "level": "unit"}},
+                fields=projection,
+                order_by=[{"field": "_hierarchy.position"}],
+                search_after=cursor,
+                limit=page_size,
+            ).to_dict()["responses"][0]
+            if result.get("status") != 200:
+                raise AntflyResponseError(f"Document unit query failed: {result}")
+            # The first query acquires the source-fenced cursor. Check the
+            # manifest across that query before exposing any part of its snapshot.
+            if expected_source_url is not None and cursor is None:
+                current = self.get_document_artifact(table, document, artifact, detail="summary")
+                if current.get("source_url") != expected_source_url or current.get("generation") != generation:
+                    raise AntflyResponseError("Source changed while opening document units")
+            hits = result["hits"]["hits"]
+            for hit in hits:
+                if hit["hierarchy"]["artifact"]["name"] == artifact:
+                    yield hit.get("_source", {})
+            if len(hits) < page_size:
+                return
+            next_cursor = hits[-1].get("_sort")
+            if not next_cursor or next_cursor == cursor:
+                raise AntflyResponseError("Document unit query returned an invalid continuation cursor")
+            cursor = next_cursor
 
     def list_document_artifacts(
         self,
@@ -1865,6 +2317,7 @@ class AntflyClient:
         deletes: list[str] | None = None,
         *,
         sync_level: str | SyncLevel | None = None,
+        commit_requires: str | CommitRequires | None = None,
         transforms: list[Mapping[str, Any]] | None = None,
     ) -> BatchResponse:
         """
@@ -1875,6 +2328,7 @@ class AntflyClient:
             inserts: Dictionary of key-value pairs to insert
             deletes: List of keys to delete
             sync_level: Requested durable/index visibility boundary.
+            commit_requires: Required precommit work; unsupported engines reject it.
             transforms: Atomic document transformations, including upserts.
 
         Returns:
@@ -1888,14 +2342,14 @@ class AntflyClient:
             inserts=batch_inserts,
             deletes=deletes or [],
             sync_level=SyncLevel(sync_level) if sync_level is not None else UNSET,
+            commit_requires=CommitRequires(commit_requires) if commit_requires is not None else UNSET,
             transforms=[Transform.from_dict(item) for item in transforms] if transforms is not None else UNSET,
         )
-        encoded = self._encode_write_request("Batch", request.to_dict())
 
         result = self._request(
             "POST",
             f"/db/v1/tables/{quote(table, safe='')}/batch",
-            content=encoded,
+            _encode_content=lambda: self._encode_write_request("Batch", request.to_dict()),
             headers={"Content-Type": "application/json"},
         )
 
@@ -1928,13 +2382,3 @@ class AntflyClient:
     def models(self) -> dict[str, Any]:
         """Discover installed inference models and their capabilities."""
         return self.request("GET", "/ai/v1/models")
-
-    def close(self) -> None:
-        """Close this client's underlying HTTP connection pool."""
-        self._client.get_httpx_client().close()
-
-    def __enter__(self) -> "AntflyClient":
-        return self
-
-    def __exit__(self, *_: Any) -> None:
-        self.close()

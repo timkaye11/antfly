@@ -137,7 +137,7 @@ func main() {
 	fmt.Printf("image: %+v\n", results)
 
 	generator, err := antfly.NewGeneratorConfig(antfly.AntflyGeneratorConfig{
-		Model:     "ggml-org/gemma-4-E4B-it-GGUF",
+		Model:     "google/gemma-4-E2B-it-qat-q4_0-gguf",
 		MaxTokens: 128,
 	})
 	if err != nil {
@@ -160,9 +160,9 @@ func main() {
 		Generator:        *generator,
 		MaxContextTokens: 512,
 		Steps: antfly.RetrievalAgentSteps{
-			Classification: antfly.ClassificationStepConfig{Enabled: true, WithReasoning: true},
-			Generation:     antfly.GenerationStepConfig{Enabled: true},
-			Followup:       antfly.FollowupStepConfig{Enabled: true},
+			Classification: &antfly.ClassificationStepConfig{WithReasoning: true},
+			Generation:     &antfly.GenerationStepConfig{},
+			Followup:       &antfly.FollowupStepConfig{},
 		},
 	})
 	if err != nil {

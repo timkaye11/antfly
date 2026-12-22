@@ -28,16 +28,17 @@ import (
 // and secret references are explicit native producer settings, never inferred
 // from a provider connection. An empty Producer uses acquired inline text.
 type TextProcessingPreset struct {
-	OutputField   string
-	ContentType   string
-	Name          string
-	Field         string
-	ResourceField string
-	Purpose       string
-	Generated     bool
-	Producer      map[string]any
-	VectorSpace   *VectorSpace
-	Embedder      map[string]any
+	SubstringIndex bool
+	OutputField    string
+	ContentType    string
+	Name           string
+	Field          string
+	ResourceField  string
+	Purpose        string
+	Generated      bool
+	Producer       map[string]any
+	VectorSpace    *VectorSpace
+	Embedder       map[string]any
 }
 
 func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, SearchStream, ArtifactBinding, error) {
@@ -57,11 +58,11 @@ func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, Se
 		if preset.ContentType != "" && preset.ContentType != "application/json" || preset.OutputField != "" && preset.OutputField != "text" {
 			return ProcessingDeclaration{}, SearchStream{}, ArtifactBinding{}, fmt.Errorf("transcript units require the native JSON text projection")
 		}
-		producer = map[string]any{"type": "document_extraction", "config": map[string]any{
-			"route_preset":  "explicit_only",
-			"transcription": map[string]any{"transcriber": producer["config"]},
-			"routes":        []any{map[string]any{"extractor": map[string]any{"type": "transcript", "unit": "transcript_segment"}}},
-		}}
+		config, ok := producer["config"].(map[string]any)
+		if !ok {
+			return ProcessingDeclaration{}, SearchStream{}, ArtifactBinding{}, fmt.Errorf("transcription requires a native STT configuration object")
+		}
+		producer = NativeTranscriptProducer(config)
 	}
 	if preset.ResourceField != "" && producer == nil {
 		return ProcessingDeclaration{}, SearchStream{}, ArtifactBinding{}, fmt.Errorf("resource processing requires an explicit native producer")
@@ -113,6 +114,9 @@ func BuildTextProcessing(preset TextProcessingPreset) (ProcessingDeclaration, Se
 	}
 	stream := SearchStream{Name: preset.Name, Artifact: units, Field: projectionField, Purpose: preset.Purpose, Generated: preset.Generated, Boundary: "unit", LocationField: "provenance", Retrieval: &RetrievalBindings{Exact: &management.ExactRetrieval{Default: !preset.Generated}, FullText: &management.FullTextRetrieval{Index: textName, Default: !preset.Generated}}}
 	plan := ProcessingDeclaration{Indexes: []management.NativeIndexDeclaration{{Name: textName, Config: textConfig}}}
+	if preset.SubstringIndex {
+		plan.SubstringFields = []string{outputField}
+	}
 	artifact := ArtifactBinding{Name: preset.Name, Artifact: units, Purpose: preset.Purpose, Generated: preset.Generated, ContentType: contentType, LocationField: "provenance"}
 	if preset.VectorSpace != nil {
 		if preset.VectorSpace.DocumentModality != "text" {
@@ -196,4 +200,16 @@ func WithExternalVector(parent map[string]any, index string, space VectorSpace, 
 	}
 	embeddings[index] = vector
 	return out, nil
+}
+
+// NativeTranscriptProducer uses the native extraction-unit protocol for speech:
+// timestamps, speaker evidence and completion debt remain engine-owned. This
+// recipe can be composed with canonical source fields or other native schemas.
+// Configuration is validated with the containing native declaration.
+func NativeTranscriptProducer(transcriber map[string]any) map[string]any {
+	return map[string]any{"type": "document_extraction", "config": map[string]any{
+		"route_preset":  "explicit_only",
+		"transcription": map[string]any{"transcriber": transcriber},
+		"routes":        []any{map[string]any{"extractor": map[string]any{"type": "transcript", "unit": "transcript_segment"}}},
+	}}
 }

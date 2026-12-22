@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.artifact_view import ArtifactView
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -36,7 +37,9 @@ if TYPE_CHECKING:
     from ..models.phrase_query import PhraseQuery
     from ..models.prefix_query import PrefixQuery
     from ..models.query_string_query import QueryStringQuery
+    from ..models.reachable_query import ReachableQuery
     from ..models.regexp_query import RegexpQuery
+    from ..models.similar_query import SimilarQuery
     from ..models.term_query import TermQuery
     from ..models.term_range_query import TermRangeQuery
     from ..models.wildcard_query import WildcardQuery
@@ -73,12 +76,17 @@ class ScanKeysRequest:
                 - Exclusions: "-_chunks.*._embedding"
                 - Special fields: "_embeddings", "_summaries", "_chunks"
                  Example: ['title', 'author', 'metadata.tags'].
+            artifact_view (ArtifactView | Unset): Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly
+                the artifact seed write shapes, vectors included, and omits descriptive
+                and internal fields. Document extraction assets export their extracted
+                text. Outputs without a seed write shape (explicit external vectors,
+                unit-scoped extraction children) are omitted.
             filter_query (AutocompleteQuery | BooleanQuery | BoolFieldQuery | BoolQuery | ConjunctionQuery | ContainsQuery |
                 DateRangeStringQuery | DisjunctionQuery | DocIdQuery | EqualsQuery | FuzzyQuery | GeoBoundingBoxQuery |
                 GeoBoundingPolygonQuery | GeoDistanceQuery | GeoShapeQuery | IPRangeQuery | MatchAllQuery | MatchesQuery |
                 MatchNoneQuery | MatchPhraseQuery | MatchQuery | MultiMatchQuery | MultiPhraseQuery | NumericRangeQuery |
-                PhraseQuery | PrefixQuery | QueryStringQuery | RegexpQuery | TermQuery | TermRangeQuery | Unset |
-                WildcardQuery):
+                PhraseQuery | PrefixQuery | QueryStringQuery | ReachableQuery | RegexpQuery | SimilarQuery | TermQuery |
+                TermRangeQuery | Unset | WildcardQuery):
             limit (int | Unset): Maximum number of results to return. If not specified, returns all
                 matching keys in the range. Useful for pagination or sampling.
                  Example: 100.
@@ -89,6 +97,7 @@ class ScanKeysRequest:
     inclusive_from: bool | Unset = False
     exclusive_to: bool | Unset = False
     fields: list[str] | Unset = UNSET
+    artifact_view: ArtifactView | Unset = UNSET
     filter_query: (
         AutocompleteQuery
         | BooleanQuery
@@ -117,7 +126,9 @@ class ScanKeysRequest:
         | PhraseQuery
         | PrefixQuery
         | QueryStringQuery
+        | ReachableQuery
         | RegexpQuery
+        | SimilarQuery
         | TermQuery
         | TermRangeQuery
         | Unset
@@ -141,6 +152,7 @@ class ScanKeysRequest:
         from ..models.geo_bounding_box_query import GeoBoundingBoxQuery
         from ..models.geo_bounding_polygon_query import GeoBoundingPolygonQuery
         from ..models.geo_distance_query import GeoDistanceQuery
+        from ..models.geo_shape_query import GeoShapeQuery
         from ..models.ip_range_query import IPRangeQuery
         from ..models.match_all_query import MatchAllQuery
         from ..models.match_none_query import MatchNoneQuery
@@ -153,6 +165,7 @@ class ScanKeysRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
@@ -169,6 +182,10 @@ class ScanKeysRequest:
         fields: list[str] | Unset = UNSET
         if not isinstance(self.fields, Unset):
             fields = self.fields
+
+        artifact_view: str | Unset = UNSET
+        if not isinstance(self.artifact_view, Unset):
+            artifact_view = self.artifact_view.value
 
         filter_query: dict[str, Any] | Unset
         if isinstance(self.filter_query, Unset):
@@ -233,6 +250,10 @@ class ScanKeysRequest:
             filter_query = self.filter_query.to_dict()
         elif isinstance(self.filter_query, GeoBoundingPolygonQuery):
             filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, GeoShapeQuery):
+            filter_query = self.filter_query.to_dict()
+        elif isinstance(self.filter_query, ReachableQuery):
+            filter_query = self.filter_query.to_dict()
         else:
             filter_query = self.filter_query.to_dict()
 
@@ -251,6 +272,8 @@ class ScanKeysRequest:
             field_dict["exclusive_to"] = exclusive_to
         if fields is not UNSET:
             field_dict["fields"] = fields
+        if artifact_view is not UNSET:
+            field_dict["artifact_view"] = artifact_view
         if filter_query is not UNSET:
             field_dict["filter_query"] = filter_query
         if limit is not UNSET:
@@ -287,7 +310,9 @@ class ScanKeysRequest:
         from ..models.phrase_query import PhraseQuery
         from ..models.prefix_query import PrefixQuery
         from ..models.query_string_query import QueryStringQuery
+        from ..models.reachable_query import ReachableQuery
         from ..models.regexp_query import RegexpQuery
+        from ..models.similar_query import SimilarQuery
         from ..models.term_query import TermQuery
         from ..models.term_range_query import TermRangeQuery
         from ..models.wildcard_query import WildcardQuery
@@ -302,6 +327,13 @@ class ScanKeysRequest:
         exclusive_to = d.pop("exclusive_to", UNSET)
 
         fields = cast(list[str], d.pop("fields", UNSET))
+
+        _artifact_view = d.pop("artifact_view", UNSET)
+        artifact_view: ArtifactView | Unset
+        if isinstance(_artifact_view, Unset):
+            artifact_view = UNSET
+        else:
+            artifact_view = ArtifactView(_artifact_view)
 
         def _parse_filter_query(
             data: object,
@@ -333,7 +365,9 @@ class ScanKeysRequest:
             | PhraseQuery
             | PrefixQuery
             | QueryStringQuery
+            | ReachableQuery
             | RegexpQuery
+            | SimilarQuery
             | TermQuery
             | TermRangeQuery
             | Unset
@@ -581,11 +615,27 @@ class ScanKeysRequest:
                 return componentsschemas_query_type_29
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+
+                return componentsschemas_query_type_30
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_type_31 = ReachableQuery.from_dict(data)
+
+                return componentsschemas_query_type_31
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_type_30 = GeoShapeQuery.from_dict(data)
+            componentsschemas_query_type_32 = SimilarQuery.from_dict(data)
 
-            return componentsschemas_query_type_30
+            return componentsschemas_query_type_32
 
         filter_query = _parse_filter_query(d.pop("filter_query", UNSET))
 
@@ -597,6 +647,7 @@ class ScanKeysRequest:
             inclusive_from=inclusive_from,
             exclusive_to=exclusive_to,
             fields=fields,
+            artifact_view=artifact_view,
             filter_query=filter_query,
             limit=limit,
         )

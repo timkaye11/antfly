@@ -113,11 +113,11 @@ const row_policy_authority_mod = @import("../../usermgr/row_policy_authority.zig
 
 const schema_registry_mod = @import("schema_registry.zig");
 
-const relational_index_plans = @import("relational_index_plan.zig");
+const relational_index_plans = @import("relational/indexes/plan.zig");
 
 const transactions_mod = @import("../transactions.zig");
 
-const relational_store = @import("relational_store.zig");
+const relational_store = @import("relational/rows/store.zig");
 
 const relational_row_codec = @import("algebraic/relational_row_codec.zig");
 
@@ -174,6 +174,39 @@ pub const ReplayPublication = struct {
     ) anyerror!u64,
 };
 
+/// Read-handle-owned provider construction. Called only on a cold stub miss.
+pub const QueryRecoveryFactory = struct {
+    /// Fork a lazy owner for an immutable retained catalog, without discovery.
+    fork: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!QueryRecoveryFactory = null,
+    ptr: *anyopaque,
+    create: *const fn (*anyopaque, @import("antfly_inference_execution_context").RequestContext) anyerror!enrichment_runtime_mod.Config,
+    release: *const fn (*anyopaque) void,
+
+    /// A failed cold setup must not turn an operational outage into a
+    /// permanently unusable read handle. Keep background repair's shared
+    /// provider policy, with construction/transport errors specific to setup.
+    pub fn isRetryableFailure(err: anyerror) bool {
+        return switch (err) {
+            error.OutOfMemory,
+            error.ConcurrencyUnavailable,
+            error.Canceled,
+            error.Cancelled,
+            error.EmbeddingProbeUnavailable,
+            error.RemoteCapabilityDiscoveryTransient,
+            error.ConnectionRefused,
+            error.NetworkUnreachable,
+            error.HostLacksNetworkAddresses,
+            error.TemporaryNameServerFailure,
+            error.NameServerFailure,
+            error.UnexpectedReadFailure,
+            error.SendFailed,
+            error.RecvFailed,
+            => true,
+            else => types.repair_failure.isTransient(err),
+        };
+    }
+};
+
 pub const AsyncContext = struct {
     apply_exclusive_held: bool = false,
     replay_publication: ?ReplayPublication = null,
@@ -183,7 +216,6 @@ pub const AsyncContext = struct {
     store: *docstore_mod.DocStore,
     relational_base_rows: bool = false,
     snapshot_read_txn: ?*docstore_mod.DocStore.Txn = null,
-    applied_sequence_checkpoint_path: ?[]const u8 = null,
     index_repair_checkpoint: ?index_repair_state.Location = null,
     index_manager: *index_manager_mod.IndexManager,
     apply_mutex: *apply_rw_lock_mod.ApplyRwLock,
@@ -218,6 +250,17 @@ pub const AsyncContext = struct {
     index_repair_scheduler: IndexRepairSchedulerDirectory = .{},
     text_merge_deferred: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     applied_sequence_mutex: std.atomic.Mutex = .unlocked,
+    /// Serializes the drain-then-commit applied-sequence flush as a whole
+    /// (flushPendingAppliedSequencesLocked / flushFinishedDenseAppliedSequenceLocked),
+    /// including the durable commit they run, which can yield through Io for
+    /// a WAL group-commit wait. applied_sequence_mutex above protects only
+    /// the coalescer's pending map itself (note/drain), a brief critical
+    /// section that never yields -- it must not be held across that commit.
+    /// std.Io.Mutex is safe to hold across a cooperative yield: a contending
+    /// caller parks through the DB's Io instead of busy-waiting the OS
+    /// thread the lock holder needs to run again to finish and release it.
+    /// See DETERMINISM_AUDIT.md.
+    applied_sequence_flush_mutex: std.Io.Mutex = .init,
     dense_admission: @import("dense_publication_admission.zig").Owner = .{},
     native_projection_owner: @import("native_projection_owner.zig").Owner = .{},
     dense_bulk_session_scope: DenseBulkSessionScope = .auto,
@@ -229,9 +272,20 @@ pub const AsyncContext = struct {
     /// enrichment coverage publication. Provider calls never run under this
     /// lock; healthy produced/skipped coverage stays off this path.
     artifact_repair_issue_mutex: std.atomic.Mutex = .unlocked,
+    /// Foreground replay borrows the stable owner's ledger coordination while
+    /// retaining its own projection/capture capabilities.
+    shared_artifact_repair_issue_mutex: ?*std.atomic.Mutex = null,
+
     background_closing: std.atomic.Value(bool) = .init(false),
     enrichment_lifecycle_mutex: std.atomic.Mutex = .unlocked,
     enrichment_runtime: ?*enrichment_runtime_mod.EnrichmentRuntime = null,
+    query_recovery_runtime: ?*enrichment_runtime_mod.EnrichmentRuntime = null,
+    query_recovery_factory: ?QueryRecoveryFactory = null,
+    query_recovery_ready: std.atomic.Value(bool) = .init(false),
+    query_recovery_mutex: std.Io.Mutex = .init,
+    query_recovery_condition: std.Io.Condition = .init,
+    query_recovery_in_progress: bool = false,
+    query_recovery_retry_at: u64 = 0,
     enrichment_desired_running: std.atomic.Value(bool) = .init(false),
     enrichment_restart_owner: @import("runtime_restart_owner.zig").Owner = .{},
     target_advance: @import("target_advance_tracker.zig").Tracker = .{},
@@ -244,6 +298,10 @@ pub const AsyncContext = struct {
     repair_options: types.ArtifactRepairRunOptions = .{},
     applied_sequence_coalescer: AppliedSequenceCoalescer = .{},
     stats: AsyncContentionStats = .{},
+
+    pub fn artifactRepairIssueMutex(self: *const @This()) *std.atomic.Mutex {
+        return self.shared_artifact_repair_issue_mutex orelse &@constCast(self).artifact_repair_issue_mutex;
+    }
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         stopNativeProjectionMaintenance(self);
@@ -638,7 +696,6 @@ pub const BatchExecutionContext = struct {
     ordered_artifact_publication_required: bool = false,
     io: ?std.Io = null,
     store: *docstore_mod.DocStore,
-    applied_sequence_checkpoint_path: ?[]const u8,
     index_repair_checkpoint: ?index_repair_state.Location = null,
     shard_manager: *shard_mod.ShardManager,
     change_journal: *change_journal_mod.Journal,
@@ -687,6 +744,10 @@ pub const ManagedSyncTargets = struct {
     // parallel allocation solely to manage name lifetime.
     target_identities: []const IndexTargetVisibility = &.{},
     target_scope_known: bool = false,
+    /// A batch's inline publications served the indexes filtered out of
+    /// these lists: with none left, its `full_index` wait has nothing to
+    /// catch up (`DB.waitForSyncLevelWithPublicationCut`).
+    served_inline: bool = false,
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         for (self.full_text_indexes) |name| alloc.free(@constCast(name));
@@ -706,6 +767,9 @@ pub const ManagedIndexCandidate = struct {
 };
 
 pub const BatchProfile = struct {
+    // Positions reserved by earlier attempts that yielded to source WAL
+    // admission before their primary transaction could commit.
+    deferred_source_reservations: u64 = 0,
     source_sequence: u64 = 0,
     total_ns: u64 = 0,
     apply_lock_wait_ns: u64 = 0,
@@ -736,6 +800,8 @@ pub const BatchProfile = struct {
     identity_upsert_keys: u64 = 0,
     identity_delete_keys: u64 = 0,
     store_write_ns: u64 = 0,
+    store_prepare_ns: u64 = 0,
+    primary_submit_ns: u64 = 0,
     store_write_count: u64 = 0,
     store_delete_count: u64 = 0,
     split_delta_ns: u64 = 0,
@@ -787,6 +853,7 @@ pub const BatchProfile = struct {
     hbc_split_leaf_input_overflow_members_total: u64 = 0,
     hbc_save_node_calls: u64 = 0,
     hbc_split_leaf_calls: u64 = 0,
+    hbc_nonroot_split_leaf_calls: u64 = 0,
     hbc_split_internal_calls: u64 = 0,
     hbc_range_put_calls: u64 = 0,
     hbc_range_delete_calls: u64 = 0,
@@ -818,6 +885,7 @@ pub const BatchProfile = struct {
     hbc_split_internal_ns: u64 = 0,
     hbc_refresh_quantized_ns: u64 = 0,
     hbc_quantized_vector_load_ns: u64 = 0,
+    hbc_quantized_append_load_ns: u64 = 0,
     hbc_quantized_compute_ns: u64 = 0,
     hbc_quantized_store_ns: u64 = 0,
     hbc_quantized_encode_ns: u64 = 0,
@@ -932,7 +1000,7 @@ pub const PreparedRowEffects = struct {
 };
 
 pub const RelationalPriorMembership = struct {
-    const Source = @import("relational_index_predicate.zig").Source;
+    const Source = @import("relational/indexes/partial_predicate.zig").Source;
     alloc: Allocator,
     members: []bool,
     sources: []?Source,
@@ -1021,12 +1089,201 @@ pub const BatchVisibilityCompletion = struct {
     }
 };
 
+pub const NativeAtomicEffects = struct {
+    writes: []const docstore_mod.KVPair = &.{},
+    deletes: []const []const u8 = &.{},
+};
+
+pub const CheckedNativeAtomic = struct {
+    snapshot_owner: *snapshot_admission_mod.SnapshotAdmission.MutationLease,
+    replication_owner: *?MutationBarrier.SharedLease,
+    schema_namespace_generation: u64,
+    // DB-owned attempt/finalizer; process-local and never supplied by JSON.
+    ptr: *anyopaque,
+    finalize_fn: *const fn (*anyopaque) anyerror!NativeAtomicEffects,
+};
+
+/// WS3: lets a capi caller drop its own connection-level locks (the path
+/// gate's lease and the per-connection call-serializing mutex) across the
+/// primary write's durability wait, not just the DB apply lock. Invoked
+/// exactly once, from `mutation_commit.zig`'s `batchInternalPreparedOwned`,
+/// right after the apply lock releases and before the ticket is waited on;
+/// never invoked when there is no ticket to shield (the transaction-
+/// resolution commit path, which does not stage through this hook).
+pub const WriterLaneReleaseHook = struct {
+    ptr: *anyopaque,
+    release: *const fn (ptr: *anyopaque) void,
+    /// A successful local handoff retains the kernel lease until the caller
+    /// finishes installing its durable index publication or unwinds.
+    release_for_indexed_wait: ?*const fn (ptr: *anyopaque) ?FinishIndexedWait = null,
+    /// Takes the lane back after an indexed wait. False when it came back on
+    /// a newer runtime than the write ran on, which `allow_new_runtime`
+    /// permits only for a write with nothing left to do on its own runtime.
+    /// `continuation`: what the write still owes, when a replacement runtime
+    /// can finish it (`ReplacementContinuation`, borrowed for the call);
+    /// null when it cannot.
+    resume_after_indexed_wait: ?*const fn (ptr: *anyopaque, allow_new_runtime: bool, continuation: ?*const ReplacementContinuation) anyerror!bool = null,
+
+    pub const FinishIndexedWait = *const fn (ptr: *anyopaque) void;
+};
+
+/// Test hook: runs on a writer just before it takes the lane back after an
+/// indexed wait, with what it would hand a replacement runtime and its
+/// physical (Lite commit) sequence.
+pub const TestIndexedResumeHook = struct {
+    ptr: *anyopaque,
+    run: *const fn (ptr: *anyopaque, continuation: ?*const ReplacementContinuation, physical_sequence: u64) void,
+};
+pub var test_before_indexed_resume: if (@import("builtin").is_test) ?TestIndexedResumeHook else void = if (@import("builtin").is_test) null else {};
+
+/// What a committed write still owes after its indexed wait, apart from the
+/// derived visibility wait itself. Each of these is owed to the runtime the
+/// write ran on: a replacement runtime has no way to finish it, so a write
+/// needing any of them has no `ReplacementContinuation`.
+pub const ReplacementShape = struct {
+    /// Applying the committed batch to a split shadow.
+    shadow_apply: bool = false,
+    /// Draining document child ranges through the caller's dispatcher.
+    child_range_dispatch: bool = false,
+    /// Resolving a transaction (outbox clears and its own sync).
+    transaction_resolution: bool = false,
+    /// Replication payloads, deferred gates or the write gate.
+    replication: bool = false,
+    /// A visibility completion the caller waits on itself.
+    caller_visibility_completion: bool = false,
+    /// A derived replay with no workers: the wait applies the materialized
+    /// batch, which only the write's own runtime holds.
+    materialized_apply: bool = false,
+    /// Replicated LEANN coverage. Its write positions are in-memory counters
+    /// that a reopened graph renumbers, and the write's own LEANN work is
+    /// numbered only during derived replay, so no position this write could
+    /// carry means the same thing on another runtime.
+    leann_coverage: bool = false,
+};
+
+pub fn replacementContinuationEligible(shape: ReplacementShape) bool {
+    inline for (@typeInfo(ReplacementShape).@"struct".field_names) |name| {
+        if (@field(shape, name)) return false;
+    }
+    return true;
+}
+
+/// A committed write whose only remaining work is its derived visibility
+/// wait. A replacement runtime opened after the write's commit holds its
+/// replay record, so it can wait for that record's coverage, but only of the
+/// write's own targets: `targets` are the ones the write computed, with each
+/// index's incarnation and configuration, never recomputed from the
+/// replacement's catalog. If any of them was dropped, recreated or
+/// reconfigured while the write waited, the obligation cannot be shown met
+/// and the write is reported stalled (`DB.finishBatchOnReplacementRuntime`).
+/// Handed to the writer lane hook borrowed; `clone` to keep it.
+pub const ReplacementContinuation = struct {
+    /// The derived replay sequence the write appended, which its own
+    /// visibility wait targets; 0 when it appended none.
+    replay_sequence: u64,
+    sync_level: types.SyncLevel,
+    enrichment_fully_precomputed: bool,
+    /// A queued publication's identity-visibility summary still owed a
+    /// refresh from the committed store; the replacement repeats it.
+    refresh_identity_visibility: bool = false,
+    targets: ManagedSyncTargets,
+    /// `IndexManager.visibilityObligationDigest` at admission, for a wait
+    /// that reads group sources, enrichment templates or LEANN coverage.
+    obligation_digest: ?u64 = null,
+
+    pub fn clone(self: *const ReplacementContinuation, alloc: Allocator) !ReplacementContinuation {
+        var copy = self.*;
+        copy.targets = try cloneManagedSyncTargets(alloc, self.targets);
+        return copy;
+    }
+
+    pub fn deinit(self: *ReplacementContinuation, alloc: Allocator) void {
+        self.targets.deinit(alloc);
+    }
+};
+
+fn cloneNames(alloc: Allocator, names: []const []const u8) ![]const []const u8 {
+    if (names.len == 0) return &.{};
+    const out = try alloc.alloc([]const u8, names.len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |name| alloc.free(@constCast(name));
+        alloc.free(out);
+    }
+    for (names, out) |name, *slot| {
+        slot.* = try alloc.dupe(u8, name);
+        made += 1;
+    }
+    return out;
+}
+
+pub fn cloneManagedSyncTargets(alloc: Allocator, targets: ManagedSyncTargets) !ManagedSyncTargets {
+    const full_text = try cloneNames(alloc, targets.full_text_indexes);
+    errdefer {
+        for (full_text) |name| alloc.free(@constCast(name));
+        if (full_text.len > 0) alloc.free(full_text);
+    }
+    const all = try cloneNames(alloc, targets.all_indexes);
+    errdefer {
+        for (all) |name| alloc.free(@constCast(name));
+        if (all.len > 0) alloc.free(all);
+    }
+    var identities: []types.IndexTargetVisibility = &.{};
+    if (targets.target_identities.len != 0) identities = try alloc.alloc(types.IndexTargetVisibility, targets.target_identities.len);
+    var made: usize = 0;
+    errdefer {
+        for (identities[0..made]) |identity| alloc.free(@constCast(identity.index_name));
+        if (identities.len > 0) alloc.free(identities);
+    }
+    for (targets.target_identities, identities) |identity, *slot| {
+        slot.* = identity;
+        slot.index_name = try alloc.dupe(u8, identity.index_name);
+        made += 1;
+    }
+    return .{
+        .full_text_indexes = full_text,
+        .all_indexes = all,
+        .target_identities = identities,
+        .target_scope_known = targets.target_scope_known,
+        .served_inline = targets.served_inline,
+    };
+}
+
+test "a replacement continuation exists only when nothing but the visibility wait remains" {
+    try std.testing.expect(replacementContinuationEligible(.{}));
+    inline for (@typeInfo(ReplacementShape).@"struct".field_names) |name| {
+        var shape: ReplacementShape = .{};
+        @field(shape, name) = true;
+        try std.testing.expect(!replacementContinuationEligible(shape));
+    }
+}
+
+test "a cloned replacement continuation owns its targets" {
+    const a = std.testing.allocator;
+    const names: []const []const u8 = &.{"text"};
+    const identities: []const types.IndexTargetVisibility = &.{.{ .index_name = "text", .kind = .full_text, .incarnation = 7, .config_hash = 9 }};
+    const borrowed: ReplacementContinuation = .{
+        .replay_sequence = 42,
+        .sync_level = .full_text,
+        .enrichment_fully_precomputed = true,
+        .targets = .{ .full_text_indexes = names, .all_indexes = names, .target_identities = identities, .target_scope_known = true },
+    };
+    var owned = try borrowed.clone(a);
+    defer owned.deinit(a);
+    try std.testing.expect(owned.targets.all_indexes[0].ptr != names[0].ptr);
+    try std.testing.expectEqualStrings("text", owned.targets.target_identities[0].index_name);
+    try std.testing.expectEqual(@as(u64, 7), owned.targets.target_identities[0].incarnation);
+    try std.testing.expectEqual(@as(u64, 42), owned.replay_sequence);
+}
+
 /// One synchronous prepared attempt's irreversible disposition. It is separate
 /// from the caller's cumulative progress marker: optimistic preparation may
 /// retry, while a committed attempt must propagate every later error unchanged.
 pub const PreparedCommitDisposition = struct {
     pub const State = enum(u8) { preparing, primary_committed };
     state: State = .preparing,
+    deferred_source: ?*@import("../artifact_payload.zig").Session = null,
+    source_mutation: ?snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
 
     pub fn markPrimaryCommitted(self: *@This()) void {
         self.state = .primary_committed;
@@ -1037,7 +1294,35 @@ pub const PreparedCommitDisposition = struct {
     }
 };
 
+pub const PreparationCapture = struct {
+    request_digest: [32]u8 = @splat(0),
+    alloc: Allocator,
+    json: ?[]u8 = null,
+};
+
+/// Validation-only seed planning: preparation runs exactly as for a write,
+/// then the per-seed outcomes are captured as JSON and nothing is committed.
+pub const SeedPlanCapture = struct {
+    alloc: Allocator,
+    json: ?[]u8 = null,
+};
+
 pub const BatchExecutionOptions = struct {
+    // Process-local checked plan, never serialized or derived from JSON.
+    checked_native_atomic: ?*const CheckedNativeAtomic = null,
+    seed_plan: ?*SeedPlanCapture = null,
+    /// Receives the per-item outcomes of the seeds a committed write carried
+    /// (a JSON array; left null when the write carried none). An explicit
+    /// option, not thread state: shared-core builds run preparation in the
+    /// storage engine's own compilation, which a consumer's thread-local
+    /// would never reach.
+    seed_report: ?*SeedPlanCapture = null,
+    /// Leader seed preparation: run the write's preparation under the apply
+    /// lock exactly as for a commit, then capture a `seeds` packet
+    /// (`PreparedEnrichments.mode`) and return before staging anything.
+    seed_preparation: ?*PreparationCapture = null,
+    preparation_context: ?@import("antfly_inference_execution_context").RequestContext = null,
+    preparation_capture: ?*PreparationCapture = null,
     resolver_review_command: ?*const @import("resolver_review.zig").Command = null,
     group_source_command: ?*const @import("group_source_contract.zig").Command = null,
     /// Native-only completion observation; never encoded in a replicated command.
@@ -1055,6 +1340,10 @@ pub const BatchExecutionOptions = struct {
     /// Borrowed upload identity. Finalization retires staged bytes in the
     /// same transaction as either accepted effects or a durable rejection.
     artifact_upload_finalize: ?@import("artifact_publication_transport.zig").Finalization = null,
+    dag_publication_resolution: ?struct {
+        upload: @import("artifact_publication_transport.zig").DagCustody,
+        request: types.ExternalTransactionResolution,
+    } = null,
     validate_range_ownership: bool = true,
     store_batch_options: backend_types.BatchOptions = .{},
     snapshot_mutation: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease = null,
@@ -1063,20 +1352,34 @@ pub const BatchExecutionOptions = struct {
     /// Internal progress marker; set only after the primary store accepts the
     /// write. Visibility admission errors must not invite replay of transforms.
     primary_committed: ?*bool = null,
+    /// Regression-B test hook: when set, the primary write's own ticket
+    /// (`mutation_commit.zig`'s `primary_ticket`) is waited on via
+    /// `waitSequence` instead of `wait`, and the resulting commit sequence
+    /// (0 on a backend with no such concept) is written here. See
+    /// `db.zig`'s `DB.batchWithCommittedSequence` and `lite/docstore.zig`'s
+    /// `Store.Ticket.waitSequence`.
+    committed_sequence_out: ?*u64 = null,
     /// Attempt-local borrow installed by batchInternalWithPreparationAllocator. Never
     /// retained by asynchronous publication or shared across retries.
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
+    force_only_incomplete_assets: bool = false,
+    /// Attempt-local result populated from the stamped intent in this write.
+    reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,
     committed_batch_effects_observer: ?CommittedBatchEffectsObserver = null,
     bypass_replication_write_gate: bool = false,
     replication_applied_lsn_marker: ?u64 = null,
     online_source_applied_index: ?u64 = null,
     ordered_apply_receipt: ?OrderedApplyReceipt = null,
+    ordered_history_commit_time_ns: i64 = 0,
+    /// Trusted native ingress classification; missing old transport stays unlabelled.
+    source_producer: @import("../source_producer_policy.zig").Producer = .unlabelled,
     /// Metadata-authorized native hidden-child receipt identity. Never
     /// writes the data-Raft watermark into a native source-authority root.
     native_initial_child_entry: ?OrderedApplyReceipt = null,
     native_fk_generation_entry: ?OrderedApplyReceipt = null,
+    native_fk_generation_control: bool = false,
     native_topology_position: ?@import("receipt_position.zig").Native = null,
     suppress_derived_replay_append: bool = false,
     extra_store_writes: []const docstore_mod.KVPair = &.{},
@@ -1086,15 +1389,67 @@ pub const BatchExecutionOptions = struct {
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,
+    /// Internal consumer of the final graph artifact plan while apply is held.
+    dag_source_preview: ?DagSourcePreview = null,
+    prepared_graph_indexes: []const @import("prepared_graph_effects.zig").Index = &.{},
     durable_rows: ?*const std.StringHashMapUnmanaged([]const u8) = null,
+    /// lite-single-commit-write-path.md §3.3c. `.none` (default): a
+    /// coordinated-constraint table's ordinary writes are refused on this
+    /// plain batch path (`error.ForeignKeyCoordinationRequired`) and the
+    /// integrity namespace stays protected -- the durable 3-commit
+    /// `beginTransaction`/`writeTransaction`/`commitTransaction` sequence
+    /// is the only way to write such a table. `.local_decision`: this call
+    /// is the first and only decider for `req.integrity_commands` (set
+    /// only by `capi/sql.zig`'s `commitCoordinated` single-call fast
+    /// path, never by a multi-statement SQL session spanning calls) --
+    /// `mutation_commit.zig`'s `prepareLocalIntegrityDecision` validates
+    /// and folds the resulting UNIQUE-claim writes into this same native
+    /// commit. Unlike replaying an already-decided remote write
+    /// (`live_replication_apply`/`scoped_restore_replication_apply`,
+    /// structural re-validation only), `.local_decision` still runs the
+    /// full `checkVersionPredicates`/`relational_integrity.prepare`/
+    /// `validatePreparedEffects` sequence, inside the same apply-exclusive
+    /// section as the commit, so two concurrent `.local_decision` writers
+    /// racing the same UNIQUE value can never both win.
+    integrity_authority: enum { none, local_decision } = .none,
+    /// lite-single-commit-write-path.md §7.6: only meaningful alongside
+    /// `.local_decision`. Lets `prepareLocalIntegrityDecision`'s own
+    /// RESTRICT check (`relational_integrity.requireEmpty`) tell a
+    /// genuinely live Reference apart from a dangling one left by the
+    /// fused FK multi-table coordinator's own non-atomic ride-along
+    /// `.attach` write, self-healing it (queuing its deletion in this
+    /// same commit) instead of refusing the parent change forever. `null`
+    /// preserves exact today's-behavior: any live Reference blocks.
+    relational_child_existence_check: ?@import("relational/integrity/integrity.zig").ChildExistenceCheck = null,
     /// Borrowed by this synchronous call and consumed only after primary
     /// durability, while waiting for requested derived visibility.
     visibility_cancellation: types.CancellationToken = .none,
+    /// WS3 in-process writer lane; see `WriterLaneReleaseHook`.
+    writer_lane_release_before_wait: ?WriterLaneReleaseHook = null,
 };
 
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
+pub const DagSourcePreview = struct {
+    owner: ?transactions_mod.ExternalDecisionOwner,
+    ordered_receipt: ?OrderedApplyReceipt = null,
+    already_applied: *bool,
+    scratch: std.mem.Allocator,
+    budget: *@import("../../graph/dag_validation.zig").Budget,
+    result: *?@import("dag_graph_effects.zig").PreparedSource,
+};
+
 pub const TransactionResolution = struct {
+    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
+    replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
+    document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
+    prepared_graph_effects_checked: bool = false,
+    external_decision_owner: ?transactions_mod.ExternalDecisionOwner = null,
+    legacy_terminal: ?transactions_mod.LegacyTerminalResolution = null,
+    legacy_outcome_write: ?@import("../docstore.zig").KVPair = null,
+    source_scope: ?@import("../source_scope.zig").Reference = null,
+    completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
+    source_purpose: ?[32]u8 = null,
     txn_id: transactions_mod.TxnId,
     status: transactions_mod.TxnStatus,
     commit_version: u64,
@@ -1155,6 +1510,8 @@ pub const LocalExecutionState = struct {
     row_policy_bundle: ?row_policy_bundle_mod.Installed = null,
     /// Borrowed from the opaque owner handle; Lite leaves these unset and
     /// therefore cannot turn a raw local read into an authenticated one.
+    sql_preparation_secret: ?[]const u8 = null,
+    sql_preparation_issuer: ?[]const u8 = null,
     row_policy_authority_secret: ?[]const u8 = null,
     row_policy_authority_issuer: ?[]const u8 = null,
     row_policy_table_name: ?[]const u8 = null,
@@ -1164,11 +1521,13 @@ pub const LocalExecutionState = struct {
     merge_artifact_layout: @import("merge_artifact_catalog.zig").Cache = .{},
     source_publication: @import("source_publication_job.zig").Job = .{},
     restore_staging_required: std.atomic.Value(bool) = .init(false),
+    materialized_view_read_only: std.atomic.Value(bool) = .init(false),
     initial_child_hidden: std.atomic.Value(bool) = .init(false),
-    initial_child_bootstrap: ?@import("relational_initial_child_publication.zig").Bootstrap = null,
+    initial_child_bootstrap: ?@import("relational/integrity/initial_child_publication.zig").Bootstrap = null,
     vector_migration_reopen_required: std.atomic.Value(bool) = .init(false),
     graph_merge_import_recovery_pending: std.atomic.Value(bool) = .init(false),
     source_vectors: std.atomic.Value(?*vector_payload_store_mod.Store) = .init(null),
+    source_checkpoint_owner: std.atomic.Value(?*@import("independent_maintenance.zig").Owner) = .init(null),
     replication_async_effect_mirror: ?ReplicationAsyncEffectMirror = null,
     replication_async_batch_mirror: ?ReplicationAsyncBatchMirror = null,
     replication_async_metadata_mirror: ?ReplicationAsyncMetadataMirror = null,
@@ -1192,7 +1551,7 @@ pub const LocalExecutionState = struct {
     /// reconciliation cost.
     schema_reconcile: @import("schema_reconcile_owner.zig").Owner = .{},
     relational_index_maintenance_cursor: std.atomic.Value(usize) = .init(0),
-    relational_index_maintenance_sweep: @import("relational_index_maintenance_sweep.zig").Sweep = .{},
+    relational_index_maintenance_sweep: @import("relational/indexes/maintenance_sweep.zig").Sweep = .{},
     relational_index_retry_after_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     index_structural_mutation_mutex: std.atomic.Mutex = .unlocked,
     optional_runtime_workers_enabled: bool = false,
@@ -1288,6 +1647,8 @@ pub const DocumentExtractionChunkView = struct {
     text_indexes: [][]u8 = &.{},
     dense_embeddings: []DocumentExtractionEmbeddingView = &.{},
     sparse_embeddings: []DocumentExtractionEmbeddingView = &.{},
+    /// Borrowed for one extraction, shared by its materialization and validation passes.
+    unit_seeds: ?*const @import("artifact_seed_chunks.zig").UnitIndex = null,
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
         if (self.name.len > 0) alloc.free(@constCast(self.name));
@@ -1304,6 +1665,7 @@ pub const DocumentExtractionChunkView = struct {
 };
 
 pub const DocumentExtractionCatalogView = struct {
+    children_pending: bool = false,
     chunks: []DocumentExtractionChunkView = &.{},
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
@@ -1348,6 +1710,7 @@ pub fn freeDocumentExtractionUnitDescriptors(alloc: Allocator, descriptors: []Do
 }
 
 pub const PendingDocumentUnitDenseChunkEmbedding = struct {
+    generation: ?embedder_mod.DenseEmbedder.TextGeneration = null,
     reprocess_generation: ?u64 = null,
     embedding_name: []const u8,
     source_field: []const u8,
@@ -1370,6 +1733,7 @@ pub const PendingDocumentUnitDenseChunkEmbedding = struct {
 };
 
 pub const PendingDocumentUnitSparseChunkEmbedding = struct {
+    revision: ??[32]u8 = null,
     reprocess_generation: ?u64 = null,
     embedding_name: []const u8,
     producer_json: []const u8,
@@ -1666,18 +2030,27 @@ pub const PrecomputedCoverageOutcome = struct {
     }
 };
 
+/// Definitions and document keys borrow the preparation's pinned catalog and
+/// source envelope. Only the filtered consumer slice outlives its window plan.
 pub const PrecomputedCoverageCandidate = struct {
     request: enrichment_types.GeneratedEnrichmentRequest,
     produced: bool,
 
     pub fn deinit(self: @This(), alloc: Allocator) void {
-        enrichment_types.freeGeneratedRequest(alloc, self.request);
+        alloc.free(self.request.consumer_indexes);
     }
 };
 
 pub const GeneratedBatchWritePlan = struct {
     alloc: Allocator,
+    // Map buffers and strings borrow the request's pinned plan.
+    seed_catalog: @import("catalog/enrichment_catalog.zig").SeedCatalog = .{},
+    // Borrowed from the request's pinned write-plan lease. Direct preparation
+    // expands only one window, never the full document/producer cross product.
+    catalog: ?index_manager_mod.IndexManager.WritePlanSnapshot = null,
     rows: []index_manager_mod.IndexManager.WritePlanSnapshot.BorrowedGeneratedRowPlan,
+    /// Admission capability captured from the same pinned catalog as the rows.
+    direct_gate_supported: bool = true,
     initialized: usize = 0,
 
     pub fn deinit(self: *GeneratedBatchWritePlan) void {
@@ -1688,18 +2061,21 @@ pub const GeneratedBatchWritePlan = struct {
 };
 
 pub const GeneratedDenseMemoJob = struct {
+    generation: embedder_mod.DenseEmbedder.TextGeneration = .{},
     key: GeneratedEmbeddingMemo.Key,
     text: []const u8,
     request: enrichment_types.GeneratedEnrichmentRequest,
 };
 
 pub const GeneratedSparseMemoJob = struct {
+    revision: ?[32]u8 = null,
     key: GeneratedEmbeddingMemo.Key,
     text: []const u8,
     request: enrichment_types.GeneratedEnrichmentRequest,
 };
 
 pub const ChunkCacheEntry = struct {
+    used_seed: bool = false,
     key: []u8,
     chunks: []chunker_mod.Chunk,
 };
@@ -1710,14 +2086,23 @@ pub const GeneratedEmbeddingMemo = struct {
 
     alloc: Allocator,
     reuse_stored_artifacts: bool = false,
+    context: ?@import("antfly_inference_execution_context").RequestContext = null,
     dense: std.AutoHashMapUnmanaged(Key, []f32) = .empty,
+    generations: std.StringHashMapUnmanaged(embedder_mod.DenseEmbedder.TextGeneration) = .empty,
     sparse: std.AutoHashMapUnmanaged(Key, SparseValue) = .empty,
+    sparse_generations: std.StringHashMapUnmanaged(embedder_mod.SparseEmbedder.Generation) = .empty,
 
     pub fn init(alloc: Allocator) GeneratedEmbeddingMemo {
         return .{ .alloc = alloc };
     }
 
     pub fn deinit(self: *@This()) void {
+        var names = self.generations.keyIterator();
+        while (names.next()) |name| self.alloc.free(name.*);
+        self.generations.deinit(self.alloc);
+        var sparse_names = self.sparse_generations.keyIterator();
+        while (sparse_names.next()) |name| self.alloc.free(name.*);
+        self.sparse_generations.deinit(self.alloc);
         var dense_values = self.dense.valueIterator();
         while (dense_values.next()) |vector| self.alloc.free(vector.*);
         self.dense.deinit(self.alloc);
@@ -1736,6 +2121,7 @@ pub const GeneratedEmbeddingMemo = struct {
         producer_json: []const u8,
         execution_json: []const u8,
         expected_dims: u32,
+        reprocess_generation: u64,
         source: []const u8,
     ) Key {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
@@ -1746,12 +2132,100 @@ pub const GeneratedEmbeddingMemo = struct {
             hasher.update(&length_buf);
             hasher.update(part);
         }
+        var epoch_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch_buf, reprocess_generation, .little);
+        hasher.update(&epoch_buf);
         var dims_buf: [4]u8 = undefined;
         std.mem.writeInt(u32, &dims_buf, expected_dims, .little);
         hasher.update(&dims_buf);
         var digest: Key = undefined;
         hasher.final(&digest);
         return digest;
+    }
+
+    /// Forced results are document-owned: deletion/recreation can reset the
+    /// numeric epoch. Ordinary writes retain cross-row deduplication.
+    pub fn keyForRequest(alloc: Allocator, store: anytype, request: enrichment_types.GeneratedEnrichmentRequest, source: []const u8, forced: bool) !Key {
+        const base = key(request.kind, @import("enrichment/enrichment_types.zig").requestEmbeddingName(request), request.producer_json, request.execution_json, if (request.kind == .sparse_embedding) 0 else request.expected_dims, request.reprocess_generation, source);
+        if (!forced) return base;
+        const identity = @import("doc_identity.zig");
+        var read = try store.beginProbeTxn();
+        defer read.abort();
+        var stamp: u64 = 0;
+        var tag: u8 = 0;
+        if (try identity.lookupOrdinalTxn(alloc, &read, request.doc_key)) |ordinal| {
+            const state = (try identity.lookupStateTxn(&read, ordinal)) orelse return error.InvalidDocIdentity;
+            if (!state.isLive()) return error.EnrichmentSourceChanged;
+            stamp = state.created_generation;
+            tag = 1;
+        } else {
+            const revisions = @import("../document_mutation_revision.zig");
+            const document = try revisions.keyForDocumentAlloc(alloc, request.doc_key);
+            stamp = try revisions.load(&read, document);
+        }
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("synchronous-forced-document-v1");
+        hash.update(&base);
+        hash.update(&.{tag});
+        var encoded: [8]u8 = undefined;
+        std.mem.writeInt(u64, &encoded, stamp, .little);
+        hash.update(&encoded);
+        std.mem.writeInt(u64, &encoded, request.doc_key.len, .little);
+        hash.update(&encoded);
+        hash.update(request.doc_key);
+        var result: Key = undefined;
+        hash.final(&result);
+        return result;
+    }
+
+    /// One immutable provider lease per model per synchronous preparation.
+    pub fn generation(self: *@This(), provider: embedder_mod.DenseEmbedder, name: []const u8) !embedder_mod.DenseEmbedder.TextGeneration {
+        if (self.generations.get(name)) |captured| return captured;
+        const captured = try provider.withRequestContext(self.context).captureTextGeneration(self.alloc, name);
+        const owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned);
+        try self.generations.put(self.alloc, owned, captured);
+        return captured;
+    }
+
+    pub fn sparseGeneration(self: *@This(), provider: embedder_mod.SparseEmbedder, name: []const u8) !embedder_mod.SparseEmbedder.Generation {
+        if (self.sparse_generations.get(name)) |captured| return captured;
+        const captured = try provider.withRequestContext(self.context).captureGeneration(self.alloc, name);
+        const owned = try self.alloc.dupe(u8, name);
+        errdefer self.alloc.free(owned);
+        try self.sparse_generations.put(self.alloc, owned, captured);
+        return captured;
+    }
+
+    pub fn sparseRevision(self: *@This(), provider: embedder_mod.SparseEmbedder, name: []const u8) !?[32]u8 {
+        return (try self.sparseGeneration(provider, name)).revision;
+    }
+
+    /// One final check after every producer has finished, before preparation
+    /// transfers its artifacts to the source commit. Never perform provider
+    /// discovery while holding the storage writer or apply lock.
+    pub fn validateRevisions(self: *@This(), dense_provider: ?embedder_mod.DenseEmbedder, sparse_provider: ?embedder_mod.SparseEmbedder) !void {
+        var dense_generations = self.generations.iterator();
+        while (dense_generations.next()) |entry| {
+            const provider = dense_provider orelse return error.MissingDenseEmbedder;
+            try provider.withRequestContext(self.context).requireTextGeneration(self.alloc, entry.key_ptr.*, entry.value_ptr.*);
+        }
+        var sparse_generations = self.sparse_generations.iterator();
+        while (sparse_generations.next()) |entry| {
+            const provider = sparse_provider orelse return error.MissingSparseEmbedder;
+            try provider.withRequestContext(self.context).requireRevision(self.alloc, entry.key_ptr.*, entry.value_ptr.revision);
+        }
+    }
+
+    pub fn keyAtRevision(base: Key, revision: ?[32]u8) Key {
+        const current = revision orelse return base;
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("synchronous-dense-generation-v1");
+        hash.update(&base);
+        hash.update(&current);
+        var result: Key = undefined;
+        hash.final(&result);
+        return result;
     }
 
     pub fn adoptDense(self: *@This(), key_value: Key, owned: []f32) ![]const f32 {
@@ -1799,9 +2273,163 @@ pub const GeneratedEmbeddingMemo = struct {
 pub const GeneratedPrecomputeMode = enum {
     none,
     all,
+    direct,
+};
+
+/// Owns prepared artifact bytes and reserves durable output before retaining
+/// each row. The budget is shared with deletion accounting and survives flushes.
+pub const PreparedArtifactWrites = struct {
+    context: ?@import("antfly_inference_execution_context").RequestContext = null,
+    list: std.ArrayListUnmanaged(types.BatchWrite) = .empty,
+    items: []types.BatchWrite = &.{},
+    budget: ?*@import("commit_requirements.zig").OutputBudget = null,
+
+    pub fn append(self: *@This(), alloc: Allocator, write: types.BatchWrite) !void {
+        const before = if (self.budget) |budget| budget.* else null;
+        errdefer if (self.budget) |budget| if (before) |value| {
+            budget.* = value;
+        };
+        if (self.budget) |budget| {
+            try budget.reserve(write.key.len, 1);
+            try budget.reserve(write.value.len, 0);
+        }
+        try self.list.append(alloc, write);
+        self.items = self.list.items;
+        if (self.budget) |budget| budget.writes_seen = self.items.len;
+    }
+
+    pub fn toOwnedSlice(self: *@This(), alloc: Allocator) ![]types.BatchWrite {
+        const result = try self.list.toOwnedSlice(alloc);
+        self.items = self.list.items;
+        return result;
+    }
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        self.list.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+pub const PreparedArtifactDeletes = struct {
+    list: std.ArrayListUnmanaged([]const u8) = .empty,
+    items: [][]const u8 = &.{},
+    budget: ?*@import("commit_requirements.zig").OutputBudget = null,
+
+    pub fn append(self: *@This(), alloc: Allocator, key: []const u8) !void {
+        const before = if (self.budget) |budget| budget.* else null;
+        errdefer if (self.budget) |budget| if (before) |value| {
+            budget.* = value;
+        };
+        if (self.budget) |budget| try budget.reserve(key.len, 1);
+        try self.list.append(alloc, key);
+        self.items = self.list.items;
+        if (self.budget) |budget| budget.deletes_seen = self.items.len;
+    }
+
+    pub fn toOwnedSlice(self: *@This(), alloc: Allocator) ![][]const u8 {
+        const result = try self.list.toOwnedSlice(alloc);
+        self.items = self.list.items;
+        return result;
+    }
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        self.list.deinit(alloc);
+        self.* = undefined;
+    }
+};
+
+pub const PreparedProducer = enrichment_types.PreparedProducer;
+
+/// Native effect language, independent of model runtimes and local write-plan
+/// generation numbers. Arrays/bytes use the binary-safe private JSON writer.
+pub const PreparedEnrichments = struct {
+    request_digest: [32]u8,
+    version: u16 = 1,
+    catalog_digest: [32]u8,
+    schema_version: ?u32 = null,
+    authority: ?@import("artifact_publication.zig").Authority = null,
+    writes: []const types.BatchWrite,
+    deletes: []const []const u8,
+    graph_writes: []const types.GraphEdgeWrite = &.{},
+    graph_deletes: []const types.GraphEdgeDelete = &.{},
+    guards: []const Guard,
+    artifact_writes: []const types.BatchWrite,
+    artifact_deletes: []const []const u8,
+    pending: []const enrichment_types.GeneratedEnrichmentRef,
+    coverage: []const PrecomputedCoverageOutcome,
+    producers: []const PreparedProducer,
+    pending_children: bool = false,
+    /// `seeds`: the leader accepted the write's artifact seeds and ran no
+    /// producer; replicas apply its output instead of accepting the seeds
+    /// against their own embedder configuration. Omitted from `direct`
+    /// packets, whose encoding predates it.
+    mode: Mode = .direct,
+    /// Per-item seed outcomes, reported to the proposing caller.
+    seeds: []const @import("artifact_seeds.zig").OutcomeEntry = &.{},
+    /// Documents written only by seed-only transforms: replicas keep their
+    /// primary row and version (`artifact_seeds.seedOnlyDocumentsAlloc`).
+    seed_only_documents: []const []const u8 = &.{},
+
+    pub const Mode = enum { direct, seeds };
+
+    /// `direct` packets keep their original encoding (older decoders reject
+    /// unknown members).
+    pub fn nativeJsonSkipField(self: PreparedEnrichments, name: []const u8) bool {
+        return self.mode == .direct and (std.mem.eql(u8, name, "mode") or std.mem.eql(u8, name, "seeds") or std.mem.eql(u8, name, "seed_only_documents"));
+    }
+
+    pub fn requestDigest(a: Allocator, req: types.BatchRequest) ![32]u8 {
+        const value = .{
+            .writes = req.writes,
+            .deletes = req.deletes,
+            .transforms = req.transforms,
+            .graph_writes = req.graph_writes,
+            .graph_deletes = req.graph_deletes,
+            .predicates = req.predicates,
+            .range_guards = req.range_guards,
+            .document_version_scheme = req.document_version_scheme,
+            .integrity = req.integrity,
+            .integrity_commands = req.integrity_commands,
+            .schema_version = req.schema_version,
+            .relational_schema_version = req.relational_schema_version,
+            .relational_integrity_generation_set = req.relational_integrity_generation_set,
+            .relational_activation = req.relational_activation,
+            .relational_retirement = req.relational_retirement,
+            .relational_index_maintenance = req.relational_index_maintenance,
+            .restore_staging_scope = req.restore_staging_scope,
+            .restore_staging_plan_id = req.restore_staging_plan_id,
+            .relational_repair = req.relational_repair,
+            .normalized_graph_rows = req.normalized_graph_rows,
+        };
+        var output: std.Io.Writer.Allocating = .init(a);
+        defer output.deinit();
+        var stream: std.json.Stringify = .{ .writer = &output.writer, .options = .{} };
+        try @import("relational/integrity/json.zig").writeCompact(value, &stream);
+        const bytes = try output.toOwnedSlice();
+        defer a.free(bytes);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return digest;
+    }
+
+    pub const Guard = struct {
+        document: []const u8,
+        key: []const u8,
+        value_digest: ?[32]u8,
+        position: ?@import("artifact_publication.zig").Position,
+        artifact_position: ?@import("artifact_publication.zig").Position = null,
+        local_revision: ?u64 = null,
+    };
+
+    pub fn jsonStringify(self: @This(), stream: anytype) !void {
+        return @import("relational/integrity/json.zig").writeCompact(self, stream);
+    }
 };
 
 pub const PrecomputedGeneratedBatch = struct {
+    pending_catalog_work: bool = false,
+    pending_child_work: bool = false,
+    prepared_producers: []const PreparedProducer = &.{},
     artifact_writes: []types.BatchWrite = &.{},
     artifact_delete_keys: []const []const u8 = &.{},
     documents: []const derived_types.DerivedDocument = &.{},
@@ -1809,11 +2437,16 @@ pub const PrecomputedGeneratedBatch = struct {
     sparse_embeddings: []const derived_types.DerivedSparseEmbeddingWrite = &.{},
     generated_enrichment_refs: []const enrichment_types.GeneratedEnrichmentRef = &.{},
     coverage_outcomes: []PrecomputedCoverageOutcome = &.{},
+    /// Per-seed acceptance results (`artifact_seeds.OutcomeEntry`); keys and
+    /// names are owned. Planning reports them; commit rejects conflicts.
+    seed_outcomes: []@import("artifact_seeds.zig").OutcomeEntry = &.{},
 
     // Batch cleanup is shared by many fallible preparation exits. Keep its
     // allocation walks out of those exits; each batch pays one call while LLVM
     // optimizes one cleanup body instead of copies throughout the commit CFG.
     pub noinline fn deinit(self: *PrecomputedGeneratedBatch, alloc: Allocator) void {
+        for (self.prepared_producers) |request| alloc.free(request.doc_key);
+        if (self.prepared_producers.len != 0) alloc.free(self.prepared_producers);
         for (self.artifact_writes) |write| {
             alloc.free(@constCast(write.key));
             alloc.free(@constCast(write.value));
@@ -1831,6 +2464,11 @@ pub const PrecomputedGeneratedBatch = struct {
         derived_types.deinitDerivedBatch(alloc, &derived_batch);
         for (self.coverage_outcomes) |outcome| outcome.deinit(alloc);
         if (self.coverage_outcomes.len > 0) alloc.free(self.coverage_outcomes);
+        for (self.seed_outcomes) |entry| {
+            alloc.free(entry.key);
+            alloc.free(entry.name);
+        }
+        if (self.seed_outcomes.len > 0) alloc.free(self.seed_outcomes);
         self.* = undefined;
     }
 };
@@ -2338,6 +2976,12 @@ pub const GraphContenderChanges = std.StringHashMapUnmanaged(std.ArrayListUnmana
 pub const EmbeddingArtifactOrigin = union(enum) {
     authored,
     generated: ?u64,
+    /// Generated from text alone, so re-embedding the source reproduces it
+    /// (dense artifacts carry `text_input`; sparse ones treat it as
+    /// `generated`).
+    generated_text: ?u64,
+    /// Caller-supplied artifact seed bound to the producer input identity.
+    seeded: ?u64,
 };
 
 pub const StoreWritePositions = std.StringHashMapUnmanaged(usize);
@@ -2357,3 +3001,59 @@ pub const NoProgressDiagnostic = struct {
         self.* = undefined;
     }
 };
+
+test "a mutex held across a cooperative yield does not deadlock a single-worker Io scheduler" {
+    // Regression for the full-cluster VOPR hang this field's doc comment
+    // describes: flushPendingAppliedSequencesLocked holds
+    // applied_sequence_flush_mutex across the durable commit it runs,
+    // which can yield through Io for the WAL group-commit wait. VOPR's
+    // deterministic scenario runs on a single logical worker, the same
+    // shape `.async_limit = .nothing` forces here. Task A acquires the
+    // mutex, then cooperatively yields (io.sleep) while still holding it
+    // -- exactly `flushPendingAppliedSequencesLocked`'s shape -- before
+    // releasing. Task B starts after A has the lock and contends for it.
+    // A raw std.atomic.Mutex-style spin-then-real-`nanosleep` backoff
+    // (`lockAtomicWithBackoff`, used for every *other* mutex in this
+    // file) would deadlock here: that backoff's `nanosleep` blocks the
+    // only OS thread available to run task A forward to its own
+    // `io.sleep` wakeup and release, so task B would spin forever
+    // waiting for a lock whose holder can never run again. This test
+    // hangs (and the surrounding build step times out) if
+    // `std.Io.Mutex.lockUncancelable` regresses to anything that blocks
+    // the underlying OS thread instead of cooperatively parking.
+    var io_impl = std.Io.Threaded.init(std.testing.allocator, .{ .async_limit = .nothing });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
+    var mutex: std.Io.Mutex = .init;
+    var a_released = false;
+    var b_observed_a_released = false;
+
+    const TaskA = struct {
+        fn run(m: *std.Io.Mutex, task_io: std.Io, released: *bool) void {
+            m.lockUncancelable(task_io);
+            task_io.sleep(std.Io.Duration.fromMilliseconds(5), .awake) catch {};
+            released.* = true;
+            m.unlock(task_io);
+        }
+    };
+    const TaskB = struct {
+        fn run(m: *std.Io.Mutex, task_io: std.Io, released: *const bool, observed: *bool) void {
+            // Give task A a chance to acquire the mutex first; this task
+            // must then block on the mutex itself, not on this sleep.
+            task_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+            m.lockUncancelable(task_io);
+            observed.* = released.*;
+            m.unlock(task_io);
+        }
+    };
+
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, TaskA.run, .{ &mutex, io, &a_released });
+    try group.concurrent(io, TaskB.run, .{ &mutex, io, &a_released, &b_observed_a_released });
+    try group.await(io);
+
+    try std.testing.expect(a_released);
+    try std.testing.expect(b_observed_a_released);
+}

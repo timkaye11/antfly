@@ -21,6 +21,7 @@ const session_factory = @import("architectures/session_factory.zig");
 const manifest_mod = @import("models/manifest.zig");
 const tensor_store_mod = @import("models/tensor_store.zig");
 const gpt_mod = @import("models/gpt.zig");
+const decoder_prefill = @import("execution/decoder_prefill.zig");
 const generation = @import("pipelines/generation.zig");
 const model_manager_mod = @import("server/model_manager.zig");
 const runtime = @import("runtime/root.zig");
@@ -160,7 +161,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .pjrt => return error.UnexpectedPjrtBackend,
         .wasm => return error.UnexpectedWasmBackend,
     };
-    const idle_prefill_ceiling = generation.nativeGenerationPrefillChunkCeiling(
+    const idle_prefill_ceiling = decoder_prefill.idleChunkCeiling(
         backend_kind,
         gpt_config,
         (runtime.scheduler.native_generate.Policy{}).max_idle_prefill_chunk_size,
@@ -190,9 +191,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .native => .cpu,
         else => .gpu,
     };
-    var budget_limits = runtime.tier.memory.defaultLimitsForBackend(budget_backend_class);
-    budget_limits = session_factory.widenBudgetLimitsForSession(model.session, budget_limits);
-    budget_limits = try applyBudgetOverrides(budget_limits, opts);
+    const budget_limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, runtime.tier.memory.defaultLimitsForBackend(budget_backend_class), try budgetOverrideLimits(opts));
     var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
     const budget_components = [_]runtime.tier.memory.GptGenerationBudgetComponent{
         .{ .backend = backend_kind, .kv_dtype = kv_dtype, .config = gpt_config, .workspace_capacity = model.session.generationWorkspaceCapacity() },
@@ -551,7 +550,7 @@ fn parseBackendChoice(value: []const u8) ?BackendChoice {
 }
 
 fn nativeGenerateSchedulerEnabled() bool {
-    return !getenvBool("TERMITE_DISABLE_NATIVE_GENERATE_SCHEDULER");
+    return !getenvBool("ANTFLY_DISABLE_NATIVE_GENERATE_SCHEDULER");
 }
 
 fn getenvBool(comptime name: [*:0]const u8) bool {
@@ -677,7 +676,7 @@ fn estimatePreflightWeightBytes(
 }
 
 fn metalEagerDenseMaxBytes() u64 {
-    const mb = platform.env.getenvUsize("TERMITE_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
+    const mb = platform.env.getenvUsize("ANTFLY_METAL_EAGER_DENSE_MAX_MB") orelse return 1024 * 1024 * 1024;
     return mb * 1024 * 1024;
 }
 
@@ -839,14 +838,18 @@ fn printUsage() void {
     , .{});
 }
 
-fn applyBudgetOverrides(defaults: runtime.tier.memory.Limits, opts: Options) !runtime.tier.memory.Limits {
+fn budgetOverrideLimits(opts: Options) !runtime.tier.memory.Limits {
     return (runtime.tier.memory.BudgetOverridesMib{
         .host = opts.host_budget_mb,
         .backend = opts.backend_budget_mb,
         .combined = opts.combined_budget_mb,
         .kv = opts.kv_budget_mb,
         .scratch = opts.scratch_budget_mb,
-    }).apply(defaults);
+    }).toByteLimits();
+}
+
+fn applyBudgetOverrides(defaults: runtime.tier.memory.Limits, opts: Options) !runtime.tier.memory.Limits {
+    return runtime.tier.memory.applyLimitOverrides(defaults, try budgetOverrideLimits(opts));
 }
 
 fn countPromptTokens(attention_mask: anytype) usize {

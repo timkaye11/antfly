@@ -37,6 +37,13 @@ info:
     offline upstreams do not remove configured aliases. Request IDs and
     per-attempt telemetry contain target identities and actual usage only.
 
+    ## Media source security
+
+    Omitted or empty policies deny HTTP(S), file, and S3 while allowing data
+    URIs; omitted allowed_hosts and allowed_paths remain explicit deny-all lists
+    even when another field is configured. Remote URL byte potential is reserved
+    before fetch. Configure explicit host/path allowlists to enable remote media.
+
     ## Invocation budgets
 
     Public database inference endpoints accept one optional
@@ -427,15 +434,17 @@ paths:
 
         Named `outputs` independently embed, transcribe, classify, or diarize
         each source. A `diarize` target returns source-scoped `speaker_spans`
-        without ASR. On transcription outputs, `diarize: true` enables the same
-        source-scoped voice identities. Set `policy.audio_speaker_turns: true`
-        with a diarization-enabled boundary target to split audio at detected
-        turns while respecting model limits. Speaker analysis runs before the
-        first chunk only as far as that chunk requires; matching outputs share
-        embeddings and timelines. Continuations reuse cached speaker state and
-        boundary directories, with durable checkpoints for recovery. Adding speaker
-        annotations alone preserves parent IDs; enabling speaker boundaries
-        binds the speaker model revision and settings into the plan.
+        (which may overlap) without ASR. On transcription outputs, a
+        `diarization` object labels phrases with the same source-scoped
+        speakers. Set `policy.audio_speaker_turns: true` with a
+        diarization-enabled boundary target to close audio or video windows
+        at speaker turns while respecting model limits. Speaker analysis runs
+        before the first chunk only as far as that chunk requires; matching
+        outputs share one timeline. Continuations reuse cached speaker state
+        and boundary directories, with durable checkpoints for recovery.
+        Adding speaker annotations alone preserves parent IDs; enabling
+        speaker boundaries binds the diarizer revision and settings into the
+        plan.
 
         ## Models
 
@@ -711,8 +720,14 @@ paths:
         token deltas. Each event contains a `ChatCompletionChunk` object.
         A successful stream ends with `data: [DONE]`. If generation or stream
         writing fails after the HTTP response starts, the server instead emits
-        an `event: error` frame whose data is a plain-text error message, then
-        closes the stream without a `[DONE]` frame.
+        an `event: error` frame and closes without a `[DONE]` frame. Permanent
+        inference-budget failures carry a JSON `Error` object with
+        `error: MODEL_RESOURCE_LIMIT` (admission policy) or
+        `error: MEMORY_BUDGET_EXCEEDED` (request working set), `retryable: false`,
+        and, when known, `budget`, `required_bytes`, and `limit_bytes`.
+        The HTTP status remains
+        unchanged once streaming starts. Clients must also accept plain-text
+        error frames from older servers and other failure paths.
 
         ## Input Format
 
@@ -1521,18 +1536,18 @@ paths:
     post:
       operationId: decide
       summary: Answer named decision questions
-      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Native trained and embedding deciders require text. Embedding similarity supports choice and multi_choice;
+      description: Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items. Hosted typed deciders and qualified constrained generators accept text and images per batch item. Generated native models must support both images and constrained output. Direct GLiDE-27B CUDA inference accepts text strings and ordered user messages with text or up to eight inline still images per item. Other native trained and embedding deciders require text strings. Embedding similarity supports choice and multi_choice;
         trained decision models support choice, score and predicate. Answer variants distinguish trained
         probabilities from raw cosine similarities.
       tags:
       - Inference
-      requestBody:
+      requestBody: &decisionRequestBody
         required: true
         content:
           application/json:
             schema:
               $ref: '../ai/decision.yaml#/components/schemas/DecisionRequest'
-      responses:
+      responses: &decisionResponses
         '200':
           description: Named decision answers, diagnostics and aggregate token usage
           content:
@@ -1559,6 +1574,16 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/TransientCapacity'
+
+  /decide:
+    post:
+      operationId: decideAlias
+      summary: Answer named decision questions (imperative alias)
+      description: Alias for POST /decisions with the same request and response.
+      tags:
+      - Inference
+      requestBody: *decisionRequestBody
+      responses: *decisionResponses
 
   /extract:
     post:
@@ -2133,6 +2158,22 @@ components:
         stage:
           type: string
           description: Extraction failure stage, when known
+        # Append optional properties to preserve generated positional constructors.
+        budget:
+          type: string
+          description: Blocking inference budget (host, backend, combined, scratch, or kv), when known
+        required_bytes:
+          type: integer
+          format: uint64
+          minimum: 0
+          x-go-type-skip-optional-pointer: false
+          description: Required working-set bytes, including resident resources, for the blocking budget
+        limit_bytes:
+          type: integer
+          format: uint64
+          minimum: 0
+          x-go-type-skip-optional-pointer: false
+          description: Configured bytes allowed by the blocking budget
     TransientCapacityError:
       type: object
       description: Actionable retry contract for temporary inference-capacity failures.
@@ -2362,17 +2403,6 @@ components:
         instruction:
           type: string
           description: "Task description for instruction-aware embedding models (Qwen3-Embedding), rendered inside the query instruction wrapper (\"Instruct: {instruction}\\nQuery:{input}\"). Optional for RETRIEVAL_QUERY, which has a model-owned default; required for other non-document task types; rejected for document tasks and models without instruction support."
-        input_type:
-          type: string
-          deprecated: true
-          description: Deprecated compatibility alias for task_type. search_query/query map to RETRIEVAL_QUERY; search_document/document map to RETRIEVAL_DOCUMENT; classification and clustering map to their Google task_type equivalents.
-          enum:
-            - search_query
-            - search_document
-            - query
-            - document
-            - classification
-            - clustering
         error_policy:
           type: string
           description: |
@@ -2615,11 +2645,16 @@ components:
             index:
               type: integer
               description: Position of this chunk object in the response data array.
+            section_index:
+              type: integer
+              description: Zero-based separator section containing the start of a text chunk, including empty sections.
     RerankRequest:
       type: object
+      additionalProperties: false
       required:
         - model
         - query
+        - documents
       properties:
         model:
           type: string
@@ -2630,12 +2665,13 @@ components:
           description: Search query for relevance scoring
           example: machine learning applications
         documents:
+          minItems: 1
           type: array
           items:
             $ref: '../shared/generating.yaml#/components/schemas/ChatMessageContent'
           description: |
             Documents to rerank. Each entry is a string or an array of text and image
-            content parts. Exactly one of `documents` and `prompts` is required.
+            content parts. An empty array is invalid.
           example:
             - Introduction to machine learning...
             - - type: text
@@ -2643,15 +2679,6 @@ components:
               - type: image_url
                 image_url:
                   url: data:image/png;base64,iVBORw0KGgo...
-        prompts:
-          type: array
-          deprecated: true
-          items:
-            type: string
-          description: |
-            Deprecated text-only form of `documents`. Accepted so older clients keep
-            working; send `documents` instead. Exactly one of `documents` and `prompts`
-            is required.
     RerankResponse:
       type: object
       required:
@@ -3089,7 +3116,12 @@ components:
         end_ms: {type: integer, format: int64, minimum: 0, description: Exclusive end in milliseconds relative to the original recording.}
         text_start: {type: integer, format: int64, minimum: 0, description: Start UTF-8 byte offset in the containing read result text.}
         text_end: {type: integer, format: int64, minimum: 0, description: Exclusive end UTF-8 byte offset in the containing read result text.}
-        speaker: {type: string, nullable: true, description: Speaker label when diarization was requested and established.}
+        speaker: {type: string, nullable: true, description: Dominant speaker of the segment when diarization was requested and established.}
+        speakers:
+          type: array
+          nullable: true
+          items: {type: string}
+          description: Every speaker heard during the segment when diarization was requested; more than one for overlapping speech.
     AudioReadMetadata:
       type: object
       required: [duration_ms]
@@ -3106,6 +3138,10 @@ components:
           type: array
           nullable: true
           items: {type: string}
+        speakers_saturated:
+          type: boolean
+          nullable: true
+          description: Diarization used every speaker slot; the recording may hold more voices than the diarizer separates (8), so some labels may be merged.
     ReadRequest:
       type: object
       required:
@@ -3113,6 +3149,9 @@ components:
       description: Read exactly one of images, documents, or audio using capability-aware reader dispatch, with provenance and completion status. Supported video containers are read from their audio track only.
       x-antfly-exactly-one-of: [images, documents, audio]
       properties:
+        metadata_only:
+          type: boolean
+          description: Return document source fingerprints and page counts without processing pages.
         model:
           type: string
           description: Explicit reader, ASR, audio-capable generator, named target, or composed document model. ASR storage remains models_dir/transcribers/.
@@ -3167,6 +3206,14 @@ components:
           minimum: 1
           maximum: 8192
           example: 256
+        cache_dtype:
+          type: string
+          enum: [f16, polar4, turbo3]
+          description: |
+            Optional attention cache format for a native LightOnOCR-3 image reader.
+            The default is selected by the model and backend. The experimental
+            polar4 and turbo3 formats require supported CUDA attention geometry.
+            They reduce cache memory and can change the extracted text.
     TextRegion:
       type: object
       required:
@@ -3181,6 +3228,16 @@ components:
           type: string
           enum: [native, transcription, interpretation, derived, estimated]
           description: Default provenance of this region; nested region origins override it.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Accepted reader for this region. Explicit child attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReaderEvidence'
+          description: Evidence that supported this region's accepted text.
         text_start:
           type: integer
           format: int64
@@ -3202,8 +3259,7 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: "#/components/schemas/DocumentTable"
           description: Tables owned by this region, including cells and provenance.
         fields:
           type: object
@@ -3227,6 +3283,97 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+        coordinate_space:
+          type: string
+          enum: [unknown, image_pixels_top_left]
+          description: Coordinate convention reported by the reader for this region of the supplied image.
+    DocumentTableCell:
+      type: object
+      required: [row, column, text]
+      properties:
+        row: {type: integer, minimum: 0}
+        column: {type: integer, minimum: 0}
+        row_span: {type: integer, minimum: 1, default: 1}
+        column_span: {type: integer, minimum: 1, default: 1}
+        text: {type: string, description: Literal transcription or displayed cell text.}
+        header: {type: boolean}
+        formula: {type: string}
+        shared_formula_id:
+          x-go-type-skip-optional-pointer: false
+          type: integer
+          minimum: 0
+          description: Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+        value:
+          description: Native worksheet scalar or cached formula result.
+          oneOf:
+            - {type: string}
+            - {type: number, format: double}
+            - {type: boolean}
+        bbox:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items: {type: number}
+    DocumentTable:
+      type: object
+      required: [id, rows, columns, cells]
+      properties:
+        id: {type: integer, minimum: 0}
+        rows: {type: integer, minimum: 1}
+        columns: {type: integer, minimum: 1}
+        cells:
+          type: array
+          items: {$ref: '#/components/schemas/DocumentTableCell'}
+        origin: {type: string, enum: [native, transcription, interpretation, derived, estimated]}
+        region_id: {type: integer, minimum: 0, nullable: true, x-go-type-skip-optional-pointer: false}
+        projection: {type: boolean}
+    DocumentMarkupBlock:
+      type: object
+      required: [kind, start, end]
+      properties:
+        kind: {type: string, enum: [heading, paragraph, list, table, code]}
+        start: {type: integer, minimum: 0, description: Inclusive UTF-8 byte offset in text.}
+        end: {type: integer, minimum: 0, description: Exclusive UTF-8 byte offset in text.}
+        table_id: {type: integer, minimum: 0, x-go-type-skip-optional-pointer: false}
+        grounding_label: {type: string, description: Original reader-supplied region label.}
+        bbox_1000:
+          type: array
+          description: Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom).
+          minItems: 4
+          maxItems: 4
+          items: {type: integer, minimum: 0, maximum: 1000}
+    ReaderAttribution:
+      type: object
+      required: [model, revision, revision_source]
+      description: Immutable identity of the reader that supplied the attributed text or evidence.
+      properties:
+        model:
+          type: string
+          description: Concrete model identifier including its artifact variant when configured.
+        revision:
+          type: string
+          description: Model revision captured from the binding or verified installation.
+        revision_source:
+          type: string
+          enum: [configured, verified_installation]
+          description: Evidence used to determine the executed revision.
+    ReaderEvidence:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [native_text, independent_reader]
+        reader_alias:
+          type: string
+          nullable: true
+          description: Verifier binding, when corroborated by an independent reader.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Concrete verifier identity, when available.
     ReadResult:
       type: object
       required:
@@ -3261,6 +3408,25 @@ components:
         status:
           type: string
           enum: [complete, unresolved, truncated]
+        model:
+          type: string
+          nullable: true
+          description: Reader alias reported for the page.
+        reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Whole-page reader attribution, when available. Independently revised regions require separate attribution.
+        base_reader_attribution:
+          allOf:
+            - $ref: '#/components/schemas/ReaderAttribution'
+          nullable: true
+          description: Default reader for the retained text of a mixed page. Explicit region attribution overrides it.
+        reader_evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReaderEvidence'
+          description: Evidence that supported the accepted page or the retained base text of a mixed page.
         origin:
           type: string
           enum: [native, transcription, interpretation, derived, estimated]
@@ -3280,9 +3446,11 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: "#/components/schemas/DocumentTable"
           description: Tables and cells in source coordinates with provenance.
+        blocks:
+          type: array
+          items: {$ref: "#/components/schemas/DocumentMarkupBlock"}
         findings:
           type: array
           items:
@@ -3420,6 +3588,10 @@ components:
             type: string
           maxItems: 256
           description: Preferred spellings for names and terms the recognizer tends to miss.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label each segment with its speaker. Streaming dictation uses the 1.04 s low-latency diarizer profile and sends labels only on finished segments, never revising them; a speaker change closes the open segment. A single response uses the offline profile.
+          $ref: '../shared/chunking.yaml#/components/schemas/DiarizationConfig'
         context:
           type: string
           maxLength: 4096
@@ -3481,7 +3653,12 @@ components:
           description: Word spans estimated inside the phrase by distributing its duration over word lengths.
         speaker:
           type: string
-          description: Speaker label from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+          description: Dominant speaker from diarization (`SPEAKER_00`, ...). Absent without diarization or when the phrase had no usable audio.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during the phrase; more than one for overlapping speech. Absent without diarization.
     DictationTranscript:
       type: object
       required:
@@ -3649,6 +3826,10 @@ components:
           minimum: 1
           maximum: 30000
           description: Continuous speech that forces a segment boundary. Default 25000.
+        diarization:
+          x-go-type-skip-optional-pointer: false
+          description: Label final events with their speaker using the 1.04 s low-latency diarizer profile. Partial events carry no speaker; final events carry it once the diarizer has heard past the segment end, and labels are never revised. A speaker change closes the open segment like silence does.
+          $ref: '../shared/chunking.yaml#/components/schemas/DiarizationConfig'
         emit_partials:
           type: boolean
           default: true
@@ -3787,6 +3968,14 @@ components:
           items:
             $ref: '#/components/schemas/DictationWord'
           description: Word spans on the session timeline. Empty for partial events.
+        speaker:
+          type: string
+          description: Dominant speaker of a final event when the session diarizes. Absent on partial events.
+        speakers:
+          type: array
+          items:
+            type: string
+          description: Every speaker heard during a final event; more than one for overlapping speech.
     TranscriptionStreamMessage:
       type: object
       description: |
@@ -4152,6 +4341,9 @@ components:
         tool_call_id:
           type: string
           description: ID of the tool call this message is responding to (only for role=tool)
+        reasoning_content:
+          type: string
+          description: Reasoning from an earlier assistant turn, when replaying Qwen4 chat history.
     GenerateStreamOptions:
       type: object
       description: Options that apply only to streamed generation responses.
@@ -4330,6 +4522,8 @@ components:
             - int8
             - fp8
             - int4
+            - polar4
+            - turbo3
           description: |
             inference-native KV cache quantization format. Lower precision reduces memory usage but may
             affect generation quality. Default auto-selects based on backend (f16 for GPU, f32 for CPU).
@@ -4385,6 +4579,11 @@ components:
         tool_choice:
           $ref: '#/components/schemas/ToolChoice'
           description: Controls how the model uses tools
+        reasoning_effort:
+          description: Model-specific reasoning effort. Qwen4 accepts off, low, high, or xhigh. Inkling2 also accepts a numeric effort.
+          oneOf:
+            - {type: string}
+            - {type: number, format: double}
     GenerateResponseFormat:
       type: object
       required:
@@ -4532,6 +4731,13 @@ components:
         facts:
           type: string
           description: Compacted evidence attributed to this completed tool call.
+        source_ids:
+          x-go-type-skip-optional-pointer: false
+          maxItems: 4096
+          type: array
+          items:
+            type: string
+          description: Exact source identities attributed to this tool result. Optional for legacy checkpoints; summaries must preserve server-supplied identities without shortening or substitution.
     ContextUnresolvedToolCall:
       type: object
       additionalProperties: false
@@ -5346,10 +5552,13 @@ components:
           description: Target number of tokens per chunk.
         overlap_tokens:
           type: integer
-          description: Number of tokens to overlap between consecutive chunks. Helps maintain context across chunk boundaries. Only used by fixed-size chunkers.
+          description: Fixed text requests default to 50 tokens, or ten percent rounded down for targets of 50 or less.
         separator:
           type: string
-          description: Separator string for splitting (e.g., '\n\n' for paragraphs). Only used by fixed-size chunkers.
+          description: Preferred split point. Short sections may share a chunk by default.
+        hard_separator:
+          type: boolean
+          description: Prevent packing and overlap across the separator in fixed text chunk requests.
     TextContent:
       type: object
       description: Text content with character offsets.
@@ -5456,35 +5665,6 @@ components:
           type: string
           description: Optional AWS session token for temporary credentials. Supports keystore syntax for secret lookup.
           example: your-session-token
-    Level:
-      type: string
-      description: Logging verbosity level
-      enum:
-        - debug
-        - info
-        - warn
-        - error
-      default: info
-      example: info
-    Style:
-      type: string
-      description: Logging output format style. 'terminal' for colorized console, 'json' for structured JSON, 'logfmt' for token-efficient key=value pairs, 'noop' for silent.
-      enum:
-        - terminal
-        - json
-        - logfmt
-        - noop
-      default: terminal
-      example: terminal
-    schemas-Config:
-      type: object
-      description: Legacy inference-local logging configuration. The current unified Zig runtime ignores it; configure the top-level `log` object instead.
-      deprecated: true
-      properties:
-        level:
-          $ref: '#/components/schemas/Level'
-        style:
-          $ref: '#/components/schemas/Style'
     EmbeddingObject:
       type: object
       description: A single embedding result

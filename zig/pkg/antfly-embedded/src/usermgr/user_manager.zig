@@ -80,17 +80,21 @@ pub const PermissionType = enum {
     write,
     curator,
     admin,
+    /// Explicit export authority, independent of ordinary reads and writes.
+    replicate,
 
     pub fn fromSlice(raw: []const u8) !PermissionType {
         if (std.mem.eql(u8, raw, "read")) return .read;
         if (std.mem.eql(u8, raw, "write")) return .write;
         if (std.mem.eql(u8, raw, "curator")) return .curator;
         if (std.mem.eql(u8, raw, "admin")) return .admin;
+        if (std.mem.eql(u8, raw, "replicate")) return .replicate;
         return error.InvalidPermissionType;
     }
 
     /// Curators can read the table and use its admitted curation service, but
-    /// cannot perform arbitrary writes or administer the table.
+    /// cannot perform arbitrary writes or administer the table. Replication
+    /// requires its own grant; its holders do not acquire SELECT authority.
     pub fn allows(self: PermissionType, required: PermissionType) bool {
         return self == .admin or self == required or (self == .curator and required == .read);
     }
@@ -133,10 +137,14 @@ pub const User = struct {
     metadata_json: []u8 = &.{},
 
     pub fn clone(self: User, alloc: Allocator) !User {
+        const username = try alloc.dupe(u8, self.username);
+        errdefer alloc.free(username);
+        const password_hash = try alloc.dupe(u8, self.password_hash);
+        errdefer alloc.free(password_hash);
         return .{
             .instance_id = self.instance_id,
-            .username = try alloc.dupe(u8, self.username),
-            .password_hash = try alloc.dupe(u8, self.password_hash),
+            .username = username,
+            .password_hash = password_hash,
             .metadata_json = if (self.metadata_json.len > 0) try alloc.dupe(u8, self.metadata_json) else &.{},
         };
     }
@@ -154,8 +162,10 @@ pub const RowFilterEntry = struct {
     filter: []u8,
 
     pub fn initOwned(alloc: Allocator, table: []const u8, filter: []const u8) !RowFilterEntry {
+        const owned_table = try alloc.dupe(u8, table);
+        errdefer alloc.free(owned_table);
         return .{
-            .table = try alloc.dupe(u8, table),
+            .table = owned_table,
             .filter = try alloc.dupe(u8, filter),
         };
     }
@@ -205,31 +215,23 @@ pub const ApiKey = struct {
     expires_at_ns: ?u64 = null,
 
     pub fn clone(self: ApiKey, alloc: Allocator) !ApiKey {
-        var permissions = try alloc.alloc(Permission, self.permissions.len);
-        errdefer alloc.free(permissions);
-        var filled_perms: usize = 0;
+        const permissions = try clonePermissions(alloc, self.permissions);
         errdefer {
-            for (permissions[0..filled_perms]) |*perm| perm.deinit(alloc);
+            for (permissions) |*permission| permission.deinit(alloc);
+            alloc.free(permissions);
         }
-        for (self.permissions, 0..) |perm, i| {
-            permissions[i] = try Permission.initOwned(alloc, perm.resource_type, perm.resource, perm.type);
-            filled_perms += 1;
-        }
-
-        var row_filter = try alloc.alloc(RowFilterEntry, self.row_filter.len);
-        errdefer alloc.free(row_filter);
-        var filled_filters: usize = 0;
+        const row_filter = try cloneRowFilters(alloc, self.row_filter);
         errdefer {
-            for (row_filter[0..filled_filters]) |*entry| entry.deinit(alloc);
+            for (row_filter) |*entry| entry.deinit(alloc);
+            alloc.free(row_filter);
         }
-        for (self.row_filter, 0..) |entry, i| {
-            row_filter[i] = try RowFilterEntry.initOwned(alloc, entry.table, entry.filter);
-            filled_filters += 1;
-        }
-
+        const key_id = try alloc.dupe(u8, self.key_id);
+        errdefer alloc.free(key_id);
+        const username = try alloc.dupe(u8, self.username);
+        errdefer alloc.free(username);
         return .{
-            .key_id = try alloc.dupe(u8, self.key_id),
-            .username = try alloc.dupe(u8, self.username),
+            .key_id = key_id,
+            .username = username,
             .name = try alloc.dupe(u8, self.name),
             .permissions = permissions,
             .row_filter = row_filter,
@@ -269,9 +271,13 @@ pub const ApiKeyRecord = struct {
     secret_salt: []u8,
 
     pub fn clone(self: ApiKeyRecord, alloc: Allocator) !ApiKeyRecord {
+        var key = try self.key.clone(alloc);
+        errdefer key.deinit(alloc);
+        const secret_hash = try alloc.dupe(u8, self.secret_hash);
+        errdefer alloc.free(secret_hash);
         return .{
-            .key = try self.key.clone(alloc),
-            .secret_hash = try alloc.dupe(u8, self.secret_hash),
+            .key = key,
+            .secret_hash = secret_hash,
             .secret_salt = try alloc.dupe(u8, self.secret_salt),
         };
     }
@@ -290,6 +296,7 @@ pub const ApiKeyRecord = struct {
 
 pub const ValidatedApiKey = struct {
     username: []u8,
+    user_instance_id: [16]u8,
     permissions: []Permission,
     row_filter: []RowFilterEntry,
     metadata_json: []u8 = &.{},
@@ -431,14 +438,13 @@ pub const MemoryStore = struct {
         _ = alloc;
         for (self.users.items) |*existing| {
             if (!std.mem.eql(u8, existing.username, user.username)) continue;
-            existing.instance_id = user.instance_id;
-            self.alloc.free(existing.password_hash);
-            existing.password_hash = try self.alloc.dupe(u8, user.password_hash);
-            if (existing.metadata_json.len > 0) self.alloc.free(existing.metadata_json);
-            existing.metadata_json = if (user.metadata_json.len > 0) try self.alloc.dupe(u8, user.metadata_json) else &.{};
+            const replacement = try user.clone(self.alloc);
+            existing.deinit(self.alloc);
+            existing.* = replacement;
             return;
         }
-        try self.users.append(self.alloc, try user.clone(self.alloc));
+        try self.users.ensureUnusedCapacity(self.alloc, 1);
+        self.users.appendAssumeCapacity(try user.clone(self.alloc));
     }
 
     pub fn deleteUser(ptr: *anyopaque, username: []const u8) !bool {
@@ -476,11 +482,13 @@ pub const MemoryStore = struct {
         _ = alloc;
         for (self.api_keys.items) |*existing| {
             if (!std.mem.eql(u8, existing.key.key_id, record.key.key_id)) continue;
+            const replacement = try record.clone(self.alloc);
             existing.deinit(self.alloc);
-            existing.* = try record.clone(self.alloc);
+            existing.* = replacement;
             return;
         }
-        try self.api_keys.append(self.alloc, try record.clone(self.alloc));
+        try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
+        self.api_keys.appendAssumeCapacity(try record.clone(self.alloc));
     }
 
     pub fn deleteApiKey(ptr: *anyopaque, key_id: []const u8) !bool {
@@ -519,7 +527,15 @@ pub const UserManager = struct {
     // not a distributed revocation oracle: already admitted statements have
     // a bounded lease, while subsequent admissions pin the new graph.
     role_revision: u64 = 1,
+    // Local to this manager. Publish under the same lock as every credential
+    // or policy write, including a multi-step write that fails partway through.
+    authorization_revision: std.atomic.Value(u64) = .init(1),
     lifecycle_hook: ?AuthLifecycleHook = null,
+
+    fn finishAuthorizationWrite(self: *UserManager, io: std.Io) void {
+        _ = self.authorization_revision.fetchAdd(1, .release);
+        self.mutation_mutex.unlock(io);
+    }
 
     pub fn setLifecycleHook(self: *UserManager, hook: ?AuthLifecycleHook) void {
         self.lifecycle_hook = hook;
@@ -586,12 +602,8 @@ pub const UserManager = struct {
                 try store.saveUser(alloc, user);
             }
             try manager.putUserInstance(user.username, user.instance_id);
-            try manager.users.put(alloc, try alloc.dupe(u8, user.username), try alloc.dupe(u8, user.password_hash));
-            try manager.user_metadata.put(
-                alloc,
-                try alloc.dupe(u8, user.username),
-                if (user.metadata_json.len > 0) try alloc.dupe(u8, user.metadata_json) else try alloc.dupe(u8, "{}"),
-            );
+            try putClonedUserField(alloc, &manager.users, user.username, user.password_hash);
+            try putClonedUserField(alloc, &manager.user_metadata, user.username, if (user.metadata_json.len > 0) user.metadata_json else "{}");
         }
 
         const loaded_api_keys = try store.loadApiKeys(alloc);
@@ -600,7 +612,15 @@ pub const UserManager = struct {
             alloc.free(loaded_api_keys);
         }
         for (loaded_api_keys) |record| {
-            try manager.api_keys.put(alloc, try alloc.dupe(u8, record.key.key_id), try record.clone(alloc));
+            const key = try alloc.dupe(u8, record.key.key_id);
+            errdefer alloc.free(key);
+            var copy = try record.clone(alloc);
+            errdefer copy.deinit(alloc);
+            if (try manager.api_keys.fetchPut(alloc, key, copy)) |old| {
+                alloc.free(key);
+                var replaced = old.value;
+                replaced.deinit(alloc);
+            }
         }
         manager.enforcer.enableAutoSave(true);
         return manager;
@@ -651,7 +671,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.createUserWithMetadataUnlocked(username, password, initial_policies, metadata_json);
     }
 
@@ -697,8 +717,8 @@ pub const UserManager = struct {
         }
         try self.reachLifecycle(.{ .phase = .user_persisted, .username = username });
         try self.putUserInstance(username, stored.instance_id);
-        try self.users.put(self.alloc, try self.alloc.dupe(u8, stored.username), try self.alloc.dupe(u8, stored.password_hash));
-        try self.user_metadata.put(self.alloc, try self.alloc.dupe(u8, stored.username), try self.alloc.dupe(u8, stored.metadata_json));
+        try putClonedUserField(self.alloc, &self.users, stored.username, stored.password_hash);
+        try putClonedUserField(self.alloc, &self.user_metadata, stored.username, stored.metadata_json);
         try self.reachLifecycle(.{ .phase = .user_published, .username = username });
 
         if (initial_policies.len > 0) {
@@ -724,10 +744,21 @@ pub const UserManager = struct {
         return result;
     }
 
+    fn putClonedUserField(alloc: Allocator, map: *std.StringHashMapUnmanaged([]u8), username: []const u8, field: []const u8) !void {
+        const key = try alloc.dupe(u8, username);
+        errdefer alloc.free(key);
+        const value = try alloc.dupe(u8, field);
+        errdefer alloc.free(value);
+        if (try map.fetchPut(alloc, key, value)) |old| {
+            alloc.free(key);
+            alloc.free(old.value);
+        }
+    }
+
     fn putUserInstance(self: *UserManager, username: []const u8, instance_id: [16]u8) !void {
         const key = try self.alloc.dupe(u8, username);
         errdefer self.alloc.free(key);
-        try self.user_instances.put(self.alloc, key, instance_id);
+        if (try self.user_instances.fetchPut(self.alloc, key, instance_id) != null) self.alloc.free(key);
     }
 
     /// Scoped authority snapshot. Readers that need credentials and policies
@@ -758,6 +789,15 @@ pub const UserManager = struct {
         return lease.getUser(username);
     }
 
+    /// Copy just the principal incarnation under the normal authority lock;
+    /// SQL setting capture does not need to clone passwords or metadata.
+    pub fn currentUserInstance(self: *UserManager, username: []const u8) ![16]u8 {
+        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
+        self.mutation_mutex.lockUncancelable(receiver.io());
+        defer self.mutation_mutex.unlock(receiver.io());
+        return self.user_instances.get(username) orelse error.UserNotFound;
+    }
+
     fn cloneUserUnlocked(self: *UserManager, username: []const u8) !User {
         const password_hash = self.users.get(username) orelse return error.UserNotFound;
         const metadata_json = self.user_metadata.get(username) orelse "{}";
@@ -786,21 +826,25 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         const existing = self.users.getPtr(username) orelse return error.UserNotFound;
         const metadata_json = self.user_metadata.get(username) orelse "{}";
-        const new_hash = try hashPassword(self.alloc, io, new_password);
-        errdefer self.alloc.free(new_hash);
-        var stored = User{
-            .instance_id = self.user_instances.get(username) orelse return error.UserNotFound,
-            .username = @constCast(username),
-            .password_hash = new_hash,
-            .metadata_json = @constCast(metadata_json),
+        const replacement = saved: {
+            const new_hash = try hashPassword(self.alloc, io, new_password);
+            errdefer self.alloc.free(new_hash);
+            var stored = User{
+                .instance_id = self.user_instances.get(username) orelse return error.UserNotFound,
+                .username = @constCast(username),
+                .password_hash = new_hash,
+                .metadata_json = @constCast(metadata_json),
+            };
+            try self.store.saveUser(self.alloc, &stored);
+            break :saved new_hash;
         };
-        try self.store.saveUser(self.alloc, &stored);
-        try self.reachLifecycle(.{ .phase = .password_persisted, .username = username });
+        const persisted = self.reachLifecycle(.{ .phase = .password_persisted, .username = username });
         self.alloc.free(existing.*);
-        existing.* = new_hash;
+        existing.* = replacement;
+        try persisted;
         try self.reachLifecycle(.{ .phase = .password_published, .username = username });
     }
 
@@ -808,7 +852,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         const instance_id = self.user_instances.get(username) orelse return error.UserNotFound;
         if (self.personal_grant_revoker) |revoker| {
             if (!revoker.revoke_fn(revoker.ptr, instance_id)) return error.PersonalGrantRevocationFailed;
@@ -867,7 +911,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.addPermissionToSubjectUnlocked(subject, permission);
     }
 
@@ -885,7 +929,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.addPermissionToSubjectUnlocked(username, permission);
     }
@@ -899,7 +943,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         const removed = if (std.mem.eql(u8, resource_name, "*"))
             try self.enforcer.removeFilteredPolicy(0, &.{ username, resource_type.slice() })
@@ -923,7 +967,8 @@ pub const UserManager = struct {
         }
         for (rules) |rule| {
             if (rule.fields.len < 4) continue;
-            try out.append(self.alloc, try Permission.initOwned(
+            try out.ensureUnusedCapacity(self.alloc, 1);
+            out.appendAssumeCapacity(try Permission.initOwned(
                 self.alloc,
                 try ResourceType.fromSlice(rule.fields[1]),
                 rule.fields[2],
@@ -942,11 +987,20 @@ pub const UserManager = struct {
     /// One immutable live ACL snapshot for a complete graph operation. The
     /// caller separately intersects every check with its admitted ACL snapshot.
     pub fn permissionsCurrentlyAllowed(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck) !bool {
+        return self.permissionsCurrentlyAllowedWithUserInstance(username, credential, checks, null);
+    }
+    /// Intersect an admitted identity with current permissions atomically. A
+    /// recreated username cannot inherit a prior identity's retained readers.
+    pub fn permissionsCurrentlyAllowedWithUserInstance(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck, expected_instance: ?[16]u8) !bool {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(username)) return false;
+        if (expected_instance) |expected| {
+            const current = self.user_instances.get(username) orelse return false;
+            if (std.mem.allEqual(u8, &expected, 0) or !std.mem.eql(u8, &current, &expected)) return false;
+        }
         const permissions = if (std.mem.startsWith(u8, credential, "api-key:")) blk: {
             const id = credential["api-key:".len..];
             const record = self.api_keys.get(id) orelse return false;
@@ -1004,7 +1058,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.addRoleToSubjectUnlocked(subject, role);
     }
 
@@ -1018,7 +1072,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.addRoleToSubjectUnlocked(username, role);
     }
@@ -1027,7 +1081,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.removeRoleFromSubjectUnlocked(subject, role);
     }
 
@@ -1041,7 +1095,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.removeRoleFromSubjectUnlocked(username, role);
     }
@@ -1100,12 +1154,39 @@ pub const UserManager = struct {
         return try out.toOwnedSlice(self.alloc);
     }
 
-    /// Revision of the role authority, captured under the mutation mutex.
-    pub fn rowPolicyRoleRevision(self: *UserManager) u64 {
-        var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
-        const io = receiver.io();
-        self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+    fn roleLess(_: void, left: []const u8, right: []const u8) bool {
+        return std.mem.lessThan(u8, left, right);
+    }
+
+    fn sortedRoleDigest(roles: []const []const u8) [32]u8 {
+        var hash = std.crypto.hash.Blake3.init(.{});
+        for (roles) |role| {
+            var size: [8]u8 = undefined;
+            std.mem.writeInt(u64, &size, role.len, .little);
+            hash.update(&size);
+            hash.update(role);
+        }
+        var digest: [32]u8 = undefined;
+        hash.final(&digest);
+        return digest;
+    }
+
+    pub fn roleDigest(alloc: Allocator, roles: []const []const u8) ![32]u8 {
+        if (std.sort.isSorted([]const u8, roles, {}, roleLess)) return sortedRoleDigest(roles);
+        const sorted = try alloc.dupe([]const u8, roles);
+        defer alloc.free(sorted);
+        std.mem.sort([]const u8, sorted, {}, roleLess);
+        return sortedRoleDigest(sorted);
+    }
+
+    pub fn validateRoleRevision(self: *UserManager, username: []const u8, admitted_roles: []const []const u8, previous: ?u64) !u64 {
+        var lease = try self.acquireSnapshotLease();
+        defer lease.release();
+        if (self.role_revision != previous) {
+            const roles = try self.getRolesForUser(username);
+            defer freeOwnedStrings(self.alloc, roles);
+            if (!std.meta.eql(try roleDigest(self.alloc, roles), try roleDigest(self.alloc, admitted_roles))) return error.Forbidden;
+        }
         return self.role_revision;
     }
 
@@ -1125,12 +1206,60 @@ pub const UserManager = struct {
         scope: @import("row_policy_authority.zig").Scope,
         now_seconds: i64,
     ) ![]u8 {
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, null);
+    }
+
+    /// Supplied only after the SQL owner has admitted an immutable view
+    /// binding. Both user incarnations and live grants are rechecked while
+    /// capturing roles; a deleted/recreated owner cannot inherit a view.
+    pub const ViewDelegation = struct {
+        pub const Intermediate = struct { principal: []const u8, instance: [16]u8, logical_view: []const u8 };
+        logical_view: []const u8,
+        owner: []const u8,
+        owner_instance: [16]u8,
+        caller_instance: [16]u8,
+        intermediate: []const Intermediate = &.{},
+        /// Invoker views must retain the caller's credential restrictions on
+        /// the base relation, even when its user has broader grants.
+        invoker: bool = false,
+    };
+
+    pub fn signRowPolicyViewRolesAuthorized(self: *UserManager, alloc: Allocator, caller: []const u8, credential: []const u8, logical_table: []const u8, delegation: ViewDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
+        if (scope.access != .read) return error.Forbidden;
+        return self.signRowPolicyRolesImpl(alloc, caller, credential, logical_table, .read, secret, issuer, scope, now_seconds, delegation, null);
+    }
+
+    pub fn signBoundRowPolicyRoles(self: *UserManager, alloc: Allocator, authenticated_username: []const u8, credential_principal: []const u8, logical_table: []const u8, permission_type: PermissionType, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64, expected_roles: ?[32]u8) ![]u8 {
+        return self.signRowPolicyRolesImpl(alloc, authenticated_username, credential_principal, logical_table, permission_type, secret, issuer, scope, now_seconds, null, expected_roles);
+    }
+
+    fn signRowPolicyRolesImpl(
+        self: *UserManager,
+        alloc: Allocator,
+        authenticated_username: []const u8,
+        credential_principal: []const u8,
+        logical_table: []const u8,
+        permission_type: PermissionType,
+        secret: []const u8,
+        issuer: []const u8,
+        scope: @import("row_policy_authority.zig").Scope,
+        now_seconds: i64,
+        delegation: ?ViewDelegation,
+        expected_roles: ?[32]u8,
+    ) ![]u8 {
         const authority = @import("row_policy_authority.zig");
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
         defer self.mutation_mutex.unlock(io);
         if (!self.users.contains(authenticated_username)) return error.Forbidden;
+        if (delegation) |value| {
+            if (value.intermediate.len > 63 or scope.access != .read or permission_type != .read or
+                !std.mem.eql(u8, &(self.user_instances.get(authenticated_username) orelse return error.Forbidden), &value.caller_instance) or
+                !std.mem.eql(u8, &(self.user_instances.get(value.owner) orelse return error.Forbidden), &value.owner_instance))
+                return error.Forbidden;
+            if (value.invoker and !std.mem.eql(u8, value.owner, authenticated_username)) return error.Forbidden;
+        }
         const current_permissions = if (std.mem.startsWith(u8, credential_principal, "basic:")) blk: {
             if (!std.mem.eql(u8, credential_principal["basic:".len..], authenticated_username)) return error.Forbidden;
             break :blk try self.getPermissionsForUser(authenticated_username);
@@ -1147,7 +1276,7 @@ pub const UserManager = struct {
         var allowed = false;
         for (current_permissions) |permission| {
             if ((permission.resource_type == .@"*" or permission.resource_type == .table) and
-                catalog_names.tableResourceMatches(permission.resource, logical_table) and
+                catalog_names.tableResourceMatches(permission.resource, if (delegation) |value| value.logical_view else logical_table) and
                 permission.type.allows(permission_type))
             {
                 allowed = true;
@@ -1155,19 +1284,91 @@ pub const UserManager = struct {
             }
         }
         if (!allowed) return error.Forbidden;
-        const roles = try self.getRolesForUser(authenticated_username);
+        if (scope.purpose.requiresWritePermission() and permission_type != .write) return error.Forbidden;
+        if (scope.purpose.requiresSelectPermission()) {
+            var read_allowed = false;
+            for (current_permissions) |permission| {
+                if ((permission.resource_type == .@"*" or permission.resource_type == .table) and
+                    catalog_names.tableResourceMatches(permission.resource, logical_table) and
+                    (permission.type == .read or permission.type == .admin))
+                {
+                    read_allowed = true;
+                    break;
+                }
+            }
+            if (!read_allowed) return error.Forbidden;
+        }
+        if (delegation) |value| {
+            if (value.invoker) {
+                var base_allowed = false;
+                for (current_permissions) |permission| {
+                    if ((permission.resource_type == .@"*" or permission.resource_type == .table) and
+                        catalog_names.tableResourceMatches(permission.resource, logical_table) and
+                        (permission.type == .read or permission.type == .admin))
+                    {
+                        base_allowed = true;
+                        break;
+                    }
+                }
+                if (!base_allowed) return error.Forbidden;
+            }
+            for (value.intermediate) |grant| {
+                if (!std.mem.eql(u8, &(self.user_instances.get(grant.principal) orelse return error.Forbidden), &grant.instance)) return error.Forbidden;
+                const permissions = try self.getPermissionsForUser(grant.principal);
+                defer {
+                    for (permissions) |*permission| permission.deinit(self.alloc);
+                    self.alloc.free(permissions);
+                }
+                var granted = false;
+                for (permissions) |permission| {
+                    if ((permission.resource_type == .@"*" or permission.resource_type == .table) and
+                        catalog_names.tableResourceMatches(permission.resource, grant.logical_view) and
+                        (permission.type == .read or permission.type == .admin))
+                    {
+                        granted = true;
+                        break;
+                    }
+                }
+                if (!granted) return error.Forbidden;
+            }
+            const owner_permissions = try self.getPermissionsForUser(value.owner);
+            defer {
+                for (owner_permissions) |*permission| permission.deinit(self.alloc);
+                self.alloc.free(owner_permissions);
+            }
+            allowed = false;
+            for (owner_permissions) |permission| {
+                if ((permission.resource_type == .@"*" or permission.resource_type == .table) and
+                    catalog_names.tableResourceMatches(permission.resource, logical_table) and
+                    (permission.type == .admin or permission.type == .read))
+                {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) return error.Forbidden;
+        }
+        const roles = try self.getRolesForUser(if (delegation) |value| value.owner else authenticated_username);
         defer freeOwnedStrings(self.alloc, roles);
         const role_views = try alloc.alloc([]const u8, roles.len);
         defer alloc.free(role_views);
-        for (roles, 0..) |role, index| role_views[index] = role;
-        std.mem.sort([]const u8, role_views, {}, struct {
+        var role_count: usize = 0;
+        for (roles) |role| {
+            if (@import("../system_catalog/privileges.zig").reservedRoleAlias(role)) continue;
+            role_views[role_count] = role;
+            role_count += 1;
+        }
+        std.mem.sort([]const u8, role_views[0..role_count], {}, struct {
             fn less(_: void, left: []const u8, right: []const u8) bool {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
+        if (expected_roles) |digest| if (!std.meta.eql(digest, sortedRoleDigest(role_views[0..role_count]))) return error.Forbidden;
         return authority.sign(alloc, secret, issuer, .{
             .principal = authenticated_username,
-            .roles = role_views,
+            .policy_principal = if (delegation) |value| (if (value.invoker) null else value.owner) else null,
+            .setting_principal = if (delegation != null and std.mem.startsWith(u8, credential_principal, "api-key:")) credential_principal else null,
+            .roles = role_views[0..role_count],
             .auth_revision = self.role_revision,
         }, scope, now_seconds);
     }
@@ -1196,7 +1397,8 @@ pub const UserManager = struct {
         }
         var it = subjects.iterator();
         while (it.next()) |entry| {
-            try out.append(self.alloc, try AuthSubjectEntry.initOwned(self.alloc, entry.key_ptr.*, entry.value_ptr.*));
+            try out.ensureUnusedCapacity(self.alloc, 1);
+            out.appendAssumeCapacity(try AuthSubjectEntry.initOwned(self.alloc, entry.key_ptr.*, entry.value_ptr.*));
         }
         return try out.toOwnedSlice(self.alloc);
     }
@@ -1224,7 +1426,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.setSubjectRowFilterUnlocked(subject, table, filter_json);
     }
 
@@ -1240,7 +1442,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.setSubjectRowFilterUnlocked(username, table, filter_json);
     }
@@ -1249,7 +1451,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.removeSubjectRowFilterUnlocked(subject, table);
     }
 
@@ -1263,7 +1465,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
         try self.removeSubjectRowFilterUnlocked(username, table);
     }
@@ -1296,7 +1498,8 @@ pub const UserManager = struct {
         }
         for (rules) |rule| {
             if (rule.fields.len < 3) continue;
-            try out.append(self.alloc, try RowFilterEntry.initOwned(self.alloc, rule.fields[1], rule.fields[2]));
+            try out.ensureUnusedCapacity(self.alloc, 1);
+            out.appendAssumeCapacity(try RowFilterEntry.initOwned(self.alloc, rule.fields[1], rule.fields[2]));
         }
         return try out.toOwnedSlice(self.alloc);
     }
@@ -1316,43 +1519,22 @@ pub const UserManager = struct {
         const roles = try self.getRolesForUser(username);
         defer freeOwnedStrings(self.alloc, roles);
 
-        var merged = std.StringArrayHashMapUnmanaged([]u8){};
-        defer {
-            var it = merged.iterator();
-            while (it.next()) |entry| {
-                self.alloc.free(entry.key_ptr.*);
-                self.alloc.free(entry.value_ptr.*);
-            }
-            merged.deinit(self.alloc);
+        // Preserve each admitted policy as a component, even when several
+        // principals restrict the same scope. Repeated JSON wrapping both
+        // loses per-policy budget boundaries and copies a growing prefix.
+        var out = std.ArrayList(RowFilterEntry).empty;
+        errdefer {
+            for (out.items) |*entry| entry.deinit(self.alloc);
+            out.deinit(self.alloc);
         }
-
-        for (listed) |entry| {
-            try mergeRowFilterEntry(self.alloc, &merged, entry);
-        }
-
+        try appendRowFilterComponents(self.alloc, &out, listed);
         for (roles) |role| {
             const role_filters = try self.listSubjectRowFilters(role);
             defer {
                 for (role_filters) |*entry| entry.deinit(self.alloc);
                 self.alloc.free(role_filters);
             }
-            for (role_filters) |entry| {
-                try mergeRowFilterEntry(self.alloc, &merged, entry);
-            }
-        }
-
-        var out = std.ArrayList(RowFilterEntry).empty;
-        errdefer {
-            for (out.items) |*entry| entry.deinit(self.alloc);
-            out.deinit(self.alloc);
-        }
-
-        var it = merged.iterator();
-        while (it.next()) |entry| {
-            try out.append(self.alloc, .{
-                .table = try self.alloc.dupe(u8, entry.key_ptr.*),
-                .filter = try self.alloc.dupe(u8, entry.value_ptr.*),
-            });
+            try appendRowFilterComponents(self.alloc, &out, role_filters);
         }
         return try out.toOwnedSlice(self.alloc);
     }
@@ -1368,7 +1550,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         if (!self.users.contains(username)) return error.UserNotFound;
 
         for (permissions) |perm| {
@@ -1387,38 +1569,42 @@ pub const UserManager = struct {
         defer self.alloc.free(secret_raw);
         const key_secret = try encodeBase64UrlNoPad(self.alloc, secret_raw);
         errdefer self.alloc.free(key_secret);
-        const salt = try randomBytes(self.alloc, io, 16);
-        const secret_hash = try hashApiKeySecret(self.alloc, salt, secret_raw);
-
-        var api_key = ApiKey{
-            .key_id = try self.alloc.dupe(u8, key_id),
-            .username = try self.alloc.dupe(u8, username),
-            .name = try self.alloc.dupe(u8, name),
-            .permissions = try clonePermissions(self.alloc, permissions),
-            .row_filter = try cloneRowFilters(self.alloc, row_filter),
+        const template: ApiKey = .{
+            .key_id = key_id,
+            .username = @constCast(username),
+            .name = @constCast(name),
+            .permissions = @constCast(permissions),
+            .row_filter = @constCast(row_filter),
             .created_at_ns = nowNs(io),
             .expires_at_ns = expires_at_ns,
         };
-        errdefer api_key.deinit(self.alloc);
-
-        var record = ApiKeyRecord{
-            .key = api_key,
-            .secret_hash = secret_hash,
-            .secret_salt = salt,
-        };
-        defer record.deinit(self.alloc);
-
-        try self.store.saveApiKey(self.alloc, &record);
-        try self.reachLifecycle(.{ .phase = .api_key_persisted, .username = username, .key_id = key_id });
-        try self.api_keys.put(self.alloc, try self.alloc.dupe(u8, key_id), try record.clone(self.alloc));
-        try self.reachLifecycle(.{ .phase = .api_key_published, .username = username, .key_id = key_id });
-
+        var result_key = try template.clone(self.alloc);
+        errdefer result_key.deinit(self.alloc);
         const encoded = try encodeBasicCredential(self.alloc, key_id, key_secret);
-        return .{
-            .key = try record.publicClone(self.alloc),
-            .key_secret = key_secret,
-            .encoded = encoded,
+        errdefer self.alloc.free(encoded);
+
+        // Prepare the response and the cache entry before persisting. Once the
+        // store accepts the key, publishing it under the mutation lock is infallible.
+        const saved = prepared: {
+            const salt = try randomBytes(self.alloc, io, 16);
+            errdefer self.alloc.free(salt);
+            const secret_hash = try hashApiKeySecret(self.alloc, salt, secret_raw);
+            errdefer self.alloc.free(secret_hash);
+            var cached_key = try template.clone(self.alloc);
+            errdefer cached_key.deinit(self.alloc);
+            const map_key = try self.alloc.dupe(u8, key_id);
+            errdefer self.alloc.free(map_key);
+            if (self.api_keys.contains(key_id)) return error.ApiKeyExists;
+            try self.api_keys.ensureUnusedCapacity(self.alloc, 1);
+            const record: ApiKeyRecord = .{ .key = cached_key, .secret_hash = secret_hash, .secret_salt = salt };
+            try self.store.saveApiKey(self.alloc, &record);
+            break :prepared .{ .map_key = map_key, .record = record };
         };
+        const persisted = self.reachLifecycle(.{ .phase = .api_key_persisted, .username = username, .key_id = key_id });
+        self.api_keys.putAssumeCapacityNoClobber(saved.map_key, saved.record);
+        try persisted;
+        try self.reachLifecycle(.{ .phase = .api_key_published, .username = username, .key_id = key_id });
+        return .{ .key = result_key, .key_secret = key_secret, .encoded = encoded };
     }
 
     pub fn validateApiKey(self: *const UserManager, key_id: []const u8, key_secret: []const u8) !ValidatedApiKey {
@@ -1442,24 +1628,41 @@ pub const UserManager = struct {
         if (record.key.expires_at_ns) |expires_at_ns| {
             if (nowNs(io) > expires_at_ns) return error.ApiKeyExpired;
         }
-        const owner_row_filter = try self.getRowFilters(record.key.username);
-        defer {
-            for (owner_row_filter) |*entry| entry.deinit(self.alloc);
-            self.alloc.free(owner_row_filter);
-        }
-        const effective_permissions = try self.effectiveApiKeyPermissionsUnlocked(key_id);
-        errdefer {
-            for (effective_permissions) |*permission| permission.deinit(self.alloc);
-            self.alloc.free(effective_permissions);
-        }
+        return self.credentialSnapshotUnlocked(record.key.username, key_id);
+    }
 
-        return .{
-            .username = try self.alloc.dupe(u8, record.key.username),
-            .permissions = effective_permissions,
-            .row_filter = try combineLayeredRowFilters(self.alloc, owner_row_filter, record.key.row_filter),
-            .metadata_json = try self.alloc.dupe(u8, self.user_metadata.get(record.key.username) orelse "{}"),
-            .roles = try self.getRolesForUser(record.key.username),
+    /// Rebuild the authority of an admitted credential at a single policy revision.
+    pub fn delegatedCredentialSnapshot(self: *UserManager, username: []const u8, instance: [16]u8, principal: []const u8) !ValidatedApiKey {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (!self.sqlCredentialPermitsUnlocked(io, username, instance, principal, "", 0)) return error.StoredDestinationAuthorizationRevoked;
+        const key = if (std.mem.startsWith(u8, principal, "api-key:")) principal["api-key:".len..] else null;
+        return self.credentialSnapshotUnlocked(username, key);
+    }
+
+    fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
+        const instance = self.user_instances.get(username) orelse return error.UserNotFound;
+        var result = ValidatedApiKey{
+            .username = try self.alloc.dupe(u8, username),
+            .user_instance_id = instance,
+            .permissions = &.{},
+            .row_filter = &.{},
         };
+        errdefer result.deinit(self.alloc);
+        result.row_filter = try self.getRowFilters(username);
+        if (key_id) |id| {
+            result.permissions = try self.effectiveApiKeyPermissionsUnlocked(id);
+            const key = self.api_keys.get(id) orelse return error.ApiKeyNotFound;
+            const combined = try combineLayeredRowFilters(self.alloc, result.row_filter, key.key.row_filter);
+            for (result.row_filter) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(result.row_filter);
+            result.row_filter = combined;
+        } else result.permissions = try self.getPermissionsForUser(username);
+        result.metadata_json = try self.alloc.dupe(u8, self.user_metadata.get(username) orelse "{}");
+        result.roles = try self.getRolesForUser(username);
+        return result;
     }
 
     /// Resolve the current authority of an existing API-key identity without
@@ -1474,6 +1677,139 @@ pub const UserManager = struct {
         mutable.mutation_mutex.lockUncancelable(io);
         defer mutable.mutation_mutex.unlock(io);
         return try self.effectiveApiKeyPermissionsUnlocked(key_id);
+    }
+
+    /// Credential upper bound only, never SQL authority. The caller must
+    /// independently intersect these caps with its immutable catalog ACL cut.
+    /// Native REST permissions continue to use effectiveApiKeyPermissions.
+    pub fn sqlCredentialPermits(self: *UserManager, username: []const u8, instance: [16]u8, credential: []const u8, table: []const u8, required: u16) !bool {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        return self.sqlCredentialPermitsUnlocked(io, username, instance, credential, table, required);
+    }
+
+    /// Resolve a retained SQL credential by identity, including API keys
+    /// whose owner differs from the current SQL role.
+    pub fn sqlRetainedCredentialPermits(self: *UserManager, instance: [16]u8, credential: []const u8, table: []const u8, required: u16) !bool {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        const username = if (std.mem.startsWith(u8, credential, "basic:"))
+            credential["basic:".len..]
+        else if (std.mem.startsWith(u8, credential, "api-key:"))
+            (self.api_keys.get(credential["api-key:".len..]) orelse return false).key.username
+        else
+            return false;
+        return self.sqlCredentialPermitsUnlocked(io, username, instance, credential, table, required);
+    }
+
+    /// Administrative SQL mutations obey the key's explicit resource caps,
+    /// independently of grant options supplied by the SQL catalog.
+    pub fn sqlCredentialCatalogPermits(self: *UserManager, username: []const u8, instance: [16]u8, credential: []const u8, resource_type: ResourceType, resource: []const u8) !bool {
+        var receiver = try self.io_borrow.receive();
+        const io = receiver.io();
+        self.mutation_mutex.lockUncancelable(io);
+        defer self.mutation_mutex.unlock(io);
+        if (!self.sqlCredentialPermitsUnlocked(io, username, instance, credential, "", 0)) return false;
+        if (std.mem.startsWith(u8, credential, "basic:")) return true;
+        const record = self.api_keys.get(credential["api-key:".len..]) orelse return false;
+        if (record.key.permissions.len == 0) return true;
+        for (record.key.permissions) |permission| {
+            if (permission.resource_type != .@"*" and permission.resource_type != resource_type) continue;
+            const matches = std.mem.eql(u8, permission.resource, "*") or std.mem.eql(u8, permission.resource, resource) or (resource_type == .table and catalog_names.tableResourceMatches(permission.resource, resource));
+            if (matches and permission.type == .admin) return true;
+        }
+        return false;
+    }
+
+    fn sqlCredentialPermitsUnlocked(self: *const UserManager, io: std.Io, username: []const u8, instance: [16]u8, credential: []const u8, table: []const u8, required: u16) bool {
+        const sql = @import("../system_catalog/privileges.zig");
+        if (required & ~@as(u16, 255) != 0 or !self.users.contains(username)) return false;
+        const current = self.user_instances.get(username) orelse return false;
+        if (!std.mem.eql(u8, &current, &instance)) return false;
+        if (std.mem.startsWith(u8, credential, "basic:")) return std.mem.eql(u8, credential["basic:".len..], username);
+        if (!std.mem.startsWith(u8, credential, "api-key:")) return false;
+        const record = self.api_keys.get(credential["api-key:".len..]) orelse return false;
+        if (!std.mem.eql(u8, record.key.username, username)) return false;
+        if (record.key.expires_at_ns) |expires| if (nowNs(io) > expires) return false;
+        // An empty restriction inherits current user authority; SQL grants
+        // are an additional live authority, not a synthesized native grant.
+        if (record.key.permissions.len == 0) return true;
+        inline for (@typeInfo(sql.Privilege).@"enum".field_values[0..8]) |raw| {
+            const privilege: sql.Privilege = @fromBackingInt(raw);
+            if (required & sql.Access.bit(privilege) != 0) {
+                const needed: PermissionType = switch (privilege) {
+                    .select => .read,
+                    .insert, .update, .delete => .write,
+                    .truncate, .references, .trigger, .maintain => .admin,
+                    .membership => unreachable,
+                };
+                const permits = for (record.key.permissions) |permission| {
+                    if ((permission.resource_type == .table or permission.resource_type == .@"*") and catalog_names.tableResourceMatches(permission.resource, table) and permission.type.allows(needed)) break true;
+                } else false;
+                if (!permits) return false;
+            }
+        }
+        return true;
+    }
+
+    pub const SqlDelegation = struct {
+        principal_instance: [16]u8,
+        required: u16,
+        roles: []const @import("../system_catalog/privileges.zig").Role,
+    };
+
+    /// Internal admission from the SQL owner after validating a catalog ACL
+    /// cut. Rechecks credential incarnation and caps under the native lock;
+    /// only metadata-verified SQL UUIDs can mint reserved policy role aliases.
+    pub fn signRowPolicySqlRolesAuthorized(self: *UserManager, alloc: Allocator, username: []const u8, credential: []const u8, logical_table: []const u8, delegation: SqlDelegation, secret: []const u8, issuer: []const u8, scope: @import("row_policy_authority.zig").Scope, now_seconds: i64) ![]u8 {
+        const sql = @import("../system_catalog/privileges.zig");
+        const authority = @import("row_policy_authority.zig");
+        const mutation_mask = sql.Access.bit(.insert) | sql.Access.bit(.update) | sql.Access.bit(.delete);
+        if (delegation.required == 0 or delegation.roles.len > authority.maximum_roles) return error.RowPolicyAuthenticationRequired;
+        if ((scope.purpose.requiresWritePermission() or scope.access == .write) and delegation.required & mutation_mask == 0) return error.Forbidden;
+        if ((scope.purpose == .ordinary and scope.access == .read or scope.purpose.requiresSelectPermission()) and delegation.required & sql.Access.bit(.select) == 0) return error.Forbidden;
+        const snapshot = blk: {
+            var receiver = try self.io_borrow.receive();
+            const io = receiver.io();
+            self.mutation_mutex.lockUncancelable(io);
+            defer self.mutation_mutex.unlock(io);
+            if (!self.sqlCredentialPermitsUnlocked(io, username, delegation.principal_instance, credential, logical_table, delegation.required)) return error.Forbidden;
+            break :blk .{ .roles = try self.getRolesForUser(username), .revision = self.role_revision };
+        };
+        defer freeOwnedStrings(self.alloc, snapshot.roles);
+        var region = std.heap.ArenaAllocator.init(alloc);
+        defer region.deinit();
+        const a = region.allocator();
+        var roles: std.ArrayList([]const u8) = .empty;
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (snapshot.roles) |role| {
+            if (sql.reservedRoleAlias(role)) continue;
+            if (!(try seen.getOrPut(a, role)).found_existing) try roles.append(a, role);
+        }
+        var sql_roles: std.ArrayList([]const u8) = .empty;
+        for (delegation.roles) |role| {
+            const alias = try sql.roleAlias(a, role);
+            if (!(try seen.getOrPut(a, alias)).found_existing) {
+                try roles.append(a, alias);
+                try sql_roles.append(a, alias[sql.role_alias_prefix.len..]);
+            }
+        }
+        if (roles.items.len > authority.maximum_roles) return error.RowPolicyAuthenticationRequired;
+        std.mem.sort([]const u8, roles.items, {}, struct {
+            fn less(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.order(u8, left, right) == .lt;
+            }
+        }.less);
+        std.mem.sort([]const u8, sql_roles.items, {}, struct {
+            fn less(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.order(u8, left, right) == .lt;
+            }
+        }.less);
+        return authority.sign(alloc, secret, issuer, .{ .principal = username, .roles = roles.items, .sql_roles = sql_roles.items, .auth_revision = snapshot.revision }, scope, now_seconds);
     }
 
     /// Recheck the restrictions attached to an already authenticated durable
@@ -1529,6 +1865,35 @@ pub const UserManager = struct {
         principal: []const u8,
         payload: []const u8,
     ) ![std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 {
+        return self.destinationGrantMacWithInstance(principal, payload, null);
+    }
+
+    /// Check the persisted user incarnation and credential under one lock.
+    /// Username reuse must not revive a long-lived capture/feed credential,
+    /// even if an operator reinstalls exactly the same password verifier.
+    pub fn destinationGrantMacForUserInstance(
+        self: *const UserManager,
+        principal: []const u8,
+        payload: []const u8,
+        expected_instance: [16]u8,
+    ) ![std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 {
+        if (std.mem.allEqual(u8, &expected_instance, 0)) return error.UserNotFound;
+        return self.destinationGrantMacWithInstance(principal, payload, expected_instance);
+    }
+
+    fn requireUserInstanceUnlocked(self: *const UserManager, username: []const u8, expected: ?[16]u8) !void {
+        if (expected) |instance| {
+            const current = self.user_instances.get(username) orelse return error.UserNotFound;
+            if (!std.mem.eql(u8, &current, &instance)) return error.UserNotFound;
+        }
+    }
+
+    fn destinationGrantMacWithInstance(
+        self: *const UserManager,
+        principal: []const u8,
+        payload: []const u8,
+        expected_instance: ?[16]u8,
+    ) ![std.crypto.auth.hmac.sha2.HmacSha256.mac_length]u8 {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         const mutable: *UserManager = @constCast(self);
@@ -1537,11 +1902,13 @@ pub const UserManager = struct {
         const key = if (std.mem.startsWith(u8, principal, "basic:")) blk: {
             const username = principal["basic:".len..];
             if (username.len == 0) return error.InvalidDestinationGrantPrincipal;
+            try self.requireUserInstanceUnlocked(username, expected_instance);
             break :blk self.users.get(username) orelse return error.UserNotFound;
         } else if (std.mem.startsWith(u8, principal, "api-key:")) blk: {
             const key_id = principal["api-key:".len..];
             if (key_id.len == 0) return error.InvalidDestinationGrantPrincipal;
             const record = self.api_keys.get(key_id) orelse return error.ApiKeyNotFound;
+            try self.requireUserInstanceUnlocked(record.key.username, expected_instance);
             if (record.key.expires_at_ns) |expires_at_ns| {
                 if (nowNs(io) > expires_at_ns) return error.ApiKeyExpired;
             }
@@ -1572,7 +1939,7 @@ pub const UserManager = struct {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
-        defer self.mutation_mutex.unlock(io);
+        defer self.finishAuthorizationWrite(io);
         return try self.deleteApiKeyUnlocked(username, key_id);
     }
 
@@ -1734,12 +2101,10 @@ fn intersectPermissions(
                     break;
                 }
             }
-            if (!duplicate) try out.append(alloc, try Permission.initOwned(
-                alloc,
-                intersection.resource_type,
-                intersection.resource,
-                intersection.permission_type,
-            ));
+            if (!duplicate) {
+                try out.ensureUnusedCapacity(alloc, 1);
+                out.appendAssumeCapacity(try Permission.initOwned(alloc, intersection.resource_type, intersection.resource, intersection.permission_type));
+            }
         }
     }
     return try out.toOwnedSlice(alloc);
@@ -1762,25 +2127,16 @@ fn freeOwnedStrings(alloc: Allocator, values: []const []u8) void {
     if (values.len > 0) alloc.free(@constCast(values));
 }
 
-fn mergeRowFilterEntry(
+fn appendRowFilterComponents(
     alloc: Allocator,
-    merged: *std.StringArrayHashMapUnmanaged([]u8),
-    entry: RowFilterEntry,
+    out: *std.ArrayList(RowFilterEntry),
+    entries: []const RowFilterEntry,
 ) !void {
-    const gop = try merged.getOrPut(alloc, entry.table);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = try alloc.dupe(u8, entry.table);
-        gop.value_ptr.* = try alloc.dupe(u8, entry.filter);
-        return;
+    try out.ensureUnusedCapacity(alloc, entries.len);
+    for (entries) |entry| {
+        if (isNullRowFilter(entry.filter)) continue;
+        out.appendAssumeCapacity(try RowFilterEntry.initOwned(alloc, entry.table, entry.filter));
     }
-
-    const combined = try std.fmt.allocPrint(
-        alloc,
-        "{{\"conjuncts\":[{s},{s}]}}",
-        .{ gop.value_ptr.*, entry.filter },
-    );
-    alloc.free(gop.value_ptr.*);
-    gop.value_ptr.* = combined;
 }
 
 fn inferAuthSubjectKind(subject: []const u8) AuthSubjectKind {
@@ -1823,130 +2179,115 @@ fn combineLayeredRowFilters(
     base: []const RowFilterEntry,
     overlay: []const RowFilterEntry,
 ) ![]RowFilterEntry {
-    var tables = std.StringArrayHashMapUnmanaged(void){};
-    defer {
-        var it = tables.iterator();
-        while (it.next()) |entry| alloc.free(entry.key_ptr.*);
-        tables.deinit(alloc);
+    // Preserve scopes rather than expanding wildcard predicates into every table.
+    // Query-time composition applies each matching restriction exactly once.
+    var count: usize = 0;
+    for ([_][]const RowFilterEntry{ base, overlay }) |layer| {
+        for (layer) |entry| if (!isNullRowFilter(entry.filter)) {
+            count += 1;
+        };
     }
-
-    try collectExplicitRowFilterTables(alloc, &tables, base);
-    try collectExplicitRowFilterTables(alloc, &tables, overlay);
-
-    var out = std.ArrayList(RowFilterEntry).empty;
+    const out = try alloc.alloc(RowFilterEntry, count);
+    var filled: usize = 0;
     errdefer {
-        for (out.items) |*entry| entry.deinit(alloc);
-        out.deinit(alloc);
+        for (out[0..filled]) |*entry| entry.deinit(alloc);
+        alloc.free(out);
     }
-
-    var table_it = tables.iterator();
-    while (table_it.next()) |entry| {
-        if (try combineSelectedRowFilterForTable(alloc, base, overlay, entry.key_ptr.*)) |filter| {
-            const table = alloc.dupe(u8, entry.key_ptr.*) catch |err| {
-                alloc.free(filter);
-                return err;
-            };
-            var out_entry = RowFilterEntry{
-                .table = table,
-                .filter = filter,
-            };
-            out.append(alloc, out_entry) catch |err| {
-                out_entry.deinit(alloc);
-                return err;
-            };
+    for ([_][]const RowFilterEntry{ base, overlay }) |layer| {
+        for (layer) |entry| {
+            if (isNullRowFilter(entry.filter)) continue;
+            out[filled] = try RowFilterEntry.initOwned(alloc, entry.table, entry.filter);
+            filled += 1;
         }
     }
-
-    if (try combineExactRowFilterForTable(alloc, base, overlay, "*")) |filter| {
-        const table = alloc.dupe(u8, "*") catch |err| {
-            alloc.free(filter);
-            return err;
-        };
-        var out_entry = RowFilterEntry{
-            .table = table,
-            .filter = filter,
-        };
-        out.append(alloc, out_entry) catch |err| {
-            out_entry.deinit(alloc);
-            return err;
-        };
-    }
-
-    return try out.toOwnedSlice(alloc);
+    return out;
 }
 
-fn collectExplicitRowFilterTables(
-    alloc: Allocator,
-    tables: *std.StringArrayHashMapUnmanaged(void),
-    row_filters: []const RowFilterEntry,
-) !void {
-    for (row_filters) |entry| {
-        if (std.mem.eql(u8, entry.table, "*")) continue;
-        const gop = try tables.getOrPut(alloc, entry.table);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try alloc.dupe(u8, entry.table);
-            gop.value_ptr.* = {};
-        }
-    }
+pub fn isNullRowFilter(filter: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, filter, " \t\r\n"), "null");
 }
 
-fn combineSelectedRowFilterForTable(
-    alloc: Allocator,
-    base: []const RowFilterEntry,
-    overlay: []const RowFilterEntry,
+/// Whether a credential carries any restriction, including on other tables.
+pub fn hasRowFilters(row_filters: []const RowFilterEntry) bool {
+    for (row_filters) |entry| if (!isNullRowFilter(entry.filter)) return true;
+    return false;
+}
+
+/// Allocation-free presence check for mutation guards and discovery paths.
+pub fn hasRowFilterForTable(row_filters: []const RowFilterEntry, table: []const u8) bool {
+    var matching = matchingRowFilters(row_filters, table);
+    return matching.next() != null;
+}
+
+/// Borrows its entries, table name, and returned JSON. Request-serving callers
+/// can stop at a budget boundary without copying or parsing the remaining tail.
+pub const RowFilterIterator = struct {
+    entries: []const RowFilterEntry,
     table: []const u8,
-) !?[]u8 {
-    return try combineOptionalRowFilterJson(
-        alloc,
-        selectedRowFilterForTable(base, table),
-        selectedRowFilterForTable(overlay, table),
-    );
-}
+    index: usize = 0,
 
-fn combineExactRowFilterForTable(
-    alloc: Allocator,
-    base: []const RowFilterEntry,
-    overlay: []const RowFilterEntry,
-    table: []const u8,
-) !?[]u8 {
-    return try combineOptionalRowFilterJson(
-        alloc,
-        exactRowFilterForTable(base, table),
-        exactRowFilterForTable(overlay, table),
-    );
-}
-
-fn selectedRowFilterForTable(row_filters: []const RowFilterEntry, table: []const u8) ?[]const u8 {
-    if (exactRowFilterForTable(row_filters, table)) |filter| return filter;
-    return exactRowFilterForTable(row_filters, "*");
-}
-
-fn exactRowFilterForTable(row_filters: []const RowFilterEntry, table: []const u8) ?[]const u8 {
-    for (row_filters) |entry| {
-        if (!std.mem.eql(u8, entry.table, table)) continue;
-        if (std.mem.eql(u8, entry.filter, "null")) return null;
-        return entry.filter;
-    }
-    return null;
-}
-
-fn combineOptionalRowFilterJson(
-    alloc: Allocator,
-    base: ?[]const u8,
-    overlay: ?[]const u8,
-) !?[]u8 {
-    if (base) |base_filter| {
-        if (overlay) |overlay_filter| {
-            return try std.fmt.allocPrint(
-                alloc,
-                "{{\"conjuncts\":[{s},{s}]}}",
-                .{ base_filter, overlay_filter },
-            );
+    pub fn next(self: *RowFilterIterator) ?[]const u8 {
+        while (self.index < self.entries.len) {
+            const entry = self.entries[self.index];
+            self.index += 1;
+            if (rowFilterApplies(entry, self.table)) return entry.filter;
         }
-        return try alloc.dupe(u8, base_filter);
+        return null;
     }
-    if (overlay) |overlay_filter| return try alloc.dupe(u8, overlay_filter);
-    return null;
+};
+
+pub fn matchingRowFilters(row_filters: []const RowFilterEntry, table: []const u8) RowFilterIterator {
+    return .{ .entries = row_filters, .table = table };
+}
+
+fn rowFilterApplies(entry: RowFilterEntry, table: []const u8) bool {
+    return !isNullRowFilter(entry.filter) and
+        catalog_names.tableResourceMatches(entry.table, table);
+}
+
+/// The single-filter result borrows its input; keep the row-filter entries
+/// alive until deinit. Multiple-filter results own their flat JSON buffer.
+pub const RowFilterJson = struct {
+    json: []const u8,
+    allocation: ?[]u8 = null,
+    /// True only for the outer conjunction manufactured by scope matching.
+    composed: bool = false,
+
+    pub fn deinit(self: RowFilterJson, alloc: Allocator) void {
+        if (self.allocation) |bytes| alloc.free(bytes);
+    }
+};
+
+/// Compose all applicable scopes in linear time. Borrow a single filter;
+/// allocate one flat output only when multiple restrictions match.
+/// A null policy adds no restriction and cannot erase another policy.
+pub fn combinedRowFilterForTable(alloc: Allocator, row_filters: []const RowFilterEntry, table: []const u8) !?RowFilterJson {
+    var count: usize = 0;
+    var size: usize = 0;
+    var single: []const u8 = undefined;
+    var matching = matchingRowFilters(row_filters, table);
+    while (matching.next()) |filter| {
+        count += 1;
+        size += filter.len;
+        single = filter;
+    }
+    if (count == 0) return null;
+    if (count == 1) return .{ .json = single };
+    const prefix = "{\"conjuncts\":[";
+    const out = try alloc.alloc(u8, prefix.len + size + count - 1 + 2);
+    @memcpy(out[0..prefix.len], prefix);
+    var pos: usize = prefix.len;
+    matching = matchingRowFilters(row_filters, table);
+    while (matching.next()) |filter| {
+        if (pos > prefix.len) {
+            out[pos] = ',';
+            pos += 1;
+        }
+        @memcpy(out[pos..][0..filter.len], filter);
+        pos += filter.len;
+    }
+    @memcpy(out[pos..], "]}");
+    return .{ .json = out, .allocation = out, .composed = true };
 }
 
 fn randomBytes(alloc: Allocator, io: std.Io, len: usize) ![]u8 {
@@ -2161,6 +2502,84 @@ test "usermgr bootstrap retires legacy default credentials without silently reop
     try std.testing.expect(try manager.enforce("admin", .@"*", "*", .admin));
 }
 
+test "usermgr view delegation checks both live grants and user incarnations under one role capture" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policy_store = casbin.MemoryAdapter.init(a);
+    defer policy_store.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policy_store.iface()));
+    defer manager.deinit();
+    var view_permission = [_]Permission{try Permission.initOwned(a, .table, "published", .read)};
+    defer view_permission[0].deinit(a);
+    var source_permission = [_]Permission{try Permission.initOwned(a, .table, "rows", .read)};
+    defer source_permission[0].deinit(a);
+    var caller = try manager.createUser("caller", "secret", &view_permission);
+    defer caller.deinit(a);
+    var owner = try manager.createUser("owner", "secret", &source_permission);
+    defer owner.deinit(a);
+    try manager.addRoleToSubject("owner", "role:reader");
+    const authority = @import("row_policy_authority.zig");
+    const scope: authority.Scope = .{ .table_id = 7, .table = "rows", .database = "main", .policy_generation = 2, .catalog_epoch = 3 };
+    const key = "1234567890abcdef1234567890abcdef";
+    const delegation: UserManager.ViewDelegation = .{
+        .logical_view = "published",
+        .owner = "owner",
+        .owner_instance = owner.instance_id,
+        .caller_instance = caller.instance_id,
+    };
+    const token = try manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", delegation, key, "cluster", scope, 100);
+    defer a.free(token);
+    var verified = try authority.verify(a, key, "cluster", scope, 100, token);
+    defer verified.deinit();
+    try std.testing.expectEqualStrings("caller", verified.value.principal);
+    try std.testing.expectEqualStrings("owner", verified.value.policy_principal.?);
+    try std.testing.expectEqualStrings("role:reader", verified.value.roles[0]);
+    // An owner view may delegate a view-only credential, including when the
+    // view owner and caller happen to be the same user. Invoker views may not.
+    try manager.addPermissionToUser("caller", source_permission[0]);
+    var limited = try manager.createApiKey("caller", "views-only", &view_permission, &.{}, null);
+    defer limited.deinit(a);
+    const credential = try std.fmt.allocPrint(a, "api-key:{s}", .{limited.key.key_id});
+    defer a.free(credential);
+    const delegated = try manager.signRowPolicyViewRolesAuthorized(a, "caller", credential, "rows", delegation, key, "cluster", scope, 100);
+    defer a.free(delegated);
+    var decoded = try authority.verify(a, key, "cluster", scope, 100, delegated);
+    defer decoded.deinit();
+    try std.testing.expectEqualStrings(credential, decoded.value.setting_principal.?);
+    var invoker = delegation;
+    invoker.owner = "caller";
+    invoker.owner_instance = caller.instance_id;
+    invoker.invoker = true;
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", credential, "rows", invoker, key, "cluster", scope, 100));
+    const invoked = try manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", invoker, key, "cluster", scope, 100);
+    defer a.free(invoked);
+    var invocation = try authority.verify(a, key, "cluster", scope, 100, invoked);
+    defer invocation.deinit();
+    try std.testing.expect(invocation.value.policy_principal == null);
+    var nested = delegation;
+    nested.intermediate = &.{.{ .principal = "owner", .instance = owner.instance_id, .logical_view = "inner_view" }};
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", nested, key, "cluster", scope, 100));
+    var nested_permission = try Permission.initOwned(a, .table, "inner_view", .read);
+    defer nested_permission.deinit(a);
+    try manager.addPermissionToUser("owner", nested_permission);
+    const nested_token = try manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", nested, key, "cluster", scope, 100);
+    defer a.free(nested_token);
+    try manager.removePermissionFromUser("owner", "inner_view", .table);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", nested, key, "cluster", scope, 100));
+    var recreated = delegation;
+    recreated.owner_instance = @splat(0x7f);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", recreated, key, "cluster", scope, 100));
+    recreated = delegation;
+    recreated.caller_instance = @splat(0x7f);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", recreated, key, "cluster", scope, 100));
+    try manager.removePermissionFromUser("owner", "rows", .table);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", delegation, key, "cluster", scope, 100));
+    try manager.addPermissionToUser("owner", source_permission[0]);
+    try manager.removePermissionFromUser("caller", "published", .table);
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicyViewRolesAuthorized(a, "caller", "basic:caller", "rows", delegation, key, "cluster", scope, 100));
+}
+
 test "usermgr permissions and row filters mirror go semantics" {
     const alloc = std.testing.allocator;
 
@@ -2256,7 +2675,15 @@ test "usermgr roles inherit permissions and row filters" {
     const first_revision = pinned.value.auth_revision;
     try std.testing.expectEqual(@as(usize, 2), pinned.value.roles.len);
     pinned.deinit();
+    const revision_before = try manager.validateRoleRevision("alice", roles, null);
+    try manager.addRoleToSubject("unrelated", "group:auditors");
+    const revision_after = try manager.validateRoleRevision("alice", roles, revision_before);
+    try std.testing.expect(revision_after > revision_before);
     try manager.removeRoleFromSubject("role:tenant_reader", "group:eng");
+    try std.testing.expectError(error.Forbidden, manager.validateRoleRevision("alice", roles, revision_after));
+    const admitted_digest = try UserManager.roleDigest(alloc, roles);
+    try std.testing.expectError(error.Forbidden, manager.validateRoleRevision("alice", roles, null));
+    try std.testing.expectError(error.Forbidden, manager.signBoundRowPolicyRoles(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", scope, 101, admitted_digest));
     const after_revocation = try manager.signRowPolicyRolesAuthorized(alloc, "alice", "basic:alice", "docs", .read, role_key, "cluster-a", scope, 101);
     defer alloc.free(after_revocation);
     var updated = try row_authority.verify(alloc, role_key, "cluster-a", scope, 101, after_revocation);
@@ -2294,10 +2721,25 @@ test "usermgr roles inherit permissions and row filters" {
         for (filters) |*entry| entry.deinit(alloc);
         alloc.free(filters);
     }
-    try std.testing.expectEqual(@as(usize, 1), filters.len);
-    try std.testing.expect(std.mem.indexOf(u8, filters[0].filter, "\"owner\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, filters[0].filter, "\"tenant_id\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, filters[0].filter, "\"acl.groups\"") != null);
+    try std.testing.expectEqual(@as(usize, 3), filters.len);
+    const inherited = (try combinedRowFilterForTable(alloc, filters, "docs")).?;
+    defer inherited.deinit(alloc);
+    try std.testing.expect(inherited.composed);
+    try std.testing.expect(std.mem.indexOf(u8, inherited.json, "\"owner\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inherited.json, "\"tenant_id\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inherited.json, "\"acl.groups\"") != null);
+
+    // A second role's exact scope must not replace the tenant role's global policy.
+    try manager.setSubjectRowFilter("role:tenant_reader", "*", "{\"term\":{\"tenant_id\":\"acme\"}}");
+    const scoped = try manager.getRowFilters("alice");
+    defer {
+        for (scoped) |*entry| entry.deinit(alloc);
+        alloc.free(scoped);
+    }
+    const effective = (try combinedRowFilterForTable(alloc, scoped, "docs")).?;
+    defer effective.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, effective.json, "\"tenant_id\":\"acme\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, effective.json, "\"acl.groups\"") != null);
 
     const direct = try manager.listRowFilters("alice");
     defer {
@@ -2331,6 +2773,8 @@ test "usermgr api keys validate and persist creator-scoped permissions" {
     defer user.deinit(alloc);
     try manager.setRowFilter("alice", "docs", "{\"term\":{\"tenant_id\":\"acme\"}}");
 
+    try manager.setRowFilter("alice", "\x00catalog:7:default6:public*", "{\"term\":{\"region\":\"us\"}}");
+
     var row_filter = [_]RowFilterEntry{
         try RowFilterEntry.initOwned(alloc, "docs", "{\"term\":{\"team\":\"eng\"}}"),
     };
@@ -2349,11 +2793,15 @@ test "usermgr api keys validate and persist creator-scoped permissions" {
     var validated = try manager.validateApiKey(created.key.key_id, created.key_secret);
     defer validated.deinit(alloc);
     try std.testing.expectEqualStrings("alice", validated.username);
+    try std.testing.expectEqualDeep(user.instance_id, validated.user_instance_id);
     try std.testing.expectEqualStrings("{}", validated.metadata_json);
     try std.testing.expectEqual(@as(usize, 1), validated.permissions.len);
-    try std.testing.expectEqual(@as(usize, 1), validated.row_filter.len);
+    try std.testing.expectEqual(@as(usize, 3), validated.row_filter.len);
     try std.testing.expect(std.mem.indexOf(u8, validated.row_filter[0].filter, "\"tenant_id\":\"acme\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, validated.row_filter[0].filter, "\"team\":\"eng\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, validated.row_filter[2].filter, "\"team\":\"eng\"") != null);
+    const effective_filter = (try combinedRowFilterForTable(alloc, validated.row_filter, "docs")).?;
+    defer effective_filter.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"conjuncts\":[{\"term\":{\"tenant_id\":\"acme\"}},{\"term\":{\"region\":\"us\"}},{\"term\":{\"team\":\"eng\"}}]}", effective_filter.json);
     try std.testing.expectError(error.ApiKeyInvalid, manager.validateApiKey(created.key.key_id, "bad"));
 
     const credential = try std.fmt.allocPrint(alloc, "api-key:{s}", .{created.key.key_id});
@@ -2499,4 +2947,376 @@ test "native memory curator permission is read-capable without arbitrary write o
     try std.testing.expectEqual(PermissionType.read, permissionIntersection(curator, read).?.permission_type);
     try std.testing.expectEqual(PermissionType.read, permissionIntersection(read, curator).?.permission_type);
     try std.testing.expect(permissionIntersection(curator, write) == null);
+}
+
+test "SQL privileges credential caps and policy aliases preserve native permissions revocation and incarnations" {
+    const a = std.testing.allocator;
+    const sql = @import("../system_catalog/privileges.zig");
+    const authority = @import("row_policy_authority.zig");
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permissions = [_]Permission{
+        try Permission.initOwned(a, .table, "docs", .read),
+        try Permission.initOwned(a, .table, "docs", .write),
+    };
+    defer for (&permissions) |*permission| permission.deinit(a);
+    var user = try manager.createUser("alice", "secret", &permissions);
+    defer user.deinit(a);
+    var read_key = try manager.createApiKey("alice", "reader", permissions[0..1], &.{}, null);
+    defer read_key.deinit(a);
+    var inherited_key = try manager.createApiKey("alice", "inherited", &.{}, &.{}, null);
+    defer inherited_key.deinit(a);
+    var expired_key = try manager.createApiKey("alice", "expired", permissions[0..1], &.{}, 0);
+    defer expired_key.deinit(a);
+    const read_credential = try std.fmt.allocPrint(a, "api-key:{s}", .{read_key.key.key_id});
+    defer a.free(read_credential);
+    const inherited_credential = try std.fmt.allocPrint(a, "api-key:{s}", .{inherited_key.key.key_id});
+    defer a.free(inherited_credential);
+    const expired_credential = try std.fmt.allocPrint(a, "api-key:{s}", .{expired_key.key.key_id});
+    defer a.free(expired_credential);
+    try manager.removePermissionFromUser("alice", "docs", .table);
+    try std.testing.expect(!try manager.permissionCurrentlyAllowed("alice", .table, "docs", .read));
+    try std.testing.expect(try manager.sqlCredentialPermits("alice", user.instance_id, read_credential, "docs", sql.Access.bit(.select)));
+    try std.testing.expect(!try manager.sqlCredentialPermits("alice", user.instance_id, read_credential, "private", sql.Access.bit(.select)));
+    try std.testing.expect(!try manager.sqlCredentialPermits("alice", user.instance_id, read_credential, "docs", sql.Access.bit(.insert)));
+    try std.testing.expect(try manager.sqlCredentialPermits("alice", user.instance_id, inherited_credential, "docs", sql.Access.bit(.insert)));
+    try std.testing.expect(!try manager.sqlCredentialCatalogPermits("alice", user.instance_id, read_credential, .table, "docs"));
+    try std.testing.expect(!try manager.sqlCredentialCatalogPermits("alice", user.instance_id, read_credential, .user, "reader"));
+    try std.testing.expect(try manager.sqlCredentialCatalogPermits("alice", user.instance_id, inherited_credential, .user, "reader"));
+    try std.testing.expect(try manager.sqlCredentialCatalogPermits("alice", user.instance_id, "basic:alice", .namespace, "public"));
+    try std.testing.expect(!try manager.sqlCredentialPermits("alice", user.instance_id, expired_credential, "docs", sql.Access.bit(.select)));
+    const scope: authority.Scope = .{ .table_id = 901, .table = "table:901", .database = "main", .policy_generation = 7, .catalog_epoch = 9 };
+    const role: sql.Role = .{ .id = 3, .name = "reader", .instance = @splat(3), .creator = .bootstrap };
+    const fake: sql.Role = .{ .id = 4, .name = "fake", .instance = @splat(4), .creator = .bootstrap };
+    const role_alias = try sql.roleAlias(a, role);
+    defer a.free(role_alias);
+    const fake_alias = try sql.roleAlias(a, fake);
+    defer a.free(fake_alias);
+    try manager.addRoleToUser("alice", "tenant");
+    try manager.addRoleToUser("alice", fake_alias);
+    const delegation: UserManager.SqlDelegation = .{ .principal_instance = user.instance_id, .required = sql.Access.bit(.select), .roles = &.{role} };
+    const secret = "1234567890abcdef1234567890abcdef";
+    const signed = try manager.signRowPolicySqlRolesAuthorized(a, "alice", read_credential, "docs", delegation, secret, "cluster", scope, 100);
+    defer a.free(signed);
+    var verified = try authority.verify(a, secret, "cluster", scope, 100, signed);
+    defer verified.deinit();
+    try std.testing.expectEqual(@as(usize, 2), verified.value.roles.len);
+    for (verified.value.roles) |name| try std.testing.expect(!std.mem.eql(u8, name, fake_alias));
+    try std.testing.expect(std.mem.eql(u8, verified.value.roles[0], role_alias));
+    var mutation = delegation;
+    mutation.required = sql.Access.bit(.insert);
+    var normalization = scope;
+    normalization.purpose = .normalize;
+    try std.testing.expectError(error.Forbidden, manager.signRowPolicySqlRolesAuthorized(a, "alice", read_credential, "docs", mutation, secret, "cluster", normalization, 100));
+    // Ordinary native proof minting also strips the reserved SQL namespace.
+    try manager.addPermissionToUser("alice", permissions[0]);
+    const native = try manager.signRowPolicyRolesAuthorized(a, "alice", "basic:alice", "docs", .read, secret, "cluster", scope, 100);
+    defer a.free(native);
+    var native_claims = try authority.verify(a, secret, "cluster", scope, 100, native);
+    defer native_claims.deinit();
+    try std.testing.expectEqual(@as(usize, 1), native_claims.value.roles.len);
+    try std.testing.expectEqualStrings("tenant", native_claims.value.roles[0]);
+    try std.testing.expect(try manager.sqlRetainedCredentialPermits(user.instance_id, read_credential, "docs", sql.Access.bit(.select)));
+    try std.testing.expect(!try manager.sqlRetainedCredentialPermits(user.instance_id, read_credential, "docs", sql.Access.bit(.insert)));
+    try std.testing.expect(!try manager.sqlRetainedCredentialPermits(user.instance_id, expired_credential, "", 0));
+    try manager.deleteApiKey("alice", read_key.key.key_id);
+    try std.testing.expect(!try manager.sqlRetainedCredentialPermits(user.instance_id, read_credential, "", 0));
+    try std.testing.expect(!try manager.sqlCredentialPermits("alice", user.instance_id, read_credential, "docs", sql.Access.bit(.select)));
+    try manager.deleteUser("alice");
+    var replacement = try manager.createUser("alice", "new-secret", &.{});
+    defer replacement.deinit(a);
+    try std.testing.expect(!try manager.sqlCredentialPermits("alice", user.instance_id, "basic:alice", "docs", sql.Access.bit(.select)));
+    try std.testing.expect(!try manager.sqlRetainedCredentialPermits(user.instance_id, "basic:alice", "", 0));
+}
+
+test "SQL privileges API key snapshots retain authenticated instances through allocation failures" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try manager.createUser("reader", "secret", &.{permission});
+    defer user.deinit(a);
+    try manager.addRoleToUser("reader", "staff");
+    try manager.setRowFilter("reader", "docs", "{\"term\":{\"tenant\":\"one\"}}");
+    var key = try manager.createApiKey("reader", "client", &.{permission}, &.{}, null);
+    defer key.deinit(a);
+    const Case = struct {
+        fn run(failing: Allocator, original: *UserManager, key_id: []const u8, secret: []const u8, instance: [16]u8) !void {
+            var borrowed = original.*;
+            borrowed.alloc = failing;
+            var validated = try borrowed.validateApiKey(key_id, secret);
+            defer validated.deinit(failing);
+            try std.testing.expectEqualDeep(instance, validated.user_instance_id);
+            try std.testing.expectEqualStrings("reader", validated.username);
+            try std.testing.expectEqual(@as(usize, 1), validated.roles.len);
+            try std.testing.expectEqual(@as(usize, 1), validated.row_filter.len);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Case.run, .{ &manager, key.key.key_id, key.key_secret, user.instance_id });
+}
+
+test "row filter scopes are conjunctive through api key layering" {
+    const alloc = std.testing.allocator;
+    const target = "\x00catalog:6:tenant5:calls6:events";
+    const tenant = "{\"term\":{\"tenant_id\":\"a\"}}";
+    const namespace = "{\"term\":{\"region\":\"us\"}}";
+    const table = "{\"term\":{\"status\":\"open\"}}";
+    const base = [_]RowFilterEntry{
+        .{ .table = @constCast("*"), .filter = @constCast(tenant) },
+        .{ .table = @constCast("\x00catalog:6:tenant5:calls*"), .filter = @constCast(namespace) },
+    };
+    const overlay = [_]RowFilterEntry{
+        .{ .table = @constCast(target), .filter = @constCast(table) },
+        .{ .table = @constCast(target), .filter = @constCast(" null ") },
+    };
+    const layered = try combineLayeredRowFilters(alloc, &base, &overlay);
+    defer {
+        for (layered) |*entry| entry.deinit(alloc);
+        alloc.free(layered);
+    }
+    try std.testing.expectEqual(@as(usize, 3), layered.len);
+    const combined = (try combinedRowFilterForTable(alloc, layered, target)).?;
+    defer combined.deinit(alloc);
+    try std.testing.expectEqualStrings("{\"conjuncts\":[" ++ tenant ++ "," ++ namespace ++ "," ++ table ++ "]}", combined.json);
+    const other = (try combinedRowFilterForTable(alloc, layered, "docs")).?;
+    defer other.deinit(alloc);
+    try std.testing.expectEqualStrings(tenant, other.json);
+    try std.testing.expect(!hasRowFilterForTable(&overlay, "docs"));
+    try std.testing.expect(try combinedRowFilterForTable(alloc, overlay[1..], target) == null);
+}
+
+test "row filter null api keys carry no durable restriction and single filters borrow" {
+    const alloc = std.testing.allocator;
+    var store = MemoryStore.init(alloc);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(alloc);
+    defer policies.deinit();
+    var manager = try UserManager.init(alloc, store.iface(), try initDefaultEnforcer(alloc, policies.iface()));
+    defer manager.deinit();
+    var permission = try Permission.initOwned(alloc, .table, "docs", .admin);
+    defer permission.deinit(alloc);
+    var user = try manager.createUser("alice", "secret", &.{permission});
+    defer user.deinit(alloc);
+    var unrestricted = try RowFilterEntry.initOwned(alloc, "*", " \nnull\t ");
+    defer unrestricted.deinit(alloc);
+    var key = try manager.createApiKey("alice", "legacy-null", &.{permission}, &.{unrestricted}, null);
+    defer key.deinit(alloc);
+    var validated = try manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer validated.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), validated.row_filter.len);
+    try std.testing.expect(!hasRowFilters(&.{unrestricted}));
+    const principal = try std.fmt.allocPrint(alloc, "api-key:{s}", .{key.key.key_id});
+    defer alloc.free(principal);
+    const durable = try manager.durableCredentialRowFilters(principal);
+    defer {
+        for (durable) |*entry| entry.deinit(alloc);
+        alloc.free(durable);
+    }
+    try std.testing.expectEqual(@as(usize, 0), durable.len);
+    try manager.setRowFilter("alice", "*", "{\"term\":{\"tenant\":\"a\"}}");
+    const restricted = try manager.durableCredentialRowFilters(principal);
+    defer {
+        for (restricted) |*entry| entry.deinit(alloc);
+        alloc.free(restricted);
+    }
+    // Neither selecting nor releasing a single filter may allocate.
+    const filter = (try combinedRowFilterForTable(std.testing.failing_allocator, restricted, "docs")).?;
+    defer filter.deinit(std.testing.failing_allocator);
+    try std.testing.expect(filter.allocation == null);
+    try std.testing.expectEqualStrings("{\"term\":{\"tenant\":\"a\"}}", filter.json);
+    try std.testing.expect(filter.json.ptr == restricted[0].filter.ptr);
+}
+
+test "inherited row filters preserve large same-scope policy boundaries" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var user = try manager.createUser("reader", "secret", &.{});
+    defer user.deinit(a);
+    var policy = std.ArrayListUnmanaged(u8).empty;
+    defer policy.deinit(a);
+    try policy.appendSlice(a, "{\"terms\":{\"tenant\":[");
+    for (0..9000) |i| try policy.appendSlice(a, if (i == 0) "\"a\"" else ",\"a\"");
+    try policy.appendSlice(a, "]}}");
+    for ([_][]const u8{ "role:first", "group:second" }) |subject| {
+        try manager.setSubjectRowFilter(subject, "docs", policy.items);
+        try manager.addRoleToUser("reader", subject);
+    }
+    try manager.setRowFilter("reader", "docs", "null");
+    const filters = try manager.getRowFilters("reader");
+    defer {
+        for (filters) |*entry| entry.deinit(a);
+        a.free(filters);
+    }
+    try std.testing.expectEqual(@as(usize, 2), filters.len);
+    for (filters) |entry| try std.testing.expectEqualStrings(policy.items, entry.filter);
+    const combined = (try combinedRowFilterForTable(a, filters, "docs")).?;
+    defer combined.deinit(a);
+    try std.testing.expect(combined.composed);
+}
+
+test "usermgr replication privilege is independent of ordinary access and narrows API key grants" {
+    try std.testing.expectEqual(PermissionType.replicate, try PermissionType.fromSlice("replicate"));
+    for ([_]PermissionType{ .read, .write, .curator }) |permission| {
+        try std.testing.expect(!permission.allows(.replicate));
+        try std.testing.expect(!PermissionType.replicate.allows(permission));
+        const left: Permission = .{ .resource_type = .table, .resource = @constCast("docs"), .type = permission };
+        const right: Permission = .{ .resource_type = .table, .resource = @constCast("docs"), .type = .replicate };
+        try std.testing.expect(permissionIntersection(left, right) == null);
+        try std.testing.expect(permissionIntersection(right, left) == null);
+    }
+    try std.testing.expect(PermissionType.admin.allows(.replicate));
+    try std.testing.expect(!PermissionType.replicate.allows(.admin));
+    const admin: Permission = .{ .resource_type = .table, .resource = @constCast("*"), .type = .admin };
+    const replica: Permission = .{ .resource_type = .table, .resource = @constCast("docs"), .type = .replicate };
+    try std.testing.expectEqual(PermissionType.replicate, permissionIntersection(admin, replica).?.permission_type);
+    try std.testing.expectEqualStrings("docs", permissionIntersection(admin, replica).?.resource);
+}
+test "usermgr replication keys obey live role revocation persistence and layered row policy" {
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var read = [_]Permission{try Permission.initOwned(a, .table, "docs", .read)};
+    defer read[0].deinit(a);
+    var user = try manager.createUser("replicator", "secret", &read);
+    defer user.deinit(a);
+    var replication = [_]Permission{try Permission.initOwned(a, .table, "docs", .replicate)};
+    defer replication[0].deinit(a);
+    try std.testing.expectError(error.PrivilegeEscalation, manager.createApiKey("replicator", "cannot_export", &replication, &.{}, null));
+    try manager.addPermissionToSubject("role:replication", replication[0]);
+    try manager.addRoleToUser("replicator", "role:replication");
+    try manager.setSubjectRowFilter("role:replication", "docs", "{\"term\":{\"tenant\":\"a\"}}");
+    var filters = [_]RowFilterEntry{try RowFilterEntry.initOwned(a, "docs", "{\"term\":{\"team\":\"b\"}}")};
+    defer filters[0].deinit(a);
+    var key = try manager.createApiKey("replicator", "export", &replication, &filters, null);
+    defer key.deinit(a);
+    const credential = try std.fmt.allocPrint(a, "api-key:{s}", .{key.key.key_id});
+    defer a.free(credential);
+    const checks = [_]UserManager.PermissionCheck{.{ .resource_type = .table, .resource = "docs", .permission_type = .replicate }};
+    try std.testing.expect(try manager.permissionsCurrentlyAllowed("replicator", credential, &checks));
+    try std.testing.expect(!try manager.permissionsCurrentlyAllowed("replicator", credential, &.{.{ .resource_type = .table, .resource = "docs", .permission_type = .read }}));
+    try std.testing.expect(!try manager.permissionsCurrentlyAllowed("replicator", credential, &.{.{ .resource_type = .table, .resource = "other", .permission_type = .replicate }}));
+    manager.deinit();
+    manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    var validated = try manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer validated.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), validated.permissions.len);
+    try std.testing.expectEqual(PermissionType.replicate, validated.permissions[0].type);
+    const filter = (try combinedRowFilterForTable(a, validated.row_filter, "docs")).?;
+    defer filter.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, filter.json, "tenant") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filter.json, "team") != null);
+    try manager.removeRoleFromUser("replicator", "role:replication");
+    try std.testing.expect(!try manager.permissionsCurrentlyAllowed("replicator", credential, &checks));
+    var revoked = try manager.validateApiKey(key.key.key_id, key.key_secret);
+    defer revoked.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), revoked.permissions.len);
+}
+
+test "memory auth updates preserve both old records when replacement allocation fails" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var store = MemoryStore.init(a);
+            defer store.deinit();
+            var user = User{ .username = @constCast("first"), .password_hash = @constCast("old"), .metadata_json = @constCast("old metadata") };
+            try MemoryStore.saveUser(&store, a, &user);
+            user.password_hash = @constCast("new");
+            user.metadata_json = @constCast("new metadata");
+            MemoryStore.saveUser(&store, a, &user) catch |err| {
+                try std.testing.expectEqualStrings("old", store.users.items[0].password_hash);
+                try std.testing.expectEqualStrings("old metadata", store.users.items[0].metadata_json);
+                return err;
+            };
+            var grant = try Permission.initOwned(a, .table, "docs", .write);
+            defer grant.deinit(a);
+            grant.deny_mutation = true;
+            var key = ApiKeyRecord{ .key = .{ .key_id = @constCast("id"), .username = user.username, .name = @constCast("old"), .permissions = (&grant)[0..1], .row_filter = &.{}, .created_at_ns = 0, .expires_at_ns = null }, .secret_hash = @constCast("old hash"), .secret_salt = @constCast("salt") };
+            try MemoryStore.saveApiKey(&store, a, &key);
+            key.key.name = @constCast("new");
+            key.secret_hash = @constCast("new hash");
+            MemoryStore.saveApiKey(&store, a, &key) catch |err| {
+                try std.testing.expectEqualStrings("old", store.api_keys.items[0].key.name);
+                try std.testing.expectEqualStrings("old hash", store.api_keys.items[0].secret_hash);
+                return err;
+            };
+            try std.testing.expect(store.api_keys.items[0].key.permissions[0].deny_mutation);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "memory auth key creation and reload keep one owner across allocation failures" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var store = MemoryStore.init(a);
+            defer store.deinit();
+            var policies = casbin.MemoryAdapter.init(std.testing.allocator);
+            defer policies.deinit();
+            const user: User = .{ .instance_id = @splat(1), .username = @constCast("reader"), .password_hash = @constCast("verifier") };
+            try store.iface().saveUser(a, &user);
+            {
+                var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(std.testing.allocator, policies.iface()));
+                defer manager.deinit();
+                var key = manager.createApiKey("reader", "limited", &.{}, &.{}, null) catch |err| {
+                    try std.testing.expectEqual(@as(usize, 0), store.api_keys.items.len);
+                    try std.testing.expectEqual(@as(u32, 0), manager.api_keys.count());
+                    return err;
+                };
+                defer key.deinit(a);
+                try std.testing.expect(manager.api_keys.contains(key.key.key_id));
+            }
+            var reopened = try UserManager.init(a, store.iface(), try initDefaultEnforcer(std.testing.allocator, policies.iface()));
+            defer reopened.deinit();
+            try std.testing.expect(reopened.api_keys.contains(store.api_keys.items[0].key.key_id));
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+}
+
+test "memory auth live credentials match persistence after interrupted publication" {
+    const Hook = struct {
+        fn stop(ptr: *anyopaque, event: AuthLifecycleEvent) !void {
+            const phase: *const AuthLifecyclePhase = @ptrCast(@alignCast(ptr));
+            if (phase.* == event.phase) return error.Interrupted;
+        }
+    };
+    const a = std.testing.allocator;
+    var store = MemoryStore.init(a);
+    defer store.deinit();
+    var policies = casbin.MemoryAdapter.init(a);
+    defer policies.deinit();
+    var manager = try UserManager.init(a, store.iface(), try initDefaultEnforcer(a, policies.iface()));
+    defer manager.deinit();
+    var user = try manager.createUser("reader", "initial", &.{});
+    defer user.deinit(a);
+    var phase: AuthLifecyclePhase = .password_persisted;
+    manager.setLifecycleHook(.{ .ptr = &phase, .reach_fn = Hook.stop });
+    for ([_]AuthLifecyclePhase{ .password_persisted, .password_published }) |cut| {
+        phase = cut;
+        try std.testing.expectError(error.Interrupted, manager.updatePassword("reader", "replacement"));
+        try std.testing.expectEqualStrings(store.users.items[0].password_hash, manager.users.get("reader").?);
+    }
+    for ([_]AuthLifecyclePhase{ .api_key_persisted, .api_key_published }) |cut| {
+        phase = cut;
+        try std.testing.expectError(error.Interrupted, manager.createApiKey("reader", "limited", &.{}, &.{}, null));
+        const stored = store.api_keys.items[store.api_keys.items.len - 1];
+        try std.testing.expectEqualSlices(u8, stored.secret_hash, manager.api_keys.get(stored.key.key_id).?.secret_hash);
+    }
 }

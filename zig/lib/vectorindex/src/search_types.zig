@@ -63,6 +63,8 @@ pub const FlatCentroidProbe = struct {
     /// Resolved using authenticated metadata before scan admission. The
     /// transaction's immutable generation lease owns these opaque pointers.
     native_scan_resolved: bool = false,
+    shared_hint: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    adjacent_span: @import("mapped_checksum_read.zig").AdjacentSpan = .{},
     native_scan_handle: ?NativeLeafScanHandle = null,
 };
 
@@ -89,11 +91,49 @@ pub const KeyPredicate = struct {
         for (keys, output) |key, *result| result.* = try self.allows(self.ptr, key);
     }
 };
+/// Reads owned source bytes from the generation pinned by the query.
+pub const SourceRead = struct {
+    ptr: *anyopaque,
+    get_owned: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]u8,
+    /// Each output belongs to alloc; implementation releases batch read pins.
+    get_many_sorted_owned: ?*const fn (*anyopaque, std.mem.Allocator, []const []const u8, []?[]u8) anyerror!void = null,
+
+    pub fn getManySortedOwned(self: SourceRead, alloc: std.mem.Allocator, keys: []const []const u8, values: []?[]u8) !void {
+        if (keys.len != values.len) return error.InvalidArgument;
+        @memset(values, null);
+        errdefer for (values) |*value| {
+            if (value.*) |bytes| alloc.free(bytes);
+            value.* = null;
+        };
+        if (self.get_many_sorted_owned) |read| return read(self.ptr, alloc, keys, values);
+        for (keys, values) |key, *value| value.* = self.get_owned(self.ptr, alloc, key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+    }
+};
+
+/// Releases query publication fences only after the scorer owns its inputs.
+pub const ExternalWork = struct {
+    read: ?SourceRead = null,
+    reembed_elapsed_ns: ?*u64 = null,
+    ptr: *anyopaque,
+    before_inference: *const fn (*anyopaque) anyerror!void,
+    after_inference: *const fn (*anyopaque) void,
+    validate: *const fn (*anyopaque) anyerror!void,
+    enter: *const fn (*anyopaque) anyerror!void,
+    leave: *const fn (*anyopaque) void,
+};
+
 pub const SearchRequest = struct {
+    external_work: ?ExternalWork = null,
     key_predicate: ?KeyPredicate = null,
     query: []const f32,
     k: usize,
     rerank_k: ?usize = null,
+    /// Complete estimated scores in the ranked prefix returned to the caller.
+    /// Candidate admission and the explicit never-rerank policy are unchanged.
+    exact_result_scores: bool = false,
     /// Normalized public search effort. The storage layer may still provide a
     /// tuned search_width, but HBC owns topology-sensitive semantics such as
     /// effort 1.0 exhausting the published search snapshot.
@@ -112,6 +152,8 @@ pub const SearchRequest = struct {
     /// Borrowed request-lifecycle signal. Search loops poll this at bounded
     /// intervals so a disconnected caller does not retain query capacity.
     cancellation: ?CancellationToken = null,
+    /// Absolute monotonic deadline for storage and provider work.
+    deadline_ns: ?u64 = null,
 };
 
 pub fn normalizedSearchEffort(req: SearchRequest) ?f32 {
@@ -145,12 +187,19 @@ pub fn checkCancelled(req: SearchRequest) !void {
     }
 }
 
+pub const NativeLeafMiss = enum { overlay, wal, delta, no_directory, no_row, ineligible, invalid };
+pub const NativeLeafMissCounts = std.EnumArray(NativeLeafMiss, u64);
+
 pub const SearchProfile = struct {
+    /// Deterministic float16 screening performed by complete-snapshot search.
+    exact_projection_vectors_scored: u64 = 0,
+    exact_vectors_pruned_by_bound: u64 = 0,
     total_ns: u64 = 0,
     setup_ns: u64 = 0,
     runtime_txn_ns: u64 = 0,
     admission_wait_ns: u64 = 0,
     scan_admission_wait_ns: u64 = 0,
+    scan_bandwidth_queue_ns: u64 = 0,
     rerank_admission_wait_ns: u64 = 0,
     admission_estimated_scan_bytes: u64 = 0,
     admission_selected_scan_bytes: u64 = 0,
@@ -181,6 +230,14 @@ pub const SearchProfile = struct {
     rerank_metadata_vectors_loaded: u64 = 0,
     rerank_artifact_key_ns: u64 = 0,
     rerank_artifact_read_ns: u64 = 0,
+    // Logical requests after cache probes. Native misses can also appear
+    // in the primary count. These are not physical device operations.
+    rerank_native_attempts: u64 = 0,
+    rerank_native_ns: u64 = 0,
+    rerank_primary_keys: u64 = 0,
+    rerank_primary_ns: u64 = 0,
+    rerank_primary_sequence_mismatch: u64 = 0,
+    rerank_primary_no_sequence: u64 = 0,
     rerank_artifact_decode_ns: u64 = 0,
     rerank_artifact_distance_ns: u64 = 0,
     rerank_lsm_cache_hits: u64 = 0,
@@ -291,7 +348,11 @@ pub const SearchProfile = struct {
     leaf_payload_stale: u64 = 0,
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
+    native_adjacent_leaf_hints: u64 = 0,
+    native_adjacent_leaf_hint_bytes: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
+    native_leaf_misses: NativeLeafMissCounts = .initFill(0),
+    fallback_leaf_score_ns: u64 = 0,
     subgroup_leaves_scored: u64 = 0,
     subgroup_vectors_skipped: u64 = 0,
     subgroup_compact_groups_scored: u64 = 0,
@@ -376,6 +437,20 @@ pub const HBCDebugNode = struct {
         alloc.free(self.members);
     }
 };
+
+/// Leaf work outside the metadata batch includes ID inspection and scoring.
+/// The route planner projects this rate over inspected candidates.
+pub fn leafWorkNsPerInspectedRow(profile: *const SearchProfile) u64 {
+    const inspected = @max(profile.filter_candidates, profile.approx_vectors_scored);
+    const elapsed = profile.leaf_score_ns -| profile.filter_metadata_batch_ns;
+    return if (inspected == 0 or elapsed == 0) 0 else @max(elapsed / inspected, 1);
+}
+
+test "sparse HBC scores do not inflate leaf work per inspected row" {
+    const sample = SearchProfile{ .leaf_score_ns = 1500, .filter_metadata_batch_ns = 500, .filter_candidates = 100, .approx_vectors_scored = 2 };
+    try std.testing.expectEqual(@as(u64, 10), leafWorkNsPerInspectedRow(&sample));
+    try std.testing.expectEqual(@as(u64, 10), leafWorkNsPerInspectedRow(&.{ .leaf_score_ns = 1000, .approx_vectors_scored = 100 }));
+}
 
 pub const RequestFilterState = struct {
     include: std.AutoHashMapUnmanaged(u64, void) = .empty,

@@ -598,6 +598,22 @@ unsafe extern "C" {
         out: *mut antfly_buffer,
         receipt_out: *mut antfly_buffer,
     ) -> antfly_error_code;
+    /// `antfly_db_batch_json` for the length-prefixed binary batch format.
+    /// `request_buf` must stay valid for the call; key/value bytes are not
+    /// copied out of it.
+    pub fn antfly_db_batch_wire(
+        db: *mut antfly_db,
+        request_buf: antfly_slice,
+        out: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    /// `antfly_db_batch_wire` with the same-call receipt, as
+    /// `antfly_db_batch_json_with_receipt`.
+    pub fn antfly_db_batch_wire_with_receipt(
+        db: *mut antfly_db,
+        request_buf: antfly_slice,
+        out: *mut antfly_buffer,
+        receipt_out: *mut antfly_buffer,
+    ) -> antfly_error_code;
     pub fn antfly_db_outcome_receipt_status(
         db: *mut antfly_db,
         receipt: antfly_slice,
@@ -668,6 +684,12 @@ unsafe extern "C" {
     ) -> antfly_error_code;
     pub fn antfly_db_pending_work_stats_json(
         db: *mut antfly_db,
+        out: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_artifact_origin_counts_json(
+        db: *mut antfly_db,
+        from_key: antfly_slice,
+        limit: u32,
         out: *mut antfly_buffer,
     ) -> antfly_error_code;
     pub fn antfly_db_replay_generated_enrichments_json(
@@ -980,6 +1002,18 @@ unsafe extern "C" {
         artifact_id_b64: antfly_slice,
         out: *mut antfly_buffer,
     ) -> antfly_error_code;
+    pub fn antfly_db_artifact_dependencies_json(
+        db: *mut antfly_db,
+        doc_key: antfly_slice,
+        artifact_name: antfly_slice,
+        out: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_dependency_impact_json(
+        db: *mut antfly_db,
+        request_json: antfly_slice,
+        out: *mut antfly_buffer,
+    ) -> antfly_error_code;
+    pub fn antfly_db_refresh_context_dependencies(db: *mut antfly_db) -> antfly_error_code;
     pub fn antfly_decode_artifact_id_json(
         artifact_id_b64: antfly_slice,
         out: *mut antfly_buffer,

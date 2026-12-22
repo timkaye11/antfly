@@ -1,8 +1,108 @@
 # CUDA Tuning Profile
 
-Gemma 4 QAT CUDA measurements must use the shared profile in
-`scripts/gemma4/gemma4_qat_cuda_tuning.sh`. The CLI benchmark and server wrapper both
-source it so production route settings stay aligned.
+The shared Gemma 4 QAT CLI/E2B release lane uses the profile in
+`scripts/gemma4/gemma4_qat_cuda_tuning.sh`. Its CLI benchmark and server wrapper
+both source it so production route settings stay aligned. The separately
+qualified E4B native HTTP profile below uses its own explicit settings; do not
+combine the two profiles.
+
+## Gemma 4 E4B QAT native HTTP on L4
+
+The [2026-11-15 L4 report](scripts/gemma4/qualification/e4b-qat-l4-http-20261115.md)
+records three alternating fresh lifecycles, 105 requests per engine, identical
+Q4_0 GGUF artifacts, matched prompt counts and fixed output lengths. With the
+opt-in [E4B L4 profile](scripts/gemma4/gemma4_e4b_qat_l4.env), F16 K/V and a
+4096 MiB scratch admission ceiling, median HTTP latency is 1.004–1.037× faster
+than llama.cpp b12387 across the five text/image/audio workloads. The long-text
+result is near parity. TTFT remains higher on all five workloads, so these
+fixed-output results do not establish a latency win for short early-EOS replies.
+
+Maximum simultaneous process-tree PSS plus NVML usage is 8.540 GB versus
+8.586 GB; maximum VRAM is higher, 7.508 GB versus 4.593 GB. The combined
+footprint excludes unmapped reclaimable OS file-cache pages. The reference uses
+`--image-min-tokens 256 --image-max-tokens 280` to match prepared image grids.
+Repository media substitutes and reconstructed text fixtures make this a local
+comparison, rather than an exact reproduction of the release-page corpus.
+
+The report and accompanying JSON retain settings, hashes, raw timings,
+lifecycle medians, numerical checks and known quality failures. Source the
+profile before starting a dedicated E4B process; the report includes the
+paired runner and strict validation commands. This evidence is scoped to the
+E4B/L4 HTTP configuration and does not replace the E2B or GB10 promotion gates.
+
+## Optional E4B PLE host placement
+
+`ANTFLY_INFERENCE_CUDA_GEMMA4_PLE_HOST=1` keeps the dense E4B Q6_K
+per-layer token-embedding table in mapped, pinned host memory. Existing CUDA
+prefill and device-token decode gathers read the original quantized bytes;
+no CPU token readback or new quantization is introduced. Other weights and
+Metal placement retain their existing policy. The default is off pending
+latency qualification on a discrete GPU.
+
+For the qualified E4B artifact the table occupies 2,312,110,080 bytes. Host
+placement removes that device allocation and retains the same number of
+pinned host bytes. This shifts memory between domains; it does not establish
+a reduction in total physical memory. Construction admission covers the
+source mapping and pinned copy simultaneously in one atomic reservation, then
+splits out an independently owned host lease without acquiring capacity again.
+External process budgets see the full peak once and retain one receipt through
+both owners. That host lease owns the table through its physical free, including
+failed construction or unload.
+Failed waits/frees retain the allocation, accounting domain, driver library and
+exact primary-context reference in a process retirement queue. Host-pressure
+admission reclaims that queue before evicting useful models, under protected
+native cleanup or the embedded host's explicit in-process policy. CUDA
+initialization and mapped-host allocation also retry it. Driver waits and budget
+callbacks run outside the queue metadata lock; an empty queue has an atomic
+fast path. Device construction admission
+excludes the offloaded table using the same model geometry and residency policy
+as upload. A host budget that fits the device-only profile may
+need additional capacity. Missing mapped-host driver support or allocation
+failure rejects the explicit placement rather than bypassing admission.
+
+Use `ANTFLY_INFERENCE_CUDA_GEMMA4_MEMORY_STATS=1` to log device allocation
+live/peak bytes, resident device weights, host PLE bytes, projector cache,
+idle temporaries, pinned temporaries and deferred frees at request boundaries.
+These managed allocation counters exclude CUDA/vendor-internal allocations;
+retain NVML process measurements as well on discrete GPUs.
+
+`test-gemma4-ple-host` checks host-buffer retirement, GGUF/admission accounting,
+bitwise prefill/device-token gathers and captured fused PLE decode. The
+same-binary comparison runner `scripts/gemma4/benchmark_cuda_ple_host.py`
+alternates fresh device/host lifecycles on the portable HTTP fixtures and
+requires identical output text, reasoning and complete usage dictionaries. It
+validates the expected encoded host-table bytes consistently after loading and
+requires zero host-table bytes throughout the device arm. All-device NVML
+compute-process sampling runs throughout each arm at 0.2-second intervals;
+monitoring errors fail validation. Sampling cannot exclude shorter activity.
+It refuses observed GPU cotenants unless explicitly requested as a diagnostic;
+`--allow-cotenant` always prevents an uncontended claim. GB10 has unified
+memory, so its allocation counters and timings cannot qualify L4 VRAM or PCIe
+latency; do not add its PSS and NVML figures into a combined footprint claim.
+
+The [GB10 validation report](scripts/gemma4/qualification/e4b-ple-host-gb10-20261115.md)
+records 60 exact-match HTTP responses and a 2,312,110,080-byte reduction in
+managed CUDA peak allocations. Its latency measurements were contended and
+do not qualify L4 performance; host placement remains opt-in.
+
+## EmbeddingGemma 2 automatic L4 profile
+
+On NVIDIA L4, singleton shared-encoder requests up to 8192 tokens automatically
+use the qualified packed-projection,
+extended-attention, graph-replay and fused-backbone profile. Global packed-GEMM
+attention additionally requires 512–8192 encoder tokens. Other hardware,
+unsupported shapes, unavailable bundled kernels/libraries, and denied scratch
+admission retain existing fallbacks. Projection autotuning and experimental
+audio-tower/batching routes remain off unless explicitly enabled. Vision-tower
+profile flags also remain explicit. Automatic graph replay stays off for short
+tails that would suppress 64-row tiled padding; this avoids a measured image-only
+latency regression. Image/audio requests can use the automatic shared encoder.
+
+Set `ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUTOMATIC=0` to restore the prior
+default selection; explicit route settings still apply. Individual promoted
+flags set to `0` disable their automatic route. The automatic recipe has a
+separate CUDA embedding identity, so existing pinned embeddings need a
+compatible recipe or regeneration. See [scope, overrides and validation](scripts/embeddinggemma2/profiling/AUTOMATIC_DEFAULTS.md).
 
 ## EmbeddingGemma 2 CUDA image residency
 
@@ -93,17 +193,22 @@ architecture, kernel-schedule, and optional-fusion changes cannot silently
 reuse stale graph pointers. `ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN=0`
 disables this behavior. `ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD` and
 `ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP` remain diagnostic-only fixed-schedule
-overrides. Request reset retains the learned shape as a seed but requires each
-new request to prove it once before pinning addresses.
+overrides. They give a count and phase. CUDA measures operand sizes before
+binding the same workspace used by automatic replay. Request reset clears all
+view leases and can retain the backing allocation within the cache budget.
 Graph replay reconstructs the captured allocation interval from that learned
 shape and validates the complete iteration, including uncaptured prefix and
 tail work. A phase/count mismatch invalidates the graph before launch.
 
-Before installing learned slots, CUDA sums the byte length of every distinct
-pinned allocation ordinal. That sum is the current one-buffer-per-allocation
-arena's simultaneous physical high-water request and must fit the request's
-scratch, backend, and combined memory limits. With no request budget, the
-ceiling defaults to 512 MiB. `ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB` may
+CUDA packs the replay operands into one allocation with 256-byte aligned
+starts. Automatic plans can share a region when the eager iteration reused
+the same address for equal-size operands and returned it to the idle pool
+at the iteration boundary. Values that survive the boundary have independent
+regions. An outstanding lease prevents
+dispatch or replay from claiming that region again. Admission uses the
+physical footprint including padding and honors the request's scratch, backend
+and combined memory limits. Without a request budget the ceiling is 512 MiB.
+`ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB` may
 narrow this ceiling but cannot widen request-level policy. An oversized or
 overflowed plan is disabled before any new pinned allocation: automatic graph
 mode remains eager, while required graph mode fails through its normal
@@ -121,6 +226,14 @@ exclusive in the shared tuning wrapper; setting both is rejected instead of
 silently selecting one policy. Neither is a production default. Candidate
 runs must pass backend/combined admission, exact prompt-ID and semantic gates,
 and separate prefill/decode measurements before promotion.
+
+For selective hybrid residency, set
+`ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL=tc-shapes`.
+This limits optional Q4 mirrors to matrices whose input width is divisible
+by 256 and whose output width is divisible by 16. To retain Q8_1 activation
+arithmetic on the remaining matrices, leave on-demand BF16 vendor expansion
+(`ANTFLY_INFERENCE_CUDA_Q4_0_CUBLAS_PREFILL`) disabled. On Gemma 4 A4B
+this keeps the 2,112-wide shared down projection on its quantized path.
 
 Six typed GQA prefill candidates are accepted for explicit experiments:
 `tiled-f16-exact`, `required-tiled-f16-exact`, `tiled-f16-warp`, and
@@ -160,7 +273,8 @@ also the repeatable retrieval path: timed selection is owned by each model
 session and can otherwise choose numerically different algorithms for models
 with identical shapes.
 
-EmbeddingGemma 2 global text attention uses the resident SM89 BF16 flash
+Outside the automatic/explicit global-GEMM profile, EmbeddingGemma 2 global
+text attention uses the resident SM89 BF16 flash
 kernel for its exact 512-token, four-query-head, one-KV-head, 512-dimension
 geometry. This route is independent of the optional cuDNN
 policy. Other global shapes use the generic attention kernel. Sliding text
@@ -325,7 +439,7 @@ step compiles both generated candidates with the pinned CUDA 13.2 toolkit,
 checks fixed, reversed, and deterministic-permuted page tables, covers F32/F16
 values with Polar4/F16 keys, poisons unused physical rows and score storage
 with quiet NaNs, and fails on any bit mismatch against
-`termite_gqa_attention_decode_turboquant_fast_f32`:
+`antfly_gqa_attention_decode_turboquant_fast_f32`:
 
 ```sh
 cd zig/pkg/inference
@@ -346,7 +460,7 @@ baseline on the axes tested. Rerun the full differential and end-to-end gates
 before changing the SM89 crossover or widening the automatic architecture set.
 
 For paged-KV prefill, use the prefill differential. It launches the embedded
-production prefill kernel (`termite_gqa_attention_prefill_turboquant_fast_f32`)
+production prefill kernel (`antfly_gqa_attention_prefill_turboquant_fast_f32`)
 alongside both embedded F16-page candidates (exact and warp) with identical
 buffers and launch arguments. The default matrix is a bounded, deterministic
 pairwise sweep covering every supported axis — chunked query lengths across
@@ -1118,17 +1232,17 @@ locked values above.
 The benchmark locks two distinct environment views: Antfly's
 effective environment after its explicit defaults and overrides, and the
 material environment inherited unchanged by llama.cpp. Material variables
-include the `ANTFLY_*`, `TERMITE_*`, `CUDA_*`, `NVIDIA_*`, `GGML_*`, and
+include the `ANTFLY_*`, `CUDA_*`, `NVIDIA_*`, `GGML_*`, and
 `LLAMA_*` namespaces, the CUDA library namespaces, and common runtime/library
 threading controls. This covers controls such as
 `ANTFLY_CUDA_DISABLE_FAST_GQA_DECODE`, `ANTFLY_CUDA_QMATMUL_VARIANT`,
-`TERMITE_CUDA_CUBLASLT_WORKSPACE_MB`, and `CUDA_VISIBLE_DEVICES`.
+`ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB`, and `CUDA_VISIBLE_DEVICES`.
 
 Both environment views, each Antfly value's source, the server chunk ceiling,
 and canonical hashes are written to provenance and the comparator lock.
 Credential-like values are represented by their SHA-256 digest in evidence;
 their exact value still contributes to the lock hash. Override an Antfly value
-explicitly with a canonical `ANTFLY_*` or `TERMITE_*` environment variable, or
+explicitly with a canonical `ANTFLY_*` environment variable, or
 a repeatable `--antfly-env NAME=VALUE`; either changes the lock hash. Strict
 headline enforcement forbids opaque prefixes for both Antfly and llama.cpp,
 forbids synchronization-heavy per-operation CUDA profiling, and non-headline
@@ -1347,11 +1461,21 @@ bounded. A preparation-wave memory decline falls back through the existing
 singleton route instead of imposing a different duration limit.
 
 
-Packed-projection and graph-replay identities are versioned for grouped PLE and
-cohort graphs. Packed PLE columns feed strided fused scale/RMS directly without
-a per-layer slice allocation or copy kernel. Grouped PLE changes GEMM output geometry and requires pretrained
-vector/ranking qualification; `--require-route packed_ple` requires observed
-execution. The extended-attention identity also versions 64-row tail padding on
+The CUDA encoder keeps the complete PLE projection width before BF16 scaling
+and source RMS normalization. One admitted full bank serves every layer,
+independently of optional packed QKV/MLP projections. At 8192 rows the bank is
+192 MiB; the mandatory Session floor and retained-cache planner account it
+without subtracting earlier activation or workspace floors. The previous
+grouped scale/RMS kernel and its `packed_ple` execution counter are retired.
+The Python route parser still accepts that counter in historical reports;
+current images cannot satisfy `--require-route packed_ple`.
+
+Graph reuse compares the actual source RMS launch geometry in addition to the
+attention program. Structural compatibility alone does not qualify vendor
+GEMM arithmetic across padded and logical row counts; production vector/ranking
+checks remain required for each padded opt-in scope.
+
+The extended-attention identity also versions 64-row tail padding on
 all architectures carrying a bundled BF16 WMMA image. Defaults retain the existing
 qualified architecture restrictions. The CUDA attention differential test covers
 1/2/4-item batches, dense/prefix/holey masks, partial tiles and contexts through

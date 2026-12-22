@@ -23,19 +23,21 @@ test {
     _ = @import("api/tables.zig");
     _ = @import("api/fk_generation_publication_coordinator.zig");
     _ = @import("api/fk_initial_create_coordinator.zig");
-    _ = @import("api/sql_truncate.zig");
+    _ = @import("api/sql/catalog/truncate.zig");
     _ = @import("api/relational_row_merge.zig");
-    _ = @import("api/relational_index_mutation.zig");
-    _ = @import("api/relational_index_maintenance.zig");
+    _ = @import("api/relational_index/mutation.zig");
+    _ = @import("api/relational_index/maintenance.zig");
     _ = @import("antfly_local_sources").api_internal_batch;
     _ = @import("api/distributed_txn.zig");
     _ = @import("api/http_route_helpers.zig");
+    _ = @import("api/seed_planning.zig");
+    _ = @import("api/enrichment_counts.zig");
     _ = @import("antfly_local_sources").api_local_query_contract;
     _ = @import("antfly_local_sources").schema_relational_declarations;
     _ = @import("antfly_local_sources").schema_relational_expression;
     _ = @import("api/table_reads.zig");
     _ = @import("api/relational_constraint_status.zig");
-    _ = @import("api/relational_index_status.zig");
+    _ = @import("api/relational_index/status.zig");
     _ = @import("storage/hot_standby/mutation_inventory.zig");
     _ = @import("serverless/catalog/storage_capabilities.zig");
 }

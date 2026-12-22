@@ -95,6 +95,8 @@ pub fn executeStorageKernelGraphExpand(
 ) !local_graph.GraphExpandResponse {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelGraphExpand", .{ alloc, db, table_name, req });
     if (req.topology_epoch != 0) return error.InvalidArgument;
+    var raw_graph = try db.beginRawGraphReadLease();
+    defer raw_graph.release();
     const expansions = try alloc.alloc(local_graph.GraphExpansion, req.frontier.len);
     var initialized: usize = 0;
     errdefer {
@@ -131,6 +133,7 @@ pub fn executeStorageKernelGraphExpand(
         };
         initialized += 1;
     }
+    try raw_graph.check();
     return .{ .expansions = expansions };
 }
 
@@ -141,6 +144,8 @@ pub fn executeStorageKernelGraphHydrate(
 ) !local_graph.GraphHydrateResponse {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelGraphHydrate", .{ alloc, db, req });
     if (req.topology_epoch != 0) return error.InvalidArgument;
+    var raw_graph = try db.beginRawGraphReadLease();
+    defer raw_graph.release();
     try validateGraphHydrateResolvedDocFilterForDb(req, db);
     try validateGraphHydrateIncomingIndexIdentity(req, db);
     const search_req = graphHydrateSearchRequest(req);
@@ -207,6 +212,7 @@ pub fn executeStorageKernelGraphHydrate(
         metric_status = try graph_exec_mod.cloneGraphMetricStatusesFromGraph(alloc, graph_statuses);
     }
     try checkQueryDeadline(search_req);
+    try raw_graph.check();
     return .{
         .hits = hits,
         .has_incoming = has_incoming,
@@ -226,6 +232,8 @@ pub fn executeStorageKernelGraphEdges(
 ) !local_graph.GraphEdgesResponse {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelGraphEdges", .{ alloc, db, req });
     if (req.topology_epoch != 0) return error.InvalidArgument;
+    var raw_graph = try db.beginRawGraphReadLease();
+    defer raw_graph.release();
     const control_req = db_mod.types.SearchRequest{
         .identity_read_generation = req.identity_read_generation,
         .execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms),
@@ -233,12 +241,11 @@ pub fn executeStorageKernelGraphEdges(
     };
     try checkQueryDeadline(control_req);
     try local_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-    const result = try db.graphEdgesForInternalReadBoundedAt(alloc, req.index_name, req.key, req.edge_types, req.direction, req.identity_read_generation, req.ttl_now_ns, req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
-    errdefer {
-        graph_mod.GraphIndex.freeEdges(alloc, result.edges);
-    }
+    var result = try db.graphEdgesForInternalRead(alloc, req);
+    errdefer result.deinit(alloc);
     try checkQueryDeadline(control_req);
-    return .{ .edges = result.edges, .scanned_rows = @intCast(result.scanned_rows) };
+    try raw_graph.check();
+    return result;
 }
 
 pub fn validateGraphHydrateIncomingIndexIdentity(
@@ -314,7 +321,7 @@ pub fn collectTextStatsFromDbForRequest(
                     .resolved_doc_filter = if (parsed.resolved_doc_filter) |filter| filter.resolved_doc_filter else null,
                 };
             }
-            break :blk try db.collectExplicitTextStats(alloc, explicit);
+            break :blk try db.collectExplicitTextStatsWithPrivacyPolicy(alloc, explicit, parsed.privacy_policy_version);
         },
         .background_fields => return error.InvalidQueryRequest,
     };
@@ -345,7 +352,7 @@ pub fn collectBackgroundTextStatsFromDbForRequest(
                     .resolved_doc_filter = if (parsed.resolved_doc_filter) |filter| filter.resolved_doc_filter else null,
                 };
             }
-            break :blk try db.collectExplicitBackgroundTextStats(alloc, explicit);
+            break :blk try db.collectExplicitBackgroundTextStatsWithPrivacyPolicy(alloc, explicit, parsed.privacy_policy_version);
         },
         else => return error.InvalidQueryRequest,
     };

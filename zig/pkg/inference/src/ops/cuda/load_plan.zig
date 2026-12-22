@@ -16,6 +16,13 @@
 const std = @import("std");
 const platform = @import("antfly_platform");
 
+const run_memory = @import("../../runtime/tier/memory.zig");
+
+pub const PlaneHostAdmission = struct {
+    controller: ?*run_memory.AdmissionController,
+    limits: run_memory.Limits,
+};
+
 pub const ResidencyPolicy = struct {
     tensor_core_packed_weights: bool = true,
     dequantize_all_weights: bool = false,
@@ -25,7 +32,7 @@ pub const ResidencyPolicy = struct {
 
 pub fn dequantizeAllWeights() bool {
     return platform.env.getenvBoolDefault(
-        "TERMITE_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
+        "ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
         false,
     );
 }
@@ -37,8 +44,14 @@ pub fn dequantizeQ4_0ToBf16() bool {
     );
 }
 
+/// Limit mirrors to shapes supported by the packed BF16 tensor-core path.
+pub fn tensorCoreShapeMirrorsOnly() bool {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL") orelse return false;
+    return std.mem.eql(u8, value, "tc-shapes");
+}
+
 pub fn retainQ4_0Bf16Mirror() bool {
-    return platform.env.getenvBoolDefault(
+    return tensorCoreShapeMirrorsOnly() or platform.env.getenvBoolDefault(
         "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL",
         false,
     );
@@ -61,7 +74,10 @@ pub fn residencyPolicyFromEnv() ResidencyPolicy {
         .tensor_core_packed_weights = tensorCorePackedWeightsRequested(),
         .dequantize_all_weights = dequantizeAllWeights(),
         .dequantize_q4_0_to_bf16 = dequantizeQ4_0ToBf16(),
-        .retain_q4_0_bf16_mirror = retainQ4_0Bf16Mirror(),
+        // Reserve the existing conservative upper bound before model
+        // geometry is available. Actual donor allocation is selective.
+        .retain_q4_0_bf16_mirror = retainQ4_0Bf16Mirror() or
+            @import("../../execution/gemma4_native_plan.zig").explicitSelection() == .bf16_donors,
     };
 }
 

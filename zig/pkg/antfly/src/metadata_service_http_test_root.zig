@@ -25,6 +25,7 @@ const http_routes = @import("metadata/http_routes.zig");
 const http_server = @import("metadata/http_server.zig");
 
 test {
+    _ = @import("metadata/schema_reader_wire.zig");
     _ = service;
     _ = @import("system_catalog/server_call.zig");
     _ = @import("metadata/relation_reconciliation_worker.zig");
@@ -49,3 +50,23 @@ test "system catalog bounded transfer and outbox discovery" {
 
 /// Server fixtures retain this compilation root's source and type identity.
 pub const local_test_sources = if (@import("builtin").is_test) @import("local_test_sources.zig") else struct {};
+
+// Focused readiness filters must import the service even when the broad
+// unnamed import test is filtered out.
+test "selected owner readiness transition index discovery" {
+    _ = service;
+}
+
+test "catalog projection cancellation and publication discovery" {
+    _ = @import("metadata/catalog_projection_reader.zig");
+}
+
+test "metadata changefeed state transport discovery" {
+    _ = http_client;
+    _ = http_server;
+}
+
+test "index alias metadata HTTP discovery" {
+    _ = http_server;
+    _ = http_client;
+}

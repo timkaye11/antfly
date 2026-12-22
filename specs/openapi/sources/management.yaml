@@ -113,7 +113,23 @@
               }
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "view",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "full",
+                "declaration"
+              ],
+              "default": "full"
+            },
+            "description": "declaration requests configuration, revision and reconciliation state without native readiness observations. Older runtimes may return full observations."
+          }
+        ]
       },
       "put": {
         "operationId": "putSource",
@@ -148,7 +164,33 @@
               }
             }
           }
-        }
+        },
+        "description": "Replaces the source declaration. Runtimes that advertise revision_preconditions honor two standard HTTP preconditions, evaluated atomically with the write: If-Match (update only when the current declaration revision matches; never creates) and If-None-Match: * (create only when no source with this ID exists). A failed precondition returns 412.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": false,
+            "description": "Quoted declaration revision from a prior GET (strong tag only).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 160
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "description": "Use * to create the source only if it does not already exist.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "*"
+              ]
+            }
+          }
+        ]
       },
       "delete": {
         "operationId": "removeSource",
@@ -475,6 +517,195 @@
           }
         }
       }
+    },
+    "/sources/{source_id}/knowledge-query": {
+      "post": {
+        "operationId": "QuerySourceKnowledge",
+        "parameters": [
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/KnowledgeRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Bounded native graph response with source_knowledge consistency/provenance. Current runtime authorization remains required.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid binding/query"
+          },
+          "403": {
+            "description": "Unsupported or unauthorized deployment boundary"
+          }
+        }
+      }
+    },
+    "/search/catalog": {
+      "get": {
+        "operationId": "rankedCatalog",
+        "responses": {
+          "200": {
+            "description": "Authorized ranked search",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RankedCatalog"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 20
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/search": {
+      "post": {
+        "operationId": "rankedSearch",
+        "responses": {
+          "200": {
+            "description": "Authorized ranked search",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RankedResponse"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RankedRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/inference": {
+      "get": {
+        "operationId": "getSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "postSourceInference",
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InferenceSettings"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InferenceChange"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -532,6 +763,24 @@
             "type": "boolean"
           },
           "processing_jobs": {
+            "type": "boolean"
+          },
+          "knowledge_versions": {
+            "type": "array",
+            "items": {
+              "type": "integer"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "knowledge_audience": {
+            "type": "string",
+            "description": "Runtime deployment boundary, absent when knowledge is disabled."
+          },
+          "revision_preconditions": {
+            "type": "boolean",
+            "description": "PUT /sources/{source_id} honors If-Match declaration revisions and If-None-Match: * create-only writes."
+          },
+          "federated_search": {
             "type": "boolean"
           }
         }
@@ -637,6 +886,27 @@
             "$ref": "#/components/schemas/ProcessingDeclaration",
             "description": "Native processing desired state. Hosted reads expose this only to table administrators. On update, omission or null preserves existing processing; an explicit empty indexes list clears the declaration and requires table administration. Native indexes are retired separately through native administration.",
             "x-go-type-skip-optional-pointer": false
+          },
+          "knowledge": {
+            "$ref": "#/components/schemas/KnowledgeDeclaration",
+            "x-go-type-skip-optional-pointer": false,
+            "description": "Versioned references to native resolvers/graphs. Omission or null preserves existing knowledge on update. An explicit versioned declaration with empty entities/graphs clears discovery without retiring shared native resources."
+          },
+          "knowledge_status": {
+            "$ref": "#/components/schemas/KnowledgeStatus",
+            "readOnly": true,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "revision": {
+            "type": "string",
+            "readOnly": true,
+            "x-go-type-skip-optional-pointer": true,
+            "description": "Opaque declaration revision returned by GET and PUT. Covers declared fields only; run state and search status do not change it. Ignored when submitted."
+          },
+          "reconciliation_status": {
+            "$ref": "#/components/schemas/ReconciliationStatus",
+            "readOnly": true,
+            "x-go-type-skip-optional-pointer": false
           }
         },
         "additionalProperties": false
@@ -682,6 +952,11 @@
             "type": "boolean"
           },
           "created_at": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "retry_at": {
+            "description": "Earliest scheduled retry, as Unix seconds.",
             "type": "integer",
             "format": "int64"
           },
@@ -877,11 +1152,6 @@
             "x-go-type-skip-optional-pointer": false
           }
         }
-      },
-      "TextStream": {
-        "$ref": "#/components/schemas/SearchStream",
-        "deprecated": true,
-        "description": "Compatibility alias; new declarations use SearchStream."
       },
       "RetrievalBindings": {
         "type": "object",
@@ -1222,6 +1492,17 @@
               "$ref": "#/components/schemas/NativeIndexDeclaration"
             },
             "x-go-type-skip-optional-pointer": true
+          },
+          "substring_fields": {
+            "type": "array",
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Table field paths requiring a substring representation for exact grep candidate selection. Affects physical search indexes independently of producer identity.",
+            "x-go-type-skip-optional-pointer": true
           }
         }
       },
@@ -1268,6 +1549,11 @@
               "inner_product",
               "l2_squared"
             ]
+          },
+          "substring_index": {
+            "type": "boolean",
+            "default": false,
+            "description": "Request indexed substring candidates on the emitted text field. Adds index storage and build work."
           }
         }
       },
@@ -1287,6 +1573,10 @@
           },
           "artifact": {
             "$ref": "#/components/schemas/ArtifactBinding"
+          },
+          "schema_plan": {
+            "$ref": "#/components/schemas/SubstringSchemaPlan",
+            "x-go-type-skip-optional-pointer": false
           }
         }
       },
@@ -1321,6 +1611,618 @@
             "maximum": 256
           }
         }
+      },
+      "KnowledgeDeclaration": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "instance_one_audience"
+            ],
+            "description": "Requires an independently configured runtime deployment boundary; never grants authorization. Mixed-audience matching/promotion is unsupported."
+          },
+          "audience": {
+            "type": "string",
+            "description": "Opaque runtime-controlled audience identity; all participating inputs, entities, curation and graph outputs must share this audience."
+          },
+          "entities": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/EntityBinding"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "graphs": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/GraphBinding"
+            },
+            "x-go-type-skip-optional-pointer": true
+          }
+        },
+        "required": [
+          "version",
+          "mode",
+          "audience"
+        ]
+      },
+      "EntityBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "index": {
+            "type": "string",
+            "description": "Native graph index owning the resolver."
+          },
+          "resolver": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "namespace": {
+            "type": "string",
+            "description": "Stable key prefix ending in /. Candidate enumeration/order is never part of identity."
+          },
+          "source_artifact": {
+            "type": "string"
+          },
+          "resolution_artifact": {
+            "type": "string"
+          },
+          "schema_uri": {
+            "type": "string"
+          },
+          "location_field": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "index",
+          "resolver",
+          "table",
+          "namespace",
+          "source_artifact",
+          "resolution_artifact"
+        ]
+      },
+      "GraphBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "index": {
+            "type": "string"
+          },
+          "artifacts": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 64,
+            "items": {
+              "type": "string"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "entities": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "type": "string"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "temporal": {
+            "$ref": "#/components/schemas/GraphTemporalBinding"
+          },
+          "location_field": {
+            "type": "string"
+          },
+          "schema_uri": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "index",
+          "artifacts",
+          "temporal"
+        ]
+      },
+      "GraphTemporalBinding": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mapping": {
+            "type": "string",
+            "enum": [
+              "native_intervals_v1"
+            ]
+          },
+          "history": {
+            "type": "string",
+            "enum": [
+              "current_state"
+            ],
+            "description": "Filters retained current relationship metadata; no complete historical replay promise. Missing valid bounds are open; known_at requires created_at."
+          }
+        },
+        "required": [
+          "mapping",
+          "history"
+        ]
+      },
+      "KnowledgeStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "type": "integer"
+          },
+          "entities": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/RepresentationStatus"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "graphs": {
+            "type": "array",
+            "maxItems": 64,
+            "items": {
+              "$ref": "#/components/schemas/RepresentationStatus"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "observed_at": {
+            "type": "integer"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "audience": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "entities",
+          "graphs",
+          "observed_at",
+          "mode"
+        ]
+      },
+      "KnowledgeRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "graph": {
+            "type": "string"
+          },
+          "start": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "items": {
+              "type": "string"
+            },
+            "x-go-type-skip-optional-pointer": true
+          },
+          "depth": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 100
+          },
+          "valid_at": {
+            "type": "string"
+          },
+          "known_at": {
+            "type": "string"
+          },
+          "require_snapshot": {
+            "type": "boolean"
+          },
+          "entity": {
+            "type": "string",
+            "description": "Optional entity binding from the selected graph. Derives the native start table; arbitrary table qualifiers are not accepted."
+          }
+        },
+        "required": [
+          "graph",
+          "start"
+        ]
+      },
+      "ReconciliationStatus": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "failed",
+              "ready"
+            ]
+          }
+        }
+      },
+      "SubstringSchemaPlan": {
+        "type": "object",
+        "required": [
+          "changed_fields"
+        ],
+        "properties": {
+          "changed_fields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "full_text_rebuild_candidates": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "if_match": {
+            "type": "string"
+          },
+          "schema": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "RankedSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "provider",
+          "mode",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "mode": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "methods": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "filters": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "last_sync": {
+            "type": "integer"
+          }
+        }
+      },
+      "RankedCatalog": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "data"
+        ],
+        "properties": {
+          "revision": {
+            "type": "string"
+          },
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedSource"
+            }
+          },
+          "next_cursor": {
+            "type": "string"
+          }
+        }
+      },
+      "RankedRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sources",
+          "text",
+          "revision"
+        ],
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "text": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "allow_live": {
+            "type": "boolean"
+          },
+          "require_snapshot": {
+            "type": "boolean"
+          },
+          "method": {
+            "type": "string"
+          },
+          "filters": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "task": {
+            "type": "string",
+            "description": "Omit for ranked retrieval. ask filters evidence with decisions. answer also requests a cited generation."
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          }
+        }
+      },
+      "RankedHit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "item_id",
+          "title"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "item_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "uri": {
+            "type": "string"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "probability": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          }
+        }
+      },
+      "RankedOutcome": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "status",
+          "observed_at"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "observed_at": {
+            "type": "integer"
+          },
+          "method": {
+            "type": "string"
+          },
+          "consistency": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "retry_after": {
+            "type": "integer"
+          }
+        }
+      },
+      "RankedResponse": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "hits",
+          "outcomes",
+          "partial",
+          "truncated"
+        ],
+        "properties": {
+          "hits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedHit"
+            }
+          },
+          "outcomes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RankedOutcome"
+            }
+          },
+          "partial": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "answer_status": {
+            "type": "string"
+          }
+        }
+      },
+      "SourceModel": {
+        "type": "object",
+        "properties": {
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceSettings": {
+        "type": "object",
+        "properties": {
+          "generators": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "deciders": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SourceModel"
+            }
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          }
+        },
+        "required": [
+          "generators",
+          "deciders"
+        ],
+        "additionalProperties": false
+      },
+      "InferenceChange": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "api_key_ref": {
+            "type": "string"
+          },
+          "decider": {
+            "type": "string"
+          },
+          "generator": {
+            "type": "string"
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "minimum": 0,
+            "maximum": 1,
+            "x-go-type-skip-optional-pointer": false
+          },
+          "allow_live_inference": {
+            "type": "boolean",
+            "x-go-type-skip-optional-pointer": false
+          },
+          "value": {
+            "type": "string",
+            "writeOnly": true
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "additionalProperties": false
       }
     }
   }

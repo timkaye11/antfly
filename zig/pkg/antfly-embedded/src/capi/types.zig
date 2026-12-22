@@ -96,7 +96,11 @@ pub const OpenOptions = extern struct {
     // database's writer lock (ANTFLY_BUSY), like sqlite3_busy_timeout. 0
     // fails immediately.
     busy_timeout_ms: u64 = 0,
-    reserved: [6]u64 = @splat(0),
+    reserved: [4]u64 = @splat(0),
+    /// Operator-owned JSON connection map for remote inference. Copied on open.
+    inference_connections_json: Slice = .{},
+    /// Keep the legacy OpenOptions layout when pointers are narrower than u64.
+    inference_connections_padding: [16 - @sizeOf(Slice)]u8 = @splat(0),
     /// Base directory for models used by database enrichments.
     models_dir: Slice = .{},
 };
@@ -369,6 +373,10 @@ pub fn mapError(err: anyerror) ErrorCode {
 fn classifyError(err: anyerror) ErrorCode {
     if (err == error.GeneratedColumnRewriteRequired) return .intent_conflict;
     return switch (err) {
+        error.GraphCycle, error.InvalidDagDomain, error.InvalidDagMutation => .invalid_argument,
+        error.GraphConstraintNotReady, error.GraphConstraintCapacity, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => .busy,
+        error.GraphConstraintAttemptConflict => .intent_conflict,
+        error.CoordinatedConstraintPortableBackupUnsupported, error.CoordinatedConstraintRestoreRequired => .unsupported,
         error.IndexReplacementFailed => .replacement_failed,
         error.IndexReplacementPending => .replacement_pending,
         error.IndexReplacementConfigurationMismatch => .replacement_configuration_mismatch,
@@ -382,6 +390,8 @@ fn classifyError(err: anyerror) ErrorCode {
         error.MemoryRetryExhausted => .stalled,
         error.MemoryEntitySuppressed => .not_found,
         error.MemorySecretDetected, error.InvalidResourceReference, error.InvalidMemoryRequest, error.InvalidMemoryAssertion, error.InvalidMemoryConfig, error.InvalidMemoryId, error.InvalidMemorySpan, error.InvalidMemoryCursor, error.MemoryIdempotencyKeyRequired, error.MemoryForgotten, error.MemoryEvidenceRequired, error.MemoryInvalidSupersession, error.MemoryUngroundedOutput, error.MemoryEmbeddingMismatch, error.MemoryEntityRequired, error.MemoryOntologyMismatch, error.MemoryDependencyMissing, error.MemoryDependencyCycle, error.MemoryDependencyStale, error.MemoryInputTooLarge, error.MemoryWorkLimit => .invalid_argument,
+        error.UnsupportedCommitRequirement, error.CommitRequirementUnavailable => .unsupported,
+        error.CommitRequirementTooLarge, error.CommitRequirementFailed => .invalid_argument,
         error.StandaloneLiteCatalogRequiresApi, error.SqlFeatureNotSupported, error.UnsupportedOperation, error.UnsupportedResolverCatalogVersion, error.UnsupportedDatabaseReaderVersion => .unsupported,
         error.IntentConflict, error.DecisionConflict, error.SchemaInUse => .intent_conflict,
         error.TxnNotFound => .txn_not_found,
@@ -427,16 +437,29 @@ fn classifyError(err: anyerror) ErrorCode {
         error.EmptyEntityKey,
         error.InvalidArgument,
         error.SqlArraySubscriptError,
+        error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
+        error.SqlInvalidPowerArgument,
         error.RelationalExpressionBudgetExceeded,
         error.InvalidRelationalExpressionInput,
         error.InvalidRelationalGeneratedValue,
         error.InvalidBatchRequest,
+        error.InvalidArtifactSeed,
+        error.UnknownArtifactSeed,
+        error.ArtifactSeedNotAccepted,
+        error.ArtifactSeedDocumentNotFound,
+        error.ArtifactSeedSourceBindingRequired,
+        error.ArtifactSeedConflict,
+        error.ArtifactSeedMissing,
+        error.ArtifactSeedSourceMismatch,
         error.TransactionTooLarge,
         error.UnsupportedBatchRequestEncoding,
         error.ValueTooLong,
         error.InvalidQueryRequest,
+        error.SemanticIndexRequired,
+        error.AmbiguousSemanticIndex,
+        error.AmbiguousTextIndex,
         error.InvalidRelationshipFilter,
         error.InvalidSchemaUpdateRequest,
         error.UnsupportedQueryRequest,
@@ -526,6 +549,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.IndexArtifactCleanupPending,
         error.WouldBlock,
         error.WriterLocked,
+        error.QueuedDependencyRejected,
         error.FileBusy,
         error.TextMergeBackpressureTimeout,
         error.LiteRetirementBacklogExceeded,
@@ -539,6 +563,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.InvalidRowPolicyBundle,
         => .busy,
         error.FileLocksUnsupported,
+        error.HardLinkedDatabase,
         error.GenerationFileLocksUnsupported,
         error.RowPolicyAuthenticationRequired,
         error.RowPolicyAuthorityUnavailable,
@@ -583,6 +608,15 @@ fn classifyError(err: anyerror) ErrorCode {
     };
 }
 
+test "DAG violations retain their identity and distinguish retryable admission at the C boundary" {
+    try std.testing.expectEqual(ErrorCode.invalid_argument, mapError(error.GraphCycle));
+    try std.testing.expectEqualStrings("GraphCycle", std.mem.span(lastErrorDetail()));
+    for ([_]anyerror{ error.GraphConstraintCapacity, error.GraphConstraintNotReady, error.GraphConstraintRevisionChanged, error.GraphConstraintBusy }) |err| {
+        try std.testing.expectEqual(ErrorCode.busy, mapError(err));
+        try std.testing.expectEqualStrings(@errorName(err), std.mem.span(lastErrorDetail()));
+    }
+}
+
 test "run until idle no-progress error maps to a dedicated stalled ABI code, not internal" {
     // Regression guard for the dogfood ingest livelock follow-up: a bounded
     // stall must be distinguishable at the C ABI from an opaque server fault.
@@ -609,6 +643,7 @@ test "unauthenticated Lite access to an RLS table is a nonretryable capability e
 test "bounded Lite retirement admission is retryable while uncertain publication is not" {
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.LiteRetirementBacklogExceeded));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.FileBusy));
+    try std.testing.expectEqual(ErrorCode.busy, mapError(error.QueuedDependencyRejected));
     try std.testing.expectEqual(ErrorCode.stalled, mapError(error.CommitVisibilityNotSatisfied));
     try std.testing.expectEqual(ErrorCode.busy, mapError(error.TextMergeBackpressureTimeout));
     try std.testing.expectEqualStrings("TextMergeBackpressureTimeout", std.mem.span(lastErrorDetail()));

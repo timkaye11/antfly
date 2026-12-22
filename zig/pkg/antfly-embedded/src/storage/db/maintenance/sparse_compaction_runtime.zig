@@ -220,6 +220,19 @@ const PlatformSparseCompactionRuntime = struct {
     }
 
     pub fn runOnce(self: *SparseCompactionRuntime) !bool {
+        if (self.io == null or isShutdown(self)) return false;
+        // A queued writer closes this lock to new readers. Inspect the
+        // catalog and immutable segment roots as a reader first. No catalog
+        // pointer crosses the gap: task capture rechecks under exclusive.
+        if (!self.apply_mutex.tryLockShared()) return false;
+        const eligible = blk: {
+            defer self.apply_mutex.unlockShared();
+            for (self.index_manager.sparse_indexes.items) |*entry| {
+                if (try entry.index.hasBackgroundCompactionCandidate()) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!eligible) return false;
         var maybe_task: ?index_manager_mod.IndexManager.SparseCompactionTask = null;
         if (!try lockApplyExclusiveCancellable(self)) return false;
         maybe_task = self.index_manager.beginSparseCompactionTask() catch |err| {
@@ -312,8 +325,18 @@ const MandatoryApplyRetirement = struct {
     }
 };
 
+/// Backoff used when there is no sparse-vector index at all. Far longer
+/// than `idle_interval_ms` since a demand-triggered wake (notify()) already
+/// re-dispatches sooner; this is only a safety net for catalog changes
+/// that don't call notify().
+const no_sparse_index_interval_ms: u64 = 5_000;
+
 fn workerStep(runtime: *SparseCompactionRuntime) ?u64 {
     if (isShutdown(runtime)) return null;
+    // Edge-triggered: zero sparse indexes means beginSparseCompactionTask()
+    // could not possibly find anything, so skip the exclusive apply lock
+    // this tick would otherwise take.
+    if (runtime.index_manager.sparse_indexes.items.len == 0) return no_sparse_index_interval_ms;
     const ran = runtime.runOnce() catch |err| {
         if (err == error.Canceled) return null;
         std.log.warn("sparse compaction worker failed: {s}", .{@errorName(err)});
@@ -370,6 +393,44 @@ fn consumeTestStartFailure() bool {
         return true;
     }
     return false;
+}
+
+test "idle sparse compaction leaves shared admission open for dense readers" {
+    if (builtin.single_threaded or builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var manager: index_manager_mod.IndexManager = undefined;
+    manager.sparse_indexes = .empty;
+    var lock: apply_rw_lock_mod.ApplyRwLock = .{};
+    var runtime: SparseCompactionRuntime = .{
+        .alloc = std.testing.allocator,
+        .io = std.testing.io,
+        .index_manager = &manager,
+        .apply_mutex = &lock,
+        .config = .{ .enabled = true },
+    };
+    lock.lockShared();
+    var held = true;
+    defer if (held) lock.unlockShared();
+    const Worker = struct {
+        done: std.atomic.Value(bool) = .init(false),
+        result: anyerror!bool = undefined,
+        fn run(w: *@This(), rt: *SparseCompactionRuntime) void {
+            w.result = rt.runOnce();
+            w.done.store(true, .release);
+        }
+    };
+    var w: Worker = .{};
+    const t = try std.Thread.spawn(.{}, Worker.run, .{ &w, &runtime });
+    defer t.join();
+    defer {
+        lock.unlockShared();
+        held = false;
+    }
+    while (!w.done.load(.acquire) and lock.exclusive_waiters.load(.acquire) == 0) std.Thread.yield() catch {};
+    try std.testing.expect(lock.tryLockShared());
+    lock.unlockShared();
+    try std.testing.expect(w.done.load(.acquire));
+    try std.testing.expect(!try w.result);
+    try std.testing.expectEqual(@as(u64, 0), lock.exclusive_lock_calls.load(.acquire));
 }
 
 test "sparse compaction propagates backend cancellation before task start" {

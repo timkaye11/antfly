@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+const tensor_transfer = @import("../execution/tensor_transfer.zig");
 const std = @import("std");
 const ml = @import("ml");
 const build_options = @import("build_options");
@@ -23,7 +24,7 @@ const ops_mod = @import("../ops/ops.zig");
 const interpreter = @import("interpreter.zig");
 const partition_mod = @import("partition.zig");
 const metal_capabilities = @import("metal_capabilities.zig");
-const buffer_plan_mod = @import("buffer_plan.zig");
+const buffer_plan_mod = @import("../execution/buffer_plan.zig");
 const operator_plan_mod = @import("operator_plan.zig");
 const quant_kernel_compiler = @import("quant_kernel_compiler.zig");
 const device_mesh_mod = @import("device_mesh.zig");
@@ -324,21 +325,244 @@ const PreparedRuntimeRegion = union(RuntimeRegionKind) {
     ple_residual: PreparedPleResidualRegion,
 };
 
-fn hashNodeIds(node_ids: []const NodeId) u64 {
-    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(node_ids));
+fn regionPlanHash(graph: *const Graph, node_ids: []const NodeId, reachable: []const bool, last_use: []const u32) u64 {
+    var hash = std.hash.Wyhash.init(@intFromPtr(graph));
+    hash.update(std.mem.sliceAsBytes(node_ids));
+    hash.update(std.mem.sliceAsBytes(reachable));
+    hash.update(std.mem.sliceAsBytes(last_use));
+    hash.update(std.mem.sliceAsBytes(graph.outputs.items));
+    return hash.final();
 }
+
+/// Typed, stack-only forwarding of an actual invocation's preparation nonce.
+/// Every callback still uses the original backend pointer/table and policy.
+const PreparationBackend = struct {
+    backend: *const ComputeBackend,
+    nonce: u64,
+    fn decoderRuntimeEnsureLinearSlot(self: *const PreparationBackend, request: *const ops_mod.DecoderRuntimeEnsureLinearSlotRequest) !?usize {
+        var scoped = request.*;
+        scoped.preparation_scope = self.nonce;
+        return self.backend.decoderRuntimeEnsureLinearSlot(&scoped);
+    }
+    fn decoderRuntimeEnsureRmsNormSlot(self: *const PreparationBackend, request: *const ops_mod.DecoderRuntimeEnsureRmsNormSlotRequest) !?usize {
+        var scoped = request.*;
+        scoped.preparation_scope = self.nonce;
+        return self.backend.decoderRuntimeEnsureRmsNormSlot(&scoped);
+    }
+    fn sliceRows2D(self: *const PreparationBackend, allocator: std.mem.Allocator, tensor: CT, start: usize, rows: usize, cols: usize) !CT {
+        return self.backend.sliceRows2D(allocator, tensor, start, rows, cols);
+    }
+    fn primSlice(self: *const PreparationBackend, tensor: CT, starts: []const i64, limits: []const i64, strides: []const i64, shape: []const i64) !CT {
+        return self.backend.primSlice(tensor, starts, limits, strides, shape);
+    }
+    fn free(self: *const PreparationBackend, tensor: CT) void {
+        self.backend.free(tensor);
+    }
+};
+
+const PreparedSourceState = struct {
+    const max_sources = 6;
+    nodes: [max_sources]NodeId = undefined,
+    identities: [max_sources]metal_compute_mod.ParameterIdentity = undefined,
+    count: usize = 0,
+    backend: ?metal_compute_mod.PreparedBackendIdentity = null,
+    valid: bool = false,
+    reusable: bool = false,
+    bindings: [6]@import("../backends/prepared_binding.zig").Stamp = undefined,
+    binding_count: usize = 0,
+    checked_binding_generation: u64 = 0,
+    fn addBinding(self: *PreparedSourceState, cb: *const ComputeBackend, kind: @import("../backends/prepared_binding.zig").Kind, slot: usize) void {
+        for (self.bindings[0..self.binding_count]) |prior| if (prior.kind == kind and prior.slot == slot) return;
+        if (self.binding_count == self.bindings.len) {
+            self.valid = false;
+            return;
+        }
+        self.bindings[self.binding_count] = metal_compute_mod.MetalCompute.preparedBindingStamp(cb, kind, slot) orelse {
+            self.valid = false;
+            return;
+        };
+        self.binding_count += 1;
+    }
+    fn ffnBindings(self: *PreparedSourceState, cb: *const ComputeBackend, slots: PreparedGatedFfnResidualRegion) void {
+        self.addBinding(cb, .linear, slots.gate_slot);
+        self.addBinding(cb, .linear, slots.up_slot);
+        self.addBinding(cb, .linear, slots.down_slot);
+        if (slots.post_down_rms_norm_slot) |slot| self.addBinding(cb, .rms_norm, slot);
+    }
+    fn qkvBindings(self: *PreparedSourceState, cb: *const ComputeBackend, slots: PreparedQkvRegion) void {
+        self.addBinding(cb, .linear, slots.q_slot);
+        self.addBinding(cb, .linear, slots.k_slot);
+        self.addBinding(cb, .linear, slots.v_slot);
+    }
+    fn captureBindings(self: *PreparedSourceState, cb: *const ComputeBackend, prepared: PreparedRuntimeRegion) void {
+        self.binding_count = 0;
+        self.checked_binding_generation = 0;
+        switch (prepared) {
+            .raw_linear_dot, .raw_linear_bias, .q_linear => |slots| self.addBinding(cb, .linear, slots.linear_slot),
+            .raw_linear_pair, .raw_linear_bias_pair => |slots| {
+                self.addBinding(cb, .linear, slots.first_slot);
+                self.addBinding(cb, .linear, slots.second_slot);
+            },
+            .linear_qkv, .grouped_linear_qkv_slice, .packed_linear_qkv_slice => |slots| self.qkvBindings(cb, slots),
+            .rms_norm_grouped_linear_qkv_slice => |slots| {
+                self.addBinding(cb, .rms_norm, slots.norm_slot);
+                self.qkvBindings(cb, slots.qkv);
+            },
+            .attention_output_residual => |slots| {
+                self.addBinding(cb, .linear, slots.linear_slot);
+                if (slots.pre_linear_rms_norm_slot) |slot| self.addBinding(cb, .rms_norm, slot);
+                if (slots.post_linear_rms_norm_slot) |slot| self.addBinding(cb, .rms_norm, slot);
+            },
+            .gated_ffn_residual => |slots| self.ffnBindings(cb, slots),
+            .rms_norm_gated_ffn_residual => |slots| {
+                self.addBinding(cb, .rms_norm, slots.norm_slot);
+                self.ffnBindings(cb, slots.ffn);
+            },
+            .ple_residual => |slots| {
+                self.addBinding(cb, .linear, slots.gate_slot);
+                self.addBinding(cb, .linear, slots.projection_slot);
+                self.addBinding(cb, .rms_norm, slots.post_norm_slot);
+            },
+            .deberta_ffn_forward, .deberta_encoder_lora_layer => |slots| {
+                self.addBinding(cb, .linear, slots.first_slot);
+                self.addBinding(cb, .linear, slots.second_slot);
+            },
+            else => {},
+        }
+    }
+
+    fn add(self: *PreparedSourceState, node: NodeId) !void {
+        if (node == null_node) return error.InvalidPreparedParameterSource;
+        for (self.nodes[0..self.count]) |prior| if (prior == node) return;
+        if (self.count == max_sources) return error.TooManyPreparedParameterSources;
+        self.nodes[self.count] = node;
+        self.count += 1;
+    }
+    fn linear(self: *PreparedSourceState, graph: *const Graph, node: NodeId) !void {
+        const inputs = graph.node(node).getInputs();
+        if (inputs.len < 2) return error.InvalidPreparedParameterSource;
+        try self.add(inputs[1]);
+    }
+    fn ffn(self: *PreparedSourceState, graph: *const Graph, pattern: GatedFfnResidualPattern) !void {
+        const pair = graph.node(pattern.pair_id).getInputs();
+        if (pair.len < 3) return error.InvalidPreparedParameterSource;
+        try self.add(pair[1]);
+        try self.add(pair[2]);
+        try self.linear(graph, pattern.down_id);
+        if (pattern.post_down_norm_id) |node| try self.linear(graph, node);
+    }
+    fn sources(self: *PreparedSourceState, graph: *const Graph, region: RuntimeRegion) !void {
+        self.count = 0;
+        switch (region) {
+            .raw_linear_dot => |p| try self.add(p.weight_id),
+            .raw_linear_pair => |p| {
+                try self.add(p.first.weight_id);
+                try self.add(p.second.weight_id);
+            },
+            .raw_linear_bias => |p| {
+                try self.add(p.dot.weight_id);
+                try self.add(p.bias_id);
+            },
+            .raw_linear_bias_pair => |p| {
+                try self.add(p.first.dot.weight_id);
+                try self.add(p.first.bias_id);
+                try self.add(p.second.dot.weight_id);
+                try self.add(p.second.bias_id);
+            },
+            .q_linear => |p| try self.add(p.weight_id),
+            .linear_qkv => |p| {
+                try self.add(p.q_weight_id);
+                try self.add(p.k_weight_id);
+                try self.add(p.v_weight_id);
+            },
+            .grouped_linear_qkv_slice => |p| {
+                try self.add(p.q_weight_id);
+                try self.add(p.k_weight_id);
+                try self.add(p.v_weight_id);
+            },
+            .packed_linear_qkv_slice => |p| {
+                try self.add(p.weight_id);
+                try self.add(p.bias_id);
+            },
+            .rms_norm_grouped_linear_qkv_slice => |p| {
+                try self.add(p.norm_weight_id);
+                try self.add(p.qkv.q_weight_id);
+                try self.add(p.qkv.k_weight_id);
+                try self.add(p.qkv.v_weight_id);
+            },
+            .attention_output_residual => |p| {
+                try self.linear(graph, p.linear_id);
+                if (p.pre_linear_norm_id) |node| try self.linear(graph, node);
+                if (p.post_linear_norm_id) |node| try self.linear(graph, node);
+            },
+            .gated_ffn_residual => |p| try self.ffn(graph, p),
+            .rms_norm_gated_ffn_residual => |p| {
+                try self.add(p.norm_weight_id);
+                try self.ffn(graph, p.ffn);
+            },
+            .ple_residual => |p| {
+                try self.add(p.gate_weight_id);
+                try self.add(p.projection_weight_id);
+                try self.add(p.post_norm_weight_id);
+            },
+            .deberta_ffn_forward => |p| {
+                try self.add(p.first_weight_id);
+                try self.add(p.first_bias_id);
+                try self.add(p.second_weight_id);
+                try self.add(p.second_bias_id);
+            },
+            .deberta_encoder_lora_layer => |p| {
+                try self.add(p.ffn.first_weight_id);
+                try self.add(p.ffn.first_bias_id);
+                try self.add(p.ffn.second_weight_id);
+                try self.add(p.ffn.second_bias_id);
+            },
+            else => {}, // No prepared slots: these paths read current values.
+        }
+    }
+    fn capture(self: *PreparedSourceState, graph: *const Graph, cb: *const ComputeBackend, values: []?CT, value_device: []const DeviceId, device_id: DeviceId, region: RuntimeRegion) !void {
+        self.valid = false;
+        self.reusable = true;
+        self.backend = metal_compute_mod.MetalCompute.preparedBackendIdentity(cb) orelse return;
+        try self.sources(graph, region);
+        for (self.nodes[0..self.count], self.identities[0..self.count]) |node, *identity| {
+            if (node >= value_device.len or value_device[node] != device_id) return;
+            const value = valueFor(values, node) orelse return;
+            identity.* = metal_compute_mod.MetalCompute.preparedParameterIdentity(cb, value) orelse return;
+            if (identity.version == null or identity.secondary_version == null) self.reusable = false;
+        }
+        self.valid = true;
+    }
+    fn matches(self: *PreparedSourceState, cb: *const ComputeBackend, values: []?CT, value_device: []const DeviceId, device_id: DeviceId) bool {
+        if (!self.valid) return false;
+        const current = metal_compute_mod.MetalCompute.preparedBackendIdentity(cb) orelse return false;
+        if (!std.meta.eql(current, self.backend orelse return false)) return false;
+        if (self.binding_count != 0 and !metal_compute_mod.MetalCompute.preparedBindingsMatch(cb, &self.checked_binding_generation, self.bindings[0..self.binding_count])) return false;
+        for (self.nodes[0..self.count], self.identities[0..self.count]) |node, saved| {
+            if (node >= value_device.len or value_device[node] != device_id) return false;
+            const value = valueFor(values, node) orelse return false;
+            const identity = metal_compute_mod.MetalCompute.preparedParameterIdentity(cb, value) orelse return false;
+            if (!std.meta.eql(identity, saved)) return false;
+        }
+        return true;
+    }
+};
 
 const RuntimeRegionPlan = struct {
     node_count: usize = 0,
     value_count: usize = 0,
     first_node: NodeId = null_node,
     last_node: NodeId = null_node,
-    // Structural fingerprint of node_ids so a cached plan is only reused for the
-    // exact same node ordering. Length + endpoints alone can collide across two
-    // structurally-different graphs with equal counts and equal first/last ids.
-    node_ids_hash: u64 = 0,
+    // A bounded capture can retain partition membership while changing live
+    // consumers, fusion eligibility and which values must be published.
+    schedule_hash: u64 = 0,
+    deferred_products: []DeferredProduct = &.{},
+    descriptor_indices: []u32 = &.{},
+    descriptors: []ops_mod.kernel_descriptor.Descriptor = &.{},
     regions_by_pos: []RuntimeRegion = &.{},
     prepared_by_pos: []PreparedRuntimeRegion = &.{},
+    prepared_source_indices: []u32 = &.{},
+    prepared_sources: []PreparedSourceState = &.{},
     attention_input_max_first_node: []NodeId = &.{},
     pre_skipped_by_region: []bool = &.{},
     region_count: usize = 0,
@@ -349,22 +573,32 @@ const RuntimeRegionPlan = struct {
     pre_skip_declined_external_consumer_count: usize = 0,
 
     pub fn deinit(self: *RuntimeRegionPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.deferred_products);
+        allocator.free(self.descriptor_indices);
+        allocator.free(self.descriptors);
         allocator.free(self.regions_by_pos);
         allocator.free(self.prepared_by_pos);
+        allocator.free(self.prepared_source_indices);
+        allocator.free(self.prepared_sources);
         allocator.free(self.attention_input_max_first_node);
         allocator.free(self.pre_skipped_by_region);
         self.* = .{};
     }
 
-    fn matches(self: RuntimeRegionPlan, node_ids: []const NodeId, value_count: usize) bool {
+    fn matches(self: RuntimeRegionPlan, graph: *const Graph, node_ids: []const NodeId, value_count: usize, reachable: []const bool, last_use: []const u32) bool {
         if (self.regions_by_pos.len != node_ids.len) return false;
         if (self.prepared_by_pos.len != node_ids.len) return false;
         if (self.attention_input_max_first_node.len != value_count) return false;
         if (self.pre_skipped_by_region.len != value_count) return false;
         if (self.node_count != node_ids.len or self.value_count != value_count) return false;
-        if (node_ids.len == 0) return self.first_node == null_node and self.last_node == null_node;
-        if (self.first_node != node_ids[0] or self.last_node != node_ids[node_ids.len - 1]) return false;
-        return self.node_ids_hash == hashNodeIds(node_ids);
+        if (node_ids.len != 0 and (self.first_node != node_ids[0] or self.last_node != node_ids[node_ids.len - 1])) return false;
+        return self.schedule_hash == regionPlanHash(graph, node_ids, reachable, last_use);
+    }
+
+    fn descriptorAt(self: RuntimeRegionPlan, position: usize) ?*const ops_mod.kernel_descriptor.Descriptor {
+        if (position >= self.descriptor_indices.len) return null;
+        const index = self.descriptor_indices[position];
+        return if (index < self.descriptors.len) &self.descriptors[index] else null;
     }
 
     fn regionAt(self: RuntimeRegionPlan, node_pos: usize, node_id: NodeId, node_ids: []const NodeId) RuntimeRegion {
@@ -377,6 +611,12 @@ const RuntimeRegionPlan = struct {
         if (node_pos >= self.prepared_by_pos.len or node_pos >= node_ids.len) return null;
         if (node_ids[node_pos] != node_id) return null;
         return &self.prepared_by_pos[node_pos];
+    }
+
+    fn sourceStateAt(self: RuntimeRegionPlan, position: usize) ?*PreparedSourceState {
+        if (position >= self.prepared_source_indices.len) return null;
+        const index = self.prepared_source_indices[position];
+        return if (index < self.prepared_sources.len) &self.prepared_sources[index] else null;
     }
 
     fn needsAttentionInputAfterNode(self: RuntimeRegionPlan, input_id: NodeId, node_id: NodeId) bool {
@@ -611,8 +851,10 @@ pub fn makeMetalDeviceResident(cb: *const ComputeBackend, tensor: CT) !?CT {
     return metal_compute_mod.MetalCompute.makeDeviceResident(cb, tensor);
 }
 
-fn promoteMetalOutputIfNeeded(cb: *const ComputeBackend, output: ?CT) !?CT {
+fn promoteMetalOutputIfNeeded(cb: *const ComputeBackend, output: ?CT, borrowed: ?CT) !?CT {
     const ct = output orelse return null;
+    if (ct == borrowed) return ct;
+    errdefer cb.free(ct);
     if (isMetalDeviceResident(cb, ct)) return ct;
     if (try makeMetalDeviceResident(cb, ct)) |device_ct| {
         if (device_ct != ct) cb.free(ct);
@@ -631,8 +873,9 @@ const TemporaryMetalResidentValue = struct {
 };
 
 fn temporaryMetalResidentValue(cb: *const ComputeBackend, tensor: CT) !TemporaryMetalResidentValue {
-    if (isMetalDeviceResident(cb, tensor)) return .{ .value = tensor };
-    if (try makeMetalDeviceResident(cb, tensor)) |device_ct| {
+    if (comptime !build_options.enable_metal) return .{ .value = tensor };
+    if (cb.kind() != .metal or metal_compute_mod.MetalCompute.debugHasDeviceTensor(cb, tensor)) return .{ .value = tensor };
+    if (try metal_compute_mod.MetalCompute.makeDeviceResident(cb, tensor)) |device_ct| {
         return .{ .value = device_ct, .owned = device_ct != tensor };
     }
     return .{ .value = tensor };
@@ -770,84 +1013,146 @@ pub const MetalPartitionGraphPlan = struct {
     }
 };
 
-/// Slot-bound output pool: one persistent device buffer per reusable
-/// `buffer_plan` tensor `AllocationId`, reused across non-overlapping nodes and
-/// across steps. The pool owns the buffer CTs; output hints are borrowed views
-/// over those buffers and are safe to free at node last-use.
+/// Physical backing for compatibility output hints. The caller selects the
+/// retirement boundary. Escaping views retain the same physical lease.
 const OutputBufferPool = struct {
-    buffers: []?CT = &.{}, // indexed by buffer_plan AllocationId
-    byte_sizes: []u64 = &.{},
+    const Lease = ops_mod.physical_storage.Lease;
+    const Bank = struct { lease: ?*Lease = null, bytes: u64 = 0, chunk_output: NodeId = null_node };
+    allocator: std.mem.Allocator = undefined,
+    banks: []Bank = &.{},
     built: bool = false,
-    allocations_created: u64 = 0,
-    allocation_reuses: u64 = 0,
+    allocations: u64 = 0,
+    reuse_hits: u64 = 0,
     budget_declines: u64 = 0,
-    bytes_live: u64 = 0,
-    peak_bytes_live: u64 = 0,
+    spill_bytes: u64 = 0,
+    live_bytes: u64 = 0,
+    peak_bytes: u64 = 0,
 
-    pub fn deinit(self: *OutputBufferPool, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        for (self.buffers) |b| {
-            if (b) |ct| cb.free(ct);
-        }
-        allocator.free(self.buffers);
-        allocator.free(self.byte_sizes);
-        self.buffers = &.{};
-        self.byte_sizes = &.{};
-        self.built = false;
-        self.allocations_created = 0;
-        self.allocation_reuses = 0;
-        self.budget_declines = 0;
-        self.bytes_live = 0;
-        self.peak_bytes_live = 0;
+    fn init(allocator: std.mem.Allocator, count: usize) !OutputBufferPool {
+        const banks = try allocator.alloc(Bank, count);
+        @memset(banks, .{});
+        return .{ .allocator = allocator, .banks = banks, .built = true };
     }
 
-    /// Lazily allocate (or resize) allocation `allocation_id`'s buffer to `byte_len`,
-    /// returning the owning pool CT (the pool keeps ownership).
-    fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, allocation_id: buffer_plan_mod.AllocationId, byte_len: u64) ?CT {
-        const idx: usize = @intCast(allocation_id);
-        if (idx >= self.buffers.len) return null;
-        if (self.buffers[idx]) |existing| {
-            if (self.byte_sizes[idx] == byte_len) {
-                self.allocation_reuses += 1;
+    fn release(self: *OutputBufferPool, bank: *Bank) u64 {
+        const lease = bank.lease orelse return 0;
+        const bytes = bank.bytes;
+        lease.release();
+        bank.* = .{};
+        self.live_bytes -= bytes;
+        return bytes;
+    }
+
+    fn deinit(self: *OutputBufferPool, allocator: std.mem.Allocator) void {
+        for (self.banks) |*bank| _ = self.release(bank);
+        allocator.free(self.banks);
+        self.* = .{};
+    }
+
+    const Candidate = struct { slot: *const buffer_plan_mod.LogicalSlot, bytes: u64, capacity: u64 };
+
+    fn candidate(self: *const OutputBufferPool, graph: *const Graph, plan: *const buffer_plan_mod.BufferPlan, id: NodeId, comptime persistent: bool) ?Candidate {
+        if (!self.built) return null;
+        const node = graph.node(id);
+        if (!opSupportsOutputHint(node.op)) return null;
+        const slot = plan.slotForNode(id) orelse return null;
+        if (!slot.reusable or slot.kind != .allocation or slot.roles.graph_output or
+            slot.backend != .metal or slot.storage != .metal_buffer or slot.allocation == buffer_plan_mod.invalid_allocation) return null;
+        if (!persistent and (slot.roles.partition_output or slot.roles.transfer_source)) return null;
+        const alloc = plan.allocationForSlot(slot.id) orelse return null;
+        if (!alloc.reusable or alloc.kind != .tensor or alloc.backend != .metal or alloc.storage != .metal_buffer) return null;
+        const bytes = f32BankBytes(node.output_shape, slot.desc) orelse return null;
+        return .{ .slot = slot, .bytes = bytes, .capacity = alloc.byte_size };
+    }
+
+    fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, id: buffer_plan_mod.AllocationId, bytes: u64, comptime budget: fn () u64) ?*Lease {
+        if (comptime !build_options.enable_metal) return null;
+        if (id >= self.banks.len or !metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) return null;
+        const bank = &self.banks[id];
+        if (bank.lease) |existing| {
+            // An alias can outlive the partition or be held by another
+            // request. Logical slot reuse alone cannot authorize a write.
+            if (!existing.unique()) {
+                self.spill_bytes += bytes;
+                return null;
+            }
+            if (existing.byte_size == bytes) {
+                self.reuse_hits += 1;
                 return existing;
             }
-            if (poolWouldExceedBudget(self.bytes_live, self.byte_sizes[idx], byte_len)) {
-                self.budget_declines += 1;
-                return null;
-            }
-            self.bytes_live -|= self.byte_sizes[idx];
-            cb.free(existing);
-            self.buffers[idx] = null;
-            self.byte_sizes[idx] = 0;
-        } else {
-            if (poolWouldExceedBudget(self.bytes_live, 0, byte_len)) {
-                self.budget_declines += 1;
-                return null;
-            }
         }
-        const ct = metal_compute_mod.MetalCompute.poolAllocateOutputCt(cb, @intCast(byte_len)) catch return null;
-        self.buffers[idx] = ct;
-        self.byte_sizes[idx] = byte_len;
-        self.allocations_created += 1;
-        self.bytes_live += byte_len;
-        self.peak_bytes_live = @max(self.peak_bytes_live, self.bytes_live);
-        return ct;
+        const bound = ops_mod.physical_storage.reservationBytes(cb.*, .{ .byte_size = bytes }) catch return null;
+        const limit = budget();
+        if (limit != 0 and (bound > limit or self.live_bytes - bank.bytes > limit - bound)) {
+            self.budget_declines += 1;
+            self.spill_bytes += bytes;
+            return null;
+        }
+        _ = self.release(bank);
+        const lease = (Lease.create(self.allocator, cb.*, bytes) catch null) orelse {
+            self.spill_bytes += bytes;
+            return null;
+        };
+        const actual = lease.backing_byte_size orelse bound;
+        if (actual > bound) {
+            lease.release();
+            self.spill_bytes += bytes;
+            return null;
+        }
+        bank.* = .{ .lease = lease, .bytes = actual };
+        self.allocations += 1;
+        self.live_bytes += actual;
+        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
+        return lease;
     }
 
     fn allocationCount(self: *const OutputBufferPool) usize {
         var count: usize = 0;
-        for (self.buffers) |maybe| {
-            if (maybe != null) count += 1;
-        }
+        for (self.banks) |bank| if (bank.lease != null) {
+            count += 1;
+        };
         return count;
     }
 };
 
-fn poolWouldExceedBudget(bytes_live: u64, old_size: u64, new_size: u64) bool {
-    const max_bytes = slotBoundOutputPoolMaxBytes();
-    if (max_bytes == 0) return false;
-    if (new_size > max_bytes) return true;
-    const next_live = (bytes_live -| old_size) +| new_size;
-    return next_live > max_bytes;
+test "Metal compatibility output banks preserve live views through reuse budget denial resize and retirement" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    const a = std.testing.allocator;
+    var gpu = try Context.init(a, .metal, null);
+    defer gpu.deinit(a);
+    const cb = gpu.computeBackend();
+    var pool = try OutputBufferPool.init(a, 2);
+    defer pool.deinit(a);
+    const unit = 64 * 1024;
+    const limit = struct {
+        fn bytes() u64 {
+            return 2 * unit;
+        }
+    }.bytes;
+    const first = pool.ensureBuffer(&cb, 0, unit, limit) orelse return error.ExpectedMetalBank;
+    const view = try viewCtForShape(&cb, first, Shape.init(.f32, &.{unit / 4}));
+    var held: ?CT = view;
+    defer if (held) |value| cb.free(value);
+    _ = pool.ensureBuffer(&cb, 1, unit, limit) orelse return error.ExpectedMetalBank;
+    try std.testing.expect(pool.ensureBuffer(&cb, 0, unit, limit) == null);
+    const read = try cb.toFloat32(view, a);
+    defer a.free(read);
+    try std.testing.expectEqual(@as(usize, unit / 4), read.len);
+    cb.free(view);
+    held = null;
+    try std.testing.expectEqual(first, pool.ensureBuffer(&cb, 0, unit, limit).?);
+    try std.testing.expect(pool.ensureBuffer(&cb, 0, 2 * unit, limit) == null);
+    try std.testing.expectEqual(@as(u64, unit), pool.release(&pool.banks[1]));
+    _ = pool.ensureBuffer(&cb, 0, 2 * unit, limit) orelse return error.ExpectedMetalBank;
+    try std.testing.expectEqual(@as(u64, 2 * unit), pool.peak_bytes);
+    try std.testing.expectEqual(@as(u64, 2 * unit), pool.live_bytes);
+    try std.testing.expectEqual(@as(u64, 3 * unit), pool.spill_bytes);
+    try std.testing.expectEqual(@as(u64, 1), pool.reuse_hits);
+    try std.testing.expectEqual(@as(u64, 1), pool.budget_declines);
+    try std.testing.expectEqual(@as(u64, 3), pool.allocations);
+    try std.testing.expectEqual(@as(usize, 1), pool.allocationCount());
 }
 
 /// Per-execution Metal eager arena. Unlike the persistent slot-bound pool, this
@@ -855,71 +1160,12 @@ fn poolWouldExceedBudget(bytes_live: u64, old_size: u64, new_size: u64) bool {
 /// step-local working set: local reusable outputs borrow storage from physical
 /// buffer-plan allocation ids, while escaping values keep ordinary ownership.
 const MetalEagerArena = struct {
-    buffers: []?CT = &.{}, // indexed by buffer_plan AllocationId
-    byte_sizes: []u64 = &.{},
-    built: bool = false,
-    allocations: u64 = 0,
-    reuse_hits: u64 = 0,
-    spill_bytes: u64 = 0,
+    hints: OutputHintCounts = .{},
+    storage: OutputBufferPool = .{},
     hazard_declines: u64 = 0,
     alias_conflicts: u64 = 0,
     alias_reclaims: u64 = 0,
     alias_reclaim_bytes: u64 = 0,
-    live_bytes: u64 = 0,
-    peak_bytes: u64 = 0,
-
-    fn init(self: *MetalEagerArena, allocator: std.mem.Allocator, allocation_count: usize) !void {
-        if (self.built and self.buffers.len == allocation_count) return;
-        const buffers = try allocator.alloc(?CT, allocation_count);
-        errdefer allocator.free(buffers);
-        @memset(buffers, null);
-        const byte_sizes = try allocator.alloc(u64, allocation_count);
-        errdefer allocator.free(byte_sizes);
-        @memset(byte_sizes, 0);
-        self.* = .{ .buffers = buffers, .byte_sizes = byte_sizes, .built = true };
-    }
-
-    pub fn deinit(self: *MetalEagerArena, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        for (self.buffers) |maybe| {
-            if (maybe) |ct| cb.free(ct);
-        }
-        allocator.free(self.buffers);
-        allocator.free(self.byte_sizes);
-        self.* = .{};
-    }
-
-    fn ensureBuffer(self: *MetalEagerArena, cb: *const ComputeBackend, allocation_id: buffer_plan_mod.AllocationId, byte_len: u64) ?CT {
-        const idx: usize = @intCast(allocation_id);
-        if (idx >= self.buffers.len) return null;
-        if (self.buffers[idx]) |existing| {
-            if (self.byte_sizes[idx] == byte_len) {
-                self.reuse_hits += 1;
-                return existing;
-            }
-            if (arenaWouldExceedBudget(self.live_bytes, self.byte_sizes[idx], byte_len)) {
-                self.spill_bytes += byte_len;
-                return null;
-            }
-            self.live_bytes -|= self.byte_sizes[idx];
-            cb.free(existing);
-            self.buffers[idx] = null;
-            self.byte_sizes[idx] = 0;
-        } else if (arenaWouldExceedBudget(self.live_bytes, 0, byte_len)) {
-            self.spill_bytes += byte_len;
-            return null;
-        }
-
-        const ct = metal_compute_mod.MetalCompute.poolAllocateOutputCt(cb, @intCast(byte_len)) catch {
-            self.spill_bytes += byte_len;
-            return null;
-        };
-        self.buffers[idx] = ct;
-        self.byte_sizes[idx] = byte_len;
-        self.allocations += 1;
-        self.live_bytes += byte_len;
-        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
-        return ct;
-    }
 
     fn outputHintForNode(
         self: *MetalEagerArena,
@@ -929,45 +1175,35 @@ const MetalEagerArena = struct {
         values: []const ?CT,
         node_id: NodeId,
     ) ?CT {
-        if (!self.built) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const byte_len = outputByteLen(node.output_shape) orelse return null;
+        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (byte_len < metalEagerArenaMinBytes()) return null;
-        if (allocation.byte_size < byte_len) {
+        if (bank.capacity < byte_len) {
             self.hazard_declines += 1;
-            self.spill_bytes += byte_len;
+            self.storage.spill_bytes += byte_len;
             return null;
         }
         if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) {
             self.alias_conflicts += 1;
-            self.spill_bytes += byte_len;
+            self.storage.spill_bytes += byte_len;
             return null;
         }
-        const arena_ct = self.ensureBuffer(cb, slot.allocation, byte_len) orelse return null;
-        return viewCtForShape(cb, arena_ct, node.output_shape) catch {
-            self.spill_bytes += byte_len;
+        const arena_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalEagerArenaMaxBytes) orelse return null;
+        return viewCtForShape(cb, arena_ct, slot.desc.shape) catch {
+            self.storage.spill_bytes += byte_len;
             return null;
         };
     }
 
     fn reclaimDeadAliasesForNode(
         self: *MetalEagerArena,
-        allocator: std.mem.Allocator,
+        references: PartitionReferences,
         graph: *const Graph,
         cb: *const ComputeBackend,
         buffer_plan: *const buffer_plan_mod.BufferPlan,
         values: []?CT,
         value_device: []DeviceId,
-        node_ids: []const NodeId,
         node_pos: usize,
         node_id: NodeId,
         device_id: DeviceId,
@@ -976,13 +1212,10 @@ const MetalEagerArena = struct {
         rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
         donated: std.AutoHashMapUnmanaged(NodeId, void),
         exec_ctx: PartitionExecutor.ExecutionContext,
-    ) !usize {
-        if (!self.built) return 0;
+    ) usize {
+        if (!self.storage.built) return 0;
         const slot = buffer_plan.slotForNode(node_id) orelse return 0;
         if (slot.kind != .allocation or slot.allocation == buffer_plan_mod.invalid_allocation) return 0;
-
-        var released = std.AutoHashMapUnmanaged(usize, void).empty;
-        defer released.deinit(allocator);
 
         var reclaimed: usize = 0;
         const current_index: usize = @intCast(node_id);
@@ -993,9 +1226,8 @@ const MetalEagerArena = struct {
             const other_slot = buffer_plan.slotForNode(other_node) orelse continue;
             if (other_slot.allocation != slot.allocation) continue;
             if (arenaAliasStillLive(
-                graph,
+                references,
                 buffer_plan,
-                node_ids,
                 node_pos,
                 other_node,
                 node_id,
@@ -1013,20 +1245,8 @@ const MetalEagerArena = struct {
             }
             traceMetalValueLifetime("eager_arena_alias_reclaim_clear", node_id, other_node);
 
-            const ct_key = @intFromPtr(ct);
-            if (released.contains(ct_key)) continue;
             if (ctStillReferenced(values, ct)) continue;
-            try released.put(allocator, ct_key, {});
-            if (exec_ctx.mesh) |mesh| {
-                const value_dev = if (raw_index < value_device.len) value_device[raw_index] else device_id;
-                if (mesh.device(value_dev)) |entry| {
-                    entry.backend.free(ct);
-                } else {
-                    cb.free(ct);
-                }
-            } else {
-                cb.free(ct);
-            }
+            freeDeviceValue(cb, exec_ctx, if (raw_index < value_device.len) value_device[raw_index] else device_id, ct);
             traceMetalValueLifetime("eager_arena_alias_reclaim_release", node_id, other_node);
             reclaimed += 1;
         }
@@ -1035,11 +1255,12 @@ const MetalEagerArena = struct {
 
     fn recordStats(self: *const MetalEagerArena, stats: ?*PartitionExecutor.ExecutionStats) void {
         if (stats) |s| {
-            s.metal_eager_arena_peak_bytes = @max(s.metal_eager_arena_peak_bytes, self.peak_bytes);
-            s.metal_eager_arena_live_bytes = @max(s.metal_eager_arena_live_bytes, self.live_bytes);
-            s.metal_eager_arena_reuse_hits += self.reuse_hits;
-            s.metal_eager_arena_allocations += self.allocations;
-            s.metal_eager_arena_spill_bytes += self.spill_bytes;
+            self.hints.accumulate(&s.metal_command_destinations.eager_arena);
+            s.metal_eager_arena_peak_bytes = @max(s.metal_eager_arena_peak_bytes, self.storage.peak_bytes);
+            s.metal_eager_arena_live_bytes = @max(s.metal_eager_arena_live_bytes, self.storage.live_bytes);
+            s.metal_eager_arena_reuse_hits += self.storage.reuse_hits;
+            s.metal_eager_arena_allocations += self.storage.allocations;
+            s.metal_eager_arena_spill_bytes += self.storage.spill_bytes;
             s.metal_eager_arena_hazard_declines += self.hazard_declines;
             s.metal_eager_arena_alias_conflicts += self.alias_conflicts;
             s.metal_eager_arena_alias_reclaims += self.alias_reclaims;
@@ -1048,12 +1269,32 @@ const MetalEagerArena = struct {
     }
 };
 
-fn arenaWouldExceedBudget(bytes_live: u64, old_size: u64, new_size: u64) bool {
-    const max_bytes = metalEagerArenaMaxBytes();
-    if (max_bytes == 0) return false;
-    if (new_size > max_bytes) return true;
-    const next_live = (bytes_live -| old_size) +| new_size;
-    return next_live > max_bytes;
+test "Metal compatibility output banks publish completed command offers by owner" {
+    var stats: PartitionExecutor.ExecutionStats = .{};
+    var chunk: ChunkLocalOutputPool = .{};
+    var eager: MetalEagerArena = .{};
+    var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
+    diagnostics.configure(true);
+    defer diagnostics.configure(false);
+
+    diagnostics.publish(.{ .execution = stats });
+    try std.testing.expect(diagnostics.snapshot().?.report.?.metal_command_destinations == null);
+
+    chunk.hints.record(true);
+    chunk.hints.record(false);
+    chunk.recordStats(&stats);
+    chunk.hints = .{};
+    chunk.hints.record(true);
+    chunk.recordStats(&stats);
+    eager.recordStats(&stats);
+
+    diagnostics.publish(.{ .execution = stats });
+    const result = diagnostics.snapshot().?.report.?.metal_command_destinations.?;
+    try std.testing.expectEqualDeep(OutputHintCounts{ .offered = 3, .consumed = 2, .declined = 1 }, result.chunk_local.?);
+    try std.testing.expectEqual(result.chunk_local.?.consumed, stats.metal_chunk_local_output_consumed_hints);
+    try std.testing.expectEqual(result.chunk_local.?.declined, stats.metal_chunk_local_output_unconsumed_hints);
+    try std.testing.expectEqualDeep(OutputHintCounts{}, result.eager_arena.?);
+    try std.testing.expect(result.slot_bound_pool == null);
 }
 
 fn outputByteLen(shape: Shape) ?u64 {
@@ -1061,10 +1302,35 @@ fn outputByteLen(shape: Shape) ?u64 {
     if (rank == 0 or rank > ml.graph.shape.max_rank) return null;
     const numel = shape.numElements() orelse return null;
     if (numel == 0) return null;
-    return @as(u64, @intCast(numel)) * @sizeOf(f32);
+    return std.math.mul(u64, @intCast(numel), shape.dtype.byteSize()) catch null;
 }
 
-fn viewCtForShape(cb: *const ComputeBackend, storage_ct: CT, shape: Shape) !CT {
+fn f32BankBytes(shape: Shape, desc: @import("backend_contracts.zig").TensorDesc) ?u64 {
+    if (shape.dtype != .f32 or !shape.eq(desc.shape) or desc.quant_format != null or
+        desc.attention_kv_format != null or desc.attention_storage != null or desc.view_source != null) return null;
+    const bytes = outputByteLen(shape) orelse return null;
+    if (bytes / @sizeOf(f32) > std.math.maxInt(i32)) return null;
+    const dense = @import("backend_contracts.zig").TensorStrides.dense(shape);
+    return if (std.mem.eql(i64, dense.asSlice(), desc.strides.asSlice())) bytes else null;
+}
+
+test "Metal output banks require dense F32 destinations and count other graph values at their actual width" {
+    const TensorDesc = @import("backend_contracts.zig").TensorDesc;
+    const shape = Shape.init(.f32, &.{ 2, 3 });
+    var desc = TensorDesc.init(shape, .metal_buffer);
+    try std.testing.expectEqual(@as(?u64, 24), f32BankBytes(shape, desc));
+    desc.strides.values[0] = 4;
+    try std.testing.expect(f32BankBytes(shape, desc) == null);
+    const wide = Shape.init(.f32, &.{ 65536, 65536 });
+    try std.testing.expect(f32BankBytes(wide, TensorDesc.init(wide, .metal_buffer)) == null);
+    inline for (.{ .i16, .i64, .u8 }) |dtype| {
+        const typed = Shape.init(dtype, &.{ 2, 3 });
+        try std.testing.expectEqual(@as(?u64, 6 * typed.dtype.byteSize()), outputByteLen(typed));
+        try std.testing.expect(f32BankBytes(typed, TensorDesc.init(typed, .metal_buffer)) == null);
+    }
+}
+
+fn viewCtForShape(cb: *const ComputeBackend, lease: *OutputBufferPool.Lease, shape: Shape) !CT {
     const rank = shape.rank();
     if (rank == 0 or rank > ml.graph.shape.max_rank) return error.UnsupportedShape;
     var dims_buf: [ml.graph.shape.max_rank]i32 = undefined;
@@ -1073,8 +1339,11 @@ fn viewCtForShape(cb: *const ComputeBackend, storage_ct: CT, shape: Shape) !CT {
         if (d <= 0) return error.UnsupportedShape;
         dims_buf[ax] = @intCast(d);
     }
-    return metal_compute_mod.MetalCompute.ctFromPoolCtView(cb, storage_ct, dims_buf[0..rank]);
+    const view = cb.vtable.kernels.?.physicalTensorView.?;
+    return (try view(cb.ptr, .{ .storage = lease, .shape = dims_buf[0..rank] })) orelse error.UnsupportedShape;
 }
+
+const OutputHintCounts = @import("../execution/stats.zig").MetalOutputHintCounts;
 
 const OutputHintSource = enum {
     chunk_local,
@@ -1088,84 +1357,13 @@ const OutputHintSource = enum {
 /// but backing buffers are released after submit/wait once no live value still
 /// references the corresponding buffer-plan allocation.
 const ChunkLocalOutputPool = struct {
-    buffers: []?CT = &.{}, // indexed by buffer_plan AllocationId
-    byte_sizes: []u64 = &.{},
-    borrowed_nodes: []bool = &.{},
-    built: bool = false,
-    allocations: u64 = 0,
-    reuse_hits: u64 = 0,
-    consumed_hints: u64 = 0,
-    unconsumed_hints: u64 = 0,
-    spill_bytes: u64 = 0,
+    storage: OutputBufferPool = .{},
+    hints: OutputHintCounts = .{},
     alias_conflicts: u64 = 0,
     reset_count: u64 = 0,
     reset_freed_bytes: u64 = 0,
     discard_freed_bytes: u64 = 0,
     reset_live_carry_values: u64 = 0,
-    live_bytes: u64 = 0,
-    peak_bytes: u64 = 0,
-
-    fn init(self: *ChunkLocalOutputPool, allocator: std.mem.Allocator, allocation_count: usize, value_count: usize) !void {
-        if (self.built and self.buffers.len == allocation_count and self.borrowed_nodes.len == value_count) return;
-        const buffers = try allocator.alloc(?CT, allocation_count);
-        errdefer allocator.free(buffers);
-        @memset(buffers, null);
-        const byte_sizes = try allocator.alloc(u64, allocation_count);
-        errdefer allocator.free(byte_sizes);
-        @memset(byte_sizes, 0);
-        const borrowed_nodes = try allocator.alloc(bool, value_count);
-        errdefer allocator.free(borrowed_nodes);
-        @memset(borrowed_nodes, false);
-        self.* = .{
-            .buffers = buffers,
-            .byte_sizes = byte_sizes,
-            .borrowed_nodes = borrowed_nodes,
-            .built = true,
-        };
-    }
-
-    pub fn deinit(self: *ChunkLocalOutputPool, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        for (self.buffers) |maybe| {
-            if (maybe) |ct| cb.free(ct);
-        }
-        allocator.free(self.buffers);
-        allocator.free(self.byte_sizes);
-        allocator.free(self.borrowed_nodes);
-        self.* = .{};
-    }
-
-    fn ensureBuffer(self: *ChunkLocalOutputPool, cb: *const ComputeBackend, allocation_id: buffer_plan_mod.AllocationId, byte_len: u64) ?CT {
-        const idx: usize = @intCast(allocation_id);
-        if (idx >= self.buffers.len) return null;
-        if (self.buffers[idx]) |existing| {
-            if (self.byte_sizes[idx] == byte_len) {
-                self.reuse_hits += 1;
-                return existing;
-            }
-            if (chunkLocalOutputsWouldExceedBudget(self.live_bytes, self.byte_sizes[idx], byte_len)) {
-                self.spill_bytes += byte_len;
-                return null;
-            }
-            self.live_bytes -|= self.byte_sizes[idx];
-            cb.free(existing);
-            self.buffers[idx] = null;
-            self.byte_sizes[idx] = 0;
-        } else if (chunkLocalOutputsWouldExceedBudget(self.live_bytes, 0, byte_len)) {
-            self.spill_bytes += byte_len;
-            return null;
-        }
-
-        const ct = metal_compute_mod.MetalCompute.poolAllocateOutputCt(cb, @intCast(byte_len)) catch {
-            self.spill_bytes += byte_len;
-            return null;
-        };
-        self.buffers[idx] = ct;
-        self.byte_sizes[idx] = byte_len;
-        self.allocations += 1;
-        self.live_bytes += byte_len;
-        self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
-        return ct;
-    }
 
     fn outputHintForNode(
         self: *ChunkLocalOutputPool,
@@ -1176,126 +1374,64 @@ const ChunkLocalOutputPool = struct {
         node_ids: []const NodeId,
         node_pos: usize,
         chunk_boundary_pos: usize,
+        references: PartitionReferences,
         node_id: NodeId,
     ) ?CT {
-        if (!self.built) return null;
         if (node_pos > chunk_boundary_pos or chunk_boundary_pos >= node_ids.len) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
+        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (!nodeCanConsumeOutputHint(graph, cb, values, node_id)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
         const boundary_node_id = node_ids[chunk_boundary_pos];
-        if (slot.last_use > @as(u32, @intCast(boundary_node_id))) return null;
-        if (valueReferencedAfterBoundary(graph, node_ids, chunk_boundary_pos, node_id)) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const byte_len = outputByteLen(node.output_shape) orelse return null;
+        if (slot.last_use > buffer_plan.positionForNode(boundary_node_id)) return null;
+        if (references.usedFrom(node_id, chunk_boundary_pos + 1)) return null;
         if (byte_len < metalChunkLocalOutputsMinBytes()) return null;
-        if (allocation.byte_size < byte_len) {
-            self.spill_bytes += byte_len;
+        if (bank.capacity < byte_len) {
+            self.storage.spill_bytes += byte_len;
             return null;
         }
         if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) {
             self.alias_conflicts += 1;
-            self.spill_bytes += byte_len;
+            self.storage.spill_bytes += byte_len;
             return null;
         }
-        const pool_ct = self.ensureBuffer(cb, slot.allocation, byte_len) orelse return null;
-        const view = viewCtForShape(cb, pool_ct, node.output_shape) catch {
-            self.spill_bytes += byte_len;
+        const pool_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalChunkLocalOutputsMaxBytes) orelse return null;
+        const view = viewCtForShape(cb, pool_ct, slot.desc.shape) catch {
+            self.storage.spill_bytes += byte_len;
             return null;
         };
-        const node_index: usize = @intCast(node_id);
-        if (node_index < self.borrowed_nodes.len) self.borrowed_nodes[node_index] = true;
+        self.storage.banks[slot.allocation].chunk_output = node_id;
         return view;
     }
 
-    fn recordConsumedHint(self: *ChunkLocalOutputPool) void {
-        self.consumed_hints += 1;
-    }
-
-    fn discardUnconsumedHintForNode(
-        self: *ChunkLocalOutputPool,
-        cb: *const ComputeBackend,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        node_id: NodeId,
-    ) void {
-        self.unconsumed_hints += 1;
-        const node_index: usize = @intCast(node_id);
-        if (node_index < self.borrowed_nodes.len) self.borrowed_nodes[node_index] = false;
+    fn discardUnconsumedHintForNode(self: *ChunkLocalOutputPool, buffer_plan: *const buffer_plan_mod.BufferPlan, node_id: NodeId) void {
         const slot = buffer_plan.slotForNode(node_id) orelse return;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return;
-        const idx: usize = @intCast(slot.allocation);
-        if (idx >= self.buffers.len) return;
-        const ct = self.buffers[idx] orelse return;
-        const bytes = self.byte_sizes[idx];
-        cb.free(ct);
-        self.buffers[idx] = null;
-        self.byte_sizes[idx] = 0;
-        self.live_bytes -|= bytes;
-        self.discard_freed_bytes += bytes;
+        if (slot.allocation < self.storage.banks.len) self.discard_freed_bytes += self.storage.release(&self.storage.banks[slot.allocation]);
     }
 
-    fn resetAfterChunk(
-        self: *ChunkLocalOutputPool,
-        allocator: std.mem.Allocator,
-        cb: *const ComputeBackend,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []const ?CT,
-    ) !void {
-        if (!self.built) return;
+    fn resetAfterChunk(self: *ChunkLocalOutputPool, values: []const ?CT) void {
+        if (!self.storage.built) return;
         self.reset_count += 1;
-        const live_allocations = try allocator.alloc(bool, self.buffers.len);
-        defer allocator.free(live_allocations);
-        @memset(live_allocations, false);
-
-        var live_carry: u64 = 0;
-        for (self.borrowed_nodes, 0..) |*borrowed, raw_id| {
-            if (!borrowed.*) continue;
-            if (raw_id >= values.len or values[raw_id] == null) {
-                borrowed.* = false;
-                continue;
+        for (self.storage.banks) |*bank| {
+            const lease = bank.lease orelse continue;
+            if (lease.unique()) {
+                self.reset_freed_bytes += self.storage.release(bank);
+            } else if (bank.chunk_output < values.len and values[bank.chunk_output] != null) {
+                self.reset_live_carry_values += 1;
             }
-            const slot = buffer_plan.slotForNode(@intCast(raw_id)) orelse {
-                borrowed.* = false;
-                continue;
-            };
-            if (slot.allocation == buffer_plan_mod.invalid_allocation) {
-                borrowed.* = false;
-                continue;
-            }
-            const alloc_index: usize = @intCast(slot.allocation);
-            if (alloc_index < live_allocations.len) live_allocations[alloc_index] = true;
-            live_carry += 1;
-        }
-        self.reset_live_carry_values += live_carry;
-
-        for (self.buffers, 0..) |maybe, idx| {
-            const ct = maybe orelse continue;
-            if (idx < live_allocations.len and live_allocations[idx]) continue;
-            const bytes = self.byte_sizes[idx];
-            cb.free(ct);
-            self.buffers[idx] = null;
-            self.byte_sizes[idx] = 0;
-            self.live_bytes -|= bytes;
-            self.reset_freed_bytes += bytes;
         }
     }
 
     fn recordStats(self: *const ChunkLocalOutputPool, stats: ?*PartitionExecutor.ExecutionStats) void {
         if (stats) |s| {
-            s.metal_chunk_local_output_peak_bytes = @max(s.metal_chunk_local_output_peak_bytes, self.peak_bytes);
-            s.metal_chunk_local_output_live_bytes = @max(s.metal_chunk_local_output_live_bytes, self.live_bytes);
-            s.metal_chunk_local_output_allocations += self.allocations;
-            s.metal_chunk_local_output_reuse_hits += self.reuse_hits;
-            s.metal_chunk_local_output_consumed_hints += self.consumed_hints;
-            s.metal_chunk_local_output_unconsumed_hints += self.unconsumed_hints;
-            s.metal_chunk_local_output_spill_bytes += self.spill_bytes;
+            s.metal_chunk_local_output_peak_bytes = @max(s.metal_chunk_local_output_peak_bytes, self.storage.peak_bytes);
+            s.metal_chunk_local_output_live_bytes = @max(s.metal_chunk_local_output_live_bytes, self.storage.live_bytes);
+            s.metal_chunk_local_output_allocations += self.storage.allocations;
+            s.metal_chunk_local_output_reuse_hits += self.storage.reuse_hits;
+            self.hints.accumulate(&s.metal_command_destinations.chunk_local);
+            s.metal_chunk_local_output_consumed_hints += self.hints.consumed;
+            s.metal_chunk_local_output_unconsumed_hints += self.hints.declined;
+            s.metal_chunk_local_output_spill_bytes += self.storage.spill_bytes;
             s.metal_chunk_local_output_alias_conflicts += self.alias_conflicts;
             s.metal_chunk_local_output_resets += self.reset_count;
             s.metal_chunk_local_output_reset_freed_bytes += self.reset_freed_bytes;
@@ -1353,6 +1489,290 @@ pub const MetalPartitionExecutor = struct {
         return &self.pe;
     }
 
+    pub fn ownsPartition(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend) bool {
+        if (actual.vtable != &vtable or backend.kind() != .metal or !ownedFramePolicyAvailable()) return false;
+        const self: *const MetalPartitionExecutor = @ptrCast(@alignCast(actual.ptr));
+        return self.owned and self.graph == graph and self.backend.ptr == backend.ptr and self.backend.vtable == backend.vtable;
+    }
+
+    /// Cold canonical-executor proof. The caller owns the actual provider's
+    /// metadata operation before touching the cached region plan. This reuses
+    /// the plan and reachability authority already used by real execution.
+    pub fn ownedFrameDispatchDecline(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, dispatch_requirements: ?*std.array_list.Managed(region_schedule.DispatchRequirement)) !?@import("../execution/owned_coverage.zig").Reason {
+        if (!ownsPartition(actual, graph, backend) or reachable.len != graph.nodeCount() or last_use.len != graph.nodeCount()) return .execution_path;
+        const self: *MetalPartitionExecutor = @ptrCast(@alignCast(actual.ptr));
+        var transposes: ?std.DynamicBitSetUnmanaged = null;
+        defer if (transposes) |*seen| seen.deinit(self.allocator);
+        for (nodes) |id| {
+            if (id >= reachable.len) return .execution_path;
+            if (!reachable[id]) continue;
+            const node = graph.node(id);
+            if (node.op == .parameter) {
+                if (!@import("../execution/host_ingress.zig").rawDType(node.output_shape.dtype)) return .input_representation;
+                continue;
+            }
+            if (node.op == .constant) {
+                // The executor materializes declared constants before beginFrame.
+                // Their typed Shared staging and Private storage are proved here.
+                const count = node.output_shape.numElements() orelse return .literal;
+                if (count <= 0 or count > std.math.maxInt(i32) or count != node.op.constant.data_len) return .literal;
+                const bytes = std.math.mul(usize, @intCast(count), node.output_shape.dtype.byteSize()) catch return .literal;
+                const functions = backend.vtable.kernels orelse return .literal;
+                if (!functions.accepts(backend.vtable)) return .literal;
+                const eligible = functions.physicalLiteralBindingSupported orelse return .literal;
+                if (!eligible(backend.ptr)) return .literal;
+                const query = functions.physicalLiteralInitializer orelse return .literal;
+                const initializer = (try query(backend.ptr, node.output_shape.dtype, bytes)) orelse return .literal;
+                if (initializer.staging.byte_size != bytes or initializer.staging.usage != .host_input or initializer.staging.admitted) return .literal;
+                continue;
+            }
+            // The region and elision checks below guard composite schedules
+            // that use a different owner than a standalone destination kernel.
+            // Regular RoPE descriptors derive positions in the shared kernel;
+            // the route separately verifies its exact specialized pipeline.
+            // Projection selection likewise pins the concrete slot and
+            // validates its schedule before assigning any destination.
+            if (node.op == .fused_layer_norm_backward) {
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = id } });
+            }
+            const descriptor = ops_mod.kernel_descriptor.lower(graph, id);
+            if (node.output_shape.dtype != .f32) {
+                const value = descriptor orelse return .operation;
+                if (!metal_compute_mod.supportsAssignedDescriptor(&value)) return .operation;
+            }
+            if (descriptor) |value| switch (value.operation) {
+                .gather => {
+                    if (value.input_shapes[1].dtype == .f32) {
+                        // F32 indices retain the generated kernel's conversion
+                        // and invalid-row behavior under an exact region owner.
+                        const gather = ops_mod.kernel_descriptor.GatherAddBias.match(graph, id) orelse return .input_representation;
+                        const pending = dispatch_requirements orelse return .deferred_producer;
+                        try pending.append(.{ .shared_region = .{ .producer = gather.producer, .consumer = id } });
+                    }
+                },
+                else => {},
+            };
+            // These exact heuristics run ahead of the physical branch. Even
+            // a supported descriptor cannot claim a producer they defer.
+            if (shouldDeferTransposeForLinearDot(graph, id, reachable, last_use)) {
+                const pending = dispatch_requirements orelse return .deferred_producer;
+                for (id + 1..consumerEnd(graph, id, last_use)) |consumer_id| {
+                    const consumer_node: NodeId = @intCast(consumer_id);
+                    if (!reachable[consumer_id] or std.mem.indexOfScalar(NodeId, graph.node(consumer_node).getInputs(), id) == null) continue;
+                    const matched = ops_mod.kernel_descriptor.TransposedRightDot.match(graph, consumer_node) orelse return .deferred_producer;
+                    if (matched.transpose != id) return .deferred_producer;
+                    try pending.append(.{ .shared_region = .{ .producer = id, .consumer = consumer_node } });
+                }
+                if (transposes == null) transposes = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, graph.nodeCount());
+                transposes.?.set(id);
+            }
+        }
+        var transient: ?RuntimeRegionPlan = null;
+        defer if (transient) |*plan| plan.deinit(self.allocator);
+        const plan = try self.runtimeRegionPlan(self.allocator, graph, nodes, graph.nodeCount(), reachable, last_use, null, &transient);
+        if (plan.deferred_products.len != nodes.len) return .backend_region;
+        for (nodes, plan.deferred_products) |id, product| {
+            if (product == .none) continue;
+            const pending = dispatch_requirements orelse return .deferred_producer;
+            try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
+        }
+        // Every omitted producer must be supplied by a selected region. The
+        // installation proof below also checks its exact external outputs.
+        var owned_pre_skips: usize = 0;
+        var paired_elisions: usize = 0;
+        for (plan.regions_by_pos, 0..) |region, position| switch (region) {
+            .none => {},
+            .q_linear => |projection| {
+                // Preserve the ordinary singleton decoder projection. Only its
+                // already prepared, direct dense slot may use the assigned output.
+                const descriptor = plan.descriptorAt(position) orelse return .operation;
+                if (descriptor.operation != .linear) return .operation;
+                const linear = descriptor.operation.linear;
+                const inputs = graph.node(projection.id).getInputs();
+                if (nodes[position] != projection.id or inputs.len != 2 or
+                    inputs[0] != projection.input_id or inputs[1] != projection.weight_id or
+                    linear.bias or linear.rows != projection.rows or linear.in_dim != projection.in_dim or
+                    linear.out_dim != projection.out_dim) return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .standalone_linear = projection.id });
+            },
+            .linear_qkv => |projection| {
+                // The grouped destination kernel issues at Q. Keep the
+                // ordinary schedule if another numerical node intervenes.
+                var next = position + 1;
+                for ([_]NodeId{ projection.k_id, projection.v_id }) |expected| {
+                    while (next < nodes.len and graph.node(nodes[next]).op == .parameter) next += 1;
+                    if (next == nodes.len or nodes[next] != expected) return .backend_region;
+                    next += 1;
+                }
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .qkv = .{
+                    .input = projection.input_id,
+                    .weights = .{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id },
+                    .outputs = .{ projection.q_id, projection.k_id, projection.v_id },
+                } });
+                paired_elisions += 2;
+            },
+            .grouped_linear_qkv_slice, .rms_norm_grouped_linear_qkv_slice => {
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .qkv = frameGroupedQkv(graph, region) orelse return .backend_region });
+                paired_elisions += switch (region) {
+                    .grouped_linear_qkv_slice => |value| @as(usize, @intCast(value.elidedNodeCount())),
+                    .rms_norm_grouped_linear_qkv_slice => |value| @as(usize, @intCast(value.elidedNodeCount())),
+                    else => unreachable,
+                };
+            },
+            .attention_output_residual => |p| {
+                // A functional graph owns its complete K/V operands. Mutable
+                // paged K/V and layer advancement belong to the incoming
+                // AttentionContext and use its original execution path.
+                if (!frameFunctionalAttention(graph, p)) return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .functional_attention = p.attention_id });
+                // The fused quantized projection is a separate program. A
+                // pinned dense projection proves the ordinary F32 fallback
+                // schedule (attention, optional norms, projection and add).
+                try pending.append(.{ .standalone_linear = p.linear_id });
+                for ([_]?NodeId{ p.pre_linear_norm_id, p.post_linear_norm_id }, [_]usize{ p.attention_input_size, p.hidden_size }) |node, dim| if (node) |norm| {
+                    const inputs = graph.node(norm).getInputs();
+                    if (inputs.len != 2) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = norm, .input = inputs[0], .weight = inputs[1], .rows = p.rows, .dim = dim, .eps = p.eps } });
+                };
+                paired_elisions += @intCast(p.elidedNodeCount());
+            },
+            .rms_norm_gated_ffn_residual, .gated_ffn_residual => {
+                const pending = dispatch_requirements orelse return .backend_region;
+                const ffn = if (region == .rms_norm_gated_ffn_residual) region.rms_norm_gated_ffn_residual.ffn else region.gated_ffn_residual;
+                const head = ops_mod.kernel_descriptor.pairedProjection(graph, ffn.pair_id, ffn.pair_second_id) orelse return .backend_region;
+                if (!head.hasDistinctF32Sources() or ffn.rows == 0) return .backend_region;
+                if (region == .rms_norm_gated_ffn_residual) {
+                    const rms = region.rms_norm_gated_ffn_residual;
+                    if (ffn.rows <= 1 or head.input != rms.norm_id) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = rms.norm_id, .input = rms.norm_input_id, .weight = rms.norm_weight_id, .dim = rms.norm_dim, .eps = rms.norm_eps, .rows = ffn.rows } });
+                }
+                try pending.append(.{ .dense_pair = .{ .input = head.input, .weights = head.weights[0..2].*, .outputs = head.outputs[0..2].* } });
+                try pending.append(.{ .standalone_linear = ffn.down_id });
+                if (ffn.post_down_norm_id) |id| {
+                    const norm = graph.node(id).getInputs();
+                    if (norm.len != 2 or norm[0] != ffn.down_id) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = id, .input = norm[0], .weight = norm[1], .dim = ffn.hidden_size, .eps = ffn.eps, .rows = ffn.rows } });
+                }
+                // The ordinary matcher pre-elides second, activation, product,
+                // down and add (and the post-down norm when present).
+                paired_elisions += 5 + @as(usize, @intFromBool(ffn.post_down_norm_id != null));
+            },
+            .ple_residual => |p| {
+                // Dense PLE issues two slot-backed projections, activation,
+                // product, and one fused RMS/residual. Quantized PLE has a
+                // different single-call schedule and must keep that owner.
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .ple_residual = p });
+                paired_elisions += @intCast(p.elidedNodeCount());
+            },
+            .lora_linear => |pattern| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                const adapter = physicalAdapter(graph, pattern) orelse return .backend_region;
+                try pending.append(.{ .adapter = adapter });
+                paired_elisions += 3 + @as(usize, @intFromBool(pattern.dropout_mul_id != null));
+            },
+            .lora_linear_qkv => |qkv| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                paired_elisions += (try appendQkvAdapters(graph, qkv, pending)) orelse return .backend_region;
+            },
+            .raw_linear_bias => |bias| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id } });
+                try pending.append(.{ .shared_region = .{ .producer = bias.dot.id, .consumer = bias.add_id } });
+                paired_elisions += 1;
+            },
+            .raw_linear_bias_pair => |pair| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                for ([_]RawLinearBiasPattern{ pair.first, pair.second }) |bias| {
+                    try pending.append(.{ .shared_region = .{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id } });
+                    try pending.append(.{ .shared_region = .{ .producer = bias.dot.id, .consumer = bias.add_id } });
+                }
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.dot.id, .consumer = pair.second.dot.id } });
+                paired_elisions += 3;
+            },
+            .raw_linear_pair => |pair| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.transpose_id, .consumer = pair.first.id } });
+                try pending.append(.{ .shared_region = .{ .producer = pair.second.transpose_id, .consumer = pair.second.id } });
+                // The executor elides the second dot. Both outputs must be
+                // published by the very same assigned dispatch.
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.id, .consumer = pair.second.id } });
+                paired_elisions += 1;
+            },
+            inline .lora_backward, .low_rank_lora_backward, .rank_adapter_backward => |pattern| {
+                const adapter = comptime @hasField(@TypeOf(pattern), "rhs_source_id");
+                const rhs = if (adapter) pattern.rhs_transpose_id else pattern.b_transpose_id;
+                const original = if (adapter) pattern.rhs_source_id else pattern.lora_b_id;
+                const inner = graph.node(rhs).inputs[0];
+                const private_rhs = !graphOutputContains(graph, rhs) and onlyReachableConsumerIs(graph, rhs, pattern.d_after_a_id, reachable, &.{});
+                const private_inner = inner != original and !graphOutputContains(graph, inner) and onlyReachableConsumerIs(graph, inner, rhs, reachable, &.{});
+                const recipe = @import("../execution/metal_adapter_gradient.zig").Plan.fromPattern(graph, pattern, plan.pre_skipped_by_region, private_rhs, private_inner) orelse return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .adapter_gradient = recipe });
+                paired_elisions += recipe.elided;
+                for (recipe.covered[0..recipe.count]) |id| if (plan.pre_skipped_by_region[id]) {
+                    owned_pre_skips += 1;
+                };
+            },
+            .ffn_gelu_backward => |ffn| {
+                const recipe = @import("../execution/metal_training_ffn.zig").Plan.backward(graph, ffn) orelse return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .training_ffn = recipe });
+                paired_elisions += 4;
+            },
+            .deberta_ffn_forward => |ffn| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                if (ffn.first_lora != null or ffn.second_lora != null) {
+                    paired_elisions += (try appendAdapterFfn(graph, ffn, pending)) orelse return .backend_region;
+                } else {
+                    const recipe = @import("../execution/metal_training_ffn.zig").Plan.forward(graph, ffn) orelse return .backend_region;
+                    try pending.append(.{ .training_ffn = recipe });
+                    paired_elisions += 4;
+                }
+            },
+            .deberta_encoder_lora_layer => |layer| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                paired_elisions += (try appendAdapterFfn(graph, layer.ffn, pending)) orelse return .backend_region;
+                if (layer.layer_norm_id == null_node) continue;
+                if (layer.norm_decomposition == null and graph.node(layer.layer_norm_id).op != .fused_layer_norm) return .backend_region;
+                try pending.append(.{ .adapter_norm = .{ .operands = .{ layer.ffn.output_add_id, layer.ffn.input_id, layer.layer_norm_weight_id, layer.layer_norm_bias_id }, .sum = layer.residual_add_id, .output = layer.layer_norm_id, .rows = layer.ffn.rows, .dim = layer.ffn.hidden_size, .eps = layer.norm_eps, .decomposition = layer.norm_decomposition } });
+                paired_elisions += 2;
+            },
+            .raw_linear_dot => |dot| {
+                // A planned transpose group must replace this exact edge.
+                const needed = transposes orelse return .backend_region;
+                if (!needed.isSet(dot.transpose_id)) return .backend_region;
+            },
+            else => return .backend_region,
+        };
+        if (plan.pre_skipped_node_count != owned_pre_skips) return .backend_region;
+        if (plan.elided_node_count != paired_elisions) return .backend_region;
+        for (nodes, 0..) |id, position| {
+            if (!reachable[id] or graph.node(id).op == .parameter or graph.node(id).op == .constant) continue;
+            if (plan.descriptorAt(position) != null or @import("../execution/metadata_alias.zig").Plan.lower(graph, id, .metal) != null) continue;
+            // Neither the broadcast add nor the F32-index gather needs a
+            // standalone route when the prepared region proves the exact edge.
+            if (dispatch_requirements) |pending| {
+                for (pending.items) |requirement| {
+                    if (requirement == .adapter_gradient and requirement.adapter_gradient.covers(id)) break;
+                    if (requirement == .training_ffn and requirement.training_ffn.covers(id)) break;
+                    if (requirement == .qkv and requirement.qkv.covers(id)) break;
+                    if (requirement == .dense_pair and std.mem.indexOfScalar(NodeId, &requirement.dense_pair.outputs, id) != null) break;
+                    if (requirement == .adapter and requirement.adapter.covers(id)) break;
+                    if (requirement == .adapter_norm and requirement.adapter_norm.covers(id)) break;
+                    if (requirement == .shared_region and
+                        (requirement.shared_region.producer == id or requirement.shared_region.consumer == id)) break;
+                } else return .operation;
+            } else return .operation;
+        }
+        return null;
+    }
+
     fn executeFn(
         ctx: *anyopaque,
         values: []?CT,
@@ -1375,25 +1795,18 @@ pub const MetalPartitionExecutor = struct {
             view.deinit(self.allocator);
             self.partition_view = null;
         }
-        self.output_pool.deinit(self.allocator, self.backend);
+        self.output_pool.deinit(self.allocator);
         if (self.owned) self.allocator.destroy(self);
     }
 
     fn ensureOutputPool(
         self: *MetalPartitionExecutor,
-        cb: *const ComputeBackend,
         buffer_plan: *const buffer_plan_mod.BufferPlan,
     ) !void {
         const allocation_count = buffer_plan.allocations.len;
-        if (self.output_pool.built and self.output_pool.buffers.len == allocation_count) return;
-        self.output_pool.deinit(self.allocator, cb);
-        const buffers = try self.allocator.alloc(?CT, allocation_count);
-        errdefer self.allocator.free(buffers);
-        @memset(buffers, null);
-        const byte_sizes = try self.allocator.alloc(u64, allocation_count);
-        errdefer self.allocator.free(byte_sizes);
-        @memset(byte_sizes, 0);
-        self.output_pool = .{ .buffers = buffers, .byte_sizes = byte_sizes, .built = true };
+        if (self.output_pool.built and self.output_pool.banks.len == allocation_count) return;
+        self.output_pool.deinit(self.allocator);
+        self.output_pool = try OutputBufferPool.init(self.allocator, allocation_count);
     }
 
     /// Borrowed pool view for `node_id`'s planned allocation, or null if not
@@ -1408,24 +1821,14 @@ pub const MetalPartitionExecutor = struct {
         values: []const ?CT,
         node_id: NodeId,
     ) ?CT {
-        if (!self.output_pool.built) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const out_shape = node.output_shape;
-        const byte_len = outputByteLen(out_shape) orelse return null;
+        const bank = self.output_pool.candidate(graph, buffer_plan, node_id, true) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (byte_len < slotBoundOutputMinBytes()) return null;
-        if (allocation.byte_size < byte_len) return null;
+        if (bank.capacity < byte_len) return null;
         if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) return null;
-        const pool_ct = self.output_pool.ensureBuffer(cb, slot.allocation, byte_len) orelse return null;
-        return viewCtForShape(cb, pool_ct, out_shape) catch null;
+        const pool_ct = self.output_pool.ensureBuffer(cb, slot.allocation, byte_len, slotBoundOutputPoolMaxBytes) orelse return null;
+        return viewCtForShape(cb, pool_ct, slot.desc.shape) catch null;
     }
 
     fn partitionBufferView(
@@ -1473,7 +1876,7 @@ pub const MetalPartitionExecutor = struct {
 
         if (self.owned) {
             if (self.runtime_region_plan) |plan| {
-                if (plan.matches(node_ids, value_count)) {
+                if (plan.matches(graph, node_ids, value_count, reachable, last_use)) {
                     if (stats) |s| s.runtime_region_plan_reuses += 1;
                     return plan;
                 }
@@ -1508,6 +1911,7 @@ pub const MetalPartitionExecutor = struct {
         const allocator = exec_ctx.allocator orelse self.allocator;
         const graph = exec_ctx.graph orelse self.graph;
         const cb = exec_ctx.backend orelse self.backend;
+        const preparation_scope = metal_compute_mod.nextPreparationNonce();
         const reachable = exec_ctx.reachable orelse return error.MissingPartitionExecutionContext;
         const last_use = exec_ctx.last_use orelse return error.MissingPartitionExecutionContext;
         const buffer_plan = exec_ctx.buffer_plan orelse return error.MissingPartitionExecutionContext;
@@ -1547,11 +1951,23 @@ pub const MetalPartitionExecutor = struct {
             );
         }
 
+        const options = exec_ctx.options orelse interpreter.ExecuteOptions{
+            .attention = if (exec_ctx.attention) |attention| attention.* else null,
+            .embedding_ids = exec_ctx.embedding_ids,
+        };
+
+        // A synchronous physical region owns its output and workspace banks.
+        // Avoid the legacy partition's reservations and metadata caches before
+        // entering that region. Its full coverage and profile are checked below.
+        const synchronous_regions = usesSynchronousPhysicalRegions(options);
         const chunk_ops = frameChunkOpsForExecution(exec_ctx.options);
         const planned_primitives = if (exec_ctx.options) |opts| opts.planned_device_execution else false;
+        const owned_frame = if (options.physical_frame) |frame| frame.pool.completeOwnedPayload() != null and frame.pool.metal_frame_dispatch else false;
+        if (owned_frame and !ownedFramePolicyAvailable()) return error.PreparedMetalFramePolicyChanged;
+        const compatibility_banks = !owned_frame and !synchronous_regions;
         const graph_plan_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-        if (reservePartitionGraphPlanForExecution(chunk_ops) or
-            (planned_primitives and !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)))
+        if (compatibility_banks and (reservePartitionGraphPlanForExecution(chunk_ops) or
+            (planned_primitives and !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false))))
         {
             var metal_graph_plan = try buildMetalGraphPlan(allocator, buffer_plan, partition_view);
             defer metal_graph_plan.deinit(allocator);
@@ -1571,23 +1987,25 @@ pub const MetalPartitionExecutor = struct {
 
         // Phase-0 slot-bound output pool (persistent executor only). Binds
         // node outputs to fixed device buffers reused across steps.
-        const slot_bound_outputs = self.owned and cb.kind() == .metal and slotBoundOutputsEnabled();
-        if (slot_bound_outputs) self.ensureOutputPool(cb, buffer_plan) catch {};
-        const eager_arena_outputs = self.owned and cb.kind() == .metal and metalEagerArenaEnabled();
+        const slot_bound_outputs = compatibility_banks and self.owned and cb.kind() == .metal and slotBoundOutputsEnabled();
+        var slot_bound_hints: OutputHintCounts = .{};
+        if (slot_bound_outputs) self.ensureOutputPool(buffer_plan) catch {};
+        const runtime_commands_enabled = !metalPartitionRuntimeCommandsDisabled();
+        const eager_arena_outputs = compatibility_banks and self.owned and cb.kind() == .metal and metalEagerArenaEnabled();
         var eager_arena = MetalEagerArena{};
-        defer eager_arena.deinit(allocator, cb);
+        defer eager_arena.storage.deinit(allocator);
         if (eager_arena_outputs) {
-            eager_arena.init(allocator, buffer_plan.allocations.len) catch {};
+            eager_arena.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
         }
-        const chunk_local_outputs = self.owned and cb.kind() == .metal and chunk_ops > 0 and metalChunkLocalOutputsEnabled();
+        const chunk_local_outputs = compatibility_banks and self.owned and cb.kind() == .metal and chunk_ops > 0 and metalChunkLocalOutputsEnabled();
         var chunk_local_pool = ChunkLocalOutputPool{};
-        defer chunk_local_pool.deinit(allocator, cb);
+        defer chunk_local_pool.storage.deinit(allocator);
         if (chunk_local_outputs) {
-            chunk_local_pool.init(allocator, buffer_plan.allocations.len, values.len) catch {};
+            chunk_local_pool.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
         }
         var resident_input_cache = ResidentInputCache{};
         defer resident_input_cache.deinit(allocator, cb);
-        const resident_input_cache_enabled = self.owned and cb.kind() == .metal and (gatherPromoteInputEnabled() or reducePromoteInputEnabled());
+        const resident_input_cache_enabled = compatibility_banks and self.owned and cb.kind() == .metal and (gatherPromoteInputEnabled() or reducePromoteInputEnabled());
         if (resident_input_cache_enabled) {
             try resident_input_cache.init(allocator, graph, node_ids);
         }
@@ -1596,11 +2014,6 @@ pub const MetalPartitionExecutor = struct {
         else
             null;
 
-        const options = exec_ctx.options orelse interpreter.ExecuteOptions{
-            .attention = if (exec_ctx.attention) |attention| attention.* else null,
-            .embedding_ids = exec_ctx.embedding_ids,
-        };
-
         var local_owned_runtime_transfers = std.AutoHashMapUnmanaged(NodeId, void).empty;
         defer local_owned_runtime_transfers.deinit(allocator);
         var effective_exec_ctx = exec_ctx;
@@ -1608,18 +2021,10 @@ pub const MetalPartitionExecutor = struct {
             effective_exec_ctx.owned_runtime_transfers = &local_owned_runtime_transfers;
         }
 
-        var rt_map = std.AutoHashMapUnmanaged(NodeId, CT).empty;
-        defer rt_map.deinit(allocator);
-        var donated = std.AutoHashMapUnmanaged(NodeId, void).empty;
-        defer donated.deinit(allocator);
-        if (options.runtime_inputs) |inputs| {
-            for (inputs, 0..) |ri, idx| {
-                try rt_map.put(allocator, ri.node_id, ri.value);
-                if (options.donate) |donate| {
-                    if (idx < donate.len and donate[idx]) try donated.put(allocator, ri.node_id, {});
-                }
-            }
-        }
+        var runtime_input_index = try exec_ctx.runtimeInputIndex(allocator, options);
+        defer runtime_input_index.deinit(allocator);
+        const rt_map = runtime_input_index.values;
+        const donated = runtime_input_index.donated;
 
         if (trace_nodes) std.debug.print("graph_executor_node_trace: materialize_runtime_inputs_begin partition={d}\n", .{partition_index});
         if (trace_progress) std.debug.print("metal_partition_progress: phase=materialize_runtime_inputs_begin partition={d}\n", .{partition_index});
@@ -1657,6 +2062,16 @@ pub const MetalPartitionExecutor = struct {
         if (trace_progress) std.debug.print("metal_partition_progress: phase=materialize_parameters_end partition={d}\n", .{partition_index});
         if (trace_nodes) std.debug.print("graph_executor_node_trace: materialize_parameters_end partition={d}\n", .{partition_index});
 
+        // A complete explicitly synchronous projection partition owns all
+        // numerical nodes. Validate the actual operation Claim and full cover
+        // BEFORE changing the ordinary frame/fusion path or writing any output.
+        if (synchronous_regions) {
+            if (options.physical_frame.?.metal_device_copy_pending) return error.PreparedMetalFrameDispatchChanged;
+
+            try executeSynchronousPhysicalRegions(graph, cb, node_ids, reachable, values, value_device, device_id, options, exec_ctx.stats);
+            return;
+        }
+
         if (trace_nodes) std.debug.print("graph_executor_node_trace: materialize_constants_begin partition={d}\n", .{partition_index});
         if (trace_progress) std.debug.print("metal_partition_progress: phase=materialize_constants_begin partition={d}\n", .{partition_index});
         const constants_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
@@ -1668,6 +2083,8 @@ pub const MetalPartitionExecutor = struct {
             node_ids,
             reachable,
             device_id,
+            options.physical_frame,
+            owned_frame,
         );
         if (collect_loop_profile) loop_profile.materialize_constants_ns += metalPartitionElapsedNs(constants_start_ns, metalPartitionNowNs());
         if (trace_progress) std.debug.print("metal_partition_progress: phase=materialize_constants_end partition={d}\n", .{partition_index});
@@ -1676,7 +2093,7 @@ pub const MetalPartitionExecutor = struct {
         var transient_runtime_region_plan: ?RuntimeRegionPlan = null;
         defer if (transient_runtime_region_plan) |*plan| plan.deinit(allocator);
         const runtime_region_plan_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-        const runtime_region_plan = try self.runtimeRegionPlan(
+        const runtime_region_plan = if (owned_frame) RuntimeRegionPlan{} else try self.runtimeRegionPlan(
             allocator,
             graph,
             node_ids,
@@ -1688,9 +2105,9 @@ pub const MetalPartitionExecutor = struct {
         );
         if (collect_loop_profile) loop_profile.runtime_region_plan_ns += metalPartitionElapsedNs(runtime_region_plan_start_ns, metalPartitionNowNs());
         if (trace_progress) std.debug.print("metal_partition_progress: phase=runtime_region_plan_ready partition={d} regions={d}\n", .{ partition_index, runtime_region_plan.region_count });
-        if (traceRuntimeRegionsEnabled()) printRuntimeRegionPlanSummary(graph, runtime_region_plan, partition_index);
+        if (traceRuntimeRegionsEnabled() and !owned_frame) printRuntimeRegionPlanSummary(graph, runtime_region_plan, partition_index);
         if (metalPartitionOpRunsEnabled()) printMetalPartitionOpRuns(graph, node_ids, reachable, last_use, partition_index);
-        if (exec_ctx.stats) |stats| {
+        if (!owned_frame) if (exec_ctx.stats) |stats| {
             stats.runtime_region_plan_active_regions += runtime_region_plan.region_count;
             stats.runtime_region_plan_covered_nodes += runtime_region_plan.covered_node_count;
             stats.runtime_region_plan_elided_nodes += runtime_region_plan.elided_node_count;
@@ -1700,13 +2117,16 @@ pub const MetalPartitionExecutor = struct {
             if (frame_eligibility.eligible()) {
                 stats.runtime_frame_metadata_ready += 1;
             }
-        }
+        };
 
         if (trace_nodes) std.debug.print("graph_executor_node_trace: begin_frame_begin partition={d}\n", .{partition_index});
         if (trace_progress) std.debug.print("metal_partition_progress: phase=begin_frame_begin partition={d}\n", .{partition_index});
         const begin_frame_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-        var frame_active = if (metalPartitionFrameDisabled() or (!planned_primitives and runtime_region_plan.region_count == 0)) false else try cb.decoderRuntimeBeginFrame();
+        var frame_active = if (metalPartitionFrameDisabled() or (!owned_frame and !planned_primitives and runtime_region_plan.region_count == 0)) false else try cb.decoderRuntimeBeginFrame();
         errdefer if (frame_active) cb.decoderRuntimeCancelFrame() catch {};
+        if (owned_frame and !frame_active) return error.PreparedMetalFrameDispatchChanged;
+        if (options.physical_frame) |frame| try frame.encodeMetalDeviceInputs(cb);
+
         if (collect_loop_profile) loop_profile.begin_frame_ns += metalPartitionElapsedNs(begin_frame_start_ns, metalPartitionNowNs());
         if (trace_progress) std.debug.print("metal_partition_progress: phase=begin_frame_end partition={d} active={}\n", .{ partition_index, frame_active });
         if (trace_nodes) std.debug.print("graph_executor_node_trace: begin_frame_end partition={d} active={}\n", .{ partition_index, frame_active });
@@ -1714,26 +2134,30 @@ pub const MetalPartitionExecutor = struct {
             try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
         else
             metal_compute_mod.MetalCompute.PlannedGraphScope{};
-        errdefer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
 
         // Coarse frame chunking: split the single frame every `chunk_ops`
         // executed nodes so dead/pooled device buffers release mid-step.
         var chunk_executed: usize = 0;
 
         var exec_state = interpreter.ExecState{
+            .allocator = allocator,
             .attention_layer = if (exec_ctx.attention_layer) |layer| layer.* else 0,
             .options = options,
             .last_use = last_use,
             .pair_second = if (exec_ctx.pair_second) |pair| pair.* else null,
         };
+        // The explicit command branch below owns Metal bank eligibility and
+        // its frame completion proof. Interpreter fallbacks retain their
+        // ordinary allocation path, including inside caller-owned frames.
+        exec_state.options.physical_frame = null;
 
         // Per-step disentangled-attention padding-mask cache (computed once,
-        // reused across all attention calls this step — see AttnMaskCache).
+        // shared by attention calls that consume the same bias node).
         var attn_mask_cache: AttnMaskCache = .{};
         defer if (attn_mask_cache.mask) |m| allocator.free(m);
         defer exec_state.freeMoeState();
 
-        const skipped_nodes = try allocator.alloc(bool, values.len);
+        const skipped_nodes: []bool = if (owned_frame) &.{} else try allocator.alloc(bool, values.len);
         defer allocator.free(skipped_nodes);
         @memset(skipped_nodes, false);
 
@@ -1759,14 +2183,14 @@ pub const MetalPartitionExecutor = struct {
         // materializes bottom-up. The element-count bound keeps the walk
         // from protecting real fusion targets: large interiors (hidden
         // states, attention scores, per-element losses) terminate it.
-        const elision_protected_nodes = try allocator.alloc(bool, values.len);
+        const elision_protected_nodes: []bool = if (owned_frame) &.{} else try allocator.alloc(bool, values.len);
         defer allocator.free(elision_protected_nodes);
         @memset(elision_protected_nodes, false);
-        // TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 leaves the
+        // ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 leaves the
         // protection set empty, disabling every downstream use of the
         // mechanism (skip override, defer-heuristic exemption) at its
         // single source.
-        if (!graphOutputElisionOverrideDisabled()) {
+        if (!owned_frame and !graphOutputElisionOverrideDisabled()) {
             var protect_worklist = std.ArrayListUnmanaged(NodeId).empty;
             defer protect_worklist.deinit(allocator);
             for (graph.outputs.items) |output_id| {
@@ -1795,50 +2219,41 @@ pub const MetalPartitionExecutor = struct {
             }
         }
 
-        try prepareRuntimeRegionPlan(
-            graph,
-            cb,
-            values,
-            value_device,
-            device_id,
-            runtime_region_plan,
-            exec_ctx.stats,
-        );
+        if (!owned_frame) {
+            try prepareRuntimeRegionPlan(
+                graph,
+                cb,
+                values,
+                value_device,
+                device_id,
+                runtime_region_plan,
+                preparation_scope,
+                exec_ctx.stats,
+            );
 
-        applyRuntimeRegionPreSkippedNodes(
-            graph,
-            runtime_region_plan,
-            skipped_nodes,
-            elision_protected_nodes,
-            rt_map,
-            exec_ctx.stats,
-        );
-
-        // Precompute per-node consumer counts (capped at 2) once so the mul-for-add
-        // deferral checks in the loop below are O(1) instead of an O(nodes) scan
-        // each — avoids an O(nodes^2) term on the per-step hot path.
-        const reachable_use_counts = try computeReachableUseCountsCapped(allocator, graph, reachable);
-        defer allocator.free(reachable_use_counts);
-
-        // Precompute, per node, the last position in node_ids where it is consumed
-        // as an input (stored as pos+1; 0 = never) plus a graph-output flag, so the
-        // "referenced after this position" query in the skip path below is O(1)
-        // instead of an O(remaining-nodes) scan per skipped node.
-        const partition_last_ref_plus1 = try allocator.alloc(usize, graph.nodeCount());
-        defer allocator.free(partition_last_ref_plus1);
-        @memset(partition_last_ref_plus1, 0);
-        for (node_ids, 0..) |ref_node_id, ref_pos| {
-            for (graph.node(ref_node_id).getInputs()) |input_id| {
-                if (input_id == null_node or input_id >= graph.nodeCount()) continue;
-                partition_last_ref_plus1[@intCast(input_id)] = ref_pos + 1;
-            }
+            applyRuntimeRegionPreSkippedNodes(
+                graph,
+                runtime_region_plan,
+                skipped_nodes,
+                elision_protected_nodes,
+                rt_map,
+                exec_ctx.stats,
+            );
         }
-        const partition_is_output = try allocator.alloc(bool, graph.nodeCount());
-        defer allocator.free(partition_is_output);
-        @memset(partition_is_output, false);
-        for (graph.outputs.items) |output_id| {
-            if (output_id != null_node and output_id < graph.nodeCount()) partition_is_output[@intCast(output_id)] = true;
-        }
+
+        // The opt-out compatibility route still uses the same fusion proof.
+        const transient_products = if (!owned_frame and runtime_region_plan.deferred_products.len != node_ids.len)
+            try planDeferredProducts(allocator, graph, node_ids, reachable, last_use)
+        else
+            &.{};
+        defer allocator.free(transient_products);
+        const deferred_products = if (transient_products.len != 0) transient_products else runtime_region_plan.deferred_products;
+        const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
+        const references: PartitionReferences = if (!owned_frame or chunk_ops > 0 or expired_boundary_threshold > 0)
+            try .init(allocator, graph, node_ids, partition_view.transfers_out)
+        else
+            .{};
+        defer allocator.free(references.last);
 
         var node_pos: usize = 0;
         while (node_pos < node_ids.len) : (node_pos += 1) {
@@ -1847,6 +2262,7 @@ pub const MetalPartitionExecutor = struct {
             if (collect_loop_profile) loop_profile.nodes += 1;
             const i: usize = @intCast(node_id);
             if (i >= reachable.len or !reachable[i]) continue;
+            if (owned_frame and graph.node(node_id).op == .constant and options.physical_frame.?.pool.baked_region_literals.contains(node_id)) continue;
             if (i < skipped_nodes.len and skipped_nodes[i]) {
                 traceMetalValueLifetime("top_skip_continue", node_id, node_id);
                 if (traceRuntimeRegionsEnabled()) {
@@ -1860,9 +2276,7 @@ pub const MetalPartitionExecutor = struct {
                 }
                 const protected_output = i < elision_protected_nodes.len and elision_protected_nodes[i];
                 const region_pre_skipped = i < runtime_region_plan.pre_skipped_by_region.len and runtime_region_plan.pre_skipped_by_region[i];
-                // Equivalent to valueReferencedAfterBoundary(graph, node_ids, node_pos, node_id)
-                // but O(1) via the precomputed last-reference-position + output flags.
-                const future_consumer = partition_is_output[i] or partition_last_ref_plus1[i] > node_pos + 1;
+                const future_consumer = references.usedFrom(node_id, node_pos + 1);
                 if (!protected_output and (region_pre_skipped or !future_consumer)) continue;
                 if (future_consumer and values[i] != null) continue;
                 // A fused pattern / runtime region elided this node as
@@ -1918,13 +2332,38 @@ pub const MetalPartitionExecutor = struct {
 
             if (graph.node(node_id).op == .fused_from_float32) continue;
 
+            if (owned_frame) {
+                const frame = options.physical_frame.?;
+                if (try @import("../execution/region_dispatch.zig").execute(frame, cb, node_id, values)) |installed| {
+                    if (installed.owner.entry_node == node_id) {
+                        for (installed.outputs) |output| value_device[output.slot.node] = device_id;
+                        if (options.execution_control) |control| try control.check();
+                        if (exec_ctx.stats) |stats| {
+                            stats.runtime_region_plan_dispatches += 1;
+                            stats.runtime_region_plan_active_regions += 1;
+                            stats.runtime_region_plan_covered_nodes += installed.owner.covered_nodes.len;
+                            stats.runtime_region_plan_elided_nodes += installed.owner.covered_nodes.len - 1;
+                        }
+                        for (installed.owner.input_nodes) |input| {
+                            if (last_use[input] != node_id) continue;
+                            if (rt_map.contains(input) and !donated.contains(input) and !effective_exec_ctx.ownsRuntimeTransfer(input)) continue;
+                            if (values[input]) |value| {
+                                cb.free(value);
+                                values[input] = null;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Defer heuristics may not skip override-protected nodes (graph
             // outputs / scalar-tail producers): the loop never revisits a
             // node's position, so a protected node deferred here would rely
             // on a consumer fusing it — which writes the consumer's slot,
             // not this one.
             const node_elision_protected = i < elision_protected_nodes.len and elision_protected_nodes[i];
-            const defer_allowed = deferredProducerConsumerStaysInFrameChunk(
+            const defer_allowed = !owned_frame and deferredProducerConsumerStaysInFrameChunk(
                 node_ids,
                 node_pos,
                 node_id,
@@ -1932,13 +2371,9 @@ pub const MetalPartitionExecutor = struct {
                 chunk_executed,
                 last_use,
             );
-            if (defer_allowed and !node_elision_protected and shouldDeferScaleMulForAdd(graph, node_id, reachable, last_use, reachable_use_counts)) {
-                traceMetalValueLifetime("defer_scale_mul_for_add", node_id, @intCast(last_use[i]));
-                skipped_nodes[i] = true;
-                continue;
-            }
-            if (defer_allowed and !node_elision_protected and shouldDeferElementwiseMulForAdd(graph, node_id, reachable, last_use, reachable_use_counts)) {
-                traceMetalValueLifetime("defer_elementwise_mul_for_add", node_id, @intCast(last_use[i]));
+            if (defer_allowed and !node_elision_protected and deferred_products[node_pos] != .none) {
+                const reason = if (deferred_products[node_pos] == .scale) "defer_scale_mul_for_add" else "defer_elementwise_mul_for_add";
+                traceMetalValueLifetime(reason, node_id, @intCast(last_use[i]));
                 skipped_nodes[i] = true;
                 continue;
             }
@@ -1968,8 +2403,8 @@ pub const MetalPartitionExecutor = struct {
             // consume it directly, so keep deferring them under chunked
             // batch-32 training to avoid materializing hundreds of A/B/head
             // weight transposes before their fused regions run.
-            if (!node_elision_protected and shouldDeferTransposeForLinearDot(graph, node_id, reachable, last_use) and
-                (defer_allowed or transposeSourceIsWeightParameter(graph, node_id)))
+            if (!owned_frame and !node_elision_protected and (defer_allowed or transposeSourceIsWeightParameter(graph, node_id)) and
+                shouldDeferTransposeForLinearDot(graph, node_id, reachable, last_use))
             {
                 skipped_nodes[i] = true;
                 continue;
@@ -1987,12 +2422,16 @@ pub const MetalPartitionExecutor = struct {
             const op_plan = partition_plan.operatorPlanForNode(node_id);
             var execution_kind: ?MetalExecutionKind = null;
             if (trace_node_progress) std.debug.print("metal_partition_progress: phase=planned_region_begin partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
-            const runtime_region = runtime_region_plan.regionAt(node_pos, node_id, node_ids);
+            // Attestation excludes region schedules and deferred producers.
+            // Keep complete frames on assigned dispatch after admission.
+            const runtime_region: RuntimeRegion = if (owned_frame) .{ .none = {} } else runtime_region_plan.regionAt(node_pos, node_id, node_ids);
             const region_start_ns = if (collect_op_stats) metalPartitionNowNs() else 0;
             const planned_region_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-            if (try tryExecutePlannedRuntimeRegion(
+            if (!owned_frame and try tryExecutePlannedRuntimeRegion(
                 runtime_region,
                 runtime_region_plan.preparedPtrAt(node_pos, node_id, node_ids),
+                runtime_region_plan.sourceStateAt(node_pos),
+                preparation_scope,
                 allocator,
                 graph,
                 cb,
@@ -2024,7 +2463,7 @@ pub const MetalPartitionExecutor = struct {
                 if (trace_node_progress) std.debug.print("metal_partition_progress: phase=planned_region_miss partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
                 if (trace_node_progress) std.debug.print("metal_partition_progress: phase=fused_pattern_begin partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
                 const fused_pattern_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-                if (try tryExecuteFusedMetalGraphPattern(
+                if (!owned_frame and try tryExecuteFusedMetalGraphPattern(
                     allocator,
                     graph,
                     cb,
@@ -2054,11 +2493,37 @@ pub const MetalPartitionExecutor = struct {
                     if (trace_node_progress) std.debug.print("metal_partition_progress: phase=fused_pattern_miss partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
                     if (trace_node_progress) std.debug.print("metal_partition_progress: phase=metal_command_begin partition={d} pos={d} node={}\n", .{ partition_index, node_pos, node_id });
                     const command_path_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
+                    // Keep tuned regions and graph fusions ahead of generic
+                    // descriptor dispatch. Once that choice reaches this
+                    // assigned branch, bind the common plan's output directly
+                    // instead of allocating another device-specific hint.
+                    const physical_output: ?CT = physical: {
+                        // An owned frame is drained (or cancelled on error)
+                        // before this invocation releases its storage bank.
+                        // A caller-owned frame can remain unsubmitted beyond
+                        // that lifetime; keep its existing allocation path.
+                        if (!frame_active) break :physical null;
+                        if (!runtime_commands_enabled) break :physical null;
+                        const frame = options.physical_frame orelse break :physical null;
+                        // Complete frames use the descriptor already bound to their
+                        // selected route. Compatibility still requires a legacy hint.
+                        if (!owned_frame and runtime_region_plan.descriptorAt(node_pos) == null and !frame.hasPreparedMetadataAlias(node_id)) break :physical null;
+                        // Metal may intentionally leave a producer absent so
+                        // the command path below can fold it into its consumer
+                        // (broadcasts, scales and transposes, for example).
+                        // A frozen descriptor is usable only once all of its
+                        // ordinary operands have actually been materialized.
+                        for (graph.node(node_id).getInputs()) |input| {
+                            if (valueFor(values, input) == null) break :physical null;
+                        }
+                        break :physical try frame.execute(cb, values, node_id, try interpreter.ropePositionOverride(exec_state.options.attention));
+                    };
+                    if (owned_frame and physical_output == null) return error.PreparedMetalFrameDispatchChanged;
                     var output_hint_source: ?OutputHintSource = null;
-                    const output_hint: ?CT = blk: {
+                    const output_hint: ?CT = if (physical_output != null or !runtime_commands_enabled) null else blk: {
                         if (chunk_local_outputs) {
                             if (currentFrameChunkBoundaryPos(node_ids.len, node_pos, chunk_ops, chunk_executed)) |chunk_boundary_pos| {
-                                if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, node_id)) |hint| {
+                                if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, references, node_id)) |hint| {
                                     output_hint_source = .chunk_local;
                                     break :blk hint;
                                 }
@@ -2066,14 +2531,13 @@ pub const MetalPartitionExecutor = struct {
                         }
                         if (eager_arena_outputs) {
                             if (metalEagerArenaReclaimAliasesEnabled()) {
-                                _ = try eager_arena.reclaimDeadAliasesForNode(
-                                    allocator,
+                                _ = eager_arena.reclaimDeadAliasesForNode(
+                                    references,
                                     graph,
                                     cb,
                                     buffer_plan,
                                     values,
                                     value_device,
-                                    node_ids,
                                     node_pos,
                                     node_id,
                                     device_id,
@@ -2097,40 +2561,39 @@ pub const MetalPartitionExecutor = struct {
                         }
                         break :blk null;
                     };
-                    const command_output_opt = if (!metalPartitionRuntimeCommandsDisabled())
-                        try tryExecuteMetalCommand(allocator, graph, cb, values, node_id, op_plan, &exec_state, output_hint, &attn_mask_cache, exec_ctx.stats, resident_input_cache_ptr)
-                    else
-                        null;
+                    const command_output_opt = command: {
+                        // Frame statistics account this dispatch once at the
+                        // shared runtime boundary, including actual backing.
+                        if (physical_output) |output| break :command output;
+                        if (!runtime_commands_enabled) break :command null;
+                        errdefer if (output_hint) |hint| cb.free(hint);
+                        if (runtime_region_plan.descriptorAt(node_pos)) |descriptor| {
+                            if (try tryExecuteAssignedMetal(cb, descriptor, graph.node(node_id).getInputs(), values, output_hint, if (descriptor.operation == .rope) (try interpreter.ropePositionOverride(exec_state.options.attention)) else null)) |output| {
+                                if (exec_ctx.stats) |stats| stats.assigned_kernel_dispatches += 1;
+                                break :command output;
+                            }
+                        }
+                        break :command try tryExecuteMetalCommand(allocator, graph, cb, values, node_id, op_plan, &exec_state, output_hint, &attn_mask_cache, exec_ctx.stats, resident_input_cache_ptr);
+                    };
                     // Free an unconsumed pooled-output view (op didn't take the hint).
                     if (output_hint) |hint| {
                         const consumed = if (command_output_opt) |co| co == hint else false;
-                        switch (output_hint_source orelse .slot_bound_pool) {
-                            .chunk_local => {
-                                if (consumed) {
-                                    chunk_local_pool.recordConsumedHint();
-                                } else {
-                                    if (traceChunkLocalOutputHintsEnabled()) {
-                                        const hinted_node = graph.node(node_id);
-                                        std.debug.print(
-                                            "metal_chunk_local_output_hint: unconsumed node={d} op={s} source=chunk_local\n",
-                                            .{ node_id, @tagName(hinted_node.op) },
-                                        );
-                                    }
-                                    cb.free(hint);
-                                    chunk_local_pool.discardUnconsumedHintForNode(cb, buffer_plan, node_id);
-                                }
-                            },
-                            .slot_bound_pool => {
-                                if (consumed) {
-                                    slot_bound_consumed_total += 1;
-                                } else {
-                                    slot_bound_fallback_total += 1;
-                                    cb.free(hint);
-                                }
-                            },
-                            .eager_arena => {
-                                if (!consumed) cb.free(hint);
-                            },
+                        const source = output_hint_source.?;
+                        const counts = switch (source) {
+                            .chunk_local => &chunk_local_pool.hints,
+                            .slot_bound_pool => &slot_bound_hints,
+                            .eager_arena => &eager_arena.hints,
+                        };
+                        counts.record(consumed);
+                        if (!consumed) {
+                            cb.free(hint);
+                            if (source == .chunk_local) {
+                                if (traceChunkLocalOutputHintsEnabled()) std.debug.print(
+                                    "metal_chunk_local_output_hint: unconsumed node={d} op={s} source=chunk_local\n",
+                                    .{ node_id, @tagName(graph.node(node_id).op) },
+                                );
+                                chunk_local_pool.discardUnconsumedHintForNode(buffer_plan, node_id);
+                            }
                         }
                     }
                     if (command_output_opt) |command_output| {
@@ -2266,14 +2729,12 @@ pub const MetalPartitionExecutor = struct {
             if (collect_loop_profile) loop_profile.alias_clone_ns += metalPartitionElapsedNs(alias_clone_start_ns, metalPartitionNowNs());
 
             const free_expired_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-            const expired_free_stats = try freeExpiredInputs(
-                allocator,
+            const expired_free_stats = freeExpiredInputs(
                 graph,
                 cb,
                 values,
                 value_device,
                 node_id,
-                device_id,
                 last_use,
                 runtime_region_plan,
                 rt_map,
@@ -2290,18 +2751,16 @@ pub const MetalPartitionExecutor = struct {
                 printMetalProgressNode("node_end", graph, partition_index, node_pos, node_ids.len, node_id);
             }
 
-            var forced_liveness_boundary = false;
-            const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
-            if (expired_boundary_threshold > 0 and frame_active and node_pos + 1 < node_ids.len and expired_free_stats.bytes >= expired_boundary_threshold) {
-                forced_liveness_boundary = true;
+            if (!frame_active or node_pos + 1 == node_ids.len) continue;
+            const expired = expired_boundary_threshold > 0 and expired_free_stats.bytes >= expired_boundary_threshold;
+            if (chunk_ops > 0) chunk_executed += 1;
+            if (expired or (chunk_ops > 0 and chunk_executed >= chunk_ops)) {
                 chunk_executed = 0;
-                const swept = try sweepExpiredValuesThroughNode(
-                    allocator,
-                    graph,
+                const swept = sweepExpiredValuesThroughNode(
+                    references,
                     cb,
                     values,
                     value_device,
-                    node_ids,
                     node_pos,
                     node_id,
                     device_id,
@@ -2311,17 +2770,16 @@ pub const MetalPartitionExecutor = struct {
                     donated,
                     effective_exec_ctx,
                 );
-                metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
+                try metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope);
                 planned_scope = metal_compute_mod.MetalCompute.PlannedGraphScope{};
                 try cb.decoderRuntimeSubmitAndWaitFrame();
                 frame_active = false;
                 const promoted = try promoteLiveValuesAcrossFrameBoundary(
-                    allocator,
-                    graph,
+                    references,
                     cb,
                     values,
                     value_device,
-                    node_ids,
+                    node_id,
                     node_pos,
                     device_id,
                     rt_map,
@@ -2331,76 +2789,17 @@ pub const MetalPartitionExecutor = struct {
                 if (exec_ctx.stats) |stats| {
                     stats.metal_frame_chunk_boundaries += 1;
                     stats.metal_frame_chunk_promoted_values += promoted;
-                    stats.metal_frame_chunk_swept_values += swept + expired_free_stats.count;
+                    stats.metal_frame_chunk_swept_values += swept + if (expired) expired_free_stats.count else 0;
                 }
                 if (chunk_local_outputs) {
-                    try chunk_local_pool.resetAfterChunk(allocator, cb, buffer_plan, values);
+                    chunk_local_pool.resetAfterChunk(values);
                 }
+                try exec_ctx.check();
                 frame_active = try cb.decoderRuntimeBeginFrame();
                 planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
                     try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
                 else
                     metal_compute_mod.MetalCompute.PlannedGraphScope{};
-            }
-
-            // Coarse frame chunking boundary: after every `chunk_ops` executed
-            // nodes, sweep values whose last use is behind the boundary,
-            // submit+wait the current frame, then copy still-live values into
-            // owned storage before reopening a fresh frame + scope. Promoting
-            // after submit avoids duplicating the cross-boundary live set
-            // inside the same command-buffer window.
-            if (!forced_liveness_boundary and chunk_ops > 0 and frame_active and node_pos + 1 < node_ids.len) {
-                chunk_executed += 1;
-                if (chunk_executed >= chunk_ops) {
-                    chunk_executed = 0;
-                    const swept = try sweepExpiredValuesThroughNode(
-                        allocator,
-                        graph,
-                        cb,
-                        values,
-                        value_device,
-                        node_ids,
-                        node_pos,
-                        node_id,
-                        device_id,
-                        last_use,
-                        runtime_region_plan,
-                        rt_map,
-                        donated,
-                        effective_exec_ctx,
-                    );
-                    metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-                    planned_scope = metal_compute_mod.MetalCompute.PlannedGraphScope{};
-                    try cb.decoderRuntimeSubmitAndWaitFrame();
-                    frame_active = false;
-                    const promoted = try promoteLiveValuesAcrossFrameBoundary(
-                        allocator,
-                        graph,
-                        cb,
-                        values,
-                        value_device,
-                        node_ids,
-                        node_pos,
-                        device_id,
-                        rt_map,
-                        donated,
-                        effective_exec_ctx,
-                    );
-                    if (exec_ctx.stats) |stats| {
-                        stats.metal_frame_chunk_boundaries += 1;
-                        stats.metal_frame_chunk_promoted_values += promoted;
-                        stats.metal_frame_chunk_swept_values += swept;
-                    }
-                    if (chunk_local_outputs) {
-                        try chunk_local_pool.resetAfterChunk(allocator, cb, buffer_plan, values);
-                    }
-                    try exec_ctx.check();
-                    frame_active = try cb.decoderRuntimeBeginFrame();
-                    planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
-                        try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
-                    else
-                        metal_compute_mod.MetalCompute.PlannedGraphScope{};
-                }
             }
         }
 
@@ -2458,10 +2857,10 @@ pub const MetalPartitionExecutor = struct {
             if (trace_progress) std.debug.print("metal_partition_progress: phase=sync_graph_outputs_begin partition={d}\n", .{partition_index});
             const graph_outputs_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
             if (!graphOutputOwnedCopyDisabled()) {
-                try copyPartitionGraphOutputsToOwnedStorage(cb, values, partition_view, rt_map, exec_ctx.stats);
+                try copyPartitionGraphOutputsToOwnedStorage(cb, values, partition_view, rt_map, options.physical_frame, exec_ctx.stats);
             }
             // syncPartitionGraphOutputs also materializes pending lazy
-            // products; the TERMITE_DISABLE_OUTPUT_HOST_MIRROR_RESYNC
+            // products; the ANTFLY_DISABLE_OUTPUT_HOST_MIRROR_RESYNC
             // kill-switch is honored inside syncOutputTensor so only the
             // mirror re-download is skipped.
             try syncPartitionGraphOutputs(cb, values, partition_view);
@@ -2482,16 +2881,17 @@ pub const MetalPartitionExecutor = struct {
         }
         if (collect_loop_profile) loop_profile.print("metal_partition_loop_profile");
         if (slot_bound_outputs) {
+            if (exec_ctx.stats) |stats| slot_bound_hints.accumulate(&stats.metal_command_destinations.slot_bound_pool);
             std.debug.print(
                 "metal_slot_bound_outputs: consumed={d} fallback={d} pool_allocs={d} pool_reuses={d} pool_budget_declines={d} pool_live_bytes={d} pool_peak_bytes={d}\n",
                 .{
-                    slot_bound_consumed_total,
-                    slot_bound_fallback_total,
+                    slot_bound_hints.consumed,
+                    slot_bound_hints.declined,
                     self.output_pool.allocationCount(),
-                    self.output_pool.allocation_reuses,
+                    self.output_pool.reuse_hits,
                     self.output_pool.budget_declines,
-                    self.output_pool.bytes_live,
-                    self.output_pool.peak_bytes_live,
+                    self.output_pool.live_bytes,
+                    self.output_pool.peak_bytes,
                 },
             );
         }
@@ -2500,11 +2900,11 @@ pub const MetalPartitionExecutor = struct {
             std.debug.print(
                 "metal_eager_arena: peak_bytes={d} live_bytes={d} allocations={d} reuse_hits={d} spill_bytes={d} hazard_declines={d} alias_conflicts={d} alias_reclaims={d} alias_reclaim_bytes={d}\n",
                 .{
-                    eager_arena.peak_bytes,
-                    eager_arena.live_bytes,
-                    eager_arena.allocations,
-                    eager_arena.reuse_hits,
-                    eager_arena.spill_bytes,
+                    eager_arena.storage.peak_bytes,
+                    eager_arena.storage.live_bytes,
+                    eager_arena.storage.allocations,
+                    eager_arena.storage.reuse_hits,
+                    eager_arena.storage.spill_bytes,
                     eager_arena.hazard_declines,
                     eager_arena.alias_conflicts,
                     eager_arena.alias_reclaims,
@@ -2517,13 +2917,13 @@ pub const MetalPartitionExecutor = struct {
             std.debug.print(
                 "metal_chunk_local_outputs: peak_bytes={d} live_bytes={d} allocations={d} reuse_hits={d} consumed_hints={d} unconsumed_hints={d} spill_bytes={d} alias_conflicts={d} resets={d} reset_freed_bytes={d} discard_freed_bytes={d} reset_live_carry_values={d}\n",
                 .{
-                    chunk_local_pool.peak_bytes,
-                    chunk_local_pool.live_bytes,
-                    chunk_local_pool.allocations,
-                    chunk_local_pool.reuse_hits,
-                    chunk_local_pool.consumed_hints,
-                    chunk_local_pool.unconsumed_hints,
-                    chunk_local_pool.spill_bytes,
+                    chunk_local_pool.storage.peak_bytes,
+                    chunk_local_pool.storage.live_bytes,
+                    chunk_local_pool.storage.allocations,
+                    chunk_local_pool.storage.reuse_hits,
+                    chunk_local_pool.hints.consumed,
+                    chunk_local_pool.hints.declined,
+                    chunk_local_pool.storage.spill_bytes,
                     chunk_local_pool.alias_conflicts,
                     chunk_local_pool.reset_count,
                     chunk_local_pool.reset_freed_bytes,
@@ -2878,8 +3278,7 @@ fn interpreterFallbackHasMissingInput(
 const max_deferred_input_materialization_depth: usize = 4;
 
 /// On-demand materialization safety net for the defer heuristics
-/// (shouldDeferScaleMulForAdd / shouldDeferElementwiseMulForAdd /
-/// shouldDeferTransposeForLinearDot). Those heuristics skip a producer node
+/// (deferredProduct and shouldDeferTransposeForLinearDot). Those heuristics skip a producer node
 /// expecting its single consumer to fuse it; when the consumer ends up on an
 /// execution path that does not fuse (planned runtime region, fused graph
 /// pattern, or interpreter fallback), the deferred output is still null when
@@ -2944,27 +3343,27 @@ fn traceFirstMissingInput(
 }
 
 fn metalPartitionOpStatsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_OP_STATS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_OP_STATS", false);
 }
 
 fn metalPartitionLoopProfileEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_LOOP_PROFILE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_LOOP_PROFILE", false);
 }
 
 fn metalPartitionResidencyStatsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_RESIDENCY_STATS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_RESIDENCY_STATS", false);
 }
 
 fn traceMetalHostOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_HOST_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_HOST_OUTPUTS", false);
 }
 
 fn traceRuntimeCommandFallbacksEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_COMMAND_FALLBACKS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_COMMAND_FALLBACKS", false);
 }
 
 fn metalPartitionOpRunsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_OP_RUNS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_OP_RUNS", false);
 }
 
 fn hostOutputReasonName(execution_kind: ?MetalExecutionKind) []const u8 {
@@ -3489,60 +3888,52 @@ fn nsToMs(ns: u64) f64 {
 }
 
 fn traceMetalGraphNodesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_NODES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_NODES", false);
 }
 
 fn slotBoundOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_SLOT_BOUND_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_SLOT_BOUND_OUTPUTS", false);
 }
 
 fn slotBoundOutputMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_SLOT_BOUND_MIN_BYTES") orelse (4 * 1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_MIN_BYTES") orelse (4 * 1024 * 1024));
 }
 
 fn slotBoundOutputPoolMaxBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_SLOT_BOUND_POOL_MAX_BYTES") orelse (1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_SLOT_BOUND_POOL_MAX_BYTES") orelse (1024 * 1024 * 1024));
 }
 
 fn metalEagerArenaEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_EAGER_ARENA", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA", false);
 }
 
 fn metalEagerArenaMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_EAGER_ARENA_MIN_BYTES") orelse (1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_EAGER_ARENA_MIN_BYTES") orelse (1024 * 1024));
 }
 
 fn metalEagerArenaMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("TERMITE_METAL_EAGER_ARENA_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvU64("ANTFLY_METAL_EAGER_ARENA_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
 }
 
 fn metalEagerArenaReclaimAliasesEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_EAGER_ARENA_RECLAIM_ALIASES", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_EAGER_ARENA_RECLAIM_ALIASES", false);
 }
 
 fn metalChunkLocalOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_CHUNK_LOCAL_OUTPUTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_CHUNK_LOCAL_OUTPUTS", false);
 }
 
 fn metalChunkLocalOutputsMinBytes() u64 {
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_CHUNK_LOCAL_OUTPUT_MIN_BYTES") orelse (1024 * 1024));
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MIN_BYTES") orelse (1024 * 1024));
 }
 
 fn metalChunkLocalOutputsMaxBytes() u64 {
-    return @intCast(platform.env.getenvU64("TERMITE_METAL_CHUNK_LOCAL_OUTPUT_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
+    return @intCast(platform.env.getenvU64("ANTFLY_METAL_CHUNK_LOCAL_OUTPUT_MAX_BYTES") orelse (@as(u64, 4) * 1024 * 1024 * 1024));
 }
 
 fn metalFrameChunkExpiredBytesThreshold() u64 {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_EXPERIMENTAL_LIVENESS_BOUNDARIES", false)) return 0;
-    return @intCast(platform.env.getenvUsize("TERMITE_METAL_FRAME_CHUNK_ON_EXPIRED_BYTES") orelse 0);
-}
-
-fn chunkLocalOutputsWouldExceedBudget(bytes_live: u64, old_size: u64, new_size: u64) bool {
-    const max_bytes = metalChunkLocalOutputsMaxBytes();
-    if (max_bytes == 0) return false;
-    if (new_size > max_bytes) return true;
-    const next_live = (bytes_live -| old_size) +| new_size;
-    return next_live > max_bytes;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_EXPERIMENTAL_LIVENESS_BOUNDARIES", false)) return 0;
+    return @intCast(platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_ON_EXPIRED_BYTES") orelse 0);
 }
 
 fn currentFrameChunkBoundaryPos(node_count: usize, node_pos: usize, chunk_ops: usize, chunk_executed: usize) ?usize {
@@ -3570,9 +3961,8 @@ fn allocationHasMaterializedValue(
 }
 
 fn arenaAliasStillLive(
-    graph: *const Graph,
+    references: PartitionReferences,
     buffer_plan: *const buffer_plan_mod.BufferPlan,
-    node_ids: []const NodeId,
     node_pos: usize,
     alias_node: NodeId,
     current_node: NodeId,
@@ -3586,20 +3976,27 @@ fn arenaAliasStillLive(
     if (alias_index >= last_use.len) return true;
     if (last_use[alias_index] == std.math.maxInt(u32)) return true;
     const slot = buffer_plan.slotForNode(alias_node) orelse return true;
-    if (slot.last_use >= @as(u32, @intCast(node_pos))) return true;
+    if (slot.last_use >= buffer_plan.positionForNode(current_node)) return true;
     if (last_use[alias_index] >= @as(u32, @intCast(current_node))) return true;
-    if (valueReferencedAtOrAfterPosition(graph, node_ids, node_pos, alias_node)) return true;
+    if (references.usedFrom(alias_node, node_pos)) return true;
     if (slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return true;
     if (runtime_region_plan) |plan| {
         if (plan.needsAttentionInputAfterNode(alias_node, current_node)) return true;
     }
     if (rt_map.contains(alias_node) and
         !donated.contains(alias_node) and
-        !ownedRuntimeTransferContains(exec_ctx, alias_node))
+        !exec_ctx.ownsRuntimeTransfer(alias_node))
     {
         return true;
     }
     return false;
+}
+
+fn freeDeviceValue(cb: *const ComputeBackend, exec_ctx: PartitionExecutor.ExecutionContext, device_id: DeviceId, value: CT) void {
+    if (exec_ctx.mesh) |mesh| {
+        if (mesh.device(device_id)) |entry| return entry.backend.free(value);
+    }
+    cb.free(value);
 }
 
 fn ctStillReferenced(values: []const ?CT, ct: CT) bool {
@@ -3609,17 +4006,13 @@ fn ctStillReferenced(values: []const ?CT, ct: CT) bool {
     return false;
 }
 
-// Phase-0 coverage counters (process-wide; executor runs single-threaded).
-var slot_bound_consumed_total: usize = 0;
-var slot_bound_fallback_total: usize = 0;
-
 /// Ops whose device path can write into a caller-provided output buffer
 /// through a `*Into` runtime command. The allocation-backed pool only enables
 /// these when the buffer plan proves the output allocation is reusable and no
 /// current value still materializes that allocation.
 fn opSupportsOutputHint(op: anytype) bool {
     return switch (op) {
-        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu => true,
+        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward, .fused_layer_norm_backward, .fused_gelu_backward, .fused_gelu_exact_backward, .fused_gqa_causal_attention => true,
         else => false,
     };
 }
@@ -3633,6 +4026,12 @@ fn nodeCanConsumeOutputHint(
     const node = graph.node(node_id);
     const inputs = node.getInputs();
     return switch (node.op) {
+        .fused_gqa_causal_attention => |attrs| attrs.batch == 1 and inputs.len >= 3 and
+            inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and inputIsMetalResident(values, cb, inputs[2]),
+        .fused_gelu_backward, .fused_gelu_exact_backward => inputs.len == 2 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]),
+        .fused_layer_norm_backward => inputs.len == 4 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and inputIsMetalResident(values, cb, inputs[3]),
+        .fused_disentangled_attention, .fused_disentangled_attention_backward => inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and
+            (node.op == .fused_disentangled_attention or inputIsMetalResident(values, cb, inputs[3])),
         .neg,
         .sqrt,
         .rsqrt,
@@ -3663,13 +4062,21 @@ fn nodeCanConsumeOutputHint(
             break :blk sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape);
         },
         .add, .fused_elem_add => blk: {
-            if (inputs.len < 2) break :blk false;
-            if (!inputIsMetalResident(values, cb, inputs[0]) or !inputIsMetalResident(values, cb, inputs[1])) break :blk false;
-            if (!sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape)) break :blk false;
-            // Deferred mul+add fusions return before the addInto path and do not
-            // consume a supplied hint, so skip likely fused add nodes here.
-            if (isMulLikeOp(graph.node(inputs[0]).op) or isMulLikeOp(graph.node(inputs[1]).op)) break :blk false;
-            break :blk true;
+            if (inputs.len != 2) break :blk false;
+            const absent = [2]bool{ valueForConst(values, inputs[0]) == null, valueForConst(values, inputs[1]) == null };
+            if (!absent[0] and !absent[1]) break :blk sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape) and
+                inputsAreMetalResident(values, cb, inputs);
+            // A skipped product has no value of its own. Its selected command
+            // reads the materialized factors and can write the bank directly.
+            const descriptor = ops_mod.kernel_descriptor;
+            if (descriptor.F32ScaledAdd.match(graph, inputs, node.output_shape, absent)) |scaled|
+                break :blk inputsAreMetalResident(values, cb, &.{ scaled.source, scaled.addend });
+            const recipe = descriptor.F32ProductAdd.match(graph, inputs, node.output_shape, absent) orelse break :blk false;
+            break :blk switch (recipe) {
+                .single => |term| graph.node(term.addend).output_shape.eq(node.output_shape) and
+                    inputsAreMetalResident(values, cb, &.{ term.product.lhs_id, term.product.rhs_id, term.addend }),
+                .pair => |terms| inputsAreMetalResident(values, cb, &.{ terms[0].lhs_id, terms[0].rhs_id, terms[1].lhs_id, terms[1].rhs_id }),
+            };
         },
         .broadcast_in_dim => |attrs| blk: {
             if (inputs.len < 1 or !inputIsMetalResident(values, cb, inputs[0])) break :blk false;
@@ -3715,11 +4122,11 @@ fn sameElementCount(a: Shape, b: Shape) bool {
     return a_count == b_count;
 }
 
-fn isMulLikeOp(op: anytype) bool {
-    return switch (op) {
-        .mul, .fused_elem_multiply => true,
-        else => false,
-    };
+fn inputsAreMetalResident(values: []const ?CT, cb: *const ComputeBackend, ids: []const NodeId) bool {
+    for (ids) |id| {
+        if (!inputIsMetalResident(values, cb, id)) return false;
+    }
+    return true;
 }
 
 fn transposeIsSimpleEnoughForHint(attrs: anytype, input_shape: Shape) bool {
@@ -3737,28 +4144,28 @@ fn transposeIsSimpleEnoughForHint(attrs: anytype, input_shape: Shape) bool {
 }
 
 fn traceChunkLocalOutputHintsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_CHUNK_LOCAL_OUTPUT_HINTS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_CHUNK_LOCAL_OUTPUT_HINTS", false);
 }
 
 fn metalGraphProgressInterval() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_INTERVAL") orelse 0;
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_INTERVAL") orelse 0;
 }
 
 fn metalGraphProgressStart() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_START") orelse std.math.maxInt(usize);
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_START") orelse std.math.maxInt(usize);
 }
 
 fn metalGraphProgressEnd() usize {
-    return platform.env.getenvUsize("TERMITE_METAL_PARTITION_PROGRESS_END") orelse std.math.maxInt(usize);
+    return platform.env.getenvUsize("ANTFLY_METAL_PARTITION_PROGRESS_END") orelse std.math.maxInt(usize);
 }
 
 fn metalPartitionFrameDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_FRAME", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FRAME", false);
 }
 
 const controlled_frame_chunk_ops: usize = 32;
 
-/// Coarse frame chunking: when `TERMITE_METAL_FRAME_CHUNK_OPS=N` (N>0), the
+/// Coarse frame chunking: when `ANTFLY_METAL_FRAME_CHUNK_OPS=N` (N>0), the
 /// partition's single command-buffer frame is split — after every N executed
 /// nodes the executor closes the planned scope, submits+waits the frame (which
 /// releases that chunk's dead/pooled device buffers), then reopens a new frame
@@ -3771,7 +4178,7 @@ const controlled_frame_chunk_ops: usize = 32;
 /// An explicit 0 disables chunking. Without an override, controlled requests
 /// use a bounded chunk while offline/uncontrolled execution stays single-frame.
 fn frameChunkOpsForExecution(options: ?interpreter.ExecuteOptions) usize {
-    if (platform.env.getenvUsize("TERMITE_METAL_FRAME_CHUNK_OPS")) |configured| return configured;
+    if (platform.env.getenvUsize("ANTFLY_METAL_FRAME_CHUNK_OPS")) |configured| return configured;
     const execution_options = options orelse return 0;
     if (execution_options.execution_control == null) return 0;
     // A controlled request needs real submit/wait boundaries: checking while
@@ -3807,48 +4214,48 @@ fn deferredProducerConsumerStaysInFrameChunk(
 }
 
 fn reservePartitionGraphPlanForExecution(chunk_ops: usize) bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_GRAPH_PLAN", false)) return false;
     if (chunk_ops == 0) return true;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_RESERVE_PARTITION_GRAPH_PLAN_WITH_CHUNKS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_RESERVE_PARTITION_GRAPH_PLAN_WITH_CHUNKS", false);
 }
 
-/// TERMITE_DISABLE_GRAPH_OUTPUT_OWNED_COPY=1 skips the partition-end
+/// ANTFLY_DISABLE_GRAPH_OUTPUT_OWNED_COPY=1 skips the partition-end
 /// deep copy of graph outputs into exclusively owned device buffers.
 /// Diagnostic kill-switch for bisecting graph-output zero reads.
 fn graphOutputOwnedCopyDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_DISABLE_GRAPH_OUTPUT_OWNED_COPY", false);
+    return platform.env.getenvBoolDefault("ANTFLY_DISABLE_GRAPH_OUTPUT_OWNED_COPY", false);
 }
 
-/// TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 disables the
+/// ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 disables the
 /// graph-output/scalar-tail elision-override protection (no node is
 /// forced back into execution after a fused pattern or runtime region
 /// elided it). Diagnostic kill-switch for bisecting graph-output zero
 /// reads.
 fn graphOutputElisionOverrideDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE", false);
 }
 
 fn metalPartitionPlannedScopeDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_PLANNED_SCOPE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_PLANNED_SCOPE", false);
 }
 
 fn partitionViewCacheEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_PARTITION_VIEW_CACHE", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_PARTITION_VIEW_CACHE", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_PARTITION_VIEW_CACHE", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_PARTITION_VIEW_CACHE", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn tracePartitionViewCacheEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_PARTITION_VIEW_CACHE", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_PARTITION_VIEW_CACHE", false);
 }
 
 fn metalPartitionFusedPatternsDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_FUSED_PATTERNS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_FUSED_PATTERNS", false);
 }
 
 fn metalPartitionRuntimeCommandsDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_PARTITION_DISABLE_RUNTIME_COMMANDS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_PARTITION_DISABLE_RUNTIME_COMMANDS", false);
 }
 
 fn fusedPatternProbingDisabled(exec_ctx: PartitionExecutor.ExecutionContext) bool {
@@ -3863,7 +4270,7 @@ fn traceMetalGraphProgressNode(node_pos: usize, interval: usize, start: usize, e
 }
 
 fn traceMetalValueLifetimeNode() ?NodeId {
-    const raw = platform.env.getenvUsize("TERMITE_METAL_TRACE_VALUE_LIFETIME_NODE") orelse return null;
+    const raw = platform.env.getenvUsize("ANTFLY_METAL_TRACE_VALUE_LIFETIME_NODE") orelse return null;
     return @intCast(raw);
 }
 
@@ -3912,57 +4319,57 @@ fn printMetalProgressNode(
 }
 
 fn traceMetalGraphFusionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_GRAPH_FUSIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_GRAPH_FUSIONS", false);
 }
 
 fn traceRuntimeRegionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_REGIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_REGIONS", false);
 }
 
 fn traceLoraQkvMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_LORA_QKV_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_LORA_QKV_MATCH", false);
 }
 
 fn traceDebertaAttentionMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_ATTENTION_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_ATTENTION_MATCH", false);
 }
 
 fn traceDebertaFfnForwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_FFN_FORWARD_MATCH", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_FFN_FORWARD_MATCH", false);
 }
 
 fn traceFfnGeluBackwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_FFN_GELU_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_FFN_GELU_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
 }
 
 fn traceRankAdapterBackwardMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RANK_ADAPTER_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RANK_ADAPTER_BACKWARD_MATCH", false) or traceMetalGraphFusionsEnabled();
 }
 
 fn traceDebertaEncoderLoraLayerMatchingEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_DEBERTA_ENCODER_LORA_LAYER_MATCH", false) or
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_DEBERTA_ENCODER_LORA_LAYER_MATCH", false) or
         traceDebertaFfnForwardMatchingEnabled();
 }
 
 fn debertaAttentionRuntimeRegionEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_DEBERTA_ATTENTION_RUNTIME_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_DEBERTA_ATTENTION_RUNTIME_REGION", false);
 }
 
 fn debertaFfnForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION", false);
 }
 
 fn headMlpForwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false)) return false;
     // ponytail: schema parity caught this fusion; keep it opt-in until the head-MLP contract is fixed.
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_HEAD_MLP_FORWARD_RUNTIME_REGION", false);
 }
 
 fn groupedHeadDotRuntimeCommandEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_GROUPED_HEAD_DOT", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GROUPED_HEAD_DOT", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 /// When set, promote a gather's input operand to device residency before the
@@ -3971,11 +4378,11 @@ fn groupedHeadDotRuntimeCommandEnabled() bool {
 /// uploads the (possibly large) input per step, so it is an experiment knob
 /// pending a persistent frozen-parameter device cache.
 fn gatherPromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_GATHER_PROMOTE_INPUT", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_GATHER_PROMOTE_INPUT", false);
 }
 
 fn reducePromoteInputEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_REDUCE_PROMOTE_INPUT", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_REDUCE_PROMOTE_INPUT", false);
 }
 
 fn lowSyncResidentInputSource(graph: *const Graph, node_id: NodeId) ?NodeId {
@@ -3991,43 +4398,43 @@ fn lowSyncResidentInputSource(graph: *const Graph, node_id: NodeId) ?NodeId {
 }
 
 fn runtimeRegionPlanDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RUNTIME_REGION_PLAN", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RUNTIME_REGION_PLAN", false);
 }
 
 fn loraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_LORA_BACKWARD_RUNTIME_REGION", true);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LORA_BACKWARD_RUNTIME_REGION", true);
 }
 
 fn lowRankLoraBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", false);
 }
 
 fn rankAdapterBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn ffnGeluBackwardRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn rank1DotSpecializationEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RANK1_DOT_SPECIALIZATION", false)) return false;
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RANK1_DOT_SPECIALIZATION", false)) return true;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RANK1_DOT_SPECIALIZATION", false)) return false;
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RANK1_DOT_SPECIALIZATION", false)) return true;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn rawLinearBiasPairRuntimeRegionEnabled() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", true);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_BIAS_PAIR_RUNTIME_REGION", true);
 }
 
 /// Training-graph-executor runs require bit-parity with the direct
@@ -4038,34 +4445,34 @@ fn rawLinearBiasPairRuntimeRegionEnabled() bool {
 /// training graph (first at the [127,768] x [768,768]ᵀ relative-position
 /// projection). When the training graph executor is active, decline those
 /// region matches so the dots execute through the interpreter-equivalent
-/// dot_general command instead. `TERMITE_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING=1`
+/// dot_general command instead. `ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING=1`
 /// restores the previous behavior.
 fn rawLinearRuntimeRegionsSuppressedForTraining() bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING", false)) return false;
-    return platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-        !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_RAW_LINEAR_RUNTIME_REGIONS_IN_TRAINING", false)) return false;
+    return platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+        !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false);
 }
 
 fn gatedFfnGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_GATED_FFN_GRAPH_FUSION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_GATED_FFN_GRAPH_FUSION", false);
 }
 
 fn gatedFfnGraphFusionEnabled() bool {
     if (gatedFfnGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_GATED_FFN_GRAPH_FUSION", true);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_GATED_FFN_GRAPH_FUSION", true);
 }
 
 fn attentionOutputResidualGraphFusionDisabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", false);
 }
 
 fn attentionOutputResidualGraphFusionEnabled() bool {
     if (attentionOutputResidualGraphFusionDisabled()) return false;
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", true);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_ATTENTION_OUTPUT_RESIDUAL_GRAPH_FUSION", true);
 }
 
 fn debertaEncoderLoraLayerRuntimeRegionEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION", false);
 }
 
 fn buildRuntimeRegionPlan(
@@ -4076,6 +4483,17 @@ fn buildRuntimeRegionPlan(
     reachable: []const bool,
     last_use: []const u32,
 ) !RuntimeRegionPlan {
+    const descriptor_indices = try allocator.alloc(u32, node_ids.len);
+    errdefer allocator.free(descriptor_indices);
+    @memset(descriptor_indices, std.math.maxInt(u32));
+    var descriptors = std.ArrayListUnmanaged(ops_mod.kernel_descriptor.Descriptor).empty;
+    errdefer descriptors.deinit(allocator);
+    for (node_ids, 0..) |node_id, position| {
+        const descriptor = ops_mod.kernel_descriptor.lower(graph, node_id) orelse continue;
+        if (!metal_compute_mod.supportsAssignedDescriptor(&descriptor)) continue;
+        descriptor_indices[position] = @intCast(descriptors.items.len);
+        try descriptors.append(allocator, descriptor);
+    }
     const regions = try allocator.alloc(RuntimeRegion, node_ids.len);
     errdefer allocator.free(regions);
     @memset(regions, .{ .none = {} });
@@ -4140,6 +4558,17 @@ fn buildRuntimeRegionPlan(
                 continue;
             }
         }
+        // An enabled adapter backward program owns both gradient branches.
+        // Its initial dot also looks like an ordinary transposed-weight projection.
+        if (rank_adapter_backward_enabled) {
+            if (matchRankAdapterBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
+                regions[node_pos] = .{ .rank_adapter_backward = pattern };
+                pre_skip_stats.add(markRankAdapterBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
+                markRankAdapterBackwardSkipped(skipped, pattern);
+                region_count += 1;
+                continue;
+            }
+        }
         if (!raw_linear_regions_suppressed and raw_linear_bias_pair_enabled) {
             if (matchRawLinearBiasPairPattern(graph, node_ids, node_pos, reachable, last_use, skipped)) |pattern| {
                 regions[node_pos] = .{ .raw_linear_bias_pair = pattern };
@@ -4188,15 +4617,6 @@ fn buildRuntimeRegionPlan(
                 continue;
             }
         }
-        if (rank_adapter_backward_enabled) {
-            if (matchRankAdapterBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .rank_adapter_backward = pattern };
-                pre_skip_stats.add(markRankAdapterBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
-                markRankAdapterBackwardSkipped(skipped, pattern);
-                region_count += 1;
-                continue;
-            }
-        }
         if (low_rank_lora_backward_enabled) {
             if (matchLowRankLoraBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
                 regions[node_pos] = .{ .low_rank_lora_backward = pattern };
@@ -4232,13 +4652,13 @@ fn buildRuntimeRegionPlan(
         }
         if (matchGroupedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped)) |pattern| {
             regions[node_pos] = .{ .grouped_linear_qkv_slice = pattern };
-            markGroupedLinearQkvSkipped(skipped, pattern);
+            markLinearQkvSlicesSkipped(skipped, pattern);
             region_count += 1;
             continue;
         }
-        if (matchPackedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped)) |pattern| {
+        if (matchPackedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
             regions[node_pos] = .{ .packed_linear_qkv_slice = pattern };
-            markPackedLinearQkvSkipped(skipped, pattern);
+            markLinearQkvSlicesSkipped(skipped, pattern);
             region_count += 1;
             continue;
         }
@@ -4286,12 +4706,31 @@ fn buildRuntimeRegionPlan(
         }
     }
 
+    const deferred_products = try planDeferredProducts(allocator, graph, node_ids, reachable, last_use);
+    errdefer allocator.free(deferred_products);
+    const source_indices = try allocator.alloc(u32, node_ids.len);
+    errdefer allocator.free(source_indices);
+    @memset(source_indices, std.math.maxInt(u32));
+    const source_states = try allocator.alloc(PreparedSourceState, region_count);
+    errdefer allocator.free(source_states);
+    @memset(source_states, .{});
+    var source_count: usize = 0;
+    for (regions, 0..) |region, position| if (std.meta.activeTag(region) != .none) {
+        source_indices[position] = @intCast(source_count);
+        source_count += 1;
+    };
+    std.debug.assert(source_count == region_count);
     return .{
+        .prepared_source_indices = source_indices,
+        .prepared_sources = source_states,
         .node_count = node_ids.len,
         .value_count = value_count,
         .first_node = if (node_ids.len == 0) null_node else node_ids[0],
         .last_node = if (node_ids.len == 0) null_node else node_ids[node_ids.len - 1],
-        .node_ids_hash = hashNodeIds(node_ids),
+        .schedule_hash = regionPlanHash(graph, node_ids, reachable, last_use),
+        .deferred_products = deferred_products,
+        .descriptor_indices = descriptor_indices,
+        .descriptors = try descriptors.toOwnedSlice(allocator),
         .regions_by_pos = regions,
         .prepared_by_pos = prepared,
         .attention_input_max_first_node = attention_input_max_first_node,
@@ -4825,7 +5264,7 @@ fn collectRuntimeFrameLayers(graph: ?*const Graph, plan: RuntimeRegionPlan) Runt
 }
 
 fn traceRuntimeFrameOrder(graph: ?*const Graph, plan: RuntimeRegionPlan, collection: RuntimeFrameLayerCollection) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_RUNTIME_FRAME_ORDER", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_RUNTIME_FRAME_ORDER", false)) return;
     std.debug.print(
         "runtime_frame_order: regions={d} layers={d} completed={d} reason={s}\n",
         .{ plan.region_count, collection.count, collection.completed_layers, @tagName(collection.reason) },
@@ -4877,7 +5316,7 @@ fn traceRuntimeFrameMetadataDeclined(
     ffn: RuntimeRegion,
     ple: ?PleResidualPattern,
 ) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_TRACE_FRAME_METADATA", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_TRACE_FRAME_METADATA", false)) return;
     const q_layer = if (qkv) |q| q.layer_index else std.math.maxInt(usize);
     const q_rows = if (qkv) |q| q.rows else 0;
     const q_hidden = if (qkv) |q| q.hidden_size else 0;
@@ -5016,6 +5455,7 @@ fn analyzeRuntimeFrameEligibility(graph: ?*const Graph, plan: RuntimeRegionPlan)
 }
 
 fn recordRuntimeFrameEligibilityStats(stats: *PartitionExecutor.ExecutionStats, eligibility: RuntimeFrameEligibility) void {
+    stats.metal_region_policy_observed = true;
     if (eligibility.reason != .no_regions) stats.runtime_frame_candidates += 1;
     if (eligibility.eligible()) {
         stats.runtime_frame_eligible += 1;
@@ -5107,14 +5547,7 @@ fn debertaAttentionNodeFeedsOutsideConsumer(
     return false;
 }
 
-fn markGroupedLinearQkvSkipped(skipped: []bool, pattern: GroupedLinearQkvSlicePattern) void {
-    markSkipped(skipped, pattern.linear_id);
-    markSkipped(skipped, pattern.q_slice_id);
-    markSkipped(skipped, pattern.k_slice_id);
-    markSkipped(skipped, pattern.v_slice_id);
-}
-
-fn markPackedLinearQkvSkipped(skipped: []bool, pattern: PackedLinearQkvSlicePattern) void {
+fn markLinearQkvSlicesSkipped(skipped: []bool, pattern: anytype) void {
     markSkipped(skipped, pattern.linear_id);
     markSkipped(skipped, pattern.q_slice_id);
     markSkipped(skipped, pattern.k_slice_id);
@@ -5123,7 +5556,7 @@ fn markPackedLinearQkvSkipped(skipped: []bool, pattern: PackedLinearQkvSlicePatt
 
 fn markRmsNormGroupedLinearQkvSkipped(skipped: []bool, pattern: RmsNormGroupedLinearQkvSlicePattern) void {
     markSkipped(skipped, pattern.norm_id);
-    markGroupedLinearQkvSkipped(skipped, pattern.qkv);
+    markLinearQkvSlicesSkipped(skipped, pattern.qkv);
 }
 
 fn markAttentionOutputResidualSkipped(skipped: []bool, pattern: AttentionOutputResidualPattern) void {
@@ -5343,7 +5776,6 @@ fn tryExecuteFusedMetalGraphPattern(
         exec_ctx.stats,
     )) return true;
     if (try tryExecuteRmsNormGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -5359,7 +5791,6 @@ fn tryExecuteFusedMetalGraphPattern(
         donated,
     )) return true;
     if (try tryExecuteGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -5499,8 +5930,12 @@ fn prepareRuntimeRegionPlan(
     value_device: []DeviceId,
     device_id: DeviceId,
     plan: RuntimeRegionPlan,
+    preparation_scope: u64,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !void {
+    for (plan.prepared_sources) |*source| if (!source.reusable) {
+        source.valid = false;
+    };
     for (plan.regions_by_pos, 0..) |region, node_pos| {
         if (std.meta.activeTag(region) == .none) continue;
         if (node_pos >= plan.prepared_by_pos.len) continue;
@@ -5512,13 +5947,15 @@ fn prepareRuntimeRegionPlan(
             device_id,
             region,
             &plan.prepared_by_pos[node_pos],
+            plan.sourceStateAt(node_pos),
+            preparation_scope,
             stats,
         );
     }
 }
 
 fn ensurePreparedLinearSlot(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     weight_id: NodeId,
     in_dim: usize,
@@ -5536,7 +5973,7 @@ fn ensurePreparedLinearSlot(
 }
 
 fn ensurePreparedLinearSlotWithOptionalBias(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     weight_id: NodeId,
     bias_id: ?NodeId,
@@ -5556,7 +5993,7 @@ fn ensurePreparedLinearSlotWithOptionalBias(
 }
 
 fn ensurePreparedRmsNormSlot(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     weight_id: NodeId,
     hidden_size: usize,
@@ -5571,7 +6008,7 @@ fn ensurePreparedRmsNormSlot(
 }
 
 fn prepareQLinearRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: QLinearPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5588,7 +6025,7 @@ fn prepareQLinearRegion(
 }
 
 fn prepareQkvRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     q_weight_id: NodeId,
     k_weight_id: NodeId,
@@ -5609,7 +6046,7 @@ fn prepareQkvRegion(
 }
 
 fn prepareLinearNoBiasQkvRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: LinearNoBiasQkvPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5628,7 +6065,7 @@ fn prepareLinearNoBiasQkvRegion(
 }
 
 fn prepareGroupedLinearQkvSliceRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: GroupedLinearQkvSlicePattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5647,7 +6084,7 @@ fn prepareGroupedLinearQkvSliceRegion(
 }
 
 fn ensurePreparedLinearSlotFromTensor(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     weight: CT,
     bias: CT,
     in_dim: usize,
@@ -5665,7 +6102,7 @@ fn ensurePreparedLinearSlotFromTensor(
 
 fn preparePackedLinearQkvSliceRegion(
     allocator: std.mem.Allocator,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: PackedLinearQkvSlicePattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5673,31 +6110,38 @@ fn preparePackedLinearQkvSliceRegion(
     const weight = valueFor(values, pattern.weight_id) orelse return null;
     const bias = valueFor(values, pattern.bias_id) orelse return null;
 
-    const q_weight = try cb.sliceRows2D(allocator, weight, 0, pattern.q_out_dim, pattern.in_dim);
-    defer cb.free(q_weight);
-    const k_weight = try cb.sliceRows2D(allocator, weight, pattern.q_out_dim, pattern.kv_out_dim, pattern.in_dim);
-    defer cb.free(k_weight);
-    const v_weight = try cb.sliceRows2D(allocator, weight, pattern.q_out_dim + pattern.kv_out_dim, pattern.kv_out_dim, pattern.in_dim);
-    defer cb.free(v_weight);
-
-    const q_bias = try slicePackedBias(cb, bias, 0, pattern.q_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(q_bias);
-    const k_bias = try slicePackedBias(cb, bias, pattern.q_out_dim, pattern.q_out_dim + pattern.kv_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(k_bias);
-    const v_bias = try slicePackedBias(cb, bias, pattern.q_out_dim + pattern.kv_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(v_bias);
-
-    const q_slot = (try ensurePreparedLinearSlotFromTensor(cb, q_weight, q_bias, pattern.in_dim, pattern.q_out_dim, stats)) orelse return null;
-    const k_slot = (try ensurePreparedLinearSlotFromTensor(cb, k_weight, k_bias, pattern.in_dim, pattern.kv_out_dim, stats)) orelse return null;
-    const v_slot = (try ensurePreparedLinearSlotFromTensor(cb, v_weight, v_bias, pattern.in_dim, pattern.kv_out_dim, stats)) orelse return null;
-    return .{
-        .q_slot = q_slot,
-        .k_slot = k_slot,
-        .v_slot = v_slot,
+    for ([_]CT{ weight, bias }) |source| {
+        if (metal_compute_mod.MetalCompute.preparedParameterIdentity(cb.backend, source) == null) return null;
+        switch (try cb.backend.tensorDType(source)) {
+            .f32, .bf16, .f16 => {},
+            else => return null,
+        }
+    }
+    const widths = [3]usize{ pattern.q_out_dim, pattern.kv_out_dim, pattern.kv_out_dim };
+    const total = widths[0] + widths[1] + widths[2];
+    var slots: [3]usize = undefined;
+    // Keep every slice alive while installing its siblings. A slot may be
+    // keyed by an allocation address within this preparation scope.
+    var parts: [6]?CT = @splat(null);
+    defer for (parts) |part| {
+        if (part) |value| cb.free(value);
     };
+    var start: usize = 0;
+    for (widths, &slots, 0..) |width, *slot, index| {
+        const part = cb.sliceRows2D(allocator, weight, start, width, pattern.in_dim) catch |err| switch (err) {
+            error.UnsupportedTensorType => return null,
+            else => return err,
+        };
+        parts[2 * index] = part;
+        const offset = try slicePackedBias(cb, bias, start, start + width, total);
+        parts[2 * index + 1] = offset;
+        slot.* = (try ensurePreparedLinearSlotFromTensor(cb, part, offset, pattern.in_dim, width, stats)) orelse return null;
+        start += width;
+    }
+    return .{ .q_slot = slots[0], .k_slot = slots[1], .v_slot = slots[2] };
 }
 
-fn slicePackedBias(cb: *const ComputeBackend, bias: CT, start: usize, limit: usize, total: usize) !CT {
+fn slicePackedBias(cb: *const PreparationBackend, bias: CT, start: usize, limit: usize, total: usize) !CT {
     const starts = [_]i64{@intCast(start)};
     const limits = [_]i64{@intCast(limit)};
     const strides = [_]i64{1};
@@ -5706,7 +6150,7 @@ fn slicePackedBias(cb: *const ComputeBackend, bias: CT, start: usize, limit: usi
 }
 
 fn prepareRmsNormGroupedLinearQkvSliceRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RmsNormGroupedLinearQkvSlicePattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5721,7 +6165,7 @@ fn prepareRmsNormGroupedLinearQkvSliceRegion(
 
 fn prepareAttentionOutputResidualRegion(
     graph: *const Graph,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: AttentionOutputResidualPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5772,7 +6216,7 @@ fn prepareAttentionOutputResidualRegion(
 
 fn prepareGatedFfnResidualRegion(
     graph: *const Graph,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: GatedFfnResidualPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5830,7 +6274,7 @@ fn prepareGatedFfnResidualRegion(
 
 fn prepareRmsNormGatedFfnResidualRegion(
     graph: *const Graph,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RmsNormGatedFfnResidualPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5847,7 +6291,7 @@ fn prepareRmsNormGatedFfnResidualRegion(
 }
 
 fn preparePleResidualRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: PleResidualPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -5884,17 +6328,17 @@ fn preparePleResidualRegion(
 
 fn prepareDebertaFfnForwardRegion(
     graph: *const Graph,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     value_device: []DeviceId,
     device_id: DeviceId,
     pattern: DebertaFfnForwardPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !?PreparedDebertaFfnForwardRegion {
-    _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.first_weight_id)) orelse return null;
-    _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.first_bias_id)) orelse return null;
-    _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.second_weight_id)) orelse return null;
-    _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.second_bias_id)) orelse return null;
+    _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.first_weight_id)) orelse return null;
+    _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.first_bias_id)) orelse return null;
+    _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.second_weight_id)) orelse return null;
+    _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.second_bias_id)) orelse return null;
     const first_slot = (try ensurePreparedLinearSlotWithOptionalBias(
         cb,
         values,
@@ -5918,7 +6362,7 @@ fn prepareDebertaFfnForwardRegion(
 
 fn prepareDebertaEncoderLoraLayerRegion(
     graph: *const Graph,
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     value_device: []DeviceId,
     device_id: DeviceId,
@@ -5927,8 +6371,8 @@ fn prepareDebertaEncoderLoraLayerRegion(
 ) !?PreparedDebertaFfnForwardRegion {
     const ffn = (try prepareDebertaFfnForwardRegion(graph, cb, values, value_device, device_id, pattern.ffn, stats)) orelse return null;
     if (pattern.layer_norm_id != null_node) {
-        _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.layer_norm_weight_id)) orelse return null;
-        _ = (try valueForOrMaterializeParameter(graph, cb, values, value_device, device_id, pattern.layer_norm_bias_id)) orelse return null;
+        _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.layer_norm_weight_id)) orelse return null;
+        _ = (try valueForOrMaterializeParameter(graph, cb.backend, values, value_device, device_id, pattern.layer_norm_bias_id)) orelse return null;
     }
     return ffn;
 }
@@ -5941,77 +6385,89 @@ fn prepareRuntimeRegion(
     device_id: DeviceId,
     region: RuntimeRegion,
     prepared_region: ?*PreparedRuntimeRegion,
+    source_state: ?*PreparedSourceState,
+    preparation_scope: u64,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !?PreparedRuntimeRegion {
     if (prepared_region) |prepared_ptr| {
-        if (preparedRuntimeRegionMatches(region, prepared_ptr.*)) {
+        if (preparedRuntimeRegionMatches(region, prepared_ptr.*) and (if (source_state) |source| source.matches(cb, values, value_device, device_id) else false)) {
             if (stats) |s| s.runtime_prepare_slot_cache_hits += preparedRuntimeRegionSlotCount(prepared_ptr.*);
             return prepared_ptr.*;
         }
     }
 
+    // A failed reprepare must never leave the previous source's slot armed.
+    if (prepared_region) |prepared_ptr| prepared_ptr.* = .{ .none = {} };
+    if (source_state) |source| source.valid = false;
+    const scoped_cb = &PreparationBackend{ .backend = cb, .nonce = preparation_scope };
     const prepared: PreparedRuntimeRegion = switch (region) {
         .none => return null,
         .raw_linear_dot => |pattern| .{
-            .raw_linear_dot = (try prepareRawLinearDotRegion(cb, values, pattern, stats)) orelse return null,
+            .raw_linear_dot = (try prepareRawLinearDotRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .raw_linear_pair => |pattern| .{
-            .raw_linear_pair = (try prepareRawLinearPairRegion(cb, values, pattern, stats)) orelse return null,
+            .raw_linear_pair = (try prepareRawLinearPairRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .raw_linear_bias => |pattern| .{
-            .raw_linear_bias = (try prepareRawLinearBiasRegion(cb, values, pattern, stats)) orelse return null,
+            .raw_linear_bias = (try prepareRawLinearBiasRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .raw_linear_bias_pair => |pattern| .{
-            .raw_linear_bias_pair = (try prepareRawLinearBiasPairRegion(cb, values, pattern, stats)) orelse return null,
+            .raw_linear_bias_pair = (try prepareRawLinearBiasPairRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .lora_linear => .{ .lora_linear = {} },
         .lora_linear_qkv => .{ .lora_linear_qkv = {} },
         .deberta_attention => .{ .deberta_attention = {} },
         .deberta_ffn_forward => |pattern| .{
-            .deberta_ffn_forward = (try prepareDebertaFfnForwardRegion(graph, cb, values, value_device, device_id, pattern, stats)) orelse return null,
+            .deberta_ffn_forward = (try prepareDebertaFfnForwardRegion(graph, scoped_cb, values, value_device, device_id, pattern, stats)) orelse return null,
         },
         .deberta_encoder_lora_layer => |pattern| .{
-            .deberta_encoder_lora_layer = (try prepareDebertaEncoderLoraLayerRegion(graph, cb, values, value_device, device_id, pattern, stats)) orelse return null,
+            .deberta_encoder_lora_layer = (try prepareDebertaEncoderLoraLayerRegion(graph, scoped_cb, values, value_device, device_id, pattern, stats)) orelse return null,
         },
         .lora_backward => .{ .lora_backward = {} },
         .low_rank_lora_backward => .{ .low_rank_lora_backward = {} },
         .rank_adapter_backward => .{ .rank_adapter_backward = {} },
         .ffn_gelu_backward => .{ .ffn_gelu_backward = {} },
         .q_linear => |pattern| .{
-            .q_linear = (try prepareQLinearRegion(cb, values, pattern, stats)) orelse return null,
+            .q_linear = (try prepareQLinearRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .linear_qkv => |pattern| .{
-            .linear_qkv = (try prepareLinearNoBiasQkvRegion(cb, values, pattern, stats)) orelse return null,
+            .linear_qkv = (try prepareLinearNoBiasQkvRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .grouped_linear_qkv_slice => |pattern| .{
-            .grouped_linear_qkv_slice = (try prepareGroupedLinearQkvSliceRegion(cb, values, pattern, stats)) orelse return null,
+            .grouped_linear_qkv_slice = (try prepareGroupedLinearQkvSliceRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .packed_linear_qkv_slice => |pattern| .{
-            .packed_linear_qkv_slice = (try preparePackedLinearQkvSliceRegion(graph.allocator, cb, values, pattern, stats)) orelse return null,
+            .packed_linear_qkv_slice = (try preparePackedLinearQkvSliceRegion(graph.allocator, scoped_cb, values, pattern, stats)) orelse return null,
         },
         .rms_norm_grouped_linear_qkv_slice => |pattern| .{
-            .rms_norm_grouped_linear_qkv_slice = (try prepareRmsNormGroupedLinearQkvSliceRegion(cb, values, pattern, stats)) orelse return null,
+            .rms_norm_grouped_linear_qkv_slice = (try prepareRmsNormGroupedLinearQkvSliceRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
         .attention_output_residual => |pattern| .{
-            .attention_output_residual = (try prepareAttentionOutputResidualRegion(graph, cb, values, pattern, stats)) orelse return null,
+            .attention_output_residual = (try prepareAttentionOutputResidualRegion(graph, scoped_cb, values, pattern, stats)) orelse return null,
         },
         .rms_norm_gated_ffn_residual => |pattern| .{
-            .rms_norm_gated_ffn_residual = (try prepareRmsNormGatedFfnResidualRegion(graph, cb, values, pattern, stats)) orelse return null,
+            .rms_norm_gated_ffn_residual = (try prepareRmsNormGatedFfnResidualRegion(graph, scoped_cb, values, pattern, stats)) orelse return null,
         },
         .gated_ffn_residual => |pattern| .{
-            .gated_ffn_residual = (try prepareGatedFfnResidualRegion(graph, cb, values, pattern, stats)) orelse return null,
+            .gated_ffn_residual = (try prepareGatedFfnResidualRegion(graph, scoped_cb, values, pattern, stats)) orelse return null,
         },
         .ple_residual => |pattern| .{
-            .ple_residual = (try preparePleResidualRegion(cb, values, pattern, stats)) orelse return null,
+            .ple_residual = (try preparePleResidualRegion(scoped_cb, values, pattern, stats)) orelse return null,
         },
     };
     if (prepared_region) |prepared_ptr| prepared_ptr.* = prepared;
+    if (source_state) |source| {
+        try source.capture(graph, cb, values, value_device, device_id, region);
+        if (source.valid) source.captureBindings(cb, prepared);
+    }
     return prepared;
 }
 
 fn tryExecutePlannedRuntimeRegion(
     region: RuntimeRegion,
     prepared_region: ?*PreparedRuntimeRegion,
+    source_state: ?*PreparedSourceState,
+    preparation_scope: u64,
     allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -6031,7 +6487,7 @@ fn tryExecutePlannedRuntimeRegion(
     _ = node_ids;
     _ = node_pos;
     _ = reachable;
-    const prepared = (try prepareRuntimeRegion(graph, cb, values, value_device, device_id, region, prepared_region, exec_ctx.stats)) orelse {
+    const prepared = (try prepareRuntimeRegion(graph, cb, values, value_device, device_id, region, prepared_region, source_state, preparation_scope, exec_ctx.stats)) orelse {
         if (std.meta.activeTag(region) != .none) {
             if (exec_ctx.stats) |stats| stats.runtime_region_fallbacks += 1;
         }
@@ -6224,8 +6680,7 @@ fn tryExecutePlannedRuntimeRegion(
                 else => return false,
             },
         ),
-        .grouped_linear_qkv_slice => |pattern| executeGroupedLinearQkvSlicePattern(
-            allocator,
+        .grouped_linear_qkv_slice => |pattern| executeLinearQkvSlices(
             graph,
             cb,
             values,
@@ -6242,8 +6697,7 @@ fn tryExecutePlannedRuntimeRegion(
                 else => return false,
             },
         ),
-        .packed_linear_qkv_slice => |pattern| executePackedLinearQkvSlicePattern(
-            allocator,
+        .packed_linear_qkv_slice => |pattern| executeLinearQkvSlices(
             graph,
             cb,
             values,
@@ -6261,7 +6715,6 @@ fn tryExecutePlannedRuntimeRegion(
             },
         ),
         .rms_norm_grouped_linear_qkv_slice => |pattern| executeRmsNormGroupedLinearQkvSlicePattern(
-            allocator,
             graph,
             cb,
             values,
@@ -6364,6 +6817,14 @@ const AttentionOutputResidualPattern = struct {
     }
 };
 
+fn frameFunctionalAttention(graph: *const Graph, pattern: AttentionOutputResidualPattern) bool {
+    const descriptor = ops_mod.kernel_descriptor.lower(graph, pattern.attention_id) orelse return false;
+    if (descriptor.operation != .dense_attention_rows or descriptor.operation.dense_attention_rows.kind != .causal) return false;
+    const attention = descriptor.operation.dense_attention_rows;
+    return attention.query_rows == pattern.rows and
+        @as(usize, attention.num_heads) * attention.head_dim == pattern.attention_input_size;
+}
+
 fn tryExecuteAttentionOutputResidualPattern(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -6380,7 +6841,7 @@ fn tryExecuteAttentionOutputResidualPattern(
 ) !bool {
     if (!attentionOutputResidualGraphFusionEnabled()) return false;
     const pattern = matchAttentionOutputResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes, last_use) orelse return false;
-    const prepared = (try prepareAttentionOutputResidualRegion(graph, cb, values, pattern, exec_ctx.stats)) orelse return false;
+    const prepared = (try prepareAttentionOutputResidualRegion(graph, &PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
     return executeAttentionOutputResidualPattern(
         graph,
         cb,
@@ -6393,6 +6854,57 @@ fn tryExecuteAttentionOutputResidualPattern(
         pattern,
         prepared,
     );
+}
+
+/// Finish the provider scope before publishing a result into the graph. The
+/// output may alias an operand, so a failed fence only retires a new handle.
+const PlannedResultScope = struct {
+    cb: *const ComputeBackend,
+    scope: metal_compute_mod.MetalCompute.PlannedGraphScope,
+
+    fn begin(cb: *const ComputeBackend, kind: metal_compute_mod.MetalCompute.PlannedGraphScopeKind) !@This() {
+        return .{ .cb = cb, .scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, kind) };
+    }
+
+    fn abort(self: *@This()) void {
+        metal_compute_mod.MetalCompute.abortPlannedGraphScope(self.cb, self.scope);
+    }
+
+    fn finish(self: *@This(), output: ?CT, operands: []const CT) !?CT {
+        const scope = self.scope;
+        self.scope = .{};
+        metal_compute_mod.MetalCompute.endPlannedGraphScope(self.cb, scope) catch |err| {
+            if (output) |value| if (std.mem.indexOfScalar(CT, operands, value) == null) self.cb.free(value);
+            return err;
+        };
+        return output;
+    }
+};
+
+test "Metal graph completion failure releases private outputs and preserves borrowed operands" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var gpu = try Context.init(a, .metal, null);
+    defer gpu.deinit(a);
+    var host = try Context.init(a, .native, null);
+    defer host.deinit(a);
+    var metal = gpu.computeBackend();
+    var native = host.computeBackend();
+    var valid = try PlannedResultScope.begin(&metal, .ffn);
+    defer valid.abort();
+    try std.testing.expect(valid.scope.active);
+    const operand = try native.fromFloat32Shape(&.{7}, &.{1});
+    defer native.free(operand);
+    const result = try native.fromFloat32Shape(&.{9}, &.{1});
+    for ([_]CT{ result, operand }) |value| {
+        var foreign = PlannedResultScope{ .cb = &native, .scope = valid.scope };
+        try std.testing.expectError(error.ForeignPlannedGraphScope, foreign.finish(value, &.{operand}));
+        foreign.abort();
+    }
+    try std.testing.expectEqualSlices(f32, &.{7}, (try native.hostFloat32Read(operand)).?);
+    try std.testing.expect((try valid.finish(null, &.{})) == null);
 }
 
 fn executeAttentionOutputResidualPattern(
@@ -6422,11 +6934,12 @@ fn executeAttentionOutputResidualPattern(
         attention_attrs,
         attention_node.num_inputs,
         exec_state,
+        null,
     )) orelse return false;
     errdefer cb.free(attention_output);
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .attention_project);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
+    var scope = try PlannedResultScope.begin(cb, .attention_project);
+    defer scope.abort();
     const fused = cb.runAttentionOutputResidual(&.{
         .attention_output = attention_output,
         .residual = residual,
@@ -6442,7 +6955,7 @@ fn executeAttentionOutputResidualPattern(
         else => return err,
     };
 
-    if (fused) |output| {
+    if (try scope.finish(fused, &.{ attention_output, residual })) |output| {
         if (output != attention_output) cb.free(attention_output);
         values[@intCast(pattern.attention_id)] = output;
         values[@intCast(pattern.add_id)] = output;
@@ -6621,7 +7134,7 @@ fn tryExecuteRmsNormGatedFfnResidualPattern(
 ) !bool {
     if (!gatedFfnGraphFusionEnabled()) return false;
     const pattern = matchRmsNormGatedFfnResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes, last_use) orelse return false;
-    const prepared = (try prepareRmsNormGatedFfnResidualRegion(graph, cb, values, pattern, stats)) orelse return false;
+    const prepared = (try prepareRmsNormGatedFfnResidualRegion(graph, &PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, stats)) orelse return false;
     return executeRmsNormGatedFfnResidualPattern(
         graph,
         cb,
@@ -6734,7 +7247,7 @@ fn tryExecuteGatedFfnResidualPattern(
         if (traceMetalGraphFusionsEnabled()) traceGatedFfnResidualCandidate(graph, node_ids, node_pos, reachable, skipped_nodes, last_use);
         return false;
     };
-    const prepared = (try prepareGatedFfnResidualRegion(graph, cb, values, pattern, stats)) orelse return false;
+    const prepared = (try prepareGatedFfnResidualRegion(graph, &PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, stats)) orelse return false;
     return executeMatchedGatedFfnResidualPattern(
         graph,
         cb,
@@ -6829,9 +7342,9 @@ fn executeGatedFfnResidualPattern(
         break :blk prepared.post_down_rms_norm_slot orelse return traceGatedFfnDeclinedNull("norm_slot_unavailable", norm_id);
     } else null;
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-    const output = (try cb.runGatedFfnResidual(&.{
+    var scope = try PlannedResultScope.begin(cb, .ffn);
+    defer scope.abort();
+    const fused = try cb.runGatedFfnResidual(&.{
         .gate_linear_slot = prepared.gate_slot,
         .up_linear_slot = prepared.up_slot,
         .down_linear_slot = prepared.down_slot,
@@ -6843,7 +7356,8 @@ fn executeGatedFfnResidualPattern(
         .intermediate_size = pattern.intermediate_size,
         .eps = pattern.eps,
         .activation = pattern.activation,
-    })) orelse return traceGatedFfnDeclinedNull("backend_returned_null", pattern.pair_id);
+    });
+    const output = (try scope.finish(fused, &.{ input, residual })) orelse return traceGatedFfnDeclinedNull("backend_returned_null", pattern.pair_id);
 
     values[@intCast(current_output_id)] = output;
     if (publish_pair_output) values[@intCast(pattern.pair_id)] = output;
@@ -6876,28 +7390,7 @@ fn executeGatedFfnResidualPattern(
     return output;
 }
 
-const PleResidualPattern = struct {
-    gate_id: NodeId,
-    activation_id: NodeId,
-    multiply_id: NodeId,
-    projection_id: NodeId,
-    post_norm_id: NodeId,
-    add_id: NodeId,
-    hidden_id: NodeId,
-    ple_id: NodeId,
-    gate_weight_id: NodeId,
-    projection_weight_id: NodeId,
-    post_norm_weight_id: NodeId,
-    rows: usize,
-    hidden_size: usize,
-    ple_hidden_size: usize,
-    eps: f32,
-    activation: ops_mod.DecoderRuntimeActivationKind,
-
-    fn elidedNodeCount(_: PleResidualPattern) u64 {
-        return 5;
-    }
-};
+const PleResidualPattern = region_schedule.DispatchRequirement.Ple;
 
 fn tryExecutePleResidualPattern(
     graph: *const Graph,
@@ -6912,7 +7405,7 @@ fn tryExecutePleResidualPattern(
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !bool {
     const pattern = matchPleResidualPattern(graph, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
-    const prepared = (try preparePleResidualRegion(cb, values, pattern, stats)) orelse return false;
+    const prepared = (try preparePleResidualRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, stats)) orelse return false;
     return executePleResidualPattern(
         graph,
         cb,
@@ -6941,9 +7434,9 @@ fn executePleResidualPattern(
     const hidden = valueFor(values, pattern.hidden_id) orelse return false;
     const ple = valueFor(values, pattern.ple_id) orelse return false;
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ple);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-    const output = (try runMetalPleResidual(
+    var scope = try PlannedResultScope.begin(cb, .ple);
+    defer scope.abort();
+    const fused = try runMetalPleResidual(
         cb,
         hidden,
         ple,
@@ -6954,7 +7447,8 @@ fn executePleResidualPattern(
         pattern.ple_hidden_size,
         pattern.eps,
         pattern.activation,
-    )) orelse return tracePleDeclined("backend_unavailable", pattern.gate_id);
+    );
+    const output = (try scope.finish(fused, &.{ hidden, ple })) orelse return tracePleDeclined("backend_unavailable", pattern.gate_id);
 
     values[@intCast(pattern.gate_id)] = output;
     values[@intCast(pattern.add_id)] = output;
@@ -7558,7 +8052,7 @@ fn isSupportedGatedFfnActivation(node: *const ml.graph.Node) bool {
     return activationKindForGraphNode(node) != null;
 }
 
-fn activationKindForGraphNode(node: *const ml.graph.Node) ?ops_mod.DecoderRuntimeActivationKind {
+pub fn activationKindForGraphNode(node: *const ml.graph.Node) ?ops_mod.DecoderRuntimeActivationKind {
     return switch (node.op) {
         .fused_gelu => .gelu,
         .fused_gelu_exact => .gelu_exact,
@@ -7666,6 +8160,62 @@ const LoraLinearPattern = struct {
     rank: usize,
 };
 
+fn appendQkvAdapters(graph: *const Graph, qkv: LoraLinearQkvPattern, pending: *std.array_list.Managed(region_schedule.DispatchRequirement)) !?usize {
+    var paired_elisions: usize = 0;
+    const branches = [_]LoraLinearPattern{ qkv.q, qkv.k, qkv.v };
+    for (branches, 0..) |pattern, i| {
+        var adapter = physicalAdapter(graph, pattern) orelse return null;
+        if (pattern.dropout_mul_id) |masked| {
+            var first = true;
+            for (branches, 0..) |peer, j| {
+                if (i == j or peer.dropout_mul_id != masked) continue;
+                // Shared dropout remains a single assigned multiply.
+                // Each branch reads that same raw mask product.
+                adapter.input = masked;
+                adapter.mask = null;
+                adapter.masked = null;
+                if (j < i) first = false;
+            }
+            paired_elisions += @intFromBool(first);
+        }
+        try pending.append(.{ .adapter = adapter });
+        paired_elisions += 3;
+    }
+    return paired_elisions + 2;
+}
+
+fn appendAdapterFfn(graph: *const Graph, ffn: DebertaFfnForwardPattern, pending: *std.array_list.Managed(region_schedule.DispatchRequirement)) !?usize {
+    // Preserve the two prepared biased projections and the ordinary activation.
+    // An adapter publishes its private result before the next consumer runs.
+    if (ffn.activation_aux_id != null_node or activationKindForGraphNode(graph.node(ffn.gelu_id)) != ffn.activation) return null;
+    const Plan = @import("../execution/metal_training_ffn.zig").Plan;
+    const first = Plan.projection(graph, ffn.first_dot_id, ffn.first_base_add_id, ffn.input_id, ffn.first_weight_id, ffn.first_bias_id) orelse return null;
+    const second = Plan.projection(graph, ffn.output_dot_id, ffn.output_base_add_id, ffn.gelu_id, ffn.second_weight_id, ffn.second_bias_id) orelse return null;
+    try pending.append(.{ .training_ffn = first });
+    try pending.append(.{ .training_ffn = second });
+    var elided: usize = 4;
+    for ([_]?LoraLinearPattern{ ffn.first_lora, ffn.second_lora }) |maybe| if (maybe) |pattern| {
+        const adapter = physicalAdapter(graph, pattern) orelse return null;
+        try pending.append(.{ .adapter = adapter });
+        elided += 4 + @as(usize, @intFromBool(pattern.dropout_mul_id != null));
+    };
+    return elided;
+}
+
+fn physicalAdapter(graph: *const Graph, pattern: LoraLinearPattern) ?@import("../execution/region_schedule.zig").DispatchRequirement.Adapter {
+    const scale = scalarConstantF32(graph, pattern.scale_id) orelse return null;
+    if (!std.math.isFinite(scale)) return null;
+    var transposes: [2]?NodeId = .{ null, null };
+    for ([_]NodeId{ pattern.after_a_id, pattern.after_b_id }, [_]NodeId{ pattern.lora_a_id, pattern.lora_b_id }, &transposes) |id, weight, *transpose| {
+        const product = graph.node(id);
+        if (product.op == .dot_general) {
+            if (sourceParameterFromSimpleTranspose(graph, product.inputs[1]) != weight) return null;
+            transpose.* = product.inputs[1];
+        }
+    }
+    return .{ .input = pattern.input_id, .base = pattern.base_linear_id, .weights = .{ pattern.lora_a_id, pattern.lora_b_id }, .transposes = transposes, .mask = pattern.dropout_mask_id, .masked = pattern.dropout_mul_id, .after_a = pattern.after_a_id, .after_b = pattern.after_b_id, .scaled = pattern.scaled_id, .literal = pattern.scale_id, .coefficient = scale, .output = pattern.add_id, .rows = pattern.rows, .width = pattern.in_dim, .rank = pattern.rank, .columns = pattern.out_dim };
+}
+
 const LoraLinearQkvPattern = struct {
     q: LoraLinearPattern,
     k: LoraLinearPattern,
@@ -7736,6 +8286,7 @@ const DebertaEncoderLoraLayerPattern = struct {
     layer_index: usize,
     norm_eps: f32,
     residual_layer_norm_internal_only: bool = false,
+    norm_decomposition: ?region_schedule.DispatchRequirement.ResidualNorm.Decomposition = null,
 };
 
 const LayerNormForwardPattern = struct {
@@ -7744,11 +8295,11 @@ const LayerNormForwardPattern = struct {
     bias_id: NodeId,
     dim: usize,
     eps: f32,
-    internal_node_ids: [16]NodeId = @as([16]NodeId, @splat(null_node)),
-    internal_node_count: usize = 0,
+    decomposition: ?region_schedule.DispatchRequirement.ResidualNorm.Decomposition = null,
 };
 
 const LoraBackwardPattern = struct {
+    publish_raw: [2]bool = @splat(false),
     d_after_a_id: NodeId,
     grad_a_dot_id: NodeId,
     grad_a_id: NodeId,
@@ -7781,6 +8332,7 @@ const LowRankLoraBackwardPattern = struct {
 };
 
 const RankAdapterBackwardPattern = struct {
+    publish_raw: [2]bool = @splat(false),
     d_after_a_id: NodeId,
     grad_a_dot_id: NodeId,
     grad_a_id: NodeId,
@@ -7850,6 +8402,11 @@ fn executeLoraLinearPattern(
     pattern: LoraLinearPattern,
 ) !bool {
     const base = valueFor(values, pattern.base_linear_id) orelse return false;
+    const lora_a = valueFor(values, pattern.lora_a_id) orelse return false;
+    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    const scale = valueFor(values, pattern.scale_id) orelse return false;
+    const scale_value = scalarConstantF32(graph, pattern.scale_id);
+
     const lora_input = if (pattern.dropout_mul_id) |dropout_mul_id| blk: {
         const input = valueFor(values, pattern.input_id) orelse return false;
         const mask = valueFor(values, pattern.dropout_mask_id orelse return false) orelse return false;
@@ -7861,11 +8418,6 @@ fn executeLoraLinearPattern(
         value_device[@intCast(dropout_mul_id)] = device_id;
         break :blk masked;
     } else valueFor(values, pattern.lora_input_id) orelse return false;
-    const lora_a = valueFor(values, pattern.lora_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
-    const scale = valueFor(values, pattern.scale_id) orelse return false;
-    const scale_value = scalarConstantF32(graph, pattern.scale_id);
-
     if (scale_value) |scale_f32| {
         if (try cb.loraLinearBranch(&.{
             .input = lora_input,
@@ -7882,18 +8434,12 @@ fn executeLoraLinearPattern(
             value_device[@intCast(pattern.after_a_id)] = device_id;
             values[@intCast(pattern.after_b_id)] = fused.after_b;
             value_device[@intCast(pattern.after_b_id)] = device_id;
-            if (pattern.populate_scaled) {
-                const scaled = cb.multiply(fused.after_b, scale) catch |err| switch (err) {
-                    error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-                    else => return err,
-                };
-                if (scaled) |scaled_tensor| {
-                    values[@intCast(pattern.scaled_id)] = scaled_tensor;
-                    value_device[@intCast(pattern.scaled_id)] = device_id;
-                }
-            }
             values[@intCast(pattern.add_id)] = fused.output;
             value_device[@intCast(pattern.add_id)] = device_id;
+            if (pattern.populate_scaled) {
+                values[@intCast(pattern.scaled_id)] = try cb.multiply(fused.after_b, scale);
+                value_device[@intCast(pattern.scaled_id)] = device_id;
+            }
 
             if (stats) |s| {
                 recordMetalGraphRegion(s, .ffn, 4);
@@ -7913,16 +8459,13 @@ fn executeLoraLinearPattern(
     }
 
     const after_a = cb.linearNoBias(lora_input, lora_a, pattern.rows, pattern.in_dim, pattern.rank) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
+        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => if (pattern.dropout_mul_id == null) return false else return err,
         else => return err,
     };
     values[@intCast(pattern.after_a_id)] = after_a;
     value_device[@intCast(pattern.after_a_id)] = device_id;
 
-    const after_b = cb.linearNoBias(after_a, lora_b, pattern.rows, pattern.rank, pattern.out_dim) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-        else => return err,
-    };
+    const after_b = try cb.linearNoBias(after_a, lora_b, pattern.rows, pattern.rank, pattern.out_dim);
     values[@intCast(pattern.after_b_id)] = after_b;
     value_device[@intCast(pattern.after_b_id)] = device_id;
 
@@ -7935,10 +8478,8 @@ fn executeLoraLinearPattern(
             .output_scale = 1.0,
         })) |out| {
             if (pattern.populate_scaled) {
-                const scaled = cb.multiply(after_b, scale) catch |err| switch (err) {
-                    error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => break :scaled_add out,
-                    else => return err,
-                };
+                errdefer cb.free(out);
+                const scaled = try cb.multiply(after_b, scale);
                 values[@intCast(pattern.scaled_id)] = scaled;
                 value_device[@intCast(pattern.scaled_id)] = device_id;
             }
@@ -7946,17 +8487,11 @@ fn executeLoraLinearPattern(
         }
         break :scaled_add null;
     } orelse fallback: {
-        const scaled = cb.multiply(after_b, scale) catch |err| switch (err) {
-            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-            else => return err,
-        };
+        const scaled = try cb.multiply(after_b, scale);
         values[@intCast(pattern.scaled_id)] = scaled;
         value_device[@intCast(pattern.scaled_id)] = device_id;
 
-        const out = cb.add(base, scaled) catch |err| switch (err) {
-            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-            else => return err,
-        };
+        const out = try cb.add(base, scaled);
         break :fallback out;
     };
     values[@intCast(pattern.add_id)] = output;
@@ -7989,8 +8524,8 @@ fn executeLoraLinearQkvPattern(
     skipped_nodes: []bool,
 ) !bool {
     if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.q)) return false;
-    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.k)) return false;
-    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.v)) return false;
+    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.k)) return error.PreparedRegionDispatchFailed;
+    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.v)) return error.PreparedRegionDispatchFailed;
     markLoraLinearQkvSkipped(skipped_nodes, pattern);
     if (stats) |s| {
         s.metal_lora_qkv_regions += 1;
@@ -8041,26 +8576,31 @@ fn executeDebertaAttentionPattern(
         return false;
     };
 
-    const mask = try attentionMaskFromBias(allocator, cb, attn_bias, pattern.batch, pattern.seq_len, pattern.num_heads);
-    defer allocator.free(mask);
+    const output = result: {
+        if (comptime build_options.enable_metal) {
+            if (try metal_compute_mod.MetalCompute.relativeAttentionWithBias(cb, .{ q, k, v, q_r, k_r }, attn_bias, pattern)) |out| break :result out;
+        }
+        const mask = try attentionMaskFromBias(allocator, cb, attn_bias, pattern.batch, pattern.seq_len, pattern.num_heads);
+        defer allocator.free(mask);
 
-    const output = cb.disentangledRelativeAttention(
-        q,
-        k,
-        v,
-        q_r,
-        k_r,
-        mask,
-        pattern.batch,
-        pattern.seq_len,
-        pattern.num_heads,
-        pattern.head_dim,
-    ) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => {
-            traceDebertaAttentionExecutionDecline(@errorName(err), pattern);
-            return false;
-        },
-        else => return err,
+        break :result cb.disentangledRelativeAttention(
+            q,
+            k,
+            v,
+            q_r,
+            k_r,
+            mask,
+            pattern.batch,
+            pattern.seq_len,
+            pattern.num_heads,
+            pattern.head_dim,
+        ) catch |err| switch (err) {
+            error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => {
+                traceDebertaAttentionExecutionDecline(@errorName(err), pattern);
+                return false;
+            },
+            else => return err,
+        };
     };
     errdefer cb.free(output);
 
@@ -8145,9 +8685,8 @@ fn executeDebertaFfnForwardPattern(
         .dim = pattern.intermediate_size,
     })) orelse {
         traceDebertaFfnForwardExecutionDecline("activation", pattern);
-        return false;
+        return error.PreparedRegionDispatchFailed;
     };
-    errdefer cb.free(gelu);
 
     values[@intCast(pattern.gelu_id)] = gelu;
     value_device[@intCast(pattern.gelu_id)] = device_id;
@@ -8170,7 +8709,7 @@ fn executeDebertaFfnForwardPattern(
         pattern.output_size,
     )) orelse {
         traceDebertaFfnForwardExecutionDecline("second_linear", pattern);
-        return false;
+        return error.PreparedRegionDispatchFailed;
     };
     markDebertaFfnForwardSkipped(skipped_nodes, pattern);
 
@@ -8205,6 +8744,9 @@ fn executeDebertaEncoderLoraLayerPattern(
     prepared: PreparedDebertaFfnForwardRegion,
     skipped_nodes: []bool,
 ) !bool {
+    if (pattern.layer_norm_id != null_node and
+        (valueFor(values, pattern.ffn.input_id) == null or valueFor(values, pattern.layer_norm_weight_id) == null or
+            valueFor(values, pattern.layer_norm_bias_id) == null)) return false;
     if (!try executeDebertaFfnForwardPattern(
         graph,
         cb,
@@ -8231,23 +8773,10 @@ fn executeDebertaEncoderLoraLayerPattern(
         return true;
     }
 
-    const ffn_output = valueFor(values, pattern.ffn.output_add_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const residual_input = valueFor(values, pattern.ffn.input_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const ln_weight = valueFor(values, pattern.layer_norm_weight_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const ln_bias = valueFor(values, pattern.layer_norm_bias_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-
+    const ffn_output = valueFor(values, pattern.ffn.output_add_id) orelse return error.PreparedRegionDispatchFailed;
+    const residual_input = valueFor(values, pattern.ffn.input_id).?;
+    const ln_weight = valueFor(values, pattern.layer_norm_weight_id).?;
+    const ln_bias = valueFor(values, pattern.layer_norm_bias_id).?;
     const normed = fused: {
         if (pattern.residual_layer_norm_internal_only) {
             if (try cb.addLayerNorm(ffn_output, residual_input, ln_weight, ln_bias, pattern.ffn.hidden_size, pattern.norm_eps)) |fused_normed| {
@@ -8258,7 +8787,7 @@ fn executeDebertaEncoderLoraLayerPattern(
         const residual = cb.add(ffn_output, residual_input) catch |err| switch (err) {
             error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => {
                 if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-                return false;
+                return err;
             },
             else => return err,
         };
@@ -8274,7 +8803,7 @@ fn executeDebertaEncoderLoraLayerPattern(
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => {
                 if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-                return false;
+                return err;
             },
             else => return err,
         };
@@ -8338,13 +8867,12 @@ fn executeDebertaFfnForwardLinear(
         traceDebertaFfnForwardLinearDecline("linear_runtime_miss", input_id, weight_id, bias_id, base_add_id, rows, in_dim, out_dim, null);
         return null;
     };
-    errdefer cb.free(base);
     values[@intCast(base_add_id)] = base;
     value_device[@intCast(base_add_id)] = device_id;
 
     if (lora) |lora_pattern| {
-        if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, null, lora_pattern)) return null;
-        return valueFor(values, output_id);
+        if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, null, lora_pattern)) return error.PreparedRegionDispatchFailed;
+        return valueFor(values, output_id) orelse error.PreparedRegionDispatchFailed;
     }
 
     return base;
@@ -8406,13 +8934,10 @@ fn traceDebertaFfnForwardExecutionDecline(reason: []const u8, pattern: DebertaFf
     );
 }
 
-// Per-step cache for the disentangled-attention padding mask. The mask is
-// derived from `attn_bias < -1e8` (padding only) and is IDENTICAL across every
-// attention layer and the fwd/bwd of a step — a standard transformer property.
-// Without this, each of the ~24 attention calls/step does a full device->host
-// readback of the [B,H,S,S] bias (toFloat32) just to recover B*S padding bits,
-// forcing a frame sync each time. Cached, the readback happens once per step.
+// A bias node is immutable within one execution. Equal extents alone do not
+// imply equal padding for two independent branches of an imported graph.
 const AttnMaskCache = struct {
+    bias_node: NodeId = null_node,
     mask: ?[]i64 = null,
     batch: usize = 0,
     seq_len: usize = 0,
@@ -8423,6 +8948,7 @@ fn cachedAttentionMaskFromBias(
     cache: ?*AttnMaskCache,
     allocator: std.mem.Allocator,
     cb: *const ComputeBackend,
+    bias_node: NodeId,
     attn_bias: CT,
     batch: usize,
     seq_len: usize,
@@ -8430,12 +8956,12 @@ fn cachedAttentionMaskFromBias(
 ) ![]i64 {
     if (cache) |c| {
         if (c.mask) |m| {
-            if (c.batch == batch and c.seq_len == seq_len and c.num_heads == num_heads) return m;
+            if (c.bias_node == bias_node and c.batch == batch and c.seq_len == seq_len and c.num_heads == num_heads) return m;
             allocator.free(m);
             c.mask = null;
         }
         const m = try attentionMaskFromBias(allocator, cb, attn_bias, batch, seq_len, num_heads);
-        c.* = .{ .mask = m, .batch = batch, .seq_len = seq_len, .num_heads = num_heads };
+        c.* = .{ .bias_node = bias_node, .mask = m, .batch = batch, .seq_len = seq_len, .num_heads = num_heads };
         return m;
     }
     return attentionMaskFromBias(allocator, cb, attn_bias, batch, seq_len, num_heads);
@@ -8449,11 +8975,15 @@ fn attentionMaskFromBias(
     seq_len: usize,
     num_heads: usize,
 ) ![]i64 {
+    const keys = try std.math.mul(usize, batch, seq_len);
+    const head_rows = try std.math.mul(usize, keys, num_heads);
+    const count = try std.math.mul(usize, head_rows, seq_len);
+    if (count == 0) return error.InvalidAttentionShape;
     const bias = try cb.toFloat32(attn_bias, allocator);
     defer allocator.free(bias);
-    if (bias.len < batch * num_heads * seq_len * seq_len) return error.InvalidAttentionShape;
+    if (bias.len < count) return error.InvalidAttentionShape;
 
-    const mask = try allocator.alloc(i64, batch * seq_len);
+    const mask = try allocator.alloc(i64, keys);
     errdefer allocator.free(mask);
     for (0..batch) |b| {
         for (0..seq_len) |k| {
@@ -8462,6 +8992,30 @@ fn attentionMaskFromBias(
         }
     }
     return mask;
+}
+
+// The fused kernel returns dA and dB in parameter layout. A graph can also
+// return or consume either gradient in the original dot's transposed layout.
+fn publishAdapterGradients(graph: *const Graph, cb: *const ComputeBackend, values: []?CT, devices: []DeviceId, device: DeviceId, pattern: anytype, fused: ops_mod.LoraLinearBackwardResult) !void {
+    const outputs = [_]CT{ fused.grad_after_a, fused.grad_a, fused.grad_b };
+    errdefer for (outputs) |value| cb.free(value);
+    var raw: [2]?CT = @splat(null);
+    errdefer for (raw) |value| if (value) |v| cb.free(v);
+    const canonical = [_]NodeId{ pattern.d_after_a_id, pattern.grad_a_id, pattern.grad_b_id };
+    const dots = [_]NodeId{ pattern.grad_a_dot_id, pattern.grad_b_dot_id };
+    for (pattern.publish_raw, canonical[1..], outputs[1..], &raw) |requested, id, value, *target| {
+        if (!requested) continue;
+        const shape = graph.node(id).output_shape;
+        target.* = try cb.primTranspose(value, &.{ 1, 0 }, shape.dims[0..2]);
+    }
+    for (canonical, outputs) |id, value| {
+        values[id] = value;
+        devices[id] = device;
+    }
+    for (dots, raw) |id, maybe| if (maybe) |value| {
+        values[id] = value;
+        devices[id] = device;
+    };
 }
 
 fn executeLoraBackwardPattern(
@@ -8476,7 +9030,12 @@ fn executeLoraBackwardPattern(
 ) !bool {
     const input = valueFor(values, pattern.input_id) orelse return false;
     const after_a = valueFor(values, pattern.after_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    // A single transpose of a square adapter changes its coefficients even
+    // though the source and RHS dimensions coincide. A double transpose cancels.
+    const lora_b = if (graph.node(pattern.b_transpose_id).inputs[0] == pattern.lora_b_id)
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.lora_b_id, pattern.b_transpose_id)) orelse return false
+    else
+        valueFor(values, pattern.lora_b_id) orelse return false;
     const output_grad = valueFor(values, pattern.output_grad_id) orelse return false;
     const fused = (try cb.loraLinearBackward(&.{
         .input = input,
@@ -8490,12 +9049,7 @@ fn executeLoraBackwardPattern(
         .scale = 1.0,
     })) orelse return false;
 
-    values[@intCast(pattern.d_after_a_id)] = fused.grad_after_a;
-    value_device[@intCast(pattern.d_after_a_id)] = device_id;
-    values[@intCast(pattern.grad_a_id)] = fused.grad_a;
-    value_device[@intCast(pattern.grad_a_id)] = device_id;
-    values[@intCast(pattern.grad_b_id)] = fused.grad_b;
-    value_device[@intCast(pattern.grad_b_id)] = device_id;
+    try publishAdapterGradients(graph, cb, values, value_device, device_id, pattern, fused);
     markLoraBackwardSkipped(skipped_nodes, pattern);
 
     if (stats) |s| {
@@ -8526,7 +9080,12 @@ fn executeLowRankLoraBackwardPattern(
     skipped_nodes: []bool,
 ) !bool {
     const after_a = valueFor(values, pattern.after_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    // A single transpose of a square adapter changes its coefficients even
+    // though the source and RHS dimensions coincide. A double transpose cancels.
+    const lora_b = if (graph.node(pattern.b_transpose_id).inputs[0] == pattern.lora_b_id)
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.lora_b_id, pattern.b_transpose_id)) orelse return false
+    else
+        valueFor(values, pattern.lora_b_id) orelse return false;
     const output_grad = valueFor(values, pattern.output_grad_id) orelse return false;
     const fused = (try cb.loraLinearBackwardB(&.{
         .after_a = after_a,
@@ -8580,7 +9139,7 @@ fn executeRankAdapterBackwardPattern(
         return false;
     };
     const rhs_source = if (pattern.rhs_uses_transpose_value)
-        (try rankAdapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern)) orelse {
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.rhs_source_id, pattern.rhs_transpose_id)) orelse {
             traceRankAdapterBackwardExecutionDecline("missing_rhs_transpose", pattern);
             return false;
         }
@@ -8608,12 +9167,7 @@ fn executeRankAdapterBackwardPattern(
         return false;
     };
 
-    values[@intCast(pattern.d_after_a_id)] = fused.grad_after_a;
-    value_device[@intCast(pattern.d_after_a_id)] = device_id;
-    values[@intCast(pattern.grad_a_id)] = fused.grad_a;
-    value_device[@intCast(pattern.grad_a_id)] = device_id;
-    values[@intCast(pattern.grad_b_id)] = fused.grad_b;
-    value_device[@intCast(pattern.grad_b_id)] = device_id;
+    try publishAdapterGradients(graph, cb, values, value_device, device_id, pattern, fused);
     markRankAdapterBackwardSkipped(skipped_nodes, pattern);
 
     if (stats) |s| {
@@ -8633,32 +9187,33 @@ fn executeRankAdapterBackwardPattern(
     return true;
 }
 
-fn rankAdapterBackwardTransposeValue(
+fn adapterBackwardTransposeValue(
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
     value_device: []DeviceId,
     device_id: DeviceId,
-    pattern: RankAdapterBackwardPattern,
+    source_id: NodeId,
+    transpose_id: NodeId,
 ) !?CT {
-    if (valueFor(values, pattern.rhs_transpose_id)) |value| return value;
-    const transpose_node = graph.node(pattern.rhs_transpose_id);
+    if (valueFor(values, transpose_id)) |value| return value;
+    const transpose_node = graph.node(transpose_id);
     const attrs = switch (transpose_node.op) {
         .transpose => |transpose_attrs| transpose_attrs,
         else => return null,
     };
-    if (transpose_node.num_inputs < 1 or transpose_node.inputs[0] != pattern.rhs_source_id) return null;
-    const input = valueFor(values, pattern.rhs_source_id) orelse return null;
+    if (transpose_node.num_inputs < 1 or transpose_node.inputs[0] != source_id) return null;
+    const input = valueFor(values, source_id) orelse return null;
     var in_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-    const in_shape = try fillShapeDims(graph.node(pattern.rhs_source_id).output_shape, &in_shape_buf);
+    const in_shape = try fillShapeDims(graph.node(source_id).output_shape, &in_shape_buf);
     var perm_buf: [ml.graph.shape.max_rank]u8 = undefined;
-    const perm = transpose_utils.effectivePerm(attrs, graph.node(pattern.rhs_source_id).output_shape.rank(), &perm_buf);
+    const perm = transpose_utils.effectivePerm(attrs, graph.node(source_id).output_shape.rank(), &perm_buf);
     const value = cb.primTranspose(input, perm, in_shape) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
-    values[@intCast(pattern.rhs_transpose_id)] = value;
-    value_device[@intCast(pattern.rhs_transpose_id)] = device_id;
+    values[@intCast(transpose_id)] = value;
+    value_device[@intCast(transpose_id)] = device_id;
     return value;
 }
 
@@ -8693,7 +9248,7 @@ fn executeFfnGeluBackwardPattern(
         .dot_general => |attrs| attrs,
         else => return false,
     };
-    const first = (try executeRuntimeDotGeneral(graph, cb, values, first_dot_node.getInputs(), first_attrs, operatorPlanForRegionNode(partition_plan, pattern.first_dot_id))) orelse return false;
+    const first = (try executeRuntimeDotGeneral(graph, cb, values, first_dot_node.getInputs(), first_attrs, operatorPlanForRegionNode(partition_plan, pattern.first_dot_id), null)) orelse return false;
 
     values[@intCast(pattern.first_dot_id)] = first;
     value_device[@intCast(pattern.first_dot_id)] = device_id;
@@ -8701,56 +9256,28 @@ fn executeFfnGeluBackwardPattern(
     const second_branch_node = graph.node(pattern.second_branch_dot_id);
     const second_branch_attrs = switch (second_branch_node.op) {
         .dot_general => |attrs| attrs,
-        else => return false,
+        else => return error.PreparedRegionDispatchFailed,
     };
-    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id))) orelse {
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(first);
-        return false;
-    };
+    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id), null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.second_branch_dot_id)] = second_branch;
     value_device[@intCast(pattern.second_branch_dot_id)] = device_id;
 
     const add_node = graph.node(pattern.upstream_add_id);
-    const upstream = (try executeRuntimeAdd(graph, cb, values, add_node.getInputs(), add_node.output_shape, null)) orelse {
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const upstream = (try executeRuntimeAdd(graph, cb, values, add_node.getInputs(), add_node.output_shape, null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.upstream_add_id)] = upstream;
     value_device[@intCast(pattern.upstream_add_id)] = device_id;
 
     const gelu_node = graph.node(pattern.gelu_backward_id);
-    const gelu = (try executeRuntimeGeluBackward(cb, values, gelu_node.getInputs(), gelu_node.output_shape, pattern.exact)) orelse {
-        values[@intCast(pattern.upstream_add_id)] = null;
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(upstream);
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const gelu = (try executeRuntimeGeluBackward(cb, values, gelu_node.getInputs(), gelu_node.output_shape, pattern.exact, null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.gelu_backward_id)] = gelu;
     value_device[@intCast(pattern.gelu_backward_id)] = device_id;
 
     const output_dot_node = graph.node(pattern.output_dot_id);
     const output_attrs = switch (output_dot_node.op) {
         .dot_general => |attrs| attrs,
-        else => return false,
+        else => return error.PreparedRegionDispatchFailed,
     };
-    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id))) orelse {
-        values[@intCast(pattern.gelu_backward_id)] = null;
-        values[@intCast(pattern.upstream_add_id)] = null;
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(gelu);
-        cb.free(upstream);
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id), null)) orelse return error.PreparedRegionDispatchFailed;
 
     values[@intCast(pattern.output_dot_id)] = output;
     value_device[@intCast(pattern.output_dot_id)] = device_id;
@@ -8782,7 +9309,7 @@ fn executeFfnGeluBackwardOutputPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false)) {
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_OUTPUT_CHAIN", false)) {
         traceFfnGeluBackwardOutputDecline("disabled", pattern, 0, 0);
         return false;
     }
@@ -8946,10 +9473,10 @@ fn executeFfnGeluBackwardChainPattern(
     pattern: FfnGeluBackwardPattern,
     skipped_nodes: []bool,
 ) !bool {
-    if (platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_FFN_GELU_BACKWARD_CHAIN", false)) return false;
-    if (!platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_FFN_GELU_BACKWARD_CHAIN", false) and
-        !(platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
-            !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
+    if (platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_FFN_GELU_BACKWARD_CHAIN", false)) return false;
+    if (!platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_FFN_GELU_BACKWARD_CHAIN", false) and
+        !(platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and
+            !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)))
     {
         return false;
     }
@@ -9272,7 +9799,7 @@ fn matchDebertaEncoderLoraLayerPattern(
     if (layerIndexForWeight(graph, layer_norm.weight_id) != layer_index) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_layer", layer_norm.output_id, layer_norm.weight_id);
     if (!isDebertaOutputLayerNormName(graph.parameterName(graph.node(layer_norm.weight_id)))) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_weight_name", layer_norm.output_id, layer_norm.weight_id);
     if (!isDebertaOutputLayerNormName(graph.parameterName(graph.node(layer_norm.bias_id)))) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_bias_name", layer_norm.output_id, layer_norm.bias_id);
-    const residual_layer_norm_internal_only = layer_norm.internal_node_count == 0 and
+    const residual_layer_norm_internal_only = layer_norm.decomposition == null and
         !graphOutputContains(graph, residual_add_id) and
         hasOnlyExpectedUses(graph, reachable, skipped_nodes, residual_add_id, &.{layer_norm.output_id});
 
@@ -9285,6 +9812,7 @@ fn matchDebertaEncoderLoraLayerPattern(
         .layer_index = layer_index,
         .norm_eps = layer_norm.eps,
         .residual_layer_norm_internal_only = residual_layer_norm_internal_only,
+        .norm_decomposition = layer_norm.decomposition,
     };
 }
 
@@ -9392,17 +9920,10 @@ fn matchDecomposedLayerNormFromInput(
                                 continue;
                             }
 
-                            var internal_nodes = @as([16]NodeId, @splat(null_node));
-                            const internal_count: usize = 9;
-                            internal_nodes[0] = mean_id;
-                            internal_nodes[1] = mean_broadcast_id;
-                            internal_nodes[2] = centered_id;
-                            internal_nodes[3] = square_id;
-                            internal_nodes[4] = variance_id;
-                            internal_nodes[5] = variance_eps_id;
-                            internal_nodes[6] = norm_scale.scale_id;
-                            internal_nodes[7] = norm_scale.broadcast_id;
-                            internal_nodes[8] = normalized.normalized_id;
+                            if (!isRowLayerNormReduction(graph, mean_id, mean_broadcast_id) or
+                                !isRowLayerNormReduction(graph, variance_id, norm_scale.broadcast_id)) continue;
+                            const epsilon_op = graph.node(variance_eps_id);
+                            const epsilon = if (epsilon_op.inputs[0] == variance_id) epsilon_op.inputs[1] else epsilon_op.inputs[0];
 
                             return .{
                                 .output_id = normalized.output.consumer_id,
@@ -9410,8 +9931,10 @@ fn matchDecomposedLayerNormFromInput(
                                 .bias_id = normalized.output.param_id,
                                 .dim = hidden_size,
                                 .eps = eps,
-                                .internal_node_ids = internal_nodes,
-                                .internal_node_count = internal_count,
+                                .decomposition = .{
+                                    .nodes = .{ mean_id, mean_broadcast_id, centered_id, square_id, variance_id, variance_eps_id, norm_scale.scale_id, norm_scale.broadcast_id, normalized.normalized_id, normalized.scaled.consumer_id },
+                                    .epsilon = epsilon,
+                                },
                             };
                         }
                     }
@@ -9496,6 +10019,16 @@ fn matchLayerNormScale(
         }
     }
     return null;
+}
+
+fn isRowLayerNormReduction(graph: *const Graph, mean: NodeId, broadcast: NodeId) bool {
+    const reduction = graph.node(mean).op.reduce_mean;
+    if (reduction.num_axes != 1 or reduction.axes[0] != 1) return false;
+    const mapping = graph.node(broadcast).op.broadcast_in_dim;
+    const rank = graph.node(graph.node(broadcast).inputs[0]).output_shape.rank();
+    if (mapping.num_axes != rank or (rank != 1 and rank != 2)) return false;
+    for (mapping.broadcast_axes[0..rank], 0..) |axis, i| if (axis != i) return false;
+    return true;
 }
 
 fn isUnaryConsumerByTag(
@@ -10568,6 +11101,10 @@ fn matchLoraBackwardPattern(
 
     return .{
         .d_after_a_id = d_after_a_id,
+        .publish_raw = .{
+            graphOutputContains(graph, grad_a_match.dot_id) or !onlyReachableConsumerIs(graph, grad_a_match.dot_id, grad_a_match.grad_a_id, reachable, &.{}),
+            graphOutputContains(graph, grad_b_match.dot_id) or !onlyReachableConsumerIs(graph, grad_b_match.dot_id, grad_b_match.grad_b_id, reachable, &.{}),
+        },
         .grad_a_dot_id = grad_a_match.dot_id,
         .grad_a_id = grad_a_match.grad_a_id,
         .grad_b_dot_id = grad_b_match.dot_id,
@@ -10710,6 +11247,10 @@ fn matchRankAdapterBackwardPattern(
 
     const pattern: RankAdapterBackwardPattern = .{
         .d_after_a_id = d_after_a_id,
+        .publish_raw = .{
+            graphOutputContains(graph, grad_a_match.dot_id) or !onlyReachableConsumerIs(graph, grad_a_match.dot_id, grad_a_match.grad_a_id, reachable, &.{}),
+            graphOutputContains(graph, grad_b_match.dot_id) or !onlyReachableConsumerIs(graph, grad_b_match.dot_id, grad_b_match.grad_b_id, reachable, &.{}),
+        },
         .grad_a_dot_id = grad_a_match.dot_id,
         .grad_a_id = grad_a_match.grad_a_id,
         .grad_b_dot_id = grad_b_match.dot_id,
@@ -12178,7 +12719,7 @@ fn isLoRAAdapterParameterName(name: []const u8) bool {
 }
 
 fn prepareRawLinearDotRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RawLinearDotPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -12195,7 +12736,7 @@ fn prepareRawLinearDotRegion(
 }
 
 fn prepareRawLinearPairRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RawLinearPairPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -12223,7 +12764,7 @@ fn prepareRawLinearPairRegion(
 }
 
 fn prepareRawLinearBiasRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RawLinearBiasPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -12241,7 +12782,7 @@ fn prepareRawLinearBiasRegion(
 }
 
 fn prepareRawLinearBiasPairRegion(
-    cb: *const ComputeBackend,
+    cb: *const PreparationBackend,
     values: []?CT,
     pattern: RawLinearBiasPairPattern,
     stats: ?*PartitionExecutor.ExecutionStats,
@@ -12412,6 +12953,36 @@ const GroupedLinearQkvSlicePattern = struct {
     }
 };
 
+fn frameGroupedQkv(graph: *const Graph, region: RuntimeRegion) ?region_schedule.DispatchRequirement.Qkv {
+    const projection = switch (region) {
+        .grouped_linear_qkv_slice => |value| value,
+        .rms_norm_grouped_linear_qkv_slice => |value| value.qkv,
+        else => return null,
+    };
+    const head = ops_mod.kernel_descriptor.groupedProjectionForOutputs(graph, projection.linear_id, .{ projection.q_slice_id, projection.k_slice_id, projection.v_slice_id }) orelse return null;
+    if (!head.hasDistinctF32Sources() or head.input != projection.input_id or head.covered_count != 6 or
+        !std.mem.eql(NodeId, &head.weights, &.{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id })) return null;
+    var intermediates: [3]NodeId = undefined;
+    var used: usize = 0;
+    for (head.covered[0..head.covered_count]) |id| {
+        if (std.mem.indexOfScalar(NodeId, &head.outputs, id) != null) continue;
+        if (used == intermediates.len) return null;
+        intermediates[used] = id;
+        used += 1;
+    }
+    if (used != intermediates.len) return null;
+    var result = region_schedule.DispatchRequirement.Qkv{ .input = head.input, .weights = head.weights, .outputs = head.outputs, .intermediates = intermediates };
+    if (region == .rms_norm_grouped_linear_qkv_slice) {
+        const p = region.rms_norm_grouped_linear_qkv_slice;
+        // Single-row prepared RMS uses a different Metal pipeline.
+        if (p.norm_id != head.input or p.norm_dim != projection.in_dim or projection.rows <= 1) return null;
+        const weight = graph.node(p.norm_weight_id).output_shape;
+        if (weight.dtype != .f32 or weight.rank() != 1 or weight.dim(0) != p.norm_dim) return null;
+        result.normalization = .{ .node = p.norm_id, .input = p.norm_input_id, .weight = p.norm_weight_id, .rows = projection.rows, .dim = p.norm_dim, .eps = p.norm_eps };
+    }
+    return result;
+}
+
 const PackedLinearQkvSlicePattern = struct {
     linear_id: NodeId,
     q_slice_id: NodeId,
@@ -12444,7 +13015,6 @@ const RmsNormGroupedLinearQkvSlicePattern = struct {
 };
 
 fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -12460,9 +13030,8 @@ fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
     donated: std.AutoHashMapUnmanaged(NodeId, void),
 ) !bool {
     const pattern = matchRmsNormGroupedLinearQkvSlicePattern(graph, values, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
-    const prepared = (try prepareRmsNormGroupedLinearQkvSliceRegion(cb, values, pattern, exec_ctx.stats)) orelse return false;
+    const prepared = (try prepareRmsNormGroupedLinearQkvSliceRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
     return executeRmsNormGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -12479,7 +13048,6 @@ fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
 }
 
 fn executeRmsNormGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -12504,58 +13072,42 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return traceQkvRegionDeclined("rms_grouped_norm_unavailable", pattern.norm_id),
         else => return err,
     } orelse return traceQkvRegionDeclined("rms_grouped_norm_unavailable", pattern.norm_id);
-    const normed_ct = normed;
-    var normed_owned = true;
-    errdefer if (normed_owned) cb.free(normed_ct);
-    values[@intCast(pattern.norm_id)] = normed_ct;
-    value_device[@intCast(pattern.norm_id)] = device_id;
+    defer cb.free(normed);
 
     const qkv = (try cb.decoderRuntimeApplyLinearQkv(&.{
         .q_slot = prepared.qkv.q_slot,
         .k_slot = prepared.qkv.k_slot,
         .v_slot = prepared.qkv.v_slot,
-        .input = normed_ct,
+        .input = normed,
         .in_dim = pattern.qkv.in_dim,
         .q_out_dim = pattern.qkv.q_out_dim,
         .kv_out_dim = pattern.qkv.kv_out_dim,
     })) orelse return traceQkvRegionDeclined("rms_grouped_backend_returned_null", pattern.qkv.linear_id);
 
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         pattern.norm_id,
-        device_id,
         last_use,
         null,
         rt_map,
         donated,
         exec_ctx,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         pattern.qkv.linear_id,
-        device_id,
         last_use,
         null,
         rt_map,
         donated,
         exec_ctx,
     );
-
-    if (values[@intCast(pattern.norm_id)]) |maybe_normed| {
-        if (maybe_normed == normed_ct) {
-            cb.free(normed_ct);
-            values[@intCast(pattern.norm_id)] = null;
-        }
-    }
-    normed_owned = false;
 
     values[@intCast(pattern.norm_id)] = qkv.first;
     values[@intCast(pattern.qkv.linear_id)] = null;
@@ -12615,6 +13167,7 @@ fn matchRmsNormGroupedLinearQkvSlicePattern(
     skipped_nodes: []const bool,
 ) ?RmsNormGroupedLinearQkvSlicePattern {
     const norm_id = node_ids[node_pos];
+    if (values[norm_id] != null or graphOutputContains(graph, norm_id)) return null;
     const norm = graph.node(norm_id);
     const norm_attrs = switch (norm.op) {
         .fused_rms_norm => |attrs| attrs,
@@ -12640,7 +13193,6 @@ fn matchRmsNormGroupedLinearQkvSlicePattern(
 }
 
 fn tryExecuteGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -12656,9 +13208,8 @@ fn tryExecuteGroupedLinearQkvSlicePattern(
     donated: std.AutoHashMapUnmanaged(NodeId, void),
 ) !bool {
     const pattern = matchGroupedLinearQkvSlicePattern(graph, values, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
-    const prepared = (try prepareGroupedLinearQkvSliceRegion(cb, values, pattern, exec_ctx.stats)) orelse return false;
-    return executeGroupedLinearQkvSlicePattern(
-        allocator,
+    const prepared = (try prepareGroupedLinearQkvSliceRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
+    return executeLinearQkvSlices(
         graph,
         cb,
         values,
@@ -12674,8 +13225,7 @@ fn tryExecuteGroupedLinearQkvSlicePattern(
     );
 }
 
-fn executeGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
+fn executeLinearQkvSlices(
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -12686,7 +13236,7 @@ fn executeGroupedLinearQkvSlicePattern(
     last_use: []const u32,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
-    pattern: GroupedLinearQkvSlicePattern,
+    pattern: anytype,
     prepared: PreparedQkvRegion,
 ) !bool {
     const input = valueFor(values, pattern.input_id) orelse return false;
@@ -12699,7 +13249,7 @@ fn executeGroupedLinearQkvSlicePattern(
         .in_dim = pattern.in_dim,
         .q_out_dim = pattern.q_out_dim,
         .kv_out_dim = pattern.kv_out_dim,
-    })) orelse return traceQkvRegionDeclined("grouped_backend_returned_null", pattern.linear_id);
+    })) orelse return traceQkvRegionDeclined("slice_projection_backend_returned_null", pattern.linear_id);
 
     values[@intCast(pattern.linear_id)] = qkv.first;
     values[@intCast(pattern.q_slice_id)] = qkv.first;
@@ -12737,14 +13287,12 @@ fn executeGroupedLinearQkvSlicePattern(
         }
     }
 
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         pattern.linear_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -12754,94 +13302,7 @@ fn executeGroupedLinearQkvSlicePattern(
 
     if (traceMetalGraphFusionsEnabled()) {
         std.debug.print(
-            "metal_graph_fusion_trace: grouped_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
-            .{ pattern.linear_id, pattern.q_slice_id, pattern.k_slice_id, pattern.v_slice_id, pattern.rows, pattern.in_dim, pattern.q_out_dim, pattern.kv_out_dim },
-        );
-    }
-    return true;
-}
-
-fn executePackedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
-    cb: *const ComputeBackend,
-    values: []?CT,
-    value_device: []DeviceId,
-    device_id: DeviceId,
-    exec_ctx: PartitionExecutor.ExecutionContext,
-    skipped_nodes: []bool,
-    last_use: []const u32,
-    rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
-    donated: std.AutoHashMapUnmanaged(NodeId, void),
-    pattern: PackedLinearQkvSlicePattern,
-    prepared: PreparedQkvRegion,
-) !bool {
-    const input = valueFor(values, pattern.input_id) orelse return false;
-
-    const qkv = (try cb.decoderRuntimeApplyLinearQkv(&.{
-        .q_slot = prepared.q_slot,
-        .k_slot = prepared.k_slot,
-        .v_slot = prepared.v_slot,
-        .input = input,
-        .in_dim = pattern.in_dim,
-        .q_out_dim = pattern.q_out_dim,
-        .kv_out_dim = pattern.kv_out_dim,
-    })) orelse return traceQkvRegionDeclined("packed_backend_returned_null", pattern.linear_id);
-
-    values[@intCast(pattern.linear_id)] = qkv.first;
-    values[@intCast(pattern.q_slice_id)] = qkv.first;
-    values[@intCast(pattern.k_slice_id)] = qkv.second;
-    values[@intCast(pattern.v_slice_id)] = qkv.third;
-    value_device[@intCast(pattern.linear_id)] = device_id;
-    value_device[@intCast(pattern.q_slice_id)] = device_id;
-    value_device[@intCast(pattern.k_slice_id)] = device_id;
-    value_device[@intCast(pattern.v_slice_id)] = device_id;
-    skipped_nodes[@intCast(pattern.linear_id)] = true;
-    skipped_nodes[@intCast(pattern.q_slice_id)] = true;
-    skipped_nodes[@intCast(pattern.k_slice_id)] = true;
-    skipped_nodes[@intCast(pattern.v_slice_id)] = true;
-
-    if (exec_ctx.stats) |stats| {
-        recordMetalGraphRegion(stats, .qkv, 4);
-        stats.fused_graph_pattern_dispatches += 1;
-        stats.fused_graph_nodes_elided += pattern.elidedNodeCount();
-        stats.gemma_qkv_hits += 3;
-        const k_resident = isMetalResidentOrQuantizedDescriptor(cb, qkv.second);
-        const v_resident = isMetalResidentOrQuantizedDescriptor(cb, qkv.third);
-        if (k_resident) {
-            stats.device_resident_outputs += 1;
-        } else {
-            stats.host_materialized_outputs += 1;
-            stats.host_materialized_runtime_region_outputs += 1;
-            if (traceMetalHostOutputsEnabled()) traceMetalHostOutput(graph, pattern.k_slice_id, "packed_qkv_region_k_host_output");
-        }
-        if (v_resident) {
-            stats.device_resident_outputs += 1;
-        } else {
-            stats.host_materialized_outputs += 1;
-            stats.host_materialized_runtime_region_outputs += 1;
-            if (traceMetalHostOutputsEnabled()) traceMetalHostOutput(graph, pattern.v_slice_id, "packed_qkv_region_v_host_output");
-        }
-    }
-
-    _ = try freeExpiredInputs(
-        allocator,
-        graph,
-        cb,
-        values,
-        value_device,
-        pattern.linear_id,
-        device_id,
-        last_use,
-        null,
-        rt_map,
-        donated,
-        exec_ctx,
-    );
-
-    if (traceMetalGraphFusionsEnabled()) {
-        std.debug.print(
-            "metal_graph_fusion_trace: packed_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
+            "metal_graph_fusion_trace: sliced_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
             .{ pattern.linear_id, pattern.q_slice_id, pattern.k_slice_id, pattern.v_slice_id, pattern.rows, pattern.in_dim, pattern.q_out_dim, pattern.kv_out_dim },
         );
     }
@@ -12868,44 +13329,38 @@ fn matchGroupedLinearQkvSlicePatternAt(
     skipped_nodes: []const bool,
 ) ?GroupedLinearQkvSlicePattern {
     const linear_id = node_ids[node_pos];
-    const linear = graph.node(linear_id);
-    const attrs = switch (linear.op) {
-        .fused_linear_no_bias => |linear_attrs| linear_attrs,
-        else => return null,
+    const Selection = struct {
+        graph: *const Graph,
+        values: []?CT,
+        node_ids: []const NodeId,
+        start: usize,
+        reachable: []const bool,
+        skipped: []const bool,
+        fn find(raw: *anyopaque, linear: NodeId, start: usize, limit: usize) ?NodeId {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return findLinearSliceCandidate(self.graph, self.values, self.node_ids, self.start, self.reachable, self.skipped, linear, start, limit);
+        }
     };
-    const rows = shapeDimUsize(linear.output_shape, 0) orelse return null;
-    const total_out_dim = shapeDimUsize(linear.output_shape, 1) orelse return null;
-    if (rows == 0 or attrs.in_dim == 0 or total_out_dim == 0) return null;
-    const inputs = linear.getInputs();
-    if (inputs.len < 2) return null;
-
-    var leaves: [3]NodeId = undefined;
-    if (!collectThreeRowConcatLeaves(graph, inputs[1], &leaves)) return null;
-    const q_rows = shapeDimUsize(graph.node(leaves[0]).output_shape, 0) orelse return null;
-    const k_rows = shapeDimUsize(graph.node(leaves[1]).output_shape, 0) orelse return null;
-    const v_rows = shapeDimUsize(graph.node(leaves[2]).output_shape, 0) orelse return null;
-    const q_cols = shapeDimUsize(graph.node(leaves[0]).output_shape, 1) orelse return null;
-    const k_cols = shapeDimUsize(graph.node(leaves[1]).output_shape, 1) orelse return null;
-    const v_cols = shapeDimUsize(graph.node(leaves[2]).output_shape, 1) orelse return null;
-    if (q_cols != attrs.in_dim or k_cols != attrs.in_dim or v_cols != attrs.in_dim) return null;
-    if (k_rows != v_rows or total_out_dim != q_rows + k_rows + v_rows) return null;
-
-    const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, q_rows) orelse return null;
-    const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, q_rows, q_rows + k_rows) orelse return null;
-    const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, q_rows + k_rows, q_rows + k_rows + v_rows) orelse return null;
-    if (!hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
-
+    var selection = Selection{ .graph = graph, .values = values, .node_ids = node_ids, .start = node_pos + 1, .reachable = reachable, .skipped = skipped_nodes };
+    const head = @import("../ops/kernel_descriptor.zig").groupedProjectionHeadWithSelection(graph, linear_id, .{ .context = &selection, .find = Selection.find }) orelse return null;
+    const dimensions = head.linears[0].operation.linear;
+    const q_rows = dimensions.out_dim;
+    const k_rows = head.linears[1].operation.linear.out_dim;
+    const q_slice = head.outputs[0];
+    const k_slice = head.outputs[1];
+    const v_slice = head.outputs[2];
+    if (graphOutputContains(graph, linear_id) or !hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
     return .{
         .linear_id = linear_id,
         .q_slice_id = q_slice,
         .k_slice_id = k_slice,
         .v_slice_id = v_slice,
-        .input_id = inputs[0],
-        .q_weight_id = leaves[0],
-        .k_weight_id = leaves[1],
-        .v_weight_id = leaves[2],
-        .rows = rows,
-        .in_dim = attrs.in_dim,
+        .input_id = head.input,
+        .q_weight_id = head.weights[0],
+        .k_weight_id = head.weights[1],
+        .v_weight_id = head.weights[2],
+        .rows = dimensions.rows,
+        .in_dim = dimensions.in_dim,
         .q_out_dim = q_rows,
         .kv_out_dim = k_rows,
     };
@@ -12925,6 +13380,7 @@ fn matchPackedLinearQkvSlicePattern(
     node_pos: usize,
     reachable: []const bool,
     skipped_nodes: []const bool,
+    last_use: []const u32,
 ) ?PackedLinearQkvSlicePattern {
     const linear_id = node_ids[node_pos];
     const linear_index: usize = @intCast(linear_id);
@@ -12936,12 +13392,13 @@ fn matchPackedLinearQkvSlicePattern(
     };
     if (attrs.rows == 0 or attrs.in_dim == 0 or attrs.out_dim == 0) return null;
     const inputs = linear.getInputs();
-    if (inputs.len < 3) return null;
-    const weight_name = linearWeightParameterName(graph, linear) orelse return null;
-    if (!isGlinerPackedQkvWeightName(weight_name)) return null;
-    if (attrs.out_dim % 3 != 0) return null;
-    const projection_dim = attrs.out_dim / 3;
-    if (projection_dim == 0) return null;
+    if (inputs.len != 3 or inputs[1] == null_node or inputs[2] == null_node) return null;
+    if (graph.node(inputs[1]).op != .parameter or graph.node(inputs[2]).op != .parameter) return null;
+    // Liveness gives a constant-time rejection for ordinary linears. Any
+    // of the three consumers determines the full Q/K/V split, even when
+    // the schedule visits them out of column order.
+    if (linear_id >= last_use.len) return null;
+    const split = ops_mod.kernel_descriptor.packedProjectionSplit(graph, linear_id, last_use[linear_id]) orelse return null;
 
     const rows = shapeDimUsize(linear.output_shape, 0) orelse return null;
     const total_out_dim = shapeDimUsize(linear.output_shape, 1) orelse return null;
@@ -12951,10 +13408,10 @@ fn matchPackedLinearQkvSlicePattern(
     const bias_shape = graph.node(inputs[2]).output_shape;
     if (bias_shape.rank() != 1 or bias_shape.dim(0) != attrs.out_dim) return null;
 
-    const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, projection_dim) orelse return null;
-    const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim, projection_dim * 2) orelse return null;
-    const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim * 2, projection_dim * 3) orelse return null;
-    if (!hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
+    const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, split.q) orelse return null;
+    const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, split.q, split.q + split.kv) orelse return null;
+    const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, split.q + split.kv, total_out_dim) orelse return null;
+    if (graphOutputContains(graph, linear_id) or !hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
 
     return .{
         .linear_id = linear_id,
@@ -12966,16 +13423,9 @@ fn matchPackedLinearQkvSlicePattern(
         .bias_id = inputs[2],
         .rows = attrs.rows,
         .in_dim = attrs.in_dim,
-        .q_out_dim = projection_dim,
-        .kv_out_dim = projection_dim,
+        .q_out_dim = split.q,
+        .kv_out_dim = split.kv,
     };
-}
-
-fn isGlinerPackedQkvWeightName(name: []const u8) bool {
-    return (std.mem.indexOf(u8, name, "count_embed.transformer.transformer.layers.") != null and
-        std.mem.endsWith(u8, name, ".self_attn.in_proj_weight")) or
-        std.mem.endsWith(u8, name, "count_embed.gru.weight_ih_l0") or
-        std.mem.endsWith(u8, name, "count_embed.gru.weight_hh_l0");
 }
 
 fn findNodePos(node_ids: []const NodeId, needle: NodeId) ?usize {
@@ -12983,31 +13433,6 @@ fn findNodePos(node_ids: []const NodeId, needle: NodeId) ?usize {
         if (node_id == needle) return pos;
     }
     return null;
-}
-
-fn collectThreeRowConcatLeaves(graph: *const Graph, root_id: NodeId, out: *[3]NodeId) bool {
-    var count: usize = 0;
-    collectRowConcatLeaves(graph, root_id, out, &count) catch return false;
-    return count == 3;
-}
-
-fn collectRowConcatLeaves(graph: *const Graph, node_id: NodeId, out: *[3]NodeId, count: *usize) !void {
-    const node = graph.node(node_id);
-    switch (node.op) {
-        .concat_prim => |attrs| {
-            if (attrs.axis != 0) return error.UnsupportedShape;
-            const inputs = node.getInputs();
-            if (inputs.len < 2) return error.UnsupportedShape;
-            try collectRowConcatLeaves(graph, inputs[0], out, count);
-            try collectRowConcatLeaves(graph, inputs[1], out, count);
-        },
-        .parameter => {
-            if (count.* >= out.len) return error.UnsupportedShape;
-            out[count.*] = node_id;
-            count.* += 1;
-        },
-        else => return error.UnsupportedShape,
-    }
 }
 
 fn findLinearSliceCandidate(
@@ -13026,16 +13451,7 @@ fn findLinearSliceCandidate(
         if (candidate_index >= reachable.len or !reachable[candidate_index]) continue;
         if (candidate_index < skipped_nodes.len and skipped_nodes[candidate_index]) continue;
         if (values[candidate_index] != null) continue;
-        const candidate = graph.node(candidate_id);
-        const attrs = switch (candidate.op) {
-            .slice => |slice_attrs| slice_attrs,
-            else => continue,
-        };
-        const inputs = candidate.getInputs();
-        if (inputs.len < 1 or inputs[0] != linear_id) continue;
-        if (attrs.num_axes != 2 or attrs.starts[0] != 0 or attrs.strides[0] != 1 or attrs.strides[1] != 1) continue;
-        if (std.math.cast(usize, attrs.starts[1]) orelse continue != start) continue;
-        if (std.math.cast(usize, attrs.limits[1]) orelse continue != limit) continue;
+        if (!@import("../ops/kernel_descriptor.zig").projectionSliceMatches(graph, candidate_id, linear_id, start, limit)) continue;
         return candidate_id;
     }
     return null;
@@ -13058,7 +13474,7 @@ fn tryExecuteLinearNoBiasQkvPattern(
     donated: std.AutoHashMapUnmanaged(NodeId, void),
 ) !bool {
     const pattern = matchLinearNoBiasQkvPattern(graph, values, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
-    const prepared = (try prepareLinearNoBiasQkvRegion(cb, values, pattern, exec_ctx.stats)) orelse return false;
+    const prepared = (try prepareLinearNoBiasQkvRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
     return executeLinearNoBiasQkvPattern(
         allocator,
         graph,
@@ -13165,28 +13581,24 @@ fn executeLinearNoBiasQkvPattern(
         rt_map,
         donated,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         pattern.k_id,
-        device_id,
         last_use,
         null,
         rt_map,
         donated,
         exec_ctx,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         pattern.v_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13414,14 +13826,12 @@ fn tryExecuteLinearNoBiasPairPattern(
         rt_map,
         donated,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
         value_device,
         second_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13732,18 +14142,7 @@ fn validatePartitionView(
     }
 }
 
-const RuntimeUnaryOp = enum {
-    negate,
-    sqrt,
-    rsqrt,
-    exp,
-    log,
-    sin,
-    cos,
-    tanh,
-    erf,
-    abs,
-};
+const RuntimeUnaryOp = ops_mod.kernel_descriptor.Unary;
 
 fn runtimeUnaryActivationKind(op: RuntimeUnaryOp) u32 {
     return switch (op) {
@@ -13757,6 +14156,7 @@ fn runtimeUnaryActivationKind(op: RuntimeUnaryOp) u32 {
         .tanh => 13,
         .erf => 14,
         .abs => 15,
+        .gelu, .gelu_exact, .relu, .silu => unreachable,
     };
 }
 
@@ -13785,10 +14185,39 @@ fn executeRuntimeUnary(
         .tanh => cb.primTanh(input),
         .erf => cb.primErf(input),
         .abs => cb.primAbs(input),
+        .gelu, .gelu_exact, .relu, .silu => unreachable,
     } catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
+}
+
+fn tryExecuteAssignedMetal(cb: *const ComputeBackend, frozen: *const ops_mod.kernel_descriptor.Descriptor, input_ids: []const NodeId, values: []?CT, output_hint: ?CT, rope_position: ?usize) !?CT {
+    // The arena binding belongs to Metal. Reference/simulation executions may
+    // run this executor with a native provider whose hooks require physical leases.
+    if (cb.kind() != .metal) return null;
+    const functions = cb.vtable.kernels orelse return null;
+    const run = functions.runAssignedKernel orelse return null;
+    var inputs: [3]CT = undefined;
+    for (input_ids, 0..) |id, index| inputs[index] = valueFor(values, id) orelse return null;
+    var positioned: ops_mod.kernel_descriptor.Descriptor = undefined;
+    const descriptor = if (frozen.operation == .rope and rope_position != null) blk: {
+        positioned = frozen.*;
+        positioned.operation.rope = try positioned.operation.rope.withPosition(rope_position.?);
+        break :blk &positioned;
+    } else frozen;
+    var request = ops_mod.kernel_descriptor.Invocation{ .descriptor = descriptor, .inputs = inputs[0..input_ids.len] };
+    if (!try run(cb.ptr, request)) return null;
+    var shape: [ml.graph.shape.max_rank]i32 = undefined;
+    const rank = descriptor.output_shape.rank();
+    for (descriptor.output_shape.dims[0..rank], 0..) |dimension, axis| shape[axis] = @intCast(dimension);
+    // The backend allocator participates in the current Metal command/arena
+    // plan. An existing pooled output binds directly without another allocation.
+    const output = output_hint orelse (try cb.allocUninitF32Shape(shape[0..rank])) orelse return null;
+    errdefer if (output_hint == null) cb.free(output);
+    request.output = output;
+    if (!try run(cb.ptr, request)) return error.AssignedKernelDeclinedAfterBinding;
+    return output;
 }
 
 fn tryExecuteMetalCommand(
@@ -13815,13 +14244,24 @@ fn tryExecuteMetalCommand(
         // Fused disentangled attention forward/backward: run in-frame (instead of
         // the interpreter fallback's separate command buffer) by slicing the
         // packed device inputs and dispatching the fused kernels directly.
-        .fused_disentangled_attention => |attrs| blk: {
-            const bs: i64 = @intCast(attrs.batch * attrs.seq_len);
-            const hh: i64 = @intCast(attrs.num_heads * attrs.head_dim);
-            const num_rel: i64 = @intCast(2 * attrs.seq_len - 1);
+        .fused_disentangled_attention, .fused_disentangled_attention_backward => |attrs| blk: {
+            if (attrs.seq_len == 0 or attrs.batch == 0 or attrs.num_heads == 0 or attrs.head_dim == 0) return error.InvalidAttentionShape;
+            const bs = try std.math.mul(i64, attrs.batch, attrs.seq_len);
+            const hh = try std.math.mul(i64, attrs.num_heads, attrs.head_dim);
+            if (bs > std.math.maxInt(i32) or hh > std.math.maxInt(i32)) return error.InvalidAttentionShape;
+            const num_rel = 2 * @as(i64, attrs.seq_len) - 1;
             const qkv = valueFor(values, inputs[0]) orelse break :blk null;
             const qr_kr = valueFor(values, inputs[1]) orelse break :blk null;
             const bias = valueFor(values, inputs[2]) orelse break :blk null;
+            const gradient: ?CT = if (n.op == .fused_disentangled_attention_backward)
+                valueFor(values, inputs[3]) orelse break :blk null
+            else
+                null;
+            if (comptime build_options.enable_metal) {
+                if (try metal_compute_mod.MetalCompute.packedRelativeAttention(cb, qkv, qr_kr, gradient, bias, attrs, output_hint)) |out| break :blk out;
+            }
+            const mask = try cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, inputs[2], bias, attrs.batch, attrs.seq_len, attrs.num_heads);
+            defer if (attn_mask_cache == null) allocator.free(mask);
             const qkv_shape = [_]i64{ 3 * bs, hh };
             const qr_shape = [_]i64{ 2 * num_rel, hh };
             const q = cb.primSlice(qkv, &.{ 0, 0 }, &.{ bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
@@ -13834,36 +14274,10 @@ fn tryExecuteMetalCommand(
             defer cb.free(q_r);
             const k_r = cb.primSlice(qr_kr, &.{ num_rel, 0 }, &.{ 2 * num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
             defer cb.free(k_r);
-            const mask = cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, bias, attrs.batch, attrs.seq_len, attrs.num_heads) catch break :blk null;
-            defer if (attn_mask_cache == null) allocator.free(mask);
-            break :blk cb.disentangledRelativeAttention(q, k, v, q_r, k_r, mask, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim) catch |err| switch (err) {
-                error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
-                else => return err,
-            };
-        },
-        .fused_disentangled_attention_backward => |attrs| blk: {
-            const bs: i64 = @intCast(attrs.batch * attrs.seq_len);
-            const hh: i64 = @intCast(attrs.num_heads * attrs.head_dim);
-            const num_rel: i64 = @intCast(2 * attrs.seq_len - 1);
-            const qkv = valueFor(values, inputs[0]) orelse break :blk null;
-            const qr_kr = valueFor(values, inputs[1]) orelse break :blk null;
-            const bias = valueFor(values, inputs[2]) orelse break :blk null;
-            const d_out = valueFor(values, inputs[3]) orelse break :blk null;
-            const qkv_shape = [_]i64{ 3 * bs, hh };
-            const qr_shape = [_]i64{ 2 * num_rel, hh };
-            const q = cb.primSlice(qkv, &.{ 0, 0 }, &.{ bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(q);
-            const k = cb.primSlice(qkv, &.{ bs, 0 }, &.{ 2 * bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(k);
-            const v = cb.primSlice(qkv, &.{ 2 * bs, 0 }, &.{ 3 * bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(v);
-            const q_r = cb.primSlice(qr_kr, &.{ 0, 0 }, &.{ num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
-            defer cb.free(q_r);
-            const k_r = cb.primSlice(qr_kr, &.{ num_rel, 0 }, &.{ 2 * num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
-            defer cb.free(k_r);
-            const mask = cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, bias, attrs.batch, attrs.seq_len, attrs.num_heads) catch break :blk null;
-            defer if (attn_mask_cache == null) allocator.free(mask);
-            break :blk cb.disentangledRelativeAttentionBackward(q, k, v, q_r, k_r, mask, d_out, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim) catch |err| switch (err) {
+            break :blk (if (gradient) |d_out|
+                cb.disentangledRelativeAttentionBackward(q, k, v, q_r, k_r, mask, d_out, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim)
+            else
+                cb.disentangledRelativeAttention(q, k, v, q_r, k_r, mask, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim)) catch |err| switch (err) {
                 error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
                 else => return err,
             };
@@ -13878,26 +14292,8 @@ fn tryExecuteMetalCommand(
             };
         },
         .transpose => |attrs| blk: {
-            var host_input_to_free: ?CT = null;
-            defer if (host_input_to_free) |ct| cb.free(ct);
-            const input_source = valueFor(values, inputs[0]) orelse break :blk null;
-            const input_source_resident = isMetalDeviceResident(cb, input_source);
-            const preserve_host_view = !input_source_resident;
-            const input = if (preserve_host_view and input_source_resident) host_input: {
-                var host_shape_buf: [ml.graph.shape.max_rank]i32 = undefined;
-                const source_shape = graph.node(inputs[0]).output_shape;
-                if (source_shape.rank() > host_shape_buf.len) break :host_input input_source;
-                for (0..source_shape.rank()) |axis| {
-                    const dim = source_shape.dim(@intCast(axis));
-                    if (dim <= 0) break :host_input input_source;
-                    host_shape_buf[axis] = @intCast(dim);
-                }
-                const host_data = cb.toFloat32(input_source, allocator) catch break :host_input input_source;
-                defer allocator.free(host_data);
-                const host_ct = cb.fromFloat32Shape(host_data, host_shape_buf[0..source_shape.rank()]) catch break :host_input input_source;
-                host_input_to_free = host_ct;
-                break :host_input host_ct;
-            } else input_source;
+            const input = valueFor(values, inputs[0]) orelse break :blk null;
+            const input_source_resident = isMetalDeviceResident(cb, input);
             var in_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
             const in_shape = try fillShapeDims(graph.node(inputs[0]).output_shape, &in_shape_buf);
             var perm_buf: [ml.graph.shape.max_rank]u8 = undefined;
@@ -13912,27 +14308,10 @@ fn tryExecuteMetalCommand(
                 error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
                 else => return err,
             };
-            if (transposed) |ct| {
-                if (!preserve_host_view and !isMetalDeviceResident(cb, ct)) {
-                    if (try makeMetalDeviceResident(cb, ct)) |device_ct| {
-                        cb.free(ct);
-                        break :blk device_ct;
-                    }
-                }
-            }
-            break :blk transposed;
+            break :blk if (input_source_resident) try promoteMetalOutputIfNeeded(cb, transposed, null) else transposed;
         },
         .broadcast_in_dim => |attrs| try executeRuntimeBroadcast(cb, values, inputs, graph.node(inputs[0]).output_shape, attrs, output_hint),
-        .neg => try executeRuntimeUnary(cb, values, inputs, .negate, output_hint),
-        .sqrt => try executeRuntimeUnary(cb, values, inputs, .sqrt, output_hint),
-        .rsqrt => try executeRuntimeUnary(cb, values, inputs, .rsqrt, output_hint),
-        .exp => try executeRuntimeUnary(cb, values, inputs, .exp, output_hint),
-        .log => try executeRuntimeUnary(cb, values, inputs, .log, output_hint),
-        .sin => try executeRuntimeUnary(cb, values, inputs, .sin, output_hint),
-        .cos => try executeRuntimeUnary(cb, values, inputs, .cos, output_hint),
-        .tanh => try executeRuntimeUnary(cb, values, inputs, .tanh, output_hint),
-        .erf => try executeRuntimeUnary(cb, values, inputs, .erf, output_hint),
-        .abs => try executeRuntimeUnary(cb, values, inputs, .abs, output_hint),
+        .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => try executeRuntimeUnary(cb, values, inputs, ops_mod.kernel_descriptor.unary(n.op).?, output_hint),
         .slice => |attrs| try executeRuntimeSlice(graph, cb, values, inputs, attrs),
         .concat_prim => |attrs| try executeRuntimeConcatPrim(graph, cb, values, inputs, attrs),
         .gather => |attrs| try executeRuntimeGather(graph, cb, values, node_id, inputs, attrs, stats, resident_input_cache),
@@ -13940,8 +14319,8 @@ fn tryExecuteMetalCommand(
         .convert_dtype => |attrs| try executeRuntimeConvertDType(graph, cb, values, inputs, attrs),
         .fused_gelu => try executeRuntimeActivation(cb, values, inputs, .gelu, n.output_shape, output_hint),
         .fused_gelu_exact => try executeRuntimeActivation(cb, values, inputs, .gelu_exact, n.output_shape, output_hint),
-        .fused_gelu_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, false),
-        .fused_gelu_exact_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, true),
+        .fused_gelu_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, false, output_hint),
+        .fused_gelu_exact_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, true, output_hint),
         .fused_relu => try executeRuntimeActivation(cb, values, inputs, .relu, n.output_shape, output_hint),
         .fused_silu => try executeRuntimeActivation(cb, values, inputs, .silu, n.output_shape, output_hint),
         .fused_quick_gelu => try executeRuntimeActivation(cb, values, inputs, .quick_gelu, n.output_shape, output_hint),
@@ -13949,7 +14328,7 @@ fn tryExecuteMetalCommand(
         .fused_tanh_act => try executeRuntimeFusedUnary(cb, values, inputs, .tanh_act),
         .fused_elem_add, .add => try executeRuntimeAdd(graph, cb, values, inputs, n.output_shape, output_hint),
         .fused_elem_multiply, .mul => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .multiply, output_hint),
-        .fused_add_mul_scalar => try executeRuntimeAddMulScalar(cb, values, inputs),
+        .fused_add_mul_scalar => |attrs| try executeRuntimeAddMulScalar(cb, values, inputs, attrs),
         .sub => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .subtract, output_hint),
         .div => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .divide, output_hint),
         .less_than => try executeRuntimeBinary(graph, cb, values, node_id, inputs, n.output_shape, .less_than, null),
@@ -14002,17 +14381,17 @@ fn tryExecuteMetalCommand(
             };
         },
         .fused_sdpa => |attrs| try executeRuntimeSdpa(cb, values, inputs, attrs, op_plan, exec_state),
-        .fused_gqa_causal_attention => |attrs| try executeRuntimeGqaCausalAttention(cb, values, inputs, attrs, n.num_inputs, exec_state),
-        .dot_general => |attrs| try executeRuntimeDotGeneralHinted(graph, cb, values, inputs, attrs, op_plan, output_hint),
+        .fused_gqa_causal_attention => |attrs| try executeRuntimeGqaCausalAttention(cb, values, inputs, attrs, n.num_inputs, exec_state, output_hint),
+        .dot_general => |attrs| try executeRuntimeDotGeneral(graph, cb, values, inputs, attrs, op_plan, output_hint),
         .conv_general => |attrs| try executeRuntimeConvGeneral(graph, cb, values, inputs, attrs),
         .fused_conv1d => |attrs| try executeRuntimeConv1d(graph, cb, values, inputs, attrs),
         .fused_conv2d => |attrs| try executeRuntimeConv2d(graph, cb, values, inputs, attrs),
-        .fused_linear => |attrs| try executeRuntimeLinear(cb, values, inputs, attrs.rows, attrs.in_dim, attrs.out_dim, true, op_plan),
+        .fused_linear => |attrs| try executeRuntimeLinear(graph, cb, values, inputs, attrs.rows, attrs.in_dim, attrs.out_dim, true, op_plan, exec_state.options.mutable_parameters),
         .fused_linear_no_bias => |attrs| blk: {
             if (attrs.num_projections != 0) {
                 break :blk try executeRuntimeLinearNoBiasGrouped(cb, values, inputs, attrs);
             }
-            break :blk try executeRuntimeLinear(cb, values, inputs, attrs.rows, attrs.in_dim, attrs.out_dim, false, op_plan);
+            break :blk try executeRuntimeLinear(graph, cb, values, inputs, attrs.rows, attrs.in_dim, attrs.out_dim, false, op_plan, exec_state.options.mutable_parameters);
         },
         .fused_linear_no_bias_pair => |attrs| try executeRuntimeLinearNoBiasPair(cb, values, inputs, attrs, exec_state),
         .fused_to_float32 => blk: {
@@ -14022,7 +14401,7 @@ fn tryExecuteMetalCommand(
             }
             break :blk valueFor(values, inputs[0]);
         },
-        .fused_embedding_lookup => |attrs| try executeRuntimeEmbeddingLookup(graph, cb, values, inputs, attrs, exec_state),
+        .fused_embedding_lookup => |attrs| try executeRuntimeEmbeddingLookup(allocator, graph, cb, values, inputs, attrs, exec_state),
         .fused_take_rows => |attrs| try executeRuntimeTakeRows(cb, values, inputs, attrs.rows, attrs.dim, op_plan, exec_state),
         .fused_zero_tensor => |attrs| try executeRuntimeZeroTensor(cb, attrs.rows, attrs.out_dim),
         .fused_rope => |attrs| try executeRuntimeRope(cb, values, inputs, attrs, exec_state),
@@ -14032,6 +14411,9 @@ fn tryExecuteMetalCommand(
             const gamma = valueFor(values, inputs[1]) orelse break :blk null;
             const beta = valueFor(values, inputs[2]) orelse break :blk null;
             const dy = valueFor(values, inputs[3]) orelse break :blk null;
+            if (comptime build_options.enable_metal) {
+                if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.layerNormBackwardInto(cb, input, gamma, dy, hint, attrs.dim, attrs.eps)) |out| break :blk out;
+            }
             break :blk cb.layerNormBackward(input, gamma, beta, dy, attrs.dim, attrs.eps) catch |err| switch (err) {
                 error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
                 else => return err,
@@ -14047,14 +14429,7 @@ fn executeRuntimeZeroTensor(
     rows: usize,
     out_dim: usize,
 ) !?CT {
-    const ct = (try cb.zeroTensor(rows, out_dim)) orelse return null;
-    errdefer cb.free(ct);
-    if (isMetalDeviceResident(cb, ct)) return ct;
-    if (try makeMetalDeviceResident(cb, ct)) |device_ct| {
-        if (device_ct != ct) cb.free(ct);
-        return device_ct;
-    }
-    return ct;
+    return promoteMetalOutputIfNeeded(cb, try cb.zeroTensor(rows, out_dim), null);
 }
 
 fn executeRuntimeConstant(
@@ -14063,28 +14438,10 @@ fn executeRuntimeConstant(
     output_shape: ml.graph.Shape,
     attrs: anytype,
 ) !?CT {
-    const constant = try graph.constantDataAsF32(
-        graph.allocator,
-        output_shape.dtype,
-        attrs.data_offset,
-        attrs.data_len,
-    );
-    defer constant.deinit(graph.allocator);
-
-    var shape_buf: [ml.graph.shape.max_rank]i32 = undefined;
-    const rank = output_shape.rank();
-    const ct = if (rank > 1) blk: {
-        for (0..rank) |axis| shape_buf[axis] = @intCast(output_shape.dim(@intCast(axis)));
-        break :blk try cb.fromFloat32Shape(constant.data, shape_buf[0..rank]);
-    } else try cb.fromFloat32(constant.data);
-    errdefer cb.free(ct);
-
-    if (isMetalDeviceResident(cb, ct)) return ct;
-    if (try makeMetalDeviceResident(cb, ct)) |device_ct| {
-        if (device_ct != ct) cb.free(ct);
-        return device_ct;
-    }
-    return ct;
+    const ct = try interpreter.materializeConstant(graph, cb, output_shape, attrs, true);
+    // Empty values are shape-only sentinels.
+    if (attrs.data_len == 0) return ct;
+    return promoteMetalOutputIfNeeded(cb, ct, null);
 }
 
 fn executeRuntimeGqaCausalAttention(
@@ -14094,6 +14451,7 @@ fn executeRuntimeGqaCausalAttention(
     attrs: anytype,
     num_inputs: u8,
     exec_state: *interpreter.ExecState,
+    output_hint: ?CT,
 ) !?CT {
     const q = valueFor(values, inputs[0]) orelse return null;
     const k = valueFor(values, inputs[1]) orelse return null;
@@ -14101,28 +14459,47 @@ fn executeRuntimeGqaCausalAttention(
     const bias = valueFor(values, if (num_inputs > 3) inputs[3] else null_node);
     const kv_heads = if (attrs.num_kv_heads != 0) attrs.num_kv_heads else attrs.num_heads;
 
-    if (exec_state.options.attention) |base_attn| {
+    const key_rows = if (attrs.kv_seq_len == 0) attrs.seq_len else attrs.kv_seq_len;
+    const window = attrs.sliding_window orelse 0;
+    const attention = if (!attrs.functional_kv)
+        exec_state.options.attention
+    else if (key_rows != attrs.seq_len or window != 0)
+        @as(?ops_mod.AttentionContext, .{
+            .total_sequence_len = key_rows,
+            .query_sequence_len = attrs.seq_len,
+            .kv_sequence_len = key_rows,
+            .sliding_window = window,
+        })
+    else
+        null;
+
+    if (attention) |base_attn| {
         var attn = base_attn;
         attn.layer_index = if (attrs.layer_index == std.math.maxInt(u32))
             exec_state.attention_layer
         else
             attrs.layer_index;
         attn.skip_kv_write = attrs.skip_kv_write;
-        const out = cb.gqaPagedAttention(
-            q,
-            k,
-            v,
-            bias,
-            attn,
-            attrs.batch,
-            attrs.num_heads,
-            kv_heads,
-            attrs.head_dim,
-        ) catch |err| switch (err) {
-            error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType, error.InvalidAttentionShape => null,
-            else => return err,
+        const out: ?CT = dispatch: {
+            if (comptime build_options.enable_metal) {
+                if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.tryPagedAttentionOutput(cb, q, k, v, bias, attn, attrs.batch, attrs.num_heads, kv_heads, attrs.head_dim, hint)) |result| break :dispatch result;
+            }
+            break :dispatch cb.gqaPagedAttention(
+                q,
+                k,
+                v,
+                bias,
+                attn,
+                attrs.batch,
+                attrs.num_heads,
+                kv_heads,
+                attrs.head_dim,
+            ) catch |err| switch (err) {
+                error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType, error.InvalidAttentionShape => null,
+                else => return err,
+            };
         };
-        if (out != null) exec_state.attention_layer += 1;
+        if (out != null and !attrs.functional_kv) exec_state.attention_layer += 1;
         return out;
     }
 
@@ -14313,14 +14690,7 @@ fn executeRuntimeScatterAdd(
     }
 
     const out_shape = [_]i32{ @intCast(out_rows), @intCast(dim) };
-    const host_result = try cb.fromFloat32Shape(output, &out_shape);
-    errdefer cb.free(host_result);
-    if (isMetalDeviceResident(cb, host_result)) return host_result;
-    if (try makeMetalDeviceResident(cb, host_result)) |device_result| {
-        if (device_result != host_result) cb.free(host_result);
-        return device_result;
-    }
-    return host_result;
+    return promoteMetalOutputIfNeeded(cb, try cb.fromFloat32Shape(output, &out_shape), null);
 }
 
 fn executeRuntimeConvertDType(
@@ -14345,6 +14715,7 @@ fn executeRuntimeConvertDType(
 }
 
 fn executeRuntimeEmbeddingLookup(
+    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -14353,21 +14724,11 @@ fn executeRuntimeEmbeddingLookup(
     exec_state: *interpreter.ExecState,
 ) !?CT {
     const weight = valueFor(values, inputs[0]) orelse return null;
-    var owned_ids: ?[]i64 = null;
-    defer if (owned_ids) |buf| std.heap.page_allocator.free(buf);
-    const ids = blk: {
-        if (graph.node(inputs[1]).op == .fused_from_float32) {
-            break :blk exec_state.options.embedding_ids orelse return error.MissingRuntimeInput;
-        }
-        const ids_ct = valueFor(values, inputs[1]) orelse return null;
-        const raw = try cb.toFloat32(ids_ct, std.heap.page_allocator);
-        defer std.heap.page_allocator.free(raw);
-        const converted = try std.heap.page_allocator.alloc(i64, raw.len);
-        for (converted, raw) |*dst, value| dst.* = @intFromFloat(@round(value));
-        owned_ids = converted;
-        break :blk converted;
-    };
-    return cb.embeddingLookup(weight, ids, attrs.total, attrs.dim) catch |err| switch (err) {
+    const indices: interpreter.EmbeddingIndices = if (graph.node(inputs[1]).op == .fused_from_float32)
+        .{ .host = exec_state.options.embedding_ids orelse return error.MissingRuntimeInput }
+    else
+        .{ .tensor = valueFor(values, inputs[1]) orelse return null };
+    return interpreter.executeEmbeddingLookup(allocator, cb, weight, indices, attrs.total, attrs.dim) catch |err| switch (err) {
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
@@ -14509,25 +14870,13 @@ fn executeRuntimeBinary(
         if (traceRuntimeCommandFallbacksEnabled()) traceRuntimeBinaryFallback(graph, node_id, op, "broadcast_mismatch", lhs_operand, rhs_operand, output_shape);
         return null;
     }
-    var lhs = lhs_operand.value;
-    var rhs = rhs_operand.value;
-    var owned_lhs: ?CT = null;
-    defer if (owned_lhs) |ct| cb.free(ct);
-    var owned_rhs: ?CT = null;
-    defer if (owned_rhs) |ct| cb.free(ct);
+    const left = try temporaryMetalResidentValue(cb, lhs_operand.value);
+    defer left.deinit(cb);
+    const right = try temporaryMetalResidentValue(cb, rhs_operand.value);
+    defer right.deinit(cb);
+    const lhs = left.value;
+    const rhs = right.value;
     if (cb.kind() == .metal) {
-        if (!isMetalDeviceResident(cb, lhs)) {
-            if (try makeMetalDeviceResident(cb, lhs)) |device_lhs| {
-                if (device_lhs != lhs) owned_lhs = device_lhs;
-                lhs = device_lhs;
-            }
-        }
-        if (!isMetalDeviceResident(cb, rhs)) {
-            if (try makeMetalDeviceResident(cb, rhs)) |device_rhs| {
-                if (device_rhs != rhs) owned_rhs = device_rhs;
-                rhs = device_rhs;
-            }
-        }
         // Slot-bound output: write a*b directly into the pooled buffer.
         // force_barrier guards reused pooled buffers against non-declaring
         // consumer reads (conservative: barrier on every pooled write).
@@ -14560,11 +14909,17 @@ fn executeRuntimeAddMulScalar(
     cb: *const ComputeBackend,
     values: []?CT,
     inputs: []const NodeId,
+    attrs: ml.graph.node.ScalarResidualAttrs,
 ) !?CT {
     const lhs = valueFor(values, inputs[0]) orelse return null;
     const rhs = valueFor(values, inputs[1]) orelse return null;
     const scalar = valueFor(values, inputs[2]) orelse return null;
-    if (try cb.addMultiplyScalarTensor(lhs, rhs, scalar)) |fused| return fused;
+    if (attrs.scale_before_add) {
+        if (!attrs.separate_rounding) if (try cb.addMultiplyScalarTensor(lhs, rhs, scalar)) |fused| return fused;
+        const scaled = try cb.multiply(lhs, scalar);
+        defer cb.free(scaled);
+        return cb.add(scaled, rhs);
+    }
     const sum = try cb.add(lhs, rhs);
     errdefer cb.free(sum);
     const scaled = try cb.multiply(sum, scalar);
@@ -14617,7 +14972,26 @@ fn executeRuntimeSlice(
     };
 }
 
+fn parameterBackedMatrix(graph: *const Graph, node_id: NodeId, mutable_parameters: ?[]const bool) bool {
+    var id = node_id;
+    var remaining = graph.nodeCount();
+    while (remaining != 0) : (remaining -= 1) {
+        const node = graph.node(id);
+        switch (node.op) {
+            .constant => return true,
+            .parameter => {
+                if (mutable_parameters) |flags| if (id < flags.len and flags[id]) return false;
+                return true;
+            },
+            .reshape, .transpose => id = node.inputs[0],
+            else => return false,
+        }
+    }
+    return false;
+}
+
 fn executeRuntimeLinear(
+    graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
     inputs: []const NodeId,
@@ -14626,9 +15000,28 @@ fn executeRuntimeLinear(
     out_dim: usize,
     comptime has_bias: bool,
     op_plan: ?OperatorPlan,
+    mutable_parameters: ?[]const bool,
 ) !?CT {
     const input = valueFor(values, inputs[0]) orelse return null;
     const weight = valueFor(values, inputs[1]) orelse return null;
+    // A fused linear is algebraically a matrix product; its RHS need not be
+    // an immutable checkpoint. Computed operands (notably K/V) must remain live
+    // device operands, never private packed weights keyed by buffer identity.
+    if (!parameterBackedMatrix(graph, inputs[1], mutable_parameters) and !weightRequiresPlannedLinear(cb, weight)) {
+        const lhs_shape = [_]i64{ @intCast(rows), @intCast(in_dim) };
+        const rhs_shape = [_]i64{ @intCast(out_dim), @intCast(in_dim) };
+        const output = try cb.primDotGeneral(input, weight, &lhs_shape, &rhs_shape, &.{1}, &.{1}, &.{}, &.{});
+        if (!has_bias) {
+            return try promoteMetalOutputIfNeeded(cb, output, null);
+        }
+        defer cb.free(output);
+        const bias = valueFor(values, inputs[2]) orelse return null;
+        const shape = [_]i64{ @intCast(rows), @intCast(out_dim) };
+        const expanded = try cb.primBroadcastInDim(bias, &shape, &.{1}, &.{@intCast(out_dim)});
+        defer cb.free(expanded);
+        const biased = try cb.add(output, expanded);
+        return try promoteMetalOutputIfNeeded(cb, biased, null);
+    }
     try validatePlannedLinearOp(cb, weight, rows, in_dim, out_dim, op_plan);
     if (has_bias) {
         const bias = valueFor(values, inputs[2]) orelse return null;
@@ -14636,13 +15029,13 @@ fn executeRuntimeLinear(
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
         };
-        return try promoteMetalOutputIfNeeded(cb, output);
+        return try promoteMetalOutputIfNeeded(cb, output, null);
     } else {
         const output = cb.linearNoBiasWithPlan(input, weight, rows, in_dim, out_dim, op_plan) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
         };
-        return try promoteMetalOutputIfNeeded(cb, output);
+        return try promoteMetalOutputIfNeeded(cb, output, null);
     }
 }
 
@@ -14668,40 +15061,8 @@ fn executeRuntimeLinearNoBiasGrouped(
     };
 }
 
-/// Command-path wrapper: try the slot-bound 2D matmul-into for the simple
-/// (single-contracting, no-batch, 2D, device-resident) case before falling
-/// back to the general dot_general path. Region executors call
-/// `executeRuntimeDotGeneral` directly (no hint).
-fn executeRuntimeDotGeneralHinted(
-    graph: *const Graph,
-    cb: *const ComputeBackend,
-    values: []?CT,
-    inputs: []const NodeId,
-    attrs: anytype,
-    op_plan: ?OperatorPlan,
-    output_hint: ?CT,
-) !?CT {
-    if (output_hint) |hint| try_hint: {
-        if (attrs.num_contracting != 1 or attrs.num_batch != 0) break :try_hint;
-        const lhs = valueFor(values, inputs[0]) orelse break :try_hint;
-        const rhs = valueFor(values, inputs[1]) orelse break :try_hint;
-        if (!isMetalDeviceResident(cb, lhs) or !isMetalDeviceResident(cb, rhs)) break :try_hint;
-        const lhs_shape = graph.node(inputs[0]).output_shape;
-        const rhs_shape = graph.node(inputs[1]).output_shape;
-        if (lhs_shape.rank() != 2 or rhs_shape.rank() != 2) break :try_hint;
-        const lc = attrs.lhs_contracting[0];
-        const rc = attrs.rhs_contracting[0];
-        if (lc != 1 or rc > 1) break :try_hint;
-        const m = positiveI64ToUsize(lhs_shape.dim(0)) orelse break :try_hint;
-        const k = positiveI64ToUsize(lhs_shape.dim(1)) orelse break :try_hint;
-        const rhs_k = positiveI64ToUsize(rhs_shape.dim(@intCast(rc))) orelse break :try_hint;
-        const n = positiveI64ToUsize(rhs_shape.dim(@intCast(1 - @as(usize, rc)))) orelse break :try_hint;
-        if (k != rhs_k) break :try_hint;
-        if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, lhs, rhs, m, n, k, rc, hint)) |out| return out;
-    }
-    return executeRuntimeDotGeneral(graph, cb, values, inputs, attrs, op_plan);
-}
-
+/// Eligible 2D commands write into the assigned result. Region executors
+/// can request an independently allocated result by omitting the destination.
 fn executeRuntimeDotGeneral(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -14709,6 +15070,7 @@ fn executeRuntimeDotGeneral(
     inputs: []const NodeId,
     attrs: anytype,
     op_plan: ?OperatorPlan,
+    output_hint: ?CT,
 ) !?CT {
     const lhs = valueFor(values, inputs[0]) orelse return null;
     var lhs_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
@@ -14719,7 +15081,18 @@ fn executeRuntimeDotGeneral(
     const rhs_contracting = attrs.rhs_contracting[0..attrs.num_contracting];
     const lhs_batch = attrs.lhs_batch[0..attrs.num_batch];
     const rhs_batch = attrs.rhs_batch[0..attrs.num_batch];
-    if (try executeRuntimeLinearDotFromDeferredTranspose(graph, cb, values, inputs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch, op_plan)) |linear_output| {
+    if (output_hint) |dest| direct: {
+        if (lhs_shape.len != 2 or rhs_shape.len != 2 or lhs_batch.len != 0 or
+            lhs_contracting.len != 1 or lhs_contracting[0] != 1 or rhs_contracting[0] > 1) break :direct;
+        const rhs = valueFor(values, inputs[1]) orelse break :direct;
+        const axis = rhs_contracting[0];
+        if (lhs_shape[1] != rhs_shape[axis] or !isMetalDeviceResident(cb, lhs) or !isMetalDeviceResident(cb, rhs)) break :direct;
+        const m = positiveI64ToUsize(lhs_shape[0]) orelse break :direct;
+        const k = positiveI64ToUsize(lhs_shape[1]) orelse break :direct;
+        const n = positiveI64ToUsize(rhs_shape[1 - axis]) orelse break :direct;
+        if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, lhs, rhs, m, n, k, axis, dest)) |out| return out;
+    }
+    if (try executeRuntimeLinearDotFromDeferredTranspose(graph, cb, values, inputs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch, op_plan, output_hint)) |linear_output| {
         return linear_output;
     }
     const rhs = valueFor(values, inputs[1]) orelse return null;
@@ -14728,14 +15101,14 @@ fn executeRuntimeDotGeneral(
         const in_dim = positiveI64ToUsize(lhs_shape[1]) orelse return null;
         const out_dim = positiveI64ToUsize(rhs_shape[0]) orelse return null;
         if (rhs_shape[1] == lhs_shape[1]) {
-            return executeRuntimeLinear(cb, values, inputs, rows, in_dim, out_dim, false, op_plan);
+            return executeRuntimeLinear(graph, cb, values, inputs, rows, in_dim, out_dim, false, op_plan, null);
         }
     }
     const output = cb.primDotGeneral(lhs, rhs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch) catch |err| switch (err) {
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
-    return try promoteMetalOutputIfNeeded(cb, output);
+    return try promoteMetalOutputIfNeeded(cb, output, null);
 }
 
 fn executeRuntimeLinearDotFromDeferredTranspose(
@@ -14750,6 +15123,7 @@ fn executeRuntimeLinearDotFromDeferredTranspose(
     lhs_batch: []const u8,
     rhs_batch: []const u8,
     op_plan: ?OperatorPlan,
+    output_hint: ?CT,
 ) !?CT {
     if (inputs.len < 2) return null;
     if (lhs_batch.len != 0 or rhs_batch.len != 0) return null;
@@ -14784,7 +15158,7 @@ fn executeRuntimeLinearDotFromDeferredTranspose(
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
         };
-        return try promoteMetalOutputIfNeeded(cb, output);
+        return try promoteMetalOutputIfNeeded(cb, output, null);
     }
     // Unplanned dense weights: execute as `dot_general(input, weight)` with
     // the weight's second axis contracted (X @ Wᵀ) instead of routing through
@@ -14803,19 +15177,24 @@ fn executeRuntimeLinearDotFromDeferredTranspose(
     // as do host-resident inputs (the host sgemm linear route is exact and
     // avoids demoting the whole product to the naive host dot fallback).
     if (op_plan == null and isMetalDeviceResident(cb, input) and !weightRequiresPlannedLinear(cb, weight)) {
+        if (output_hint) |dest| {
+            if (isMetalDeviceResident(cb, weight)) {
+                if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, input, weight, rows, out_dim, in_dim, 1, dest)) |out| return out;
+            }
+        }
         var weight_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
         const source_weight_shape = try fillShapeDims(weight_shape, &weight_shape_buf);
         const dot_output = cb.primDotGeneral(input, weight, lhs_shape, source_weight_shape, lhs_contracting, &.{1}, lhs_batch, rhs_batch) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
             else => return err,
         };
-        if (dot_output != null) return try promoteMetalOutputIfNeeded(cb, dot_output);
+        if (dot_output != null) return try promoteMetalOutputIfNeeded(cb, dot_output, null);
     }
     const output = cb.linearNoBiasWithPlan(input, weight, rows, in_dim, out_dim, op_plan) catch |err| switch (err) {
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
-    return try promoteMetalOutputIfNeeded(cb, output);
+    return try promoteMetalOutputIfNeeded(cb, output, null);
 }
 
 /// Quantized weight descriptors must stay on the planned `linearNoBias`
@@ -14828,13 +15207,18 @@ fn weightRequiresPlannedLinear(cb: *const ComputeBackend, weight: CT) bool {
     return metal_compute_mod.MetalCompute.getQuantizedStorage(cb, weight) != null;
 }
 
+// Graph nodes are topologically ordered and last_use contains graph node IDs.
+fn consumerEnd(graph: *const Graph, producer: NodeId, last_use: []const u32) usize {
+    if (producer >= last_use.len or last_use[producer] >= graph.nodeCount()) return graph.nodeCount();
+    return @as(usize, @max(last_use[producer], producer)) + 1;
+}
+
 fn shouldDeferTransposeForLinearDot(
     graph: *const Graph,
     node_id: NodeId,
     reachable: []const bool,
     last_use: []const u32,
 ) bool {
-    _ = last_use;
     const node_index: usize = @intCast(node_id);
     if (node_index >= reachable.len or !reachable[node_index]) return false;
     const node = graph.node(node_id);
@@ -14844,24 +15228,18 @@ fn shouldDeferTransposeForLinearDot(
     };
     if (node.num_inputs == 0 or node.inputs[0] == null_node) return false;
     if (!transposeIsSimple2D(attrs, graph.node(node.inputs[0]).output_shape)) return false;
-    var compatible_consumers: usize = 0;
-    var consumer_id: NodeId = 0;
-    while (consumer_id < graph.nodeCount()) : (consumer_id += 1) {
-        const consumer_index: usize = @intCast(consumer_id);
+    // Publication consumes the transposed layout independently of every dot.
+    if (std.mem.indexOfScalar(NodeId, graph.outputs.items, node_id) != null) return false;
+    var found = false;
+    for (node_index + 1..consumerEnd(graph, node_id, last_use)) |consumer_index| {
+        const consumer_id: NodeId = @intCast(consumer_index);
         if (consumer_index >= reachable.len or !reachable[consumer_index]) continue;
         const consumer = graph.node(consumer_id);
-        var consumes_transpose = false;
-        for (consumer.getInputs()) |input_id| {
-            if (input_id == node_id) {
-                consumes_transpose = true;
-                break;
-            }
-        }
-        if (!consumes_transpose) continue;
+        if (std.mem.indexOfScalar(NodeId, consumer.getInputs(), node_id) == null) continue;
         if (!linearDotConsumesTranspose(graph, consumer_id, node_id)) return false;
-        compatible_consumers += 1;
+        found = true;
     }
-    return compatible_consumers > 0;
+    return found;
 }
 
 fn transposeSourceIsWeightParameter(graph: *const Graph, node_id: NodeId) bool {
@@ -14879,7 +15257,7 @@ fn linearDotConsumesTranspose(graph: *const Graph, consumer_id: NodeId, transpos
         .dot_general => |dot_general_attrs| dot_general_attrs,
         else => return false,
     };
-    if (consumer.num_inputs < 2 or consumer.inputs[1] != transpose_id) return false;
+    if (consumer.num_inputs != 2 or consumer.inputs[0] == transpose_id or consumer.inputs[1] != transpose_id) return false;
     if (dot_attrs.num_contracting != 1 or dot_attrs.num_batch != 0) return false;
     if (dot_attrs.lhs_contracting[0] != 1 or dot_attrs.rhs_contracting[0] != 0) return false;
     const transpose = graph.node(transpose_id);
@@ -15033,19 +15411,20 @@ fn executeRuntimeConvGeneral(
     const weight_shape = graph.node(inputs[1]).output_shape;
     if (attrs.transposed) return null;
     if (@as(usize, attrs.num_spatial) > attrs.dilations.len) return null;
-    if (attrs.hasDilation()) return null;
     for (0..attrs.num_spatial) |axis| {
         if (attrs.output_padding[axis] != 0) return null;
     }
+    const groups = std.math.cast(usize, attrs.groups) orelse return null;
 
-    if (attrs.num_spatial == 1 and attrs.groups == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
+    if (attrs.num_spatial == 1 and input_shape.rank() == 3 and weight_shape.rank() == 3 and attrs.padding[0][0] == attrs.padding[0][1]) {
         const out_channels = shapeDimUsize(weight_shape, 0) orelse return null;
         const bias_data = try std.heap.page_allocator.alloc(f32, out_channels);
         defer std.heap.page_allocator.free(bias_data);
         @memset(bias_data, 0.0);
         const bias = try cb.fromFloat32(bias_data);
         defer cb.free(bias);
-        return cb.conv1d(
+        return metal_compute_mod.MetalCompute.conv1dDilated(
+            cb,
             input,
             weight,
             bias,
@@ -15056,6 +15435,8 @@ fn executeRuntimeConvGeneral(
             shapeDimUsize(weight_shape, 2) orelse return null,
             std.math.cast(usize, attrs.strides[0]) orelse return null,
             std.math.cast(usize, attrs.padding[0][0]) orelse return null,
+            std.math.cast(usize, attrs.dilations[0]) orelse return null,
+            groups,
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
@@ -15068,7 +15449,8 @@ fn executeRuntimeConvGeneral(
         @memset(bias_data, 0.0);
         const bias = try cb.fromFloat32(bias_data);
         defer cb.free(bias);
-        return cb.conv2d(
+        return metal_compute_mod.MetalCompute.conv2dDilated(
+            cb,
             input,
             weight,
             bias,
@@ -15083,7 +15465,9 @@ fn executeRuntimeConvGeneral(
             std.math.cast(usize, attrs.strides[1]) orelse return null,
             std.math.cast(usize, attrs.padding[0][0]) orelse return null,
             std.math.cast(usize, attrs.padding[1][0]) orelse return null,
-            std.math.cast(usize, attrs.groups) orelse return null,
+            groups,
+            std.math.cast(usize, attrs.dilations[0]) orelse return null,
+            std.math.cast(usize, attrs.dilations[1]) orelse return null,
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
@@ -15214,10 +15598,7 @@ fn executeRuntimeRope(
 ) !?CT {
     const input = valueFor(values, inputs[0]) orelse return null;
     const rope_dim: usize = if (attrs.rope_dim > 0) attrs.rope_dim else attrs.head_dim;
-    const position_offset = if (exec_state.options.attention) |attn|
-        attn.total_sequence_len - attn.query_sequence_len
-    else
-        attrs.position_offset;
+    const position_offset = (try interpreter.ropePositionOverride(exec_state.options.attention)) orelse attrs.position_offset;
     return cb.rope(
         input,
         attrs.seq_len,
@@ -15353,10 +15734,14 @@ fn executeRuntimeGeluBackward(
     inputs: []const NodeId,
     output_shape: ml.graph.Shape,
     exact: bool,
+    output_hint: ?CT,
 ) !?CT {
     const input = valueFor(values, inputs[0]) orelse return null;
     const upstream_grad = valueFor(values, inputs[1]) orelse return null;
     const dim = tensorElementCount(output_shape) orelse return null;
+    if (comptime build_options.enable_metal) {
+        if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.geluBackwardInto(cb, input, upstream_grad, hint, dim, exact)) |out| return out;
+    }
     return cb.decoderRuntimeApplyGeluBackward(&.{
         .input = input,
         .upstream_grad = upstream_grad,
@@ -15412,40 +15797,11 @@ fn executeRuntimeGather(
     }
 
     if (!promote_output and attrs.axis == 0) gather_add_bias: {
-        const input_node = graph.node(inputs[0]);
-        if (input_node.op != .add) break :gather_add_bias;
-        const add_inputs = input_node.getInputs();
-        if (add_inputs.len != 2) break :gather_add_bias;
-
-        const lhs = add_inputs[0];
-        const rhs = add_inputs[1];
-        if (lhs == null_node or rhs == null_node) break :gather_add_bias;
-
-        var lhs_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-        var rhs_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-        const lhs_shape = try fillShapeDims(graph.node(lhs).output_shape, &lhs_shape_buf);
-        const rhs_shape = try fillShapeDims(graph.node(rhs).output_shape, &rhs_shape_buf);
-
-        var matrix_id: NodeId = null_node;
-        var bias_id: NodeId = null_node;
+        const biased = ops_mod.kernel_descriptor.MatrixColumnBias.match(graph, inputs[0]) orelse break :gather_add_bias;
         var matrix_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-        var matrix_shape: []const i64 = &.{};
-        if (lhs_shape.len == 2 and rhs_shape.len == 1 and lhs_shape[1] == rhs_shape[0]) {
-            matrix_id = lhs;
-            bias_id = rhs;
-            @memcpy(matrix_shape_buf[0..lhs_shape.len], lhs_shape);
-            matrix_shape = matrix_shape_buf[0..lhs_shape.len];
-        } else if (rhs_shape.len == 2 and lhs_shape.len == 1 and rhs_shape[1] == lhs_shape[0]) {
-            matrix_id = rhs;
-            bias_id = lhs;
-            @memcpy(matrix_shape_buf[0..rhs_shape.len], rhs_shape);
-            matrix_shape = matrix_shape_buf[0..rhs_shape.len];
-        } else {
-            break :gather_add_bias;
-        }
-
-        const matrix = valueFor(values, matrix_id) orelse break :gather_add_bias;
-        const bias = valueFor(values, bias_id) orelse break :gather_add_bias;
+        const matrix_shape = try fillShapeDims(biased.matrix_shape, &matrix_shape_buf);
+        const matrix = valueFor(values, biased.matrix) orelse break :gather_add_bias;
+        const bias = valueFor(values, biased.bias) orelse break :gather_add_bias;
         const fused = cb.primGatherAddBiasAxis0(matrix, bias, indices.value, matrix_shape) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedTensorType, error.UnsupportedShape, error.ShapeMismatch, error.InvalidTensorShape => null,
             else => return err,
@@ -15460,6 +15816,7 @@ fn executeRuntimeGather(
     if (promote_output) {
         if (gathered) |host_result| {
             if (!isMetalDeviceResident(cb, host_result)) {
+                errdefer cb.free(host_result);
                 const output_promotion_start_ns = metalPartitionNowNs();
                 if (try makeMetalDeviceResident(cb, host_result)) |device_result| {
                     if (stats) |s| {
@@ -15485,8 +15842,8 @@ fn executeRuntimeAdd(
     output_hint: ?CT,
 ) !?CT {
     const dim = tensorElementCount(output_shape) orelse return null;
-    if (try executeRuntimeScaledAddFromDeferredMul(graph, cb, values, inputs, output_shape, dim)) |result| return result;
-    if (try executeRuntimeMultiplyAddFromDeferredMul(graph, cb, values, inputs, output_shape, dim)) |result| return result;
+    if (try executeRuntimeScaledAddFromDeferredMul(graph, cb, values, inputs, output_shape, dim, output_hint)) |result| return result;
+    if (try executeRuntimeMultiplyAddFromDeferredMul(graph, cb, values, inputs, output_shape, dim, output_hint)) |result| return result;
     const lhs_operand = runtimeBinaryOperand(graph, values, inputs[0], output_shape) orelse return null;
     const rhs_operand = runtimeBinaryOperand(graph, values, inputs[1], output_shape) orelse return null;
     if (!binaryBroadcastResultMatches(lhs_operand.shape, rhs_operand.shape, output_shape)) return null;
@@ -15512,16 +15869,12 @@ fn executeRuntimeAdd(
     };
 }
 
-const DeferredScaleMul = struct {
-    source_id: NodeId,
-    scalar_id: NodeId,
-    scale: f32,
-};
+const DeferredScaleMul = ops_mod.kernel_descriptor.ScalarProduct;
+const deferredScaleMul = DeferredScaleMul.match;
 
-const DeferredElementwiseMul = struct {
-    lhs_id: NodeId,
-    rhs_id: NodeId,
-};
+const DeferredElementwiseMul = ops_mod.kernel_descriptor.F32Product;
+const deferredElementwiseMul = ops_mod.kernel_descriptor.sameShapeF32Product;
+const scalarConstantF32 = ops_mod.kernel_descriptor.scalarConstantF32;
 
 const RuntimeBinaryOperand = struct {
     value: CT,
@@ -15543,6 +15896,21 @@ fn runtimeBinaryOperand(
     return null;
 }
 
+/// Try an exact target first, then preserve the original tuned route when
+/// that target's representation/layout is unsupported. Resource/encode errors
+/// propagate; only an explicit no-submission decline permits another attempt.
+fn executeDecoderWithOutputHint(cb: *const ComputeBackend, comptime method: anytype, request: anytype) !?CT {
+    var configured = request;
+    while (true) {
+        const output = method(cb, &configured) catch |err| switch (err) {
+            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
+            else => return err,
+        };
+        if (output != null or configured.output == null) return output;
+        configured.output = null;
+    }
+}
+
 fn executeRuntimeScaledAddFromDeferredMul(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -15550,54 +15918,38 @@ fn executeRuntimeScaledAddFromDeferredMul(
     inputs: []const NodeId,
     output_shape: ml.graph.Shape,
     dim: usize,
+    output_hint: ?CT,
 ) !?CT {
     if (inputs.len < 2) return null;
-    if (pendingDeferredScaleMul(graph, values, inputs[0], output_shape)) |lhs_scaled| {
-        if (pendingDeferredScaleMul(graph, values, inputs[1], output_shape)) |rhs_scaled| {
-            const lhs = (try executeDeferredScaleMulValue(cb, values, lhs_scaled)) orelse return null;
-            defer cb.free(lhs);
-            const rhs = (try executeDeferredScaleMulValue(cb, values, rhs_scaled)) orelse return null;
-            defer cb.free(rhs);
-            const output = cb.add(lhs, rhs) catch |err| switch (err) {
-                error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-                else => return err,
-            };
-            return try promoteMetalOutputIfNeeded(cb, output);
-        }
-    }
-    if (pendingDeferredScaleMul(graph, values, inputs[0], output_shape)) |scaled| {
-        const scaled_lhs = valueFor(values, scaled.source_id) orelse return null;
-        const residual = valueFor(values, inputs[1]) orelse return null;
-        const output = cb.decoderRuntimeApplyScaledAddScale(&.{
-            .lhs = scaled_lhs,
-            .rhs = residual,
-            .dim = dim,
-            .lhs_scale = scaled.scale,
-            .output_scale = 1.0,
-        }) catch |err| switch (err) {
+    const lhs_pending = pendingDeferredScaleMul(graph, values, inputs[0], output_shape);
+    const rhs_pending = pendingDeferredScaleMul(graph, values, inputs[1], output_shape);
+    const scaled = lhs_pending orelse rhs_pending orelse return null;
+    const second = if (lhs_pending != null) rhs_pending else null;
+    const scaled_input = valueFor(values, scaled.source_id) orelse return null;
+    const residual_id = if (second) |term| term.source_id else inputs[if (lhs_pending != null) 1 else 0];
+    const residual = valueFor(values, residual_id) orelse return null;
+    const output = try executeDecoderWithOutputHint(cb, ComputeBackend.decoderRuntimeApplyScaledAddScale, ops_mod.DecoderRuntimeApplyScaledAddScaleRequest{
+        .output = output_hint,
+        .lhs = scaled_input,
+        .rhs = residual,
+        .dim = dim,
+        .lhs_scale = scaled.scale,
+        .rhs_scale = if (second) |term| term.scale else null,
+        .output_scale = 1,
+    });
+    if (try promoteMetalOutputIfNeeded(cb, output, output_hint)) |result| return result;
+    if (second) |term| {
+        const lhs = (try executeDeferredScaleMulValue(cb, values, scaled)) orelse return null;
+        defer cb.free(lhs);
+        const rhs = (try executeDeferredScaleMulValue(cb, values, term)) orelse return null;
+        defer cb.free(rhs);
+        const fallback = cb.add(lhs, rhs) catch |err| switch (err) {
             error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
             else => return err,
         };
-        if (try promoteMetalOutputIfNeeded(cb, output)) |result| return result;
-        return try executeDeferredScaleAddFallback(cb, values, scaled, residual);
+        return try promoteMetalOutputIfNeeded(cb, fallback, null);
     }
-    if (pendingDeferredScaleMul(graph, values, inputs[1], output_shape)) |scaled| {
-        const scaled_lhs = valueFor(values, scaled.source_id) orelse return null;
-        const residual = valueFor(values, inputs[0]) orelse return null;
-        const output = cb.decoderRuntimeApplyScaledAddScale(&.{
-            .lhs = scaled_lhs,
-            .rhs = residual,
-            .dim = dim,
-            .lhs_scale = scaled.scale,
-            .output_scale = 1.0,
-        }) catch |err| switch (err) {
-            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-            else => return err,
-        };
-        if (try promoteMetalOutputIfNeeded(cb, output)) |result| return result;
-        return try executeDeferredScaleAddFallback(cb, values, scaled, residual);
-    }
-    return null;
+    return try executeDeferredScaleAddFallback(cb, values, scaled, residual);
 }
 
 fn executeRuntimeMultiplyAddFromDeferredMul(
@@ -15607,20 +15959,17 @@ fn executeRuntimeMultiplyAddFromDeferredMul(
     inputs: []const NodeId,
     output_shape: ml.graph.Shape,
     dim: usize,
+    output_hint: ?CT,
 ) !?CT {
-    if (inputs.len < 2) return null;
-    if (pendingDeferredElementwiseMul(graph, values, inputs[0], output_shape)) |mul| {
-        if (pendingDeferredElementwiseMul(graph, values, inputs[1], output_shape)) |rhs_mul| {
-            return try executeDeferredElementwiseMultiplyAdd2(cb, values, mul, rhs_mul, dim);
-        }
-        const addend = valueFor(values, inputs[1]) orelse return null;
-        return try executeDeferredElementwiseMultiplyAdd(cb, values, mul, addend, dim);
-    }
-    if (pendingDeferredElementwiseMul(graph, values, inputs[1], output_shape)) |mul| {
-        const addend = valueFor(values, inputs[0]) orelse return null;
-        return try executeDeferredElementwiseMultiplyAdd(cb, values, mul, addend, dim);
-    }
-    return null;
+    if (inputs.len != 2) return null;
+    const recipe = ops_mod.kernel_descriptor.F32ProductAdd.match(graph, inputs, output_shape, .{
+        valueFor(values, inputs[0]) == null,
+        valueFor(values, inputs[1]) == null,
+    }) orelse return null;
+    return switch (recipe) {
+        .pair => |products| try executeDeferredElementwiseMultiplyAdd2(cb, values, products[0], products[1], dim, output_hint),
+        .single => |single| try executeDeferredElementwiseMultiplyAdd(cb, values, single.product, valueFor(values, single.addend) orelse return null, dim, output_hint),
+    };
 }
 
 fn executeDeferredElementwiseMultiplyAdd2(
@@ -15629,63 +15978,36 @@ fn executeDeferredElementwiseMultiplyAdd2(
     lhs_mul: DeferredElementwiseMul,
     rhs_mul: DeferredElementwiseMul,
     dim: usize,
+    output_hint: ?CT,
 ) !?CT {
-    var lhs0 = valueFor(values, lhs_mul.lhs_id) orelse return null;
-    var rhs0 = valueFor(values, lhs_mul.rhs_id) orelse return null;
-    var lhs1 = valueFor(values, rhs_mul.lhs_id) orelse return null;
-    var rhs1 = valueFor(values, rhs_mul.rhs_id) orelse return null;
-    var owned_lhs0: ?CT = null;
-    defer if (owned_lhs0) |ct| cb.free(ct);
-    var owned_rhs0: ?CT = null;
-    defer if (owned_rhs0) |ct| cb.free(ct);
-    var owned_lhs1: ?CT = null;
-    defer if (owned_lhs1) |ct| cb.free(ct);
-    var owned_rhs1: ?CT = null;
-    defer if (owned_rhs1) |ct| cb.free(ct);
-    if (cb.kind() == .metal) {
-        if (!isMetalDeviceResident(cb, lhs0)) {
-            if (try makeMetalDeviceResident(cb, lhs0)) |device_lhs0| {
-                if (device_lhs0 != lhs0) owned_lhs0 = device_lhs0;
-                lhs0 = device_lhs0;
-            }
-        }
-        if (!isMetalDeviceResident(cb, rhs0)) {
-            if (try makeMetalDeviceResident(cb, rhs0)) |device_rhs0| {
-                if (device_rhs0 != rhs0) owned_rhs0 = device_rhs0;
-                rhs0 = device_rhs0;
-            }
-        }
-        if (!isMetalDeviceResident(cb, lhs1)) {
-            if (try makeMetalDeviceResident(cb, lhs1)) |device_lhs1| {
-                if (device_lhs1 != lhs1) owned_lhs1 = device_lhs1;
-                lhs1 = device_lhs1;
-            }
-        }
-        if (!isMetalDeviceResident(cb, rhs1)) {
-            if (try makeMetalDeviceResident(cb, rhs1)) |device_rhs1| {
-                if (device_rhs1 != rhs1) owned_rhs1 = device_rhs1;
-                rhs1 = device_rhs1;
-            }
-        }
-    }
-    const output = cb.decoderRuntimeApplyMultiplyAdd2(&.{
-        .lhs0 = lhs0,
-        .rhs0 = rhs0,
-        .lhs1 = lhs1,
-        .rhs1 = rhs1,
+    const lhs0 = valueFor(values, lhs_mul.lhs_id) orelse return null;
+    const rhs0 = valueFor(values, lhs_mul.rhs_id) orelse return null;
+    const lhs1 = valueFor(values, rhs_mul.lhs_id) orelse return null;
+    const rhs1 = valueFor(values, rhs_mul.rhs_id) orelse return null;
+    const left0 = try temporaryMetalResidentValue(cb, lhs0);
+    defer left0.deinit(cb);
+    const right0 = try temporaryMetalResidentValue(cb, rhs0);
+    defer right0.deinit(cb);
+    const left1 = try temporaryMetalResidentValue(cb, lhs1);
+    defer left1.deinit(cb);
+    const right1 = try temporaryMetalResidentValue(cb, rhs1);
+    defer right1.deinit(cb);
+    const output = try executeDecoderWithOutputHint(cb, ComputeBackend.decoderRuntimeApplyMultiplyAdd2, ops_mod.DecoderRuntimeApplyMultiplyAdd2Request{
+        .output = output_hint,
+        .lhs0 = left0.value,
+        .rhs0 = right0.value,
+        .lhs1 = left1.value,
+        .rhs1 = right1.value,
         .dim = dim,
-    }) catch |err| switch (err) {
-        error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-        else => return err,
-    };
-    if (try promoteMetalOutputIfNeeded(cb, output)) |result| return result;
+    });
+    if (try promoteMetalOutputIfNeeded(cb, output, output_hint)) |result| return result;
 
-    const lhs_product = cb.multiply(lhs0, rhs0) catch |err| switch (err) {
+    const lhs_product = cb.multiply(left0.value, right0.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
     defer cb.free(lhs_product);
-    const rhs_product = cb.multiply(lhs1, rhs1) catch |err| switch (err) {
+    const rhs_product = cb.multiply(left1.value, right1.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
@@ -15694,7 +16016,7 @@ fn executeDeferredElementwiseMultiplyAdd2(
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
-    return try promoteMetalOutputIfNeeded(cb, fallback);
+    return try promoteMetalOutputIfNeeded(cb, fallback, null);
 }
 
 fn executeDeferredElementwiseMultiplyAdd(
@@ -15703,57 +16025,35 @@ fn executeDeferredElementwiseMultiplyAdd(
     mul: DeferredElementwiseMul,
     addend: CT,
     dim: usize,
+    output_hint: ?CT,
 ) !?CT {
-    var lhs = valueFor(values, mul.lhs_id) orelse return null;
-    var rhs = valueFor(values, mul.rhs_id) orelse return null;
-    var residual = addend;
-    var owned_lhs: ?CT = null;
-    defer if (owned_lhs) |ct| cb.free(ct);
-    var owned_rhs: ?CT = null;
-    defer if (owned_rhs) |ct| cb.free(ct);
-    var owned_residual: ?CT = null;
-    defer if (owned_residual) |ct| cb.free(ct);
-    if (cb.kind() == .metal) {
-        if (!isMetalDeviceResident(cb, lhs)) {
-            if (try makeMetalDeviceResident(cb, lhs)) |device_lhs| {
-                if (device_lhs != lhs) owned_lhs = device_lhs;
-                lhs = device_lhs;
-            }
-        }
-        if (!isMetalDeviceResident(cb, rhs)) {
-            if (try makeMetalDeviceResident(cb, rhs)) |device_rhs| {
-                if (device_rhs != rhs) owned_rhs = device_rhs;
-                rhs = device_rhs;
-            }
-        }
-        if (!isMetalDeviceResident(cb, residual)) {
-            if (try makeMetalDeviceResident(cb, residual)) |device_residual| {
-                if (device_residual != residual) owned_residual = device_residual;
-                residual = device_residual;
-            }
-        }
-    }
-    const output = cb.decoderRuntimeApplyMultiplyAdd(&.{
-        .lhs = lhs,
-        .rhs = rhs,
-        .addend = residual,
+    const lhs = valueFor(values, mul.lhs_id) orelse return null;
+    const rhs = valueFor(values, mul.rhs_id) orelse return null;
+    const left = try temporaryMetalResidentValue(cb, lhs);
+    defer left.deinit(cb);
+    const right = try temporaryMetalResidentValue(cb, rhs);
+    defer right.deinit(cb);
+    const residual = try temporaryMetalResidentValue(cb, addend);
+    defer residual.deinit(cb);
+    const output = try executeDecoderWithOutputHint(cb, ComputeBackend.decoderRuntimeApplyMultiplyAdd, ops_mod.DecoderRuntimeApplyMultiplyAddRequest{
+        .output = output_hint,
+        .lhs = left.value,
+        .rhs = right.value,
+        .addend = residual.value,
         .dim = dim,
-    }) catch |err| switch (err) {
-        error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-        else => return err,
-    };
-    if (try promoteMetalOutputIfNeeded(cb, output)) |result| return result;
+    });
+    if (try promoteMetalOutputIfNeeded(cb, output, output_hint)) |result| return result;
 
-    const multiplied = cb.multiply(lhs, rhs) catch |err| switch (err) {
+    const multiplied = cb.multiply(left.value, right.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
     defer cb.free(multiplied);
-    const fallback = cb.add(multiplied, residual) catch |err| switch (err) {
+    const fallback = cb.add(multiplied, residual.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
-    return try promoteMetalOutputIfNeeded(cb, fallback);
+    return try promoteMetalOutputIfNeeded(cb, fallback, null);
 }
 
 fn executeDeferredScaleMulValue(
@@ -15761,27 +16061,13 @@ fn executeDeferredScaleMulValue(
     values: []?CT,
     scaled: DeferredScaleMul,
 ) !?CT {
-    var lhs = valueFor(values, scaled.source_id) orelse return null;
-    var scalar = valueFor(values, scaled.scalar_id) orelse return null;
-    var owned_lhs: ?CT = null;
-    defer if (owned_lhs) |ct| cb.free(ct);
-    var owned_scalar: ?CT = null;
-    defer if (owned_scalar) |ct| cb.free(ct);
-    if (cb.kind() == .metal) {
-        if (!isMetalDeviceResident(cb, lhs)) {
-            if (try makeMetalDeviceResident(cb, lhs)) |device_lhs| {
-                if (device_lhs != lhs) owned_lhs = device_lhs;
-                lhs = device_lhs;
-            }
-        }
-        if (!isMetalDeviceResident(cb, scalar)) {
-            if (try makeMetalDeviceResident(cb, scalar)) |device_scalar| {
-                if (device_scalar != scalar) owned_scalar = device_scalar;
-                scalar = device_scalar;
-            }
-        }
-    }
-    return cb.multiply(lhs, scalar) catch |err| switch (err) {
+    const lhs = valueFor(values, scaled.source_id) orelse return null;
+    const scalar = valueFor(values, scaled.scalar_id) orelse return null;
+    const left = try temporaryMetalResidentValue(cb, lhs);
+    defer left.deinit(cb);
+    const right = try temporaryMetalResidentValue(cb, scalar);
+    defer right.deinit(cb);
+    return cb.multiply(left.value, right.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
@@ -15793,29 +16079,20 @@ fn executeDeferredScaleAddFallback(
     scaled: DeferredScaleMul,
     residual: CT,
 ) !?CT {
-    var rhs = residual;
-    var owned_rhs: ?CT = null;
-    defer if (owned_rhs) |ct| cb.free(ct);
-    if (cb.kind() == .metal) {
-        if (!isMetalDeviceResident(cb, rhs)) {
-            if (try makeMetalDeviceResident(cb, rhs)) |device_rhs| {
-                if (device_rhs != rhs) owned_rhs = device_rhs;
-                rhs = device_rhs;
-            }
-        }
-    }
+    const rhs = try temporaryMetalResidentValue(cb, residual);
+    defer rhs.deinit(cb);
     const multiplied_ct = (try executeDeferredScaleMulValue(cb, values, scaled)) orelse return null;
     defer cb.free(multiplied_ct);
-    const output = cb.add(multiplied_ct, rhs) catch |err| switch (err) {
+    const output = cb.add(multiplied_ct, rhs.value) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
         else => return err,
     };
-    return try promoteMetalOutputIfNeeded(cb, output);
+    return try promoteMetalOutputIfNeeded(cb, output, null);
 }
 
 /// A mul input may only be consumed as a "deferred" (fused) producer when its
 /// value has NOT been materialized. The defer heuristics
-/// (shouldDeferScaleMulForAdd / shouldDeferElementwiseMulForAdd) additionally
+/// for these products additionally
 /// require single-use + last-use-at-consumer before skipping a node, so a mul
 /// that merely matches the structural pattern can still have been executed
 /// normally (e.g. multi-use gradient terms in backward graphs). Recomputing
@@ -15827,59 +16104,6 @@ fn executeDeferredScaleAddFallback(
 fn pendingDeferredScaleMul(graph: *const Graph, values: []?CT, node_id: NodeId, output_shape: ml.graph.Shape) ?DeferredScaleMul {
     if (valueFor(values, node_id) != null) return null;
     return deferredScaleMul(graph, node_id, output_shape);
-}
-
-fn pendingDeferredElementwiseMul(graph: *const Graph, values: []?CT, node_id: NodeId, output_shape: ml.graph.Shape) ?DeferredElementwiseMul {
-    if (valueFor(values, node_id) != null) return null;
-    return deferredElementwiseMul(graph, node_id, output_shape);
-}
-
-fn deferredScaleMul(graph: *const Graph, node_id: NodeId, output_shape: ml.graph.Shape) ?DeferredScaleMul {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return null;
-    const node = graph.node(node_id);
-    switch (node.op) {
-        .mul, .fused_elem_multiply => {},
-        else => return null,
-    }
-    if (!shapesEqual(node.output_shape, output_shape)) return null;
-    if (node.num_inputs < 2) return null;
-    if (scalarConstantF32(graph, node.inputs[0])) |scale| {
-        return .{ .source_id = node.inputs[1], .scalar_id = node.inputs[0], .scale = scale };
-    }
-    if (scalarConstantF32(graph, node.inputs[1])) |scale| {
-        return .{ .source_id = node.inputs[0], .scalar_id = node.inputs[1], .scale = scale };
-    }
-    return null;
-}
-
-fn deferredElementwiseMul(graph: *const Graph, node_id: NodeId, output_shape: ml.graph.Shape) ?DeferredElementwiseMul {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return null;
-    const node = graph.node(node_id);
-    switch (node.op) {
-        .mul, .fused_elem_multiply => {},
-        else => return null,
-    }
-    if (!shapesEqual(node.output_shape, output_shape)) return null;
-    if (node.output_shape.dtype != .f32 or node.num_inputs < 2) return null;
-    if (deferredScaleMul(graph, node_id, output_shape) != null) return null;
-    const lhs_id = node.inputs[0];
-    const rhs_id = node.inputs[1];
-    if (lhs_id == null_node or rhs_id == null_node or lhs_id >= graph.nodeCount() or rhs_id >= graph.nodeCount()) return null;
-    if (!shapesEqual(graph.node(lhs_id).output_shape, output_shape)) return null;
-    if (!shapesEqual(graph.node(rhs_id).output_shape, output_shape)) return null;
-    if (isSameShapeElementwiseMul(graph, lhs_id, output_shape)) return null;
-    if (isSameShapeElementwiseMul(graph, rhs_id, output_shape)) return null;
-    return .{ .lhs_id = lhs_id, .rhs_id = rhs_id };
-}
-
-fn isSameShapeElementwiseMul(graph: *const Graph, node_id: NodeId, output_shape: ml.graph.Shape) bool {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return false;
-    const node = graph.node(node_id);
-    switch (node.op) {
-        .mul, .fused_elem_multiply => {},
-        else => return false,
-    }
-    return shapesEqual(node.output_shape, output_shape);
 }
 
 fn binaryBroadcastResultMatches(
@@ -15916,147 +16140,36 @@ fn binaryBroadcastResultMatches(
     return true;
 }
 
-fn shouldDeferScaleMulForAdd(
-    graph: *const Graph,
-    node_id: NodeId,
-    reachable: []const bool,
-    last_use: []const u32,
-    use_counts: ?[]const u8,
-) bool {
-    const node_index: usize = @intCast(node_id);
-    if (node_index >= reachable.len or !reachable[node_index]) return false;
-    if (node_index >= last_use.len) return false;
-    const consumer_id: NodeId = @intCast(last_use[node_index]);
-    if (consumer_id == null_node or consumer_id >= graph.nodeCount()) return false;
-    const consumer_index: usize = @intCast(consumer_id);
-    if (consumer_index >= reachable.len or !reachable[consumer_index]) return false;
-    const consumer = graph.node(consumer_id);
-    switch (consumer.op) {
-        .add, .fused_elem_add => {},
-        else => return false,
-    }
-    if (consumer.num_inputs < 2 or (consumer.inputs[0] != node_id and consumer.inputs[1] != node_id)) return false;
-    if (!hasSingleReachableConsumer(graph, node_id, reachable, use_counts)) return false;
-    if (deferredScaleMul(graph, node_id, consumer.output_shape) == null) return false;
-    return deferredProducerInputsLiveUntilConsumer(graph, node_id, consumer_id, last_use);
+const region_schedule = @import("../execution/region_schedule.zig");
+const deferredProducerInputsLiveUntilConsumer = region_schedule.deferredProducerInputsLiveUntilConsumer;
+const reachableUseCount = region_schedule.reachableUseCount;
+const computeReachableUseCountsCapped = region_schedule.computeReachableUseCountsCapped;
+
+const DeferredProduct = enum(u8) { none, scale, elementwise };
+
+fn deferredProduct(graph: *const Graph, node_id: NodeId, reachable: []const bool, last_use: []const u32, use_counts: ?[]const u8) DeferredProduct {
+    const consumer = region_schedule.deferredAddConsumer(graph, node_id, reachable, last_use, use_counts) orelse return .none;
+    const shape = graph.node(consumer).output_shape;
+    if (deferredScaleMul(graph, node_id, shape) != null) return .scale;
+    return if (deferredElementwiseMul(graph, node_id, shape) != null) .elementwise else .none;
 }
 
-fn shouldDeferElementwiseMulForAdd(
-    graph: *const Graph,
-    node_id: NodeId,
-    reachable: []const bool,
-    last_use: []const u32,
-    use_counts: ?[]const u8,
-) bool {
-    const node_index: usize = @intCast(node_id);
-    if (node_index >= reachable.len or !reachable[node_index]) return false;
-    if (node_index >= last_use.len) return false;
-    const consumer_id: NodeId = @intCast(last_use[node_index]);
-    if (consumer_id == null_node or consumer_id >= graph.nodeCount()) return false;
-    const consumer_index: usize = @intCast(consumer_id);
-    if (consumer_index >= reachable.len or !reachable[consumer_index]) return false;
-    const consumer = graph.node(consumer_id);
-    switch (consumer.op) {
-        .add, .fused_elem_add => {},
-        else => return false,
-    }
-    if (consumer.num_inputs < 2 or (consumer.inputs[0] != node_id and consumer.inputs[1] != node_id)) return false;
-    if (!hasSingleReachableConsumer(graph, node_id, reachable, use_counts)) return false;
-    if (deferredElementwiseMul(graph, node_id, consumer.output_shape) == null) return false;
-    if (!deferredProducerInputsLiveUntilConsumer(graph, node_id, consumer_id, last_use)) return false;
-    return true;
-}
-
-fn deferredProducerInputsLiveUntilConsumer(
-    graph: *const Graph,
-    producer_id: NodeId,
-    consumer_id: NodeId,
-    last_use: []const u32,
-) bool {
-    if (producer_id == null_node or producer_id >= graph.nodeCount()) return false;
-    const producer_index: usize = @intCast(producer_id);
-    const consumer_index: usize = @intCast(consumer_id);
-    const producer = graph.node(producer_id);
-    for (producer.getInputs()) |input_id| {
-        if (input_id == null_node or input_id >= graph.nodeCount()) return false;
-        const input_index: usize = @intCast(input_id);
-        if (input_index >= last_use.len) return false;
-        // Pre-materialized constants (scalar/tensor consts, zero tensors) are
-        // re-materialized every execution and never recycled by buffer reuse, so
-        // their last-use position does not constrain deferral — a deferred mul can
-        // safely read them at the consumer even if a sibling consumed them earlier.
-        // Exempting them recovers fusion for the common `(x*s) + (y*s)` pattern
-        // where a shared scalar's last use is the sibling multiply.
-        if (isPreMaterializedConstantOp(graph.node(input_id).op)) continue;
-        const input_last_use = last_use[input_index];
-        if (input_last_use == std.math.maxInt(u32)) continue;
-        const input_last_use_index: usize = @intCast(input_last_use);
-        if (input_last_use_index == producer_index) continue;
-        if (input_last_use_index >= consumer_index) continue;
-        return false;
-    }
-    return true;
-}
-
-fn reachableUseCount(graph: *const Graph, node_id: NodeId, reachable: []const bool, stop_after: usize) usize {
-    var count: usize = 0;
-    var candidate: NodeId = 0;
-    while (candidate < graph.nodeCount()) : (candidate += 1) {
-        const candidate_index: usize = @intCast(candidate);
-        if (candidate_index >= reachable.len or !reachable[candidate_index]) continue;
-        const node = graph.node(candidate);
-        for (node.getInputs()) |input_id| {
-            if (input_id != node_id) continue;
-            count += 1;
-            if (count >= stop_after) return count;
+fn planDeferredProducts(allocator: std.mem.Allocator, graph: *const Graph, nodes: []const NodeId, reachable: []const bool, last_use: []const u32) ![]DeferredProduct {
+    const products = try allocator.alloc(DeferredProduct, nodes.len);
+    errdefer allocator.free(products);
+    @memset(products, .none);
+    var counts: ?[]u8 = null;
+    defer if (counts) |items| allocator.free(items);
+    for (nodes, products) |node, *product| {
+        if (node >= reachable.len or !reachable[node]) continue;
+        switch (graph.node(node).op) {
+            .mul, .fused_elem_multiply => {},
+            else => continue,
         }
+        if (counts == null) counts = try computeReachableUseCountsCapped(allocator, graph, reachable);
+        product.* = deferredProduct(graph, node, reachable, last_use, counts);
     }
-    return count;
-}
-
-/// Per-node count of reachable consumers, capped at 2 (callers only need to tell
-/// "exactly one consumer" from "more than one"). Built once in O(edges) so the
-/// per-node execution loop can answer the deferral use-count query in O(1)
-/// instead of an O(nodes) `reachableUseCount` scan per candidate — the fix for
-/// the O(nodes^2) term on the hot path. Caller owns the returned slice.
-fn computeReachableUseCountsCapped(allocator: std.mem.Allocator, graph: *const Graph, reachable: []const bool) ![]u8 {
-    const counts = try allocator.alloc(u8, graph.nodeCount());
-    @memset(counts, 0);
-    var candidate: NodeId = 0;
-    while (candidate < graph.nodeCount()) : (candidate += 1) {
-        const candidate_index: usize = @intCast(candidate);
-        if (candidate_index >= reachable.len or !reachable[candidate_index]) continue;
-        for (graph.node(candidate).getInputs()) |input_id| {
-            if (input_id == null_node or input_id >= graph.nodeCount()) continue;
-            const input_index: usize = @intCast(input_id);
-            if (counts[input_index] < 2) counts[input_index] += 1;
-        }
-    }
-    return counts;
-}
-
-/// True when `node_id` has exactly one reachable consumer. Uses the precomputed
-/// capped use-count array when supplied (O(1)); otherwise falls back to the
-/// O(nodes) scan (fine for the small graphs in unit tests).
-fn hasSingleReachableConsumer(graph: *const Graph, node_id: NodeId, reachable: []const bool, use_counts: ?[]const u8) bool {
-    if (use_counts) |counts| {
-        const idx: usize = @intCast(node_id);
-        if (idx < counts.len) return counts[idx] == 1;
-    }
-    return reachableUseCount(graph, node_id, reachable, 2) == 1;
-}
-
-fn scalarConstantF32(graph: *const Graph, node_id: NodeId) ?f32 {
-    if (node_id == null_node or node_id >= graph.nodeCount()) return null;
-    const node = graph.node(node_id);
-    const attrs = switch (node.op) {
-        .constant => |constant_attrs| constant_attrs,
-        else => return null,
-    };
-    if (node.output_shape.dtype != .f32 or node.output_shape.rank() != 0 or attrs.data_len != 1) return null;
-    const values = graph.constantDataAs(f32, attrs.data_offset, attrs.data_len);
-    if (values.len != 1) return null;
-    return values[0];
+    return products;
 }
 
 fn shapesEqual(lhs: ml.graph.Shape, rhs: ml.graph.Shape) bool {
@@ -16212,6 +16325,7 @@ fn materializePartitionRuntimeInputs(
     const trace_nodes = traceMetalGraphNodesEnabled();
     for (node_ids) |node_id| {
         const rt_val = rt_map.get(node_id) orelse continue;
+        try exec_ctx.check();
         const i: usize = @intCast(node_id);
         const current_dev = value_device[i];
         if (trace_nodes) std.debug.print(
@@ -16219,30 +16333,24 @@ fn materializePartitionRuntimeInputs(
             .{ node_id, current_dev, device_id, isMetalDeviceResident(cb, rt_val) },
         );
         const stay_host_backed = runtimeInputShouldStayHostBackedForDynamicMetalSlot(graph, node_id);
-        if (current_dev != device_id and stay_host_backed) {
+        if (current_dev != device_id) {
             const mesh = exec_ctx.mesh orelse return error.DeviceNotFound;
             const src_entry = mesh.device(current_dev) orelse return error.DeviceNotFound;
             if (trace_nodes) std.debug.print(
-                "graph_executor_node_trace: materialize_runtime_input_transfer_host node={d} from_backend={s} to_backend={s}\n",
-                .{ node_id, @tagName(src_entry.backend.kind()), @tagName(cb.kind()) },
+                "graph_executor_node_trace: materialize_runtime_input_transfer node={d} from_backend={s} to_backend={s} host={}\n",
+                .{ node_id, @tagName(src_entry.backend.kind()), @tagName(cb.kind()), stay_host_backed },
             );
-            const transferred = try transferTensorHostBacked(allocator, rt_val, src_entry.backend, cb);
+            if (exec_ctx.owned_runtime_transfers) |owned| try owned.ensureUnusedCapacity(allocator, 1);
+            const transferred = if (stay_host_backed)
+                try tensor_transfer.copyHostFloat32(allocator, rt_val, src_entry.backend, cb)
+            else
+                try tensor_transfer.copyRuntimeInput(allocator, rt_val, src_entry.backend, cb);
             values[i] = transferred;
-            if (exec_ctx.owned_runtime_transfers) |owned| try owned.put(allocator, node_id, {});
-            if (exec_ctx.stats) |stats| stats.runtime_input_transfers += 1;
-        } else if (current_dev != device_id) {
-            const mesh = exec_ctx.mesh orelse return error.DeviceNotFound;
-            const src_entry = mesh.device(current_dev) orelse return error.DeviceNotFound;
-            if (trace_nodes) std.debug.print(
-                "graph_executor_node_trace: materialize_runtime_input_transfer node={d} from_backend={s} to_backend={s}\n",
-                .{ node_id, @tagName(src_entry.backend.kind()), @tagName(cb.kind()) },
-            );
-            const transferred = try transferTensor(allocator, rt_val, src_entry.backend, cb);
-            values[i] = transferred;
-            if (exec_ctx.owned_runtime_transfers) |owned| try owned.put(allocator, node_id, {});
+            value_device[i] = device_id;
+            if (exec_ctx.owned_runtime_transfers) |owned| owned.putAssumeCapacity(node_id, {});
             if (exec_ctx.stats) |stats| {
                 stats.runtime_input_transfers += 1;
-                if (isMetalDeviceResident(cb, transferred)) stats.device_resident_transfers += 1;
+                if (!stay_host_backed and isMetalDeviceResident(cb, transferred)) stats.device_resident_transfers += 1;
             }
         } else {
             values[i] = rt_val;
@@ -16251,6 +16359,7 @@ fn materializePartitionRuntimeInputs(
         if (!preserve_runtime_input_residency and values[i] != null) {
             const current = values[i].?;
             if (!stay_host_backed and !isMetalDeviceResident(cb, current)) {
+                if (exec_ctx.owned_runtime_transfers) |owned| try owned.ensureUnusedCapacity(allocator, 1);
                 if (trace_nodes) std.debug.print(
                     "graph_executor_node_trace: materialize_runtime_input_make_resident node={d}\n",
                     .{node_id},
@@ -16258,7 +16367,8 @@ fn materializePartitionRuntimeInputs(
                 if (try makeMetalDeviceResident(cb, current)) |device_value| {
                     if (device_value != current) {
                         values[i] = device_value;
-                        if (exec_ctx.owned_runtime_transfers) |owned| try owned.put(allocator, node_id, {});
+                        if (exec_ctx.owned_runtime_transfers) |owned| owned.putAssumeCapacity(node_id, {});
+                        if (current_dev != device_id) cb.free(current);
                     }
                     if (exec_ctx.stats) |stats| stats.device_resident_transfers += 1;
                 }
@@ -16399,7 +16509,7 @@ fn testCompiledParameterWeightOwnership(allocator: std.mem.Allocator, lazy: bool
 
     // Both parameters die at the same consumer. The compiled executor's
     // pointer-deduplicating cleanup must release both acquisitions.
-    const freed = try freeExpiredInputs(allocator, &graph, &cb, &values, &devices, sum, 0, &last_use, null, .empty, .empty, .{});
+    const freed = freeExpiredInputs(&graph, &cb, &values, &devices, sum, &last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 2), freed.count);
     try std.testing.expect(values[first] == null and values[second] == null);
     const actual = try cb.toFloat32(borrowed.?, allocator);
@@ -16438,14 +16548,20 @@ fn materializePartitionConstants(
     node_ids: []const NodeId,
     reachable: []const bool,
     device_id: DeviceId,
+    physical_frame: ?*@import("../execution/physical_buffers.zig").Frame,
+    owned_frame: bool,
 ) !void {
     for (node_ids) |node_id| {
         const i: usize = @intCast(node_id);
         if (i >= reachable.len or !reachable[i]) continue;
         if (values[i] != null) continue;
         const node = graph.node(node_id);
+        if (owned_frame and node.op == .constant and physical_frame.?.pool.baked_region_literals.contains(node_id)) continue;
         const materialized = switch (node.op) {
-            .constant => |attrs| try executeRuntimeConstant(graph, cb, node.output_shape, attrs),
+            .constant => |attrs| if (physical_frame) |frame|
+                (try frame.materializeLiteral(cb, node_id)) orelse try executeRuntimeConstant(graph, cb, node.output_shape, attrs)
+            else
+                try executeRuntimeConstant(graph, cb, node.output_shape, attrs),
             .fused_zero_tensor => |attrs| try executeRuntimeZeroTensor(cb, attrs.rows, attrs.out_dim),
             else => null,
         } orelse continue;
@@ -16460,23 +16576,21 @@ const ExpiredFreeStats = struct {
 };
 
 fn freeExpiredInputs(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
     value_device: []DeviceId,
     node_id: NodeId,
-    device_id: DeviceId,
     last_use: []const u32,
     runtime_region_plan: ?RuntimeRegionPlan,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
-) !ExpiredFreeStats {
+) ExpiredFreeStats {
     const n = graph.node(node_id);
     const node_index: usize = @intCast(node_id);
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
+    var released: [n.inputs.len]usize = undefined;
+    var count: usize = 0;
     var stats = ExpiredFreeStats{};
     for (n.getInputs()) |input_id| {
         if (input_id == null_node or input_id >= values.len) continue;
@@ -16487,7 +16601,7 @@ fn freeExpiredInputs(
         }
         if (rt_map.contains(input_id) and
             !donated.contains(input_id) and
-            !ownedRuntimeTransferContains(exec_ctx, input_id)) continue;
+            !exec_ctx.ownsRuntimeTransfer(input_id)) continue;
         const ct = values[input_index] orelse continue;
         const input_bytes = outputByteLen(graph.node(input_id).output_shape) orelse 0;
         if (values[node_index]) |out_ct| {
@@ -16497,24 +16611,14 @@ fn freeExpiredInputs(
             }
         }
         const ct_key = @intFromPtr(ct);
-        if (released.contains(ct_key)) {
+        if (std.mem.indexOfScalar(usize, released[0..count], ct_key) != null) {
             traceMetalValueLifetime("free_expired_alias_clear", node_id, input_id);
             values[input_index] = null;
             continue;
         }
-        try released.put(allocator, ct_key, {});
-        if (exec_ctx.mesh) |mesh| {
-            const inp_dev = value_device[input_index];
-            if (mesh.device(inp_dev)) |entry| {
-                entry.backend.free(ct);
-            } else {
-                cb.free(ct);
-            }
-        } else if (value_device[input_index] == device_id) {
-            cb.free(ct);
-        } else {
-            cb.free(ct);
-        }
+        released[count] = ct_key;
+        count += 1;
+        freeDeviceValue(cb, exec_ctx, value_device[input_index], ct);
         traceMetalValueLifetime("free_expired_release", node_id, input_id);
         values[input_index] = null;
         stats.count += 1;
@@ -16524,12 +16628,10 @@ fn freeExpiredInputs(
 }
 
 fn sweepExpiredValuesThroughNode(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
+    references: PartitionReferences,
     cb: *const ComputeBackend,
     values: []?CT,
     value_device: []DeviceId,
-    node_ids: []const NodeId,
     boundary_pos: usize,
     boundary_node_id: NodeId,
     device_id: DeviceId,
@@ -16538,10 +16640,7 @@ fn sweepExpiredValuesThroughNode(
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
-) !usize {
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
-
+) usize {
     var freed_count: usize = 0;
     for (values, 0..) |maybe_ct, raw_id| {
         const ct = maybe_ct orelse continue;
@@ -16551,54 +16650,18 @@ fn sweepExpiredValuesThroughNode(
         // A later partition may consume this value even when this Metal
         // partition has no remaining local references to it.
         if (use_id == std.math.maxInt(u32) or use_id > boundary_node_id) continue;
-        if (valueReferencedAfterBoundary(graph, node_ids, boundary_pos, node_id)) continue;
+        if (references.usedFrom(node_id, boundary_pos + 1)) continue;
         if (runtime_region_plan) |plan| {
             if (plan.needsAttentionInputAfterNode(node_id, boundary_node_id)) continue;
         }
         if (rt_map.contains(node_id) and
             !donated.contains(node_id) and
-            !ownedRuntimeTransferContains(exec_ctx, node_id)) continue;
-
-        var has_live_alias = false;
-        for (values, 0..) |other_maybe, other_raw_id| {
-            if (other_raw_id == raw_id) continue;
-            const other_ct = other_maybe orelse continue;
-            if (other_ct != ct) continue;
-            if (other_raw_id >= last_use.len) {
-                has_live_alias = true;
-                break;
-            }
-            const other_id: NodeId = @intCast(other_raw_id);
-            const other_use = last_use[other_raw_id];
-            if (other_use == std.math.maxInt(u32) or other_use > boundary_node_id or valueReferencedAfterBoundary(graph, node_ids, boundary_pos, other_id)) {
-                has_live_alias = true;
-                break;
-            }
-            if (rt_map.contains(other_id) and
-                !donated.contains(other_id) and
-                !ownedRuntimeTransferContains(exec_ctx, other_id))
-            {
-                has_live_alias = true;
-                break;
-            }
-        }
+            !exec_ctx.ownsRuntimeTransfer(node_id)) continue;
 
         values[raw_id] = null;
         traceMetalValueLifetime("sweep_clear", boundary_node_id, node_id);
-        if (has_live_alias) continue;
-        const ct_key = @intFromPtr(ct);
-        if (released.contains(ct_key)) continue;
-        try released.put(allocator, ct_key, {});
-        if (exec_ctx.mesh) |mesh| {
-            const value_dev = if (raw_id < value_device.len) value_device[raw_id] else device_id;
-            if (mesh.device(value_dev)) |entry| {
-                entry.backend.free(ct);
-            } else {
-                cb.free(ct);
-            }
-        } else {
-            cb.free(ct);
-        }
+        if (ctStillReferenced(values, ct)) continue;
+        freeDeviceValue(cb, exec_ctx, if (raw_id < value_device.len) value_device[raw_id] else device_id, ct);
         traceMetalValueLifetime("sweep_release", boundary_node_id, node_id);
         freed_count += 1;
     }
@@ -16607,97 +16670,66 @@ fn sweepExpiredValuesThroughNode(
 }
 
 fn promoteLiveValuesAcrossFrameBoundary(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
+    references: PartitionReferences,
     cb: *const ComputeBackend,
     values: []?CT,
-    value_device: []DeviceId,
-    node_ids: []const NodeId,
+    value_device: []const DeviceId,
+    boundary_node_id: NodeId,
     boundary_pos: usize,
     device_id: DeviceId,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
 ) !usize {
-    var old_values = std.ArrayListUnmanaged(CT).empty;
-    defer old_values.deinit(allocator);
-
     var promoted_count: usize = 0;
     for (values, 0..) |maybe_ct, raw_id| {
         const ct = maybe_ct orelse continue;
         const node_id: NodeId = @intCast(raw_id);
-        if (!valueReferencedAfterBoundary(graph, node_ids, boundary_pos, node_id)) continue;
+        if (raw_id >= value_device.len or value_device[raw_id] != device_id) continue;
+        if (!references.usedFrom(node_id, boundary_pos + 1)) continue;
         if (rt_map.contains(node_id) and
             !donated.contains(node_id) and
-            !ownedRuntimeTransferContains(exec_ctx, node_id)) continue;
+            !exec_ctx.ownsRuntimeTransfer(node_id)) continue;
 
         const owned = (try metal_compute_mod.MetalCompute.cloneOutputTensorOwned(cb, ct)) orelse continue;
-        errdefer cb.free(owned);
-        try old_values.append(allocator, ct);
         values[raw_id] = owned;
-        if (raw_id < value_device.len) value_device[raw_id] = device_id;
-        traceMetalValueLifetime("promote_live", @intCast(node_ids[boundary_pos]), node_id);
+        traceMetalValueLifetime("promote_live", boundary_node_id, node_id);
         promoted_count += 1;
-    }
-
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
-    for (old_values.items) |old_ct| {
-        const key = @intFromPtr(old_ct);
-        if (released.contains(key)) continue;
-        var still_referenced = false;
-        for (values) |maybe_ct| {
-            if (maybe_ct == old_ct) {
-                still_referenced = true;
-                break;
-            }
+        if (!ctStillReferenced(values, ct)) {
+            cb.free(ct);
+            traceMetalValueLifetime("promote_old_release", boundary_node_id, null_node);
         }
-        if (still_referenced) continue;
-        try released.put(allocator, key, {});
-        cb.free(old_ct);
-        traceMetalValueLifetime("promote_old_release", @intCast(node_ids[boundary_pos]), null_node);
     }
-
     return promoted_count;
 }
 
-fn valueReferencedAfterBoundary(
-    graph: *const Graph,
-    node_ids: []const NodeId,
-    boundary_pos: usize,
-    value_id: NodeId,
-) bool {
-    for (graph.outputs.items) |output_id| {
-        if (output_id == value_id) return true;
-    }
-    if (boundary_pos + 1 >= node_ids.len) return false;
-    for (node_ids[boundary_pos + 1 ..]) |future_id| {
-        const future = graph.node(future_id);
-        for (future.getInputs()) |input_id| {
-            if (input_id == value_id) return true;
-        }
-    }
-    return false;
-}
+/// Position after the last local consumer. Published values live past every
+/// boundary, including the last one. Global last-use and provider-retention
+/// checks are independent of this partition's ordering.
+const PartitionReferences = struct {
+    last: []const usize = &.{},
 
-fn valueReferencedAtOrAfterPosition(
-    graph: *const Graph,
-    node_ids: []const NodeId,
-    start_pos: usize,
-    value_id: NodeId,
-) bool {
-    for (graph.outputs.items) |output_id| {
-        if (output_id == value_id) return true;
-    }
-    if (start_pos >= node_ids.len) return false;
-    for (node_ids[start_pos..]) |future_id| {
-        const future = graph.node(future_id);
-        for (future.getInputs()) |input_id| {
-            if (input_id == value_id) return true;
+    fn init(allocator: std.mem.Allocator, graph: *const Graph, nodes: []const NodeId, exports: []const buffer_plan_mod.TransferEdge) !PartitionReferences {
+        const last = try allocator.alloc(usize, graph.nodeCount());
+        @memset(last, 0);
+        for (nodes, 1..) |node, end| {
+            for (graph.node(node).getInputs()) |input| {
+                if (input < last.len) last[input] = end;
+            }
         }
+        for (graph.outputs.items) |output| {
+            if (output < last.len) last[output] = std.math.maxInt(usize);
+        }
+        for (exports) |edge| {
+            if (edge.source_node < last.len) last[edge.source_node] = std.math.maxInt(usize);
+        }
+        return .{ .last = last };
     }
-    return false;
-}
+
+    fn usedFrom(self: PartitionReferences, node: NodeId, start: usize) bool {
+        return node < self.last.len and self.last[node] > start;
+    }
+};
 
 fn evalPartitionBoundaryOutputs(
     cb: *const ComputeBackend,
@@ -16712,7 +16744,7 @@ fn evalPartitionBoundaryOutputs(
     }
 }
 
-/// TERMITE_METAL_OUTPUT_LIFETIME_DEBUG=1 keeps the ORIGINAL (runtime-
+/// ANTFLY_METAL_OUTPUT_LIFETIME_DEBUG=1 keeps the ORIGINAL (runtime-
 /// recycled) source value of each copied graph output alive in this
 /// registry so training extraction can compare it against the owned copy
 /// after a full device drain. Decisive diagnostic for copy-captured-zeros:
@@ -16722,7 +16754,7 @@ fn evalPartitionBoundaryOutputs(
 var metal_output_lifetime_debug_sources = std.AutoHashMapUnmanaged(NodeId, CT).empty;
 
 pub fn metalOutputLifetimeDebugEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_METAL_OUTPUT_LIFETIME_DEBUG", false);
+    return platform.env.getenvBoolDefault("ANTFLY_METAL_OUTPUT_LIFETIME_DEBUG", false);
 }
 
 /// Original (pre-copy) source value recorded for a graph-output node, if
@@ -16760,6 +16792,7 @@ fn copyPartitionGraphOutputsToOwnedStorage(
     values: []?CT,
     view: buffer_plan_mod.PartitionBufferView,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
+    physical_frame: ?*@import("../execution/physical_buffers.zig").Frame,
     stats: ?*PartitionExecutor.ExecutionStats,
 ) !void {
     if (comptime !build_options.enable_metal) return;
@@ -16769,21 +16802,37 @@ fn copyPartitionGraphOutputsToOwnedStorage(
         const index: usize = @intCast(slot_view.slot.node_id);
         if (index >= values.len) return error.InvalidBufferPlan;
         const ct = values[index] orelse continue;
-        const owned_ct = (try metal_compute_mod.MetalCompute.cloneOutputTensorOwned(cb, ct)) orelse continue;
+        // Constants have an explicitly declared independent publication bank.
+        // Consume it after the partition frame drains, before considering the
+        // legacy opaque output copy. Its lease carries the same current Frame.
+        var declared_publication = false;
+        const owned_ct = publication: {
+            if (physical_frame) |frame| {
+                if (try frame.publishLiteralOutput(cb, slot_view.slot.node_id, ct)) |published| {
+                    declared_publication = true;
+                    break :publication published;
+                }
+                if (frame.pool.completeOwnedPayload() != null) {
+                    if (frame.pool.literal_store) |store| {
+                        if (index < store.publications.len and store.publications[index] != null)
+                            return error.PreparedPhysicalLiteralChanged;
+                    }
+                }
+            }
+            break :publication (try metal_compute_mod.MetalCompute.cloneOutputTensorOwned(cb, ct)) orelse continue;
+        };
         values[index] = owned_ct;
-        if (stats) |s| s.graph_output_owned_copies += 1;
+        if (!declared_publication) {
+            if (stats) |stats_value| {
+                stats_value.graph_output_owned_copies += 1;
+                stats_value.opaque_graph_output_copies += 1;
+            }
+        }
         // Free the recyclable original unless the caller provided it
         // (runtime input) or another node's value slot still aliases the
         // same CT handle (metadata aliases share CTs across nodes).
         if (rt_map.contains(slot_view.slot.node_id)) continue;
-        var aliased = false;
-        for (values) |maybe| {
-            if (maybe == ct) {
-                aliased = true;
-                break;
-            }
-        }
-        if (!aliased) {
+        if (!ctStillReferenced(values, ct)) {
             if (metalOutputLifetimeDebugEnabled()) {
                 // Keep the original alive so extraction can compare it
                 // against the owned copy after a full device drain.
@@ -16825,59 +16874,6 @@ fn countPartitionBoundaryOutputs(view: buffer_plan_mod.PartitionBufferView) u64 
         if (slot_view.roles.output or slot_view.roles.graph_output) count += 1;
     }
     return count;
-}
-
-fn ownedRuntimeTransferContains(
-    exec_ctx: PartitionExecutor.ExecutionContext,
-    node_id: NodeId,
-) bool {
-    const owned = exec_ctx.owned_runtime_transfers orelse return false;
-    return owned.contains(node_id);
-}
-
-fn transferTensor(
-    allocator: std.mem.Allocator,
-    value: CT,
-    from: *const ComputeBackend,
-    to: *const ComputeBackend,
-) !CT {
-    const shape_i64 = try from.tensorShape(value, allocator);
-    defer allocator.free(shape_i64);
-    const shape_i32 = try tensorShapeI32(allocator, shape_i64);
-    defer allocator.free(shape_i32);
-    const f32_data = try from.toFloat32(value, allocator);
-    defer allocator.free(f32_data);
-    const transferred = try to.fromFloat32Shape(f32_data, shape_i32);
-    errdefer to.free(transferred);
-    if (try makeMetalDeviceResident(to, transferred)) |device_transferred| {
-        to.free(transferred);
-        return device_transferred;
-    }
-    return transferred;
-}
-
-fn transferTensorHostBacked(
-    allocator: std.mem.Allocator,
-    value: CT,
-    from: *const ComputeBackend,
-    to: *const ComputeBackend,
-) !CT {
-    const shape_i64 = try from.tensorShape(value, allocator);
-    defer allocator.free(shape_i64);
-    const shape_i32 = try tensorShapeI32(allocator, shape_i64);
-    defer allocator.free(shape_i32);
-    const f32_data = try from.toFloat32(value, allocator);
-    defer allocator.free(f32_data);
-    return to.fromFloat32Shape(f32_data, shape_i32);
-}
-
-fn tensorShapeI32(allocator: std.mem.Allocator, shape: []const i64) ![]i32 {
-    const out = try allocator.alloc(i32, shape.len);
-    errdefer allocator.free(out);
-    for (shape, 0..) |dim, i| {
-        out[i] = std.math.cast(i32, dim) orelse return error.UnsupportedShape;
-    }
-    return out;
 }
 
 const native_compute = @import("../ops/native_compute.zig");
@@ -17498,6 +17494,29 @@ test "metal partition executor fuses sibling no-bias linears into one pair comma
     try std.testing.expectEqual(@as(u64, 0), exec_stats.interpreter_fallbacks);
 }
 
+// Exercise the same cold structural proof and elision accounting used to
+// install routes. No Metal runtime is needed until immutable weights bind.
+fn expectDecoderDispatchRequirements(graph: *const Graph, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, expected: []const std.meta.Tag(region_schedule.DispatchRequirement)) !void {
+    if (!ownedFramePolicyAvailable()) return;
+    const Stub = struct {
+        fn kind(_: *anyopaque) ops_mod.BackendKind {
+            return .metal;
+        }
+    };
+    var table = native_compute.vtable_impl;
+    table.backendKind = Stub.kind;
+    var marker: u8 = 0;
+    const backend: ComputeBackend = .{ .ptr = &marker, .vtable = &table };
+    const executor = try MetalPartitionExecutor.create(std.testing.allocator, graph, &backend);
+    const pe = executor.partitionExecutor();
+    defer pe.deinitExecutor();
+    var requirements = std.array_list.Managed(region_schedule.DispatchRequirement).init(std.testing.allocator);
+    defer requirements.deinit();
+    try std.testing.expectEqual(@as(?@import("../execution/owned_coverage.zig").Reason, null), try MetalPartitionExecutor.ownedFrameDispatchDecline(pe, graph, &backend, nodes, reachable, last_use, &requirements));
+    try std.testing.expectEqual(expected.len, requirements.items.len);
+    for (expected, requirements.items) |want, got| try std.testing.expectEqual(want, std.meta.activeTag(got));
+}
+
 test "metal partition executor recognizes pre-norm gated ffn residual graph pattern" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
@@ -17629,6 +17648,10 @@ test "metal partition executor recognizes attention output residual graph patter
             try std.testing.expectEqual(attention, planned.attention_id);
             try std.testing.expectEqual(projected, planned.linear_id);
             try std.testing.expectEqual(out, planned.add_id);
+            try std.testing.expect(!frameFunctionalAttention(&g, planned));
+            g.nodeMut(attention).op.fused_gqa_causal_attention.functional_kv = true;
+            try std.testing.expect(frameFunctionalAttention(&g, planned));
+            try expectDecoderDispatchRequirements(&g, node_ids, reachable, last_use, &.{ .functional_attention, .standalone_linear, .standalone_rms, .standalone_rms });
         },
         else => return error.ExpectedPlannedAttentionOutputResidualRegion,
     }
@@ -17689,6 +17712,46 @@ test "metal partition executor recognizes deberta ffn forward graph region with 
     try std.testing.expectEqual(@as(usize, hidden), pattern.output_size);
     try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.gelu_exact, pattern.activation);
     try std.testing.expect(!pattern.is_head_mlp);
+}
+
+test "Metal QKV adapter requirements share dropout once and preserve all three projections" {
+    const a = std.testing.allocator;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var b = ml.graph.Builder.init(&graph);
+    const x = try b.parameter("hidden", ml.graph.Shape.init(.f32, &.{ 2, 4 }));
+    const mask = try b.parameter("encoder.layer.0.lora_dropout_mask", graph.node(x).output_shape);
+    const masked = try b.mul(x, mask);
+    const scale = try b.scalarConst(.f32, 2);
+    var outputs: [3]NodeId = undefined;
+    inline for (.{ "query", "key", "value" }, &outputs, [_]u32{ 4, 2, 2 }) |name, *out, width| {
+        const prefix = "encoder.layer.0.attention.self." ++ name ++ "_proj";
+        const weight = try b.parameter(prefix ++ ".weight", ml.graph.Shape.init(.f32, &.{ width, 4 }));
+        const down = try b.parameter(prefix ++ ".lora_A.weight", ml.graph.Shape.init(.f32, &.{ 1, 4 }));
+        const up = try b.parameter(prefix ++ ".lora_B.weight", ml.graph.Shape.init(.f32, &.{ width, 1 }));
+        const base = try b.linearNoBias(x, weight, 2, 4, width);
+        const low = try b.linearNoBias(masked, down, 2, 4, 1);
+        out.* = try b.add(base, try b.mul(try b.linearNoBias(low, up, 2, 1, width), scale));
+        try graph.markOutput(out.*);
+    }
+    const live = try interpreter.computeReachable(a, &graph);
+    defer a.free(live);
+    const nodes = try a.alloc(NodeId, live.len);
+    defer a.free(nodes);
+    for (nodes, 0..) |*id, index| id.* = @intCast(index);
+    const skipped = try a.alloc(bool, live.len);
+    defer a.free(skipped);
+    @memset(skipped, false);
+    const qkv = matchLoraLinearQkvPattern(&graph, nodes, outputs[0], live, skipped) orelse return error.MissingLoraQkv;
+    var pending = std.array_list.Managed(region_schedule.DispatchRequirement).init(a);
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 12), (try appendQkvAdapters(&graph, qkv, &pending)).?);
+    for (outputs, pending.items) |out, req| {
+        try std.testing.expectEqual(out, req.adapter.output);
+        try std.testing.expectEqual(masked, req.adapter.input);
+        try std.testing.expect(req.adapter.masked == null);
+        try std.testing.expect(req.adapter.mask == null);
+    }
 }
 
 test "metal partition executor recognizes lora-wrapped deberta ffn forward graph region" {
@@ -17758,6 +17821,21 @@ test "metal partition executor recognizes lora-wrapped deberta ffn forward graph
     try std.testing.expectEqual(@as(usize, hidden), pattern.output_size);
     try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.gelu_exact, pattern.activation);
     try std.testing.expect(!pattern.is_head_mlp);
+    var pending = std.array_list.Managed(region_schedule.DispatchRequirement).init(allocator);
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 12), (try appendAdapterFfn(&g, pattern, &pending)).?);
+    try std.testing.expectEqual(@as(usize, 4), pending.items.len);
+    try std.testing.expectEqual(first_base, pending.items[0].training_ffn.planes[0]);
+    try std.testing.expectEqual(output_base, pending.items[1].training_ffn.planes[0]);
+    const first_adapter = pending.items[2].adapter;
+    try std.testing.expectEqual(first_add, first_adapter.output);
+    try std.testing.expectEqual(first_after_a, first_adapter.after_a);
+    try std.testing.expectEqual(first_scaled, first_adapter.scaled);
+    try std.testing.expectEqual(w1_lora_a_t, first_adapter.transposes[0].?);
+    const second_adapter = pending.items[3].adapter;
+    try std.testing.expectEqual(out, second_adapter.output);
+    try std.testing.expectEqual(w2_lora_b_t, second_adapter.transposes[1].?);
+    try std.testing.expectEqual(@as(f32, 2), second_adapter.coefficient);
 }
 
 test "metal partition executor recognizes gliner head relu mlp forward graph region" {
@@ -18190,6 +18268,43 @@ test "metal partition executor recognizes raw transposed linear dot plus bias gr
     try std.testing.expectEqual(RuntimeRegion{ .none = {} }, plan.regionAt(@intCast(biased), biased, node_ids));
 }
 
+test "Metal deferred transpose writes the unplanned dot into the assigned result" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const x = try builder.parameter("input", ml.graph.Shape.init(.f32, &.{ 2, 3 }));
+    const w = try builder.parameter("weight", ml.graph.Shape.init(.f32, &.{ 2, 3 }));
+    const transpose = try builder.transpose(w, &.{ 1, 0 });
+    const id = try builder.matmul(x, transpose);
+    const dot = graph.node(id);
+    var store = initEmptyMetalWeightStore(allocator);
+    defer deinitEmptyMetalWeightStore(&store, allocator);
+    var compute = try metal_compute_mod.MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const values = try allocator.alloc(?CT, graph.nodeCount());
+    defer allocator.free(values);
+    @memset(values, null);
+    const lhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 }));
+    defer cb.free(lhs);
+    const weight = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 0, -1, 2, 3, 4 }, &.{ 2, 3 }));
+    defer cb.free(weight);
+    values[x] = lhs;
+    values[w] = weight;
+    const dest = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 0, 0, 0, 0 }, &.{ 2, 2 }));
+    defer cb.free(dest);
+    const result = (try executeRuntimeDotGeneral(&graph, &cb, values, dot.getInputs(), dot.op.dot_general, null, dest)) orelse return error.ExpectedAssignedDot;
+    defer if (result != dest) cb.free(result);
+    try std.testing.expectEqual(dest, result);
+    const actual = try cb.toFloat32(result, allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ -2, 20, -2, 47 }, actual);
+}
+
 test "metal partition executor transposed linear dot with multi-use transpose matches host reference" {
     // Regression test for the GLiNER2 training-graph-executor divergence at
     // the relative-position projection: dot_general(x[127,K], transpose(W))
@@ -18346,7 +18461,7 @@ test "metal partition executor defers scalar scale mul only for single add consu
     defer allocator.free(last_use);
 
     try std.testing.expectEqual(@as(usize, 2), reachableUseCount(&g, scaled, reachable, 2));
-    try std.testing.expect(!shouldDeferScaleMulForAdd(&g, scaled, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, scaled, reachable, last_use, null) != .scale);
 }
 
 test "metal partition executor defers two independent scalar scale mul add inputs" {
@@ -18371,8 +18486,8 @@ test "metal partition executor defers two independent scalar scale mul add input
 
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, lhs_scaled, reachable, 2));
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, rhs_scaled, reachable, 2));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, lhs_scaled, reachable, last_use, null));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, rhs_scaled, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, lhs_scaled, reachable, last_use, null) == .scale);
+    try std.testing.expect(deferredProduct(&g, rhs_scaled, reachable, last_use, null) == .scale);
     try std.testing.expect(deferredScaleMul(&g, lhs_scaled, g.node(out).output_shape) != null);
     try std.testing.expect(deferredScaleMul(&g, rhs_scaled, g.node(out).output_shape) != null);
 }
@@ -18398,7 +18513,23 @@ test "metal partition executor defers same shape multiply for multiply-add" {
 
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, multiplied, reachable, 2));
     try std.testing.expect(deferredElementwiseMul(&g, multiplied, g.node(out).output_shape) != null);
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
+    if (ownedFramePolicyAvailable()) {
+        const Stub = struct {
+            fn kind(_: *anyopaque) ops_mod.BackendKind {
+                return .metal;
+            }
+        };
+        var table = native_compute.vtable_impl;
+        table.backendKind = Stub.kind;
+        var marker: u8 = 0;
+        const backend: ComputeBackend = .{ .ptr = &marker, .vtable = &table };
+        const executor = try MetalPartitionExecutor.create(allocator, &g, &backend);
+        const pe = executor.partitionExecutor();
+        defer pe.deinitExecutor();
+        const reason = try MetalPartitionExecutor.ownedFrameDispatchDecline(pe, &g, &backend, &.{ x, y, z, multiplied, out }, reachable, last_use, null);
+        try std.testing.expectEqual(@as(?@import("../execution/owned_coverage.zig").Reason, .deferred_producer), reason);
+    }
 }
 
 test "metal partition executor allows deferred multiply-add inside current frame chunk" {
@@ -18422,7 +18553,7 @@ test "metal partition executor allows deferred multiply-add inside current frame
 
     const node_ids = [_]NodeId{ x, y, z, multiplied, out };
     try std.testing.expect(deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 4, 0, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor does not defer multiply-add when producer input dies before add" {
@@ -18449,7 +18580,7 @@ test "metal partition executor does not defer multiply-add when producer input d
 
     try std.testing.expectEqual(@as(u32, @intCast(intervening_consumer)), last_use[@intCast(x)]);
     try std.testing.expect(!deferredProducerInputsLiveUntilConsumer(&g, multiplied, out, last_use));
-    try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) != .elementwise);
 }
 
 test "metal partition executor defers multiply-add when producer inputs live through add" {
@@ -18476,7 +18607,7 @@ test "metal partition executor defers multiply-add when producer inputs live thr
 
     try std.testing.expectEqual(@as(u32, @intCast(later_consumer)), last_use[@intCast(x)]);
     try std.testing.expect(deferredProducerInputsLiveUntilConsumer(&g, multiplied, out, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor declines deferred multiply-add across frame chunk boundary" {
@@ -18501,7 +18632,7 @@ test "metal partition executor declines deferred multiply-add across frame chunk
     const node_ids = [_]NodeId{ x, y, z, multiplied, out };
     try std.testing.expect(!deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 1, 0, last_use));
     try std.testing.expect(!deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 4, 3, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor accepts singleton operands for scalar binary result" {
@@ -18594,6 +18725,12 @@ test "metal partition executor defers both same shape multiply add inputs" {
     const out = try b.add(lhs, rhs);
     try g.markOutput(out);
 
+    const ProductAdd = ops_mod.kernel_descriptor.F32ProductAdd;
+    const both = ProductAdd.match(&g, g.node(out).getInputs(), shape, .{ true, true }).?;
+    try std.testing.expectEqualDeep(ProductAdd{ .pair = .{ .{ .node = lhs, .lhs_id = x, .rhs_id = y }, .{ .node = rhs, .lhs_id = z, .rhs_id = w } } }, both);
+    const right = ProductAdd.match(&g, g.node(out).getInputs(), shape, .{ false, true }).?;
+    try std.testing.expectEqualDeep(ProductAdd{ .single = .{ .product = .{ .node = rhs, .lhs_id = z, .rhs_id = w }, .addend = lhs } }, right);
+
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
     const last_use = try interpreter.computeLastUse(allocator, &g, reachable);
@@ -18603,8 +18740,75 @@ test "metal partition executor defers both same shape multiply add inputs" {
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, rhs, reachable, 2));
     try std.testing.expect(deferredElementwiseMul(&g, lhs, g.node(out).output_shape) != null);
     try std.testing.expect(deferredElementwiseMul(&g, rhs, g.node(out).output_shape) != null);
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, lhs, reachable, last_use, null));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, rhs, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, lhs, reachable, last_use, null) == .elementwise);
+    try std.testing.expect(deferredProduct(&g, rhs, reachable, last_use, null) == .elementwise);
+    try g.markOutput(lhs);
+    try std.testing.expect(deferredProduct(&g, lhs, reachable, last_use, null) != .elementwise);
+}
+
+test "Metal chunk output bank accepts the live operands of deferred and materialized product adds" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var gpu = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer gpu.deinit(a);
+    const cb = gpu.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const shape = Shape.init(.f32, &.{ 1, 4 });
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var b = ml.graph.Builder.init(&graph);
+    const x = try b.parameter("x", shape);
+    const y = try b.parameter("y", shape);
+    const scale = try b.scalarConst(.f32, 0.5);
+    const xy = try b.mul(x, y);
+    const xy_plus_y = try b.add(xy, y);
+    const pair = try b.add(xy, try b.mul(y, y));
+    const scaled_x = try b.mul(x, scale);
+    const scaled_plus_y = try b.add(scaled_x, y);
+    const scaled_pair = try b.add(scaled_x, try b.mul(y, scale));
+    const values = try a.alloc(?CT, graph.nodeCount());
+    defer a.free(values);
+    @memset(values, null);
+    const lhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 }));
+    defer cb.free(lhs);
+    const rhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 3, 4, 5 }, &.{ 1, 4 }));
+    defer cb.free(rhs);
+    const product = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 6, 12, 20 }, &.{ 1, 4 }));
+    defer cb.free(product);
+    values[y] = rhs;
+    try std.testing.expect(!nodeCanConsumeOutputHint(&graph, &cb, values, pair));
+    const lease = (try OutputBufferPool.Lease.create(a, cb, 4 * @sizeOf(f32))) orelse return error.ExpectedMetalBank;
+    defer lease.release();
+    const dest = try viewCtForShape(&cb, lease, shape);
+    defer cb.free(dest);
+    const alias = try viewCtForShape(&cb, lease, shape);
+    defer cb.free(alias);
+    const cases = [_]struct { node: NodeId, scores: [4]f32, materialized: bool = false }{
+        .{ .node = xy_plus_y, .scores = .{ 4, 9, 16, 25 } },
+        .{ .node = pair, .scores = .{ 6, 15, 28, 45 } },
+        .{ .node = scaled_plus_y, .scores = .{ 2.5, 4, 5.5, 7 } },
+        .{ .node = scaled_pair, .scores = .{ 1.5, 2.5, 3.5, 4.5 } },
+        .{ .node = xy_plus_y, .scores = .{ 4, 9, 16, 25 }, .materialized = true },
+    };
+    for (cases) |case| {
+        values[x] = if (case.materialized) null else lhs;
+        values[xy] = if (case.materialized) product else null;
+        try std.testing.expect(nodeCanConsumeOutputHint(&graph, &cb, values, case.node));
+        const output = (try executeRuntimeAdd(&graph, &cb, values, graph.node(case.node).getInputs(), shape, dest)) orelse return error.ExpectedAssignedAdd;
+        defer if (output != dest) cb.free(output);
+        try std.testing.expectEqual(dest, output);
+        const scores = try cb.toFloat32(output, a);
+        defer a.free(scores);
+        try std.testing.expectEqualSlices(f32, &case.scores, scores);
+        const mirrored = try cb.toFloat32(alias, a);
+        defer a.free(mirrored);
+        try std.testing.expectEqualSlices(f32, &case.scores, mirrored);
+    }
+    try std.testing.expectEqual(dest, (try metal_compute_mod.MetalCompute.multiplyInto(&cb, lhs, rhs, dest, false)).?);
+    const multiplied = try cb.toFloat32(alias, a);
+    defer a.free(multiplied);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 6, 12, 20 }, multiplied);
 }
 
 test "metal partition executor only treats unmaterialized mul inputs as deferred" {
@@ -18638,8 +18842,8 @@ test "metal partition executor only treats unmaterialized mul inputs as deferred
     defer allocator.free(last_use);
 
     // Only the single-use mul is deferred by the heuristic.
-    try std.testing.expect(!shouldDeferScaleMulForAdd(&g, materialized_mul, reachable, last_use, null));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, deferred_mul, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, materialized_mul, reachable, last_use, null) != .scale);
+    try std.testing.expect(deferredProduct(&g, deferred_mul, reachable, last_use, null) == .scale);
 
     // Both muls match the structural pattern, which is what previously made
     // the consume side treat the materialized one as deferred too.
@@ -18657,7 +18861,7 @@ test "metal partition executor only treats unmaterialized mul inputs as deferred
     try std.testing.expect(pendingDeferredScaleMul(&g, values, materialized_mul, out_shape) == null);
     // ...while the skipped (null-valued) mul is still eligible for fusion.
     try std.testing.expect(pendingDeferredScaleMul(&g, values, deferred_mul, out_shape) != null);
-    try std.testing.expect(pendingDeferredElementwiseMul(&g, values, materialized_mul, out_shape) == null);
+    try std.testing.expect(ops_mod.kernel_descriptor.F32ProductAdd.match(&g, g.node(out).getInputs(), out_shape, .{ false, true }) == null);
 }
 
 test "metal partition executor does not defer nested same shape multiply add input" {
@@ -18683,7 +18887,24 @@ test "metal partition executor does not defer nested same shape multiply add inp
 
     try std.testing.expect(deferredElementwiseMul(&g, inner, g.node(out).output_shape) != null);
     try std.testing.expect(deferredElementwiseMul(&g, outer, g.node(out).output_shape) == null);
-    try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, outer, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, outer, reachable, last_use, null) != .elementwise);
+}
+
+test "Metal keeps the transpose when the same dot needs it as its left operand" {
+    const a = std.testing.allocator;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const weight = try builder.parameter("weight", Shape.init(.f32, &.{ 3, 3 }));
+    const transpose = try builder.transpose(weight, &.{ 1, 0 });
+    const dot = try builder.matmul(transpose, transpose);
+    try graph.markOutput(dot);
+    const reachable = try interpreter.computeReachable(a, &graph);
+    defer a.free(reachable);
+    const last_use = try interpreter.computeLastUse(a, &graph, reachable);
+    defer a.free(last_use);
+    try std.testing.expect(!shouldDeferTransposeForLinearDot(&graph, transpose, reachable, last_use));
+    try std.testing.expect(ops_mod.kernel_descriptor.TransposedRightDot.match(&graph, dot) == null);
 }
 
 test "metal partition executor does not defer transpose when it escapes non-linear-dot consumers" {
@@ -19121,9 +19342,16 @@ test "metal partition executor recognizes grouped qkv linear slice graph region"
         },
         else => return error.ExpectedPlannedGroupedQkvRegion,
     }
+    // A three-column split can replace the original linear only when every
+    // slice keeps every row and the full-width value is private.
+    g.nodeMut(k).op.slice.limits[0] -= 1;
+    try std.testing.expect(matchGroupedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    g.nodeMut(k).op.slice.limits[0] += 1;
+    try g.markOutput(qkv);
+    try std.testing.expect(matchGroupedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
 }
 
-test "metal partition executor recognizes gliner packed biased qkv slice graph region" {
+test "metal partition executor recognizes a structural packed biased qkv slice graph region" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -19133,15 +19361,14 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     const hidden: usize = 8;
     const dim: usize = 8;
     const x = try b.parameter("x", ml.graph.Shape.init(.f32, &.{ rows, hidden }));
-    const w = try b.parameter("count_embed.transformer.transformer.layers.0.self_attn.in_proj_weight", ml.graph.Shape.init(.f32, &.{ dim * 3, hidden }));
-    const bias = try b.parameter("count_embed.transformer.transformer.layers.0.self_attn.in_proj_bias", ml.graph.Shape.init(.f32, &.{dim * 3}));
-    const qkv = try b.linear(x, w, bias, @intCast(rows), @intCast(hidden), @intCast(dim * 3));
-    const q = try b.sliceLastDim(qkv, 0, @intCast(dim));
-    const k = try b.sliceLastDim(qkv, @intCast(dim), @intCast(dim * 2));
-    const v = try b.sliceLastDim(qkv, @intCast(dim * 2), @intCast(dim * 3));
-    const kv = try b.add(k, v);
-    const out = try b.add(q, kv);
-    try g.markOutput(out);
+    const w = try b.parameter("blocks.0.attention.proj.weight", ml.graph.Shape.init(.f32, &.{ dim * 4, hidden }));
+    const bias = try b.parameter("blocks.0.attention.proj.bias", ml.graph.Shape.init(.f32, &.{dim * 4}));
+    const qkv = try b.linear(x, w, bias, @intCast(rows), @intCast(hidden), @intCast(dim * 4));
+    const v = try b.sliceLastDim(qkv, @intCast(dim * 3), @intCast(dim * 4));
+    const k = try b.sliceLastDim(qkv, @intCast(dim * 2), @intCast(dim * 3));
+    const q = try b.sliceLastDim(qkv, 0, @intCast(dim * 2));
+    try g.markOutput(q);
+    try g.markOutput(try b.add(k, v));
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
@@ -19157,7 +19384,7 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     defer allocator.free(values);
     @memset(values, null);
 
-    const pattern = matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) orelse return error.ExpectedPackedQkvRegion;
+    const pattern = matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) orelse return error.ExpectedPackedQkvRegion;
     try std.testing.expectEqual(qkv, pattern.linear_id);
     try std.testing.expectEqual(q, pattern.q_slice_id);
     try std.testing.expectEqual(k, pattern.k_slice_id);
@@ -19167,7 +19394,7 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     try std.testing.expectEqual(bias, pattern.bias_id);
     try std.testing.expectEqual(@as(usize, rows), pattern.rows);
     try std.testing.expectEqual(@as(usize, hidden), pattern.in_dim);
-    try std.testing.expectEqual(@as(usize, dim), pattern.q_out_dim);
+    try std.testing.expectEqual(@as(usize, dim * 2), pattern.q_out_dim);
     try std.testing.expectEqual(@as(usize, dim), pattern.kv_out_dim);
 
     var plan = try buildRuntimeRegionPlan(allocator, &g, node_ids, @intCast(g.nodeCount()), reachable, last_use);
@@ -19181,9 +19408,76 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
         },
         else => return error.ExpectedPlannedPackedQkvRegion,
     }
+    // A three-column split can replace the original linear only when every
+    // slice keeps every row and the full-width value is private.
+    g.nodeMut(k).op.slice.limits[0] -= 1;
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
+    g.nodeMut(k).op.slice.limits[0] += 1;
+    try g.markOutput(qkv);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
 }
 
-test "metal partition executor ignores non gliner packed biased qkv slice graph region" {
+test "Metal packed biased projection installs and executes distinct unequal column groups" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    var cb = context.computeBackend();
+    const width = 32;
+    const q = 32;
+    const kv = 16;
+    const total = q + 2 * kv;
+    var weight: [total][width]f32 = @splat(@splat(0));
+    var biases: [total]f32 = undefined;
+    for (&weight, &biases, 0..) |*row, *bias, index| {
+        row[index % width] = 2;
+        bias.* = @floatFromInt(index);
+    }
+    var input: [width]f32 = undefined;
+    for (&input, 0..) |*element, index| element.* = @floatFromInt(index);
+    var values = [_]?CT{ null, null, null };
+    defer for (values) |value| {
+        if (value) |handle| cb.free(handle);
+    };
+    values[0] = try cb.fromFloat32Shape(&input, &.{ 1, width });
+    values[1] = try cb.fromFloat32Shape(@as(*const [total * width]f32, @ptrCast(&weight)), &.{ total, width });
+    values[2] = try cb.fromFloat32Shape(&biases, &.{total});
+    const slots = (try preparePackedLinearQkvSliceRegion(a, &.{ .backend = &cb, .nonce = metal_compute_mod.nextPreparationNonce() }, &values, .{
+        .linear_id = 3,
+        .q_slice_id = 4,
+        .k_slice_id = 5,
+        .v_slice_id = 6,
+        .input_id = 0,
+        .weight_id = 1,
+        .bias_id = 2,
+        .rows = 1,
+        .in_dim = width,
+        .q_out_dim = q,
+        .kv_out_dim = kv,
+    }, null)) orelse return error.MissingPackedProjectionSlots;
+    const outputs = (try cb.decoderRuntimeApplyLinearQkv(&.{
+        .input = values[0].?,
+        .q_slot = slots.q_slot,
+        .k_slot = slots.k_slot,
+        .v_slot = slots.v_slot,
+        .in_dim = width,
+        .q_out_dim = q,
+        .kv_out_dim = kv,
+    })) orelse return error.MissingPackedProjectionDispatch;
+    const parts = [_]CT{ outputs.first, outputs.second, outputs.third };
+    defer for (parts) |part| cb.free(part);
+    var start: usize = 0;
+    for (parts, [_]usize{ q, kv, kv }) |part, columns| {
+        const actual = try cb.toFloat32(part, a);
+        defer a.free(actual);
+        try std.testing.expectEqual(columns, actual.len);
+        for (actual, start..) |value, index| try std.testing.expectEqual(biases[index] + 2 * input[index % width], value);
+        start += columns;
+    }
+}
+
+test "metal partition executor preserves an escaped packed biased qkv linear" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -19207,6 +19501,8 @@ test "metal partition executor ignores non gliner packed biased qkv slice graph 
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
+    const last_use = try interpreter.computeLastUse(allocator, &g, reachable);
+    defer allocator.free(last_use);
     const node_ids = try allocator.alloc(NodeId, @intCast(g.nodeCount()));
     defer allocator.free(node_ids);
     for (node_ids, 0..) |*node_id, idx| node_id.* = @intCast(idx);
@@ -19217,7 +19513,7 @@ test "metal partition executor ignores non gliner packed biased qkv slice graph 
     defer allocator.free(values);
     @memset(values, null);
 
-    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
 }
 
 test "metal partition executor recognizes rms norm grouped qkv graph region" {
@@ -19281,6 +19577,13 @@ test "metal partition executor recognizes rms norm grouped qkv graph region" {
             try std.testing.expectEqual(normed, planned.norm_id);
             try std.testing.expectEqual(qkv, planned.qkv.linear_id);
             try std.testing.expectEqual(k, planned.qkv.k_slice_id);
+            const proof = frameGroupedQkv(&g, .{ .rms_norm_grouped_linear_qkv_slice = planned }) orelse return error.MissingNormalizedProjectionRoute;
+            try std.testing.expectEqual(normed, proof.input);
+            try std.testing.expectEqual(norm_w, proof.normalization.?.weight);
+            try std.testing.expectEqualSlices(NodeId, &.{ q, k, v }, &proof.outputs);
+            var singleton = planned;
+            singleton.qkv.rows = 1;
+            try std.testing.expect(frameGroupedQkv(&g, .{ .rms_norm_grouped_linear_qkv_slice = singleton }) == null);
         },
         else => return error.ExpectedPlannedRmsGroupedQkvRegion,
     }
@@ -19355,6 +19658,7 @@ test "metal partition executor recognizes rms norm gated ffn graph region" {
             try std.testing.expectEqual(normed, planned.norm_id);
             try std.testing.expectEqual(pair, planned.ffn.pair_id);
             try std.testing.expectEqual(out, planned.ffn.add_id);
+            try expectDecoderDispatchRequirements(&g, node_ids, reachable, last_use, &.{ .standalone_rms, .dense_pair, .standalone_linear });
         },
         else => return error.ExpectedPlannedRmsNormGatedFfnRegion,
     }
@@ -19484,8 +19788,15 @@ test "metal partition executor owned runtime region plan reuses cached plan" {
     defer g.deinit();
     var b = ml.graph.Builder.init(&g);
 
-    const input = try b.parameter("input", ml.graph.Shape.init(.f32, &.{ 1, 4 }));
-    try g.markOutput(input);
+    const shape = ml.graph.Shape.init(.f32, &.{ 1, 4 });
+    const x = try b.parameter("x", shape);
+    const y = try b.parameter("y", shape);
+    const z = try b.parameter("z", shape);
+    const product = try b.mul(x, y);
+    const first = try b.add(product, z);
+    const second = try b.add(z, product);
+    try g.markOutput(first);
+    try g.markOutput(second);
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
@@ -19512,6 +19823,23 @@ test "metal partition executor owned runtime region plan reuses cached plan" {
 
     _ = try exec.runtimeRegionPlan(allocator, &g, node_ids, @intCast(g.nodeCount()), reachable, last_use, &stats, &transient);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_compiles);
+    try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_reuses);
+
+    try std.testing.expectEqual(DeferredProduct.none, exec.runtime_region_plan.?.deferred_products[product]);
+
+    // The same partition now publishes just the first branch. Its product
+    // can be fused only while the single remaining consumer is scheduled.
+    const bounded = try interpreter.computeReachableFromNodes(allocator, &g, &.{first});
+    defer allocator.free(bounded);
+    const scheduled = try interpreter.computeLastUse(allocator, &g, bounded);
+    defer allocator.free(scheduled);
+    const single = try exec.runtimeRegionPlan(allocator, &g, node_ids, g.nodeCount(), bounded, scheduled, &stats, &transient);
+    try std.testing.expectEqual(DeferredProduct.elementwise, single.deferred_products[product]);
+    try std.testing.expectEqual(@as(u64, 2), stats.runtime_region_plan_compiles);
+    scheduled[product] = std.math.maxInt(u32);
+    const reordered = try exec.runtimeRegionPlan(allocator, &g, node_ids, g.nodeCount(), bounded, scheduled, &stats, &transient);
+    try std.testing.expectEqual(DeferredProduct.none, reordered.deferred_products[product]);
+    try std.testing.expectEqual(@as(u64, 3), stats.runtime_region_plan_compiles);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_reuses);
 }
 
@@ -19594,6 +19922,15 @@ test "metal partition executor runtime frame eligibility recognizes layer triple
 
     var stats: PartitionExecutor.ExecutionStats = .{};
     recordRuntimeFrameEligibilityStats(&stats, eligibility);
+    try std.testing.expect(stats.metal_region_policy_observed);
+    var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
+    diagnostics.configure(true);
+    diagnostics.publish(.{ .execution = stats });
+    const retained_policy = diagnostics.snapshot().?.report.?.metal_region_policy orelse return error.MissingActualRegionPolicy;
+    diagnostics.configure(false);
+    try std.testing.expectEqual(.corresponding_program_instrumented_metal_region_planner, retained_policy.scope);
+    try std.testing.expectEqual(@as(u64, 1), retained_policy.missing_model_metadata);
+    try std.testing.expectEqual(@as(u64, 0), retained_policy.missing_qkv);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_frame_candidates);
     try std.testing.expectEqual(@as(u64, 0), stats.runtime_frame_eligible);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_frame_ineligible_missing_model_metadata);
@@ -20004,6 +20341,25 @@ test "metal partition executor runtime add keeps resident input device backed" {
     const raw = try cb.toFloat32(out, allocator);
     defer allocator.free(raw);
     try std.testing.expectEqualSlices(f32, &.{ 11.0, 22.0, 33.0, 44.0 }, raw);
+
+    const product: DeferredElementwiseMul = .{ .node = null_node, .lhs_id = x, .rhs_id = y };
+    const fused = (try executeDeferredElementwiseMultiplyAdd2(&cb, values, product, product, dim, null)) orelse return error.UnsupportedPrimitiveOp;
+    defer cb.free(fused);
+    try std.testing.expect(isMetalDeviceResident(&cb, fused));
+    const products = try cb.toFloat32(fused, allocator);
+    defer allocator.free(products);
+    try std.testing.expectEqualSlices(f32, &.{ 20.0, 80.0, 180.0, 320.0 }, products);
+
+    const host_output = try cb.fromFloat32(&.{ 1.0, 2.0, 3.0, 4.0 });
+    var failure = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    metal_compute.allocator = failure.allocator();
+    defer metal_compute.allocator = allocator;
+    const promoted = promoteMetalOutputIfNeeded(&cb, host_output, null) catch |err| {
+        try std.testing.expect(err == error.OutOfMemory);
+        return;
+    };
+    if (promoted) |ct| cb.free(ct);
+    return error.MissingPromotionAllocationFailure;
 }
 
 test "metal partition executor runtime rms norm supports row-wise resident shapes" {
@@ -21435,6 +21791,20 @@ test "metal partition executor resident zero tensor materializes without fallbac
 }
 
 test "metal partition executor resident gqa attention uses command path" {
+    try qualifyResidentAttention(.gqa);
+}
+
+test "Metal partition executes functional GQA suffix into the planned output" {
+    try qualifyResidentAttention(.suffix);
+}
+
+test "Metal partition executes fixed all-valid cross attention into the planned output" {
+    try qualifyResidentAttention(.cross);
+}
+
+fn qualifyResidentAttention(comptime mode: enum { gqa, suffix, cross }) !void {
+    const suffix = mode == .suffix;
+    const cross = mode == .cross;
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -21444,20 +21814,32 @@ test "metal partition executor resident gqa attention uses command path" {
     var b = ml.graph.Builder.init(&g);
 
     const batch: usize = 1;
-    const seq_len: usize = 1;
-    const num_heads: usize = 1;
-    const head_dim: usize = 4;
+    const seq_len: usize = if (suffix) 2 else 1;
+    const key_rows: usize = if (suffix or cross) 4 else seq_len;
+    const num_heads: usize = if (suffix) 2 else 1;
+    const num_kv_heads: usize = 1;
+    const head_dim: usize = if (suffix) 2 else 4;
     const dim: usize = num_heads * head_dim;
+    const kv_dim: usize = num_kv_heads * head_dim;
     const q = try b.parameter("q", ml.graph.Shape.init(.f32, &.{ seq_len, dim }));
-    const k = try b.parameter("k", ml.graph.Shape.init(.f32, &.{ seq_len, dim }));
-    const v = try b.parameter("v", ml.graph.Shape.init(.f32, &.{ seq_len, dim }));
+    const k = try b.parameter("k", ml.graph.Shape.init(.f32, &.{ key_rows, kv_dim }));
+    const v = try b.parameter("v", ml.graph.Shape.init(.f32, &.{ key_rows, kv_dim }));
     const attn = try g.addNode(.{
-        .op = .{ .fused_gqa_causal_attention = .{
+        .op = if (cross) .{ .fused_cross_attention = .{
+            .batch = batch,
+            .dec_seq = seq_len,
+            .enc_seq = key_rows,
+            .num_heads = num_heads,
+            .head_dim = head_dim,
+            .all_keys_visible = true,
+        } } else .{ .fused_gqa_causal_attention = .{
             .batch = @intCast(batch),
             .seq_len = @intCast(seq_len),
-            .kv_seq_len = @intCast(seq_len),
+            .kv_seq_len = @intCast(key_rows),
+            .functional_kv = suffix,
+            .sliding_window = if (suffix) 2 else null,
             .num_heads = @intCast(num_heads),
-            .num_kv_heads = @intCast(num_heads),
+            .num_kv_heads = @intCast(num_kv_heads),
             .head_dim = @intCast(head_dim),
         } },
         .output_shape = ml.graph.Shape.init(.f32, &.{ seq_len, dim }),
@@ -21489,11 +21871,18 @@ test "metal partition executor resident gqa attention uses command path" {
     defer allocator.free(value_device);
     @memset(value_device, 0);
 
-    const q_ct = try cb.fromFloat32Shape(&.{ 1.0, 0.0, 0.0, 0.0 }, &.{ seq_len, dim });
+    const q_values: [seq_len * dim]f32 = @splat(0);
+    const k_values: [key_rows * kv_dim]f32 = @splat(0);
+    const q_ct = try cb.fromFloat32Shape(&q_values, &.{ seq_len, dim });
     defer cb.free(q_ct);
-    const k_ct = try cb.fromFloat32Shape(&.{ 1.0, 0.0, 0.0, 0.0 }, &.{ seq_len, dim });
+    const k_ct = try cb.fromFloat32Shape(&k_values, &.{ key_rows, kv_dim });
     defer cb.free(k_ct);
-    const v_ct = try cb.fromFloat32Shape(&.{ 5.0, 6.0, 7.0, 8.0 }, &.{ seq_len, dim });
+    const key_values: []const f32 = switch (mode) {
+        .gqa => &.{ 5, 6, 7, 8 },
+        .suffix => &.{ 1, 2, 3, 4, 5, 6, 7, 8 },
+        .cross => &.{ 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6, 4, 5, 6, 7 },
+    };
+    const v_ct = try cb.fromFloat32Shape(key_values, &.{ key_rows, kv_dim });
     defer cb.free(v_ct);
     const q_dev = (try makeMetalDeviceResident(&cb, q_ct)) orelse return error.SkipZigTest;
     defer cb.free(q_dev);
@@ -21504,6 +21893,27 @@ test "metal partition executor resident gqa attention uses command path" {
     values[@intCast(q)] = q_dev;
     values[@intCast(k)] = k_dev;
     values[@intCast(v)] = v_dev;
+
+    if (suffix) {
+        // An ordinary execution of the same functional node ignores the
+        // caller's unrelated stateful decoder geometry and layer cursor.
+        var state: interpreter.ExecState = .{
+            .attention_layer = 7,
+            .options = .{ .attention = .{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 } },
+        };
+        const node = g.node(attn);
+        const destination = (try cb.allocUninitF32Shape(&.{ seq_len, dim })) orelse return error.TestUnexpectedResult;
+        defer cb.free(destination);
+        const fallback = (try executeRuntimeGqaCausalAttention(&cb, values, node.getInputs(), node.op.fused_gqa_causal_attention, node.num_inputs, &state, destination)) orelse return error.TestUnexpectedResult;
+        defer if (fallback != destination) cb.free(fallback);
+        try std.testing.expectEqual(destination, fallback);
+        const result = try cb.toFloat32(fallback, allocator);
+        defer allocator.free(result);
+        for ([_]f32{ 4, 5, 4, 5, 6, 7, 6, 7 }, result) |expected, actual| {
+            try std.testing.expectApproxEqAbs(expected, actual, 1e-5);
+        }
+        try std.testing.expectEqual(@as(usize, 7), state.attention_layer);
+    }
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
@@ -21540,7 +21950,13 @@ test "metal partition executor resident gqa attention uses command path" {
 
     const raw = try cb.toFloat32(values[out_index].?, allocator);
     defer allocator.free(raw);
-    try std.testing.expectEqualSlices(f32, &.{ 5.0, 6.0, 7.0, 8.0 }, raw);
+    if (suffix or cross) try std.testing.expectEqual(@as(u64, 1), exec_stats.assigned_kernel_dispatches);
+    const expected: []const f32 = switch (mode) {
+        .gqa => &.{ 5, 6, 7, 8 },
+        .suffix => &.{ 4, 5, 4, 5, 6, 7, 6, 7 },
+        .cross => &.{ 2.5, 3.5, 4.5, 5.5 },
+    };
+    try std.testing.expectEqualSlices(f32, expected, raw);
 }
 
 fn putTestQuantizedWeight(
@@ -22294,10 +22710,666 @@ test "metal partition lifetime sweep preserves inputs to later native partitions
     values[input] = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer if (values[input]) |value| cb.free(value);
     var devices: [3]DeviceId = @splat(0);
-    const first = try sweepExpiredValuesThroughNode(a, &g, &cb, &values, &devices, &.{ input, early }, 1, early, 0, last_use, null, .empty, .empty, .{});
+    const first_refs = try PartitionReferences.init(a, &g, &.{ input, early }, &.{});
+    defer a.free(first_refs.last);
+    const first = sweepExpiredValuesThroughNode(first_refs, &cb, &values, &devices, 1, early, 0, last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 0), first);
     try std.testing.expect(values[input] != null);
-    const final = try sweepExpiredValuesThroughNode(a, &g, &cb, &values, &devices, &.{late}, 0, late, 0, last_use, null, .empty, .empty, .{});
+    const final_refs = try PartitionReferences.init(a, &g, &.{late}, &.{});
+    defer a.free(final_refs.last);
+    const final = sweepExpiredValuesThroughNode(final_refs, &cb, &values, &devices, 0, late, 0, last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 1), final);
     try std.testing.expect(values[input] == null);
+
+    // The early slot has no local consumers, but a tuned attention region
+    // retains its handle across the first boundary. Both slots alias it.
+    const handle = try cb.fromFloat32Shape(&.{ 5, 6, 7, 8 }, &.{4});
+    values[input] = handle;
+    values[early] = handle;
+    defer if (values[early]) |value| cb.free(value);
+    var first_attention: [3]NodeId = @splat(null_node);
+    first_attention[early] = late;
+    const tuned = RuntimeRegionPlan{ .attention_input_max_first_node = &first_attention };
+    const expired: [3]u32 = @splat(early);
+    g.outputs.clearRetainingCapacity();
+    try g.markOutput(late);
+    const refs = try PartitionReferences.init(a, &g, &.{early}, &.{});
+    defer a.free(refs.last);
+    try std.testing.expect(refs.usedFrom(input, 0));
+    try std.testing.expect(!refs.usedFrom(input, 1));
+    try std.testing.expect(refs.usedFrom(late, 1));
+    try std.testing.expectEqual(@as(usize, 0), sweepExpiredValuesThroughNode(refs, &cb, &values, &devices, 0, early, 0, &expired, tuned, .empty, .empty, .{}));
+    try std.testing.expect(values[input] == null);
+    const retained = try cb.toFloat32(values[early].?, a);
+    defer a.free(retained);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, retained);
+    try std.testing.expectEqual(@as(usize, 1), sweepExpiredValuesThroughNode(refs, &cb, &values, &devices, 1, late, 0, &expired, tuned, .empty, .empty, .{}));
+    try std.testing.expect(values[early] == null);
+}
+
+test "Metal frame boundary promotes a partition export and preserves a foreign output" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var metal_store = initEmptyMetalWeightStore(a);
+    defer deinitEmptyMetalWeightStore(&metal_store, a);
+    var metal = try metal_compute_mod.MetalCompute.init(a, &metal_store, null);
+    defer metal.deinit();
+    const cb = metal.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const native = @import("../ops/native_compute.zig");
+    var native_store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_store.deinitOwned();
+    var compute = native.NativeCompute.init(a, &native_store, null);
+    defer compute.deinit();
+    const host = compute.computeBackend();
+    var g = Graph.init(a);
+    defer g.deinit();
+    var builder = ml.graph.Builder.init(&g);
+    const shape = ml.graph.Shape.init(.f32, &.{2});
+    const input = try builder.parameter("input", shape);
+    const exported = try builder.neg(input);
+    try g.markOutput(input);
+    const refs = try PartitionReferences.init(a, &g, &.{exported}, &.{.{
+        .source_node = exported,
+        .source_slot = 1,
+        .allocation = 1,
+        .source_partition = 0,
+        .target_partition = 1,
+        .source_backend = .metal,
+        .target_backend = .native,
+        .source_storage = .metal_buffer,
+        .target_storage = .host_f32,
+        .byte_size = 8,
+    }});
+    defer a.free(refs.last);
+    const foreign = try host.fromFloat32Shape(&.{ 2, 3 }, &.{2});
+    defer host.free(foreign);
+    const backing = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 91, 92, -2, -3 }, &.{ 2, 2 }));
+    defer cb.free(backing);
+    const source = try cb.sliceRows2D(a, backing, 1, 1, 2);
+    defer cb.free(source);
+    var values: [2]?CT = .{ foreign, source };
+    // Independent buffers survive frame retirement without a copy.
+    try std.testing.expectEqual(@as(usize, 0), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
+    try std.testing.expectEqual(source, values[exported].?);
+    // The same data in a recyclable pool has a different custody contract.
+    var resident = (try metal_compute_mod.MetalCompute.retainDenseDeviceTensor(source)) orelse return error.ExpectedDeviceTensor;
+    defer resident.deinit();
+    var external = try metal_tensor_mod.MetalTensor.deviceBorrowedChecked(metal.provider_impl.raw_decode_runtime.?, resident.deviceHandle().?, resident.deviceByteOffset(), resident.deviceByteLen(), &.{2});
+    defer external.deinit();
+    const view = try metal.ctFromRetainedDeviceTensor(&external);
+    values[exported] = view;
+    defer cb.free(values[exported].?);
+    try std.testing.expectEqual(@as(usize, 1), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
+    try std.testing.expectEqual(foreign, values[input].?);
+    try std.testing.expect(values[exported].? != view);
+    const result = try cb.toFloat32(values[exported].?, a);
+    defer a.free(result);
+    try std.testing.expectEqualSlices(f32, &.{ -2, -3 }, result);
+}
+
+fn expectCachedPreparedParameters(comptime rebind_slot: bool) !void {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dim = 64;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const input_node = try builder.parameter("input", ml.graph.Shape.init(.f32, &.{ 1, dim }));
+    const weight_node = try builder.parameter("encoder.layer.0.attention.self.query_proj.weight", ml.graph.Shape.init(.f32, &.{ dim, dim }));
+    const transpose = try builder.transpose(weight_node, &.{ 1, 0 });
+    const output_node = try graph.addNode(.{
+        .op = .{ .dot_general = .{
+            .lhs_contracting = .{ 1, 0, 0, 0, 0, 0, 0, 0 },
+            .rhs_contracting = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .lhs_batch = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .rhs_batch = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
+            .num_contracting = 1,
+            .num_batch = 0,
+        } },
+        .output_shape = ml.graph.Shape.init(.f32, &.{ 1, dim }),
+        .inputs = .{ input_node, transpose, null_node, null_node },
+        .num_inputs = 2,
+    });
+    try graph.markOutput(output_node);
+    const seeds = try partition_mod.allocTensorDescriptorSeeds(a, &graph);
+    defer a.free(seeds);
+    try partition_mod.seedAllParameterResidency(seeds, &graph, .metal, 0);
+    var store = initEmptyMetalWeightStore(a);
+    defer deinitEmptyMetalWeightStore(&store, a);
+    var compute = try metal_compute_mod.MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    var backend = compute.computeBackend();
+    if (!backend.decoderRuntimeReady()) return error.ExpectedMetalDecoderRuntime;
+    var runtime = try @import("../execution/graph_runtime.zig").Runtime.initWithOptions(a, &graph, &backend, .partitioned, .{ .tensor_descs = seeds });
+    defer runtime.deinit();
+    var input_data: [dim]f32 = @splat(0.125);
+    var first_data: [dim * dim]f32 = @splat(0.125);
+    var second_data: [dim * dim]f32 = @splat(0.25);
+    const input = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(&input_data, &.{ 1, dim }));
+    defer backend.free(input);
+    const first_weight = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(&first_data, &.{ dim, dim }));
+    defer backend.free(first_weight);
+    const second_weight = try backend.ensureDeviceResidentOwned(try backend.fromFloat32Shape(&second_data, &.{ dim, dim }));
+    defer backend.free(second_weight);
+    try std.testing.expect(first_weight != second_weight);
+    var native_store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitEmptyNativeWeightStore(&native_store, a);
+    var native = native_compute.NativeCompute.init(a, &native_store, null);
+    defer native.deinit();
+    const reference = native.computeBackend();
+    const reference_input = try reference.fromFloat32Shape(&input_data, &.{ 1, dim });
+    defer reference.free(reference_input);
+    const reference_weight = try reference.fromFloat32Shape(&second_data, &.{ dim, dim });
+    defer reference.free(reference_weight);
+    const reference_product = try reference.linearNoBias(reference_input, reference_weight, 1, dim, dim);
+    defer reference.free(reference_product);
+    const expected = try reference.toFloat32(reference_product, a);
+    defer a.free(expected);
+    for (if (rebind_slot) [_]CT{ second_weight, second_weight, second_weight } else [_]CT{ first_weight, second_weight, second_weight }, 0..) |weight, step| {
+        var result = try runtime.execute(a, &graph, .{
+            .runtime_inputs = &.{ .{ .node_id = input_node, .value = input }, .{ .node_id = weight_node, .value = weight } },
+            .collect_partition_stats = true,
+            .planned_device_execution = true,
+        });
+        defer result.deinit(&runtime);
+        if (result.stats.runtime_region_plan_dispatches == 0) return error.ExpectedActualPreparedMetalRegion;
+        try std.testing.expectEqual(@as(usize, 1), result.outputs.len);
+        if (result.backendFor(&runtime, 0).kind() != .metal) return error.ExpectedActualMetalOutput;
+        const actual = try result.backendFor(&runtime, 0).toFloat32(result.outputs[0], a);
+        defer a.free(actual);
+        if (step == 0) {
+            for (actual) |value| try std.testing.expectApproxEqAbs(@as(f32, if (rebind_slot) 2 else 1), value, 0.00001);
+            if (result.stats.runtime_prepare_slot_calls == 0) return error.ExpectedColdMetalSlotPreparation;
+            if (rebind_slot) {
+                const slot = (try backend.decoderRuntimeEnsureLinearSlot(&.{ .weight = second_weight, .bias = null, .in_dim = dim, .out_dim = dim })) orelse return error.ExpectedCachedMetalSlot;
+                var zero_data: [dim]f32 = @splat(0);
+                const zero_bias = try backend.fromFloat32Shape(&zero_data, &.{dim});
+                defer backend.free(zero_bias);
+                metal_runtime_mod.clearRawLinearSlot(compute.provider_impl, slot);
+                if (!try backend.decoderRuntimePrepareLinear(&.{ .slot = slot, .weight = first_weight, .bias = zero_bias, .in_dim = dim, .out_dim = dim })) return error.ExpectedReboundMetalSlot;
+                // Prove the real slot now contains A, while the graph's public
+                // parameter remains B. Shape checks alone cannot distinguish it.
+                const rebound = (try backend.decoderRuntimeApplyLinear(&.{ .slot = slot, .input = input, .in_dim = dim, .out_dim = dim })) orelse return error.ExpectedReboundMetalProjection;
+                defer backend.free(rebound);
+                const rebound_values = try backend.toFloat32(rebound, a);
+                defer a.free(rebound_values);
+                // This private raw preparation may select its reduced-weight
+                // schedule (observed A=0.99993896). This is a binding oracle,
+                // not precision parity: discriminate A from the independently
+                // computed B. The final Runtime=2 precision gate is unchanged.
+                for (rebound_values, expected) |value, second| {
+                    try std.testing.expect(std.math.isFinite(value));
+                    const first = second * 0.5; // first_data is exactly B/2
+                    try std.testing.expect(@abs(value - first) < @abs(value - second));
+                }
+            }
+        } else {
+            // Both shape and graph remain identical. Only a legitimate public
+            // runtime parameter value changes; cached slot IDs cannot replace it.
+            for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.00001);
+            if (step == 2 and result.stats.runtime_prepare_slot_cache_hits == 0) return error.ExpectedUnchangedPreparedMetalSlotReuse;
+        }
+    }
+}
+
+test "Metal public cached graph runtime refreshes same-shaped weight bindings and reuses unchanged preparation" {
+    try expectCachedPreparedParameters(false);
+}
+
+test "Metal public cached graph runtime rejects rebound same-shaped prepared slots" {
+    try expectCachedPreparedParameters(true);
+}
+
+/// Validate installed routes against the ordinary frame requirements emitted
+/// by this executor. This runs under the caller's verified metadata lease.
+fn preparedFrameLinearDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph, id: NodeId) ?@import("../execution/owned_coverage.zig").Reason {
+    const selected = if (pool.selection) |*value| value else return .no_selected_routes;
+    const slot = pool.plan.slotForNode(id) orelse return .operation;
+    if (pool.regionForNode(id) != null or slot.kind != .allocation) return .backend_region;
+    if (id >= pool.kernels.len or id >= selected.routes.len) return .operation;
+    const kernel = pool.kernels[id] orelse return .operation;
+    if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .operation;
+    const immutable = pool.immutable_bindings orelse return .input_representation;
+    const binding = immutable.find(graph.node(id).inputs[1]) orelse return .input_representation;
+    const owner = selected.routes[id] orelse return .operation;
+    if (!metal_compute_mod.MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .backend_region;
+    return null;
+}
+
+fn preparedFrameRmsDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph, norm: region_schedule.DispatchRequirement.Rms) ?@import("../execution/owned_coverage.zig").Reason {
+    const selected = if (pool.selection) |*value| value else return .no_selected_routes;
+    if (norm.node >= pool.kernels.len or norm.node >= selected.routes.len or pool.regionForNode(norm.node) != null) return .backend_region;
+    const slot = pool.plan.slotForNode(norm.node) orelse return .operation;
+    const kernel = pool.kernels[norm.node] orelse return .operation;
+    const rms = kernel.descriptor;
+    if (slot.kind != .allocation or rms.operation != .norm or rms.operation.norm.kind != .rms or
+        rms.operation.norm.dim != norm.dim or rms.operation.norm.eps != norm.eps or rms.input_count != 2 or
+        rms.output_shape.dtype != .f32 or rms.output_shape.rank() != 2 or rms.output_shape.dim(0) != norm.rows or
+        rms.output_shape.dim(1) != norm.dim or !std.mem.eql(NodeId, graph.node(norm.node).getInputs(), &.{ norm.input, norm.weight })) return .backend_region;
+    const immutable = pool.immutable_bindings orelse return .input_representation;
+    _ = immutable.find(norm.weight) orelse return .input_representation;
+    const owner = selected.routes[norm.node] orelse return .operation;
+    const services = (target.vtable.kernels orelse return .operation).ownedPayloadServices orelse return .operation;
+    if (!services.route(target.ptr, &owner)) return .backend_region;
+    return null;
+}
+
+pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph) ?@import("../execution/owned_coverage.zig").Reason {
+    if (comptime !build_options.enable_metal) return .execution_path;
+    if (!ownedFramePolicyAvailable()) return .execution_path;
+    if (pool.selection == null) return .no_selected_routes;
+    for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
+        .adapter_gradient => |recipe| {
+            const region = pool.regionForNode(recipe.entry) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsAdapterGradient(target, region.owner, recipe)) return .backend_region;
+        },
+        .training_ffn => |recipe| {
+            const region = pool.regionForNode(recipe.entry) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsTrainingFfn(target, region.owner, recipe)) return .backend_region;
+        },
+        .shared_region => |edge| {
+            const installed = pool.regionForNode(edge.producer) orelse return .deferred_producer;
+            if (pool.regionForNode(edge.consumer) != installed) return .deferred_producer;
+        },
+        .functional_attention => |id| {
+            const selection = &pool.selection.?;
+            if (id >= pool.kernels.len or id >= selection.routes.len or pool.regionForNode(id) != null) return .backend_region;
+            const kernel = pool.kernels[id] orelse return .operation;
+            const owner = selection.routes[id] orelse return .operation;
+            const slot = pool.plan.slotForNode(id) orelse return .operation;
+            if (slot.kind != .allocation or kernel.descriptor.operation != .dense_attention_rows or
+                kernel.descriptor.operation.dense_attention_rows.kind != .causal or
+                kernel.workspace_bytes != owner.requirements.workspace.byte_size) return .backend_region;
+            const services = (target.vtable.kernels orelse return .operation).ownedPayloadServices orelse return .operation;
+            if (!services.route(target.ptr, &owner)) return .backend_region;
+        },
+        .standalone_rms => |norm| if (preparedFrameRmsDecline(pool, target, graph, norm)) |reason| return reason,
+        .dense_pair => |pair| {
+            const owner = pool.regionForNode(pair.outputs[0]) orelse return .backend_region;
+            const immutable = pool.immutable_bindings orelse return .input_representation;
+            if (pool.regionForNode(pair.outputs[1]) != owner or !metal_compute_mod.MetalCompute.attestsFramePair(target, graph, owner.owner, pair, immutable)) return .backend_region;
+        },
+        .ple_residual => |ple| {
+            const installed = pool.regionForNode(ple.add_id) orelse return .backend_region;
+            if (metal_compute_mod.MetalCompute.attestsQuantizedPle(target, installed.owner, ple)) continue;
+            if (preparedFrameLinearDecline(pool, target, graph, ple.gate_id)) |reason| return reason;
+            if (preparedFrameLinearDecline(pool, target, graph, ple.projection_id)) |reason| return reason;
+            if (!metal_compute_mod.MetalCompute.attestsFrameRmsResidual(target, installed.owner, ple.norm())) return .backend_region;
+        },
+        .adapter_norm => |spec| {
+            const installed = pool.regionForNode(spec.output) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsFrameAdapterNorm(target, installed.owner, spec)) return .backend_region;
+        },
+        .adapter => |spec| {
+            const installed = pool.regionForNode(spec.output) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsFrameAdapter(target, installed.owner, spec)) return .backend_region;
+        },
+        .qkv => |qkv| {
+            // A synchronous head is covered by its claimed profile and
+            // pinned pack. These requirements describe the ordinary frame.
+            if (qkv.normalization) |norm| {
+                if (preparedFrameRmsDecline(pool, target, graph, norm)) |reason| return reason;
+            } else if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
+            const group = pool.regionForNode(qkv.outputs[0]) orelse return .backend_region;
+            for (qkv.outputs[1..]) |node| if (pool.regionForNode(node) != group) return .backend_region;
+            const immutable = pool.immutable_bindings orelse return .input_representation;
+            if (!metal_compute_mod.MetalCompute.attestsFrameQkv(target, graph, group.owner, qkv, immutable)) return .backend_region;
+        },
+        .standalone_linear => |id| if (preparedFrameLinearDecline(pool, target, graph, id)) |reason| return reason,
+    };
+    return null;
+}
+
+/// The proof preserves current command/encoder policy. Turning a required
+/// facility off invalidates eligibility rather than silently choosing an
+/// allocating compatibility path after an exact admission has been granted.
+pub fn ownedFramePolicyAvailable() bool {
+    return !metalPartitionFrameDisabled() and !metalPartitionRuntimeCommandsDisabled() and !runtimeRegionPlanDisabled();
+}
+
+fn usesSynchronousPhysicalRegions(options: interpreter.ExecuteOptions) bool {
+    const profile = options.region_execution_profile orelse return false;
+    if (profile.profile != .synchronous) return false;
+    const frame = options.physical_frame orelse return false;
+    return frame.pool.regions.len != 0;
+}
+
+fn executeSynchronousPhysicalRegions(graph: *const Graph, cb: *const ComputeBackend, nodes: []const NodeId, reachable: []const bool, values: []?CT, devices: []DeviceId, device_id: DeviceId, options: interpreter.ExecuteOptions, stats: ?*PartitionExecutor.ExecutionStats) !void {
+    const profile = options.region_execution_profile.?;
+    const frame = options.physical_frame.?;
+    if (frame.pool.region_execution_profile != .synchronous or !profile.held or profile.phase != .active) return error.RegionExecutionProfileChanged;
+    try profile.validate(.{ .operation = .graph_execution, .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .program = graph });
+    // A missing member can never fall back after the region recolored output
+    // lifetimes. Mixed partitions keep their original frames before selection.
+    for (nodes) |node| {
+        if (!reachable[node]) continue;
+        if (graph.node(node).op == .parameter) {
+            if (values[node] == null) return error.MissingValue;
+            continue;
+        }
+        const installed = frame.pool.regionForNode(node) orelse return error.PreparedRegionBoundaryChanged;
+        const backend = frame.pool.backends[installed.backend_index];
+        if (backend.ptr != cb.ptr or backend.vtable != cb.vtable) return error.PreparedRegionOwnerChanged;
+    }
+    for (nodes) |node| {
+        if (!reachable[node] or graph.node(node).op == .parameter) continue;
+        const installed = (try @import("../execution/region_dispatch.zig").execute(frame, cb, node, values)) orelse return error.PreparedRegionBoundaryChanged;
+        if (installed.owner.entry_node != node) continue;
+        for (installed.outputs) |output| devices[output.slot.node] = device_id;
+        if (stats) |actual| {
+            actual.runtime_region_plan_dispatches += 1;
+            actual.runtime_region_plan_active_regions += 1;
+            actual.runtime_region_plan_covered_nodes += installed.owner.covered_nodes.len;
+            actual.runtime_region_plan_elided_nodes += installed.owner.covered_nodes.len - 1;
+        }
+    }
+}
+
+test "shared grouped projection matcher preserves rank one legacy activation and unreachable slice selection" {
+    const a = std.testing.allocator;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const input = try builder.parameter("x", ml.graph.Shape.init(.f32, &.{4}));
+    const q = try builder.parameter("q", ml.graph.Shape.init(.f32, &.{ 2, 4 }));
+    const k = try builder.parameter("k", ml.graph.Shape.init(.f32, &.{ 2, 4 }));
+    const v = try builder.parameter("v", ml.graph.Shape.init(.f32, &.{ 2, 4 }));
+    const qk = try builder.concat(q, k, 0);
+    const qkv = try builder.concat(qk, v, 0);
+    const linear = try builder.linearNoBias(input, qkv, 1, 4, 6);
+    for (0..3) |index| try graph.markOutput(try builder.sliceLastDim(linear, @intCast(index * 2), @intCast((index + 1) * 2)));
+    const extra = try builder.sliceLastDim(linear, 0, 2);
+    const values = try a.alloc(?CT, graph.nodeCount());
+    defer a.free(values);
+    @memset(values, null);
+    const node_ids = try a.alloc(NodeId, graph.nodeCount());
+    defer a.free(node_ids);
+    for (node_ids, 0..) |*node, id| node.* = @intCast(id);
+    const reachable = try a.alloc(bool, graph.nodeCount());
+    defer a.free(reachable);
+    @memset(reachable, true);
+    reachable[extra] = false;
+    const skipped = try a.alloc(bool, graph.nodeCount());
+    defer a.free(skipped);
+    @memset(skipped, false);
+    const original = matchGroupedLinearQkvSlicePatternAt(&graph, values, node_ids, linear, reachable, skipped) orelse return error.MissingLegacyGroupedProjection;
+    try std.testing.expectEqual(input, original.input_id);
+    try std.testing.expectEqual(@as(usize, 1), original.rows);
+    try std.testing.expectEqual(q, original.q_weight_id);
+    try std.testing.expectEqual(k, original.k_weight_id);
+    try std.testing.expectEqual(v, original.v_weight_id);
+    try std.testing.expect(@import("../ops/kernel_descriptor.zig").projectionHead(&graph) == null);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Dilated conv_general on Metal: the host interpreter is the correctness
+// reference (graph/interpreter.zig), the Metal direct-convolution kernels
+// (lib/tile/src/native_convolution.zig, routed here through conv1dDilated
+// and conv2dDilated) must match it exactly for dilation, stride, padding
+// and groups.
+// ─────────────────────────────────────────────────────────────────────────
+
+fn expectMetalConvGeneralMatchesInterpreter(
+    attrs: ml.graph.node.ConvAttrs,
+    input_declared: Shape,
+    weight_declared: Shape,
+    output_declared: Shape,
+    input_data: []const f32,
+    input_actual_shape: []const i32,
+    weight_data: []const f32,
+    weight_actual_shape: []const i32,
+) !void {
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const input_id = try builder.parameter("input", input_declared);
+    const weight_id = try builder.parameter("weight", weight_declared);
+    const conv_id = try graph.addNode(.{
+        .op = .{ .conv_general = attrs },
+        .output_shape = output_declared,
+        .inputs = .{ input_id, weight_id, null_node, null_node },
+        .num_inputs = 2,
+    });
+    try graph.markOutput(conv_id);
+
+    // Host interpreter reference.
+    var native_store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitEmptyNativeWeightStore(&native_store, allocator);
+    var native = native_compute.NativeCompute.init(allocator, &native_store, null);
+    defer native.deinit();
+    var native_cb = native.computeBackend();
+    const native_input = try native_cb.fromFloat32Shape(input_data, input_actual_shape);
+    defer native_cb.free(native_input);
+    const native_weight = try native_cb.fromFloat32Shape(weight_data, weight_actual_shape);
+    defer native_cb.free(native_weight);
+    var host_result = try interpreter.execute(allocator, &graph, &native_cb, .{
+        .runtime_inputs = &.{
+            .{ .node_id = input_id, .value = native_input },
+            .{ .node_id = weight_id, .value = native_weight },
+        },
+    });
+    defer host_result.deinit(&native_cb);
+    const expected = try native_cb.toFloat32(host_result.outputs[0], allocator);
+    defer allocator.free(expected);
+
+    // Metal: the same conv_general dispatch the partition executor uses
+    // (executeRuntimeConvGeneral -> MetalCompute.conv1dDilated/conv2dDilated
+    // -> the direct convolution device kernels).
+    var metal_ws = metal_compute_mod.testMetalWeightStoreInit(allocator);
+    defer metal_ws.lazy_weights.deinit(allocator);
+    var metal_compute = try metal_compute_mod.MetalCompute.init(allocator, &metal_ws, null);
+    defer metal_compute.deinit();
+    var metal_cb = metal_compute.computeBackend();
+
+    const input_host = try metal_cb.fromFloat32Shape(input_data, input_actual_shape);
+    defer metal_cb.free(input_host);
+    const weight_host = try metal_cb.fromFloat32Shape(weight_data, weight_actual_shape);
+    defer metal_cb.free(weight_host);
+    const input_mt = try metal_compute.ownedDeviceMetalTensorFromCt(input_host);
+    const input_device = try metal_compute.ctFromOwnedMetalTensor(input_mt);
+    defer metal_cb.free(input_device);
+    const weight_mt = try metal_compute.ownedDeviceMetalTensorFromCt(weight_host);
+    const weight_device = try metal_compute.ctFromOwnedMetalTensor(weight_mt);
+    defer metal_cb.free(weight_device);
+
+    const count: usize = @intCast(graph.nodeCount());
+    const values = try allocator.alloc(?CT, count);
+    defer allocator.free(values);
+    @memset(values, null);
+    values[@intCast(input_id)] = input_device;
+    values[@intCast(weight_id)] = weight_device;
+
+    const metal_result = try executeRuntimeConvGeneral(&graph, &metal_cb, values, &.{ input_id, weight_id }, attrs);
+    try std.testing.expect(metal_result != null);
+    defer metal_cb.free(metal_result.?);
+    const actual = try metal_cb.toFloat32(metal_result.?, allocator);
+    defer allocator.free(actual);
+
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-4);
+}
+
+fn iotaF32(comptime n: usize) [n]f32 {
+    var buf: [n]f32 = undefined;
+    for (&buf, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    return buf;
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 2 kernel 3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.groups = 1;
+    const input = comptime iotaF32(9);
+    const weight = [_]f32{ 1, 2, 3 };
+    // effective kernel = 2*(3-1)+1 = 5; out_time = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 5 }),
+        &input,
+        &.{ 1, 1, 9 },
+        &weight,
+        &.{ 1, 1, 3 },
+    );
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 3 kernel 3 stride 2 padding 1" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 3;
+    attrs.strides[0] = 2;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(10);
+    const weight = [_]f32{ 1, 1, 1 };
+    // effective kernel = 3*(3-1)+1 = 7; out_time = (10+2-7)/2+1 = 3
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 10 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 3 }),
+        &input,
+        &.{ 1, 1, 10 },
+        &weight,
+        &.{ 1, 1, 3 },
+    );
+}
+
+test "metal dilated conv1d dense matches host interpreter: dilation 2 kernel 5 padding 2" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.padding[0] = .{ 2, 2 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(12);
+    const weight = [_]f32{ 1, 1, 1, 1, 1 };
+    // effective kernel = 2*(5-1)+1 = 9; out_time = (12+4-9)/1+1 = 8
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 12 }),
+        Shape.init(.f32, &.{ 1, 1, 5 }),
+        Shape.init(.f32, &.{ 1, 1, 8 }),
+        &input,
+        &.{ 1, 1, 12 },
+        &weight,
+        &.{ 1, 1, 5 },
+    );
+}
+
+test "metal dilated conv1d grouped matches host interpreter: groups 2 dilation 2 padding 1" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 2;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 2;
+    const input = comptime iotaF32(4 * 8);
+    const weight = comptime iotaF32(4 * 2 * 3);
+    // effective kernel = 2*(3-1)+1 = 5; out_time = (8+2-5)/1+1 = 6
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 4, 8 }),
+        Shape.init(.f32, &.{ 4, 2, 3 }),
+        Shape.init(.f32, &.{ 1, 4, 6 }),
+        &input,
+        &.{ 1, 4, 8 },
+        &weight,
+        &.{ 4, 2, 3 },
+    );
+}
+
+test "metal dilated conv1d depthwise matches host interpreter: dilation 3 kernel 3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 1;
+    attrs.dilations[0] = 3;
+    attrs.groups = 3;
+    const input = comptime iotaF32(3 * 10);
+    const weight = comptime iotaF32(3 * 1 * 3);
+    // depthwise: in_per_group = 1. effective kernel = 3*(3-1)+1 = 7;
+    // out_time = (10-7)/1+1 = 4
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 3, 10 }),
+        Shape.init(.f32, &.{ 3, 1, 3 }),
+        Shape.init(.f32, &.{ 1, 3, 4 }),
+        &input,
+        &.{ 1, 3, 10 },
+        &weight,
+        &.{ 3, 1, 3 },
+    );
+}
+
+test "metal dilated conv2d dense matches host interpreter: dilation 2x2 kernel 3x3" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 2;
+    attrs.groups = 1;
+    const input = comptime iotaF32(9 * 9);
+    const weight = [_]f32{ 1, 0, 1, 0, 1, 0, 1, 0, 1 };
+    // effective kernel = 2*(3-1)+1 = 5 on both axes; out = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 9, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 5, 5 }),
+        &input,
+        &.{ 1, 1, 9, 9 },
+        &weight,
+        &.{ 1, 1, 3, 3 },
+    );
+}
+
+test "metal dilated conv2d dense matches host interpreter: asymmetric dilation stride and padding" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 3;
+    attrs.strides[0] = 2;
+    attrs.strides[1] = 1;
+    attrs.padding[0] = .{ 1, 1 };
+    attrs.groups = 1;
+    const input = comptime iotaF32(10 * 9);
+    const weight = comptime iotaF32(3 * 3);
+    // effective kh = 2*(3-1)+1 = 5; effective kw = 3*(3-1)+1 = 7
+    // out_h = (10+2-5)/2+1 = 4; out_w = (9-7)/1+1 = 3
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 1, 10, 9 }),
+        Shape.init(.f32, &.{ 1, 1, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 1, 4, 3 }),
+        &input,
+        &.{ 1, 1, 10, 9 },
+        &weight,
+        &.{ 1, 1, 3, 3 },
+    );
+}
+
+test "metal dilated conv2d grouped matches host interpreter: groups 2 dilation 2x2" {
+    var attrs: ml.graph.node.ConvAttrs = .{};
+    attrs.num_spatial = 2;
+    attrs.dilations[0] = 2;
+    attrs.dilations[1] = 2;
+    attrs.groups = 2;
+    const input = comptime iotaF32(4 * 9 * 9);
+    const weight = comptime iotaF32(4 * 2 * 3 * 3);
+    // effective kernel = 5x5; out = (9-5)/1+1 = 5
+    try expectMetalConvGeneralMatchesInterpreter(
+        attrs,
+        Shape.init(.f32, &.{ 1, 4, 9, 9 }),
+        Shape.init(.f32, &.{ 4, 2, 3, 3 }),
+        Shape.init(.f32, &.{ 1, 4, 5, 5 }),
+        &input,
+        &.{ 1, 4, 9, 9 },
+        &weight,
+        &.{ 4, 2, 3, 3 },
+    );
 }

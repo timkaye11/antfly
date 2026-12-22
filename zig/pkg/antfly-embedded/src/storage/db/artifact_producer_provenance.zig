@@ -20,7 +20,7 @@
 const std = @import("std");
 const publication = @import("artifact_publication.zig");
 const inventory = @import("artifact_inventory.zig");
-const binary = @import("relational_integrity_json.zig");
+const binary = @import("relational/integrity/json.zig");
 const internal_keys = @import("../internal_keys.zig");
 pub const prefix = "\x00\x00__artifact_publication__:proof:";
 
@@ -127,6 +127,22 @@ pub const Proof = struct {
         return .{ .namespace = self.namespace, .authority_epoch = self.authority_epoch, .catalog_digest = self.catalog_digest, .producer_kind = self.producer_kind, .producer_name = self.producer_name, .producer_generation = self.producer_generation, .producer_artifact_name = self.producer_artifact_name, .producer_scope_key = self.producer_scope_key, .execution_identity = self.execution_identity, .sources = self.sources, .artifact_sources = self.artifact_sources, .mutation_preconditions = self.mutation_preconditions, .mutations = &.{}, .publication_digest = self.publication_digest };
     }
 
+    /// Proofs that may name an execution identity: index vectors (the
+    /// deployed model revision) and enrichment assets built from context
+    /// sources (the rendered context). A revision-bound chunk vector set
+    /// can publish or retire the windows of one consumer and parent.
+    fn executionBound(self: Proof) bool {
+        if (self.effects.len > 1)
+            return self.producer_kind == .index and publication.isRevisionBoundChunkVectorSet(self.producer_scope_key, self.producer_artifact_name, self.effects);
+        if (self.effects.len != 1) return false;
+        return switch (self.producer_kind) {
+            .index => (self.producer_scope_key.len != 0 or self.sources.len == 1) and
+                self.effects[0].family == (if (self.producer_scope_key.len == 0) @as(@FieldType(Effect, "family"), .base_vector) else @as(@FieldType(Effect, "family"), .derived_vector)),
+            .enrichment => self.producer_scope_key.len == 0 and self.sources.len == 1 and self.effects[0].family == .document_artifact,
+            else => false,
+        };
+    }
+
     pub fn validate(self: Proof) !void {
         if ((self.version != 3 and self.version != 4) or (self.version == 4) != (self.execution_identity != null) or self.authority_epoch == 0 or (self.producer_generation == 0 and self.producer_kind != .resolver) or
             self.producer_name.len == 0 or self.producer_artifact_name.len == 0 or
@@ -134,14 +150,12 @@ pub const Proof = struct {
             self.artifact_sources.len > publication.max_source_documents or
             self.mutation_preconditions.len > publication.max_source_documents - self.artifact_sources.len or self.effects.len == 0 or
             self.effects.len > publication.max_mutations or !std.mem.eql(u8, &self.input_digest, &self.inputCommand().inputDigest())) return error.ArtifactCatalogCorrupt;
-        if (self.execution_identity != null and (self.producer_kind != .index or
-            (self.producer_scope_key.len == 0 and self.sources.len != 1) or self.effects.len != 1 or
-            self.effects[0].family != (if (self.producer_scope_key.len == 0) @as(@FieldType(Effect, "family"), .base_vector) else @as(@FieldType(Effect, "family"), .derived_vector)))) return error.ArtifactCatalogCorrupt;
+        if (self.execution_identity != null and !self.executionBound()) return error.ArtifactCatalogCorrupt;
         for (self.effects) |effect| if (effect.source_index >= self.sources.len or
             (effect.value_digest == null and effect.value_bytes != 0)) return error.ArtifactCatalogCorrupt;
         if (self.origin) |origin| {
             if (!origin.binding.valid() or origin.binding.effect_protocol < 15 or
-                (self.execution_identity != null and origin.binding.effect_protocol < @as(u16, if (self.producer_scope_key.len == 0) 17 else 18)) or
+                (self.execution_identity != null and origin.binding.effect_protocol < publication.executionIdentityEffectProtocol(self.producer_scope_key, self.effects.len)) or
                 std.mem.allEqual(u8, &origin.source_pin, 0) or std.mem.allEqual(u8, &origin.binding.digest, 0) or
                 std.mem.allEqual(u8, &origin.proof_checksum, 0) or self.mutation_preconditions.len != 0 or
                 origin.selected_bitmap.len != (self.sources.len + 7) / 8) return error.ArtifactCatalogCorrupt;
@@ -855,28 +869,40 @@ pub fn readCurrentArtifactMetadata(alloc: std.mem.Allocator, txn: anytype, artif
 pub const ArtifactCertificate = struct {
     reference: [artifact_prefix.len + 24 + 8 + 32]u8,
     value: [32 + publication.Position.encoded_len]u8,
+    graph_output: ?publication.GraphOutputFence = null,
+
     pub fn requireCurrent(self: ArtifactCertificate, txn: anytype) !void {
         const current = txn.get(&self.reference) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
         if (!std.mem.eql(u8, current, &self.value)) return error.EnrichmentSourceChanged;
+        if (self.graph_output) |fence| try fence.requireCurrent(txn);
     }
 };
 
 /// Capture the fixed receiver-local reference after the caller has validated
 /// the current artifact proof and its inputs in the same pinned snapshot.
 /// Final apply checks this CAS value without decoding the proof again.
-pub fn captureCurrentArtifactCertificate(txn: anytype, authority: publication.Authority, artifact: []const u8, expected_digest: publication.Digest) !ArtifactCertificate {
+pub fn captureCurrentArtifactCertificate(txn: anytype, authority: publication.Authority, artifact: []const u8, proof: Proof) !ArtifactCertificate {
     const reference = artifactReferenceKey(authority, artifact);
     const raw = txn.get(&reference) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
     if (raw.len != 32 + publication.Position.encoded_len) return error.ArtifactCatalogCorrupt;
-    if (!std.mem.eql(u8, raw[0..32], &expected_digest)) return error.EnrichmentSourceChanged;
-    return .{ .reference = reference, .value = raw[0 .. 32 + publication.Position.encoded_len].* };
+    if (!std.mem.eql(u8, raw[0..32], &proof.publication_digest)) return error.EnrichmentSourceChanged;
+    const value = raw[0 .. 32 + publication.Position.encoded_len].*;
+    const position = publication.Position.decode(value[32..]) catch return error.ArtifactCatalogCorrupt;
+    const graph_output = if (proof.producer_kind == .graph) blk: {
+        const effect = for (proof.effects) |candidate| {
+            if (std.mem.eql(u8, candidate.key, artifact)) break candidate;
+        } else return error.ArtifactCatalogCorrupt;
+        break :blk try graphOutputFence(proof, effect, position);
+    } else null;
+    if (graph_output) |fence| try fence.requireCurrent(txn);
+    return .{ .reference = reference, .value = value, .graph_output = graph_output };
 }
 
 pub fn certifyInheritedArtifact(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, consumer: publication.Command) !ArtifactCertificate {
     var accepted = (try readCurrentForArtifact(alloc, txn, artifact, expected_value)) orelse return error.ArtifactCoverageBaselinePending;
     defer accepted.deinit();
     try accepted.proof.requireInheritedBy(consumer);
-    return captureCurrentArtifactCertificate(txn, .{ .namespace = consumer.namespace, .epoch = consumer.authority_epoch, .catalog_digest = consumer.catalog_digest }, artifact, accepted.proof.publication_digest);
+    return captureCurrentArtifactCertificate(txn, .{ .namespace = consumer.namespace, .epoch = consumer.authority_epoch, .catalog_digest = consumer.catalog_digest }, artifact, accepted.proof);
 }
 
 /// Availability for authoritative projection accounting. Exact revision
@@ -890,6 +916,12 @@ pub fn currentArtifactProduced(alloc: std.mem.Allocator, txn: anytype, artifact:
     defer owned.deinit();
     for (owned.proof.effects) |effect| if (std.mem.eql(u8, effect.key, artifact)) return effect.value_digest != null;
     return error.ArtifactCatalogCorrupt;
+}
+
+fn graphOutputFence(proof: Proof, effect: Effect, position: publication.Position) !?publication.GraphOutputFence {
+    if (proof.producer_kind != .graph) return null;
+    if (effect.source_index >= proof.sources.len) return error.ArtifactCatalogCorrupt;
+    return publication.GraphOutputFence.init(proof.inputCommand(), proof.sources[effect.source_index], position);
 }
 
 fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []const u8, expected_value: ?[]const u8, comptime verify_value: bool) !?Owned {
@@ -912,6 +944,7 @@ fn readCurrentArtifactProof(alloc: std.mem.Allocator, txn: anytype, artifact: []
     const effect = for (proof.effects) |candidate| {
         if (std.mem.eql(u8, candidate.key, artifact)) break candidate;
     } else return error.ArtifactCatalogCorrupt;
+    if (try graphOutputFence(proof, effect, position)) |fence| try fence.requireCurrent(txn);
     if (verify_value) if (effect.value_digest) |expected| {
         const value = expected_value orelse return error.EnrichmentSourceChanged;
         if (value.len != effect.value_bytes) return error.EnrichmentSourceChanged;
@@ -1719,10 +1752,10 @@ test "ordered artifact inventory document proof pages seek binary ranges and rej
 test "ordered artifact inventory provenance shares receipts and reclaims superseded proof" {
     const Fake = struct {
         values: std.StringHashMap([]u8),
-        fn get(self: *@This(), name: []const u8) anyerror![]const u8 {
+        pub fn get(self: *@This(), name: []const u8) anyerror![]const u8 {
             return self.values.get(name) orelse error.NotFound;
         }
-        fn put(self: *@This(), name: []const u8, value: []const u8) !void {
+        pub fn put(self: *@This(), name: []const u8, value: []const u8) !void {
             const owned_value = try std.testing.allocator.dupe(u8, value);
             errdefer std.testing.allocator.free(owned_value);
             const entry = try self.values.getOrPut(name);
@@ -1770,6 +1803,14 @@ test "ordered artifact inventory provenance shares receipts and reclaims superse
     const prepared_raw = try txn.get(&prepared_reference);
     const certificate: ArtifactCertificate = .{ .reference = prepared_reference, .value = prepared_raw[0 .. 32 + publication.Position.encoded_len].* };
     try certificate.requireCurrent(&txn);
+    var graph = command;
+    graph.producer_kind = .graph;
+    var graph_certificate = certificate;
+    graph_certificate.graph_output = publication.GraphOutputFence.init(graph, sources[0], position);
+    try graph_certificate.requireCurrent(&txn);
+    try publication.stageRejection(&txn, graph, 2, .graph_cycle);
+    try std.testing.expectError(error.EnrichmentSourceChanged, graph_certificate.requireCurrent(&txn));
+    try std.testing.expectEqualSlices(u8, &certificate.value, try txn.get(&prepared_reference));
     try txn.put("unrelated", "write");
     try certificate.requireCurrent(&txn);
     var changed_position = certificate.value;
@@ -1981,4 +2022,43 @@ test "ordered artifact inventory adopted proof binds certified origin and select
         }
     };
     try std.testing.checkAllAllocationFailures(alloc, AllocationCheck.run, .{proof});
+}
+
+test "ordered artifact proofs bind enrichment assets to their rendered context" {
+    const alloc = std.testing.allocator;
+    const source = publication.Source{ .document_key = "person:1", .content_digest = @splat(1), .timestamp = 3, .input_position = .{ .raft = .{ .term = 1, .index = 4 } } };
+    const output_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "person:1", "asset", "brief");
+    defer alloc.free(output_key);
+    const output = publication.Mutation{ .family = .document_artifact, .key = output_key, .value = null, .source_index = 0 };
+    const before = publication.ArtifactSource{ .key = output_key, .content_digest = null, .input_position = null, .source_index = 0 };
+    var command: publication.Command = .{ .namespace = @splat(1), .authority_epoch = 1, .catalog_digest = @splat(2), .producer_kind = .enrichment, .producer_name = "brief", .producer_generation = 1, .producer_artifact_name = "brief", .sources = (&source)[0..1], .mutation_preconditions = (&before)[0..1], .mutations = (&output)[0..1], .publication_digest = @splat(0) };
+    command.execution_identity = @splat(5);
+    command.publication_digest = command.digest();
+    try command.validate(alloc);
+    // Scoped enrichment units carry no identity.
+    var scoped_command = command;
+    scoped_command.producer_scope_key = "unit";
+    try std.testing.expectError(error.InvalidBatchRequest, scoped_command.validate(alloc));
+    const first_input = command.inputDigest();
+    var prepared = try fromCommand(alloc, command);
+    defer prepared.deinit();
+    const raw = try encodeAlloc(alloc, prepared.proof);
+    defer alloc.free(raw);
+    var decoded = try decodeAlloc(alloc, raw);
+    defer decoded.deinit();
+    try std.testing.expectEqual(@as(u8, 4), decoded.proof.version);
+    try decoded.proof.validate();
+    // A different rendered context is a distinct input at the same source.
+    command.execution_identity = @splat(6);
+    try std.testing.expect(!std.mem.eql(u8, &first_input, &command.inputDigest()));
+
+    // Only a single document artifact effect may carry an enrichment identity.
+    var vector = decoded.proof;
+    const wrong = Effect{ .family = .base_vector, .key = output_key, .source_index = 0, .value_digest = null, .value_bytes = 0 };
+    vector.effects = (&wrong)[0..1];
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, vector.validate());
+    var scoped = decoded.proof;
+    scoped.producer_scope_key = "unit";
+    scoped.input_digest = scoped.inputCommand().inputDigest();
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, scoped.validate());
 }

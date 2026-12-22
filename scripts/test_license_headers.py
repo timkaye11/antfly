@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
+import hashlib
 import io
 import tempfile
 import unittest
@@ -26,9 +28,43 @@ from pathlib import Path
 from unittest.mock import patch
 
 import license_headers as policy
+from generated_source_licenses import unicode_source_header
 
 
 class LicenseHeaderTests(unittest.TestCase):
+    def test_unicode_generator_emits_canonical_header(self):
+        # Inspect the shared emission contract without downloading Unicode data
+        # or regenerating the large table. The old resolver generator no longer
+        # exists; regex now owns this generated Unicode property inventory.
+        generator = policy.ROOT / "zig/lib/regex/tools/generate_unicode.py"
+        tree = ast.parse(generator.read_text())
+        output = next(
+            node.value
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "chunks"
+                for target in node.targets
+            )
+        )
+        emission = output.elts[0]
+        self.assertIsInstance(emission, ast.Call)
+        self.assertEqual(emission.func.id, "unicode_source_header")
+        self.assertEqual(len(emission.args), 1)
+        self.assertEqual(emission.args[0].id, "__file__")
+        self.assertEqual(emission.keywords, [])
+        header = unicode_source_header(str(generator))
+        self.assertTrue(
+            header.startswith(
+                policy.render_header(
+                    Path("unicode_data.zig"), policy.read_header("apache")
+                )
+            )
+        )
+        checked_in = (policy.ROOT / "zig/lib/regex/src/unicode_data.zig").read_text()
+        self.assertTrue(checked_in.startswith(header))
+        self.assertIn("// UNICODE LICENSE V3\n", header)
+
     def test_product_groups(self):
         self.assertEqual(
             policy.group_for("zig/pkg/antfly-embedded/src/public_capi_root.zig", "all"),
@@ -39,12 +75,6 @@ class LicenseHeaderTests(unittest.TestCase):
         )
         self.assertEqual(
             policy.group_for("zig/pkg/inference/src/main.zig", "all"), "apache"
-        )
-        self.assertEqual(policy.group_for("zig/lib/lmdb/src/root.zig", "all"), "apache")
-        self.assertIsNone(policy.group_for("zig/deps/lmdb/mdb.c", "all"))
-        self.assertEqual(
-            (policy.ROOT / "zig/lib/lmdb/LICENSE").read_bytes(),
-            (policy.ROOT / "LICENSES/Apache-2.0.txt").read_bytes(),
         )
 
     def test_physical_package_roots_have_no_server_exceptions(self):
@@ -59,7 +89,7 @@ class LicenseHeaderTests(unittest.TestCase):
             self.assertEqual(policy.group_for(name, "all"), "apache")
         self.assertEqual(
             policy.group_for(
-                "zig/pkg/antfly/src/storage/hot_standby/primary.zig", "all"
+                "zig/pkg/antfly/src/replication/hot_standby/primary.zig", "all"
             ),
             "apache",
         )
@@ -80,6 +110,74 @@ class LicenseHeaderTests(unittest.TestCase):
         )
         self.assertNotIn("Elastic", updated)
         self.assertTrue(updated.endswith("//! Module docs\nconst x = 1;\n"))
+
+    def test_preserves_source_comments_adjacent_to_short_spdx_notice(self):
+        for filename, prefix in (
+            ("example.cu", "//"),
+            ("example.py", "#"),
+            ("example.sh", "#"),
+        ):
+            for separator in ("", prefix + "\n"):
+                with self.subTest(filename=filename, separator=separator):
+                    path = Path(filename)
+                    source_tail = (
+                        separator
+                        + prefix
+                        + " Packed attention implementation.\n"
+                        + prefix
+                        + " Keep this documentation.\n\nimplementation\n"
+                    )
+                    source = (
+                        prefix
+                        + " Copyright 2026 Antfly, Inc.\n"
+                        + prefix
+                        + " SPDX-License-Identifier: Apache-2.0\n"
+                        + source_tail
+                    )
+                    updated = policy.apply_header(
+                        source, path, policy.read_header("apache")
+                    )
+                    self.assertTrue(updated.endswith(source_tail))
+                    self.assertEqual(
+                        updated,
+                        policy.apply_header(
+                            updated, path, policy.read_header("apache")
+                        ),
+                    )
+
+    def test_preserves_full_notice_with_compact_comment_prefixes(self):
+        path = Path("example.cu")
+        header = policy.read_header("apache")
+        rendered = policy.render_header(path, header)
+        tail = "// Source documentation.\nstruct Example {};\n"
+        compact = rendered.replace("// ", "//") + tail
+        self.assertEqual(policy.apply_header(compact, path, header), rendered + tail)
+
+    def test_glide_cuda_ptx_source_hashes_match_checked_in_sources(self):
+        root = policy.ROOT / "zig/pkg/inference/src/ops/cuda"
+        for name in ("glide_activation", "glide_attention", "glide_delta"):
+            with self.subTest(kernel=name):
+                source = (root / f"prototypes/{name}.cu").read_bytes()
+                image = (
+                    root
+                    / "families/qwen35/glide"
+                    / f"{name.removeprefix('glide_')}.ptx"
+                )
+                pin = image.read_bytes().split(b"\n", 1)[0]
+                self.assertEqual(
+                    pin,
+                    b"// source-sha256: " + hashlib.sha256(source).hexdigest().encode(),
+                )
+
+    def test_preserves_shader_comment_after_single_line_spdx_notice(self):
+        path = Path("example.wgsl")
+        body = "// K is divisible by four.\nstruct Params { k: u32 };\n"
+        notice = "// Copyright 2026 Antfly, Inc. SPDX-License-Identifier: Apache-2.0\n"
+        header = policy.read_header("apache")
+        self.assertEqual(
+            policy.apply_header(notice + body, path, header),
+            policy.render_header(path, header) + body,
+        )
 
     def test_preserves_usage_comments_adjacent_to_full_notice(self):
         path = Path("example.sh")
@@ -148,7 +246,6 @@ class LicenseHeaderTests(unittest.TestCase):
     def test_complete_upstream_notice_and_bundle_are_required(self):
         names = (
             "zig/lib/hash/src/sha256.zig",
-            "zig/deps/lmdb/mdb.c",
             "zig/pkg/inference/src/ops/cuda/artifacts/gliner25_training_math.cu",
             "zig/pkg/inference/src/pipelines/extraction_assignment.zig",
             "zig/pkg/inference/licenses/scipy-rectangular-lsap.txt",

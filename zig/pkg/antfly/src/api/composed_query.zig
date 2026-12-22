@@ -20,7 +20,10 @@ const local = @import("antfly_local_sources");
 const A = std.mem.Allocator;
 const V = std.json.Value;
 const Response = @import("contextual_operations.zig").OwnedResponse;
+pub const SourceRequest = @import("composed_query_batch.zig").Request;
+pub const SourceBatch = @import("composed_query_batch.zig").Batch;
 pub const Executor = struct {
+    execute_many: ?*const fn (*anyopaque, A, []const SourceRequest) anyerror!SourceBatch = null,
     ptr: *anyopaque,
     execute: *const fn (*anyopaque, A, []const u8, []const u8) anyerror!Response,
     checkpoint: *const fn (*anyopaque) anyerror!void,
@@ -54,6 +57,37 @@ fn rowIdentity(a: A, keys: []const []const u8, row: V, kinds: []const KeyKind) !
         error.InvalidLakeKey => error.UnsupportedQueryRequest,
         else => err,
     };
+}
+/// `fusion.sources`: `{"method": "rrf", "weights": {<source table>: n}}`.
+/// Each source keeps its own ranking; RRF interleaves them, a weight scaling
+/// its source's reciprocal ranks. Unlisted sources weigh 1.
+fn parseSourceFusion(scratch: A, sources: V, leaves: []const V, weights: *std.StringHashMapUnmanaged(f64)) !void {
+    if (sources != .object) return error.InvalidQueryRequest;
+    var it = sources.object.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "method")) {
+            const method = entry.value_ptr.*;
+            if (method != .string or !std.mem.eql(u8, method.string, "rrf")) return error.UnsupportedQueryRequest;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "weights")) {
+            const named = entry.value_ptr.*;
+            if (named != .object) return error.InvalidQueryRequest;
+            var weight_it = named.object.iterator();
+            while (weight_it.next()) |weight| {
+                const known = for (leaves) |leaf| {
+                    const table = if (leaf == .object) leaf.object.get("table") else null;
+                    if (table) |name| if (name == .string and std.mem.eql(u8, name.string, weight.key_ptr.*)) break true;
+                } else false;
+                if (!known) return error.InvalidQueryRequest;
+                const value: f64 = switch (weight.value_ptr.*) {
+                    .integer => |n| @floatFromInt(n),
+                    .float => |f| f,
+                    else => return error.InvalidQueryRequest,
+                };
+                if (!std.math.isFinite(value) or value < 0) return error.InvalidQueryRequest;
+                try weights.put(scratch, weight.key_ptr.*, value);
+            }
+        } else return error.InvalidQueryRequest;
+    }
 }
 fn integer(value: V) !usize {
     return switch (value) {
@@ -124,9 +158,21 @@ fn executeBudget(a: A, body: []const u8, executor: Executor, budget: *local.sql_
         .bool => |b| b,
         else => return error.InvalidQueryRequest,
     } else false;
-    const ranking = root.object.get("source_ranking");
-    const rrf = if (ranking) |value| value == .string and std.mem.eql(u8, value.string, "rrf") else false;
+    // Across-source fusion: `fusion.sources` (`source_ranking: "rrf"` is its
+    // v0.4 alias, with equal weights). `fusion`'s other keys fuse each
+    // source's own retriever lists and ride to every leaf with the request.
+    var ranking = root.object.get("source_ranking");
+    var rrf = if (ranking) |value| value == .string and std.mem.eql(u8, value.string, "rrf") else false;
     if (ranking != null and !rrf) return error.UnsupportedQueryRequest;
+    var source_weights: std.StringHashMapUnmanaged(f64) = .empty;
+    if (root.object.getPtr("fusion")) |fusion| if (fusion.* == .object) if (fusion.object.get("sources")) |sources| {
+        if (ranking != null) return error.InvalidQueryRequest;
+        try parseSourceFusion(scratch, sources, union_value.array.items, &source_weights);
+        _ = fusion.object.orderedRemove("sources");
+        if (fusion.object.count() == 0) _ = root.object.orderedRemove("fusion");
+        ranking = sources;
+        rrf = true;
+    };
     var orders: std.ArrayList(Order) = .empty;
     if (root.object.get("order_by")) |value| {
         const encoded = try std.json.Stringify.valueAlloc(scratch, value, .{});
@@ -170,7 +216,7 @@ fn executeBudget(a: A, body: []const u8, executor: Executor, budget: *local.sql_
         try fields.append(scratch, .{ .string = tombstone_field });
         try root.object.put(scratch, "fields", .{ .array = fields.toManaged(scratch) });
     }
-    return executeStreams(a, scratch, root, union_value.array.items, overlay_keys, overlay_kinds, tombstone_field, requested_fields, orders.items, rrf, overlay != null, limit, offset, count, cursor, expression_bytes, aggregations, graph_spec, executor, budget);
+    return executeStreams(a, scratch, root, union_value.array.items, overlay_keys, overlay_kinds, tombstone_field, requested_fields, orders.items, rrf, &source_weights, overlay != null, limit, offset, count, cursor, expression_bytes, aggregations, graph_spec, executor, budget);
 }
 
 const batch_size = 128;
@@ -180,11 +226,11 @@ const Position = struct {
     raw_count: usize = 0,
     visible_count: usize = 0,
     total: ?usize = null,
-    identity_pinned: bool = false,
+    identity_pinned: bool,
     remote_snapshot: ?[]const u8 = null,
     identity: []const u8 = "null",
 };
-const Continuation = struct { version: u16 = 3, fingerprint: []const u8, sources: []const Position, total: ?usize = null, aggregations: ?V = null };
+const Continuation = struct { version: u16, fingerprint: []const u8, sources: []const Position, total: ?usize = null, aggregations: ?V = null };
 fn clone(a: A, value: anytype, comptime T: type) !T {
     const bytes = try std.json.Stringify.valueAlloc(a, value, .{});
     defer a.free(bytes);
@@ -224,6 +270,9 @@ const Stream = struct {
     failed: ?Response = null,
     fn refill(self: *Stream, stable: A, response_a: A, root: V, orders: []const Order, rrf: bool, executor: Executor) !void {
         try executor.checkpoint(executor.ptr);
+        return self.accept(stable, response_a, orders, rrf, executor, try executor.execute(executor.ptr, response_a, self.position.table, try self.requestBody(root, rrf)));
+    }
+    fn requestBody(self: *Stream, root: V, rrf: bool) ![]const u8 {
         // Small public pages should not hydrate/highlight an entire 128-row
         // batch per source. Fully suppressed overlay batches grow geometrically
         // to preserve bounded archive-scale traversal and amortize refill I/O.
@@ -248,7 +297,11 @@ const Stream = struct {
         }
         if (self.position.after.len != 0) try request.object.put(pa, "search_after", try clone(pa, self.position.after, V));
         if (self.position.remote_snapshot) |token| try request.object.put(pa, "remote_snapshot", .{ .string = token });
-        var response = try executor.execute(executor.ptr, response_a, self.position.table, try std.json.Stringify.valueAlloc(pa, request, .{}));
+        return std.json.Stringify.valueAlloc(pa, request, .{});
+    }
+    fn accept(self: *Stream, stable: A, response_a: A, orders: []const Order, rrf: bool, executor: Executor, owned: Response) !void {
+        const pa = self.arena.allocator();
+        var response = owned;
         if (response.status != 200) {
             self.failed = response;
             return error.ComposedLeafFailed;
@@ -415,18 +468,32 @@ fn maskTombstones(stream: *Stream, field: []const u8) !void {
         }
     }
 }
-fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []const u8, kinds: []const KeyKind, tombstone: []const u8, fields: ?V, orders: []const Order, rrf: bool, overlay: bool, limit: usize, offset: usize, count: bool, cursor: ?V, expression: []const u8, aggregations: ?V, graph_spec: ?V, executor: Executor, budget: *local.sql_memory_budget) !Response {
+fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []const u8, kinds: []const KeyKind, tombstone: []const u8, fields: ?V, orders: []const Order, rrf: bool, source_weights: *const std.StringHashMapUnmanaged(f64), overlay: bool, limit: usize, offset: usize, count: bool, cursor: ?V, expression: []const u8, aggregations: ?V, graph_spec: ?V, executor: Executor, budget: *local.sql_memory_budget) !Response {
     if (aggregations == null and graph_spec == null and count and !overlay) {
         var total: usize = 0;
+        const requests = try scratch.alloc(SourceRequest, leaves.len);
         var seen: std.StringHashMapUnmanaged(void) = .empty;
-        for (leaves) |leaf| {
+        for (leaves, requests) |leaf, *source_request| {
             try executor.checkpoint(executor.ptr);
             if (leaf != .object or leaf.object.count() != 1) return error.InvalidQueryRequest;
             const name = leaf.object.get("table") orelse return error.InvalidQueryRequest;
             if (name != .string or (try seen.getOrPut(scratch, name.string)).found_existing) return error.InvalidQueryRequest;
             var request = try clone(scratch, root, V);
             try request.object.put(scratch, "count", .{ .bool = true });
-            var response = try executor.execute(executor.ptr, a, name.string, try std.json.Stringify.valueAlloc(scratch, request, .{}));
+            source_request.* = .{ .table = name.string, .body = try std.json.Stringify.valueAlloc(scratch, request, .{}) };
+        }
+        var batch: ?SourceBatch = if (executor.execute_many) |execute_many| try execute_many(executor.ptr, a, requests) else null;
+        defer if (batch) |*owned| owned.deinit(a);
+        if (batch) |*owned| {
+            if (owned.responses.len != requests.len) return error.InvalidQueryRequest;
+            if (owned.failed) |i| {
+                if (i >= requests.len) return error.InvalidQueryRequest;
+                return owned.take(i);
+            }
+        }
+        for (requests, 0..) |request, i| {
+            try executor.checkpoint(executor.ptr);
+            var response = if (batch) |*owned| try owned.take(i) else try executor.execute(executor.ptr, a, request.table, request.body);
             if (response.status != 200) return response;
             defer response.deinit(a);
             var page_arena = std.heap.ArenaAllocator.init(budget.allocator());
@@ -450,7 +517,10 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         if (offset != 0 or count or value != .string) return error.InvalidQueryRequest;
         const bytes = if (executor.load_cursor) |load| try load(executor.ptr, scratch, value.string) else value.string;
         restored = std.json.parseFromSliceLeaky(Continuation, scratch, bytes, .{ .allocate = .alloc_always }) catch return error.InvalidQueryRequest;
-        if ((restored.?.version != 2 and restored.?.version != 3) or restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.CatalogGenerationChanged;
+        if (restored.?.version != 3) return error.InvalidQueryRequest;
+        // The cursor pins the saved-source incarnation and query expression.
+        // Retrying it against a replacement source cannot restore that cut.
+        if (restored.?.sources.len != leaves.len or !std.mem.eql(u8, restored.?.fingerprint, &fingerprint)) return error.RetainedQuerySnapshotUnavailable;
     }
     const initial_rows = if (count or aggregations != null or graph_spec != null) batch_size else @max(1, @min(batch_size, offset +| limit +| 1));
     const streams = try scratch.alloc(Stream, leaves.len);
@@ -466,12 +536,30 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         const name = leaf.object.get("table") orelse return error.InvalidQueryRequest;
         if (name != .string or name.string.len == 0) return error.InvalidQueryRequest;
         if ((try names.getOrPut(scratch, name.string)).found_existing) return error.InvalidQueryRequest;
-        stream.* = .{ .page_rows = initial_rows, .position = if (restored) |state| state.sources[i] else .{ .table = name.string }, .arena = std.heap.ArenaAllocator.init(budget.allocator()), .position_arena = std.heap.ArenaAllocator.init(budget.allocator()) };
+        stream.* = .{ .page_rows = initial_rows, .position = if (restored) |state| state.sources[i] else .{ .table = name.string, .identity_pinned = false }, .arena = std.heap.ArenaAllocator.init(budget.allocator()), .position_arena = std.heap.ArenaAllocator.init(budget.allocator()) };
         initialized += 1;
-        // Version 2 only admitted exact counts, which also marked first binding.
-        if (restored != null and restored.?.version == 2) stream.position.identity_pinned = stream.position.total != null;
         if (!std.mem.eql(u8, stream.position.table, name.string) or stream.position.raw_count < stream.position.visible_count or (stream.position.total != null and stream.position.raw_count > stream.position.total.?)) return error.InvalidQueryRequest;
-        // Reauthorize even exhausted leaves. A previous page cannot freeze grants.
+    }
+    // Reauthorize even exhausted leaves. A previous page cannot freeze grants.
+    if (executor.execute_many) |execute_many| {
+        const requests = try scratch.alloc(SourceRequest, streams.len);
+        for (streams, requests) |*stream, *request_| request_.* = .{ .table = stream.position.table, .body = try stream.requestBody(root, rrf) };
+        try executor.checkpoint(executor.ptr);
+        var batch = try execute_many(executor.ptr, a, requests);
+        defer batch.deinit(a);
+        if (batch.responses.len != streams.len) return error.InvalidQueryRequest;
+        if (batch.failed) |i| {
+            if (i >= streams.len) return error.InvalidQueryRequest;
+            return batch.take(i);
+        }
+        for (streams, 0..) |*stream, i| stream.accept(scratch, a, orders, rrf, executor, try batch.take(i)) catch |err| {
+            if (stream.failed) |response| {
+                stream.failed = null;
+                return response;
+            }
+            return err;
+        };
+    } else for (streams) |*stream| {
         stream.refill(scratch, a, root, orders, rrf, executor) catch |err| {
             if (stream.failed) |response| {
                 stream.failed = null;
@@ -552,7 +640,7 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
             }
             if (stream.done()) continue;
             var hit = stream.hits[stream.at];
-            if (rrf) hit.score = 1.0 / (60.0 + @as(f64, @floatFromInt(stream.position.visible_count + 1)));
+            if (rrf) hit.score = (source_weights.get(stream.position.table) orelse 1.0) / (60.0 + @as(f64, @floatFromInt(stream.position.visible_count + 1)));
             if (selected != null and !rrf) for (orders, 0..) |_, column| {
                 if (hit.keys[column] != .null and best.keys[column] != .null) _ = local.sql_scalar.compare(hit.keys[column], best.keys[column]) catch return error.UnsupportedQueryRequest;
             };
@@ -615,7 +703,7 @@ fn executeStreams(a: A, scratch: A, root: V, leaves: []const V, keys: []const []
         // Retained pagination needs an actual immutable serving token. Native
         // mutable tables without snapshot support cannot pretend to be pinned.
         if (executor.save_cursor != null) for (positions) |position| if (position.remote_snapshot == null) return error.UnsupportedQueryRequest;
-        const bytes = try std.json.Stringify.valueAlloc(scratch, Continuation{ .fingerprint = &fingerprint, .sources = positions, .total = exact_total, .aggregations = computed_aggregations }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(scratch, Continuation{ .version = 3, .fingerprint = &fingerprint, .sources = positions, .total = exact_total, .aggregations = computed_aggregations }, .{});
         break :next if (executor.save_cursor) |save| try save(executor.ptr, scratch, bytes) else bytes;
     } else null;
     const graph_results: ?V = if (graph_spec) |specification| graph: {
@@ -757,12 +845,15 @@ test "external lake composed query paginates a global result and expires changed
     try std.testing.expectEqualStrings("current", result.object.get("hits").?.object.get("hits").?.array.items[0].object.get("_table").?.string);
     var request = try std.json.parseFromSliceLeaky(V, scratch, first_body, .{});
     try request.object.put(scratch, "source_cursor", result.object.get("next_source_cursor").?);
-    // Keep old retained cursors readable after the independent binding marker.
+    const next_body = try std.json.Stringify.valueAlloc(scratch, request, .{});
     var legacy = try std.json.parseFromSliceLeaky(V, scratch, result.object.get("next_source_cursor").?.string, .{});
     try legacy.object.put(scratch, "version", .{ .integer = 2 });
-    for (legacy.object.getPtr("sources").?.array.items) |*position| _ = position.object.orderedRemove("identity_pinned");
     try request.object.put(scratch, "source_cursor", .{ .string = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
-    const next_body = try std.json.Stringify.valueAlloc(scratch, request, .{});
+    try std.testing.expectError(error.InvalidQueryRequest, execute(a, try std.json.Stringify.valueAlloc(scratch, request, .{}), fixture.executor()));
+    try legacy.object.put(scratch, "version", .{ .integer = 3 });
+    _ = legacy.object.getPtr("sources").?.array.items[0].object.orderedRemove("identity_pinned");
+    try request.object.put(scratch, "source_cursor", .{ .string = try std.json.Stringify.valueAlloc(scratch, legacy, .{}) });
+    try std.testing.expectError(error.InvalidQueryRequest, execute(a, try std.json.Stringify.valueAlloc(scratch, request, .{}), fixture.executor()));
     var next = try execute(a, next_body, fixture.executor());
     defer next.deinit(a);
     const next_result = (try std.json.parseFromSliceLeaky(V, scratch, next.body, .{})).object.get("responses").?.array.items[0];
@@ -816,6 +907,49 @@ test "external lake disjoint RRF union proves a bounded window over archive-scal
     try std.testing.expectEqual(@as(usize, 3), marker);
     try std.testing.expectEqual(@as(i64, 2000000), hits.object.get("total").?.object.get("value").?.integer);
     try std.testing.expectEqual(@as(usize, 2), hits.object.get("hits").?.array.items.len);
+}
+
+test "external lake composed fusion sources weight each source's reciprocal ranks" {
+    const Fixture = struct {
+        fn checkpoint(_: *anyopaque) !void {}
+        fn execute(_: *anyopaque, a: A, table: []const u8, body: []const u8) !Response {
+            // Each leaf fuses its own lists with the rest of `fusion`.
+            if (std.mem.indexOf(u8, body, "\"sources\"") != null) return error.TestUnexpectedResult;
+            if (std.mem.indexOf(u8, body, "\"fusion\":{\"k\":30}") == null) return error.TestUnexpectedResult;
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var hits: std.ArrayList(V) = .empty;
+            for (0..3) |rank| {
+                const id = try std.fmt.allocPrint(scratch, "{s}{d}", .{ table[0..1], rank });
+                const item = try std.json.Stringify.valueAlloc(scratch, .{ ._id = id, ._sort = [_]V{ .{ .float = 1.0 / @as(f64, @floatFromInt(rank + 1)) }, .{ .string = id } }, ._source = .{ .id = id } }, .{});
+                try hits.append(scratch, try std.json.parseFromSliceLeaky(V, scratch, item, .{}));
+            }
+            return @import("contextual_operations.zig").json(try std.json.Stringify.valueAlloc(a, .{ .responses = .{.{ .hits = .{ .total = .{ .value = 3, .relation = "exact" }, .hits = hits.items } }} }, .{}), false);
+        }
+    };
+    var marker: usize = 0;
+    const a = std.testing.allocator;
+    const executor: Executor = .{ .ptr = &marker, .execute = Fixture.execute, .checkpoint = Fixture.checkpoint };
+    var response = try execute(a,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"method":"rrf","weights":{"history":3}},"k":30},"limit":4}
+    , executor);
+    defer response.deinit(a);
+    var decoded = try std.json.parseFromSlice(V, a, response.body, .{});
+    defer decoded.deinit();
+    const hits = decoded.value.object.get("responses").?.array.items[0].object.get("hits").?.object.get("hits").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), hits.len);
+    // 3/61, 3/62 and 3/63 all outrank current's best, 1/61.
+    for (hits[0..3]) |hit| try std.testing.expectEqualStrings("history", hit.object.get("_table").?.string);
+    try std.testing.expectEqualStrings("current", hits[3].object.get("_table").?.string);
+    for ([_][]const u8{
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"weights":{"archive":2}}}}
+        ,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"source_ranking":"rrf","fusion":{"sources":{"method":"rrf"}}}
+        ,
+        \\{"source":{"union":[{"table":"history"},{"table":"current"}]},"fusion":{"sources":{"weights":{"history":-1}}}}
+        ,
+    }) |body| try std.testing.expectError(error.InvalidQueryRequest, execute(a, body, executor));
 }
 
 const ArchiveOverlayFixture = struct {
@@ -1106,10 +1240,10 @@ test "external lake composition probes buffered changes to reject duplicate repl
     const one = try std.json.parseFromSliceLeaky(V, pa, "{\"_source\":{\"id\":1}}", .{});
     var rows = [_]Hit{.{ .value = one, .table = "history", .id = "h1", .score = 0, .keys = &.{} }};
     var hidden = [_]bool{false};
-    var base: Stream = .{ .position = .{ .table = "history" }, .arena = .init(a), .position_arena = .init(a), .hits = &rows, .hidden = &hidden };
+    var base: Stream = .{ .position = .{ .table = "history", .identity_pinned = false }, .arena = .init(a), .position_arena = .init(a), .hits = &rows, .hidden = &hidden };
     defer base.arena.deinit();
     defer base.position_arena.deinit();
-    var changes: Stream = .{ .position = .{ .table = "current" }, .arena = .init(a), .position_arena = .init(a), .hits = &rows };
+    var changes: Stream = .{ .position = .{ .table = "current", .identity_pinned = false }, .arena = .init(a), .position_arena = .init(a), .hits = &rows };
     defer changes.arena.deinit();
     defer changes.position_arena.deinit();
     var fixture: Fixture = .{};
@@ -1117,4 +1251,81 @@ test "external lake composition probes buffered changes to reject duplicate repl
     const root = try std.json.parseFromSliceLeaky(V, pa, "{}", .{});
     try std.testing.expectError(error.QueryCandidateBudgetExceeded, maskBatch(&base, &changes, &.{"id"}, &.{}, root, a, executor));
     try std.testing.expectEqual(@as(usize, 1), fixture.probes);
+}
+
+const WaveFixture = struct {
+    base: TestExecutor = .{},
+    contexts: [2]Context = undefined,
+    scheduler: local.sql_parallel_scheduler.Scheduler = .{},
+    batches: usize = 0,
+    const Context = struct { owner: *WaveFixture, canceled: std.atomic.Value(bool) = .init(false) };
+    fn serial(raw: *anyopaque, a: A, table: []const u8, body: []const u8) !Response {
+        const self: *WaveFixture = @ptrCast(@alignCast(raw));
+        return TestExecutor.run(&self.base, a, table, body);
+    }
+    fn prepare(raw: *anyopaque, table: []const u8) !*anyopaque {
+        const self: *WaveFixture = @ptrCast(@alignCast(raw));
+        const index: usize = if (std.mem.eql(u8, table, "history")) 0 else 1;
+        self.contexts[index] = .{ .owner = self };
+        return &self.contexts[index];
+    }
+    fn leaf(raw: *anyopaque, a: A, table: []const u8, body: []const u8) !Response {
+        const context: *Context = @ptrCast(@alignCast(raw));
+        if (context.canceled.load(.acquire)) return error.Canceled;
+        return serial(context.owner, a, table, body);
+    }
+    fn cancel(raw: *anyopaque) void {
+        const context: *Context = @ptrCast(@alignCast(raw));
+        context.canceled.store(true, .release);
+    }
+    fn finish(_: *anyopaque) void {}
+    fn batch(raw: *anyopaque, a: A, inputs: []const SourceRequest) !SourceBatch {
+        const self: *WaveFixture = @ptrCast(@alignCast(raw));
+        self.batches += 1;
+        return @import("composed_query_batch.zig").run(a, std.heap.page_allocator, std.testing.io, inputs, .{ .ptr = self, .prepare = prepare, .execute = leaf, .cancel = cancel, .finish = finish }, &self.scheduler);
+    }
+    fn executor(self: *WaveFixture) Executor {
+        return .{ .ptr = self, .execute = serial, .execute_many = batch, .checkpoint = TestExecutor.checkpoint };
+    }
+};
+
+test "external lake independent source pages preserve serial overlay union and retained cursor results" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |overlay| {
+        var serial: TestExecutor = .{ .overlay = overlay };
+        var parallel: WaveFixture = .{ .base = .{ .overlay = overlay } };
+        const body = if (overlay)
+            "{\"source\":{\"overlay\":{\"base\":{\"table\":\"history\"},\"changes\":{\"table\":\"current\"},\"key\":[\"id\"]}},\"source_ranking\":\"rrf\",\"fields\":[\"body\"],\"limit\":1}"
+        else
+            "{\"source\":{\"union\":[{\"table\":\"history\"},{\"table\":\"current\"}]},\"source_ranking\":\"rrf\",\"limit\":1}";
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var request = try std.json.parseFromSliceLeaky(V, arena.allocator(), body, .{});
+        var pages: usize = 0;
+        while (true) {
+            const encoded = try std.json.Stringify.valueAlloc(arena.allocator(), request, .{});
+            var expected = try execute(a, encoded, serial.executor());
+            defer expected.deinit(a);
+            var actual = try execute(a, encoded, parallel.executor());
+            defer actual.deinit(a);
+            try std.testing.expectEqualStrings(expected.body, actual.body);
+            pages += 1;
+            const decoded = try std.json.parseFromSliceLeaky(V, arena.allocator(), actual.body, .{});
+            const next = decoded.object.get("responses").?.array.items[0].object.get("next_source_cursor") orelse break;
+            if (next == .null) break;
+            try std.testing.expect(pages < 3);
+            try request.object.put(arena.allocator(), "source_cursor", next);
+        }
+        try std.testing.expectEqual(pages, parallel.batches);
+        try std.testing.expectEqual(@as(usize, 0), parallel.scheduler.pull_workers);
+    }
+    var serial: TestExecutor = .{};
+    var parallel: WaveFixture = .{};
+    const count = "{\"source\":{\"union\":[{\"table\":\"history\"},{\"table\":\"current\"}]},\"source_ranking\":\"rrf\",\"count\":true}";
+    var expected = try execute(a, count, serial.executor());
+    defer expected.deinit(a);
+    var actual = try execute(a, count, parallel.executor());
+    defer actual.deinit(a);
+    try std.testing.expectEqualStrings(expected.body, actual.body);
+    try std.testing.expectEqual(@as(usize, 1), parallel.batches);
 }

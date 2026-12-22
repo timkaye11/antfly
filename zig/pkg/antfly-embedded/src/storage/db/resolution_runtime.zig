@@ -33,7 +33,7 @@ const matcher = @import("antfly_matcher");
 const resolver_catalog = @import("catalog/resolver_catalog.zig");
 const resolution_handoff = @import("resolution_handoff.zig");
 const internal_keys = @import("../internal_keys.zig");
-const relational_store = @import("relational_store.zig");
+const relational_store = @import("relational/rows/store.zig");
 const artifact_ids = @import("artifact_ids.zig");
 const derived_types = @import("derived/derived_types.zig");
 const change_journal_mod = @import("derived/change_journal.zig");
@@ -284,6 +284,7 @@ pub fn resolveExtraction(
         cfg.scorer_json,
     );
     defer resolver.deinit();
+    resolver.candidate_key_prefix = cfg.candidate_key_prefix;
     const compiled_policy = try resolver_lib.policy_cache.acquire(cfg.aliases, cfg.merges, cfg.suppress_json, cfg.curation_json);
     defer compiled_policy.release();
     resolver.aliases = compiled_policy.aliases();
@@ -362,6 +363,16 @@ fn siblingResolutionsJsonAlloc(
     for (resolvers) |*sibling| {
         if (sibling == cfg or !cfg.sharesRoutingDomain(sibling.*)) continue;
         if (!resolverMatchesArtifact(sibling, parsed.source_artifact_kind, parsed.artifact_name)) continue;
+        // Event identities only compose non-event participants. Reading an
+        // event-only sibling cannot change that identity, but would introduce
+        // a reverse causal dependency: events consume entity resolutions,
+        // whose proofs would then consume the events they are meant to drive.
+        // Keep these irrelevant outputs out of the recorded read set entirely.
+        if (sibling.labels.len != 0) {
+            for (sibling.labels) |label| {
+                if (!std.ascii.eqlIgnoreCase(label, "event")) break;
+            } else continue;
+        }
         const resolution_key = try internal_keys.resolutionArtifactKeyAlloc(a, parsed.resolution_scope_key, sibling.resolution_artifact);
         const raw: ?[]const u8 = overlay: {
             var i = pending_overlay.len;
@@ -510,6 +521,7 @@ fn processChangedExtractionWithConfigOptions(
         cfg.scorer_json,
     );
     defer resolver.deinit();
+    resolver.candidate_key_prefix = cfg.candidate_key_prefix;
     const compiled_policy = if (query_policy == null or !query_policy.?.replaces_configured_policy) try resolver_lib.policy_cache.acquire(cfg.aliases, cfg.merges, cfg.suppress_json, cfg.curation_json) else null;
     defer if (compiled_policy) |lease| lease.release();
     if (compiled_policy) |lease| {
@@ -525,8 +537,8 @@ fn processChangedExtractionWithConfigOptions(
     // Candidate blocking: if configured and the caller didn't supply a provider,
     // look up the rendered canonical key as a candidate so the scorer can link
     // to an existing entity instead of always minting.
-    var exact_provider = ExactKeyCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table };
-    var prefix_provider = PrefixCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .candidate_limit = candidateLimit(cfg) };
+    var exact_provider = ExactKeyCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .key_prefix = cfg.candidate_key_prefix };
+    var prefix_provider = PrefixCandidateProvider{ .store = store, .resolver = &resolver, .table = cfg.table, .candidate_limit = candidateLimit(cfg), .key_prefix = cfg.candidate_key_prefix };
     var source_provider: SourceCandidateProvider = undefined;
     const effective_strategy = if (resolver.scorer == null) "exact_key" else cfg.candidate_search;
     const blocked_provider = provider orelse blk: {
@@ -541,6 +553,7 @@ fn processChangedExtractionWithConfigOptions(
                     .mode = mode,
                     .ann_index_name = annIndexName(cfg),
                     .candidate_limit = candidateLimit(cfg),
+                    .key_prefix = cfg.candidate_key_prefix,
                     .cache_vectors = retain_work and cfg.retain_work == .full,
                 };
                 break :blk source_provider.provider();
@@ -557,16 +570,19 @@ fn processChangedExtractionWithConfigOptions(
     // into a per-mention ANN or prefix scan.
     var alias_source: SourceCandidateProvider = undefined;
     const alias_provider = if (batch_source) |src| blk: {
-        alias_source = .{ .source = src, .resolver = &resolver, .table = cfg.table, .mode = .exact_key, .ann_index_name = "", .candidate_limit = 1 };
+        alias_source = .{ .source = src, .resolver = &resolver, .table = cfg.table, .mode = .exact_key, .ann_index_name = "", .candidate_limit = 1, .key_prefix = cfg.candidate_key_prefix };
         break :blk alias_source.provider();
     } else exact_provider.provider();
-    var alias_first = AliasFirstCandidateProvider{ .exact = alias_provider, .blocked = blocked_provider };
+    const needs_ann = std.mem.eql(u8, effective_strategy, "ann");
+    var alias_first = AliasFirstCandidateProvider{ .exact = alias_provider, .blocked = blocked_provider, .requires_ann = needs_ann };
     const effective_provider = if (resolver.scorer != null and !std.mem.eql(u8, cfg.candidate_search, "exact_key")) alias_first.provider() else blocked_provider;
 
     // Name-embedding backfill: when the resolver declares a `name_embedding`
     // model and the runtime has an embedder, mentions without a vector get one
     // from their text so cosine/ann blocking has a query vector.
+    const require_embedding = provider == null and batch_source != null and needs_ann;
     var mention_embedder = DenseMentionEmbedder{
+        .required = require_embedding,
         .embedder = embedder,
         .source = batch_source,
         .table = cfg.table,
@@ -574,6 +590,7 @@ fn processChangedExtractionWithConfigOptions(
         .dims = cfg.name_embedding_dims,
     };
     const stage_embedder: ?resolver_lib.MentionEmbedder = if (cfg.name_embedding.len > 0) blk: {
+        if (needs_ann and blocked_provider == null) break :blk null;
         if (embedder == null and (batch_source == null or (batch_source.?.vtable.embed_mention == null and batch_source.?.vtable.embed_mentions == null))) break :blk null;
         break :blk mention_embedder.mentionEmbedder();
     } else null;
@@ -600,7 +617,17 @@ fn processChangedExtractionWithConfigOptions(
     const revisions: CandidateSource.Revisions = if (retain_work and provider == null) revisions: {
         const source = batch_source orelse break :revisions .{};
         const read = source.vtable.revisions orelse break :revisions .{};
-        break :revisions try read(source.ptr, gpa, cfg.table, annIndexName(cfg), cfg.name_embedding);
+        var versions = try read(source.ptr, gpa, cfg.table, annIndexName(cfg), cfg.name_embedding);
+        if (versions.candidates) |dense| {
+            if (candidateModeFromConfig(effective_strategy) == .ann) if (resolver.scorer.?.blocking) |blocking| {
+                const lexical = try read(source.ptr, gpa, cfg.table, blocking.index, "");
+                versions.candidates = if (lexical.candidates) |text|
+                    try resolver_lib.fingerprint(gpa, .{ dense, blocking, text })
+                else
+                    null;
+            };
+        }
+        break :revisions versions;
     } else .{};
     const vector_fields = try resolver.candidateVectorFields(gpa);
     defer gpa.free(vector_fields);
@@ -641,8 +668,9 @@ fn processChangedExtractionWithConfigOptions(
         .work_retention = cfg.retain_work,
         .max_work_bytes = cfg.max_work_bytes,
         .embedding_dependency = if (revisions.embedding) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.name_embedding_dims }) else null,
-        .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, cfg.key_template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), vector_fields }) else null,
+        .candidate_dependency = if (revisions.candidates) |revision| try resolver_lib.fingerprint(gpa, .{ revision, cfg.table, cfg.key_template, effective_strategy, annIndexName(cfg), candidateLimit(cfg), cfg.candidate_key_prefix, vector_fields }) else null,
         .embedder = stage_embedder,
+        .require_embedding = require_embedding,
         .embedding_cache = if (batch_source) |source| if (source.vtable.embedding_cache_get != null and source.vtable.embedding_cache_put != null) .{ .ptr = source.ptr, .get = source.vtable.embedding_cache_get.?, .put = source.vtable.embedding_cache_put.? } else null else null,
         .vector_loader = if (batch_source) |source| if (source.vtable.load_vector) |load| .{ .ptr = source.ptr, .load = load } else null else null,
         .overrides = stage_overrides,
@@ -968,6 +996,7 @@ test "batched review decisions preserve unrelated overrides and escaped identiti
 /// Adapts the storage `DenseEmbedder` to the resolver's `MentionEmbedder` seam,
 /// binding the resolver's embedding model name and dimensionality.
 const AliasFirstCandidateProvider = struct {
+    requires_ann: bool,
     exact: resolver_lib.CandidateProvider,
     blocked: ?resolver_lib.CandidateProvider,
     fn provider(self: *@This()) resolver_lib.CandidateProvider {
@@ -980,6 +1009,9 @@ const AliasFirstCandidateProvider = struct {
     }
     fn batch(ptr: *anyopaque, a: Allocator, entities: []const resolver_lib.ExtractedEntity, lists: [][]const resolver_lib.Candidate) anyerror!void {
         const self: *@This() = @ptrCast(@alignCast(ptr));
+        // Managed stores may attach their source after opening. Fail only
+        // when lookup is demanded, so deletes and explicit aliases still work.
+        if (self.requires_ann and self.blocked == null) return error.NearestUnsupported;
         try self.exact.candidatesForBatch(a, entities, lists);
         if (self.blocked) |blocked| {
             const fuzzy = try a.alloc([]const resolver_lib.Candidate, entities.len);
@@ -1023,6 +1055,7 @@ const AdjudicationCandidateValidator = struct {
 };
 
 const DenseMentionEmbedder = struct {
+    required: bool,
     embedder: ?embedder_mod.DenseEmbedder,
     source: ?CandidateSource = null,
     table: []const u8 = "",
@@ -1038,17 +1071,24 @@ const DenseMentionEmbedder = struct {
         const vectors = if (self.source != null and self.source.?.vtable.embed_mentions != null)
             try self.source.?.embedMentions(a, self.table, self.embedding_name, texts, self.dims)
         else if (self.source != null and self.source.?.vtable.embed_mention != null) {
-            for (texts, result) |text, *vector| vector.* = self.source.?.embedMention(a, self.table, self.embedding_name, text, self.dims) catch null;
+            for (texts, result) |text, *vector| {
+                const values = self.source.?.embedMention(a, self.table, self.embedding_name, text, self.dims) catch |err| {
+                    if (self.required) return err;
+                    vector.* = null;
+                    continue;
+                };
+                vector.* = self.validVector(values);
+            }
             return result;
         } else try (self.embedder orelse return error.MissingMentionEmbedder).embedDenseBatch(a, self.embedding_name, texts, self.dims);
         if (vectors.len != texts.len) return error.InvalidArgument;
-        for (vectors, result) |vector, *out| {
-            out.* = if (vector.len == self.dims) vector else null;
-            for (vector) |value| if (!std.math.isFinite(value)) {
-                out.* = null;
-            };
-        }
+        for (vectors, result) |vector, *out| out.* = self.validVector(vector);
         return result;
+    }
+    fn validVector(self: *const DenseMentionEmbedder, vector: []const f32) ?[]const f32 {
+        if (vector.len != self.dims) return null;
+        for (vector) |value| if (!std.math.isFinite(value)) return null;
+        return vector;
     }
     fn embed(ptr: *anyopaque, alloc: std.mem.Allocator, text: []const u8) anyerror!?[]const f32 {
         const self: *DenseMentionEmbedder = @ptrCast(@alignCast(ptr));
@@ -1209,6 +1249,7 @@ const SourceCandidateProvider = struct {
     mode: CandidateMode,
     ann_index_name: []const u8,
     candidate_limit: usize,
+    key_prefix: []const u8 = "",
     cache_vectors: bool = false,
 
     fn provider(self: *SourceCandidateProvider) resolver_lib.CandidateProvider {
@@ -1246,6 +1287,10 @@ const SourceCandidateProvider = struct {
         }
     }
 
+    fn redirectAllowed(self: *const SourceCandidateProvider, table: ?[]const u8, key: []const u8) bool {
+        return self.key_prefix.len == 0 or ((table == null or std.mem.eql(u8, table.?, self.table)) and std.mem.startsWith(u8, key, self.key_prefix));
+    }
+
     fn candidatesForBatch(ptr: *anyopaque, alloc: std.mem.Allocator, entities: []const resolver_lib.ExtractedEntity, lists: [][]const resolver_lib.Candidate) anyerror!void {
         const self: *SourceCandidateProvider = @ptrCast(@alignCast(ptr));
         var scratch = std.heap.ArenaAllocator.init(alloc);
@@ -1253,6 +1298,8 @@ const SourceCandidateProvider = struct {
         const a = scratch.allocator();
         const keys = try a.alloc([]const u8, entities.len);
         var unique = std.StringArrayHashMapUnmanaged(void).empty;
+        const blocking = if (self.resolver.scorer) |scorer| scorer.blocking else null;
+        var lexical: std.ArrayList(CandidateSource.NearestQuery) = .empty;
         var queries: std.ArrayList(CandidateSource.NearestQuery) = .empty;
         const fields = try self.resolver.candidateFields(a);
         const vector_fields = try self.resolver.candidateVectorFields(a);
@@ -1262,12 +1309,15 @@ const SourceCandidateProvider = struct {
                     key.* = "";
                     continue;
                 };
-                key.* = try std.fmt.allocPrint(a, "{x}", .{&(try resolver_lib.fingerprint(a, vector))});
+                key.* = try std.fmt.allocPrint(a, "{x}:{s}", .{ &(try resolver_lib.fingerprint(a, vector)), if (blocking != null) entity.text else "" });
                 const slot = try unique.getOrPut(a, key.*);
-                if (!slot.found_existing) try queries.append(a, .{ .index_name = self.ann_index_name, .embedding = vector, .k = self.candidate_limit, .vector_fields = vector_fields, .fields = fields, .cache_vectors = self.cache_vectors });
+                if (!slot.found_existing) if (blocking) |b| {
+                    try lexical.append(a, .{ .index_name = b.index, .lexical = .{ .field = b.field, .text = entity.text, .vector_index = self.ann_index_name }, .embedding = vector, .k = self.candidate_limit, .key_prefix = self.key_prefix, .vector_fields = vector_fields, .fields = fields, .cache_vectors = self.cache_vectors });
+                };
+                if (!slot.found_existing) try queries.append(a, .{ .index_name = self.ann_index_name, .embedding = vector, .k = self.candidate_limit, .key_prefix = self.key_prefix, .vector_fields = vector_fields, .fields = fields, .cache_vectors = self.cache_vectors });
             } else {
                 const rendered = try self.resolver.renderKeyAlloc(a, entity);
-                key.* = if (self.mode == .prefix) rendered[0..if (std.mem.indexOfScalar(u8, rendered, '/')) |i| i + 1 else rendered.len] else rendered;
+                key.* = if (self.mode == .prefix) candidatePrefix(rendered, self.key_prefix) else rendered;
                 try unique.put(a, key.*, {});
             }
         }
@@ -1277,20 +1327,24 @@ const SourceCandidateProvider = struct {
             var offset: usize = 0;
             while (offset < queries.items.len) {
                 const end = @min(offset + 64, queries.items.len);
-                const found = self.source.nearestMany(a, self.table, queries.items[offset..end]) catch |err| switch (err) {
-                    error.NearestUnsupported => {
-                        for (lists) |*list| list.* = &.{};
-                        return;
-                    },
-                    else => return err,
-                };
+                // An unavailable index cannot establish absence of a match.
+                const found = try self.source.nearestMany(a, self.table, queries.items[offset..end]);
                 if (found.len != end - offset) return error.InvalidArgument;
-                for (found, unique.keys()[offset..end]) |documents, query_key| {
+                const matches = if (blocking != null) try self.source.nearestMany(a, self.table, lexical.items[offset..end]) else null;
+                if (matches) |rows| if (rows.len != found.len) return error.InvalidArgument;
+                for (found, unique.keys()[offset..end], 0..) |documents, query_key, row| {
                     if (documents.len > self.candidate_limit) return error.InvalidArgument;
                     var selected: std.StringArrayHashMapUnmanaged(void) = .empty;
                     for (documents) |doc| {
                         if (!collected.docs.contains(doc.key)) try BatchDocuments.consume(&collected, doc.key, doc.json);
                         try selected.put(a, doc.key, {});
+                    }
+                    if (matches) |rows| {
+                        if (rows[row].len > self.candidate_limit) return error.InvalidArgument;
+                        for (rows[row]) |doc| {
+                            if (!collected.docs.contains(doc.key)) try BatchDocuments.consume(&collected, doc.key, doc.json);
+                            try selected.put(a, doc.key, {});
+                        }
                     }
                     try prefixes.put(a, query_key, try a.dupe([]const u8, selected.keys()));
                 }
@@ -1318,6 +1372,7 @@ const SourceCandidateProvider = struct {
         while (documents.next()) |raw| {
             if (try jsonStringFieldAlloc(a, raw.*, "merged_into")) |key| {
                 const target_table = try jsonStringFieldAlloc(a, raw.*, "merged_into_table");
+                if (!self.redirectAllowed(target_table, key)) continue;
                 if ((target_table == null or std.mem.eql(u8, target_table.?, self.table)) and !collected.docs.contains(key)) {
                     try redirects.put(a, key, {});
                 } else if (target_table) |table| {
@@ -1349,9 +1404,11 @@ const SourceCandidateProvider = struct {
             var candidates = std.ArrayListUnmanaged(resolver_lib.Candidate).empty;
             const selected: []const []const u8 = if (self.mode == .exact_key) &.{key} else prefixes.get(key).?;
             for (selected) |candidate_key| {
+                if (!self.redirectAllowed(null, candidate_key)) continue;
                 if (collected.docs.get(candidate_key)) |raw| {
                     const resolved_key = try jsonStringFieldAlloc(a, raw, "merged_into");
                     const target_table = try jsonStringFieldAlloc(a, raw, "merged_into_table");
+                    if (resolved_key) |key_ref| if (!self.redirectAllowed(target_table, key_ref)) continue;
                     const resolved_raw = if (resolved_key) |rk|
                         if (target_table) |target|
                             if (!std.mem.eql(u8, target, self.table)) external_redirects.get(target).?.found.docs.get(rk) else collected.docs.get(rk)
@@ -1394,6 +1451,7 @@ const SourceCandidateProvider = struct {
         allocator: std.mem.Allocator,
         table: []const u8,
         source: CandidateSource,
+        source_provider: *const SourceCandidateProvider,
         out: *std.ArrayListUnmanaged(resolver_lib.Candidate),
         limit: usize,
         seen: usize = 0,
@@ -1404,7 +1462,7 @@ const SourceCandidateProvider = struct {
             defer if (resolved_key) |rk| self.allocator.free(rk);
             const target_table = try jsonStringFieldAlloc(self.allocator, value, "merged_into_table");
             defer if (target_table) |name| self.allocator.free(name);
-            const resolved_raw = if (resolved_key) |rk| try self.source.get(self.allocator, target_table orelse self.table, rk) else null;
+            const resolved_raw = if (resolved_key) |rk| if (self.source_provider.redirectAllowed(target_table, rk)) try self.source.get(self.allocator, target_table orelse self.table, rk) else null else null;
             defer if (resolved_raw) |raw| self.allocator.free(raw);
             try appendEntityCandidateWithResolved(self.allocator, self.table, entity_key, value, resolved_key, resolved_raw, self.out);
             self.seen += 1;
@@ -1428,16 +1486,15 @@ const SourceCandidateProvider = struct {
                 defer if (resolved_key) |rk| allocator.free(rk);
                 const target_table = try jsonStringFieldAlloc(allocator, raw, "merged_into_table");
                 defer if (target_table) |name| allocator.free(name);
-                const resolved_raw = if (resolved_key) |rk| try self.source.get(allocator, target_table orelse self.table, rk) else null;
+                const resolved_raw = if (resolved_key) |rk| if (self.redirectAllowed(target_table, rk)) try self.source.get(allocator, target_table orelse self.table, rk) else null else null;
                 defer if (resolved_raw) |rv| allocator.free(rv);
                 try appendEntityCandidateWithResolved(allocator, self.table, key, raw, resolved_key, resolved_raw, out);
             },
             .prefix => {
                 const key = try self.resolver.renderKeyAlloc(allocator, entity);
                 defer allocator.free(@constCast(key));
-                const slash = std.mem.indexOfScalar(u8, key, '/');
-                const prefix = if (slash) |i| key[0 .. i + 1] else key;
-                var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .out = out, .limit = self.candidate_limit };
+                const prefix = candidatePrefix(key, self.key_prefix);
+                var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .source_provider = self, .out = out, .limit = self.candidate_limit };
                 self.source.scanPrefix(allocator, self.table, prefix, .{ .limit = self.candidate_limit }, &ctx, ScanCtx.consume) catch |e| switch (e) {
                     error.ScanUnsupported => return,
                     error.CandidateLimitReached => return,
@@ -1445,18 +1502,22 @@ const SourceCandidateProvider = struct {
                 };
             },
             .ann => {
+                if (self.resolver.scorer != null and self.resolver.scorer.?.blocking != null) {
+                    var lists: [1][]const resolver_lib.Candidate = undefined;
+                    try candidatesForBatch(ptr, allocator, &.{entity}, &lists);
+                    try out.appendSlice(allocator, lists[0]);
+                    return;
+                }
                 const emb = entity.embedding orelse return;
-                var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .out = out, .limit = self.candidate_limit };
-                self.source.nearest(allocator, self.table, .{
+                var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .source = self.source, .source_provider = self, .out = out, .limit = self.candidate_limit };
+                try self.source.nearest(allocator, self.table, .{
                     .index_name = self.ann_index_name,
                     .cache_vectors = self.cache_vectors,
                     .embedding = emb,
                     .k = self.candidate_limit,
+                    .key_prefix = self.key_prefix,
                     .vector_fields = try self.resolver.candidateVectorFields(allocator),
-                }, &ctx, ScanCtx.consume) catch |e| switch (e) {
-                    error.NearestUnsupported => return,
-                    else => return e,
-                };
+                }, &ctx, ScanCtx.consume);
             },
         }
     }
@@ -1475,6 +1536,7 @@ fn candidateLimit(cfg: *const ResolverConfig) usize {
 /// entity (by document key through the store seam). Reads whatever the worker's
 /// store can see; cross-shard entity tables need distributed reads (phase 2).
 const ExactKeyCandidateProvider = struct {
+    key_prefix: []const u8 = "",
     store: resolver_lib.ArtifactStore,
     resolver: *const resolver_lib.Resolver,
     table: []const u8,
@@ -1499,7 +1561,7 @@ const ExactKeyCandidateProvider = struct {
         const target_table = try jsonStringFieldAlloc(allocator, raw, "merged_into_table");
         defer if (target_table) |name| allocator.free(name);
         const resolved_raw = if (resolved_key) |rk|
-            if (target_table == null or std.mem.eql(u8, target_table.?, self.table)) try entityRawFromStore(allocator, self.store, rk) else null
+            if ((target_table == null or std.mem.eql(u8, target_table.?, self.table)) and (self.key_prefix.len == 0 or std.mem.startsWith(u8, rk, self.key_prefix))) try entityRawFromStore(allocator, self.store, rk) else null
         else
             null;
         defer if (resolved_raw) |rv| allocator.free(rv);
@@ -1516,6 +1578,7 @@ const PrefixCandidateProvider = struct {
     resolver: *const resolver_lib.Resolver,
     table: []const u8,
     candidate_limit: usize = default_candidate_limit,
+    key_prefix: []const u8 = "",
 
     fn provider(self: *PrefixCandidateProvider) resolver_lib.CandidateProvider {
         return .{ .ptr = self, .vtable = &vtable };
@@ -1526,6 +1589,7 @@ const PrefixCandidateProvider = struct {
         allocator: std.mem.Allocator,
         table: []const u8,
         store: resolver_lib.ArtifactStore,
+        key_prefix: []const u8 = "",
         out: *std.ArrayListUnmanaged(resolver_lib.Candidate),
         limit: usize,
         seen: usize = 0,
@@ -1542,7 +1606,7 @@ const PrefixCandidateProvider = struct {
             const target_table = try jsonStringFieldAlloc(self.allocator, logical_value, "merged_into_table");
             defer if (target_table) |name| self.allocator.free(name);
             const resolved_raw = if (resolved_key) |rk|
-                if (target_table == null or std.mem.eql(u8, target_table.?, self.table)) try entityRawFromStore(self.allocator, self.store, rk) else null
+                if ((target_table == null or std.mem.eql(u8, target_table.?, self.table)) and (self.key_prefix.len == 0 or std.mem.startsWith(u8, rk, self.key_prefix))) try entityRawFromStore(self.allocator, self.store, rk) else null
             else
                 null;
             defer if (resolved_raw) |rv| self.allocator.free(rv);
@@ -1560,15 +1624,14 @@ const PrefixCandidateProvider = struct {
         const self: *PrefixCandidateProvider = @ptrCast(@alignCast(ptr));
         const key = try self.resolver.renderKeyAlloc(allocator, entity);
         defer allocator.free(@constCast(key));
-        const slash = std.mem.indexOfScalar(u8, key, '/');
-        const prefix = if (slash) |i| key[0 .. i + 1] else key;
+        const prefix = candidatePrefix(key, self.key_prefix);
 
         const lower = try internal_keys.documentRangeLowerAlloc(allocator, prefix);
         defer allocator.free(lower);
         const upper = (try internal_keys.documentRangeUpperAlloc(allocator, prefix)) orelse return;
         defer allocator.free(upper);
 
-        var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .store = self.store, .out = out, .limit = self.candidate_limit };
+        var ctx = ScanCtx{ .allocator = allocator, .table = self.table, .store = self.store, .key_prefix = self.key_prefix, .out = out, .limit = self.candidate_limit };
         self.store.scanPrefix(lower, upper, &ctx, ScanCtx.consume) catch |e| switch (e) {
             error.ScanUnsupported => return,
             error.CandidateLimitReached => return,
@@ -2409,13 +2472,15 @@ fn enqueueReresolveBacklogWindowUntil(
 /// for review); a curator confirms it, links to another entity, or rejects it,
 /// and that decision becomes a training label.
 pub const PendingReview = struct {
-    doc_key: []u8,
-    source_artifact: []u8,
-    resolution_artifact: []u8,
-    local_id: []u8,
-    table: []u8,
-    key: []u8,
+    doc_key: []u8 = &.{},
+    source_artifact: []u8 = &.{},
+    resolution_artifact: []u8 = &.{},
+    local_id: []u8 = &.{},
+    table: []u8 = &.{},
+    key: []u8 = &.{},
     confidence: f64,
+
+    alternatives: []const resolver_lib.DocRef = &.{},
 
     pub fn deinit(self: *PendingReview, alloc: std.mem.Allocator) void {
         alloc.free(self.doc_key);
@@ -2423,6 +2488,11 @@ pub const PendingReview = struct {
         alloc.free(self.resolution_artifact);
         alloc.free(self.local_id);
         alloc.free(self.table);
+        for (self.alternatives) |ref| {
+            alloc.free(ref.table);
+            alloc.free(ref.key);
+        }
+        alloc.free(self.alternatives);
         alloc.free(self.key);
         self.* = undefined;
     }
@@ -2442,7 +2512,10 @@ pub fn listPendingReviews(
     resolvers: []const ResolverConfig,
 ) ![]PendingReview {
     var out = std.ArrayListUnmanaged(PendingReview).empty;
-    errdefer freePendingReviews(gpa, out.items);
+    errdefer {
+        for (out.items) |*review| review.deinit(gpa);
+        out.deinit(gpa);
+    }
 
     const Ctx = struct {
         gpa: std.mem.Allocator,
@@ -2457,20 +2530,25 @@ pub fn listPendingReviews(
             defer self.gpa.free(parsed_key.artifact_name);
             const cfg = resolverForResolutionArtifact(self.resolvers, parsed_key.artifact_name) orelse return;
 
-            var parsed = resolver_lib.parseResolution(self.gpa, value) catch return;
+            var parsed = resolver_lib.parseResolution(self.gpa, value) catch |err| return if (err == error.OutOfMemory) err else {};
             defer parsed.deinit();
             for (parsed.entities) |e| {
                 if (e.decision != .review) continue;
-                var review = PendingReview{
-                    .doc_key = try self.gpa.dupe(u8, parsed_key.doc_key),
-                    .source_artifact = try self.gpa.dupe(u8, cfg.source_artifact),
-                    .resolution_artifact = try self.gpa.dupe(u8, parsed_key.artifact_name),
-                    .local_id = try self.gpa.dupe(u8, e.local_id),
-                    .table = try self.gpa.dupe(u8, e.doc_ref.table),
-                    .key = try self.gpa.dupe(u8, e.doc_ref.key),
-                    .confidence = e.confidence,
-                };
+                var review = PendingReview{ .confidence = e.confidence };
                 errdefer review.deinit(self.gpa);
+                review.doc_key = try self.gpa.dupe(u8, parsed_key.doc_key);
+                review.source_artifact = try self.gpa.dupe(u8, cfg.source_artifact);
+                review.resolution_artifact = try self.gpa.dupe(u8, parsed_key.artifact_name);
+                review.local_id = try self.gpa.dupe(u8, e.local_id);
+                review.table = try self.gpa.dupe(u8, e.doc_ref.table);
+                review.key = try self.gpa.dupe(u8, e.doc_ref.key);
+                const refs = try self.gpa.alloc(resolver_lib.DocRef, e.alternatives.len);
+                @memset(refs, .{ .table = "", .key = "" });
+                review.alternatives = refs;
+                for (refs, e.alternatives) |*copy, ref| {
+                    copy.table = try self.gpa.dupe(u8, ref.table);
+                    copy.key = try self.gpa.dupe(u8, ref.key);
+                }
                 try self.out.append(self.gpa, review);
             }
         }
@@ -2587,8 +2665,10 @@ fn catchUpWindowWithOrdered(
     var seen_sequences = std.AutoHashMapUnmanaged(u64, void).empty;
     defer seen_sequences.deinit(gpa);
     ctx.seen_sequences = &seen_sequences;
-    _ = try replay_source.forEachMatchingRecord(gpa, from_sequence, .resolution, max_records, &ctx, Ctx.consume);
-    return ctx.max_seen;
+    const stats = try replay_source.forEachMatchingRecord(gpa, from_sequence, .resolution, max_records, &ctx, Ctx.consume);
+    // A batch bounded by scanned work can end on records without this hint;
+    // they need nothing, so progress covers them too.
+    return @max(ctx.max_seen, stats.last_sequence);
 }
 
 /// Erased shard store + ownership, shared with the promotion runtime so both
@@ -2612,15 +2692,20 @@ fn loadReresolveCursor(alloc: Allocator, store: *backend_erased.Store, key: []co
     return try alloc.dupe(u8, raw);
 }
 
+// §3.2a's "Catch-up progress" ride-along entry: as the ResolutionRuntime
+// doc comment below notes, crash recovery here is ordinary replay and the
+// stage is idempotent, so a reresolve cursor lost on crash just means a
+// larger (still correct) backfill window next time. Ride along instead of
+// paying a dedicated fsync.
 fn saveReresolveCursor(store: *backend_erased.Store, cursor_key: []const u8, value: []const u8) !void {
-    var txn = try store.beginWrite();
+    var txn = try store.beginBatchWithOptions(.{ .durability = .ride_along });
     errdefer txn.abort();
     try txn.put(cursor_key, value);
     try txn.commit();
 }
 
 fn clearReresolveCursor(store: *backend_erased.Store, key: []const u8) !void {
-    var txn = try store.beginWrite();
+    var txn = try store.beginBatchWithOptions(.{ .durability = .ride_along });
     errdefer txn.abort();
     txn.delete(key) catch |err| switch (err) {
         error.NotFound => {},
@@ -2677,6 +2762,8 @@ pub fn initRuntimeStore(alloc: Allocator, store: anytype) !RuntimeStoreHandle {
     return .{ .store = try backend_erased.storeFrom(alloc, store), .owned = true };
 }
 
+pub const publication_limit_retry_ms = std.time.ms_per_min;
+
 /// Managed worker that catches the resolution stage up on changed extraction
 /// artifacts. Mirrors `EnrichmentRuntime`'s lifecycle: it wraps the shard store
 /// into the erased store and runs a background loop on the `backend_runtime` io
@@ -2700,6 +2787,11 @@ pub const ResolutionRuntime = struct {
     /// used to backfill mention name embeddings for cosine/ann blocking.
     embedder: ?embedder_mod.DenseEmbedder,
     applied_sequence: @import("antfly_platform").atomic.Value(u64),
+    /// The applied sequence last written durably. With no resolvers there
+    /// is nothing to replay, so the durable watermark only bounds journal
+    /// retention and may trail the in-memory one by a bounded window
+    /// instead of costing a commit on every catch-up.
+    persisted_applied: u64 = 0,
     target_sequence: @import("antfly_platform").atomic.Value(u64),
     shutdown_flag: std.atomic.Value(bool),
     catch_up_mutex: std.atomic.Mutex = .unlocked,
@@ -2711,6 +2803,7 @@ pub const ResolutionRuntime = struct {
     /// Catalog changes and cursor advancement share catch_up_mutex so an older
     /// window cannot clear a newer configuration's restart cursor.
     backfill_pending: std.atomic.Value(bool) = .init(false),
+    publication_limit_blocked: std.atomic.Value(bool) = .init(false),
     worker_started: std.atomic.Value(bool),
     worker_mutex: Io.Mutex = .init,
     worker_cond: Io.Condition = .init,
@@ -2746,6 +2839,7 @@ pub const ResolutionRuntime = struct {
             .candidate_source = candidate_source,
             .embedder = embedder,
             .applied_sequence = .init(applied),
+            .persisted_applied = applied,
             .replay_progress = try loadReplayProgress(alloc, &store_handle.store, applied),
             .target_sequence = .init(target),
             .shutdown_flag = .init(false),
@@ -2780,6 +2874,7 @@ pub const ResolutionRuntime = struct {
     /// already wrote both cursors atomically; never reacquire catch_up_mutex or
     /// execute callbacks from the metadata refresh activity.
     pub fn notifyBackfill(self: *ResolutionRuntime) void {
+        self.notePublicationLimit(false);
         self.backfill_pending.store(true, .release);
         self.wakeWorker();
     }
@@ -2787,12 +2882,21 @@ pub const ResolutionRuntime = struct {
     pub fn stats(self: *ResolutionRuntime) types.ReplayStageStats {
         const target = self.target_sequence.load(.acquire);
         const applied = self.applied_sequence.load(.acquire);
+        const blocked = self.publication_limit_blocked.load(.acquire);
         return .{
             .enabled = target > 0 or applied < target or self.backfill_pending.load(.acquire),
             .target_sequence = target,
             .applied_sequence = applied,
             .catch_up_required = applied < target or self.backfill_pending.load(.acquire),
+            .blocked = blocked,
+            .blocked_reason = if (blocked) "resolver_publication_working_set_limit" else "",
         };
+    }
+
+    pub fn notePublicationLimit(self: *ResolutionRuntime, blocked: bool) void {
+        const previous = self.publication_limit_blocked.swap(blocked, .acq_rel);
+        if (blocked and !previous)
+            std.log.warn("resolution replay blocked by the publication working-set limit", .{});
     }
 
     /// Inject (or clear) the cross-shard candidate source after construction.
@@ -2882,8 +2986,11 @@ pub const ResolutionRuntime = struct {
         self.pending_replay_record = null;
     }
 
+    // Within-window preparation progress, same ride-along category as
+    // saveReresolveCursor above (§3.2a): lost on crash, replay restarts the
+    // window from applied_sequence and redoing it is idempotent.
     fn saveReplayProgress(self: *ResolutionRuntime, progress: ?ReplayProgress) !void {
-        var write = try self.store_handle.store.beginWrite();
+        var write = try self.store_handle.store.beginBatchWithOptions(.{ .durability = .ride_along });
         errdefer write.abort();
         if (progress) |value| {
             const raw = try std.json.Stringify.valueAlloc(self.alloc, value, .{});
@@ -2902,6 +3009,7 @@ pub const ResolutionRuntime = struct {
         // acknowledged by an earlier empty scan.
         const target = self.target_sequence.load(.acquire);
         const applied = self.applied_sequence.load(.acquire);
+        var scan: replay_source_mod.MatchingRecordStats = .{};
         if (self.pending_replay_record == null) {
             const Capture = struct {
                 fn consume(ptr: *anyopaque, sequence: u64, payload: []const u8) anyerror!void {
@@ -2913,10 +3021,21 @@ pub const ResolutionRuntime = struct {
                     runtime.pending_replay_record = .{ .sequence = sequence, .raw = raw, .decoded = decoded };
                 }
             };
-            _ = try self.replay_source.forEachMatchingRecord(self.alloc, applied, .resolution, 1, self, Capture.consume);
+            scan = try self.replay_source.forEachMatchingRecord(self.alloc, applied, .resolution, 1, self, Capture.consume);
         }
         const record = if (self.pending_replay_record) |*value| value else {
             if (self.replay_progress != null) return error.InvalidResolutionReplayCursor;
+            self.notePublicationLimit(false);
+            // A scan that stopped at its entry cap examined only a prefix:
+            // advance through what it verified holds no resolution work, not
+            // to the target.
+            if (scan.scan_budget_exhausted) {
+                if (scan.last_sequence > applied) {
+                    try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, scan.last_sequence);
+                    self.applied_sequence.store(scan.last_sequence, .release);
+                }
+                return;
+            }
             try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, target);
             self.applied_sequence.store(target, .release);
             return;
@@ -2972,6 +3091,8 @@ pub const ResolutionRuntime = struct {
         try processRecordKeys(self.alloc, resolvers, store, null, keys, self.write_ctx, self.write_fn, self.candidate_source, self.embedder);
     }
 
+    const no_resolver_persist_window: u64 = 1024;
+
     fn catchUpLocked(self: *ResolutionRuntime, single_window: bool, max_records: usize) !void {
         while (true) {
             const target = self.target_sequence.load(.acquire);
@@ -2995,8 +3116,15 @@ pub const ResolutionRuntime = struct {
                 self.alloc.free(resolvers);
             }
             if (resolvers.len == 0) {
-                // No resolver configured; advance so the hint does not rescan.
-                try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, target);
+                self.notePublicationLimit(false);
+                // No resolver configured; advance so the hint does not
+                // rescan. Persist only once the durable watermark trails by
+                // a whole window: this would otherwise be a background
+                // commit on every primary write.
+                if (target -| self.persisted_applied >= no_resolver_persist_window) {
+                    try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, target);
+                    self.persisted_applied = target;
+                }
                 self.applied_sequence.store(target, .release);
                 return;
             }
@@ -3022,12 +3150,15 @@ pub const ResolutionRuntime = struct {
                 self.ordered_writer,
             );
             if (max_seen <= applied) {
+                self.notePublicationLimit(false);
                 // No matching records in (applied, target]; advance to target.
                 try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, target);
+                self.persisted_applied = target;
                 self.applied_sequence.store(target, .release);
                 return;
             }
             try enrichment_state.saveAppliedSequence(self.store_handle.store, scope_name, max_seen);
+            self.persisted_applied = max_seen;
             self.applied_sequence.store(max_seen, .release);
             if (single_window) return;
             // Loop to process the next window if max_seen is still below target.
@@ -3082,7 +3213,7 @@ pub const ResolutionRuntime = struct {
             return .{};
         }
 
-        const resolvers = try self.index_manager.listResolvers(self.alloc);
+        const resolvers = try self.index_manager.listResolverBackfillDescriptors(self.alloc);
         defer {
             for (resolvers) |*cfg| cfg.deinit(self.alloc);
             self.alloc.free(resolvers);
@@ -3166,7 +3297,9 @@ pub const ResolutionRuntime = struct {
             // Accepted queue admission is not a completed publication. These
             // states keep the replay cursor pending and retry without turning
             // normal Raft/catalog convergence into a warning on every poll.
+            if (self.publication_limit_blocked.load(.acquire)) return publication_limit_retry_ms;
             switch (err) {
+                error.ResourceTemporarilyUnavailable => return 250,
                 error.ArtifactPublicationPending,
                 error.ArtifactCatalogDrift,
                 error.EnrichmentSourceChanged,
@@ -3980,6 +4113,43 @@ test "processRecordKeys fans one source artifact out to all consuming resolvers"
     try testing.expectEqual(@as(u64, 1), writer.handoff_calls);
 }
 
+test "event identity sibling inputs exclude event-only reverse dependencies" {
+    const Probe = struct {
+        reads: usize = 0,
+        fn get(ptr: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.reads += 1;
+            return error.TestUnexpectedResult;
+        }
+        fn put(_: *anyopaque, _: []const u8, _: []const u8) anyerror!void {
+            return error.TestUnexpectedResult;
+        }
+        fn delete(_: *anyopaque, _: []const u8) anyerror!void {
+            return error.TestUnexpectedResult;
+        }
+    };
+    const a = testing.allocator;
+    var configs = [_]ResolverConfig{
+        .{ .name = "events", .table = "events", .source_artifact = "kg", .resolution_artifact = "events_resolved", .key_template = "event/{{ hash _entity.event_identity }}", .labels = &.{ "event", "Event" } },
+        .{ .name = "entities", .table = "entities", .source_artifact = "kg", .resolution_artifact = "entities_resolved", .key_template = "entity/{{ slug _entity.text }}" },
+    };
+    var probe: Probe = .{};
+    const store: resolver_lib.ArtifactStore = .{ .ptr = &probe, .vtable = &.{ .get = Probe.get, .put = Probe.put, .delete = Probe.delete } };
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "kg");
+    defer a.free(key);
+    var source = (try parseSourceArtifactKeyAlloc(a, key)).?;
+    defer source.deinit(a);
+    try testing.expect(try siblingResolutionsJsonAlloc(a, &configs, &configs[1], store, source, &.{}) == null);
+    try testing.expectEqual(@as(usize, 0), probe.reads);
+    // A mixed or catch-all sibling can contain non-event participants and
+    // still must be read and fenced; do not weaken those causal dependencies.
+    configs[0].labels = &.{ "event", "person" };
+    try testing.expectError(error.TestUnexpectedResult, siblingResolutionsJsonAlloc(a, &configs, &configs[1], store, source, &.{}));
+    configs[0].labels = &.{};
+    try testing.expectError(error.TestUnexpectedResult, siblingResolutionsJsonAlloc(a, &configs, &configs[1], store, source, &.{}));
+    try testing.expectEqual(@as(usize, 2), probe.reads);
+}
+
 test "changed sibling resolution re-drives event identity onto canonical participant keys" {
     const alloc = testing.allocator;
     // Events resolver FIRST so the initial pass computes event identity
@@ -4659,7 +4829,7 @@ test "listPendingReviews collects review-band mentions awaiting curation" {
     try store.put(res_a,
         \\{"config_generation":1,"entities":[
         \\  {"local_id":"e0","doc_ref":{"table":"entities","key":"person/ada_lovelace"},"confidence":0.98,"decision":"match"},
-        \\  {"local_id":"e1","doc_ref":{"table":"entities","key":"person/a_lovelace"},"confidence":0.72,"decision":"review"}
+        \\  {"local_id":"e1","doc_ref":{"table":"entities","key":"person/a_lovelace"},"confidence":0.72,"decision":"review","alternatives":[{"table":"entities","key":"person/ada"},{"table":"entities","key":"person/augusta"}]}
         \\]}
     );
     // A second document with a review-band mention.
@@ -4686,6 +4856,8 @@ test "listPendingReviews collects review-band mentions awaiting curation" {
             saw_a = true;
             try testing.expectEqualStrings("e1", r.local_id);
             try testing.expectEqualStrings("person/a_lovelace", r.key);
+            try testing.expectEqual(2, r.alternatives.len);
+            try testing.expectEqualStrings("person/ada", r.alternatives[0].key);
         } else if (std.mem.eql(u8, r.doc_key, "doc:b")) {
             saw_b = true;
             try testing.expectEqualStrings("org/antflyish", r.key);
@@ -5190,6 +5362,7 @@ test "SourceCandidateProvider ann blocking links via cross-shard nearest neighbo
         \\{ "canonical_name": "Ada Lovelace", "label": "person", "name_embedding": [0.1, 0.2, 0.3, 0.4] }
     );
 
+    try testing.expectError(error.NearestUnsupported, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, null, null));
     const outcome = (try processChangedExtraction(alloc, &resolvers, store, null, extraction_key, remote.candidateSource(), null)).?;
     defer alloc.free(outcome.resolution_key);
     try testing.expectEqualStrings("entities", remote.last_table);
@@ -5303,6 +5476,12 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
 
     const Embed = struct {
         var batches: usize = 0;
+        fn unavailableSingle(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: u32) ![]f32 {
+            return error.ResourceTemporarilyUnavailable;
+        }
+        fn unavailable(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const []const u8, _: u32) ![]const []const f32 {
+            return error.ResourceTemporarilyUnavailable;
+        }
         fn batch(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, name: []const u8, texts: []const []const u8, dims: u32) ![]const []const f32 {
             batches += 1;
             try testing.expectEqual(@as(usize, 1), texts.len);
@@ -5321,8 +5500,22 @@ test "SourceCandidateProvider ann blocking generates missing mention embeddings"
     var vtable = FakeCandidateSource.vtable;
     Embed.batches = 0;
     vtable.embed_mention = null;
-    vtable.embed_mentions = Embed.batch;
+    vtable.embed_mentions = Embed.unavailable;
     const source: CandidateSource = .{ .ptr = &remote, .vtable = &vtable };
+    try testing.expectError(error.ResourceTemporarilyUnavailable, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    vtable.embed_mentions = null;
+    vtable.embed_mention = Embed.unavailableSingle;
+    try testing.expectError(error.ResourceTemporarilyUnavailable, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    var supplied_only = resolvers;
+    supplied_only[0].name_embedding = "";
+    supplied_only[0].name_embedding_dims = 0;
+    try testing.expectError(error.MissingMentionEmbedding, processChangedExtraction(alloc, &supplied_only, store, null, extraction_key, source, null));
+    vtable.embed_mention = null;
+    vtable.embed_mentions = Embed.batch;
+    vtable.nearest = null;
+    try testing.expectError(error.NearestUnsupported, processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null));
+    vtable.nearest = FakeCandidateSource.vtable.nearest;
+    Embed.batches = 0;
     const outcome = (try processChangedExtraction(alloc, &resolvers, store, null, extraction_key, source, null)).?;
     defer alloc.free(outcome.resolution_key);
     try testing.expectEqual(@as(usize, 1), Embed.batches);
@@ -5747,5 +5940,123 @@ test "SourceCandidateProvider ANN batches unique vectors and bulk hydrates share
     for (lists) |list| {
         try testing.expectEqual(@as(usize, 1), list.len);
         try testing.expectEqualStrings("person/ada", list[0].resolved_doc_ref.?.key);
+    }
+}
+
+// Unscoped native recipes retain their historical label-prefix behavior.
+// Scoped recipes include the complete rendered namespace/label, not just the
+// first slash in a multi-component key. This bounds the scan before its limit.
+fn candidatePrefix(key: []const u8, scope: []const u8) []const u8 {
+    const slash = if (scope.len == 0) std.mem.indexOfScalar(u8, key, '/') else std.mem.lastIndexOfScalar(u8, key, '/');
+    return if (slash) |i| key[0 .. i + 1] else key;
+}
+
+test "SourceCandidateProvider scopes multi-component prefixes before limits and skips foreign redirects" {
+    const a = testing.allocator;
+    const Fake = struct {
+        fn get(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!?[]u8 {
+            return error.UnexpectedPointRead;
+        }
+        fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, prefix: []const u8, opts: CandidateSource.ScanOptions, ctx: *anyopaque, consume: CandidateSource.Consume) anyerror!void {
+            try testing.expectEqualStrings("source/ours/person/", prefix);
+            try testing.expectEqual(@as(usize, 1), opts.limit);
+            try consume(ctx, "source/ours/person/alice", "{\"canonical_name\":\"Alice\",\"label\":\"person\",\"merged_into\":\"source/foreign/alice\",\"merged_into_table\":\"foreign\"}");
+        }
+        fn getMany(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const []const u8, _: *anyopaque, _: CandidateSource.Consume) anyerror!void {
+            return error.UnexpectedPointRead;
+        }
+    };
+    var fake: u8 = 0;
+    var resolver = try resolver_lib.Resolver.initFromParts(a, "entities", "source/ours/{{ slug _entity.label }}/{{ slug _entity.text }}", .{}, true, "");
+    defer resolver.deinit();
+    var provider = SourceCandidateProvider{ .source = .{ .ptr = &fake, .vtable = &.{ .get = Fake.get, .get_many = Fake.getMany, .scan_prefix = Fake.scan } }, .resolver = &resolver, .table = "entities", .mode = .prefix, .ann_index_name = "", .candidate_limit = 1, .key_prefix = "source/ours/" };
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    var lists: [1][]const resolver_lib.Candidate = undefined;
+    try provider.provider().candidatesForBatch(scratch.allocator(), &.{.{ .local_id = "one", .label = "person", .text = "Alice" }}, &lists);
+    try testing.expectEqual(@as(usize, 0), lists[0].len);
+}
+
+test "SourceCandidateProvider ann blocking unions lexical candidates before scoring" {
+    const Fake = struct {
+        fn nearest(_: *anyopaque, _: std.mem.Allocator, _: []const u8, query: CandidateSource.NearestQuery, ctx: *anyopaque, consume: CandidateSource.Consume) anyerror!void {
+            try testing.expectEqual(2, query.k);
+            try consume(ctx, "person/brooke", "{\"label\":\"person\",\"canonical_name\":\"Brooke\"}");
+            if (query.lexical) |l| {
+                try testing.expectEqualStrings("vec", l.vector_index);
+                try testing.expectEqualStrings("vector", query.vector_fields[0]);
+                try testing.expectEqual(2, query.embedding.len);
+                try testing.expectEqualStrings("surname", l.field);
+                try testing.expectEqualStrings("Brook", l.text);
+                try testing.expectEqualStrings("names", query.index_name);
+                try consume(ctx, "person/brook", "{\"label\":\"person\",\"canonical_name\":\"Ada Brook\"}");
+            }
+        }
+    };
+    const a = testing.allocator;
+    var fake = FakeCandidateSource{ .alloc = a };
+    defer fake.deinit();
+    var resolver = try resolver_lib.Resolver.initFromParts(a, "entities", "person/{{ slug _entity.text }}", .{}, false,
+        \\{"comparisons":[{"name":"name","left":"name_embedding","right":"vector","levels":[{"when":"cosine > 0.9","weight":2},{"else":true,"weight":0}]}],"blocking":{"index":"names","field":"surname"}}
+    );
+    defer resolver.deinit();
+    var provider = SourceCandidateProvider{ .source = .{ .ptr = &fake, .vtable = &.{ .get = FakeCandidateSource.getFn, .nearest = Fake.nearest } }, .resolver = &resolver, .table = "entities", .mode = .ann, .ann_index_name = "vec", .candidate_limit = 2 };
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const entity: resolver_lib.ExtractedEntity = .{ .local_id = "one", .label = "person", .text = "Brook", .embedding = &.{ 1, 0 } };
+    var lists: [1][]const resolver_lib.Candidate = undefined;
+    try SourceCandidateProvider.candidatesForBatch(&provider, arena.allocator(), &.{entity}, &lists);
+    try testing.expectEqual(2, lists[0].len);
+    try testing.expectEqualStrings("person/brook", lists[0][1].doc_ref.key);
+}
+
+test "SourceCandidateProvider refreshes retained candidates on lexical revision changes" {
+    const Source = struct {
+        epoch: u8 = 1,
+        fn revisions(ptr: *anyopaque, _: Allocator, _: []const u8, index: []const u8, _: []const u8) anyerror!CandidateSource.Revisions {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .candidates = @as([32]u8, @splat(if (std.mem.eql(u8, index, "names")) self.epoch else 0)) };
+        }
+        fn nearest(ptr: *anyopaque, _: Allocator, _: []const u8, query: CandidateSource.NearestQuery, ctx: *anyopaque, consume: CandidateSource.Consume) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (query.lexical != null and self.epoch > 1) try consume(ctx, "person/ada", "{\"label\":\"person\",\"canonical_name\":\"Ada\"}");
+        }
+        fn get(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    const a = testing.allocator;
+    var source = Source{};
+    const candidates: CandidateSource = .{ .ptr = &source, .vtable = &.{ .get = Source.get, .nearest = Source.nearest, .revisions = Source.revisions } };
+    var map = MapStore{ .alloc = a };
+    defer map.deinit();
+    const key = try internal_keys.artifactNamedPrefixAlloc(a, "doc", "asset", "kg");
+    defer a.free(key);
+    try map.store().put(key,
+        \\{"entities":[{"id":"e","label":"person","text":"Ada","embedding":[1,0]}]}
+    );
+    var configs = [_]ResolverConfig{.{
+        .name = "r",
+        .table = "people",
+        .source_artifact = "kg",
+        .resolution_artifact = "resolved",
+        .key_template = "person/{{uslug _entity.text}}",
+        .candidate_search = "ann",
+        .candidate_ann_index = "vec",
+        .scorer_json =
+        \\{"comparisons":[],"blocking":{"index":"names","field":"name"},"combine":{"bias":2}}
+        ,
+        .config_generation = 1,
+    }};
+    for ([_]resolver_lib.Decision{ .new, .match }) |expected| {
+        const result = (try processChangedExtraction(a, &configs, map.store(), null, key, candidates, null)).?;
+        defer a.free(result.resolution_key);
+        const raw = (try map.store().get(a, result.resolution_key)).?;
+        defer a.free(raw);
+        var parsed = try resolver_lib.parseResolution(a, raw);
+        defer parsed.deinit();
+        try testing.expectEqual(expected, parsed.entities[0].decision);
+        source.epoch += 1;
+        configs[0].config_generation += 1;
     }
 }

@@ -24,7 +24,39 @@ pub const resolver_key = "\x00\x00__metadata__:resolvers";
 pub const ordered_key = "\x00\x00__metadata__:ordered_artifact_catalog";
 pub const local_key = "\x00\x00__metadata__:artifact_inventory";
 
-pub const max_effect_protocol: u16 = 18;
+pub fn isCatalogKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, index_key) or std.mem.eql(u8, key, enrichment_key) or std.mem.eql(u8, key, resolver_key);
+}
+
+/// The common DocStore writer refreshes this identity atomically with every
+/// catalog put/delete. Readiness and restore audits still use `local`, which
+/// independently checks all bytes. Publication reads only this bounded record.
+pub fn publicationIdentity(txn: anytype) !?LocalBinding {
+    const raw = try get(txn, local_key);
+    if (raw.len == 0) return null;
+    if (raw.len != 40) return error.ArtifactCatalogCorrupt;
+    const epoch = std.mem.readInt(u64, raw[0..8], .little);
+    if (epoch == 0) return error.ArtifactCatalogCorrupt;
+    return .{ .epoch = epoch, .digest = raw[8..40].* };
+}
+
+pub fn requirePublicationDigest(txn: anytype, expected: [32]u8) !void {
+    if (try publicationIdentity(txn)) |identity| {
+        if (!std.mem.eql(u8, &identity.digest, &expected)) return error.EnrichmentSourceChanged;
+    } else {
+        // Older stores install the witness only after checking current bytes
+        // under the writer. No format migration or repeated catalog scan.
+        if (!std.mem.eql(u8, &(try catalogs(txn)).digest(), &expected)) return error.EnrichmentSourceChanged;
+        try refresh(txn);
+    }
+}
+
+pub const dense_artifact_flags_protocol: u16 = 19;
+/// One revision-bound scalar replacement may also retire its prior windows.
+pub const scalar_window_retirement_protocol: u16 = 20;
+pub const artifact_seed_protocol: u16 = 21;
+pub const document_reader_provenance_protocol: u16 = 22;
+pub const max_effect_protocol: u16 = document_reader_provenance_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -55,7 +87,7 @@ pub const Catalogs = struct {
     /// Select capabilities from this immutable definition cut, independently
     /// of the database's monotonic reader floor. Resolver/producer receipts
     /// need protocol 15; grouped producer ownership needs protocol 16.
-    /// Base dense and sparse vectors need protocol 17; scoped chunk vectors need protocol 18.
+    /// Base vectors need protocol 17 and scoped chunk vectors need protocol 18.
     pub fn requiredEffectProtocol(self: Catalogs, alloc: std.mem.Allocator) !u16 {
         const enrichments = @import("catalog/enrichment_catalog.zig");
         const producers = if (self.enrichments.len != 0)
@@ -66,16 +98,33 @@ pub const Catalogs = struct {
             for (producers) |*cfg| cfg.deinit(alloc);
             alloc.free(producers);
         }
+        for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
         var required: u16 = if (producers.len != 0) 15 else 14;
         for (producers) |cfg| if (cfg.group_source_json.len != 0 or cfg.prior_context_json.len != 0) {
             required = 16;
+        };
+        // Context-source assets publish with an execution identity bound to
+        // their rendered context, admitted from protocol 17.
+        for (producers) |cfg| if (cfg.kind == .asset and cfg.context_sources_json.len != 0) {
+            required = @max(required, 17);
         };
         if (self.indexes.len != 0) {
             const indexes = @import("catalog/index_manager.zig");
             const configs = try indexes.deserializeCatalog(alloc, self.indexes);
             defer @import("types.zig").freeIndexConfigs(alloc, configs);
             for (configs) |cfg| {
-                if (try indexes.onlineGeneratedChunkVectorConfig(alloc, cfg, producers)) return 18;
+                if (cfg.kind == .graph) {
+                    var graph = try indexes.parseGraphConfig(alloc, cfg.config_json);
+                    defer graph.deinit(alloc);
+                    for (graph.edge_type_configs) |edge| {
+                        if (edge.topology == .dag) {
+                            required = @max(required, 16);
+                            break;
+                        }
+                    }
+                }
+                if (try indexes.denseArtifactFlagsRequired(alloc, cfg)) return dense_artifact_flags_protocol;
+                if (try indexes.onlineGeneratedChunkVectorConfig(alloc, cfg, producers)) required = @max(required, 18);
                 if (try indexes.onlineBaseGeneratedVectorConfig(alloc, cfg, producers)) required = @max(required, 17);
             }
         }
@@ -105,13 +154,26 @@ pub const Catalogs = struct {
     pub fn jsonStringify(self: Catalogs, stream: anytype) @TypeOf(stream.*).Error!void {
         // AIDX contains arbitrary generation/count bytes, not UTF-8. Catalog
         // control messages are bounded and occur once per schema/copy epoch.
-        try @import("relational_integrity_json.zig").write(self, stream);
+        try @import("relational/integrity/json.zig").write(self, stream);
+    }
+
+    pub fn graphConfig(self: Catalogs, name: []const u8, generation: u64) ![]const u8 {
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(self.indexes);
+        while (try indexes.next()) |index| {
+            if (index.kind == 3 and index.generation == generation and std.mem.eql(u8, index.name, name)) return index.config;
+        }
+        return error.InvalidDagDomain;
     }
 
     /// Compatibility is about definitions, not owner-local physical generation
     /// numbers or catalog insertion order. Exact `digest` still binds all bytes.
     pub fn semanticDigest(self: Catalogs, alloc: std.mem.Allocator) ![32]u8 {
         return @import("artifact_semantics.zig").digest(alloc, self.indexes, self.enrichments, self.resolvers);
+    }
+
+    pub fn matchesSemanticDigest(self: Catalogs, alloc: std.mem.Allocator, expected: [32]u8) !bool {
+        if (std.meta.eql(expected, try self.semanticDigest(alloc))) return true;
+        return std.meta.eql(expected, try @import("artifact_semantics.zig").legacyDigest(alloc, self.indexes, self.enrichments, self.resolvers));
     }
 
     pub fn digest(self: Catalogs) [32]u8 {
@@ -132,13 +194,213 @@ pub const Catalogs = struct {
         self.* = undefined;
     }
 };
+/// The ordered source generation is read under the same cut as its rows.
+pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8) !?u64 {
+    const catalog = (try load(scratch, txn)) orelse return null;
+    defer catalog.deinit();
+    if (!std.mem.eql(u8, &catalog.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
+    if (catalog.value.command.catalogs.indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(catalog.value.command.catalogs.indexes);
+    var generation: ?u64 = null;
+    while (try entries.next()) |entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        if (entry.kind != 3 or generation != null) return error.GraphConstraintRevisionChanged;
+        generation = entry.generation;
+    }
+    return generation;
+}
+
+/// Missing generations have no ordered contributors. The fenced scan still
+/// visits all primary rows and artifacts for the proposed generation.
+pub fn requireScanGeneration(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64) !void {
+    if (try sourceGraphGeneration(scratch, txn, namespace, name)) |existing| {
+        if (generation != existing) return error.GraphConstraintRevisionChanged;
+    }
+    const local_indexes = try get(txn, index_key);
+    if (local_indexes.len == 0) return;
+    var installed = try @import("artifact_catalog_view.zig").Iterator.init(local_indexes);
+    while (try installed.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, name) and (entry.kind != 3 or entry.generation != generation))
+            return error.GraphConstraintRevisionChanged;
+    }
+}
+
+fn dagResolverEnvelope(a: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const resolver = @import("catalog/resolver_catalog.zig");
+    const catalog = if (raw.len == 0) "[]" else raw;
+    if (try resolver.catalogReaderVersion(a, catalog) >= resolver.dag_constraint_reader_version) return raw;
+    return resolver.versionedCatalog(a, catalog, resolver.dag_constraint_reader_version);
+}
+
+/// A database opened by an earlier binary must not admit writes while a DAG
+/// source cut or a certified domain is present. Persist the permanent floor
+/// alongside the fence, including the baseline of a pending format reservation.
+pub fn stageDagReaderFloor(scratch: std.mem.Allocator, txn: anytype) !void {
+    const resolver = @import("catalog/resolver_catalog.zig");
+    const floor = resolver.dag_constraint_reader_version;
+    const previous = try resolver.readAuthoritativeReaderVersion(txn, resolver.supported_reader_version);
+    if (previous >= floor) return;
+    const effective = try resolver.readMinimumReaderVersion(txn, resolver.supported_reader_version);
+    if ((try get(txn, resolver.replacement_reader_base_key)).len != 0)
+        try txn.put(resolver.replacement_reader_base_key, try resolver.readerVersionBytes(floor));
+    try txn.put(resolver.minimum_reader_key, try resolver.readerVersionBytes(@max(floor, effective)));
+    const raw = try get(txn, resolver_key);
+    const envelope = try dagResolverEnvelope(scratch, raw);
+    if (!std.mem.eql(u8, raw, envelope)) {
+        try @import("relational/integrity/topology.zig").requireUnfencedOrUnchanged(txn, resolver_key, envelope);
+        try txn.put(resolver_key, envelope);
+    }
+}
+
+/// Plan the authority catalog while the requested graph is still hidden.
+pub fn activationCandidate(scratch: std.mem.Allocator, txn: anytype, request: @import("dag_activation_contract.zig").CandidateRequest) !?Command {
+    // A fresh root persists its configured namespace at the ordered acquire.
+    // The routed reader verifies that configuration even before the first row.
+    if (try @import("doc_identity.zig").loadNamespaceTxn(txn)) |stored| {
+        if (!std.mem.eql(u8, &@import("online_source_contract.zig").namespaceBytes(stored), &request.namespace))
+            return error.GraphConstraintOwnerChanged;
+    }
+    if (request.preflight_source) {
+        try requireScanGeneration(scratch, txn, request.namespace, request.index_name, request.generation);
+        return null;
+    }
+    const manager = @import("catalog/index_manager.zig");
+    var config = try manager.parseGraphActivationConfig(scratch, request.config_json);
+    defer config.deinit(scratch);
+    for (config.edge_type_configs) |edge| {
+        if (edge.topology == .dag) break;
+    } else return error.InvalidDagDomain;
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (binding.requireDeclaredForProducer(scratch, txn, request.namespace, request.index_name, request.generation, request.config_json)) |_| {
+        return null;
+    } else |err| if (err != error.GraphConstraintNotReady) return err;
+    try requireScanGeneration(scratch, txn, request.namespace, request.index_name, request.generation);
+    // Copy all borrowed catalog values before the next store operation.
+    var candidate = try copyCatalogs(scratch, txn);
+    candidate.resolvers = try dagResolverEnvelope(scratch, candidate.resolvers);
+    candidate.indexes = try manager.catalogWithGraphDeclaration(scratch, candidate.indexes, .{
+        .kind = .graph,
+        .name = request.index_name,
+        .coverage_generation = request.generation,
+        .config_json = request.config_json,
+    });
+    var observed = try status(scratch, txn, request.namespace);
+    observed.ready = observed.ready and std.mem.eql(u8, &candidate.digest(), &observed.local.digest);
+    return try desiredCommand(scratch, txn, request.namespace, candidate, observed, 16);
+}
+
+pub const DagActivation = struct {
+    index_name: []const u8,
+    table_identity: [16]u8,
+    proofs: []const @import("artifact_publication.zig").LocalDagBinding.Activation,
+};
+
+pub const DagActivationTarget = struct {
+    index_name: []const u8,
+    table_identity: [16]u8,
+    edge_types: []const []const u8,
+};
+
+/// Derive the exact terminal proofs from the pinned manifest and destination
+/// catalog. The ordered writer checks those proofs against durable progress.
+/// All generated storage belongs to the caller's scratch arena.
+pub fn planDagActivationPublication(
+    alloc: std.mem.Allocator,
+    manifest: @import("dag_activation_contract.zig").ScanManifest,
+    command: Command,
+    targets: []const DagActivationTarget,
+    owner_epoch: u64,
+) !Command {
+    if (command.dag_activations != null or owner_epoch == 0 or
+        !std.mem.eql(u8, &command.namespace, &manifest.authority_namespace))
+        return error.InvalidArtifactCatalogCommand;
+
+    var remaining: std.AutoHashMapUnmanaged([32]u8, []const @import("dag_activation_contract.zig").ScanRoot) = .empty;
+    defer remaining.deinit(alloc);
+    for (manifest.domains) |domain| try remaining.put(alloc, domain.id, domain.roots);
+    const activations = try alloc.alloc(DagActivation, targets.len);
+    for (targets, activations) |target, *activation| {
+        var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+        const declaration = while (try entries.next()) |entry| {
+            if (entry.kind == 3 and std.mem.eql(u8, entry.name, target.index_name)) break entry;
+        } else return error.InvalidArtifactCatalogCommand;
+        const config = std.json.parseFromSlice(struct {
+            edge_types: []const struct { name: []const u8, topology: ?[]const u8 = null, field: ?[]const u8 = null },
+        }, alloc, declaration.config, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidArtifactCatalogCommand,
+        };
+        defer config.deinit();
+        var dag_types: usize = 0;
+        for (config.value.edge_types) |edge| {
+            if (std.mem.eql(u8, edge.topology orelse "", "dag")) dag_types += 1;
+        }
+        if (dag_types != target.edge_types.len) return error.InvalidArtifactCatalogCommand;
+        const proofs = try alloc.alloc(@import("artifact_publication.zig").LocalDagBinding.Activation, target.edge_types.len);
+        for (target.edge_types, proofs, 0..) |edge_type, *proof, index| {
+            if (index != 0 and std.mem.order(u8, target.edge_types[index - 1], edge_type) != .lt)
+                return error.InvalidArtifactCatalogCommand;
+            const field = for (config.value.edge_types) |edge| {
+                if (std.mem.eql(u8, edge.name, edge_type) and std.mem.eql(u8, edge.topology orelse "", "dag")) break edge.field;
+            } else return error.InvalidArtifactCatalogCommand;
+            const id = try @import("../../graph/dag_authority.zig").domain(target.table_identity, declaration.generation, target.index_name, edge_type);
+            const source = remaining.fetchRemove(id) orelse return error.InvalidArtifactCatalogCommand;
+            for (source.value) |root| {
+                if (root.generation != declaration.generation or (root.field_name == null) != (field == null) or
+                    (field != null and !std.mem.eql(u8, root.field_name.?, field.?)) or
+                    !std.mem.eql(u8, root.index_name, target.index_name) or !std.mem.eql(u8, root.edge_type, edge_type))
+                    return error.InvalidArtifactCatalogCommand;
+            }
+            const cursor = try manifest.terminalCursor(id);
+            proof.* = .{
+                .edge_type = edge_type,
+                .owner_epoch = owner_epoch,
+                .proof = .{ .scanned = .{ .snapshot = manifest.fence.snapshot, .after = try alloc.dupe(u8, &cursor) } },
+            };
+        }
+        activation.* = .{ .index_name = target.index_name, .table_identity = target.table_identity, .proofs = proofs };
+    }
+    if (remaining.count() != 0) return error.InvalidArtifactCatalogCommand;
+    var result = command;
+    result.dag_activations = activations;
+    try result.validate();
+    return result;
+}
+
 pub const Command = struct {
     namespace: [24]u8,
     previous: ?Binding = null,
     binding: Binding,
     catalogs: Catalogs,
+    dag_activations: ?[]const DagActivation = null,
+
+    pub fn nativeJsonSkipField(self: Command, name: []const u8) bool {
+        return std.mem.eql(u8, name, "dag_activations") and self.dag_activations == null;
+    }
+
+    pub fn jsonStringify(self: Command, stream: anytype) @TypeOf(stream.*).Error!void {
+        try stream.beginObject();
+        inline for (comptime std.meta.fieldNames(Command)) |name| {
+            if (!self.nativeJsonSkipField(name)) {
+                try stream.objectField(name);
+                if (comptime std.mem.eql(u8, name, "dag_activations")) {
+                    try @import("relational/integrity/json.zig").writeCompact(self.dag_activations, stream);
+                } else try stream.write(@field(self, name));
+            }
+        }
+        try stream.endObject();
+    }
 
     pub fn validate(self: Command) !void {
+        if (self.dag_activations) |activations| {
+            if (self.binding.effect_protocol < 16 or activations.len == 0 or activations.len > 64)
+                return error.InvalidArtifactCatalogCommand;
+            for (activations, 0..) |activation, i| {
+                if (activation.index_name.len == 0 or activation.proofs.len == 0 or activation.proofs.len > 64 or
+                    (i != 0 and std.mem.order(u8, activations[i - 1].index_name, activation.index_name) != .lt))
+                    return error.InvalidArtifactCatalogCommand;
+            }
+        }
         const previous_epoch = if (self.previous) |p| p.epoch else 0;
         if (!self.binding.valid() or previous_epoch == std.math.maxInt(u64) or self.binding.epoch != previous_epoch + 1 or
             !std.mem.eql(u8, &self.binding.digest, &self.catalogs.digest()) or
@@ -147,12 +409,28 @@ pub const Command = struct {
             return error.InvalidArtifactCatalogCommand;
         {
             const semantic = self.binding.semantic_digest;
-            const actual = self.catalogs.semanticDigest(std.heap.page_allocator) catch return error.InvalidArtifactCatalogCommand;
-            if (!std.mem.eql(u8, &semantic, &actual)) return error.InvalidArtifactCatalogCommand;
+            if (!(self.catalogs.matchesSemanticDigest(std.heap.page_allocator, semantic) catch return error.InvalidArtifactCatalogCommand)) return error.InvalidArtifactCatalogCommand;
         }
     }
 };
 pub const Ordered = struct { command: Command, applied_index: u64 };
+
+fn activationPlansEqual(a: []const DagActivation, b: []const DagActivation) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (!std.mem.eql(u8, left.index_name, right.index_name) or
+            !std.mem.eql(u8, &left.table_identity, &right.table_identity) or
+            left.proofs.len != right.proofs.len) return false;
+        for (left.proofs, right.proofs) |x, y| {
+            if (!std.mem.eql(u8, x.edge_type, y.edge_type) or x.owner_epoch != y.owner_epoch or
+                std.meta.activeTag(x.proof) != std.meta.activeTag(y.proof)) return false;
+            if (x.proof == .scanned and (!std.mem.eql(u8, &x.proof.scanned.snapshot, &y.proof.scanned.snapshot) or
+                !std.mem.eql(u8, x.proof.scanned.after, y.proof.scanned.after))) return false;
+        }
+    }
+    return true;
+}
+
 pub const LocalBinding = struct { epoch: u64, digest: [32]u8 };
 pub const Status = struct { ordered: ?Binding, applied_index: u64, local: LocalBinding, ready: bool };
 
@@ -165,6 +443,7 @@ pub fn desiredCommand(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8,
         defer installed.deinit();
         var command = installed.value.command;
         command.catalogs = catalogs_value;
+        command.dag_activations = null;
         return command;
     }
     return .{ .namespace = namespace, .previous = observed.ordered, .binding = .{
@@ -192,6 +471,10 @@ test "grouped sources production ordered artifact inventory compatibility binds 
     extended.effect_protocol = 18;
     try std.testing.expect(extended.supportsProducerWitnesses());
     extended.effect_protocol = 19;
+    try std.testing.expect(extended.supportsProducerWitnesses());
+    extended.effect_protocol = scalar_window_retirement_protocol;
+    try std.testing.expect(extended.supportsProducerWitnesses());
+    extended.effect_protocol = max_effect_protocol + 1;
     try std.testing.expect(!extended.supportsProducerWitnesses());
     try std.testing.expect(!extended.valid() and !extended.compatible(extended));
 }
@@ -209,12 +492,14 @@ test "ordered artifact inventory catalog JSON preserves arbitrary binary layout 
 pub fn validateRequest(req: anytype) !void {
     const command = req.artifact_catalog orelse return;
     try command.validate();
+    if (command.dag_activations != null and (req.online_source != null or req.merge_checkpoint != null or req.merge_replication != null))
+        return error.InvalidArtifactCatalogCommand;
     const empty: @TypeOf(req) = .{};
     inline for (@typeInfo(@TypeOf(req)).@"struct".field_names, @typeInfo(@TypeOf(req)).@"struct".field_types) |reflected_name, field_type| {
         if (comptime !std.mem.eql(u8, reflected_name, "artifact_catalog") and !std.mem.eql(u8, reflected_name, "sync_level") and !std.mem.eql(u8, reflected_name, "online_source") and !std.mem.eql(u8, reflected_name, "merge_checkpoint") and !std.mem.eql(u8, reflected_name, "merge_replication")) {
             if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
                 if (@field(req, reflected_name).len != 0) return error.InvalidArtifactCatalogCommand;
-            } else if (!std.meta.eql(@field(req, reflected_name), @field(empty, reflected_name))) return error.InvalidArtifactCatalogCommand;
+            } else if (!@import("../control_field_defaults.zig").isolatedFieldMatchesDefault(reflected_name, @field(req, reflected_name), @field(empty, reflected_name))) return error.InvalidArtifactCatalogCommand;
         }
     }
     if (req.online_source) |source| if (source != .admit or req.merge_checkpoint != null or req.merge_replication != null or !std.meta.eql(source.admit.artifact_catalog, @as(?Binding, command.binding))) return error.InvalidArtifactCatalogCommand;
@@ -231,9 +516,9 @@ pub fn validateRequest(req: anytype) !void {
 }
 
 fn get(txn: anytype, key: []const u8) ![]const u8 {
-    return txn.get(key) catch |err| switch (err) {
-        error.NotFound => "",
-        else => return err,
+    return txn.get(key) catch |err| {
+        if (err == error.NotFound) return "";
+        return err;
     };
 }
 /// Content identity fences this scalar cache across publication, rollback and
@@ -241,6 +526,29 @@ fn get(txn: anytype, key: []const u8) ![]const u8 {
 pub const SemanticDigestCache = struct {
     mutex: std.atomic.Mutex = .unlocked,
     entry: ?struct { catalog: [32]u8, semantic: [32]u8 } = null,
+    protocol_entry: ?struct { catalog: [32]u8, required: u16 } = null,
+
+    /// Reader floors below the latest capability still need feature discovery.
+    /// Cache that discovery by immutable catalog content so an upgrade does not
+    /// add catalog parsing to every ordinary readiness poll.
+    pub fn effectProtocolFor(self: *SemanticDigestCache, alloc: std.mem.Allocator, value: Catalogs, previous: ?Binding, minimum: u16) !u16 {
+        const floor = @max(minimum, if (previous) |binding| binding.effect_protocol else 14);
+        if (floor == max_effect_protocol) return floor;
+        const identity = value.digest();
+        {
+            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.mutex.unlock();
+            if (self.protocol_entry) |cached| if (std.mem.eql(u8, &cached.catalog, &identity)) return @max(floor, cached.required);
+        }
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const required = try value.requiredEffectProtocol(arena.allocator());
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        self.protocol_entry = .{ .catalog = identity, .required = required };
+        return @max(floor, required);
+    }
+
     pub fn get(self: *SemanticDigestCache, alloc: std.mem.Allocator, value: Catalogs) ![32]u8 {
         const identity = value.digest();
         {
@@ -257,6 +565,25 @@ pub const SemanticDigestCache = struct {
         return semantic;
     }
 };
+
+test "leann protocol readiness caches catalog discovery across floor upgrades" {
+    var cache = SemanticDigestCache{};
+    const catalogs_value = Catalogs{};
+    try std.testing.expectEqual(@as(u16, 18), try cache.effectProtocolFor(std.testing.allocator, catalogs_value, null, 18));
+    // A cache hit needs no allocator, including after a semantic-cache lookup.
+    _ = try cache.get(std.testing.allocator, catalogs_value);
+    try std.testing.expectEqual(@as(u16, 18), try cache.effectProtocolFor(std.testing.failing_allocator, catalogs_value, null, 18));
+    // Another immutable catalog cannot inherit that cached requirement.
+    if (cache.effectProtocolFor(std.testing.allocator, .{ .enrichments = "[" }, null, 18)) |_| {
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
+
+pub fn enrichmentDeclarations(alloc: std.mem.Allocator, txn: anytype) ![]const @import("catalog/enrichment_catalog.zig").EnrichmentConfig {
+    const bytes = try get(txn, enrichment_key);
+    if (bytes.len == 0) return &.{};
+    return try @import("catalog/enrichment_catalog.zig").deserializeCatalog(alloc, bytes);
+}
 
 pub fn catalogs(txn: anytype) !Catalogs {
     return .{ .indexes = try get(txn, index_key), .enrichments = try get(txn, enrichment_key), .resolvers = try get(txn, resolver_key) };
@@ -278,8 +605,75 @@ pub fn local(txn: anytype) !LocalBinding {
     if (!std.mem.eql(u8, bytes[8..40], &current)) return error.ArtifactCatalogDrift;
     return .{ .epoch = std.mem.readInt(u64, bytes[0..8], .little), .digest = current };
 }
+// A certified declaration can precede its physical index. Keep ordinary
+// catalog discovery from publishing a removal during that interval.
+const pending_projection_key = "\x00\x00__metadata__:dag-projection-pending/v1";
+const PendingProjection = struct {
+    name: []const u8,
+    generation: u64,
+    config_digest: ?[32]u8 = null,
+
+    fn digest(config: []const u8) [32]u8 {
+        var value: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(config, &value, .{});
+        return value;
+    }
+};
+
+pub fn awaitingDagProjection(txn: anytype) !bool {
+    return (try get(txn, pending_projection_key)).len != 0;
+}
+
+fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
+    const raw = try get(txn, pending_projection_key);
+    if (raw.len == 0 and added.len == 0) return;
+    if (raw.len > @import("dag_activation_contract.zig").max_source_page_bytes) return error.GraphConstraintCapacity;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const previous: []const PendingProjection = if (raw.len == 0) &.{} else try std.json.parseFromSliceLeaky([]const PendingProjection, a, raw, .{ .allocate = .alloc_always });
+    var missing = std.StringHashMap(PendingProjection).init(a);
+    for (previous) |item| try missing.put(item.name, item);
+    for (added) |item| try missing.put(item.name, item);
+    const physical = try get(txn, index_key);
+    if (physical.len != 0) {
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(physical);
+        while (try indexes.next()) |entry| {
+            const item = missing.get(entry.name) orelse continue;
+            if (entry.kind == 3 and item.generation == entry.generation and
+                (item.config_digest == null or std.meta.eql(item.config_digest.?, PendingProjection.digest(entry.config))))
+                _ = missing.remove(entry.name);
+        }
+    }
+    if (missing.count() == 0) {
+        if (previous.len != 0) try txn.put(pending_projection_key, "");
+        return;
+    }
+    if (missing.count() > 64) return error.GraphConstraintCapacity;
+    const pending = try a.alloc(PendingProjection, missing.count());
+    var items = missing.iterator();
+    for (pending) |*item| {
+        const entry = items.next().?;
+        item.* = entry.value_ptr.*;
+    }
+    std.mem.sort(PendingProjection, pending, {}, struct {
+        fn less(_: void, lhs: PendingProjection, rhs: PendingProjection) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.less);
+    if (pending.len == previous.len) {
+        for (previous, pending) |before, after| {
+            if (before.generation != after.generation or !std.meta.eql(before.config_digest, after.config_digest) or !std.mem.eql(u8, before.name, after.name)) break;
+        } else return;
+    }
+    const encoded = try std.json.Stringify.valueAlloc(a, pending, .{ .emit_strings_as_arrays = true });
+    if (encoded.len > @import("dag_activation_contract.zig").max_source_page_bytes) return error.GraphConstraintCapacity;
+    try txn.put(pending_projection_key, encoded);
+}
+
 /// Called in the same write transaction as every local catalog mutation.
 pub fn refresh(txn: anytype) !void {
+    try trackDagProjections(txn, &.{});
     const bytes = try get(txn, local_key);
     if (bytes.len != 0 and bytes.len != 40) return error.ArtifactCatalogCorrupt;
     const current = (try catalogs(txn)).digest();
@@ -305,8 +699,202 @@ pub fn load(alloc: std.mem.Allocator, txn: anytype) !?std.json.Parsed(Ordered) {
 pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !void {
     const raw = try prepareOrdered(alloc, txn, command, applied_index);
     defer if (raw) |value| alloc.free(value);
-    if (raw) |value| try txn.put(ordered_key, value);
+    if (raw) |value| {
+        const SourceFence = @import("../../graph/dag_authority.zig").SourceFence;
+        if (command.dag_activations) |activations| {
+            const fence = (try SourceFence.read(txn)) orelse return error.InvalidArtifactCatalogCommand;
+            for (activations) |activation| {
+                for (activation.proofs) |proof| switch (proof.proof) {
+                    .empty => return error.InvalidArtifactCatalogCommand,
+                    .scanned => |scan| if (!std.mem.eql(u8, &scan.snapshot, &fence.snapshot))
+                        return error.InvalidArtifactCatalogCommand,
+                };
+            }
+            // A metadata withdrawal and publication race through the same job
+            // CAS. Recovery must always know whether to install remote bindings.
+            const Update = @import("../../graph/dag_authority.zig").ActivationJobUpdate;
+            if (try Update.read(alloc, txn, fence.activation)) |job| {
+                if (job.phase != .publish or !std.meta.eql(job.fence, fence) or
+                    job.catalog_epoch != command.binding.epoch or !std.meta.eql(job.catalog_digest, command.binding.digest))
+                    return error.GraphConstraintRevisionChanged;
+                var published = job;
+                published.phase = .release;
+                try (Update{ .expected = job, .next = published }).stage(alloc, txn, fence);
+            }
+            try checkDagCatalog(alloc, txn, command, activations, true);
+            const pending = try alloc.alloc(PendingProjection, activations.len);
+            defer alloc.free(pending);
+            for (activations, pending) |activation, *item| {
+                var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+                const declaration = while (try entries.next()) |index| {
+                    if (index.kind == 3 and std.mem.eql(u8, index.name, activation.index_name)) break index;
+                } else return error.InvalidDagDomain;
+                item.* = .{ .name = activation.index_name, .generation = declaration.generation, .config_digest = PendingProjection.digest(declaration.config) };
+            }
+            try trackDagProjections(txn, pending);
+        } else {
+            try SourceFence.requireWritable(txn);
+        }
+        try txn.put(ordered_key, value);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        try @import("dag_graph_effects.zig").stageFieldPlan(scratch.allocator(), txn, command.namespace, command.catalogs.indexes);
+    }
     try @import("artifact_catalog_activation.zig").stage(alloc, txn, command);
+}
+
+/// Publish the same declarations on a remote source before reopening its
+/// writer. Only previously ordered bytes are used to compute the new catalog,
+/// so replay is independent of local projection installation progress.
+pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, producers: []const @import("../../graph/dag_authority.zig").SourceFenceCommand.Producer, applied: u64) !void {
+    const old = try load(scratch, txn);
+    defer if (old) |value| value.deinit();
+    var catalog: Catalogs = if (old) |value| value.value.command.catalogs else .{};
+    const previous: ?Binding = if (old) |value| value.value.command.binding else null;
+    catalog.resolvers = try dagResolverEnvelope(scratch, catalog.resolvers);
+    for (producers) |producer| {
+        if (producer.config_json) |config| {
+            catalog.indexes = try @import("catalog/index_manager.zig").catalogWithGraphDeclaration(scratch, catalog.indexes, .{
+                .kind = .graph,
+                .name = producer.name,
+                .config_json = config,
+                .coverage_generation = producer.generation,
+            });
+        } else if ((try sourceGraphGeneration(scratch, txn, namespace, producer.name)) != producer.generation) return error.GraphConstraintNotReady;
+    }
+    const pending = try scratch.alloc(PendingProjection, producers.len);
+    for (pending, producers) |*item, producer| item.* = .{ .name = producer.name, .generation = producer.generation, .config_digest = if (producer.config_json) |json| PendingProjection.digest(json) else null };
+    try trackDagProjections(txn, pending);
+    if (previous) |binding| if (std.mem.eql(u8, &binding.digest, &catalog.digest())) {
+        try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, namespace, catalog.indexes);
+        return;
+    };
+    const desired = try desiredCommand(scratch, txn, namespace, catalog, .{ .ordered = previous, .ready = false, .applied_index = 0, .local = .{ .epoch = 0, .digest = @splat(0) } }, 16);
+    try stageOrdered(scratch, txn, desired, applied);
+}
+
+pub const ActiveDagDomain = struct {
+    id: [32]u8,
+    owner_epoch: u64,
+    revision: u64,
+};
+
+pub const BoundDagDomain = struct { id: [32]u8, authority_namespace: [24]u8 };
+
+/// Resolve domains from the current producer generations and their durable
+/// bindings. Catalog refreshes need not repeat the activation certificates.
+pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]BoundDagDomain {
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (!try binding.hasBindings(txn)) return &.{};
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    if (!std.mem.eql(u8, &ordered.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
+
+    if (ordered.value.command.catalogs.indexes.len == 0) return &.{};
+    var result: std.ArrayList(BoundDagDomain) = .empty;
+    errdefer result.deinit(scratch);
+    const dag = @import("../../graph/dag_authority.zig");
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(ordered.value.command.catalogs.indexes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const producer = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
+        defer producer.deinit();
+        const authority_namespace = producer.value.authority_namespace orelse namespace;
+        for (producer.value.edge_types) |edge_type| {
+            if (result.items.len == 64) return error.GraphConstraintCapacity;
+            const id = try dag.domain(producer.value.table_identity, index.generation, index.name, edge_type);
+            try result.append(scratch, .{ .id = id, .authority_namespace = authority_namespace });
+        }
+    }
+    std.mem.sort(BoundDagDomain, result.items, {}, struct {
+        fn less(_: void, left: BoundDagDomain, right: BoundDagDomain) bool {
+            return std.mem.order(u8, &left.id, &right.id) == .lt;
+        }
+    }.less);
+    for (result.items, 0..) |entry, index| {
+        if (index != 0 and std.mem.eql(u8, &result.items[index - 1].id, &entry.id)) return error.InvalidDagAuthority;
+    }
+    return result.toOwnedSlice(scratch);
+}
+
+/// Independent historical imports cannot restore other roots at the same cut.
+pub fn requiresDagCohort(alloc: std.mem.Allocator, txn: anytype) !bool {
+    const dag = @import("../../graph/dag_authority.zig");
+    // The authority installs the job before it acquires the first source
+    // fence. Its pinned root roster is already recovery state at that cut.
+    if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn)) return true;
+    if (!try @import("artifact_publication.zig").LocalDagBinding.hasBindings(txn)) return false;
+    const namespace = (try @import("doc_identity.zig").loadNamespaceTxn(txn)) orelse return error.IdentityNamespaceMismatch;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const domains = try boundDagDomains(arena.allocator(), txn, @import("online_source_contract.zig").namespaceBytes(namespace));
+    return domains.len != 0;
+}
+
+pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]ActiveDagDomain {
+    const bindings = try boundDagDomains(scratch, txn, namespace);
+    defer scratch.free(bindings);
+    var result: std.ArrayList(ActiveDagDomain) = .empty;
+    errdefer result.deinit(scratch);
+    const dag = @import("../../graph/dag_authority.zig");
+    for (bindings) |binding| {
+        if (!std.mem.eql(u8, &binding.authority_namespace, &namespace)) continue;
+        const state = try dag.Storage.requireActive(txn, binding.id);
+        try result.append(scratch, .{ .id = binding.id, .owner_epoch = state.owner_epoch, .revision = state.revision });
+    }
+    return result.toOwnedSlice(scratch);
+}
+
+fn checkDagCatalog(alloc: std.mem.Allocator, txn: anytype, command: Command, activations: []const DagActivation, comptime install: bool) !void {
+    if (command.catalogs.indexes.len == 0) {
+        if (activations.len != 0) return error.InvalidArtifactCatalogCommand;
+        return;
+    }
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const publication = @import("artifact_publication.zig");
+    const indexes = try @import("catalog/index_manager.zig").deserializeCatalog(arena.allocator(), command.catalogs.indexes);
+    if (install) for (activations) |activation| {
+        const index = for (indexes) |index| {
+            if (std.mem.eql(u8, index.name, activation.index_name)) break index;
+        } else return error.InvalidArtifactCatalogCommand;
+        if (index.kind != .graph) return error.InvalidArtifactCatalogCommand;
+        const producer = dagProducer(command, index.name, index.coverage_generation);
+        publication.LocalDagBinding.stageFromConfig(alloc, txn, producer, activation.table_identity, index.config_json, activation.proofs) catch |err| switch (err) {
+            error.InvalidIndexConfig,
+            error.InvalidDagDomain,
+            error.InvalidDagMutation,
+            error.GraphConstraintNotReady,
+            error.GraphConstraintOwnerChanged,
+            error.GraphConstraintRevisionChanged,
+            error.GraphConstraintAttemptConflict,
+            error.GraphConstraintCapacity,
+            error.NotFound,
+            => return error.InvalidArtifactCatalogCommand,
+            else => return err,
+        };
+    };
+    for (indexes) |index| {
+        if (index.kind != .graph) continue;
+        publication.LocalDagBinding.requireDeclared(alloc, txn, dagProducer(command, index.name, index.coverage_generation), index.config_json) catch |err| switch (err) {
+            error.GraphConstraintNotReady, error.InvalidDagDomain, error.InvalidIndexConfig => return error.InvalidArtifactCatalogCommand,
+            else => return err,
+        };
+    }
+}
+
+fn dagProducer(command: Command, name: []const u8, generation: u64) @import("artifact_publication.zig").Command {
+    return .{
+        .producer_kind = .graph,
+        .namespace = command.namespace,
+        .authority_epoch = command.binding.epoch,
+        .catalog_digest = command.binding.digest,
+        .producer_name = name,
+        .producer_generation = generation,
+        .sources = &.{},
+        .mutations = &.{},
+        .publication_digest = @splat(0),
+    };
 }
 
 pub fn prepareOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, applied_index: u64) !?[]u8 {
@@ -316,10 +904,17 @@ pub fn prepareOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, 
     defer if (old) |value| value.deinit();
     if (old) |value| {
         if (!std.mem.eql(u8, &value.value.command.namespace, &command.namespace)) return error.ArtifactCatalogScopeChanged;
-        if (std.meta.eql(value.value.command.binding, command.binding)) return null;
+        if (std.meta.eql(value.value.command.binding, command.binding)) {
+            if (command.dag_activations) |activations| {
+                const previous = value.value.command.dag_activations orelse return error.ArtifactCatalogEpochChanged;
+                if (!activationPlansEqual(previous, activations)) return error.ArtifactCatalogEpochChanged;
+            }
+            return null;
+        }
         if (!std.meta.eql(command.previous, @as(?Binding, value.value.command.binding)) or applied_index <= value.value.applied_index)
             return error.ArtifactCatalogEpochChanged;
     } else if (command.previous != null) return error.ArtifactCatalogEpochChanged;
+    if (command.dag_activations == null) try checkDagCatalog(alloc, txn, command, &.{}, false);
     return try std.json.Stringify.valueAlloc(alloc, Ordered{ .command = command, .applied_index = applied_index }, .{});
 }
 pub fn status(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8) !Status {
@@ -336,7 +931,12 @@ pub fn requireReady(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, e
 
 pub fn requireCompatibleReady(alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, expected: Binding) !void {
     const observed = try status(alloc, txn, namespace);
-    if (!observed.ready or observed.ordered == null or !observed.ordered.?.compatible(expected)) return error.ArtifactCatalogDrift;
+    if (!observed.ready or observed.ordered == null or !expected.valid() or !observed.ordered.?.valid() or observed.ordered.?.effect_protocol != expected.effect_protocol) return error.ArtifactCatalogDrift;
+    if (observed.ordered.?.compatible(expected)) return;
+    // An existing ordered command may carry the pre-policy digest. Validate
+    // against its exact current catalogs rather than accepting an arbitrary
+    // mismatched digest or rewriting immutable proof bytes.
+    if (!(try (try catalogs(txn)).matchesSemanticDigest(alloc, expected.semantic_digest))) return error.ArtifactCatalogDrift;
 }
 
 /// A new owner must establish its own ordering. Copying a source's seal into a
@@ -513,4 +1113,20 @@ test "resolver curation semantic cache fences content generations and rollback w
     try std.testing.expectEqualDeep(first, try cache.get(std.testing.allocator, old));
     old.resolvers = "[{\"name\":\"different\",\"config_generation\":1}]";
     try std.testing.expectError(error.OutOfMemory, cache.get(bounded.allocator(), old));
+}
+
+test "context-source asset enrichments require the execution identity protocol" {
+    const alloc = std.testing.allocator;
+    const producer_catalog = @import("catalog/enrichment_catalog.zig");
+    const generator = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}";
+    const plain = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .content_type = "text/plain", .producer_json = generator }});
+    defer alloc.free(plain);
+    try std.testing.expectEqual(@as(u16, 15), try (Catalogs{ .enrichments = plain }).requiredEffectProtocol(alloc));
+    try std.testing.expect(std.mem.indexOf(u8, plain, "seed_json") == null);
+    const mapped = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .producer_json = generator, .seed_json = "{\"field\":\"legacy\"}" }});
+    defer alloc.free(mapped);
+    try std.testing.expectEqual(artifact_seed_protocol, try (Catalogs{ .enrichments = mapped }).requiredEffectProtocol(alloc));
+    const with_context = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = "{\"sources\":{}}" }});
+    defer alloc.free(with_context);
+    try std.testing.expectEqual(@as(u16, 17), try (Catalogs{ .enrichments = with_context }).requiredEffectProtocol(alloc));
 }

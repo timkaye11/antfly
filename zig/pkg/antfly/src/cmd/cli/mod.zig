@@ -29,6 +29,7 @@ pub const discovery = @import("discovery.zig");
 pub const sql = @import("sql.zig");
 pub const data = @import("data.zig");
 pub const backup = @import("backup.zig");
+pub const sync = @import("sync.zig");
 pub const agents = @import("agents.zig");
 pub const internal = @import("internal.zig");
 pub const auth = @import("auth.zig");
@@ -144,19 +145,26 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, command, "query")) return
     \\usage: antfly query --table <table> [search options]
     \\
-    \\  --full-text-search <query>       Full-text query string
-    \\  --full-text-search-json <json>   Full-text query object
-    \\  --semantic-search <text>         Semantic query text
-    \\  --indexes <names>                Comma-separated semantic indexes
-    \\  --fields <names>                 Comma-separated response fields
-    \\  --filter-query <json>             Filter query
-    \\  --exclusion-query <json>          Exclusion query
-    \\  --aggregations <json>             Named aggregations
-    \\  --reranker <json>                 Reranker configuration
+    \\  --text <query>                    Text retriever, query string
+    \\  --text-json <json>                Text retriever, query tree
+    \\  --semantic <text>                 Semantic retriever per index in --indexes
+    \\  --indexes <names>                 Comma-separated semantic indexes
+    \\  --query <json>                    Membership filter (scores nothing beside retrievers)
+    \\  --fusion <json>                   How retriever lists combine
+    \\  --rerank <json>                   Ordered rerank stages
+    \\  --graph <json>                    Named graph operations
+    \\  --computed <json>                 Named computed values
+    \\  --post-filter <json>              Filter after reranking; aggregations still count
+    \\  --fields <names>                  Comma-separated response fields
+    \\  --aggregations <json>             Named aggregations (`from` names a relation)
     \\  --pruner <json>                   Result pruner configuration
     \\  --limit <n>                       Result limit
     \\  --offset <n>                      Result offset
     \\  --wait-ready-ms <n>               Wait for this query to serve within n milliseconds
+    \\
+    \\  Older spellings stay accepted through v0.4 but cannot mix with the above:
+    \\  --full-text-search, --full-text-search-json, --semantic-search,
+    \\  --filter-query, --exclusion-query, --reranker.
     \\
     ;
     if (std.mem.eql(u8, command, "load")) return
@@ -207,28 +215,28 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, command, "insert")) return
     \\usage: antfly insert --table <table> --key <key> --document <json> [options]
     \\
-    \\  --sync-level <level>       propose|write|enrichments|full_text|full_index (default: write)
+    \\  --sync-level <level>       propose|write|query|enrichments|full_index (default: write)
     \\
     ;
     if (std.mem.eql(u8, command, "delete")) return
     \\usage: antfly delete --table <table> --key <key> [options]
     \\
-    \\  --sync-level <level>       propose|write|enrichments|full_text|full_index (default: write)
+    \\  --sync-level <level>       propose|write|query|enrichments|full_index (default: write)
     \\
     ;
     if (std.mem.eql(u8, command, "agents")) return
     \\usage: antfly agents <retrieval|research|query-builder> [options]
     \\
-    \\  agents retrieval [--table <table>] [--web-search-connection <name>] (--intent <text>|--semantic-search <text>|--full-text-search <query>) --generator <json> [options]
+    \\  agents retrieval [--table <table>] [--web-search-connection <name>] (--intent <text>|--semantic <text>|--text <query>) --generator <json> [options]
     \\  agents retrieval options: --indexes <names> --fields <names> --limit <n> --reranker <json> --pruner <json>
-    \\                            --max-context-tokens <n> --streaming|--no-streaming
+    \\                            --context-management <json> --max-context-tokens <n> --streaming|--no-streaming
     \\                            --classify --reasoning --generate --followup --confidence
     \\                            --max-internal-iterations <0..20> (default: 8 for intent; 0 for explicit queries)
     \\  agents research --query <text> --generator <json> (--table <table>|--web-search-connection <name>) [options]
-    \\  agents research options: --full-text-search <query> --semantic-search <text> --indexes <names> --fields <names> --limit <n>
+    \\  agents research options: --text <query> --semantic <text> --indexes <names> --fields <names> --limit <n>
     \\                           --fetch-allowed-hosts <hosts> --agent-knowledge <text> --outline <headings> --instructions <text>
     \\                           --max-rounds <1..5> --max-sub-questions <1..8> --max-parallel <1..4> --researcher-iterations <1..20>
-    \\                           --max-llm-calls <n> --deadline-ms <ms> --verify --streaming|--no-streaming
+    \\                           --context-management <json> --max-llm-calls <n> --deadline-ms <ms> --verify --streaming|--no-streaming
     \\                           --job (durable job, advanced phase by phase) | --resume-job <id>
     \\  agents query-builder --intent <text> --generator <json> [--table <table>]
     \\                       [--fields <names>] [--mode <mode>] [--max-internal-iterations <0..20>]
@@ -237,6 +245,7 @@ pub fn commandUsage(command: []const u8) ?[]const u8 {
     ;
     if (std.mem.eql(u8, command, "backup")) return backup.usage;
     if (std.mem.eql(u8, command, "restore")) return backup.restore_usage;
+    if (std.mem.eql(u8, command, "sync")) return sync.usage;
     if (std.mem.eql(u8, command, "auth")) return "usage: antfly auth <me|users|permissions|roles|row-filters|subjects|api-keys> [options]\n";
     if (std.mem.eql(u8, command, "internal")) return
     \\usage: antfly internal metadata status
@@ -280,6 +289,7 @@ test "client commands expose help without a server" {
     try std.testing.expect(commandUsage("load") != null);
     try std.testing.expect(commandUsage("auth") != null);
     try std.testing.expect(commandUsage("unknown") == null);
+    try std.testing.expect(std.mem.indexOf(u8, commandUsage("sync").?, "--definition") != null);
     const backup_help = commandUsage("backup").?;
     try std.testing.expect(std.mem.indexOf(u8, backup_help, "--connection") != null);
     try std.testing.expect(std.mem.indexOf(u8, backup_help, "\"connections\":") != null);

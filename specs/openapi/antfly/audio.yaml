@@ -5,6 +5,24 @@ info:
   version: "0.0.1"
 components:
   schemas:
+    STTDiarization:
+      type: object
+      additionalProperties: false
+      description: "Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it."
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: "Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization."
+        model_identity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: "Optional SHA-256 pin of the diarization model revision."
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
     # TTS Provider Types
     TTSProvider:
       type: string
@@ -44,10 +62,11 @@ components:
     CloudflareTTSConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
-      required: [account_id, model]
+      required: [model]
       properties:
         account_id:
           type: string
+          description: Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
         gateway_id:
           type: string
         model:
@@ -185,13 +204,14 @@ components:
     CloudflareSTTConfig:
       type: object
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
-      required: [provider, account_id, model]
+      required: [provider, model]
       properties:
         provider:
           type: string
           enum: [cloudflare]
         account_id:
           type: string
+          description: Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
         gateway_id:
           type: string
         model:
@@ -464,9 +484,9 @@ components:
           default: false
           description: "Include word-level timestamps."
         diarization:
-          type: boolean
-          default: false
-          description: "Enable speaker diarization."
+          x-go-type-skip-optional-pointer: false
+          description: "Label segments with their speakers. Present (even empty) enables diarization; speakers are SPEAKER_00, ... in order of first appearance, at most 8."
+          $ref: '#/components/schemas/STTDiarization'
       required:
         - url
 
@@ -494,6 +514,9 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Speaker'
+        speakers_saturated:
+          type: boolean
+          description: "Diarization used every speaker slot; the recording may hold more voices than it separates, so some labels may be merged."
 
     TranscriptSegment:
       type: object
@@ -506,6 +529,12 @@ components:
           type: integer
         speaker:
           type: string
+          description: "Dominant speaker of the segment when diarized."
+        speakers:
+          type: array
+          items:
+            type: string
+          description: "Every speaker heard during the segment; more than one for overlapping speech."
         words:
           type: array
           items:

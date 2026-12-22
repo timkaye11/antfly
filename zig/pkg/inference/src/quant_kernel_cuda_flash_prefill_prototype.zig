@@ -51,7 +51,7 @@ const flash_hd256 = "antfly_gqa_attention_prefill_flash_f16_sm89_hd256_swa512_f3
 const flash_hd512 = "antfly_gqa_attention_prefill_flash_f16_sm89_hd512_global_f32_prototype";
 const reference_hd256 = "antfly_gqa_attention_prefill_reference_f16_hd256_swa512_f32_prototype";
 const reference_hd512 = "antfly_gqa_attention_prefill_reference_f16_hd512_global_f32_prototype";
-const canonical_warp = "termite_gqa_attention_prefill_tiled_f16_warp_f32";
+const canonical_warp = "antfly_gqa_attention_prefill_tiled_f16_warp_f32";
 const canonical_flash_hd256 = "antfly_gqa_attention_prefill_flash_sm89_hd256_swa512_f32_v1";
 const canonical_flash_hd512 = "antfly_gqa_attention_prefill_flash_sm89_hd512_global_f32_v1";
 
@@ -368,7 +368,7 @@ const Module = struct {
     fn baselineFunctions(self: Module, ctx: *cuda_context.CudaContext, route: BaselineRoute) !BaselineFunctions {
         return switch (route) {
             .mma => .{
-                .warp = try loadFunction(ctx, self.module, "termite_gqa_attention_prefill_turboquant_mma_f32"),
+                .warp = try loadFunction(ctx, self.module, "antfly_gqa_attention_prefill_turboquant_mma_f32"),
                 .flash256 = null,
                 .flash512 = null,
             },
@@ -633,7 +633,7 @@ fn validateConfig(cfg: Config) !void {
         const q_len = cfg.q_len orelse return error.InvalidQueryLength;
         if (q_len < 2 or q_len > 8192) return error.InvalidQueryLength;
         const prefix = cfg.prefix orelse return error.AmbiguousPrefix;
-        if (prefix > 32768 - @as(u32, q_len)) return error.InvalidPrefix;
+        if (prefix > 131072 - @as(u32, q_len)) return error.InvalidPrefix;
     } else {
         if (cfg.q_len) |value| if (value != 512 and value != 3) return error.InvalidQueryLength;
         if (cfg.prefix) |value| {
@@ -1599,9 +1599,8 @@ pub fn main(init: std.process.Init) !void {
 
     var ctx = try cuda_context.CudaContext.initDefault();
     defer ctx.deinit();
-    const sm89 = ctx.info.compute_major == 8 and ctx.info.compute_minor == 9;
-    const gb10_e4b = ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and cfg.kv_heads == 2;
-    if (!sm89 and !gb10_e4b) return error.UnsupportedCudaArchitecture;
+    // CudaContext owns device/profile admission; module loading checks native
+    // image compatibility. Record the actual GPU rather than assuming SM89.
     var candidate_module = try Module.load(&ctx, candidate_image);
     defer candidate_module.deinit(&ctx);
     var baseline_module = try Module.load(&ctx, baseline_image);
@@ -1844,9 +1843,9 @@ test "CUDA sources contain real WMMA kernels and no production fallback call" {
     try std.testing.expect(std.mem.indexOf(u8, v3, "kHeadsPerCta = 2u") != null);
     try std.testing.expect(std.mem.indexOf(u8, v3, "kWarpsPerHead = 4u") != null);
     try std.testing.expect(std.mem.indexOf(u8, template, "host-owned") != null);
-    try std.testing.expect(std.mem.indexOf(u8, template, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
-    try std.testing.expect(std.mem.indexOf(u8, v2, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
-    try std.testing.expect(std.mem.indexOf(u8, v3, "termite_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, template, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, v2, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
+    try std.testing.expect(std.mem.indexOf(u8, v3, "antfly_gqa_attention_prefill_turboquant_fast_f32") == null);
 }
 
 test "prototype entry points expose the production F32-Q ABI without status arguments" {
@@ -1912,10 +1911,12 @@ test "E4B oracle addresses both KV heads and bounds query chunks" {
     large.q_len = 8192;
     large.prefix = 24576;
     try validateConfig(large);
+    large.prefix = 122880;
+    try validateConfig(large);
     large.q_len = 8193;
     try std.testing.expectError(error.InvalidQueryLength, validateConfig(large));
     var invalid = cfg;
-    invalid.prefix = 30721;
+    invalid.prefix = 129025;
     try std.testing.expectError(error.InvalidPrefix, validateConfig(invalid));
     invalid = cfg;
     invalid.baseline_route = .warp;

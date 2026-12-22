@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const GptConfig = @import("../models/gpt.zig").Config;
 const c_file = @import("../util/c_file.zig");
 const gguf_format = @import("../gguf/format.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
@@ -27,6 +28,7 @@ pub const Kind = enum {
     unknown,
     antfly_gemma3,
     clip_qwen3vl_image,
+    clip_inkling2v_image,
     clip_gemma4_image,
     clip_gemma4_audio,
     clip_gemma4_image_audio,
@@ -45,6 +47,10 @@ pub const Contract = struct {
 
 pub fn detectPath(allocator: std.mem.Allocator, projector_path: []const u8) !Kind {
     var mapped = try c_file.MmapRegion.init(allocator, projector_path);
+    // This short-lived reader owns only metadata, not model residency. A
+    // whole-file eviction here invalidates a loaded projector's warm pages
+    // on every media request. Its owning store still evicts on model unload.
+    mapped.preserveFileCacheOnDeinit();
     defer mapped.deinit();
 
     var parsed = try gguf_format.parse(allocator, mapped.data);
@@ -76,6 +82,10 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
         }
     }
 
+    if (view.getString("clip.vision.projector_type")) |projector_type| {
+        if (std.mem.eql(u8, projector_type, "inkling2v")) return .clip_inkling2v_image;
+    }
+
     const has_image = blk: {
         const projector_type = view.getString("clip.vision.projector_type") orelse break :blk false;
         break :blk isGemma4ImageProjectorType(projector_type);
@@ -100,7 +110,8 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
 pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
         .antfly_gemma3 => inspectAntflyGemma3Contract(file),
-        .clip_qwen3vl_image => inspectQwen3VlClipContract(file),
+        .clip_qwen3vl_image => inspectQwen3VlClipContract(file, null, null),
+        .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
         .clip_gemma4_audio => inspectGemma4ClipContract(file, false, true),
         .clip_gemma4_image_audio => inspectGemma4ClipContract(file, true, true),
@@ -108,7 +119,70 @@ pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     };
 }
 
-fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
+fn inspectInkling2VisionClipContract(file: *const gguf_format.File) !Contract {
+    const schema = @import("inkling2_vision.zig");
+    const view = gguf_metadata.View.init(file);
+    if (view.getBool("clip.has_vision_encoder") != true or
+        view.getU64("clip.vision.projection_dim") != schema.text_width or
+        view.getU64("clip.vision.embedding_length") != schema.width or
+        view.getU64("clip.vision.feed_forward_length") != schema.inner or
+        view.getU64("clip.vision.block_count") != schema.layers or
+        view.getU64("clip.vision.attention.head_count") != 16 or
+        view.getU64("clip.vision.image_size") != 640 or
+        view.getU64("clip.vision.patch_size") != 20 or
+        view.getU64("clip.vision.spatial_merge_size") != 2 or
+        !isInklingChannelNormalization(view, "clip.vision.image_mean") or
+        !isInklingChannelNormalization(view, "clip.vision.image_std") or
+        view.getF32("clip.vision.attention.layer_norm_epsilon") != @as(f32, schema.eps))
+        return error.InvalidProjectorContract;
+    @import("inkling2_gguf.zig").validateVisionTensors(file) catch return error.InvalidProjectorContract;
+    return .{
+        .kind = .clip_inkling2v_image,
+        .text_hidden_size = schema.text_width,
+        .supports_image = true,
+        .supports_audio = false,
+        .spatial_merge_size = 2,
+        .vision_block_count = schema.layers,
+    };
+}
+
+fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool {
+    const entry = view.find(key) orelse return false;
+    if (entry.value != .array or entry.value.array.values.len != 3) return false;
+    for (entry.value.array.values) |channel| {
+        if (channel != .f32 or channel.f32 != 0.5) return false;
+    }
+    return true;
+}
+
+pub fn inspectQwen35ClipContract(file: *const gguf_format.File, sidecar: ?*const GptConfig) !Contract {
+    if (detectFile(file) != .clip_qwen3vl_image) return error.InvalidProjectorContract;
+    // The model sidecar and the CPU preprocessor both require mean and
+    // standard deviation of 0.5. The projector must declare the same policy.
+    const view = gguf_metadata.View.init(file);
+    for ([_][]const u8{ "clip.vision.image_mean", "clip.vision.image_std" }) |key| {
+        const entry = view.find(key) orelse return error.InvalidProjectorContract;
+        if (entry.value != .array or entry.value.array.values.len != 3) return error.InvalidProjectorContract;
+        for (entry.value.array.values) |channel| {
+            if (!(switch (channel) {
+                .f32 => |value| value == 0.5,
+                .f64 => |value| value == 0.5,
+                else => false,
+            })) return error.InvalidProjectorContract;
+        }
+    }
+    if (sidecar) |cfg| if (!cfg.vision_use_gelu_tanh) return error.InvalidProjectorContract;
+    return inspectQwen3VlClipContract(file, false, sidecar);
+}
+
+/// `has_deepstack`: `null` accepts whatever the file's own
+/// `clip.vision.is_deepstack_layers` declares (and `validateQwen3VlTensorShapes`
+/// already requires that array to be internally consistent with the deepstack
+/// tensors actually present). A concrete `true`/`false` additionally rejects a
+/// file whose declared deepstack layout doesn't match the caller's own
+/// architecture lineage (`inspectQwen35ClipContract` requires `false`: that
+/// lineage never carries deepstack layers).
+fn inspectQwen3VlClipContract(file: *const gguf_format.File, has_deepstack: ?bool, sidecar: ?*const GptConfig) !Contract {
     const view = gguf_metadata.View.init(file);
     if (!(view.getBool("clip.has_vision_encoder") orelse false) or
         !(view.getBool("clip.use_gelu") orelse false))
@@ -129,6 +203,17 @@ fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
     const grid = image_size / patch_size;
     if (grid % spatial_merge != 0) return error.InvalidProjectorContract;
 
+    // The request budget uses the sidecar dimensions. Check them against
+    // the same GGUF geometry used to validate and execute the vision tower.
+    if (sidecar) |cfg| {
+        if (!cfg.hasQwen35VisionArchitectureContract() or projection_dim != cfg.hidden_size or
+            vision_hidden != cfg.vision_hidden_size or intermediate != cfg.vision_intermediate_size or
+            block_count != cfg.vision_num_hidden_layers or head_count != cfg.vision_num_attention_heads or
+            patch_size != cfg.vision_patch_size or spatial_merge != cfg.vision_spatial_merge_size or
+            @as(u64, grid) * grid != cfg.vision_num_position_embeddings or
+            (cfg.vision_image_size != 0 and image_size != cfg.vision_image_size)) return error.InvalidProjectorContract;
+    }
+
     const deepstack_count = try validateQwen3VlTensorShapes(
         TensorValidator.init(file),
         view,
@@ -140,6 +225,7 @@ fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
         grid,
         spatial_merge,
     );
+    if (has_deepstack) |expected| if ((deepstack_count > 0) != expected) return error.InvalidProjectorContract;
     return .{
         .kind = .clip_qwen3vl_image,
         .text_hidden_size = projection_dim,
@@ -218,7 +304,6 @@ fn validateQwen3VlTensorShapes(
         try validator.requireMatrix(try qwen3VlDeepstackName(&buf, layer, "fc2.weight"), merged_hidden, projection_dim);
         try validator.requireVector(try qwen3VlDeepstackName(&buf, layer, "fc2.bias"), projection_dim);
     }
-    if (deepstack_count == 0) return error.InvalidProjectorContract;
     return deepstack_count;
 }
 
@@ -806,12 +891,12 @@ pub fn isAntfly(kind: Kind) bool {
 
 pub fn isClip(kind: Kind) bool {
     return switch (kind) {
-        .clip_qwen3vl_image, .clip_gemma4_image, .clip_gemma4_audio, .clip_gemma4_image_audio => true,
+        .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_audio, .clip_gemma4_image_audio => true,
         else => false,
     };
 }
 
-test "detect termite gemma3 projector" {
+test "detect antfly gemma3 projector" {
     const allocator = std.testing.allocator;
     const path = try std.fs.path.join(allocator, &.{ "/tmp", "antfly-projector-format-gemma3.gguf" });
     defer allocator.free(path);

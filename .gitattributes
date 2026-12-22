@@ -18,10 +18,28 @@ zig/pkg/inference/testdata/gliner25/family/*/oracle_fp32.jsonl linguist-generate
 zig/pkg/inference/testdata/gliner25/family/*/capacity_oracle_fp32.jsonl linguist-generated=true
 zig/pkg/inference/src/ops/cuda/artifacts/inference_cuda_kernels.ptx linguist-generated=true
 
+# Preserve the inline assembly emitted by the pinned CUDA FP4 intrinsics.
+zig/pkg/inference/src/ops/cuda/routed_block_scaled_matvec_sm120.ptx whitespace=-trailing-space
+
 # Pinned compression dictionaries and packed grammar tables are binary assets.
 zig/lib/compress/src/brotli/brotli_dictionary.bin binary
 zig/lib/syntax/src/grammars/*.bin binary
 
 # CLI tooling and benchmark evidence are generated artifacts; keep source diffs readable.
-zig/pkg/antfly-grep/generated/** linguist-generated=true
-zig/pkg/antfly-grep/bench/results/** linguist-generated=true
+zig/pkg/grepaf/generated/** linguist-generated=true
+zig/pkg/grepaf/bench/results/** linguist-generated=true
+
+# Preserve quoted CRLFs and record endings in the CSV ingestion fixture.
+zig/lib/documents/src/testdata/inventory.csv -text whitespace=cr-at-eol
+
+# Qualification captures retain CSV record endings and exact model output.
+zig/pkg/inference/scripts/gemma4/qualification/*.csv -text whitespace=cr-at-eol
+zig/pkg/inference/scripts/gemma4/qualification/a4b-cuda-video-natural-stop.csv -text whitespace=cr-at-eol,-blank-at-eol
+# Standalone unified diffs carry a space on blank context lines.
+zig/pkg/inference/scripts/gemma4/qualification/*.patch whitespace=-blank-at-eol,-blank-at-eof
+
+# Keep the pinned NVRTC image byte-identical to its qualification digest.
+zig/pkg/inference/src/ops/cuda/artifacts/reduce_contiguous_rows_f32.ptx whitespace=-blank-at-eof
+
+# nvcc emits a final blank line in this embedded compaction kernel.
+zig/pkg/inference/src/ops/cuda/attention_match_pairs.ptx linguist-generated=true whitespace=-blank-at-eof

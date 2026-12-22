@@ -976,6 +976,7 @@ test "memory ontology transition work limit leaves configuration and beliefs unt
     var claims: std.ArrayList(m.types.Assertion) = .empty;
     for (0..257) |i| try claims.append(a, .{ .id = try std.fmt.allocPrint(a, "claim-{d}", .{i}), .subject = "production", .predicate = "mentions", .value = "v", .statement = "Grounded fact", .evidence = &.{.{ .id = "e1" }} });
     for (0..3) |page| _ = try store.service("alice", true, @intCast(3 + page)).execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = claims.items[page * 128 .. @min(claims.items.len, (page + 1) * 128)] }, .{}), try std.fmt.allocPrint(a, "page-{d}", .{page}));
+    _ = try configureTestSpace(&store, .{ .features = .{ .reconciliation = .deterministic }, .predicates = &.{ .{ .name = "deploys_with", .cardinality = .one }, .{ .name = "unused" } } }, "unused", 6);
     const revision = store.revision;
     try std.testing.expectError(error.MemoryWorkLimit, configureTestSpace(&store, .{ .features = .{ .reconciliation = .deterministic }, .predicates = &.{.{ .name = "mentions", .cardinality = .one }} }, "oversized-ontology", 6));
     try std.testing.expectEqual(revision, store.revision);
@@ -7014,11 +7015,17 @@ test "memory indexed assertion backfill keeps denied sources as fair readiness d
     var index = try std.json.parseFromSliceLeaky(m.types.RecallIndex, a, store.values.get("assertion-recall-index").?, .{});
     try std.testing.expect(!index.complete);
     try std.testing.expectEqual(@as(usize, 1), (try Store.scan(&store, a, "assertion-recall-blocked/", null, 8)).rows.len);
-    store.resource_state = .current;
     svc.context.now_ms = 40000;
+    _ = try svc.execute(a, .advance, "", "{}", "still-denied");
+    const stalled = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expectEqual(index.last_progress_at, stalled.state.recall_index.?.last_progress_at);
+    try std.testing.expectEqual(1, stalled.state.recall_index.?.blocked_items);
+    store.resource_state = .current;
+    svc.context.now_ms = 80000;
     try IndexedRecallFixture.drain(svc, a, "restore");
     index = try std.json.parseFromSliceLeaky(m.types.RecallIndex, a, store.values.get("assertion-recall-index").?, .{});
     try std.testing.expect(index.complete);
+    try std.testing.expectEqual(svc.context.now_ms, index.last_progress_at.?);
     const scans = store.assertion_scans;
     _ = try svc.execute(a, .recall, "", "{\"query\":\"approved\",\"token_budget\":8192}", "");
     try std.testing.expectEqual(scans, store.assertion_scans);
@@ -9820,4 +9827,248 @@ test "memory preparation bounds policy support hydration and rejects atomically"
     try std.testing.expectError(error.MemoryWorkLimit, svc.execute(a, .prepare_consolidation, "", "{}", "prepare"));
     try std.testing.expectEqual(revision, store.revision);
     try std.testing.expectEqual(@as(usize, 0), (try Store.scan(&store, a, "supersession-proposal/", null, 32)).rows.len);
+}
+
+test "memory metadata reads retry bounded authority changes without replaying mutations" {
+    const Race = struct {
+        store: *Store,
+        remaining: usize,
+        calls: usize = 0,
+        fn finish(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.remaining == 0) return;
+            self.remaining -= 1;
+            const a = self.store.arena.allocator();
+            const row = self.store.values.getPtr("control").?;
+            var state = try std.json.parseFromSliceLeaky(m.types.State, a, row.*, .{});
+            state.revision += 1;
+            row.* = try std.json.Stringify.valueAlloc(a, state, .{});
+            self.store.revision += 1;
+        }
+    };
+    for ([_]usize{ 1, 3, 4 }) |changes| {
+        var store = Store.init();
+        defer store.deinit();
+        try setup(&store);
+        var race: Race = .{ .store = &store, .remaining = changes };
+        var svc = store.service("alice", true, 100);
+        svc.context.final_check_ptr = &race;
+        svc.context.final_check_fn = Race.finish;
+        const result = svc.execute(std.testing.allocator, .inspect, "", "{}", "");
+        if (changes == 4) {
+            try std.testing.expectError(error.MemoryRevisionConflict, result);
+            try std.testing.expectEqual(@as(usize, 4), race.calls);
+        } else {
+            const output = try result;
+            defer std.testing.allocator.free(output);
+            const inspection = try std.json.parseFromSlice(m.types.Inspection, std.testing.allocator, output, .{});
+            defer inspection.deinit();
+            try std.testing.expectEqual(@as(usize, changes + 1), race.calls);
+            try std.testing.expectEqual(@as(usize, 0), race.remaining);
+        }
+    }
+}
+
+test "memory semantic supersession final revision conflict never replays inference" {
+    const Race = struct {
+        store: *Store,
+        calls: usize = 0,
+        fn finish(ptr: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls != 2) return;
+            const a = self.store.arena.allocator();
+            const row = self.store.values.getPtr("control").?;
+            var state = try std.json.parseFromSliceLeaky(m.types.State, a, row.*, .{});
+            state.revision += 1;
+            row.* = try std.json.Stringify.valueAlloc(a, state, .{});
+            self.store.revision += 1;
+        }
+        fn embed(ptr: *anyopaque, a: A, _: m.types.Model, _: []const u8) ![]const f32 {
+            const store: *Store = @ptrCast(@alignCast(ptr));
+            store.neighbor_calls += 1;
+            return a.dupe(f32, &.{ 1, 0 });
+        }
+    };
+    var store = Store.init();
+    defer store.deinit();
+    const a = store.arena.allocator();
+    var svc = IndexedRecallFixture.service(&store, 10);
+    svc.backend.embed = fakeEmbed;
+    svc.backend.embed_document = fakeEmbed;
+    svc.backend.validate_models = fakeValidate;
+    const config: m.types.Config = .{ .features = .{ .semantic_recall = true }, .models = .{ .embedder = fake_model } };
+    _ = try svc.execute(a, .create, "", try std.json.Stringify.valueAlloc(a, config, .{}), "create");
+    _ = try svc.execute(a, .observe, "", source, "source");
+    _ = try svc.execute(a, .assertions, "", helm, "helm");
+    try IndexedRecallFixture.drain(svc, a, "index");
+    var race: Race = .{ .store = &store };
+    svc.context.final_check_ptr = &race;
+    svc.context.final_check_fn = Race.finish;
+    svc.backend.embed = Race.embed;
+    try std.testing.expectError(error.MemoryRevisionConflict, svc.execute(a, .supersession_candidates, "helm", "{\"mode\":\"semantic\"}", ""));
+    try std.testing.expectEqual(@as(usize, 1), store.neighbor_calls);
+}
+
+test "memory reviewed claims accumulate independent support and filter by lifecycle" {
+    var store = Store.init();
+    defer store.deinit();
+    try setup(&store);
+    try discard(&store, .assertions, "", helm, "claim", 3);
+    try discard(&store, .observe, "",
+        \\{"evidence":[{"id":"e2","source_id":"meeting","source_version":"1","text":"Helm"}]}
+    , "second", 4);
+    const append =
+        \\{"append_support":{"id":"helm","expected_revision":4,"evidence":[{"id":"e2"}]}}
+    ;
+    try discard(&store, .assertions, "", append, "append", 5);
+    try std.testing.expectError(error.MemoryRevisionConflict, store.run(.assertions, "", append, "stale", 6));
+    const a = store.arena.allocator();
+    const result = try store.service("alice", true, 500).execute(a, .list, "", "{\"lifecycle\":\"active\"}", "");
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"e2\"") != null);
+    const empty = try store.service("alice", true, 500).execute(a, .list, "", "{\"lifecycle\":\"disputed\"}", "");
+    try std.testing.expect(std.mem.indexOf(u8, empty, "Helm") == null);
+}
+
+test "memory can append reviewed support after the primary evidence expires" {
+    var store = Store.init();
+    defer store.deinit();
+    try discard(&store, .create, "", "{}", "create", 1);
+    try discard(&store, .observe, "",
+        \\{"evidence":[{"id":"e1","source_id":"runbook","source_version":"1","text":"Production uses Helm","expires_at":10},{"id":"e2","source_id":"meeting","source_version":"1","text":"Helm"},{"id":"e3","source_id":"review","source_version":"1","text":"Helm"}]}
+    , "source", 2);
+    try discard(&store, .assertions, "", helm, "claim", 3);
+    try discard(&store, .assertions, "",
+        \\{"append_support":{"id":"helm","expected_revision":4,"evidence":[{"id":"e2"}]}}
+    , "append", 4);
+    try discard(&store, .assertions, "",
+        \\{"append_support":{"id":"helm","expected_revision":5,"evidence":[{"id":"e3"}]}}
+    , "review", 111);
+    const a = store.arena.allocator();
+    const result = try store.service("alice", true, 112).execute(a, .list, "", "{}", "");
+    try std.testing.expect(std.mem.indexOf(u8, result, "\"e3\"") != null);
+}
+
+test "memory backfill requires admin and preserves the historical evidence cutoff" {
+    var store = Store.init();
+    defer store.deinit();
+    try setup(&store);
+    const a = store.arena.allocator();
+    const body =
+        \\{"recorded_at":50,"evidence":[{"id":"old","source_id":"notes","source_version":"1","text":"Pilot"}],"assertions":[{"id":"pilot","subject":"customer","predicate":"stage","value":"pilot","statement":"Pilot","evidence":[{"id":"old"}]}]}
+    ;
+    try std.testing.expectError(error.Forbidden, store.service("alice", false, 100).execute(a, .observe, "", body, "no"));
+    try discard(&store, .observe, "", body, "yes", 100);
+    for ([_]i64{ 49, 50 }) |at| {
+        const result = try store.service("alice", true, 110).execute(a, .list, "", try std.json.Stringify.valueAlloc(a, .{ .known_at = at }, .{}), "");
+        try std.testing.expectEqual(at == 50, std.mem.indexOf(u8, result, "Pilot") != null);
+    }
+}
+
+test "memory deletion fences writes and refuses stale generations" {
+    var store = Store.init();
+    store.table_id = 42;
+    defer store.deinit();
+    try setup(&store);
+    const a = store.arena.allocator();
+    const service = store.service("alice", true, 10);
+    try std.testing.expectError(error.Forbidden, store.service("alice", false, 10).beginDelete(a, 3, 42));
+    try std.testing.expectError(error.MemorySpaceBindingChanged, service.beginDelete(a, 3, 41));
+    try std.testing.expectError(error.MemoryRevisionConflict, service.beginDelete(a, 1, 42));
+    try service.beginDelete(a, 3, 42);
+    try service.beginDelete(a, 3, 42);
+    try std.testing.expectError(error.MemorySpaceNotFound, service.execute(a, .assertions, "", helm, "late"));
+}
+
+test "memory authority preference protects reviews and explicit retractions" {
+    for ([_]bool{ false, true }) |retract| {
+        var store = Store.init();
+        defer store.deinit();
+        const a = store.arena.allocator();
+        try authoritySources(&store, false);
+        var config = sourceAuthorityConfig();
+        config.features.prefer_authority = true;
+        _ = try configureTestSpace(&store, config, "config", 3);
+        const svc = store.service("alice", true, 4);
+        var claim: m.types.Assertion = .{ .id = "review", .subject = "production", .predicate = "deploys_with", .value = "Helm", .statement = "Helm", .valid_from = 1, .evidence = &.{.{ .id = "high" }} };
+        _ = try svc.execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = &.{claim} }, .{}), "review");
+        if (retract) {
+            const old = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, "review", "{}", ""), .{});
+            _ = try svc.execute(a, .correct, "", try std.json.Stringify.valueAlloc(a, .{ .id = "review", .lifecycle = "retracted", .expected_revision = old.revision, .reason = "wrong" }, .{}), "withdraw");
+            _ = try authorityNewFact(&store, 2);
+        } else {
+            claim.value = "Terraform";
+            claim.statement = "Terraform";
+        }
+        claim.valid_from = 3;
+        claim.id = "restatement";
+        claim.evidence = &.{.{ .id = "low" }};
+        _ = try svc.execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = &.{claim} }, .{}), "repeat");
+        const result = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, claim.id, "{}", ""), .{});
+        try std.testing.expectEqual(m.types.Lifecycle.superseded, result.lifecycle);
+        if (!retract) {
+            const at_overlap = try svc.execute(a, .list, "", "{\"valid_at\":3}", "");
+            try std.testing.expect(std.mem.indexOf(u8, at_overlap, "\"restatement\"") == null);
+        }
+        if (retract) {
+            const alternative = try std.json.parseFromSliceLeaky(m.types.StoredAssertion, a, try svc.execute(a, .get, "new", "{}", ""), .{});
+            try std.testing.expectEqual(m.types.Lifecycle.active, alternative.lifecycle);
+        }
+    }
+}
+
+test "memory configuration spans more than 256 independent subjects" {
+    var store = Store.init();
+    defer store.deinit();
+    try setup(&store);
+    const a = store.arena.allocator();
+    var claims: std.ArrayList(m.types.Assertion) = .empty;
+    for (0..257) |i| {
+        const id = try std.fmt.allocPrint(a, "subject-{d}", .{i});
+        try claims.append(a, .{ .id = id, .subject = id, .predicate = "deploys_with", .value = "Helm", .statement = "Helm", .evidence = &.{.{ .id = "e1" }} });
+    }
+    for (0..3) |page| _ = try store.service("alice", true, 3).execute(a, .assertions, "", try std.json.Stringify.valueAlloc(a, .{ .assertions = claims.items[page * 128 .. @min(claims.items.len, (page + 1) * 128)] }, .{}), try std.fmt.allocPrint(a, "page-{d}", .{page}));
+    _ = try configureTestSpace(&store, sourceAuthorityConfig(), "authority", 6);
+}
+
+test "memory application metadata and recall index progress survive ingestion" {
+    var store = Store.init();
+    defer store.deinit();
+    const a = store.arena.allocator();
+    const svc = IndexedRecallFixture.service(&store, 10);
+    _ = try svc.execute(a, .create, "", "{}", "create");
+    _ = try svc.execute(a, .observe, "",
+        \\{"evidence":[{"id":"e1","source_id":"runbook","source_version":"v1","text":"Production uses Helm","metadata":{"run":"r1"}}]}
+    , "source");
+    _ = try svc.execute(a, .assertions, "",
+        \\{"assertions":[{"id":"helm","subject":"production","predicate":"deploys_with","value":"Helm","statement":"Production uses Helm","metadata":{"score":0.9},"evidence":[{"id":"e1"}]}]}
+    , "assert");
+    const before = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expect(!before.state.recall_index.?.ready);
+    try std.testing.expectEqual(1, before.state.recall_index.?.pending_items);
+    try IndexedRecallFixture.drain(svc, a, "lexical");
+    const after = try std.json.parseFromSliceLeaky(m.types.Inspection, a, try svc.execute(a, .inspect, "", "{}", ""), .{});
+    try std.testing.expect(after.state.recall_index.?.ready);
+    try std.testing.expect(after.state.recall_index.?.last_progress_at != null);
+    const result = try std.json.parseFromSliceLeaky(m.types.RecallResult, a, try svc.execute(a, .recall, "", "{\"query\":\"Production\",\"token_budget\":8192}", ""), .{});
+    try std.testing.expectEqual(1, result.items.len);
+    try std.testing.expectEqual(0.9, result.items[0].memory.assertion.metadata.?.object.get("score").?.float);
+    try std.testing.expectEqualStrings("r1", result.items[0].evidence_metadata[0].metadata.object.get("run").?.string);
+}
+
+test "memory immutable retries ignore metadata order but preserve values" {
+    var store = Store.init();
+    defer store.deinit();
+    const a = store.arena.allocator();
+    const svc = IndexedRecallFixture.service(&store, 10);
+    _ = try svc.execute(a, .create, "", "{}", "create");
+    const first =
+        \\{"evidence":[{"id":"e","text":"fact","metadata":{"z":1,"a":true}}],"assertions":[{"id":"a","subject":"s","predicate":"p","value":"v","statement":"fact","evidence":[{"id":"e"}],"metadata":{"z":1,"a":true}}]}
+    ;
+    _ = try svc.execute(a, .observe, "", first, "first");
+    const reordered = try std.mem.replaceOwned(u8, a, first, "\"z\":1,\"a\":true", "\"a\":true,\"z\":1");
+    _ = try svc.execute(a, .observe, "", reordered, "retry");
+    const changed = try std.mem.replaceOwned(u8, a, first, "\"z\":1", "\"z\":2");
+    try std.testing.expectError(error.MemoryEvidenceConflict, svc.execute(a, .observe, "", changed, "changed"));
 }

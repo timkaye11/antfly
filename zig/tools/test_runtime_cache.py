@@ -65,6 +65,27 @@ class RuntimeCacheTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        # Cache controls compare the same native host target. Zig can detect
+        # different tuning models on heterogeneous ARM cores; child builds
+        # inherit one cohort, with the caller's affinity restored afterward.
+        if sys.platform == "linux":
+            original_affinity = os.sched_getaffinity(0)
+            try:
+                identities = {
+                    cpu: Path(
+                        f"/sys/devices/system/cpu/cpu{cpu}/regs/identification/midr_el1"
+                    )
+                    .read_text()
+                    .strip()
+                    for cpu in original_affinity
+                }
+            except OSError:
+                identities = {}
+            if len(set(identities.values())) > 1:
+                identity = identities[min(original_affinity)]
+                cohort = {cpu for cpu, value in identities.items() if value == identity}
+                os.sched_setaffinity(0, cohort)
+                cls.addClassCleanup(os.sched_setaffinity, 0, original_affinity)
         cls.macos_sdk = None
         if sys.platform == "darwin":
             # Pin external Xcode selection for this cohort. Automatic discovery
@@ -80,7 +101,9 @@ class RuntimeCacheTest(unittest.TestCase):
             )
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        scratch = ZIG_ROOT.parent / ".zig-cache" / "runtime-cache-tests"
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "repo"
         self.build_directory = self.root / "zig"
@@ -360,40 +383,6 @@ class RuntimeCacheTest(unittest.TestCase):
         self.assert_archives(self.build("cache-probe"))
         self.assertIn("FileNotFound", self.build("cache-vopr-tests", succeeds=False))
 
-    def test_lmdb_cache_contracts(self):
-        source = self.own("zig/lib/lmdb/src/root.zig")
-        source.write_bytes(
-            source.read_bytes()
-            + b"\npub const cache_test_revision: u8 = 1;\npub const cache_test_evented = build_options.lmdb_evented_async_io;\n"
-        )
-        targets = ("cache-probe", "cache-lmdb-tests")
-        self.assertIn("LMDB_PROBE zig false 1", self.build(*targets))
-        self.assert_archives(self.build(*targets))
-        for settings, expected in (
-            (("-Dlmdb_backend=c",), "LMDB_PROBE c false 1"),
-            (("-Dlmdb_evented_async_io=true",), "LMDB_PROBE zig true 1"),
-        ):
-            with self.subTest(settings=settings):
-                changed = self.build(*targets, settings=settings)
-                self.assert_archives(changed)
-                self.assertRegex(changed, r"compile test debug \S+ success")
-                self.assertIn(expected, changed)
-        self.assert_archives(self.build(*targets))
-        source.write_bytes(
-            source.read_bytes().replace(
-                b"pub const cache_test_revision: u8 = 1;",
-                b"pub const cache_test_revision: u8 = 2;",
-            )
-        )
-        changed = self.build(*targets)
-        self.assert_archives(changed)
-        self.assertRegex(changed, r"compile test debug \S+ success")
-        self.assertIn("LMDB_PROBE zig false 2", changed)
-        self.assertRegex(self.build(*targets), r"compile test debug \S+ cached")
-        source.unlink()
-        self.assert_archives(self.build("cache-probe"))
-        self.assertIn("FileNotFound", self.build("cache-lmdb-tests", succeeds=False))
-
     def test_pjrt_cache_contracts(self):
         source = self.own("zig/lib/pjrt/src/root.zig")
         initial = source.read_bytes() + b"\npub const cache_test_revision: u8 = 1;\n"
@@ -491,6 +480,60 @@ class RuntimeCacheTest(unittest.TestCase):
         # retained control module graphs may acquire their implementation input.
         # The production compilation audit separately checks owner rebuilding.
         self.assert_archives(self.build("cache-probe"))
+
+    def test_unstripped_linux_api_caches_bitcode_and_machine_code(self):
+        source = self.own("zig/lib/mcp/src/root.zig")
+        original = source.read_bytes()
+        settings = ("-Dtarget=x86_64-linux-gnu", "-Dcpu=baseline", "-Dstrip=false")
+
+        def check(status):
+            output = self.build("runtime-unit-api_kernel", settings=settings)
+            self.assertRegex(
+                output, rf"compile lib antfly-api-bitcode debug \S+ {status}"
+            )
+            self.assert_compile(output, "api_kernel", status)
+
+        check("success")
+        check("cached")
+        source.write_bytes(
+            original + b"\npub const cache_test_owner_revision: u8 = 1;\n"
+        )
+        check("success")
+        check("cached")
+
+    def test_linux_production_storage_archives_cache_bitcode(self):
+        raft = self.own("zig/lib/raft/src/root.zig")
+        settings = (
+            "-Dtarget=x86_64-linux-gnu",
+            "-Dcpu=baseline",
+            "-Dstrip=false",
+            "-Dshared-image-operations=true",
+            "-Dshared-lake-execution=true",
+        )
+
+        def check(engine, adapter):
+            output = self.build(
+                "runtime-unit-storage-engine",
+                "runtime-unit-storage-adapter",
+                settings=settings,
+            )
+            for name, status in (
+                ("antfly-storage-engine", engine),
+                ("antfly-storage-kernel", adapter),
+            ):
+                for suffix in ("-bitcode", ""):
+                    self.assertRegex(
+                        output, rf"compile lib {name}{suffix} debug \S+ {status}"
+                    )
+                self.assertNotIn(name + "-optimize", output)
+
+        check("success", "success")
+        check("cached", "cached")
+        raft.write_bytes(
+            raft.read_bytes() + b"\npub const cache_test_owner_revision: u8 = 1;\n"
+        )
+        check("cached", "success")
+        check("cached", "cached")
 
     def test_runtime_owner_dependencies(self):
         owners = (
@@ -1265,34 +1308,32 @@ class RuntimeCacheTest(unittest.TestCase):
             'check.root_module.addImport(b.fmt("command_{d}", .{index}), module);'
         )
         self.assertIn(attachment, contents)
-        common.write_text(
-            contents.replace(
-                attachment,
-                'module.addImport("undeclared-test-import", ctx.jinja_mod);\n'
-                + attachment,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("received undeclared import undeclared-test-import", failure)
-        document_import = '            module.addImport("antfly_document_runs", ctx.document_runs_mod);'
-        self.assertIn(document_import, contents)
-        for replacement in (
-            "",
-            document_import.replace("ctx.document_runs_mod", "ctx.jinja_mod"),
+        # Corrupt only the command module at the registration boundary. The
+        # group root must keep its real imports as the identity reference.
+        for mutation, diagnostic in (
+            (
+                'module.addImport("undeclared-test-import", ctx.jinja_mod);',
+                "received undeclared import undeclared-test-import",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_document_runs");',
+                "command lost its shared document-run identity",
+            ),
+            (
+                'module.addImport("antfly_document_runs", ctx.jinja_mod);',
+                "command lost its shared document-run identity",
+            ),
+            (
+                '_ = module.import_table.swapRemove("antfly_runtime_abi");',
+                "command lost its shared runtime ABI identity",
+            ),
         ):
-            with self.subTest(document_run_import=replacement):
-                common.write_text(contents.replace(document_import, replacement, 1))
+            with self.subTest(mutation=mutation):
+                common.write_text(
+                    contents.replace(attachment, mutation + "\n" + attachment)
+                )
                 failure = self.build("cache-finetune-registry", succeeds=False)
-                self.assertIn("command lost its shared document-run identity", failure)
-        common.write_text(
-            contents.replace(
-                '            module.addImport("antfly_runtime_abi", ctx.runtime_abi_mod);',
-                "",
-                1,
-            )
-        )
-        failure = self.build("cache-finetune-registry", succeeds=False)
-        self.assertIn("command lost its shared runtime ABI identity", failure)
+                self.assertIn(diagnostic, failure)
 
     def test_finetune_shared_test_ownership(self):
         shutil.copyfile(
@@ -1492,7 +1533,6 @@ class RuntimeCacheTest(unittest.TestCase):
             (
                 "-Dtarget=x86_64-linux-musl",
                 "-Doptimize=fast",
-                "-Dlmdb_evented_async_io=true",
             ),
         ):
             with self.subTest(settings=settings):
@@ -1735,9 +1775,14 @@ class RuntimeCacheTest(unittest.TestCase):
 
     def test_host_generator_cache_contracts(self):
         names = ("openapi-zig", "antfly-quant-kernel-codegen", "protoc-zig", "yacc-zig")
-        # A private cold compiler cache also builds the configurer and four
-        # LLVM host executables. Keep warm cache checks at the normal deadline.
-        self.build("cache-host-tools", timeout=600)
+        # Establish the fixture paths before warming the cache so the two
+        # edits below change only file contents, never symlink identities.
+        httpx = self.own("zig/lib/httpx/src/httpx.zig")
+        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
+        # Both the cold baseline and the intentional generator rebuild run LLVM.
+        # The intervening cache hits use the ordinary warm deadline.
+        compile_timeout = 600
+        self.build("cache-host-tools", timeout=compile_timeout)
         for settings in (
             ("-Doptimize=fast",),
             ("-Doptimize=safe", "-Dcuda-artifacts=portable", "-Dwebgpu=true"),
@@ -1749,7 +1794,6 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.assertRegex(output, rf"compile exe {name} safe \S+ cached")
 
         # HTTPX is a dependency of generated consumers, not of the host compiler.
-        httpx = self.own("zig/lib/httpx/src/httpx.zig")
         httpx.write_bytes(httpx.read_bytes() + b"\n// unrelated HTTP runtime edit\n")
         output = self.build("cache-host-tools")
         for name in names:
@@ -1757,9 +1801,8 @@ class RuntimeCacheTest(unittest.TestCase):
 
         # Real generator source remains an input despite independence from the
         # product profile, target, and inactive backend settings.
-        source = self.own("zig/pkg/inference/src/quant_kernel_codegen_main.zig")
         source.write_bytes(source.read_bytes() + b"\n// generator cache regression\n")
-        output = self.build("cache-host-tools")
+        output = self.build("cache-host-tools", timeout=compile_timeout)
         self.assertRegex(
             output, r"compile exe antfly-quant-kernel-codegen safe \S+ success"
         )
@@ -1837,6 +1880,50 @@ class RuntimeCacheTest(unittest.TestCase):
                     if backend == "metal"
                     else None
                 )
+                template_names = (
+                    ("metal_projection_native.metal", "metal_paged_decode_native.metal")
+                    if backend == "metal"
+                    else (
+                        "cuda_attention_scalar_phases.cuh",
+                        "cuda_gqa_flash_prefill_f16_sm89.cuh",
+                        "cuda_gqa_decode_splitk_online_sm89.cuh",
+                        "cuda_gqa_split_decode_f32.cuh",
+                        "cuda_q4_q8_projection.cuh",
+                    )
+                )
+                native_templates = [
+                    self.own("zig/pkg/inference/src/graph/templates/" + name)
+                    for name in template_names
+                ]
+                native_templates.append(
+                    self.own("zig/pkg/inference/src/graph/kernel_source_owner.zig")
+                )
+                if backend == "cuda":
+                    native_templates.append(
+                        self.own(
+                            "zig/pkg/inference/src/ops/cuda/encoder_multimodal.zig"
+                        )
+                    )
+                    native_templates.extend(
+                        self.own("zig/pkg/inference/" + name)
+                        for name in (
+                            "src/graph/cuda_execution_contract.zig",
+                            "src/ops/cuda/recurrent_device_policy.zig",
+                            "src/ops/cuda/kernels/local_relative_attention_program.cuh",
+                            "src/ops/cuda/kernels/source_scalar_programs.cuh",
+                            "src/ops/cuda/kernels/score_softmax_bf16_program.cuh",
+                        )
+                    )
+                native_templates.append(
+                    self.own("zig/pkg/inference/src/tile/whisper_logits.zig")
+                )
+                native_templates.append(self.own("zig/lib/tile/src/native_math.zig"))
+                if backend == "metal":
+                    native_templates.append(
+                        self.own(
+                            "zig/pkg/inference/src/ops/metal/generated/tile_whisper_logits_partials.msl.h"
+                        )
+                    )
                 first = self.build(
                     "cache-identity", "runtime-unit-cli", backend=backend
                 )
@@ -1863,25 +1950,48 @@ class RuntimeCacheTest(unittest.TestCase):
                 self.assertRegex(output, r"run exe jit-source-identity .* success")
                 # Check the preserved bundle domain, count, length, and order
                 # independently of the Zig hashing implementation.
+                # Read the declarative input domains, then hash them in Python.
+                # This independently checks the Zig tool's count/order/length
+                # framing without maintaining a second native-source registry.
+                identity_source = (
+                    self.root / "zig/pkg/inference/build/jit_identity.zig"
+                ).read_text()
+
+                def domain_paths(name):
+                    match = re.search(
+                        rf"const {name} = \[[_]\]\[\]const u8\{{(.*?)\n    \}};",
+                        identity_source,
+                        re.DOTALL,
+                    )
+                    self.assertIsNotNone(match, f"missing identity domain: {name}")
+                    paths = re.findall(r'"([^"\n]+)"', match.group(1))
+                    self.assertTrue(paths, f"empty identity domain: {name}")
+                    return paths
+
+                qualification = re.search(
+                    rf"\.{backend} => &\.\{{(.*?)\n        \}},",
+                    identity_source,
+                    re.DOTALL,
+                )
+                self.assertIsNotNone(qualification)
                 qualifier = (
-                    [
-                        "src/backends/metal_runtime.zig",
-                        "src/backends/metal_compile_options.h",
-                    ]
-                    if backend == "metal"
-                    else [
-                        "src/ops/cuda/kernels.zig",
-                        "src/ops/cuda/kernels/rms_q8_1_2560.cuh",
-                        "src/ops/cuda/kernels/gemma4_e4b_prefetch.cuh",
-                    ]
-                ) + ["src/graph/kernel_jit.zig", "src/graph/quant_kernel_compiler.zig"]
-                if backend == "cuda":
-                    qualifier.append("src/graph/quant_kernel_cuda_renderer.zig")
-                qualifier += [
-                    "src/graph/quant_matmul.zig",
-                    "src/gguf/quant_codec.zig",
-                    "src/gguf/tensor_types.zig",
-                ]
+                    re.findall(r'"([^"\n]+)"', qualification.group(1))
+                    + domain_paths("contracts")
+                    + domain_paths(f"{backend}_dependencies")
+                )
+                qualifier += sorted(
+                    os.path.relpath(
+                        Path(directory) / name, self.root / "zig/pkg/inference"
+                    )
+                    for source_root in (
+                        self.root / "zig/lib/tile/src",
+                        self.root / "zig/pkg/inference/src/tile",
+                    )
+                    for directory, _, names in os.walk(source_root, followlinks=True)
+                    for name in names
+                    if name.endswith((".zig", ".cu", ".metal", ".m"))
+                    and name != "source_inputs.zig"
+                )
                 self.assertEqual(after[1], self.bundle_digest(qualifier))
                 if backend == "cuda":
                     self.assertEqual(
@@ -1889,8 +1999,50 @@ class RuntimeCacheTest(unittest.TestCase):
                         self.bundle_digest(
                             [
                                 "src/ops/cuda/cuda_compute.zig",
-                                "src/ops/cuda/kernels/rms_q8_1_2560.cuh",
-                                "src/ops/cuda/kernels/gemma4_e4b_prefetch.cuh",
+                                "src/ops/cuda/families/deberta/compute.zig",
+                                "src/ops/cuda/families/embedding_gemma2/compute.zig",
+                                "src/ops/cuda/families/florence/compute.zig",
+                                "src/ops/cuda/gated_delta_core.zig",
+                                "src/ops/cuda/families/gemma4/compute.zig",
+                                "src/ops/cuda/families/qwen35/glide/compute.zig",
+                                "src/ops/cuda/families/gliner/compute.zig",
+                                "src/ops/cuda/families/qwen35/lightonocr/compute.zig",
+                                "src/ops/cuda/cublaslt.zig",
+                                "src/architectures/deberta.zig",
+                                "src/architectures/gliner/boundary_engine_device.zig",
+                                "src/models/gliner25_fast_f32_policy.zig",
+                                "src/models/gliner25_bf16_policy.zig",
+                                "src/ops/cuda/families/gliner/gliner25_fast_f32.zig",
+                                "src/ops/cuda/kernels/gliner25_fast_f32.cu",
+                                "src/ops/cuda/kernels/gliner25_fast_f32_mma.cuh",
+                                "src/ops/cuda/artifacts/gliner25_fast_f32.json",
+                                "src/ops/cuda/families/gliner/gliner25_fp32_attention.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_attention.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_ffn.zig",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_full.zig",
+                                "src/ops/cuda/kernels/gliner25_bf16_full.cu",
+                                "src/ops/cuda/artifacts/gliner25_bf16_full.json",
+                                "src/ops/cuda/families/gliner/gliner25_bf16_projections.zig",
+                                "src/ops/cuda/families/gliner/gliner25_relative_cache.zig",
+                                "src/architectures/gliner/boundary_device.zig",
+                                "src/architectures/gliner/boundary_ops.zig",
+                                "src/architectures/gliner/boundary_device_math.zig",
+                                "src/ops/cuda/resident_structured.zig",
+                                "src/models/cuda_weights.zig",
+                                "src/execution/architecture_session.zig",
+                                "src/ops/gliner_boundary_device_ops.zig",
+                                "src/architectures/session_factory.zig",
+                                "src/ops/cuda/libraries.zig",
+                                "src/ops/cuda/kernels/gliner25_attention_fp32.cuh",
+                                "src/ops/cuda/launch_abi.zig",
+                                "src/ops/cuda/kernels/kernel_abi.cuh",
+                                "src/ops/kernel_descriptor.zig",
+                                "src/ops/kernel_geometry.zig",
+                                "src/ops/cuda/kernels/rms_q8_1_register_rows.cuh",
+                                "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
+                                "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
+                                "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
+                                "src/ops/cuda/kernels/gemma4_vision_attention.cuh",
                                 "src/graph/quant_kernel_compiler.zig",
                                 "src/graph/quant_matmul.zig",
                                 "src/gguf/tensor_types.zig",
@@ -1909,6 +2061,28 @@ class RuntimeCacheTest(unittest.TestCase):
                 )
                 self.assertNotEqual(self.probe(output, label).split()[1], after[1])
                 self.assert_compile(output, "cli", "cached")
+                if backend == "cuda":
+                    for header in (
+                        "gemma4_q4_prefill.cuh",
+                        "gemma4_vision_norm_rope.cuh",
+                        "gemma4_vision_attention.cuh",
+                    ):
+                        before_header = self.probe(output, label).split()
+                        header_source = self.own(
+                            "zig/pkg/inference/src/ops/cuda/kernels/" + header
+                        )
+                        header_source.write_bytes(
+                            header_source.read_bytes() + b"\n// kernel policy edit\n"
+                        )
+                        output = self.build(
+                            "cache-identity", "runtime-unit-cli", backend=backend
+                        )
+                        after_header = self.probe(output, label).split()
+                        self.assertEqual(after_header[0], before_header[0])
+                        self.assertNotEqual(after_header[1], before_header[1])
+                        self.assertNotEqual(after_header[2], before_header[2])
+                        self.assertEqual(after_header[1], self.bundle_digest(qualifier))
+                        self.assert_compile(output, "cli", "cached")
                 if metal_options is not None:
                     before_options = self.probe(output, label).split()
                     metal_options.write_bytes(
@@ -1921,6 +2095,20 @@ class RuntimeCacheTest(unittest.TestCase):
                     self.assertEqual(after_options[0], before_options[0])
                     self.assertNotEqual(after_options[1], before_options[1])
                     self.assertEqual(after_options[1], self.bundle_digest(qualifier))
+                    self.assert_compile(output, "cli", "cached")
+
+                for template in native_templates:
+                    before_template = self.probe(output, label).split()
+                    template.write_bytes(
+                        template.read_bytes() + b"\n// native owner edit\n"
+                    )
+                    output = self.build(
+                        "cache-identity", "runtime-unit-cli", backend=backend
+                    )
+                    after_template = self.probe(output, label).split()
+                    self.assertEqual(after_template[0], before_template[0])
+                    self.assertNotEqual(after_template[1], before_template[1])
+                    self.assertEqual(after_template[1], self.bundle_digest(qualifier))
                     self.assert_compile(output, "cli", "cached")
 
     def bundle_digest(self, paths):

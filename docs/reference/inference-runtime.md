@@ -46,8 +46,9 @@ requests to reach the scheduler. Public `max_items_per_request: 1` does not
 prevent batching independent callers.
 
 On Ampere-or-newer CUDA devices, LightOn's automatic kernel policy uses split
-paged decode attention and tensor-core prefill for the two supported checkpoint
-geometries. Unsupported layouts retain the existing CUDA path. Explicit
+paged decode attention. Single-stream 0.8B page prefill uses cooperative F32
+accumulation to preserve close first-token rankings on scans. The 4B reader
+uses the tensor-core prefill route for its supported geometry. Explicit
 `ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION=0` and
 `ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off` disable the respective selections.
 These choices do not raise memory or request ceilings. Decoder row batching is
@@ -169,6 +170,7 @@ preload configuration are treated as unspecified in both JSON and CLI output.
 
 ## Capacity, admission, and memory
 
+- **HTTP concurrency.** On a dedicated inference listener, the run flags `--http-max-connections` and `--http-max-request-tasks` independently bound accepted connections and executing HTTP handlers. Each defaults to 64 and requires a positive count. Health checks and metrics scrapes share these limits. `GET /ml/v1/metrics` reports the listener limits, peak activity, and connection, request, and HTTP/2 stream dispatch rejections.
 - **Request admission.** `resources.inference.admission.max_concurrent_requests` (default 32; `--max-concurrent-requests` on `antfly inference run`; 0 disables the limit) bounds concurrent inference requests. `resources.inference.admission.max_work_units` independently sizes weighted work/media capacity; when omitted it derives from request concurrency. A few heavy requests can exhaust work capacity before the request count is reached. Standalone shares one budget across direct enrichment and query calls, `/ai/v1`, and `/ml/v1`. Requests are never queued. When capacity is exhausted, HTTP callers get `503` with `Retry-After: 1` and a JSON body carrying `retryable: true`.
 - **Model residency.** At most `max_loaded_models` models stay loaded (default 10; 0 means unlimited), and the least recently used idle model is evicted to make room. Idle models unload after `inference.keep_alive` (default `5m`; `"0"` disables idle unloading). Concurrent requests for the same unloaded model share one load.
 - **Memory.** Model loads and requests reserve memory before they allocate. The reservation comes from one process envelope shared with storage and caches. Set the envelope with `--process-memory-budget-mb` or `ANTFLY_PROCESS_MEMORY_BUDGET_MB` on `antfly standalone` or `antfly inference run`. Otherwise the cgroup limit is used, and host memory without a cgroup limit. In Kubernetes Burstable pods, set it below the container limit. A request that can never fit returns `MODEL_RESOURCE_LIMIT`. Temporary pressure returns a retryable `MODEL_RESOURCE_BUSY` once idle models have been evicted.
@@ -224,14 +226,31 @@ CUDA text requests share two active slots and interleave scheduler steps.
 Enabling `inference.generation_batching.mode: on` additionally combines two
 ready decode requests into one forward when the backend declares support.
 Each step binds its owners' memory budget while holding the model mutex.
-Graph, draft, prefix-cache, selected-KV and multimodal routes retain exclusive
-ownership. The shipped `configs/inference-read-pool-40g.json` enables both
+F16 prefix-cache requests in CUDA's `simple` and `block_hash` modes can share
+execution when the backend declares that capability, including streaming
+requests. CUDA radix caching remains disabled. Other KV dtypes, graph, draft,
+selected-KV and multimodal routes retain exclusive ownership. The shipped
+`configs/inference-read-pool-40g.json` enables both
 controls, with `max_step_items: 2` and `max_decode_wait_us: 0`: it batches ready
 requests without waiting to fill a batch. No request flag is needed. Setting
 `generation_batching.mode: off` restores one-row cooperative execution;
 disabling cooperative execution restores exclusive generation. Other runtime
 configurations retain their existing defaults. See the
 [measurements and tradeoffs](../design/inference/cuda-generation-batching.md).
+
+Managed generation placement uses the authenticated, private worker protocol
+`POST /ai/v1/_placement/generate` (version 1, advertised by the models discovery
+response header `X-Antfly-Generation-Placement-Version`). It tokenizes supported
+text requests against an already loaded model and reports uncached prompt work,
+cache reuse, queued work and active scheduler context. Probing never loads a
+model, attaches KV, or refreshes cache residency. Colony combines these estimates
+with locally reserved work to prefer useful cache locality without routing every
+request into a busy replica. Probes have a bounded candidate count and timeout;
+unsupported requests (including grammar-constrained generation), mixed worker
+versions or incomplete evidence retain ordinary routing. Pool, namespace,
+capability and admission rules still apply.
+This protocol performs no KV transfer between workers.
+
 Compatible EmbeddingGemma 2 CUDA text requests also combine automatically under
 the default arithmetic policy, with at most four rows and 8,192 bucket-padded
 tokens per cohort. Nearby lengths share attention masks with at most 25%
@@ -340,3 +359,63 @@ Relation models may advertise `untyped_entities` in their model capabilities.
 These models emit generic `ENTITY` nodes and accept relation names without typed
 endpoints. Antfarm uses this capability for REBEL artifacts, including renamed
 installations, while preserving typed schemas for other relation models.
+
+The CUDA BF16 source-audio route uses NVIDIA cuDNN 9 alongside cuBLAS and
+cuBLASLt. Automatic library selection keeps the owned full-F32 audio route when
+this vendor stack is unavailable; required-library mode reports the missing
+dependency during preparation. The choice is recorded before source cache keys,
+rounding or numerical work. Convolution and attention use the normal system loader lookup
+for `libcudnn.so.9`. `ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY` selects an explicit
+cuDNN library path; its dependencies must also be resolvable by the process
+loader. An explicit path is authoritative and failure does not fall back to a
+different installation. Antfly does not search another model runtime's Python
+packages. An active source-precision operation does not initialize an SDK or
+replay different arithmetic after work has started.
+
+Making cuDNN available can also enable an existing optional attention route.
+When validating convolution alone against a previously unavailable cuDNN
+attention runtime, pin the existing
+`ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN=0` attention policy explicitly and
+record the actual dispatch witnesses. SDK availability alone does not establish
+attention numerical equivalence.
+
+`ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=1` is an experimental opt-in for
+source vision's generic BF16 BSHD prefix-key attention program (HD64,
+16-query/128-key tiles, K8 accumulation). It retains all physical query rows,
+uses an explicit post-dot F32 scale, and keeps unnormalized BF16 probabilities
+with an F32 denominator. The default attention schedule is unchanged. This
+candidate needs the regenerated CUDA bundle and independent full-model quality
+and hardware performance qualification before deployment; selecting it with a
+missing kernel or unsupported device fails instead of changing schedules.
+
+`ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB=1` is an experimental
+source BF16 biased-projection policy. It limits the cuBLASLt preference to at
+most 1 MiB of the existing funded workspace, preserving its allocation and
+lifetime. Vendor plans and audio capture identities distinguish this policy
+from the default full funded capacity. Numerical and performance qualification
+is required before deployment; no particular vendor algorithm is forced.
+
+### Qualify a LightOnOCR GPU reader before indexing
+
+Load the pinned reader on the intended inference worker with
+`POST /ai/v1/models/instances`. Then send one representative full-page PNG
+or JPEG to the same worker. Set the output allowance used by the extraction
+recipe. The response describes the continuous GPU reader's full-image
+singleton admission floor, before sparse-form splitting. Supply the same optional `cache_dtype` and `prompt` as the planned read.
+
+```sh
+base64 < page.png | tr -d '\n' | jq -Rs --arg model "$MODEL" \
+  '{model: $model, image_base64: ., max_tokens: 8192}' | \
+  curl -fsS -H 'Content-Type: application/json' --data-binary @- \
+    "$INFERENCE_URL/_placement/read"
+```
+
+`INFERENCE_URL` includes `/ai/v1`. Compare `floor.required_scratch_bytes`
+with the configured limits. A zero limit means that scope imposes no cap.
+A false `fits_single_page_floor` includes the first limiting resource and
+its required and allowed byte counts. A true result still depends on current
+free memory and scheduler capacity at execution time. For a prepared KV bank,
+the floor includes the encoded rows for one sequence and its required pages.
+Device allocation rounding and a wider reader epoch can raise the reservation. Qualification does
+prompt preparation without decoding any output tokens or reserving a reader
+epoch. A cold model returns 409. Unsupported execution routes return 422 `PLACEMENT_UNAVAILABLE`. A limit reached during preparation, before the reader can compute its complete floor, returns 422 `PLACEMENT_PLAN_LIMIT`.

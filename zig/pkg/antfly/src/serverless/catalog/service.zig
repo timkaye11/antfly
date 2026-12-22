@@ -316,7 +316,11 @@ pub const CatalogService = struct {
         indexes_json: []const u8,
     ) !bool {
         try @import("storage_capabilities.zig").requireDefinition(self.alloc, schema_json, read_schema_json, indexes_json);
-        return try self.store.setTableDefinition(table_name, schema_json, read_schema_json, indexes_json);
+        if (!self.wal.supportsCatalogFences()) return try self.store.setTableDefinition(table_name, schema_json, read_schema_json, indexes_json);
+        const namespace = self.store.resolveNamespaceAlloc(self.alloc, table_name) catch |err| if (err == error.NamespaceNotFound) return false else return err;
+        defer self.alloc.free(namespace);
+        try self.publishCatalogUpdate(namespace, .{ .definition = .{ .table = table_name, .schema = schema_json, .read_schema = read_schema_json, .indexes = indexes_json } });
+        return true;
     }
 
     pub fn freeNamespaces(self: *CatalogService, alloc: Allocator, records: []catalog_types.NamespaceRecord) void {
@@ -759,6 +763,7 @@ pub const CatalogService = struct {
             .rerank_terms => {
                 out.rerank_terms = plan.derived_output_actions.rerank_terms == .recompute;
             },
+            .named => {},
         }
         return out;
     }
@@ -911,6 +916,11 @@ pub const CatalogService = struct {
         return try self.buildNamespaceWithCancellation(namespace, cancellation);
     }
 
+    /// See `namedEnrichmentCountsJsonImpl`.
+    pub fn namedEnrichmentCountsJsonAlloc(self: *CatalogService, alloc: Allocator, namespace: []const u8, indexes_json: []const u8, from_key: []const u8, limit: usize) ![]u8 {
+        return namedEnrichmentCountsJsonImpl(self, alloc, namespace, indexes_json, from_key, limit);
+    }
+
     pub fn tableBuildStatus(self: *CatalogService, table_name: []const u8) !catalog_types.BuildStatus {
         const namespace = try self.resolveTableNamespaceAlloc(table_name);
         defer self.alloc.free(namespace);
@@ -972,7 +982,7 @@ pub const CatalogService = struct {
         defer self.freeTables(self.alloc, tables);
         for (tables) |table| {
             if (!std.mem.eql(u8, table.namespace, namespace)) continue;
-            const effective_policy = effectivePolicyForTable(policy, table.indexes_json) catch return error.InvalidTableIndexMetadata;
+            const effective_policy = try effectivePolicyForTable(self.alloc, policy, table.indexes_json);
             var external_binding = try publication_plan.externalBindingFromSchemaJsonAlloc(self.alloc, table.schema_json);
             defer if (external_binding) |*binding| binding.deinit(self.alloc);
             const default_indexes = table.indexes_json.len == 0 or std.mem.eql(u8, table.indexes_json, "{}");
@@ -1276,20 +1286,24 @@ pub const CatalogService = struct {
     }
 
     fn effectivePolicyForTable(
+        alloc: Allocator,
         base_policy: catalog_types.NamespacePolicy,
         indexes_json: []const u8,
     ) !catalog_types.NamespacePolicy {
         var effective = base_policy;
-        if (!effective.chunk_embeddings_enabled and try tableRequiresChunkEmbeddings(indexes_json)) {
+        if (!effective.chunk_embeddings_enabled and try tableRequiresChunkEmbeddings(alloc, indexes_json)) {
             effective.chunk_embeddings_enabled = true;
         }
         return effective;
     }
 
-    fn tableRequiresChunkEmbeddings(indexes_json: []const u8) !bool {
+    fn tableRequiresChunkEmbeddings(alloc: Allocator, indexes_json: []const u8) !bool {
         if (indexes_json.len == 0 or std.mem.eql(u8, indexes_json, "{}")) return false;
 
-        var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, indexes_json, .{});
+        var parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidTableIndexMetadata,
+        };
         defer parsed.deinit();
         const object = switch (parsed.value) {
             .object => |object| object,
@@ -1318,12 +1332,62 @@ pub const CatalogService = struct {
         return false;
     }
 
+    /// Finish a durable catalog intent after crashes or ambiguous writes. Each
+    /// metadata store rejects older epochs, so delayed recoverers cannot undo
+    /// a newer definition, including an ABA back to an earlier configuration.
+    pub fn recoverCatalogUpdate(self: *CatalogService, namespace: []const u8) !void {
+        if (!self.wal.supportsCatalogFences()) return;
+        if (self.store.vtable.apply_catalog_update == null) return error.AtomicCatalogAdmissionUnsupported;
+        for (0..8) |_| {
+            var current = try self.wal.catalogFence(namespace);
+            defer current.deinit(self.wal.allocator);
+            const payload = current.payload orelse return;
+            var mutation = try api_codec.decodeMutationAlloc(self.alloc, payload);
+            defer mutation.deinit(self.alloc);
+            if (mutation.kind != .catalog) return error.InvalidWal;
+            var parsed = try std.json.parseFromSlice(catalog_types.CatalogUpdate, self.alloc, mutation.body orelse return error.InvalidWal, .{});
+            defer parsed.deinit();
+            self.store.applyCatalogUpdate(namespace, current.fence.epoch, parsed.value) catch |err| switch (err) {
+                error.PreconditionFailed => continue,
+                else => return err,
+            };
+            try self.wal.completeCatalogUpdate(namespace, current.fence.epoch);
+        }
+        return error.CatalogUpdateInProgress;
+    }
+
+    pub fn directCatalogFence(self: *CatalogService, namespace: []const u8) !wal_mod.types.CatalogFence {
+        if (!self.wal.supportsCatalogFences()) return error.AtomicCatalogAdmissionUnsupported;
+        try self.recoverCatalogUpdate(namespace);
+        var current = try self.wal.catalogFence(namespace);
+        defer current.deinit(self.wal.allocator);
+        if (current.fence.pending_lsn != null) return error.CatalogUpdateInProgress;
+        return current.fence;
+    }
+
+    fn publishCatalogUpdate(self: *CatalogService, namespace: []const u8, update: catalog_types.CatalogUpdate) !void {
+        if (self.store.vtable.apply_catalog_update == null) return error.AtomicCatalogAdmissionUnsupported;
+        try self.recoverCatalogUpdate(namespace);
+        var current = try self.wal.catalogFence(namespace);
+        defer current.deinit(self.wal.allocator);
+        const body = try std.json.Stringify.valueAlloc(self.alloc, update, .{});
+        defer self.alloc.free(body);
+        const payload = try api_codec.encodeMutationAlloc(self.alloc, .{ .kind = .catalog, .doc_id = "", .body = body });
+        defer self.alloc.free(payload);
+        _ = try self.wal.beginCatalogUpdate(namespace, payload, current.fence.epoch);
+        try self.recoverCatalogUpdate(namespace);
+    }
+
     pub fn getPolicy(self: *CatalogService, namespace: []const u8) !catalog_types.NamespacePolicy {
+        try self.recoverCatalogUpdate(namespace);
         return try self.store.getPolicy(namespace);
     }
 
     pub fn setPolicy(self: *CatalogService, namespace: []const u8, policy: catalog_types.NamespacePolicy) !catalog_types.NamespacePolicy {
-        return try self.store.setPolicy(namespace, policy);
+        if (!self.wal.supportsCatalogFences()) return try self.store.setPolicy(namespace, policy);
+        _ = try self.store.getPolicy(namespace);
+        try self.publishCatalogUpdate(namespace, .{ .policy = policy });
+        return try self.store.getPolicy(namespace);
     }
 };
 
@@ -2375,6 +2439,8 @@ const EnrichmentCompletion = struct {
     chunk_embeddings_pending_documents: u64 = 0,
     rerank_terms_complete: bool = true,
     rerank_terms_pending_documents: u64 = 0,
+    named_complete: bool = true,
+    named_pending_documents: u64 = 0,
 };
 
 fn chooseActiveEnrichmentStage(
@@ -2384,6 +2450,8 @@ fn chooseActiveEnrichmentStage(
     for (pipeline.slice()) |spec| {
         if (!isStageComplete(completion, spec.stage)) return spec.stage;
     }
+    // Named enrichments are declared per table, not by namespace policy.
+    if (!completion.named_complete) return .named;
     return null;
 }
 
@@ -2404,6 +2472,7 @@ fn pendingDocumentsForStage(completion: EnrichmentCompletion, active_stage: ?cat
         .chunk_preview => completion.chunk_preview_pending_documents,
         .chunk_embeddings => completion.chunk_embeddings_pending_documents,
         .rerank_terms => completion.rerank_terms_pending_documents,
+        .named => completion.named_pending_documents,
     };
 }
 
@@ -2413,6 +2482,7 @@ fn isStageComplete(completion: EnrichmentCompletion, stage: catalog_types.Enrich
         .chunk_preview => completion.chunk_preview_complete,
         .chunk_embeddings => completion.chunk_embeddings_complete,
         .rerank_terms => completion.rerank_terms_complete,
+        .named => completion.named_complete,
     };
 }
 
@@ -2469,6 +2539,100 @@ fn enrichmentCompletionAlloc(
     return result;
 }
 
+/// Named enrichment counts for migration and readiness (#1791): one page
+/// of the published HEAD's documents in key order from `from_key`, with
+/// per-declaration origin and pending counts, plus the table-wide count of
+/// documents awaiting generation. Unpublished WAL writes are not included.
+fn namedEnrichmentCountsJsonImpl(self: *CatalogService, alloc: Allocator, namespace: []const u8, indexes_json: []const u8, from_key: []const u8, limit: usize) ![]u8 {
+    const named_outputs = @import("../enrichment/named_outputs.zig");
+    var declarations = try @import("named_enrichments.zig").parseAlloc(alloc, indexes_json);
+    defer declarations.deinit(alloc);
+    const tallies = try alloc.alloc(named_outputs.Tally, declarations.configs.len);
+    defer alloc.free(tallies);
+    @memset(tallies, .{});
+    var next: ?[]u8 = null;
+    defer if (next) |key| alloc.free(key);
+    var documents: u64 = 0;
+    var pending_documents: u64 = 0;
+    const head_version = self.progress.getHead(namespace) catch |err| switch (err) {
+        error.FileNotFound => 0,
+        else => return err,
+    };
+    if (head_version != 0) scan: {
+        const pin = try self.facts_read_leases.acquire(self.progress, namespace, head_version);
+        const ReadCheck = struct {
+            pin: read_lease.Lease,
+            fn check(ptr: *const anyopaque) !void {
+                try @as(*const @This(), @ptrCast(@alignCast(ptr))).pin.check();
+            }
+            fn cancelled(ptr: *const anyopaque) bool {
+                check(ptr) catch return true;
+                return false;
+            }
+        };
+        const check = ReadCheck{ .pin = pin };
+        const token = CancellationToken{ .ptr = &check, .check_fn = ReadCheck.check, .is_cancelled_fn = ReadCheck.cancelled };
+        var manifest = try self.manifests.getAlloc(namespace, head_version);
+        defer manifest.deinit(self.alloc);
+        if (isExternalManifest(manifest)) break :scan;
+        const idx = findArtifactIndex(manifest, .document_facts) orelse return error.DocumentFactsNotFound;
+        var reads: u64 = (builder_mod.GraphBuildLimits{}).max_input_bytes;
+        var writes: u64 = 0;
+        var pages = graph_page_store.PageStore{
+            .domain = graph_page_store.PageStore.namespaceDomain(namespace),
+            .artifacts = self.artifacts,
+            .remaining_read_bytes = &reads,
+            .remaining_write_bytes = &writes,
+            .cancellation = token,
+        };
+        const root = try document_facts.loadRoot(alloc, &pages, manifest.artifacts[idx]);
+        pending_documents = if (root.named_format) root.named_pending_count else 0;
+        var cursor = try graph_page_tree.Cursor.init(alloc, pages.store(), root.page, from_key, null);
+        defer cursor.deinit();
+        const page_limit = @max(limit, 1);
+        while (try cursor.next()) |record| {
+            try token.check();
+            if (documents == page_limit) {
+                next = try alloc.dupe(u8, record.key);
+                break;
+            }
+            const body = try document_facts.readRecordBodyAlloc(alloc, &pages, record);
+            defer alloc.free(body);
+            try named_outputs.tally(alloc, declarations, body, tallies);
+            documents += 1;
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.beginObject();
+    try json.objectField("head_version");
+    try json.write(head_version);
+    try json.objectField("documents");
+    try json.write(documents);
+    try json.objectField("next");
+    try json.write(next);
+    try json.objectField("pending_documents");
+    try json.write(pending_documents);
+    try json.objectField("enrichments");
+    try json.beginArray();
+    for (declarations.configs, tallies) |cfg, count| {
+        try json.beginObject();
+        try json.objectField("name");
+        try json.write(cfg.name);
+        try json.objectField("kind");
+        try json.write(@tagName(cfg.kind));
+        inline for (.{ "seeded", "generated", "external", "pending", "failed" }) |field| {
+            try json.objectField(field);
+            try json.write(@field(count, field));
+        }
+        try json.endObject();
+    }
+    try json.endArray();
+    try json.endObject();
+    return out.toOwnedSlice();
+}
+
 fn isExternalManifest(manifest: manifest_mod.Manifest) bool {
     const source = manifest.base_source orelse return false;
     return switch (source) {
@@ -2484,14 +2648,19 @@ fn enrichmentCompletionFromFactsAlloc(
     policy: catalog_types.NamespacePolicy,
     indexes_json: []const u8,
 ) !EnrichmentCompletion {
-    if (!policy.enrichment_enabled and !policy.chunk_preview_enabled and
-        !policy.chunk_embeddings_enabled and !policy.rerank_terms_enabled) return .{};
-    var pending: [4]u64 = root.counts[3..7].*;
+    const builtin_enabled = policy.enrichment_enabled or policy.chunk_preview_enabled or
+        policy.chunk_embeddings_enabled or policy.rerank_terms_enabled;
+    // Tables without named enrichments carry no named facts; skip the parse.
+    const named_declared = std.mem.indexOf(u8, indexes_json, "\"enrichments\"") != null;
+    if (!builtin_enabled and !named_declared) return .{};
+    var pending: [4]u64 = if (builtin_enabled) root.counts[3..7].* else @splat(0);
+    var named_pending: u64 = if (root.named_format) root.named_pending_count else 0;
     if (try document_facts_builder.needsRebuild(alloc, root, policy, indexes_json)) {
         // Only a real change to facts semantics needs bodies. Stream that
         // exceptional read with bounded memory and the same admission budget
         // as publication, rather than rebuilding a second document array.
         pending = @splat(0);
+        named_pending = 0;
         var context = try document_facts_builder.Context.init(alloc, policy, indexes_json);
         defer context.deinit();
         var cursor = try graph_page_tree.Cursor.init(alloc, pages.store(), root.page, "", null);
@@ -2508,9 +2677,12 @@ fn enrichmentCompletionFromFactsAlloc(
                 .last_lsn = fact.last_lsn,
                 .last_timestamp_ns = fact.last_timestamp_ns,
             });
-            for (&pending, 0..) |*value, bit| {
-                if (flags.pending & (@as(u4, 1) << @intCast(bit)) != 0) value.* += 1;
+            if (builtin_enabled) {
+                for (&pending, 0..) |*value, bit| {
+                    if (flags.pending & (@as(u4, 1) << @intCast(bit)) != 0) value.* += 1;
+                }
             }
+            if (flags.named_pending) named_pending += 1;
             count += 1;
         }
         if (count != root.document_count) return error.InvalidDocumentFactsRoot;
@@ -2524,7 +2696,50 @@ fn enrichmentCompletionFromFactsAlloc(
         .chunk_embeddings_pending_documents = pending[2],
         .rerank_terms_complete = pending[3] == 0,
         .rerank_terms_pending_documents = pending[3],
+        .named_complete = named_pending == 0,
+        .named_pending_documents = named_pending,
     };
+}
+
+test "serverless catalog schedules named enrichments from facts after builtin stages" {
+    const alloc = std.testing.allocator;
+    const pipeline = enrichment_pipeline.builtinPipelineForPolicy(.{ .enrichment_enabled = true });
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.lexical_sparse, chooseActiveEnrichmentStage(pipeline, .{ .lexical_sparse_complete = false, .named_complete = false }).?);
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.named, chooseActiveEnrichmentStage(pipeline, .{ .named_complete = false }).?);
+    try std.testing.expect(chooseActiveEnrichmentStage(pipeline, .{}) == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/named-completion", .{tmp.sub_path});
+    defer alloc.free(path);
+    var fs = try artifacts_mod.FsStore.init(alloc, path);
+    var artifacts = fs.artifactStore();
+    defer artifacts.deinit();
+    var reads: u64 = 1024 * 1024;
+    var writes: u64 = 1024 * 1024;
+    var pages = graph_page_store.PageStore{
+        .domain = graph_page_store.PageStore.namespaceDomain("docs"),
+        .attempt = @splat(1),
+        .artifacts = &artifacts,
+        .remaining_read_bytes = &reads,
+        .remaining_write_bytes = &writes,
+    };
+    const indexes = "{\"enrichments\":[{\"name\":\"title_copy\",\"kind\":\"asset\",\"field\":\"title\",\"content_type\":\"text/plain\"}]}";
+    const docs = [_]query_mod.QueryMaterializedDocument{
+        .{ .doc_id = @constCast("a"), .body = @constCast("{\"title\":\"alpha\"}"), .last_lsn = 1, .last_timestamp_ns = 1 },
+        .{ .doc_id = @constCast("b"), .body = @constCast("{\"other\":1}"), .last_lsn = 2, .last_timestamp_ns = 2 },
+    };
+    const published = try document_facts_builder.publishAlloc(alloc, &pages, null, &docs, null, .{}, indexes, 2);
+    defer alloc.free(published.artifact_id);
+    defer alloc.free(published.checksum);
+    const root = try document_facts.loadRoot(alloc, &pages, published);
+    try std.testing.expect(root.named_format);
+    const completion = try enrichmentCompletionFromFactsAlloc(alloc, &pages, root, .{}, indexes);
+    // Only the document with an input is pending; no builtin stage is enabled.
+    try std.testing.expect(!completion.named_complete);
+    try std.testing.expectEqual(@as(u64, 1), completion.named_pending_documents);
+    try std.testing.expect(completion.lexical_sparse_complete);
+    try std.testing.expectEqual(catalog_types.EnrichmentStage.named, chooseActiveEnrichmentStage(enrichment_pipeline.builtinPipelineForPolicy(.{}), completion).?);
 }
 
 test "serverless catalog facts completion uses exact counters and authoritative policy refresh" {
@@ -5886,4 +6101,93 @@ fn findNamedArtifactAction(
         if (std.mem.eql(u8, action.name, name)) return action.action;
     }
     return null;
+}
+
+test "commit requirements catalog intent recovers and old recoverers cannot undo newer definitions" {
+    try testDirectCatalogRecovery(false);
+    try testDirectCatalogRecovery(true);
+}
+
+fn testDirectCatalogRecovery(comptime object_backed: bool) !void {
+    const a = std.testing.allocator;
+    var root_buf: [256]u8 = undefined;
+    const root = tmpPath(&root_buf, "direct-catalog-recovery");
+    defer cleanupTmp(root);
+    const uri = try std.fmt.allocPrint(a, "file://{s}/objects", .{std.mem.span(root)});
+    defer a.free(uri);
+    var backend = if (object_backed)
+        try @import("object_store.zig").ObjectStore.initFileUri(a, uri)
+    else
+        try @import("fs_store.zig").FsStore.init(a, std.mem.span(root));
+    var metadata = backend.catalogStore();
+    defer metadata.deinit();
+    try std.testing.expect(try metadata.ensureTable("docs", "docs", 1, .{}, "", "", "{}"));
+    var memory = @import("objectstore").MemoryClient.init(a);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("db");
+    var indexed = try wal_mod.IndexedObjectStore.init(a, client, "db", "catalog-recovery");
+    defer indexed.deinit();
+    indexed.catalog_fences_enabled = true;
+    var wal = indexed.walStore();
+    var service: CatalogService = .{ .alloc = a, .artifacts = undefined, .manifests = undefined, .progress = undefined, .wal = &wal, .builder = undefined, .store = &metadata };
+    const update: catalog_types.CatalogUpdate = .{ .definition = .{ .table = "docs", .schema = "", .read_schema = "", .indexes = "{\"old\":{}}" } };
+    const body = try std.json.Stringify.valueAlloc(a, update, .{});
+    defer a.free(body);
+    const payload = try api_codec.encodeMutationAlloc(a, .{ .kind = .catalog, .doc_id = "", .body = body });
+    defer a.free(payload);
+    // Crash after publishing the durable intent, before touching metadata.
+    const old_epoch = try wal.beginCatalogUpdate("docs", payload, 0);
+    const admitted = try service.directCatalogFence("docs");
+    try std.testing.expectEqual(old_epoch, admitted.epoch);
+    try std.testing.expect(admitted.pending_lsn == null);
+    try std.testing.expect(try service.setTableDefinition("docs", "", "", "{\"new\":{}}"));
+    // Delayed recovery is a no-op after a newer catalog epoch.
+    try metadata.applyCatalogUpdate("docs", old_epoch, update);
+    var table = (try metadata.getTableAlloc(a, "docs")).?;
+    defer table.deinit(a);
+    try std.testing.expectEqualStrings("{\"new\":{}}", table.indexes_json);
+    _ = try service.setPolicy("docs", .{ .chunk_preview_enabled = true });
+    var policy_fence = try wal.catalogFence("docs");
+    defer policy_fence.deinit(a);
+    _ = try service.setPolicy("docs", .{ .chunk_preview_enabled = false });
+    try metadata.applyCatalogUpdate("docs", policy_fence.fence.epoch, .{ .policy = .{ .chunk_preview_enabled = true } });
+    try std.testing.expect(!(try metadata.getPolicy("docs")).chunk_preview_enabled);
+    try std.testing.expectError(error.CatalogFenceRequired, metadata.setPolicy("docs", .{}));
+}
+
+test "commit requirements ordinary catalog changes preserve an unactivated WAL" {
+    const a = std.testing.allocator;
+    var root_buf: [256]u8 = undefined;
+    const root = tmpPath(&root_buf, "legacy-catalog-compatibility");
+    defer cleanupTmp(root);
+    var fs = try @import("fs_store.zig").FsStore.init(a, std.mem.span(root));
+    var metadata = fs.catalogStore();
+    defer metadata.deinit();
+    try std.testing.expect(try metadata.ensureTable("docs", "docs", 1, .{}, "", "", "{}"));
+    var memory = @import("objectstore").MemoryClient.init(a);
+    defer memory.deinit();
+    var client = memory.client();
+    try client.makeBucket("db");
+    var backing = try @import("../wal/object_store.zig").ObjectStore.initWithClient(a, client, "db", "legacy-catalog");
+    defer backing.deinit();
+    try backing.enableIndexed(.{});
+    var wal = backing.walStore();
+    var service: CatalogService = .{ .alloc = a, .artifacts = undefined, .manifests = undefined, .progress = undefined, .wal = &wal, .builder = undefined, .store = &metadata };
+    try std.testing.expect(try service.setTableDefinition("docs", "", "", "{\"new\":{}}"));
+    _ = try service.setPolicy("docs", .{ .chunk_preview_enabled = true });
+    try std.testing.expectEqual(@as(u64, 0), try wal.latestLsn("docs"));
+    try std.testing.expectError(error.AtomicCatalogAdmissionUnsupported, service.directCatalogFence("docs"));
+}
+
+test "serverless execution catalog index policy uses caller memory and preserves allocation failure" {
+    const Fixture = struct {
+        fn run(alloc: Allocator) !void {
+            const policy = try CatalogService.effectivePolicyForTable(alloc, .{}, "{\"dense\":{\"type\":\"embeddings\",\"chunker\":{}}}");
+            try std.testing.expect(policy.chunk_embeddings_enabled);
+        }
+    };
+    try Fixture.run(std.testing.allocator);
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
+    try std.testing.expectError(error.InvalidTableIndexMetadata, CatalogService.effectivePolicyForTable(std.testing.allocator, .{}, "["));
 }

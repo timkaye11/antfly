@@ -96,7 +96,9 @@ class TinyImageServer:
 
 @pytest.fixture(scope="module")
 def cli_inference_servers():
-    embedder = InferenceEmbeddingServer(response_delay_s=30.0)
+    # Explicit release proves control-plane independence without comparing
+    # wall time to scheduler speed on a shared CI node.
+    embedder = InferenceEmbeddingServer(response_delay_s=None)
     generator = InferenceGeneratorServer()
     reranker = InferenceRerankerServer()
     yield {
@@ -185,6 +187,60 @@ def assert_no_unexpected_semantic_warning(
     assert "--until complete" in warning
 
 
+def test_lite_cli_reopens_dense_index_for_batch_and_query(tmp_path):
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    database = tmp_path / "vectors.aflite"
+
+    def run(*command, body=None):
+        args = [binary, "lite", *command, str(database)]
+        if body is not None:
+            request = tmp_path / "request.json"
+            request.write_text(json.dumps(body))
+            args.extend(["--file", str(request)])
+        result = subprocess.run(args, capture_output=True, check=True, timeout=60)
+        return json.loads(result.stdout)
+
+    run("init")
+    run(
+        "index",
+        "create",
+        body={
+            "name": "vectors",
+            "kind": "dense_vector",
+            "config_json": json.dumps(
+                {
+                    "field": "embedding",
+                    "dims": 2,
+                    "metric": "l2_squared",
+                    "external": True,
+                }
+            ),
+        },
+    )
+    written = run(
+        "batch",
+        body={
+            "inserts": {
+                "doc:alpha": {"title": "Alpha", "_embeddings": {"vectors": [1, 0]}}
+            },
+            "sync_level": "full_index",
+        },
+    )
+    assert written["inserted"] == 1
+    response = run(
+        "query",
+        body={
+            "retrievers": {
+                "nearest": {"semantic": {"index": "vectors", "vector": [1, 0], "k": 1}}
+            },
+            "limit": 1,
+        },
+    )
+    assert [hit["_id"] for hit in response["responses"][0]["hits"]["hits"]] == [
+        "doc:alpha"
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Table lifecycle
 # ---------------------------------------------------------------------------
@@ -255,7 +311,7 @@ def assert_cli_indexes_survive_restart(cli, cli_server, table: str) -> None:
         }
         if all(
             status["incarnation"] == before_restart[name]
-            and status["readiness"]["queryable"] is True
+            and status["milestones"]["queryable"]["reached"] is True
             for name, status in statuses.items()
         ):
             return statuses
@@ -273,7 +329,7 @@ def assert_cli_indexes_survive_restart(cli, cli_server, table: str) -> None:
             restart_diagnostics[name] = {
                 "expected_incarnation": expected_incarnation,
                 "incarnation": status.get("incarnation"),
-                "readiness": status.get("readiness"),
+                "milestones": status.get("milestones"),
                 "source_coverage": status.get("source_coverage"),
                 "publication": status.get("publication"),
                 "searchable_vectors": status.get("searchable_vectors"),
@@ -297,7 +353,11 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         {
             "name": "title_body",
             "type": "embeddings",
-            "template": "{{title}} {{body}}",
+            "template": (
+                "{{#if (scrubHtml title)}}{{#if (scrubHtml body)}}"
+                "{{title}} {{body}}{{/if}}{{/if}}"
+            ),
+            "coverage_policy": "partial",
             "dimension": 3,
             "embedder": {
                 "provider": "antfly",
@@ -306,6 +366,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             },
             "chunker": {
                 "provider": "antfly",
+                "store_chunks": True,
                 "text": {
                     "target_tokens": 200,
                     "overlap_tokens": 25,
@@ -329,7 +390,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                     {
                         "id": "doc:beta",
                         "title": "Beta",
-                        "body": "beta unrelated notes",
+                        "body": " \t",
                     }
                 ),
             ]
@@ -352,7 +413,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         # complete and must remain independently readable while the resident
         # embeddings owner is waiting on its provider.
         embedder_server.arm_delay()
-        cli(
+        load = cli(
             "load",
             "--table",
             table,
@@ -364,9 +425,11 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "full_text",
             "--no-checkpoint",
         )
+        load_summary = parse_json(load.stdout)
+        assert load_summary["sync_level"] == "full_text"
+        assert load_summary["load"]["committed"] == 2
         assert embedder_server.wait_for_embedding_request(10.0)
 
-        full_text_started = time.monotonic()
         full_text_query = cli(
             "query",
             "--table",
@@ -377,9 +440,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "title,body",
             "--limit",
             "2",
-            timeout_s=5.0,
         )
-        assert time.monotonic() - full_text_started < 3.0, (
+        assert embedder_server.embedding_delay_blocked, (
             "a ready full-text read queued behind generated-index backfill"
         )
         full_text_hits = parse_json(full_text_query.stdout)["responses"][0]["hits"][
@@ -400,10 +462,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         full_text_name = full_text_index["config"]["name"]
         full_text_incarnation = full_text_index["status"]["incarnation"]
         assert full_text_incarnation
-        assert (
-            full_text_index["status"]["readiness"]["incarnation"]
-            == full_text_incarnation
-        )
+        assert full_text_index["status"]["incarnation"] == full_text_incarnation
         full_text_wait = cli(
             "index",
             "wait",
@@ -476,7 +535,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "query",
             "--table",
             table,
-            "--semantic-search",
+            "--semantic",
             "alpha concept",
             "--indexes",
             "title_body",
@@ -485,7 +544,12 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         )
         assert_no_unexpected_semantic_warning(text_query, "title_body")
         text_hits = parse_json(text_query.stdout)["responses"][0]["hits"]["hits"]
-        assert text_hits and text_hits[0]["_id"] == "doc:alpha", (
+        # The chunked index returns direct matches with source ancestry.
+        assert text_hits and all(
+            hit["hierarchy"]["level"] == "chunk"
+            and hit["hierarchy"]["ancestors"]["source"]["id"] == "doc:alpha"
+            for hit in text_hits
+        ), (
             f"complete semantic query did not return Alpha\n"
             f"partial wait: {text_wait.stdout}\n"
             f"complete wait: {text_complete.stdout}\n"
@@ -512,7 +576,6 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             ),
         )
         assert embedder_server.wait_for_embedding_request(10.0)
-        image_create_started = time.monotonic()
         cli(
             "index",
             "create",
@@ -534,9 +597,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                     "api_url": embedder_url,
                 }
             ),
-            timeout_s=8.0,
         )
-        assert time.monotonic() - image_create_started < 5.0, (
+        assert embedder_server.embedding_delay_blocked, (
             "second-index activation queued behind provider execution"
         )
 
@@ -555,7 +617,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             status = index["status"]
             if (
                 status["incarnation"]
-                and status["readiness"]["state"] != "runtime_unavailable"
+                and status["readiness_state"] != "runtime_unavailable"
             ):
                 return status
             return None
@@ -616,8 +678,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                 status = parse_json(
                     cli("index", "get", "--table", table, "--index", name).stdout
                 )["status"]
-                assert status["readiness"]["state"] != "runtime_unavailable", (
-                    json.dumps(status, indent=2)
+                assert status["readiness_state"] != "runtime_unavailable", json.dumps(
+                    status, indent=2
                 )
                 source_coverage = status["source_coverage"]
                 if source_coverage["observation_complete"]:
@@ -672,7 +734,10 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             cli("index", "get", "--table", table, "--index", "title_body").stdout
         )
         assert (
-            text_status_after_index_create["status"]["readiness"]["queryable"] is True
+            text_status_after_index_create["status"]["milestones"]["queryable"][
+                "reached"
+            ]
+            is True
         ), json.dumps(text_status_after_index_create, indent=2)
         image_wait = cli(
             "index",
@@ -709,7 +774,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         # independent publication points. searchable-artifacts only promises
         # the former; check exact source outcomes after complete readiness below.
         assert image_coverage["failed"] == 0
-        assert image_status["status"]["readiness"]["queryable"] is True
+        assert image_status["status"]["milestones"]["queryable"]["reached"] is True
         assert image_status["status"]["searchable_vectors"] >= 1
 
         # A source census can settle before replay/publication does. The
@@ -723,7 +788,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             if (
                 coverage["observation_complete"]
                 and coverage["complete"]
-                and current["status"]["readiness"]["state"] == "ready"
+                and current["status"]["readiness_state"] == "ready"
                 and current["status"]["milestones"]["complete"]["reached"]
             ):
                 return current
@@ -798,7 +863,7 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
             "--prompt",
             "Summarize the alpha document",
             "--fields",
-            "title,body",
+            "body",
             "--limit",
             "1",
             "--reranker",
@@ -808,7 +873,6 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
                     "model": "test-reranker",
                     "url": reranker_url,
                     "field": "body",
-                    "top_n": 1,
                 }
             ),
             "--pruner",
@@ -830,7 +894,8 @@ def test_cli_inline_create_load_wait_query_image_and_rag_pipeline(
         rag_result = parse_json(rag.stdout)
         assert rag_result["status"] == "completed"
         assert rag_result["generation"]
-        assert rag_result["hits"][0]["_id"] == "doc:alpha"
+        assert rag_result["hits"], rag_result
+        assert rag_result["hits"][0]["_id"] == text_hits[0]["_id"]
     finally:
         embedder_server.release_delay()
         cli("table", "drop", "--table", table, check=False)
@@ -963,13 +1028,12 @@ def test_cli_index_wait_survives_retry_exhaustion_and_restart(
         text_after_media_failure = parse_json(
             cli("index", "get", "--table", table, "--index", "title_body").stdout
         )["status"]
-        assert text_after_media_failure["readiness"]["queryable"] is True
+        assert text_after_media_failure["milestones"]["queryable"]["reached"] is True
         assert text_after_media_failure["enrichment_runtime"]["worker_failed"] is False
 
         # Hold a later healthy request open so the CLI observes and waits
         # through the exact degraded-but-progressing boundary.
         embedder_server.arm_delay()
-        insert_started = time.monotonic()
         cli(
             "insert",
             "--table",
@@ -985,10 +1049,10 @@ def test_cli_index_wait_survives_retry_exhaustion_and_restart(
                 }
             ),
         )
-        assert time.monotonic() - insert_started < 5.0, (
+        assert embedder_server.wait_for_embedding_request(10.0)
+        assert embedder_server.embedding_delay_blocked, (
             "the default point-mutation barrier inherited provider latency"
         )
-        assert embedder_server.wait_for_embedding_request(10.0)
 
         def isolated_failure_is_pending() -> dict | None:
             status = parse_json(
@@ -1000,7 +1064,7 @@ def test_cli_index_wait_survives_retry_exhaustion_and_restart(
                 and coverage["failed"] >= 1
                 and coverage["pending"] is not None
                 and coverage["pending"] >= 1
-                and status["readiness"]["state"] == "queryable_partial"
+                and status["readiness_state"] == "queryable_partial"
                 and status["searchable_vectors"] == 1
             ):
                 return status

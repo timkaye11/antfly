@@ -585,6 +585,7 @@ pub const DenseSearchAdmissionStats = struct {
 pub const DenseSearchCancellation = admission.Cancellation;
 
 pub const DenseSearchAdmissionLease = struct {
+    queue_ns: u64 = 0,
     manager: ?*ResourceManager = null,
     bytes: u64 = 0,
 
@@ -596,6 +597,7 @@ pub const DenseSearchAdmissionLease = struct {
 };
 
 const DenseSearchWaiterPayload = struct {
+    queue_ns: u64 = 0,
     bytes: u64,
     enqueued_ns: u64,
 };
@@ -663,6 +665,7 @@ pub const CapacityDomainStats = struct {
     last_available_bytes: ?u64 = null,
     last_capacity_bytes: ?u64 = null,
     last_safety_floor_bytes: u64 = 0,
+    floor_shortfall_bytes: ?u64 = null,
     last_observed_at_ns: u64 = 0,
 };
 
@@ -752,6 +755,9 @@ const DerivedRecoverableRetryCounters = struct {
             error.CapacityUnavailable,
             error.CapacityObservationStale,
             error.PostingWalTooLarge,
+            error.StorageDescriptorPressure,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
             error.PersistentDescriptorAdmissionExhausted,
             error.TextMergeBackpressureTimeout,
             error.TextMergeBackpressureUnavailable,
@@ -1108,6 +1114,10 @@ pub const ResourceManager = struct {
     memory: MutableMemory,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    /// Permanent owner teardown. Optional physical staging can abandon its
+    /// unpublished output while WAL flushes and manifest installation drain.
+    physical_maintenance_stopping: std.atomic.Value(bool) = .init(false),
+
     foreground_query_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_query_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_write_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
@@ -1130,6 +1140,7 @@ pub const ResourceManager = struct {
     dense_driver_admission: DenseWorkAdmission.Queue = .{},
     dense_aggregate_admission: bool = false,
     dense_phase_admission: bool = false,
+    dense_adjacent_leaf_reads: bool = false,
     dense_scan_prediction: bool = false,
     dense_fused_no_copy: bool = false,
     dense_angular_bounds: bool = false,
@@ -1151,13 +1162,15 @@ pub const ResourceManager = struct {
     dense_physical_rerank_order: bool = false,
     dense_member_bindings: bool = true,
     dense_query_snapshot: bool = false,
+    dense_scoped_query_snapshot: bool = true,
     dense_query_snapshot_native_only: bool = false,
     dense_configured_bulk_build: bool = false,
     dense_unified_fetch: bool = false,
     dense_exact_mapped: bool = true,
     dense_read_inline: bool = false,
     dense_read_single_helper: bool = true,
-    dense_read_adaptive: bool = false,
+    dense_read_adaptive: ?bool = null,
+    dense_read_cold_advice: bool = true,
     dense_read_profile: bool = false,
     native_chunks: std.atomic.Value(?*NativeChunks) = .init(null),
     native_chunks_mutex: std.atomic.Mutex = .unlocked,
@@ -1235,10 +1248,12 @@ pub const ResourceManager = struct {
             .dense_driver_admission = .{ .capacity = @intCast(cpu_count) },
             .dense_aggregate_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_AGGREGATE_ADMISSION"),
             .dense_query_snapshot = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT"),
+            .dense_scoped_query_snapshot = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT", true),
             .dense_query_snapshot_native_only = dense_perf.enabled("ANTFLY_EXPERIMENT_QUERY_SNAPSHOT_NATIVE_ONLY"),
             .dense_configured_bulk_build = dense_perf.enabled("ANTFLY_EXPERIMENT_CONFIGURED_BULK_BUILD"),
             .dense_unified_fetch = dense_perf.enabled("ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH"),
             .dense_exact_mapped = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_EXACT_MAPPED", true),
+            .dense_adjacent_leaf_reads = dense_perf.enabled("ANTFLY_EXPERIMENT_ADJACENT_LEAF_READS"),
             .dense_phase_admission = dense_perf.enabled("ANTFLY_EXPERIMENT_PHASE_ADMISSION"),
             .dense_scan_prediction = dense_perf.enabled("ANTFLY_EXPERIMENT_SCAN_PREDICTION"),
             .dense_fused_no_copy = dense_perf.enabled("ANTFLY_EXPERIMENT_FUSED_NO_COPY"),
@@ -1262,7 +1277,7 @@ pub const ResourceManager = struct {
             .dense_member_bindings = dense_perf.enabledDefault("ANTFLY_SOURCE_VECTOR_MEMBER_BINDINGS", true),
             .dense_read_inline = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_INLINE"),
             .dense_read_single_helper = dense_perf.enabledDefault("ANTFLY_EXPERIMENT_VECTOR_READ_SINGLE_HELPER", true),
-            .dense_read_adaptive = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
+            .dense_read_adaptive = dense_perf.enabledOverride("ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE"),
             .dense_read_profile = dense_perf.enabled("ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE"),
             .identity_allocator = options.identity_allocator,
         };
@@ -1704,7 +1719,8 @@ pub const ResourceManager = struct {
             const waiter = self.dense_search_waiters.pop().?;
             self.dense_search_queued_queries -|= 1;
             self.noteDenseSearchGrantLocked(waiter.payload.bytes);
-            self.dense_search_wait_ns +|= platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            waiter.payload.queue_ns = platform_time.monotonicNs() -| waiter.payload.enqueued_ns;
+            self.dense_search_wait_ns +|= waiter.payload.queue_ns;
             waiter.handoff.publish();
         }
     }
@@ -1767,7 +1783,7 @@ pub const ResourceManager = struct {
             self.cancelDenseSearchWaiter(&waiter);
             return err;
         };
-        return .{ .manager = self, .bytes = bytes };
+        return .{ .manager = self, .bytes = bytes, .queue_ns = waiter.payload.queue_ns };
     }
 
     fn releaseDenseSearchBandwidth(self: *ResourceManager, bytes: u64) void {
@@ -2164,6 +2180,17 @@ pub const ResourceManager = struct {
         return out;
     }
 
+    /// Attribute the deficit to an index only when the volume is unambiguous.
+    pub fn singleDomainFloorShortfall(self: *ResourceManager) ?u64 {
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.capacity_domains.count() != 1) return null;
+        var it = self.capacity_domains.valueIterator();
+        const domain = it.next().?;
+        const free = domain.last_available_bytes orelse return null;
+        return (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free;
+    }
+
     pub fn capacityDomainStats(self: *ResourceManager, alloc: std.mem.Allocator) ![]CapacityDomainStats {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
@@ -2183,6 +2210,7 @@ pub const ResourceManager = struct {
                 .last_available_bytes = domain.last_available_bytes,
                 .last_capacity_bytes = domain.last_capacity_bytes,
                 .last_safety_floor_bytes = domain.last_safety_floor_bytes,
+                .floor_shortfall_bytes = if (domain.last_available_bytes) |free| (domain.last_safety_floor_bytes +| domain.reserved_bytes) -| free else null,
                 .last_observed_at_ns = domain.last_observed_at_ns,
             };
         }
@@ -3935,6 +3963,7 @@ pub const BudgetedAllocator = struct {
     budget_denied: bool = false,
     denial_generation: u64 = 0,
     reclaim_on_denial: bool = false,
+    local_reclaimer: ?struct { context: *anyopaque, reclaim: ReclaimerFn } = null,
     reclaim_deficit: u64 = 0,
     last_allocation_failure: ?AllocationFailure = null,
     reservation_floor: u64 = 0,
@@ -3949,19 +3978,32 @@ pub const BudgetedAllocator = struct {
         pub fn growTo(self: *BorrowedScratch, bytes: usize) !void {
             if (self.reservation.released) return error.ReservationReleased;
             if (bytes <= self.bytes) return;
-            lockAtomic(&self.owner.allocator_mutex);
-            defer self.owner.allocator_mutex.unlock();
             const growth = bytes - self.bytes;
-            const other_borrowed = std.math.sub(u64, self.owner.borrowed_bytes, self.bytes) catch return error.ResourceAccountingMismatch;
-            const other = std.math.add(u64, self.owner.reservation.bytes, other_borrowed) catch return error.ResourceBudgetExceeded;
-            _ = self.reservation.manager.growReservationAmortized(&self.reservation, growth, growth, self.owner.max_hard_limit_multiple, other) catch |err| {
+            while (true) {
+                const failure: anyerror = attempt: {
+                    lockAtomic(&self.owner.allocator_mutex);
+                    defer self.owner.allocator_mutex.unlock();
+                    const other_borrowed = std.math.sub(u64, self.owner.borrowed_bytes, self.bytes) catch return error.ResourceAccountingMismatch;
+                    const other = std.math.add(u64, self.owner.reservation.bytes, other_borrowed) catch return error.ResourceBudgetExceeded;
+                    _ = self.reservation.manager.growReservationAmortized(&self.reservation, growth, growth, self.owner.max_hard_limit_multiple, other) catch |err| break :attempt err;
+                    self.owner.borrowed_bytes += growth;
+                    self.owner.live_bytes += growth;
+                    self.bytes = bytes;
+                    return;
+                };
+                // Borrowed buffers need independent credit: allocator spare
+                // cannot satisfy their admission until returned to the manager.
+                // Retry actual admission after each release, outside owner locks.
+                if (failure == error.ResourceBudgetExceeded and allocator_residency.Guard.allowed()) {
+                    if (self.owner.releaseUnusedCreditThreadSafe() != 0) continue;
+                    if (self.owner.residency.active() and self.owner.residency.reclaimOne()) continue;
+                }
+                lockAtomic(&self.owner.allocator_mutex);
+                defer self.owner.allocator_mutex.unlock();
                 self.owner.recordDenial();
                 self.owner.recordAllocationFailure(.admission, growth, @returnAddress());
-                return err;
-            };
-            self.owner.borrowed_bytes += growth;
-            self.owner.live_bytes += growth;
-            self.bytes = bytes;
+                return failure;
+            }
         }
 
         pub fn shrinkTo(self: *BorrowedScratch, bytes: usize) void {
@@ -4029,7 +4071,7 @@ pub const BudgetedAllocator = struct {
             self.recordAllocationFailure(.admission, bytes, @returnAddress());
             const deficit = self.reclaim_deficit;
             self.allocator_mutex.unlock();
-            if (attempt == 1 or !self.reclaim_on_denial or deficit == 0 or self.reservation.manager.reclaimForAllocation(self.reservation.slice, deficit) == 0)
+            if (attempt == 1 or !self.reclaim_on_denial or deficit == 0 or !self.reclaimAllocation(deficit))
                 return error.ResourceBudgetExceeded;
         }
         unreachable;
@@ -4104,6 +4146,23 @@ pub const BudgetedAllocator = struct {
         return self;
     }
 
+    /// Limit retries to an owner-local, storage-independent cache. The
+    /// callback may run under the caller's storage snapshot.
+    pub fn withLocalReclaimer(self: BudgetedAllocator, context: *anyopaque, reclaim: ReclaimerFn) BudgetedAllocator {
+        var result = self;
+        std.debug.assert(result.reservation.identity == 0);
+        result.reclaim_on_denial = true;
+        result.local_reclaimer = .{ .context = context, .reclaim = reclaim };
+        return result;
+    }
+
+    fn reclaimAllocation(self: *BudgetedAllocator, deficit: u64) bool {
+        return if (self.local_reclaimer) |local|
+            local.reclaim(local.context, deficit) != 0
+        else
+            self.reservation.manager.reclaimForAllocation(self.reservation.slice, deficit) != 0;
+    }
+
     pub fn deinit(self: *BudgetedAllocator) void {
         std.debug.assert(!self.residency.active());
         std.debug.assert(self.borrowed_bytes == 0);
@@ -4111,8 +4170,8 @@ pub const BudgetedAllocator = struct {
         self.* = undefined;
     }
 
-    /// Recognize only our own allocator and standard arena wrappers. Unknown
-    /// wrappers retain their original allocation path and budget semantics.
+    /// Recognize our allocator through standard arenas and transparent
+    /// pressure layers. Unknown quota/failure wrappers remain boundaries.
     pub fn fromAllocator(candidate: std.mem.Allocator) ?*BudgetedAllocator {
         var current = candidate;
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -4120,6 +4179,10 @@ pub const BudgetedAllocator = struct {
         for (0..8) |_| {
             if (current.vtable.alloc == alloc or current.vtable.alloc == lockedAlloc)
                 return @ptrCast(@alignCast(current.ptr));
+            if (@import("antfly_platform").allocator.PressureAllocator.parentAllocator(current)) |parent| {
+                current = parent;
+                continue;
+            }
             if (current.vtable != arena_vtable) return null;
             const wrapped: *std.heap.ArenaAllocator = @ptrCast(@alignCast(current.ptr));
             current = wrapped.child_allocator;
@@ -4193,7 +4256,7 @@ pub const BudgetedAllocator = struct {
             const reclaim = ptr == null and self.reclaim_on_denial and self.denial_generation != generation;
             break :block .{ .result = result, .deficit = if (reclaim) self.reclaim_deficit else 0 };
         };
-        if (attempt.deficit == 0 or self.reservation.manager.reclaimForAllocation(self.reservation.slice, attempt.deficit) == 0) return attempt.result;
+        if (attempt.deficit == 0 or !self.reclaimAllocation(attempt.deficit)) return attempt.result;
         allocator_residency.Guard.enter(&self.allocator_mutex);
         defer allocator_residency.Guard.leave();
         lockAtomic(&self.allocator_mutex);
@@ -4214,7 +4277,7 @@ pub const BudgetedAllocator = struct {
             const reclaim = !result and self.reclaim_on_denial and self.denial_generation != generation;
             break :block .{ .result = result, .deficit = if (reclaim) self.reclaim_deficit else 0 };
         };
-        if (attempt.deficit == 0 or self.reservation.manager.reclaimForAllocation(self.reservation.slice, attempt.deficit) == 0) return attempt.result;
+        if (attempt.deficit == 0 or !self.reclaimAllocation(attempt.deficit)) return attempt.result;
         allocator_residency.Guard.enter(&self.allocator_mutex);
         defer allocator_residency.Guard.leave();
         lockAtomic(&self.allocator_mutex);
@@ -4234,7 +4297,7 @@ pub const BudgetedAllocator = struct {
             const reclaim = result == null and self.reclaim_on_denial and self.denial_generation != generation;
             break :block .{ .result = result, .deficit = if (reclaim) self.reclaim_deficit else 0 };
         };
-        if (attempt.deficit == 0 or self.reservation.manager.reclaimForAllocation(self.reservation.slice, attempt.deficit) == 0) return attempt.result;
+        if (attempt.deficit == 0 or !self.reclaimAllocation(attempt.deficit)) return attempt.result;
         allocator_residency.Guard.enter(&self.allocator_mutex);
         defer allocator_residency.Guard.leave();
         lockAtomic(&self.allocator_mutex);
@@ -4372,7 +4435,7 @@ pub const BudgetedAllocator = struct {
                 // growReservationAmortized has released the accounting lock.
                 // Ask only for the actual deficit, not amortized spare credit.
                 if (!allow_reclaim or !self.reclaim_on_denial or err != error.ResourceBudgetExceeded or
-                    self.reservation.manager.reclaimForAllocation(self.reservation.slice, minimum) == 0)
+                    !self.reclaimAllocation(minimum))
                 {
                     self.recordDenial();
                     return false;
@@ -4960,16 +5023,19 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     var manager = ResourceManager.init(.{ .dense_search_bandwidth_capacity_bytes = 10 });
     defer manager.deinit(std.testing.allocator);
     var first = try manager.acquireDenseSearchBandwidth(7, null, null);
+    try std.testing.expectEqual(@as(u64, 0), first.queue_ns);
 
     const State = struct {
         manager: *ResourceManager,
         bytes: u64,
         order_counter: *std.atomic.Value(u32),
+        queue_ns: u64 = 0,
         order: std.atomic.Value(u32) = .init(0),
         release: std.atomic.Value(bool) = .init(false),
 
         fn run(self: *@This()) void {
             var lease = self.manager.acquireDenseSearchBandwidth(self.bytes, null, null) catch unreachable;
+            self.queue_ns = lease.queue_ns;
             const order = self.order_counter.fetchAdd(1, .acq_rel) + 1;
             self.order.store(order, .release);
             while (!self.release.load(.acquire)) platform_time.yieldBriefly();
@@ -5002,6 +5068,8 @@ test "dense search bandwidth admission is FIFO and work weighted" {
     try std.testing.expectEqual(@as(u64, 8), stats.peak_active_bytes);
     try std.testing.expectEqual(@as(u64, 1), stats.peak_active_queries);
     try std.testing.expectEqual(@as(u64, 2), stats.waits);
+    try std.testing.expect(heavy.queue_ns > 0 and light.queue_ns > 0);
+    try std.testing.expectEqual(stats.wait_ns, heavy.queue_ns + light.queue_ns);
 }
 
 test "dense search bandwidth admission removes cancelled waiters" {
@@ -5126,6 +5194,11 @@ test "capacity percentage safety floor is capped on large volumes" {
     defer std.testing.allocator.free(domains);
     try std.testing.expectEqual(@as(usize, 1), domains.len);
     try std.testing.expectEqual(@as(u64, 30), domains[0].last_safety_floor_bytes);
+    try std.testing.expectEqual(@as(?u64, 0), domains[0].floor_shortfall_bytes);
+    try std.testing.expectError(error.CapacityUnavailable, admitted.revalidate(.{ .available_bytes = 80, .capacity_bytes = 1000 }, 0));
+    const under = try manager.capacityDomainStats(std.testing.allocator);
+    defer std.testing.allocator.free(under);
+    try std.testing.expectEqual(@as(?u64, 20), under[0].floor_shortfall_bytes);
 }
 
 test "resource manager owns capacity domains independently of consumer allocator" {
@@ -6899,4 +6972,105 @@ test "external lake native chunk reclamation preserves pins and skips contended 
     try std.testing.expectEqual(@as(u64, 0), ResourceManager.NativeChunks.reclaim(owner, MiB));
     try std.testing.expectEqualStrings("pinned native extent", bytes);
     try std.testing.expectEqual(@as(usize, 1), cache.entries.count());
+}
+
+test "leann pressure layers preserve borrowed native read budget recognition" {
+    const PressureLayer = @import("antfly_platform").allocator.PressureAllocator;
+    var budgets = Options.defaultBudgets();
+    budgets[sliceIndex(.dense_search_working_set)] = .{ .soft_limit_bytes = 64, .hard_limit_bytes = 128 };
+    var manager = ResourceManager.init(.{ .budgets = budgets });
+    var budget = BudgetedAllocator.init(&manager, .dense_search_working_set, std.testing.allocator, 1);
+    defer budget.deinit();
+    const Layer = struct {
+        layer: PressureLayer,
+        retained: ?[]u8 = null,
+        reclaims: usize = 0,
+        hook: allocator_residency.Reclaimer = undefined,
+        fn reclaimResidency(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return reclaim(&self.layer);
+        }
+        fn reclaim(layer: *PressureLayer) bool {
+            const self: *@This() = @fieldParentPtr("layer", layer);
+            const retained = self.retained orelse return false;
+            self.retained = null;
+            self.layer.parent.free(retained);
+            self.reclaims += 1;
+            return true;
+        }
+    };
+    var inner = Layer{ .layer = .{ .parent = budget.allocator(), .reclaim = Layer.reclaim } };
+    inner.retained = try budget.allocator().alloc(u8, 80);
+    defer if (inner.retained) |bytes| budget.allocator().free(bytes);
+    var outer = Layer{ .layer = .{ .parent = inner.layer.allocator(), .reclaim = Layer.reclaim } };
+    const alloc = outer.layer.allocator();
+    try std.testing.expectEqual(&budget, BudgetedAllocator.fromAllocator(alloc).?);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    try std.testing.expectEqual(&budget, BudgetedAllocator.fromAllocator(arena.allocator()).?);
+    {
+        const bytes = try alloc.alloc(u8, 96);
+        defer alloc.free(bytes);
+        try std.testing.expectEqual(@as(usize, 1), inner.reclaims);
+        try std.testing.expectEqual(@as(usize, 0), outer.reclaims);
+        var borrowed = try BudgetedAllocator.fromAllocator(alloc).?.borrowResidentScratch(16, null);
+        defer borrowed.release();
+        try std.testing.expectEqual(@as(u64, 16), budget.borrowed_bytes);
+        try std.testing.expectError(error.OutOfMemory, alloc.alloc(u8, 32));
+    }
+    inner.retained = try budget.allocator().alloc(u8, 80);
+    inner.hook = .{ .ptr = &inner, .reclaim = Layer.reclaimResidency };
+    budget.residency.register(&inner.hook);
+    defer budget.residency.unregister(&inner.hook);
+    var borrowed = try BudgetedAllocator.fromAllocator(alloc).?.borrowResidentScratch(96, null);
+    defer borrowed.release();
+    try std.testing.expectEqual(@as(usize, 2), inner.reclaims);
+    try std.testing.expectEqual(@as(u64, 96), budget.borrowed_bytes);
+}
+
+test "leann borrowed admission returns amortized credit and reclaims sources before retry" {
+    const Retained = struct {
+        owner: *BudgetedAllocator,
+        bytes: ?[]u8,
+        calls: usize = 0,
+        fn reclaim(raw: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const bytes = self.bytes orelse return false;
+            self.bytes = null;
+            self.owner.allocator().free(bytes);
+            self.calls += 1;
+            return true;
+        }
+    };
+    for ([_]bool{ false, true }) |host_pressure| {
+        for ([_]usize{ 16, 48 }) |demand| {
+            var budgets = Options.defaultBudgets();
+            budgets[sliceIndex(.dense_search_working_set)] = .{ .soft_limit_bytes = 64, .hard_limit_bytes = if (host_pressure) 256 else 128 };
+            var manager = ResourceManager.init(.{ .budgets = budgets, .memory_budget = .{ .hard_limit_bytes = if (host_pressure) 128 else 256 } });
+            var owner = BudgetedAllocator.init(&manager, .dense_search_working_set, std.testing.allocator, 1);
+            defer owner.deinit();
+            owner.credit_quantum = 64;
+            const live = try owner.allocator().alloc(u8, 1);
+            defer owner.allocator().free(live);
+            var retained = Retained{ .owner = &owner, .bytes = try owner.allocator().alloc(u8, 31) };
+            defer if (retained.bytes) |bytes| owner.allocator().free(bytes);
+            var hook = allocator_residency.Reclaimer{ .ptr = &retained, .reclaim = Retained.reclaim };
+            owner.residency.register(&hook);
+            defer owner.residency.unregister(&hook);
+            var competing = BudgetedAllocator.init(&manager, .dense_search_working_set, std.testing.allocator, 1);
+            defer competing.deinit();
+            const occupied = try competing.allocator().alloc(u8, 64);
+            defer competing.allocator().free(occupied);
+            try std.testing.expectEqual(@as(u64, 64), owner.reservation.bytes);
+            var borrowed = try owner.borrowResidentScratch(demand, null);
+            defer borrowed.release();
+            try std.testing.expectEqual(@as(usize, if (demand == 16) 0 else 1), retained.calls);
+            try std.testing.expectEqual(@as(u64, @intCast(demand)), owner.borrowed_bytes);
+            try std.testing.expect(!owner.denied());
+            // Impossible demand remains bounded and preserves the active lease.
+            try std.testing.expectError(error.ResourceBudgetExceeded, borrowed.growTo(128));
+            try std.testing.expectEqual(demand, borrowed.bytes);
+            try std.testing.expect(owner.denied());
+        }
+    }
 }

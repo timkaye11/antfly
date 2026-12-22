@@ -406,9 +406,9 @@ pub fn canonicalDocIdForNamespace(namespace: Namespace, doc_id: []const u8) u64 
 
 pub fn loadNamespaceTxn(txn: anytype) !?Namespace {
     const mutable_txn = txn;
-    const raw = mutable_txn.get(internal_keys.identity_namespace_key[0..]) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
+    const raw = mutable_txn.get(internal_keys.identity_namespace_key[0..]) catch |err| {
+        if (err == error.NotFound) return null;
+        return err;
     };
     // A point-read backend may reuse borrowed value storage on the next get.
     const namespace = try decodeNamespace(raw);
@@ -420,9 +420,9 @@ pub fn loadNamespaceTxn(txn: anytype) !?Namespace {
 /// an apparently empty primary population. New owners publish this marker in
 /// the same transaction as their namespace and directory mutations.
 pub fn requireLiveDirectoryTxn(txn: anytype) !void {
-    const raw = txn.get(&internal_keys.identity_live_directory_manifest_key) catch |err| switch (err) {
-        error.NotFound => return error.InvalidDocIdentity,
-        else => return err,
+    const raw = txn.get(&internal_keys.identity_live_directory_manifest_key) catch |err| {
+        if (err == error.NotFound) return error.InvalidDocIdentity;
+        return err;
     };
     if (!std.mem.eql(u8, raw, internal_keys.identity_live_directory_manifest_value)) return error.InvalidDocIdentity;
 }
@@ -717,7 +717,7 @@ pub fn lookupOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) !?Do
     return std.mem.readInt(u32, raw[0..4], .big);
 }
 
-fn lookupLiveOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) !?DocOrdinal {
+pub fn lookupLiveOrdinalTxn(alloc: Allocator, txn: anytype, doc_id: []const u8) !?DocOrdinal {
     const key = try internal_keys.identityLiveDocToOrdinalKeyAlloc(alloc, doc_id);
     defer alloc.free(key);
     const value = txn.get(key) catch |err| switch (err) {
@@ -944,7 +944,8 @@ pub fn resolvedDocSetForIdsAtGenerationWithPolicyTxn(
     var missing_ordinal_coverage = false;
 
     for (doc_ids) |doc_id| {
-        if (try lookupOrdinalTxn(alloc, mutable_txn, doc_id)) |ordinal| {
+        const mapped = try lookupOrdinalTxn(alloc, mutable_txn, doc_id) orelse try lookupLiveOrdinalTxn(alloc, mutable_txn, doc_id);
+        if (mapped) |ordinal| {
             const state = try lookupStateTxn(mutable_txn, ordinal);
             if (state) |ordinal_state| {
                 const visible = if (generation) |at| ordinal_state.isVisibleAt(at) else ordinal_state.isLive();
@@ -971,12 +972,21 @@ pub fn resolvedDocSetForIdsAtGenerationWithPolicyTxn(
 pub fn fastStatsFromStore(store: *docstore_mod.DocStore) !Stats {
     var txn = try store.beginProbeTxn();
     defer txn.abort();
-    const next = try readNextOrdinalTxn(&txn);
+    return try fastStatsFromTxn(&txn);
+}
+
+/// Same as `fastStatsFromStore`, reading through an already-open probe/read
+/// transaction instead of opening (and aborting) its own. perf/lwa-write-
+/// overhead: lets a mutation's own prep phase share one transaction across
+/// this and its other read-only checks instead of paying a separate overlay
+/// pin/unpin for each.
+pub fn fastStatsFromTxn(txn: anytype) !Stats {
+    const next = try readNextOrdinalTxn(txn);
     var stats = Stats{
         .next_ordinal = next,
         .allocated_ordinals = if (next > 0) next - 1 else 0,
     };
-    if (try readVisibilitySummaryTxn(&txn)) |summary| {
+    if (try readVisibilitySummaryTxn(txn)) |summary| {
         stats.live_ordinals = summary.live_ordinals;
         stats.tombstone_ordinals = summary.tombstone_ordinals;
         stats.max_created_generation = summary.max_created_generation;
@@ -1099,27 +1109,30 @@ fn appendVisibilityChunkWrite(
     chunk_id: u32,
     chunk: *const VisibilityChunk,
 ) !void {
-    const key = internal_keys.identityVisibilityChunkKey(chunk_id);
-    const encoded = try chunk.encodeAlloc(alloc);
-    errdefer alloc.free(encoded);
-    try writes.append(alloc, .{
-        .key = try alloc.dupe(u8, key[0..]),
-        .value = encoded,
-    });
-
+    // Each block ends at transfer: later failures must not free values which
+    // already belong to the caller's partial output list.
+    {
+        const key = internal_keys.identityVisibilityChunkKey(chunk_id);
+        const encoded = try chunk.encodeAlloc(alloc);
+        errdefer alloc.free(encoded);
+        const owned_key = try alloc.dupe(u8, &key);
+        errdefer alloc.free(owned_key);
+        try writes.append(alloc, .{ .key = owned_key, .value = encoded });
+    }
     const deleted_key = internal_keys.identityVisibilityDeletedChunkKey(chunk_id);
     if (chunk.deletedCount() == 0) {
         if (deletes) |delete_keys| {
-            try delete_keys.append(alloc, try alloc.dupe(u8, deleted_key[0..]));
+            const owned_key = try alloc.dupe(u8, &deleted_key);
+            errdefer alloc.free(owned_key);
+            try delete_keys.append(alloc, owned_key);
         }
         return;
     }
-    const deleted_encoded = try chunk.encodeDeletedOffsetsAlloc(alloc);
-    errdefer alloc.free(deleted_encoded);
-    try writes.append(alloc, .{
-        .key = try alloc.dupe(u8, deleted_key[0..]),
-        .value = deleted_encoded,
-    });
+    const encoded = try chunk.encodeDeletedOffsetsAlloc(alloc);
+    errdefer alloc.free(encoded);
+    const owned_key = try alloc.dupe(u8, &deleted_key);
+    errdefer alloc.free(owned_key);
+    try writes.append(alloc, .{ .key = owned_key, .value = encoded });
 }
 
 fn ensurePendingVisibilityChunkAlloc(
@@ -1130,7 +1143,12 @@ fn ensurePendingVisibilityChunkAlloc(
 ) !*VisibilityChunk {
     const gop = try chunks.getOrPut(alloc, chunk_id);
     if (!gop.found_existing) {
-        gop.value_ptr.* = (try readVisibilityChunkTxn(alloc, txn, chunk_id)) orelse .{};
+        // A failed read must not leave the slot undefined: the map's
+        // cleanup deinits every value.
+        gop.value_ptr.* = (readVisibilityChunkTxn(alloc, txn, chunk_id) catch |err| {
+            chunks.removeByPtr(gop.key_ptr);
+            return err;
+        }) orelse .{};
     }
     return gop.value_ptr;
 }
@@ -3091,7 +3109,7 @@ fn encodeOrdinalState(state: OrdinalState) [25]u8 {
     return out;
 }
 
-fn decodeOrdinalState(raw: []const u8) !OrdinalState {
+pub fn decodeOrdinalState(raw: []const u8) !OrdinalState {
     if (raw.len != 25) return error.InvalidDocIdentity;
     const state = OrdinalState{
         .canonical_doc_id = std.mem.readInt(u64, raw[0..8], .big),
@@ -4617,4 +4635,25 @@ test "controlled live primary scans cancel within each phase and recover without
     var result = (try visiblePrimaryDocSetIfCompleteFromStoreAllocControlled(a, &store, 10, .{})).?;
     defer result.deinit(a);
     try std.testing.expectEqual(@as(?usize, docs.len), result.estimatedCardinality());
+}
+
+test "visibility chunk writes transfer allocated bytes once" {
+    const Fixture = struct {
+        fn run(a: Allocator, deleted: bool) !void {
+            var chunk: VisibilityChunk = .{};
+            defer chunk.deinit(a);
+            try chunk.put(a, 1, .{ .canonical_doc_id = 1, .created_generation = 1, .deleted_generation = if (deleted) 2 else null });
+            var writes: std.ArrayListUnmanaged(docstore_mod.KVPair) = .empty;
+            defer freeIdentityWrites(a, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            try appendVisibilityChunkWrite(a, &writes, &deletes, 0, &chunk);
+            try std.testing.expectEqual(@as(usize, if (deleted) 2 else 1), writes.items.len);
+            try std.testing.expectEqual(@as(usize, if (deleted) 0 else 1), deletes.items.len);
+        }
+    };
+    for ([_]bool{ false, true }) |deleted| try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{deleted});
 }

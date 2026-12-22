@@ -38,6 +38,96 @@ RESULT = re.compile(
 )
 
 
+GRAPH_FUNDING_DENIAL = re.compile(
+    r"LIGHTONOCR3 cuda_model_graph_funding rows=(?P<rows>\d+) "
+    r"stage=(?P<stage>storage|arena) error=(?P<error>\w+) "
+    r"requested_host_scratch=(?P<requested_host_scratch>\d+) "
+    r"requested_backend_scratch=(?P<requested_backend_scratch>\d+) "
+    r"occupied_host_scratch=(?P<occupied_host_scratch>\d+) "
+    r"occupied_backend_scratch=(?P<occupied_backend_scratch>\d+) "
+    r"policy_scratch_limit=(?P<policy_scratch_limit>\d+)"
+)
+
+
+def graph_funding_denials(text):
+    return [
+        {
+            key: value if key in ("stage", "error") else int(value)
+            for key, value in match.groupdict().items()
+        }
+        for match in GRAPH_FUNDING_DENIAL.finditer(text)
+    ]
+
+
+def graph_first_replays(text):
+    replays = re.findall(
+        r"LIGHTONOCR3 cuda_model_graph_first_replay_rows=(\d+)"
+        r"(?: capture=\d+ head_packet_rows=(\d+) head_bank_bytes=(\d+)"
+        r"(?: fused_head_scratch_bytes=(\d+))?"
+        r"(?: workspace_plan_origin=(observed|declared) workspace_events=(\d+) workspace_bytes=(\d+))?)?",
+        text,
+    )
+    banks = []
+    for rows, packet, bank, fused, origin, events, workspace in replays:
+        if packet:
+            entry = dict(rows=int(rows), packet_rows=int(packet), bank_bytes=int(bank))
+            if fused:
+                entry["fused_head_scratch_bytes"] = int(fused)
+            if origin:
+                entry.update(
+                    workspace_plan_origin=origin,
+                    workspace_events=int(events),
+                    workspace_bytes=int(workspace),
+                )
+            banks.append(entry)
+    return [int(rows) for rows, *_ in replays], banks
+
+
+def graph_rebound_replays(text):
+    return [
+        int(rows)
+        for rows in re.findall(
+            r"LIGHTONOCR3 cuda_model_graph_rebound_replay_rows=(\d+)", text
+        )
+    ]
+
+
+def retirement_capacity_retries(text):
+    return [
+        int(count)
+        for count in re.findall(r"LIGHTONOCR3 retirement_capacity_retries=(\d+)", text)
+    ]
+
+
+def graph_recording_terminals(text):
+    return [
+        dict(eos_rows=int(eos), rows=int(rows), minimum_remaining_tokens=int(remaining))
+        for eos, rows, remaining in re.findall(
+            r"^LIGHTONOCR3 cuda_model_graph_recorded_eos_rows=(\d+) "
+            r"rows=(\d+) minimum_remaining_tokens=(\d+)$",
+            text,
+            re.MULTILINE,
+        )
+    ]
+
+
+def graph_retirements(text):
+    return [
+        dict(
+            reason=reason,
+            phase=phase,
+            epoch=int(epoch),
+            rows=int(rows),
+            progress=int(progress),
+        )
+        for reason, phase, epoch, rows, progress in re.findall(
+            r"LIGHTONOCR3 cuda_model_graph_retired reason=(\w+) phase=(\w+) "
+            r"epoch=(\d+) rows=(\d+) progress=(\d+)",
+            text,
+        )
+    ]
+
+
 def prefill_stream_observation(text):
     values = re.findall(
         r"LIGHTONOCR3 prefill_stream_layers=(\d+) prefill_stream_splits=(\d+)", text
@@ -83,19 +173,19 @@ def run(args, model, label, mode, concurrency, output):
     env = os.environ.copy()
     for key in list(env):
         if key.startswith(
-            ("TERMITE_METAL_DISABLE_LIGHTONOCR3", "TERMITE_METAL_DISABLE_QWEN35")
+            ("ANTFLY_METAL_DISABLE_LIGHTONOCR3", "ANTFLY_METAL_DISABLE_QWEN35")
         ) or key in (
-            "TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
+            "ANTFLY_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
+            "ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM",
             "ANTFLY_TEST_OCR_POLICY_ROUNDS",
-            "TERMITE_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
+            "ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
             "ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE",
             "ANTFLY_FLORENCE2_BATCH_WAIT_US",
             "ANTFLY_FLORENCE2_DISABLE_NO_REPEAT_ARGMAX",
@@ -116,11 +206,11 @@ def run(args, model, label, mode, concurrency, output):
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
             "ANTFLY_LIGHTONOCR3_READY_COHORTS",
             "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_COMPUTE_COPIES",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_PACKED_CORE",
-            "TERMITE_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES",
-            "TERMITE_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
+            "ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY",
+            "ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE",
+            "ANTFLY_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES",
+            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES",
             "ANTFLY_LIGHTONOCR3_VISION_BATCH",
             "ANTFLY_LIGHTONOCR3_DISABLE_SHARED_VISION_PEAK",
             "ANTFLY_LIGHTONOCR3_PREFILL_BATCH",
@@ -130,25 +220,25 @@ def run(args, model, label, mode, concurrency, output):
             "ANTFLY_LIGHTONOCR3_PREFILL_ACTIVATION_POOL",
             "ANTFLY_LIGHTONOCR3_VISION_WAIT_US",
             "ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US",
-            "TERMITE_METAL_ENABLE_PREFILL_SG_ATTENTION",
-            "TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-            "TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-            "TERMITE_METAL_DISABLE_PREFILL_SG_ATTENTION",
-            "TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
-            "TERMITE_SERVER_GENERATE_TIMING",
-            "TERMITE_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
-            "TERMITE_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
-            "TERMITE_METAL_DISABLE_QWEN35_CORE_BATCH",
-            "TERMITE_METAL_DISABLE_QWEN35_CORE_ENCODER",
-            "TERMITE_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM",
-            "TERMITE_METAL_LIGHTONOCR3_SMALL_MPP",
-            "TERMITE_METAL_FLORENCE2_ENCODER_MIRRORS",
-            "TERMITE_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION",
-            "TERMITE_METAL_DISABLE_F16_ENCODER_MPP",
-            "TERMITE_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX",
-            "TERMITE_METAL_DISABLE_BF16_FUSED_GATE_UP",
-            "TERMITE_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE",
+            "ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION",
+            "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION",
+            "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION",
+            "ANTFLY_METAL_DISABLE_PREFILL_SG_ATTENTION",
+            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
+            "ANTFLY_SERVER_GENERATE_TIMING",
+            "ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
+            "ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
+            "ANTFLY_METAL_DISABLE_QWEN35_CORE_BATCH",
+            "ANTFLY_METAL_DISABLE_QWEN35_CORE_ENCODER",
+            "ANTFLY_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM",
+            "ANTFLY_METAL_LIGHTONOCR3_SMALL_MPP",
+            "ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS",
+            "ANTFLY_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION",
+            "ANTFLY_METAL_DISABLE_F16_ENCODER_MPP",
+            "ANTFLY_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX",
+            "ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP",
+            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE",
         ):
             del env[key]
     env["ANTFLY_LIGHTONOCR3_PACKED_MIXED"] = "1" if args.packed_mixed else "0"
@@ -166,66 +256,67 @@ def run(args, model, label, mode, concurrency, output):
         "1" if args.prefill_activation_pool else "0"
     )
     if args.frame_policy:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY"] = "1"
     if args.contention_wait_us is not None:
         env["ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US"] = str(args.contention_wait_us)
     if args.policy_rounds:
         env["ANTFLY_TEST_OCR_POLICY_ROUNDS"] = json.dumps(args.policy_rounds)
     if args.prefill_core_norm:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
     if args.disable_prefill_core_norm:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
     if args.require_prefill_core_norm:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
+        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
     if args.static_work_assignment:
         env["ANTFLY_TEST_OCR_STATIC_WORK_ASSIGNMENT"] = "1"
         env["ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT"] = "1"
     if args.disable_direct_core_output:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT"] = "1"
     if args.disable_compute_copies:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_COMPUTE_COPIES"] = "1"
+        env["ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
     if args.weight_handles:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
     if args.require_weight_handles:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
+        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
     if args.disable_packed_core:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE"] = "1"
     if args.trace_packed_core or args.require_packed_core:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_PACKED_CORE"] = "1"
+        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE"] = "1"
     if args.trace_compute_copies:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_COMPUTE_COPIES"] = "1"
+        env["ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
     if args.disable_prefill_direct_kv_mpp:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_DIRECT_KV"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_DIRECT_KV"] = "1"
     if args.prefill_attention_mpp:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
     if args.disable_prefill_attention_mpp:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
     if args.require_prefill_attention_mpp:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT"] = (
+        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
+    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT"] = (
         "1" if args.wide_recurrent or args.require_wide_recurrent else "0"
     )
     if args.recurrent_parallel:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
     if args.disable_recurrent_parallel:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
     if args.recurrent_coalescing:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING"] = "1"
     if args.require_recurrent_parallel:
-        env["TERMITE_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
+        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
     if args.disable_decode_pack_reuse:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_DECODE_PACK_REUSE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DECODE_PACK_REUSE"] = "1"
     if args.disable_vision_pack_reuse:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_PACK_REUSE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_PACK_REUSE"] = "1"
     env["ANTFLY_LIGHTONOCR3_TOKEN_ENCODER"] = (
         "0" if args.disable_lighton_token_encoder else "1"
     )
-    env["TERMITE_METAL_DISABLE_LIGHTONOCR3_WIDE_GATE_UP"] = (
+    env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_GATE_UP"] = (
         "1" if args.disable_wide_gate_up else "0"
     )
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX"] = (
-        "1" if args.batch_argmax else "0"
-    )
+    if args.batch_argmax is not None:
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX"] = (
+            "1" if args.batch_argmax else "0"
+        )
     env["ANTFLY_LIGHTONOCR3_VISION_LATE_SEAL"] = "1" if args.defer_vision_seal else "0"
     env["ANTFLY_LIGHTONOCR3_PREFILL_LATE_SEAL"] = (
         "1" if args.defer_prefill_seal else "0"
@@ -233,7 +324,7 @@ def run(args, model, label, mode, concurrency, output):
     env["ANTFLY_LIGHTONOCR3_KEEP_VISION_WORKSPACE"] = (
         "1" if args.cache_vision_workspace else "0"
     )
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_LARGE_VISION_PACK_REUSE"] = (
+    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_LARGE_VISION_PACK_REUSE"] = (
         "1" if args.large_vision_pack_reuse else "0"
     )
     env["ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET"] = (
@@ -243,7 +334,7 @@ def run(args, model, label, mode, concurrency, output):
     env["ANTFLY_LIGHTONOCR3_PIPELINE_VISION"] = "1" if args.pipeline_vision else "0"
     if args.pipeline_vision:
         env["ANTFLY_LIGHTONOCR3_CPU_PREPROCESS"] = "1"
-        env["TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME"] = "1"
+        env["ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"] = "1"
     apply_token_burst_overrides(env, args.gpu_token_burst, args.gpu_token_burst_width)
     if args.gpu_token_burst:
         env["ANTFLY_LIGHTONOCR3_SINGLE_FRAME"] = "1" if args.backend == "metal" else "0"
@@ -252,17 +343,17 @@ def run(args, model, label, mode, concurrency, output):
     if args.stream_chunk_layers:
         env["ANTFLY_LIGHTONOCR3_STREAM_FIRST_LAYERS"] = str(args.stream_chunk_layers)
     env["ANTFLY_LIGHTONOCR3_GPU_GREEDY_STREAM"] = "1" if args.gpu_greedy_stream else "0"
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE64_GATE_UP"] = (
+    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WIDE64_GATE_UP"] = (
         "1" if args.wide64_gate_up else "0"
     )
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP"] = (
+    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP"] = (
         "1" if args.full64_gate_up else "0"
     )
     if args.disable_64_row_tile:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_64_ROW_TILE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_64_ROW_TILE"] = "1"
     if args.disable_planned_mpp:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP"] = "1"
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN"] = (
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP"] = "1"
+    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN"] = (
         "1" if args.prefill_fused_ffn else "0"
     )
     env.pop("ANTFLY_TEST_OCR_PREFILL_FFN_ROUNDS", None)
@@ -276,11 +367,11 @@ def run(args, model, label, mode, concurrency, output):
             [value == "on" for value in args.bf16_projection_rounds]
         )
     if args.bf16_prefill_inputs:
-        env["TERMITE_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS"] = "1"
+        env["ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS"] = "1"
     if args.prefill_sg_attention:
-        env["TERMITE_METAL_ENABLE_PREFILL_SG_ATTENTION"] = "1"
+        env["ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION"] = "1"
     if args.prefill_direct_kv:
-        env["TERMITE_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
+        env["ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
     env["ANTFLY_LIGHTONOCR3_VISION_WAIT_US"] = str(args.vision_wait_us)
     env["ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US"] = str(args.prefill_wait_us)
     if args.prefill_batch:
@@ -327,12 +418,12 @@ def run(args, model, label, mode, concurrency, output):
         or args.require_prefill_gates
         or args.require_decode_projections
     ):
-        env["TERMITE_METAL_TRACE_DENSE_LINEAR_SHAPES"] = "1"
+        env["ANTFLY_METAL_TRACE_DENSE_LINEAR_SHAPES"] = "1"
     if args.require_vision_mpp:
-        env["TERMITE_METAL_TRACE_VISION_ATTENTION"] = "1"
+        env["ANTFLY_METAL_TRACE_VISION_ATTENTION"] = "1"
     if args.profile_reader:
         env["ANTFLY_INFERENCE_READ_PROFILE"] = "1"
-        env["TERMITE_METAL_TRACE_VISION_ATTENTION"] = "1"
+        env["ANTFLY_METAL_TRACE_VISION_ATTENTION"] = "1"
     env["ANTFLY_FLORENCE2_BATCH_WAIT_US"] = str(args.florence_batch_wait_us)
     env["ANTFLY_FLORENCE2_SINGLE_FRAME"] = (
         "0" if args.disable_florence_single_frame else "1"
@@ -344,83 +435,83 @@ def run(args, model, label, mode, concurrency, output):
     if args.require_florence_no_repeat_argmax:
         env["ANTFLY_FLORENCE2_TRACE_NO_REPEAT_ARGMAX"] = "1"
     if args.deferred_attention == "on":
-        env["TERMITE_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
+        env["ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
     elif args.deferred_attention == "off":
-        env["TERMITE_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
+        env["ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
     if args.disable_florence_window_softmax:
-        env["TERMITE_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX"] = "1"
+        env["ANTFLY_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX"] = "1"
     if args.disable_ocr_ffn_fusion:
-        env["TERMITE_METAL_DISABLE_BF16_FUSED_GATE_UP"] = "1"
+        env["ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP"] = "1"
     if args.disable_ocr_attention:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_GQA_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_GQA_SPLIT"] = "1"
     if args.disable_tail_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_TAIL_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_TAIL_SPLIT"] = "1"
     if args.disable_partial_qkv_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PARTIAL_QKV_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARTIAL_QKV_SPLIT"] = "1"
     if args.disable_partial_down_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PARTIAL_DOWN_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARTIAL_DOWN_SPLIT"] = "1"
     if args.disable_gate_up_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_GATE_UP_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_GATE_UP_SPLIT"] = "1"
     if args.disable_batch_gate_up:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_BATCH_GATE_UP"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_BATCH_GATE_UP"] = "1"
     if args.disable_prefill_columns:
-        env["TERMITE_METAL_DISABLE_QWEN35_PREFILL_COLUMNS"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_PREFILL_COLUMNS"] = "1"
     if args.disable_single_down_tile:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_SINGLE_DOWN_TILE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_SINGLE_DOWN_TILE"] = "1"
     if args.disable_four_row_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_SPLIT"] = "1"
     if args.disable_prefill_norm:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_NORM"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_NORM"] = "1"
     if args.disable_prefill_conv_vec4:
-        env["TERMITE_METAL_DISABLE_QWEN35_PREFILL_CONV_VEC4"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_PREFILL_CONV_VEC4"] = "1"
     if args.disable_prefill_projections:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS"] = "1"
     if args.disable_vision_mpp:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP"] = "1"
     if args.disable_local_kernels:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS"] = "1"
     if args.weight_residency:
-        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
+        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
     if args.disable_f16_encoder_mpp:
-        env["TERMITE_METAL_DISABLE_F16_ENCODER_MPP"] = "1"
+        env["ANTFLY_METAL_DISABLE_F16_ENCODER_MPP"] = "1"
     if args.disable_four_row_tile:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_TILE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_TILE"] = "1"
     if args.disable_down_split:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_DOWN_SPLIT"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DOWN_SPLIT"] = "1"
     if args.disable_qkv_small_tile:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_QKV_SMALL_TILE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_QKV_SMALL_TILE"] = "1"
     if args.disable_ffn_small_tile:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE"] = "1"
     if args.disable_recurrent_fusion:
-        env["TERMITE_METAL_DISABLE_QWEN35_FUSED_DECODE"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_FUSED_DECODE"] = "1"
     if args.disable_florence_channel_reduction:
-        env["TERMITE_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION"] = "1"
+        env["ANTFLY_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION"] = "1"
     if args.disable_recurrent_batch:
-        env["TERMITE_METAL_DISABLE_QWEN35_CORE_BATCH"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_CORE_BATCH"] = "1"
     if args.disable_recurrent_encoder:
-        env["TERMITE_METAL_DISABLE_QWEN35_CORE_ENCODER"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_CORE_ENCODER"] = "1"
     if args.disable_recurrent_norm:
-        env["TERMITE_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM"] = "1"
     if args.disable_step_pool:
-        env["TERMITE_METAL_DISABLE_QWEN35_STEP_POOL"] = "1"
+        env["ANTFLY_METAL_DISABLE_QWEN35_STEP_POOL"] = "1"
     if args.small_mpp:
-        env["TERMITE_METAL_LIGHTONOCR3_SMALL_MPP"] = "1"
+        env["ANTFLY_METAL_LIGHTONOCR3_SMALL_MPP"] = "1"
     if args.florence_encoder_mirrors:
-        env["TERMITE_METAL_FLORENCE2_ENCODER_MIRRORS"] = "1"
+        env["ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS"] = "1"
     elif args.disable_florence_encoder_mirrors:
-        env["TERMITE_METAL_FLORENCE2_ENCODER_MIRRORS"] = "0"
+        env["ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS"] = "0"
     if args.disable_prefill_pack_reuse:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE"] = "1"
     if args.disable_wide_mpp:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_WIDE_MPP"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_MPP"] = "1"
     if args.disable_wide_projection_tiles:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_WIDE_PROJECTION_TILES"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_PROJECTION_TILES"] = "1"
     if args.bf16_projection_inputs:
-        env["TERMITE_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
+        env["ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
     if args.disable_batch_projections:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS"] = "1"
     if args.disable_tiled_projections:
-        env["TERMITE_METAL_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS"] = "1"
+        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS"] = "1"
     env.update(
         ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR=str(model),
         ANTFLY_TEST_LIGHTONOCR3_CONCURRENCY=str(concurrency),
@@ -450,9 +541,9 @@ def run(args, model, label, mode, concurrency, output):
     # Clear inherited benchmark controls so the report's null records a real
     # default. The explicit negative switch retains reproducible CPU rollback.
     if args.cuda_recurrent_core is None:
-        env.pop("TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE", None)
+        env.pop("ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE", None)
     else:
-        env["TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE"] = (
+        env["ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE"] = (
             "1" if args.cuda_recurrent_core else "0"
         )
     if args.extended_epoch:
@@ -494,7 +585,7 @@ def run(args, model, label, mode, concurrency, output):
         "cuda_environment": {
             key: env.get(key)
             for key in (
-                "TERMITE_CUDA_ENABLE_QWEN35_RECURRENT_CORE",
+                "ANTFLY_CUDA_ENABLE_QWEN35_RECURRENT_CORE",
                 "ANTFLY_LIGHTONOCR3_CUDA_BATCH",
                 "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
                 "ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH",
@@ -562,6 +653,9 @@ def run(args, model, label, mode, concurrency, output):
                 "ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_PREFIX",
                 "ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY",
                 "ANTFLY_CUDA_ENABLE_LIGHTON_MODEL_GRAPH",
+                "ANTFLY_CUDA_LIGHTON_GRAPH_HEAD_PACKETS",
+                "ANTFLY_CUDA_LIGHTON_GRAPH_SHARE_HEAD_ARENA",
+                "ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP",
                 "ANTFLY_CUDA_ENABLE_LIGHTON_PREFIX_SHARED_QK",
                 "ANTFLY_CUDA_ENABLE_LIGHTON_STATE_POOL",
                 "ANTFLY_CUDA_ENABLE_LIGHTON_SHARED_RECURRENT_WEIGHTS",
@@ -575,7 +669,6 @@ def run(args, model, label, mode, concurrency, output):
                 "ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MAX_BUFFERS",
                 "ANTFLY_INFERENCE_CUDA_TEMP_STABLE_REUSE",
                 "ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB",
-                "TERMITE_CUDA_CUBLASLT_WORKSPACE_MB",
                 "LD_LIBRARY_PATH",
             )
         }
@@ -591,6 +684,8 @@ def run(args, model, label, mode, concurrency, output):
         "exit_code": process.returncode,
         "status": "timeout" if timed_out else "failed",
     }
+    if retries := retirement_capacity_retries(text):
+        result["retirement_capacity_retries"] = retries
     if (
         process.returncode == 0
         and match
@@ -666,16 +761,53 @@ def run(args, model, label, mode, concurrency, output):
                 prior_snapshots = re.findall(snapshot_pattern, pieces[0])
                 previous_snapshots = int(prior_snapshots[-1]) if prior_snapshots else 0
                 for sample, section in zip(result["policy_rounds"], sections):
-                    replay_rows = [
-                        int(v)
-                        for v in re.findall(
-                            r"LIGHTONOCR3 cuda_model_graph_first_replay_rows=(\d+)",
-                            section,
-                        )
-                    ]
+                    replay_rows, banks = graph_first_replays(section)
+                    if banks:
+                        sample["model_graph_replay_head_banks"] = banks
                     sample["model_graph_replay_cohort_rows"] = sorted(set(replay_rows))
                     sample["model_graph_first_replay_events"] = len(replay_rows)
                     sample["model_graph_max_replay_rows"] = max(replay_rows, default=0)
+                    max_declared_rows = max(
+                        (
+                            bank["rows"]
+                            for bank in banks
+                            if bank.get("workspace_plan_origin") == "declared"
+                        ),
+                        default=0,
+                    )
+                    sample["model_graph_max_declared_replay_rows"] = max_declared_rows
+                    rebound_rows = graph_rebound_replays(section)
+                    sample["model_graph_rebound_replays"] = len(rebound_rows)
+                    max_rebound_rows = max(rebound_rows, default=0)
+                    sample["model_graph_max_rebound_replay_rows"] = max_rebound_rows
+                    if (
+                        args.require_rebound_model_graph_replay_rows is not None
+                        and max_rebound_rows
+                        < args.require_rebound_model_graph_replay_rows
+                    ):
+                        result["status"] = (
+                            "missing_required_rebound_model_graph_replay_rows"
+                        )
+
+                    if recordings := graph_recording_terminals(section):
+                        sample["model_graph_recording_terminals"] = recordings
+                    if retirements := graph_retirements(section):
+                        sample["model_graph_retirements"] = retirements
+                        sample["recorded_graphs_retired_before_completed_replay"] = [
+                            retirement
+                            for retirement in retirements
+                            # A record-and-launch writes two tokens. The first
+                            # replay must start with that same progress value.
+                            if retirement["phase"] == "replay"
+                            and retirement["progress"] == 2
+                        ]
+                    if denials := graph_funding_denials(section):
+                        sample["model_graph_funding_denials"] = denials
+                    if (
+                        args.require_model_graph_replay_rows is not None
+                        and args.require_model_graph_replay_rows not in replay_rows
+                    ):
+                        result["status"] = "missing_required_model_graph_replay_rows"
                     if args.require_lighton_model_graph and not replay_rows:
                         result["status"] = "missing_timed_model_graph_replay"
                     if (
@@ -684,6 +816,14 @@ def run(args, model, label, mode, concurrency, output):
                         and max(replay_rows, default=0) <= 64
                     ):
                         result["status"] = "missing_timed_wide_model_graph_replay"
+                    if (
+                        args.require_declared_model_graph_replay_rows is not None
+                        and max_declared_rows
+                        < args.require_declared_model_graph_replay_rows
+                    ):
+                        result["status"] = (
+                            "missing_required_declared_model_graph_replay_rows"
+                        )
                     sample["vision_batch_sizes"] = sorted(
                         {
                             int(v)
@@ -844,10 +984,13 @@ def run(args, model, label, mode, concurrency, output):
                         result["status"] = (
                             "inconsistent_prepared_prefill_chunk_progress"
                         )
+                    expected_prefill_pages = (
+                        sample["requests"] * sample["pages_per_request"]
+                    )
                     if args.require_prepared_prefill_chunks and (
                         not chunk_progress
-                        or sample["packed_prefill_pages"] != args.requests
-                        or sample["packed_prefill_starts"] != args.requests
+                        or sample["packed_prefill_pages"] != expected_prefill_pages
+                        or sample["packed_prefill_starts"] != expected_prefill_pages
                         or sample["packed_prefill_chunks"]
                         <= sample["packed_prefill_pages"]
                     ):
@@ -2055,6 +2198,27 @@ def main():
     parser.add_argument("--require-lighton-bf16-prefill-ffn", action="store_true")
     parser.add_argument("--require-lighton-bf16-recurrent-prefill", action="store_true")
     parser.add_argument("--require-lighton-model-graph", action="store_true")
+    parser.add_argument(
+        "--require-model-graph-replay-rows",
+        type=int,
+        choices=range(2, 129),
+        metavar="ROWS",
+        help="Require a timed graph replay at this exact cohort width",
+    )
+    parser.add_argument(
+        "--require-declared-model-graph-replay-rows",
+        type=int,
+        choices=range(2, 129),
+        metavar="MIN_ROWS",
+        help="Require a timed replay using a declared workspace at or above this width",
+    )
+    parser.add_argument(
+        "--require-rebound-model-graph-replay-rows",
+        type=int,
+        choices=range(2, 129),
+        metavar="MIN_ROWS",
+        help="Require a completed replay after rebinding at or above this width",
+    )
     parser.add_argument("--require-wide-packed-prefill", action="store_true")
     parser.add_argument("--require-lighton-norm-weight-cache", action="store_true")
     parser.add_argument("--require-florence-bart-ffn", action="store_true")
@@ -2147,8 +2311,9 @@ def main():
     )
     parser.add_argument(
         "--batch-argmax",
-        action="store_true",
-        help="Use two dispatches for qualified M4 LightOnOCR3 batched token selection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override automatic batched token selection for qualified M4 LightOnOCR3 rows",
     )
     parser.add_argument(
         "--defer-vision-seal",
@@ -2385,6 +2550,41 @@ def main():
         parser.error(f"prefill batch limit must be 1..{prefill_limit}")
     if args.require_compact_kv and not args.compact_kv:
         parser.error("--require-compact-kv requires --compact-kv")
+    if args.require_model_graph_replay_rows is not None:
+        if not args.policy_rounds or "batch" not in args.modes:
+            parser.error(
+                "--require-model-graph-replay-rows requires timed batch --policy-rounds"
+            )
+        if args.require_model_graph_replay_rows > args.batch_rows:
+            parser.error("--require-model-graph-replay-rows must fit --batch-rows")
+    if args.require_declared_model_graph_replay_rows is not None:
+        if not (
+            args.backend == "cuda"
+            and args.cuda_batch
+            and args.policy_rounds
+            and "batch" in args.modes
+        ):
+            parser.error(
+                "--require-declared-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
+            )
+        if args.require_declared_model_graph_replay_rows > args.batch_rows:
+            parser.error(
+                "--require-declared-model-graph-replay-rows must fit --batch-rows"
+            )
+    if args.require_rebound_model_graph_replay_rows is not None:
+        if not (
+            args.backend == "cuda"
+            and args.cuda_batch
+            and args.policy_rounds
+            and "batch" in args.modes
+        ):
+            parser.error(
+                "--require-rebound-model-graph-replay-rows requires timed CUDA batch --policy-rounds"
+            )
+        if args.require_rebound_model_graph_replay_rows > args.batch_rows:
+            parser.error(
+                "--require-rebound-model-graph-replay-rows must fit --batch-rows"
+            )
     if args.require_physical128 and not args.policy_rounds:
         parser.error("--require-physical128 requires timed --policy-rounds")
     if args.require_physical128 and not args.physical128:

@@ -16,6 +16,7 @@
 //! Local-query request and response contracts shared by routing and storage.
 
 const std = @import("std");
+const filter_predicate = @import("../storage/db/query/predicate.zig");
 const graph_mod = @import("../graph/graph.zig");
 const query_api = @import("query.zig");
 const query_contract = @import("query_contract.zig");
@@ -111,6 +112,7 @@ pub const BackgroundTextStatsFieldRequestInput = struct {
 };
 
 pub const TextStatsRequestInput = struct {
+    _privacy_policy_version: ?std.json.Value = null,
     _native_cut: ?std.json.Value = null,
     _identity_read_generation: ?u64 = null,
     _resolved_doc_filter: ?std.json.Value = null,
@@ -126,10 +128,6 @@ pub const AlgebraicPartialsRequestInput = struct {
     tensor_access_paths: ?[]const AlgebraicTensorAccessPathInput = null,
     tensor_exprs: ?[]const AlgebraicTensorExprInput = null,
     tensor_program: ?AlgebraicTensorProgramInput = null,
-    cardinality: ?std.json.Value = null,
-    terms_cardinality: ?std.json.Value = null,
-    range_cardinality: ?std.json.Value = null,
-    histogram_cardinality: ?std.json.Value = null,
 };
 
 pub const AlgebraicTensorAccessPathInput = query_contract.AlgebraicTensorAccessPathEnvelopeInput;
@@ -163,6 +161,7 @@ pub const OwnedAlgebraicTensorExpr = query_contract.OwnedAlgebraicTensorExprEnve
 pub const OwnedAlgebraicTensorProgram = query_contract.OwnedAlgebraicTensorProgramEnvelope;
 
 pub const ParsedExplicitTextStatsRequest = struct {
+    privacy_policy_version: ?[64]u8 = null,
     identity_read_generation: ?u64 = null,
     resolved_doc_filter: ?db_mod.doc_filter_wire.ParsedResolvedDocFilter = null,
     items: []OwnedTextStatsFieldRequest = &.{},
@@ -176,6 +175,7 @@ pub const ParsedExplicitTextStatsRequest = struct {
 };
 
 pub const ParsedBackgroundTextStatsRequest = struct {
+    privacy_policy_version: ?[64]u8 = null,
     identity_read_generation: ?u64 = null,
     resolved_doc_filter: ?db_mod.doc_filter_wire.ParsedResolvedDocFilter = null,
     items: []OwnedBackgroundTextStatsFieldRequest = &.{},
@@ -230,11 +230,18 @@ pub fn parseTextStatsRequest(
 ) !ParsedTextStatsRequest {
     var parsed = try std.json.parseFromSlice(TextStatsRequestInput, alloc, body, .{});
     defer parsed.deinit();
+    const version = if (parsed.value._privacy_policy_version) |value| try query_contract.parsePrivacyPolicyVersion(value) else null;
     if (parsed.value.query_request) |query_value| {
         if (parsed.value._resolved_doc_filter != null) return error.InvalidQueryRequest;
         const encoded_query = try std.json.Stringify.valueAlloc(alloc, query_value, .{});
         defer alloc.free(encoded_query);
-        return .{ .query_request = try query_api.parseQueryRequest(alloc, null, table_name, encoded_query) };
+        var owned = try query_api.parseQueryRequest(alloc, null, table_name, encoded_query);
+        errdefer owned.deinit(alloc);
+        if (version) |expected| {
+            if (owned.req.privacy_policy_version) |nested| if (!std.mem.eql(u8, &expected, &nested)) return error.InvalidQueryRequest;
+            owned.req.privacy_policy_version = expected;
+        }
+        return .{ .query_request = owned };
     }
     if (parsed.value.fields) |fields_value| {
         var resolved_doc_filter = if (parsed.value._resolved_doc_filter) |filter_value|
@@ -268,6 +275,7 @@ pub fn parseTextStatsRequest(
             initialized += 1;
         }
         return .{ .explicit_fields = .{
+            .privacy_policy_version = version,
             .identity_read_generation = identity_read_generation,
             .resolved_doc_filter = resolved_doc_filter,
             .items = items,
@@ -307,12 +315,44 @@ pub fn parseTextStatsRequest(
             initialized += 1;
         }
         return .{ .background_fields = .{
+            .privacy_policy_version = version,
             .identity_read_generation = identity_read_generation,
             .resolved_doc_filter = resolved_doc_filter,
             .items = items,
         } };
     }
     return error.InvalidQueryRequest;
+}
+
+test "local query contract text stats wire preserves privacy controls and rejects unknown metadata" {
+    const a = std.testing.allocator;
+    const version = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_][]const u8{ "none", version }) |value| {
+        const expected: [64]u8 = if (std.mem.eql(u8, value, "none")) @splat(0) else version.*;
+        const bodies = [_][]const u8{
+            "\"fields\":[{\"field\":\"body\",\"terms\":[\"alpha\"]}]",
+            "\"background_fields\":[{\"aggregation_name\":\"sig\",\"field\":\"body\",\"terms\":[\"alpha\"],\"background_query\":{\"match_all\":{}}}]",
+            "\"query_request\":{}",
+        };
+        for (bodies) |body| {
+            const wire = try std.fmt.allocPrint(a, "{{\"_privacy_policy_version\":\"{s}\",{s}}}", .{ value, body });
+            defer a.free(wire);
+            var parsed = try parseTextStatsRequest(a, "docs", wire);
+            defer parsed.deinit(a);
+            const actual = switch (parsed) {
+                .explicit_fields => |request| request.privacy_policy_version,
+                .background_fields => |request| request.privacy_policy_version,
+                .query_request => |request| request.req.privacy_policy_version,
+            };
+            try std.testing.expect(actual != null);
+            try std.testing.expectEqualSlices(u8, &expected, &actual.?);
+        }
+    }
+    try std.testing.expectError(error.InvalidQueryRequest, parseTextStatsRequest(a, "docs", "{\"_privacy_policy_version\":\"bad\",\"fields\":[]}"));
+    try std.testing.expectError(error.UnknownField, parseTextStatsRequest(a, "docs", "{\"unexpected\":true,\"fields\":[]}"));
+    const conflicting = try std.fmt.allocPrint(a, "{{\"_privacy_policy_version\":\"{s}\",\"query_request\":{{\"_privacy_policy_version\":\"none\"}}}}", .{version});
+    defer a.free(conflicting);
+    try std.testing.expectError(error.InvalidQueryRequest, parseTextStatsRequest(a, "docs", conflicting));
 }
 
 pub fn identityGenerationFromTextStatsResolvedFilter(
@@ -331,15 +371,13 @@ pub fn parseAlgebraicPartialsRequest(
     alloc: std.mem.Allocator,
     body: []const u8,
 ) !ParsedAlgebraicPartialsRequest {
-    var parsed = try std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{});
+    var parsed = std.json.parseFromSlice(AlgebraicPartialsRequestInput, alloc, body, .{}) catch |err| switch (err) {
+        error.UnknownField => return error.InvalidQueryRequest,
+        else => return err,
+    };
     defer parsed.deinit();
     const exprs_value = parsed.value.tensor_exprs orelse &.{};
     const has_program = parsed.value.tensor_program != null;
-    const has_legacy_request = parsed.value.cardinality != null or
-        parsed.value.terms_cardinality != null or
-        parsed.value.range_cardinality != null or
-        parsed.value.histogram_cardinality != null;
-    if (has_legacy_request) return error.InvalidQueryRequest;
     if (exprs_value.len == 0 and !has_program) return error.InvalidQueryRequest;
     if (has_program and exprs_value.len > 0) return error.InvalidQueryRequest;
     const paths_value = parsed.value.tensor_access_paths orelse return error.InvalidQueryRequest;
@@ -655,6 +693,30 @@ pub fn appendJsonFieldName(
     try out.append(alloc, ':');
 }
 
+fn appendFilterWireField(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+    first: *bool,
+    binary_name: []const u8,
+    json_name: []const u8,
+    json: []const u8,
+    cached: ?*const filter_predicate.Parsed,
+    has_bindings: bool,
+) !void {
+    if (json.len == 0) return;
+    const parsed = cached orelse return appendJsonFieldString(alloc, out, first, json_name, json);
+    // Shards expand doc-filter bindings over JSON filters only.
+    if (has_bindings) return appendJsonFieldString(alloc, out, first, json_name, json);
+    if (!parsed.matches(json)) return appendJsonFieldString(alloc, out, first, json_name, json);
+    const bytes = try filter_predicate.encodeTreeAlloc(alloc, parsed.exact);
+    defer alloc.free(bytes);
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const text = try alloc.alloc(u8, encoder.calcSize(bytes.len));
+    defer alloc.free(text);
+    _ = encoder.encode(text, bytes);
+    try appendJsonFieldString(alloc, out, first, binary_name, text);
+}
+
 pub fn appendJsonFieldString(
     alloc: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
@@ -678,9 +740,58 @@ pub fn appendJsonFieldU32(
 }
 
 pub fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
-    const escaped = try std.fmt.allocPrint(alloc, "{f}", .{std.json.fmt(value, .{})});
-    defer alloc.free(escaped);
-    try out.appendSlice(alloc, escaped);
+    // Large legal scan boundaries must not require a second full-size escaped
+    // allocation before copying into the request body. Preserve the caller's
+    // prefix on failure, while retaining ownership of any grown buffer.
+    const aliases_output = value.len != 0 and out.capacity != 0 and
+        @intFromPtr(value.ptr) < @intFromPtr(out.items.ptr) + out.capacity and
+        @intFromPtr(out.items.ptr) < @intFromPtr(value.ptr) + value.len;
+    const retained = if (aliases_output) try alloc.dupe(u8, value) else null;
+    defer if (retained) |copy| alloc.free(copy);
+    const prefix_len = out.items.len;
+    var writer = std.Io.Writer.Allocating.fromArrayList(alloc, out);
+    defer out.* = writer.toArrayList();
+    errdefer writer.writer.end = prefix_len;
+    writer.writer.print("{f}", .{std.json.fmt(retained orelse value, .{})}) catch return error.OutOfMemory;
+}
+
+test "local query contract JSON string append reuses wire capacity and preserves failed prefixes" {
+    var bytes: [32 * 1024 + 2]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&bytes);
+    var output: std.ArrayListUnmanaged(u8) = .empty;
+    defer output.deinit(bounded.allocator());
+    try output.ensureTotalCapacityPrecise(bounded.allocator(), bytes.len);
+    const input: [32 * 1024]u8 = @splat('x');
+    try appendJsonString(bounded.allocator(), &output, &input);
+    try std.testing.expectEqual(bytes.len, output.items.len);
+    try std.testing.expectEqualStrings(&input, output.items[1 .. output.items.len - 1]);
+    try std.testing.expectEqual(@as(u8, '"'), output.items[0]);
+    try std.testing.expectEqual(@as(u8, '"'), output.items[output.items.len - 1]);
+    const original = output.items;
+    // The final quote fits, but no additional string can fit. Failed appends
+    // must restore the original logical bytes without discarding their owner.
+    try std.testing.expectError(error.OutOfMemory, appendJsonString(bounded.allocator(), &output, "more"));
+    try std.testing.expectEqual(original.ptr, output.items.ptr);
+    try std.testing.expectEqualStrings(original, output.items);
+    const a = std.testing.allocator;
+    var aliased: std.ArrayListUnmanaged(u8) = .empty;
+    defer aliased.deinit(a);
+    try aliased.ensureTotalCapacityPrecise(a, 4);
+    try aliased.appendSlice(a, "seed");
+    try appendJsonString(a, &aliased, aliased.items);
+    try std.testing.expectEqualStrings("seed\"seed\"", aliased.items);
+    var escaped: std.ArrayListUnmanaged(u8) = .empty;
+    defer escaped.deinit(a);
+    for ([_][]const u8{ "", "a\"b\\c\n\r\t\x00\x1f", "β🙂" }) |text| {
+        escaped.clearRetainingCapacity();
+        try escaped.appendSlice(a, "[1,");
+        try appendJsonString(a, &escaped, text);
+        try escaped.append(a, ']');
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, escaped.items, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.array.items[0].integer);
+        try std.testing.expectEqualStrings(text, parsed.value.array.items[1].string);
+    }
 }
 
 pub const indexes_openapi = @import("antfly_indexes_openapi");
@@ -779,7 +890,6 @@ pub fn algebraicVectorWorkerCandidateForSearchRequest(alloc: std.mem.Allocator, 
         req.merge_config != null or
         req.reranker != null or
         req.pruner != null or
-        req.expand_strategy != null or
         req.distributed_text_stats.len != 0 or
         searchRequestHasUnserializableResolvedDocFilter(req))
     {
@@ -1405,9 +1515,10 @@ pub fn algebraicConstraintsForRequestAlloc(
     }
 
     if (req.filter_query_json.len > 0) {
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, req.filter_query_json, .{}) catch return null;
-        defer parsed.deinit();
-        if (!(collectAlgebraicFilterConstraints(alloc, parsed.value, &out) catch return null)) return null;
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+        if (!(collectAlgebraicFilterConstraints(alloc, tree, &out) catch return null)) return null;
     }
 
     return try out.toOwnedSlice(alloc);
@@ -3110,6 +3221,7 @@ pub const RemoteDocumentArtifactManifest = struct {
     merge_operation_count: usize = 0,
     last_error_code: ?[]const u8 = null,
     last_error_message: ?[]const u8 = null,
+    reprocess: ?db_mod.types.DocumentArtifactReprocessStatus = null,
     manifest_json: []const u8,
     state_json: ?[]const u8 = null,
 };
@@ -3219,6 +3331,7 @@ pub fn remoteDocumentArtifactManifestAlloc(alloc: std.mem.Allocator, remote: Rem
         .merge_operation_count = remote.merge_operation_count,
         .last_error_code = last_error_code,
         .last_error_message = last_error_message,
+        .reprocess = remote.reprocess,
     };
 }
 
@@ -3250,14 +3363,18 @@ pub fn parseStorageKernelDocumentArtifactManifestsResponse(alloc: std.mem.Alloca
     };
 }
 
-pub fn encodeQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
-    return try encodeQueryRequestWithGraphWireMode(alloc, req, false, false, false);
+pub fn hasPrincipalScopedValueVerification(req: db_mod.types.SearchRequest) bool {
+    return req.value_search_execution.allow_scan and req.authorization_filter_query_json.len != 0 and
+        (req.order_by.len != 0 or req.search_after.len != 0 or req.search_before.len != 0);
 }
 
-pub fn encodeQueryRequestWithGraphWireMode(
+pub fn encodeQueryRequest(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest) ![]u8 {
+    return try encodeQueryRequestWithOptions(alloc, req, false, false);
+}
+
+pub fn encodeQueryRequestWithOptions(
     alloc: std.mem.Allocator,
     req: db_mod.types.SearchRequest,
-    allow_legacy_graph: bool,
     include_aggregations: bool,
     preserve_projection: bool,
 ) ![]u8 {
@@ -3322,7 +3439,7 @@ pub fn encodeQueryRequestWithGraphWireMode(
         try out.appendSlice(alloc, try std.json.Stringify.valueAlloc(a, .{ .fields = req.fields, .include_all = req.include_all_fields }, .{}));
     }
     const requires_hierarchy_fields = req.hierarchy_children != null or
-        req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+        req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
     if (!conditional_delivery and !req.include_all_fields and (preserve_projection or requires_hierarchy_fields or !(req.include_stored and req.defer_stored_projection))) {
         try appendJsonFieldNames(alloc, &out, &first, "fields", req.fields);
     }
@@ -3337,6 +3454,7 @@ pub fn encodeQueryRequestWithGraphWireMode(
         try out.appendSlice(alloc, encoded);
     }
     if (req.hierarchy_children != null or
+        req.hierarchy_omit_implicit_source_ancestor_document or
         req.hierarchy_grouped_matches or
         req.hierarchy_group_level == .unit or
         req.hierarchy_include_source or
@@ -3366,6 +3484,12 @@ pub fn encodeQueryRequestWithGraphWireMode(
         defer alloc.free(encoded);
         try out.appendSlice(alloc, encoded);
     }
+    if (req.index_alias_fences.len != 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_index_alias_fences");
+        const encoded = try std.json.Stringify.valueAlloc(alloc, req.index_alias_fences, .{});
+        defer alloc.free(encoded);
+        try out.appendSlice(alloc, encoded);
+    }
     if (req.native_query_cut) |cut| {
         try appendJsonFieldName(alloc, &out, &first, "_native_cut");
         const encoded = try std.json.Stringify.valueAlloc(alloc, cut.forDeadline(req.execution_deadline_ns), .{});
@@ -3392,6 +3516,10 @@ pub fn encodeQueryRequestWithGraphWireMode(
             const index_names = [_][]const u8{index_name};
             try appendJsonFieldNames(alloc, &out, &first, "indexes", &index_names);
         }
+    }
+    if (req.doc_value_aggregations_json.len != 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_doc_value_aggregations");
+        try out.appendSlice(alloc, req.doc_value_aggregations_json);
     }
     if (req.primary_text_index_name orelse if (req.full_text != null or req.filter_text != null or req.exclusion_text != null)
         req.index_name
@@ -3435,12 +3563,21 @@ pub fn encodeQueryRequestWithGraphWireMode(
     if (req.doc_filter_bindings.len > 0) {
         try appendDocFilterBindingsField(alloc, &out, &first, req.doc_filter_bindings);
     }
-    if (req.filter_query_json.len > 0) {
-        try appendJsonFieldString(alloc, &out, &first, "_filter_query_json", req.filter_query_json);
+    if (req.fusion_union) try appendJsonFieldBool(alloc, &out, &first, "_fusion_union", true);
+    if (!req.rerank_order.isDefault()) {
+        const order = try req.rerank_order.writeAlloc(alloc);
+        defer alloc.free(order);
+        try appendJsonFieldString(alloc, &out, &first, "_rerank_order", order);
     }
-    if (req.exclusion_query_json.len > 0) {
-        try appendJsonFieldString(alloc, &out, &first, "_exclusion_query_json", req.exclusion_query_json);
+    // Filters travel in their binary parsed form when the request carries
+    // one for its current string, so shards never re-tokenize them.
+    try appendFilterWireField(alloc, &out, &first, "_filter_predicate", "_filter_query_json", req.filter_query_json, req.parsed_filter, req.doc_filter_bindings.len > 0);
+    // Exact paging can verify a principal's stored predicate on the owner.
+    // Carry the policy separately so it can be evaluated before user filters.
+    if (hasPrincipalScopedValueVerification(req)) {
+        try appendJsonFieldString(alloc, &out, &first, "_authorization_filter_query_json", req.authorization_filter_query_json);
     }
+    try appendFilterWireField(alloc, &out, &first, "_exclusion_predicate", "_exclusion_query_json", req.exclusion_query_json, req.parsed_exclusion, req.doc_filter_bindings.len > 0);
     if (req.require_algebraic_filter_resolution) {
         try appendJsonFieldBool(alloc, &out, &first, "_require_algebraic_filter_resolution", true);
     }
@@ -3457,7 +3594,6 @@ pub fn encodeQueryRequestWithGraphWireMode(
             &first,
             req.graph_queries,
             req.graph_query_transport,
-            allow_legacy_graph,
         );
     }
     if (req.graph_metric_queries.len > 0) {
@@ -3465,12 +3601,6 @@ pub fn encodeQueryRequestWithGraphWireMode(
     }
     if (req.graph_metric_rerank) |rerank| {
         try appendGraphMetricRerankField(alloc, &out, &first, rerank);
-    }
-    if (req.expand_strategy) |expand_strategy| {
-        try appendJsonFieldString(alloc, &out, &first, "expand_strategy", switch (expand_strategy) {
-            .@"union" => "union",
-            .intersection => "intersection",
-        });
     }
     var singleton_dense: [1]db_mod.types.NamedDenseQuery = undefined;
     const dense_queries = if (req.dense) |query| blk: {
@@ -3488,21 +3618,50 @@ pub fn encodeQueryRequestWithGraphWireMode(
         try appendEmbeddingsField(alloc, &out, &first, dense_queries, sparse_queries);
         try appendEmbeddingLimits(alloc, &out, &first, dense_queries, sparse_queries, req.limit);
     }
+    if (req.graph_retrievers_json.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_graph_retrievers");
+        try out.appendSlice(alloc, req.graph_retrievers_json);
+    }
+    if (req.list_filters.len > 0) {
+        try appendJsonFieldName(alloc, &out, &first, "_list_filters");
+        try out.append(alloc, '{');
+        for (req.list_filters, 0..) |filter, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try appendJsonString(alloc, &out, filter.list);
+            try out.append(alloc, ':');
+            try out.appendSlice(alloc, filter.filter_query_json);
+        }
+        try out.append(alloc, '}');
+    }
     if (req.hierarchy_children != null) {
         // Child traversal is an ordered hierarchy scan rather than a relevance
         // query. Keeping the query clause out of the internal wire request also
         // lets the public parser reject accidental mixed-mode requests.
+    } else if (req.full_text_queries.len > 1 or
+        (req.full_text_queries.len == 1 and !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results")))
+    {
+        // Several named text lists (from `retrievers`) keep their names, which
+        // fusion weights and graph references depend on.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
+        try appendJsonFieldName(alloc, &out, &first, "_full_text_queries");
+        try out.append(alloc, '[');
+        for (req.full_text_queries, 0..) |named, i| {
+            if (i > 0) try out.append(alloc, ',');
+            try out.appendSlice(alloc, "{\"name\":");
+            try appendJsonString(alloc, &out, named.name);
+            if (named.index_name.len > 0) {
+                try out.appendSlice(alloc, ",\"index\":");
+                try appendJsonString(alloc, &out, named.index_name);
+            }
+            try out.appendSlice(alloc, ",\"query\":");
+            try appendTextQueryValue(alloc, &out, named.query);
+            try out.append(alloc, '}');
+        }
+        try out.append(alloc, ']');
     } else if (req.full_text_queries.len > 0) {
         // The public selector is intentionally singular. Preserve its stable
-        // result name while forwarding coordinator requests to data shards;
-        // arbitrary internal multi-query plans cannot be represented by the
-        // public wire contract without losing result-set identity.
-        if (req.full_text != null or
-            req.full_text_queries.len != 1 or
-            !std.mem.eql(u8, req.full_text_queries[0].name, "$full_text_results"))
-        {
-            return error.UnsupportedQueryRequest;
-        }
+        // result name while forwarding coordinator requests to data shards.
+        if (req.full_text != null) return error.UnsupportedQueryRequest;
         try appendJsonFieldString(
             alloc,
             &out,
@@ -3541,14 +3700,11 @@ pub fn encodeStorageKernelQueryRequest(alloc: std.mem.Allocator, req: db_mod.typ
 }
 
 pub fn encodeStorageKernelQueryRequestForExecution(alloc: std.mem.Allocator, req: db_mod.types.SearchRequest, raw_search_result: bool) ![]u8 {
-    // The compiled storage boundary remains in-process and must preserve the
-    // deprecated public graph dialect for single-group compatibility. Generic
-    // inter-node shard forwarding continues to reject that stateful dialect.
     // Complete physical queries also own aggregation. Raw shard calls retain
     // these search semantics and defer finalization through execution options.
     // A complete physical query also encodes the final public response. Its
     // projection cannot be omitted as it is for coordinator-owned retrieval.
-    return try encodeQueryRequestWithGraphWireMode(alloc, req, true, true, !raw_search_result);
+    return try encodeQueryRequestWithOptions(alloc, req, true, !raw_search_result);
 }
 
 pub const StorageKernelLookupWireRequest = struct {
@@ -3565,6 +3721,7 @@ pub const StorageKernelLookupWireRequest = struct {
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
     include_primary_digest: bool = false,
+    include_json_null_fields: bool = false,
     restore_staging_scope: ?[32]u8 = null,
     restore_staging_plan_id: ?[16]u8 = null,
     relational_integrity_catalog: bool = false,
@@ -3573,7 +3730,12 @@ pub const StorageKernelLookupWireRequest = struct {
     relational_activation_json: []const u8 = "",
     relational_index_status_json: []const u8 = "",
     group_source_query_json: []const u8 = "",
+    sql_lock_query_json: []const u8 = "",
     relational_topology_json: []const u8 = "",
+    /// Artifact seed view and planning (#1791). Written only when set, so
+    /// ordinary lookups keep their exact wire bytes.
+    artifact_view: db_mod.types.ArtifactView = .descriptive,
+    seed_plan_json: []const u8 = "",
 
     pub fn options(self: StorageKernelLookupWireRequest) db_mod.types.LookupOptions {
         return .{
@@ -3586,6 +3748,7 @@ pub const StorageKernelLookupWireRequest = struct {
             .fields = self.fields,
             .include_all_fields = self.include_all_fields,
             .include_primary_digest = self.include_primary_digest,
+            .include_json_null_fields = self.include_json_null_fields,
             .restore_staging_scope = self.restore_staging_scope,
             .restore_staging_plan_id = self.restore_staging_plan_id,
             .relational_integrity_catalog = self.relational_integrity_catalog,
@@ -3594,24 +3757,40 @@ pub const StorageKernelLookupWireRequest = struct {
             .relational_activation_json = self.relational_activation_json,
             .relational_index_status_json = self.relational_index_status_json,
             .group_source_query_json = self.group_source_query_json,
+            .sql_lock_query_json = self.sql_lock_query_json,
             .relational_topology_json = self.relational_topology_json,
+            .artifact_view = self.artifact_view,
+            .seed_plan_json = self.seed_plan_json,
         };
     }
 
     pub fn jsonStringify(self: StorageKernelLookupWireRequest, stream: anytype) @TypeOf(stream.*).Error!void {
         try stream.beginObject();
         inline for (comptime std.meta.fieldNames(StorageKernelLookupWireRequest)) |reflected_name| {
+            if (comptime std.mem.eql(u8, reflected_name, "include_json_null_fields") or std.mem.eql(u8, reflected_name, "artifact_view") or std.mem.eql(u8, reflected_name, "seed_plan_json")) continue;
             try stream.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "key") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
-                try @import("../storage/db/relational_integrity_json.zig").write(@field(self, reflected_name), stream);
+                try @import("../storage/db/relational/integrity/json.zig").write(@field(self, reflected_name), stream);
             } else try stream.write(@field(self, reflected_name));
+        }
+        if (self.include_json_null_fields) {
+            try stream.objectField("include_json_null_fields");
+            try stream.write(true);
+        }
+        if (self.artifact_view != .descriptive) {
+            try stream.objectField("artifact_view");
+            try stream.write(self.artifact_view);
+        }
+        if (self.seed_plan_json.len != 0) {
+            try stream.objectField("seed_plan_json");
+            try stream.write(self.seed_plan_json);
         }
         try stream.endObject();
     }
 };
 
 pub fn integrityLookupMode(opts: db_mod.types.LookupOptions) bool {
-    return opts.group_source_query_json.len != 0 or opts.row_policy_receipt != null or opts.relational_integrity_catalog or opts.relational_integrity_action or opts.relational_integrity_jobs_json.len != 0 or opts.relational_index_status_json.len != 0 or opts.relational_activation_json.len != 0 or opts.relational_topology_json.len != 0;
+    return (opts.sql_lock_query_json.len != 0 or opts.group_source_query_json.len != 0) or opts.row_policy_receipt != null or opts.relational_integrity_catalog or opts.relational_integrity_action or opts.relational_integrity_jobs_json.len != 0 or opts.relational_index_status_json.len != 0 or opts.relational_activation_json.len != 0 or opts.relational_topology_json.len != 0;
 }
 
 test "compiled lookup wire preserves binary scope and every integrity control" {
@@ -3621,6 +3800,7 @@ test "compiled lookup wire preserves binary scope and every integrity control" {
         .fields = &.{"id"},
         .include_all_fields = false,
         .include_primary_digest = true,
+        .include_json_null_fields = true,
         .restore_staging_scope = scope,
         .restore_staging_plan_id = @splat(0xfe),
         .relational_integrity_catalog = true,
@@ -3646,7 +3826,7 @@ test "compiled lookup wire preserves binary scope and every integrity control" {
     const actual = decoded.value.options();
     try std.testing.expectEqualSlices(u8, &scope, &actual.restore_staging_scope.?);
     try std.testing.expectEqual(options.restore_staging_plan_id, actual.restore_staging_plan_id);
-    try std.testing.expect(actual.include_primary_digest and !actual.include_all_fields);
+    try std.testing.expect(actual.include_primary_digest and actual.include_json_null_fields and !actual.include_all_fields);
     try std.testing.expect(actual.relational_integrity_catalog and actual.relational_integrity_action);
     try std.testing.expectEqualStrings(options.relational_integrity_jobs_json, actual.relational_integrity_jobs_json);
     try std.testing.expectEqualStrings(options.relational_activation_json, actual.relational_activation_json);
@@ -3674,6 +3854,7 @@ pub fn encodeStorageKernelLookupRequest(
         .fields = opts.fields,
         .include_all_fields = opts.include_all_fields,
         .include_primary_digest = opts.include_primary_digest,
+        .include_json_null_fields = opts.include_json_null_fields,
         .restore_staging_scope = opts.restore_staging_scope,
         .restore_staging_plan_id = opts.restore_staging_plan_id,
         .relational_integrity_catalog = opts.relational_integrity_catalog,
@@ -3682,10 +3863,60 @@ pub fn encodeStorageKernelLookupRequest(
         .relational_activation_json = opts.relational_activation_json,
         .relational_index_status_json = opts.relational_index_status_json,
         .group_source_query_json = opts.group_source_query_json,
+        .sql_lock_query_json = opts.sql_lock_query_json,
         .relational_topology_json = opts.relational_topology_json,
+        .artifact_view = opts.artifact_view,
+        .seed_plan_json = opts.seed_plan_json,
     }, .{});
 }
 
+/// Private opt-in result inside the existing opaque owner bytes. The strict
+/// request decoder rejects this selector on older providers; ordinary result
+/// bytes and the fixed VersionedOwnedBytes ABI remain unchanged.
+pub const StorageKernelTypedLookup = struct {
+    const Wire = struct { kind: enum { typed_primary_lookup_v1 }, json: []const u8, json_null_fields: []const []const u8 };
+    pub const max_document_bytes = 16 * 1024 * 1024;
+    pub const max_bytes = 8 * max_document_bytes + 4096;
+
+    fn requireMetadata(json: []const u8, fields: []const []const u8) !void {
+        if (json.len > max_document_bytes or fields.len > json.len) return error.InvalidResponse;
+        var total: usize = 0;
+        for (fields, 0..) |field, i| {
+            if (field.len == 0 or field.len > json.len -| total or !std.unicode.utf8ValidateSlice(field)) return error.InvalidResponse;
+            total += field.len;
+            if (i != 0 and std.mem.order(u8, fields[i - 1], field) != .lt) return error.InvalidResponse;
+        }
+    }
+
+    pub fn encode(a: std.mem.Allocator, result: db_mod.types.LookupResult) ![]u8 {
+        if (result.json.len > max_document_bytes) return error.InvalidResponse;
+        const fields = try a.dupe([]const u8, result.json_null_fields);
+        defer a.free(fields);
+        std.mem.sort([]const u8, fields, {}, struct {
+            fn less(_: void, left: []const u8, right: []const u8) bool {
+                return std.mem.order(u8, left, right) == .lt;
+            }
+        }.less);
+        try requireMetadata(result.json, fields);
+        const encoded = try std.json.Stringify.valueAlloc(a, Wire{ .kind = .typed_primary_lookup_v1, .json = result.json, .json_null_fields = fields }, .{});
+        errdefer a.free(encoded);
+        if (encoded.len > max_bytes) return error.InvalidResponse;
+        return encoded;
+    }
+
+    pub fn decode(a: std.mem.Allocator, bytes: []const u8) !db_mod.types.LookupResult {
+        if (bytes.len > max_bytes) return error.InvalidResponse;
+        var parsed = std.json.parseFromSlice(Wire, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidResponse;
+        defer parsed.deinit();
+        try requireMetadata(parsed.value.json, parsed.value.json_null_fields);
+        const flags = try db_mod.types.cloneJsonNullFields(a, parsed.value.json_null_fields);
+        errdefer {
+            for (flags) |field| a.free(field);
+            if (flags.len != 0) a.free(flags);
+        }
+        return .{ .json = try a.dupe(u8, parsed.value.json), .json_null_fields = flags };
+    }
+};
 test "compiled lookup wire preserves private Cypher admission without exposing a row" {
     const alloc = std.testing.allocator;
     const encoded = try encodeStorageKernelLookupRequest(alloc, "", .{ .cypher_prepare = true });
@@ -3786,7 +4017,7 @@ pub const StorageKernelScanWireRequest = struct {
         inline for (comptime std.meta.fieldNames(StorageKernelScanWireRequest)) |reflected_name| {
             try stream.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "from_key") or std.mem.eql(u8, reflected_name, "to_key")) {
-                try @import("../storage/db/relational_integrity_json.zig").write(@field(self, reflected_name), stream);
+                try @import("../storage/db/relational/integrity/json.zig").write(@field(self, reflected_name), stream);
             } else try stream.write(@field(self, reflected_name));
         }
         try stream.endObject();
@@ -3913,7 +4144,6 @@ pub fn appendGraphQueriesField(
     first: *bool,
     graph_queries: []const db_mod.types.NamedGraphQuery,
     graph_query_transport: ?db_mod.types.GraphQueryTransport,
-    allow_legacy_graph: bool,
 ) !void {
     if (graph_queries.len == 0) return;
     const transport = graph_query_transport orelse return error.UnsupportedQueryRequest;
@@ -3922,14 +4152,7 @@ pub fn appendGraphQueriesField(
         transport.operations_json[0] != '{' or
         transport.operations_json[transport.operations_json.len - 1] != '}')
         return error.UnsupportedQueryRequest;
-    const field_name: []const u8 = switch (transport.dialect) {
-        .canonical => "graph_queries",
-        .legacy => if (allow_legacy_graph)
-            "graph_searches"
-        else
-            return error.UnsupportedQueryRequest,
-    };
-    try appendJsonFieldName(alloc, out, first, field_name);
+    try appendJsonFieldName(alloc, out, first, "graph_queries");
     try out.appendSlice(alloc, transport.operations_json);
 }
 
@@ -3955,6 +4178,12 @@ pub fn appendQueryHierarchyField(
         if (children.artifact_name) |name| {
             try out.appendSlice(alloc, "},\"level\":\"member\",\"artifact\":");
             try appendJsonString(alloc, out, name);
+            if (children.literal_hint) |hint| {
+                try out.appendSlice(alloc, ",\"literal_hint\":");
+                const encoded = try std.json.Stringify.valueAlloc(alloc, hint, .{});
+                defer alloc.free(encoded);
+                try out.appendSlice(alloc, encoded);
+            }
             try out.append(alloc, '}');
         } else try out.appendSlice(alloc, "},\"level\":\"unit\"}");
     } else {
@@ -3967,7 +4196,7 @@ pub fn appendQueryHierarchyField(
         // request once this function started being called for that case
         // too, which flips the reparsed request's return_mode from member to
         // parent on the internal wire hop (issue #930).
-        const needs_group_by = req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
+        const needs_group_by = req.hierarchy_omit_implicit_source_ancestor_document or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit;
         var wrote_group_by = false;
         if (needs_group_by) {
             try out.appendSlice(alloc, "\"group_by\":{\"level\":");
@@ -4639,6 +4868,13 @@ pub fn appendTextQueryValue(
             try out.append(alloc, '}');
         },
         .bool_query => |bool_query| {
+            if (bool_query.query_string) |source| {
+                try out.appendSlice(alloc, "{\"query\":");
+                try appendJsonString(alloc, out, source.text);
+                try appendTextQueryBoost(alloc, out, source.boost);
+                try out.append(alloc, '}');
+                return;
+            }
             try out.append(alloc, '{');
             var first = true;
             if (bool_query.must.len > 0) {
@@ -5253,7 +5489,7 @@ pub fn parseRemoteHierarchyMatchesAlloc(
     hierarchy: ?metadata_openapi.QueryHitHierarchy,
 ) ![]db_mod.types.ChunkHit {
     const value = hierarchy orelse return &.{};
-    const matches = value.matches orelse value.chunks orelse return &.{};
+    const matches = value.matches orelse return &.{};
     const out = try alloc.alloc(db_mod.types.ChunkHit, matches.len);
     var initialized: usize = 0;
     errdefer {
@@ -7127,11 +7363,37 @@ pub fn replaceOwnedCapabilityState(alloc: std.mem.Allocator, state: *[]const u8,
     state.* = owned;
 }
 
+test "local query contract principal-scoped verification policy survives private shard query encoding" {
+    const alloc = std.testing.allocator;
+    const policy =
+        \\{"term":{"path":"/tenant","value":"allowed"}}
+    ;
+    const filter =
+        \\{"conjuncts":[{"value":{"kind":"equals","field":"/source_id","text":"drive"}},{"term":{"path":"/tenant","value":"allowed"}}]}
+    ;
+    const req: db_mod.types.SearchRequest = .{
+        .authorization_filter_query_json = policy,
+        .filter_query_json = filter,
+        .order_by = &.{.{ .field = "_id" }},
+        .value_search_execution = .{ .allow_scan = true, .max_documents = 4, .max_bytes = 4096 },
+    };
+    const encoded = try encodeQueryRequest(alloc, req);
+    defer alloc.free(encoded);
+    var remote = try query_contract.parseQueryRequest(alloc, null, "docs", encoded);
+    defer remote.deinit(alloc);
+    try std.testing.expectEqualStrings(policy, remote.req.authorization_filter_query_json);
+    try std.testing.expectEqualDeep(req.value_search_execution, remote.req.value_search_execution);
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs", encoded));
+    try std.testing.expectError(error.InvalidQueryRequest, query_contract.parsePublicQueryRequest(alloc, null, "docs",
+        \\{"\u005fauthorization_filter_query_json":"{}"}
+    ));
+}
+
 test "ancestors-only hierarchy survives the internal wire re-encode without a stray group_by (issue #930)" {
     const alloc = std.testing.allocator;
     // Every public query - even one served entirely by a single local
     // shard - is parsed once from the caller's JSON and then re-encoded via
-    // encodeQueryRequestWithGraphWireMode into an internal wire request that
+    // encodeQueryRequestWithOptions into an internal wire request that
     // gets parsed a second time for execution. A request that only uses
     // hierarchy.ancestors (no group_by/children) must survive that hop.
     const body =
@@ -7611,9 +7873,10 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
         if (!try collectTemporalTextPredicate(a, text, field, range.?, &found, &constraints)) return null;
     }
     if (req.filter_query_json.len > 0) {
-        var json = std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{}) catch return null;
-        defer json.deinit();
-        if (!try collectTemporalMaterializedPredicate(a, json.value, field, range.?, &found, &constraints)) return null;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+        if (!try collectTemporalMaterializedPredicate(a, tree, field, range.?, &found, &constraints)) return null;
     }
     if (!found) return null;
     try constraints.append(a, .{ .field = try a.dupe(u8, field), .value = try a.dupe(u8, ""), .time_range = range });
@@ -7623,9 +7886,10 @@ fn temporalMaterializedConstraintsAlloc(a: std.mem.Allocator, req: db_mod.types.
 fn temporalSourceRangeAlloc(a: std.mem.Allocator, req: db_mod.types.SearchRequest, field: []const u8) !?db_mod.algebraic.ir.TimeRange {
     if (req.filter_text) |text| if (temporalSourceTextRange(text, field)) |range| return range;
     if (req.filter_query_json.len == 0) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, a, req.filter_query_json, .{}) catch return null;
-    defer parsed.deinit();
-    return temporalSourceJsonRange(parsed.value, field);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const tree = filter_predicate.treeFor(scratch.allocator(), req.parsed_filter, req.filter_query_json) catch return null;
+    return temporalSourceJsonRange(tree, field);
 }
 
 fn temporalSourceTextRange(query: db_mod.types.TextQuery, field: []const u8) ?db_mod.algebraic.ir.TimeRange {

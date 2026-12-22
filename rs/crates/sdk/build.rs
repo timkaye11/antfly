@@ -28,7 +28,7 @@ fn main() {
     // heterogeneous response schemas. Adapt the generator input below.
     strip_non_json_media_types(&mut spec);
     preserve_query_request_properties(&mut spec);
-    expand_sql_default_error_responses(&mut spec);
+    expand_default_error_responses(&mut spec);
     unify_error_response_schemas(&mut spec);
     normalize_mutation_success_transport(&mut spec);
     unify_success_response_schemas(&mut spec);
@@ -42,15 +42,112 @@ fn main() {
         .generate_tokens(&openapi)
         .expect("failed to generate client");
 
-    let ast = syn::parse2(tokens).expect("failed to parse generated tokens");
+    let mut ast: syn::File = syn::parse2(tokens).expect("failed to parse generated tokens");
+    let native =
+        std::env::var("CARGO_CFG_TARGET_ARCH").expect("missing target architecture") != "wasm32";
+    if native {
+        inject_request_admission(&mut ast);
+    }
     let mut code = prettyplease::unparse(&ast);
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
     inject_mutation_success_decoding(&mut code);
+    if native {
+        let constructor = "reqwest::ClientBuilder::new().connect_timeout(dur)";
+        assert_eq!(code.matches(constructor).count(), 1);
+        code = code.replace(
+            constructor,
+            "crate::owned_http_client_builder().connect_timeout(dur)",
+        );
+    }
 
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("client.rs");
     fs::write(&out_path, code).expect("failed to write generated client");
+}
+
+// Adapt the generator AST, never the generated output. Every request acquires
+// before URL/body construction, and transfers the permit into the response body.
+fn inject_request_admission(file: &mut syn::File) {
+    use syn::visit_mut::{self, VisitMut};
+    struct Transport {
+        count: usize,
+    }
+    impl VisitMut for Transport {
+        fn visit_expr_mut(&mut self, expression: &mut syn::Expr) {
+            if let syn::Expr::Await(awaited) = expression {
+                if let syn::Expr::MethodCall(call) = &*awaited.base {
+                    if call.method == "exec" {
+                        assert!(
+                            matches!(&*call.receiver, syn::Expr::Path(p) if p.path.is_ident("self"))
+                        );
+                        let original = expression.clone();
+                        *expression = syn::parse_quote! {
+                            { let response = #original; match __antfly_admission_permit { Some(permit) => crate::request_admission::retain_response(response, permit), None => response } }
+                        };
+                        self.count += 1;
+                        return;
+                    }
+                }
+            }
+            visit_mut::visit_expr_mut(self, expression);
+        }
+    }
+    let mut fields = 0;
+    let mut constructors = 0;
+    let mut methods = 0;
+    for item in &mut file.items {
+        match item {
+            syn::Item::Struct(item) if item.ident == "Client" => {
+                let syn::Fields::Named(named) = &mut item.fields else {
+                    panic!("Client fields changed")
+                };
+                named.named.push(
+                    syn::parse_quote! { pub(crate) admission: Option<crate::RequestAdmission> },
+                );
+                fields += 1;
+            }
+            syn::Item::Impl(item)
+                if matches!(&*item.self_ty, syn::Type::Path(p) if p.path.is_ident("Client"))
+                    && item.trait_.is_none() =>
+            {
+                for member in &mut item.items {
+                    let syn::ImplItem::Fn(function) = member else {
+                        continue;
+                    };
+                    if function.sig.ident == "new_with_client" {
+                        let Some(syn::Stmt::Expr(syn::Expr::Struct(value), None)) =
+                            function.block.stmts.last_mut()
+                        else {
+                            panic!("Client constructor changed")
+                        };
+                        assert!(value.path.is_ident("Self"));
+                        value.fields.push(syn::parse_quote! { admission: None });
+                        constructors += 1;
+                    }
+                    if function.sig.asyncness.is_some() {
+                        let mut transport = Transport { count: 0 };
+                        transport.visit_block_mut(&mut function.block);
+                        assert_eq!(
+                            transport.count, 1,
+                            "every async operation must have one transport"
+                        );
+                        function.block.stmts.insert(
+                            0,
+                            syn::parse_quote! {
+                                let __antfly_admission_permit = match &self.admission { Some(owner) => Some(owner.acquire().await.map_err(|error| Error::Custom(error.to_string()))?), None => None };
+                            },
+                        );
+                        methods += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(fields, 1);
+    assert_eq!(constructors, 1);
+    assert!(methods > 0, "no generated requests were protected");
 }
 
 // Typify's handling of negative query admission constraints can narrow the
@@ -75,11 +172,7 @@ fn preserve_query_request_properties(spec: &mut serde_yaml::Value) {
             _ => {}
         }
     }
-    for name in [
-        "QueryRequest",
-        "StatefulQueryRequest",
-        "GlobalStatefulQueryRequest",
-    ] {
+    for name in ["QueryRequest", "GlobalStatefulQueryRequest"] {
         remove_negation(&mut spec["components"]["schemas"][name]);
     }
 }
@@ -88,7 +181,7 @@ fn preserve_query_request_properties(spec: &mut serde_yaml::Value) {
 // response plus a distinct default error body makes client generation panic.
 // Keep the public OpenAPI contract intact and use error ranges only in the
 // Rust generator input.
-fn expand_sql_default_error_responses(spec: &mut serde_yaml::Value) {
+fn expand_default_error_responses(spec: &mut serde_yaml::Value) {
     use serde_yaml::Value;
 
     for methods in spec["paths"].as_mapping_mut().expect("paths").values_mut() {
@@ -99,27 +192,40 @@ fn expand_sql_default_error_responses(spec: &mut serde_yaml::Value) {
             let Some(id) = operation.get("operationId").and_then(Value::as_str) else {
                 continue;
             };
-            if ![
-                "openSQLConnection",
-                "closeSQLConnection",
-                "prepareSQL",
-                "executePreparedSQL",
-                "closePreparedSQL",
-            ]
-            .contains(&id)
-            {
+            let sql_error = matches!(
+                id,
+                "openSQLConnection"
+                    | "closeSQLConnection"
+                    | "prepareSQL"
+                    | "executePreparedSQL"
+                    | "closePreparedSQL"
+                    | "getSQLCatalogOperation"
+                    | "pollSQLNotifications"
+            );
+            let Some(responses) = operation
+                .get_mut("responses")
+                .and_then(Value::as_mapping_mut)
+            else {
+                continue;
+            };
+            let default_key = Value::String("default".into());
+            let changefeed_error = responses
+                .get(&default_key)
+                .and_then(|response| response.get("$ref"))
+                .and_then(Value::as_str)
+                == Some("#/components/responses/ChangefeedError");
+            if !sql_error && !changefeed_error {
                 continue;
             }
-            let responses = operation["responses"].as_mapping_mut().expect("responses");
             let default = responses
-                .remove(Value::String("default".into()))
-                .expect("SQL operation has a default error response");
+                .remove(&default_key)
+                .expect("operation has a default error response");
             for range in ["4XX", "5XX"] {
                 assert!(
                     responses
                         .insert(Value::String(range.into()), default.clone())
                         .is_none(),
-                    "SQL error range already exists"
+                    "default error range already exists"
                 );
             }
         }
@@ -349,27 +455,47 @@ properties:
 "#,
     )
     .unwrap();
-    spec.get_mut("components")
+    let schemas = spec
+        .get_mut("components")
         .and_then(|value| value.get_mut("schemas"))
         .and_then(serde_yaml::Value::as_mapping_mut)
-        .expect("OpenAPI components.schemas must be a mapping")
-        .insert(
-            serde_yaml::Value::String("CreateIndexError".to_owned()),
-            create_index_error,
-        );
+        .expect("OpenAPI components.schemas must be a mapping");
+    schemas.insert(
+        serde_yaml::Value::String("CreateIndexError".to_owned()),
+        create_index_error,
+    );
+    // Preserve uncertain execution receipts and SQLSTATE by referencing the
+    // public spec models, rather than inventing a second receipt envelope.
+    schemas.insert(serde_yaml::Value::String("SQLExecutionFailure".into()), serde_yaml::from_str(
+        "oneOf:\n  - $ref: '#/components/schemas/SQLDiagnostic'\n  - $ref: '#/components/schemas/SQLResponse'\n"
+    ).unwrap());
 
     if let Some(paths) = spec.get_mut("paths").and_then(|p| p.as_mapping_mut()) {
         for (_path, methods) in paths.iter_mut() {
             if let Some(methods) = methods.as_mapping_mut() {
                 for (_method, operation) in methods.iter_mut() {
-                    let error_type = if operation
+                    // All changefeed error responses already reference the same
+                    // public schema, including the expanded fallback ranges.
+                    if operation["responses"]["4XX"]["$ref"].as_str()
+                        == Some("#/components/responses/ChangefeedError")
+                    {
+                        continue;
+                    }
+                    let error_type = match operation
                         .get("operationId")
                         .and_then(|value| value.as_str())
-                        == Some("createIndex")
                     {
-                        "CreateIndexError"
-                    } else {
-                        "Error"
+                        Some("createIndex") => "CreateIndexError",
+                        Some("executeSQL" | "executePreparedSQL") => "SQLExecutionFailure",
+                        Some(
+                            "openSQLConnection"
+                            | "closeSQLConnection"
+                            | "prepareSQL"
+                            | "closePreparedSQL"
+                            | "getSQLCatalogOperation"
+                            | "pollSQLNotifications",
+                        ) => "SQLDiagnostic",
+                        _ => "Error",
                     };
                     let error_schema: serde_yaml::Value = serde_yaml::from_str(&format!(
                         "content:\n  application/json:\n    schema:\n      $ref: '#/components/schemas/{error_type}'\n"

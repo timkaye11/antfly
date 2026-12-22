@@ -188,6 +188,31 @@ fn assessWithRuntimeFacts(
         );
     }
 
+    if (man.isDiffusionGemmaGguf()) {
+        if (man.model_type != .generator or !std.mem.eql(u8, architecture, "diffusion-gemma"))
+            return makeIncompatible(architecture, .unsupported_backend, "DiffusionGemma generation requires a DiffusionGemma GGUF decoder");
+        return makeCompatible(architecture, "DiffusionGemma native Metal and CUDA generation");
+    }
+
+    if (man.isQwen4()) {
+        const supported = if (man.usesGgufWeights()) std.mem.eql(u8, architecture, "qwen4exp") else std.mem.eql(u8, architecture, "qwen4_moe") and @import("../architectures/qwen4_nvfp4.zig").matchesRelease(man.allocator, man);
+        if (man.model_type != .generator or !@import("build_options").enable_cuda or !supported)
+            return makeIncompatible(architecture, .unsupported_backend, "Qwen4 text generation requires the qualified Q4_K_M GGUF or sharded ModelOpt NVFP4 checkpoint on GB10");
+        return makeCompatible(architecture, "Qwen4 native CUDA text generation");
+    }
+
+    if (man.isInkling2()) {
+        const enabled = @import("build_options");
+        const supported = if (man.nativeWeightArtifactKind()) |artifact| switch (artifact) {
+            .gguf => enabled.enable_metal,
+            .sharded_safetensors => enabled.enable_cuda or enabled.enable_metal,
+            .safetensors => false,
+        } else false;
+        if (!supported or man.model_type != .generator)
+            return makeIncompatible(architecture, .unsupported_backend, "Inkling 2 Mini requires Metal for GGUF or Metal or CUDA for sharded safetensors");
+        return makeCompatible(architecture, "Inkling 2 Mini generation");
+    }
+
     if (man.isQwen3VlBundle()) {
         // The CUDA generation route uses the official integrated BF16
         // safetensors bundle instead of the split GGUF decoder/projector
@@ -224,10 +249,23 @@ fn assessWithRuntimeFacts(
         );
     }
 
+    // GLiDE decision checkpoints run one bidirectional readout forward over
+    // their ModernBERT or Qwen3.5 backbone; they are never served generatively.
+    if (man.glide_declared) {
+        if (man.glide_unsupported)
+            return makeIncompatible(architecture, .unsafe_runtime, "unsupported GLiDE variant (looped, NVFP4, unknown prompt format, or mismatched backbone)");
+        if ((man.safetensors_path != null or man.safetensors_index_path != null) and !man.usesGgufWeights())
+            return makeCompatible(architecture, "GLiDE decision readout runtime");
+        return makeIncompatible(architecture, .incomplete_bundle, "GLiDE checkpoints are served from bf16 safetensors only");
+    }
+
     // The LightOn profile selects the integrated resident vision tower and
     // hybrid decoder. Keep generic Qwen3.5 and unsupported GGUF routes gated.
     if (man.isLightOnOcr3() and (man.safetensors_path != null or man.safetensors_index_path != null) and !man.usesGgufWeights())
         return makeCompatible(architecture, "LightOnOCR-3 integrated safetensors OCR runtime");
+
+    if (man.isLightOnOcr3() and man.usesGgufWeights() and man.gguf_projector_path != null and std.mem.eql(u8, architecture, "qwen35"))
+        return makeCompatible(architecture, "LightOnOCR-3 decoder with external vision projector");
 
     if (man.model_type == .generator)
         return assessGenerator(architecture, expert_count, qualified_gemma4_a4b);
@@ -860,7 +898,7 @@ test "known unsafe local site models stay blocked even with unknown opt in" {
     try std.testing.expect(!rebel_result.allowed(true));
 }
 
-test "LightOnOCR3 compatibility enables only the explicit safetensors reader profile" {
+test "LightOnOCR3 compatibility checks the reader profile and external GGUF projector" {
     const allocator = std.testing.allocator;
     var man = manifest_mod.ModelManifest{
         .allocator = allocator,
@@ -882,6 +920,9 @@ test "LightOnOCR3 compatibility enables only the explicit safetensors reader pro
     try std.testing.expectEqual(Level.compatible, assess(&man, "qwen3_5").level);
     allocator.free(man.safetensors_index_path.?);
     man.safetensors_index_path = null;
-    man.gguf_path = try allocator.dupe(u8, "unsupported.gguf");
+    man.gguf_path = try allocator.dupe(u8, "model.gguf");
+    try std.testing.expect(assess(&man, "qwen35").level != .compatible);
+    man.gguf_projector_path = try allocator.dupe(u8, "mmproj.gguf");
+    try std.testing.expectEqual(Level.compatible, assess(&man, "qwen35").level);
     try std.testing.expectEqual(Level.incompatible, assess(&man, "qwen3_5").level);
 }

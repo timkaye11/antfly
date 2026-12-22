@@ -5,20 +5,60 @@ image, and SDKs from tags. The intended long-term shape is that each supported
 OS, architecture, and libc ABI is built once and every downstream channel
 consumes those same archives.
 
-## Independent grep releases
+## Main-line package versions
 
-`antfly-grep` uses its own tags, versions and GitHub Releases:
-`antfly-grep/vX.Y.Z` for stable versions and
-`antfly-grep/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. It is not built or bundled
-by Antfly server or embedded-library releases. Historical source commits retain
-their original packaging behavior.
+`main` prepares the 0.4 release line. First-party TypeScript packages, Python
+distributions, Rust crates, and the Zig runtime/embedded/inference package
+manifests use `0.4.0`, including their workspace dependency requirements,
+lockfile entries, Python runtime versions, and browser-runtime compatibility
+metadata. Keep patch fixes and 0.3 package releases on `v0.3.x`.
+
+These source versions do not publish anything on merge. SDK and JavaScript
+library tags remain independent release triggers. Go modules carry their
+versions in tags rather than a package manifest. Native CLI and embedded
+packaging still stamps the selected server release version into its package
+snapshots, so RC, nightly, and maintenance artifacts retain their exact release
+identity. `grepaf` keeps its independent release/version mechanism.
+
+## SDK releases
+
+The core SDKs use independent tags: `go/pkg/sdk/vX.Y.Z`,
+`ts/antfly/sdk/vX.Y.Z`, `py/antfly/sdk/vX.Y.Z`, and `rs/antfly/sdk/vX.Y.Z`.
+Before tagging, update the TypeScript, Python, and Rust package versions and
+their lockfiles and workspace consumers. Python's public `__version__` must
+match its distribution version. Go releases need only the module tag.
+The TypeScript and Python tags trigger their existing registry workflows.
+
+After pushing a Rust SDK tag, dispatch its dedicated publisher from `main`:
+
+```sh
+gh workflow run rust-sdk-release.yml --ref main -f tag_name=rs/antfly/sdk/v0.4.0
+```
+
+The controller checks the tag's package version and ancestry on its configured
+release-line branch (`v0.3.x` for 0.3 SDK patches; `main` for 0.4). Its read-only
+job tests and packages the SDK, verifies the bundled OpenAPI spec, and seals the
+crate with source commit, size, and digest. The protected `crates-io` job uploads
+those exact bytes without running Cargo or source build scripts with credentials.
+Re-run failed jobs on the same run to reuse the sealed crate. Existing registry
+versions are skipped only when their checksums match; conflicts fail closed.
+Configure `antfly-sdk`'s crates.io trusted publisher for `antflydb/antfly`,
+workflow `rust-sdk-release.yml`, environment `crates-io` before publication.
+
+## Independent grepaf releases
+
+`grepaf` uses its own tags, versions and GitHub Releases:
+`grepaf/vX.Y.Z` for stable versions and
+`grepaf/vX.Y.Z-{alpha,beta,rc}.N` for prereleases. These tags publish the
+standalone CLI independently of the Antfly server and embedded library.
+Previously published prereleases keep their original tags and archive names.
 
 To request a release after these workflows have merged to `main`:
 
 ```sh
 git fetch origin main
-git tag -a antfly-grep/v0.1.0-rc.1 origin/main -m 'Antfly Grep 0.1.0-rc.1'
-git push origin refs/tags/antfly-grep/v0.1.0-rc.1
+git tag -a grepaf/v0.1.0-rc.1 origin/main -m 'grepaf 0.1.0-rc.1'
+git push origin refs/tags/grepaf/v0.1.0-rc.1
 ```
 
 The read-only `grep-release-request.yml` workflow emits a tag request. The
@@ -30,14 +70,14 @@ Only the final publication job has repository write permission, behind the
 existing `release-promotion` environment approval.
 
 Each release builds five standalone archives, named
-`antfly-grep_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
+`grepaf_<version>_<OS>_<arch>[_gnu].tar.gz`: Linux x86-64/ARM64 in portable
 musl and glibc 2.28+ variants, plus macOS 15+ ARM64. Every archive is installed
 and executed on its native architecture before publication. Qualification checks
 its independent version, help output, a matching search, a nonmatching search's
 exit status, and installed manpage/completion/schema files. GNU builds support
 optional dynamically loaded local inference; portable musl builds do not.
 
-A complete release contains those five archives, `grep-release.json` (source,
+A complete release contains those five archives, `grepaf-release.json` (source,
 controller, build identity and per-platform digests), and `SHA256SUMS`. Publication
 requires the exact platform set and verified checksums. Existing release assets
 are verified and never overwritten. Publication reconciles server state after
@@ -123,7 +163,7 @@ for both, and makes the embedded archive library-only. Schema 5 retains its
 combined CLI/library archive layout and pkg-config metadata. Schema 3 retains
 the original combined archive/package contract. Schema 1 retains the
 historical server-only layout; schema 2 retains separate Lite and inference
-archives. The controller follows the immutable source contract and promotion
+archives. The controller follows the immutable source contract and full-profile promotion
 requires every declared runtime archive for each supported platform.
 
 Schemas 5 and 6 both require the independently fetchable Apache Zig source
@@ -145,7 +185,10 @@ workflow copies their TypeScript build into the staged wrapper before packing.
 The Homebrew C smoke test checks the installed library against
 `ANTFLY_ABI_VERSION` and the open-options layout in its installed header.
 `.github/workflows/embedded-release-publish.yml` automatically publishes embedded
-packages to npm, PyPI, and crates.io after a successful stable or RC build.
+packages to npm, PyPI, and crates.io after a successful registry-enabled stable
+build, including maintenance stable channels such as `v0-3`. Snapshot retention
+and publication share the policy-derived `publish_embedded` capability;
+prereleases and nightlies do not retain registry publication inputs.
 The build-completion event validates source identity and dispatches the publisher
 on `main`; registry credentials are issued only to the dispatched run, since
 crates.io rejects `workflow_run` tokens.
@@ -158,6 +201,61 @@ the sealed package checksums before they can be skipped on retry. Go and Rust li
 [licensing maintenance](docs/reference/licensing.md) for trusted publisher setup.
 Registry ownership and all three trusted-publisher configurations are described
 in [registry publishing setup](docs/reference/registry-publishing.md).
+
+### Recovering an omitted embedded package snapshot
+
+A failed publisher cannot recover a snapshot that its successful native build
+never uploaded. After the controller fix has merged, start a fresh dispatch on
+`main`; rerunning an older failed workflow keeps its original workflow code.
+For example, recover the v0.3.4 package snapshot from its successful build:
+
+```sh
+gh workflow run embedded-release-publish.yml --ref main \
+  -f tag_name=v0.3.4 -f build_run_id=45557564757 \
+  -f rebuild_snapshot=true
+```
+
+Recovery is explicit and defaults off. The read-only admission job authenticates
+the original successful controller, immutable release request, tag, source
+commit, and release-line ancestry. A packaging job with only read access to
+repository contents and Actions artifacts downloads
+that build's existing native archives, checks out its pinned source, rebuilds
+only wheels/npm packages, qualifies the bindings, and uploads a new sealed
+snapshot in the recovery run. It does not rebuild native archives or move tags.
+The verification job checks snapshot hashes, licenses, native-archive equivalence,
+and registry preflight before any registry publisher starts. All registry
+approval gates remain in place; existing versions must still match their sealed
+checksums. Normal retries continue to consume the original retained snapshot.
+
+### Prerelease build profile
+
+New alpha, beta, and RC builds use the explicit `prerelease` build profile.
+They build Antfly executable and libantfly native library archives for GNU
+Linux x86-64 and ARM64 (glibc 2.28+) and macOS ARM64: six native archives across
+three targets. The Linux Antfly archives feed the two-architecture container
+image; libantfly archives remain available for embedded-consumer qualification.
+Prereleases skip portable musl targets, embedded Zig source assembly, CLI npm
+snapshots, and embedded registry package assembly.
+
+Stable releases (including maintenance patches) and nightlies use `full`: all
+five native targets, the source-declared runtime products, and their existing
+package qualification. Stable qualification must complete for that full set at
+the final stable source commit, even when an RC at the same commit passed.
+
+The build controller records the profile and selected platform inventory in
+`release-spec.json`, metadata, and the immutable ledger. Recovery uses that
+sealed inventory rather than recalculating it from the current platform policy. Payload assembly and verification require the exact
+profile archive set and reject missing GNU/Mac archives or unexpected package
+snapshots. Promotion and recovery omit the CLI scope only for a recorded
+`prerelease` profile. Historical specs and ledgers without a profile keep their
+original full-build behavior; they are never reinterpreted from their tag.
+The installer checks the published checksum list before selecting a download
+or musl fallback, so GNU-only releases give an explicit compatibility error on
+unsupported Linux systems without requesting absent musl archives.
+
+The active build and promotion controllers run from `main`, including for
+`v0.3.x` RCs. Merge the main controller PR before relying on the maintenance
+backport; the backport keeps source-side tooling and installers consistent.
 
 Linux has an explicit two-ABI contract:
 
@@ -242,7 +340,8 @@ credentials.
    exact scope membership, and every digest.
 5. Policy-selected package registries, the Homebrew formula, and the single
    multi-architecture container image consume those verified scopes. Stable
-   and RC releases publish npm packages; CLI PyPI publication is paused. Nightly
+   releases publish npm packages; RCs skip registry package assembly and
+   publication. CLI PyPI publication is paused. Nightly
    builds verify the same package snapshot but publish it only to R2 and the container registries. The
    container publisher is callable
    only by this controller, checks out the recorded controller commit, and
@@ -265,7 +364,7 @@ credentials.
    any PyPI, npm, Homebrew, or public container-tag write, so a known precedence or
    immutable-identity collision cannot be discovered after publishing a
    registry version. `scripts/release/channels.json`
-   is the canonical policy for `stable`, `next`, and `nightly`: tag class,
+   is the canonical policy for global and maintenance channels: tag class,
    ordering rule, journal, package-registry eligibility, mutable aliases,
    GitHub visibility, and recovery source. Compare-and-swap journals in R2
    record each channel's `pending` and `current` release identity (tag, source
@@ -499,14 +598,13 @@ logs, memory summaries, and linker maps are uploaded on failure as separate
 diagnostic artifacts, without compiler caches. macOS cross builds resolve the
 versioned LLVM linker directory and check linker/nm availability before compiling.
 
-The immutable 0.3 and nightly build also runs the released v0.2.5 writer and
-`scripts/ci/qualify-v02-server-upgrade.py` against the newly built Darwin server
-archive. This gates publication on in-place data reopen, updates/deletes, crash
-recovery, the rollback gate, and portable/native restore. It is separate from
-the Homebrew package upgrade check. The old archive has a pinned SHA-256, and
-the fixture directories and server logs are retained as release artifacts.
-This gate covers v0.2.5; other 0.2 patches and the harness's optional managed,
-swarm, HA, and schema suites still require separate qualification.
+The immutable 0.3, 0.4 and nightly build runs the released v0.3.0 writer and
+`scripts/ci/qualify-v03-server-upgrade.py` against the newly built Darwin server
+archive. The v0.4 upgrade floor is v0.3.x. The gate checks in-place reopen,
+updates and deletes, crash recovery and portable and native backup restores.
+It downloads the writer using a pinned SHA-256 and retains its fixtures and
+logs as release artifacts. The [server upgrade guide](docs/reference/v03-server-upgrade.md)
+covers additional patch releases, standby seed activation and managed indexes.
 
 All archive targets use the bounded runner's detected memory budget (80% of the
 container limit by default), including Linux on the larger release builders.
@@ -536,8 +634,8 @@ journals during recovery, but cannot create a new release candidate.
 
 `scripts/release/release-lines.json` is the default-branch controller's map
 from a tag's `X.Y` version line to its trusted source branch. It maps `0.2` to
-`v0.2.x` and `0.3` to `main`. The branches share the `v0.2.1` release commit,
-`e5261e9e2937d03943b518974bf8063351ad1449`. Release tags are
+`v0.2.x`, `0.3` to `v0.3.x`, and `0.4` to `main`. The 0.3 maintenance
+branch starts at `v0.3.2` (`4f7d20a1b2c40dd64995c35c4ab1c08f94c1c3d4`). Release tags are
 still created and pushed manually. A non-nightly tag is accepted when its
 commit belongs to the selected branch when the controller validates it. This
 keeps a tag request replayable after the branch advances. The request cannot
@@ -555,9 +653,51 @@ For the active release lines:
 - Backport later 0.2 fixes through PRs into `v0.2.x`, and create canonical
   `v0.2.*` tags only from commits in that branch. Do not merge 0.3-era `main`
   back into the maintenance branch.
-- Develop 0.3 on `main` and create canonical `v0.3.*` tags from its commits.
+- Backport later 0.3 fixes through PRs into `v0.3.x`, and create canonical
+  `v0.3.*` tags only from commits in that branch. Do not merge 0.4-era `main`
+  back into the maintenance branch.
+- Develop 0.4 on `main` and create canonical `v0.4.*` tags from its commits.
+- Keep both `refs/heads/main` and `refs/heads/v0.3.x` in the 0.3 line's
+  `trusted_source_refs` so releases through v0.3.2 remain verifiable.
 - Keep both `refs/heads/main` and `refs/heads/v0.2.x` in the 0.2 line's
   `trusted_source_refs` so releases built before the handoff remain verifiable.
+
+### Maintaining v0.3
+
+`v0.3.x` remains active for patch releases. Backport fixes through reviewed PRs,
+then create and push annotated tags such as `v0.3.3` from the maintenance branch.
+The existing tag request workflow invokes the controller on `main`; no workflow
+copy or release-policy backport is required.
+
+Stable `v0.3.*` tags automatically select the dedicated `v0-3` channel from
+`scripts/release/channels.json`, including before v0.4.0 ships. This channel has
+its own monotonic promotion journal and permanently retained release artifacts.
+It publishes regular GitHub Releases with Latest explicitly disabled, versioned
+container tags plus the `v0-3` alias, CLI npm versions with dist-tag `v0-3`, and
+the R2 metadata pointer `antfly/v0-3/metadata.json`. Embedded npm publication uses
+the same series dist-tag. Existing embedded PyPI/Cargo publication behavior is
+preserved; CLI PyPI publication remains paused.
+
+Maintenance releases do not change global `latest` aliases, the default
+installer bootstrap, or the unversioned Homebrew formula. Default installs stay
+on v0.3.2 until the next global stable release. Install a maintenance version
+explicitly with the installer (for example, `sh install.sh v0.3.3`), use
+`@antfly/cli@v0-3` with npm, or select the `v0-3` container tag. Existing v0.3
+releases retain their recorded `stable` or `next` channel during recovery; pass
+that recorded channel explicitly when recovering a release from before the handoff.
+Maintenance prereleases such as `v0.3.3-rc.1` automatically select `v0-3-next`,
+with a separate promotion journal, container alias and R2 metadata pointer.
+They publish GitHub prereleases and follow the existing prerelease policy of no
+npm/PyPI publication. Global `next` remains available for v0.4 prereleases;
+advancing it cannot block v0.3 release candidates. Maintenance prereleases use
+the same retention grace period after their matching stable release as global
+prereleases.
+
+Protect `v0.3.x` with the same review requirements and app-bound checks as
+`main`: `PR CI` and `Apache license boundary`, an up-to-date branch, one review,
+code-owner review, dismissal of stale approvals, approval of the latest push,
+and resolved conversations. Disable force pushes and branch deletion. These
+settings are applied in GitHub, independently of this PR's versioned policy.
 
 When `main` begins a later minor line, first create that outgoing line's
 maintenance branch at its intended final shared commit. Then, in a reviewed

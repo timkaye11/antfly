@@ -18,6 +18,29 @@ cd go/pkg/sources
 go install ./cmd/antfly-source
 ```
 
+Set the data endpoint and supply ANTFLY_TOKEN if authentication is required.
+For Google Drive, set ANTFLY_GOOGLE_CREDENTIALS to the connector credential
+JSON before syncing. Initialize once, then repeat sync to publish updates.
+
+```sh
+export ANTFLY_URL=http://localhost:8080/db/v1
+antfly-source init
+antfly-source add google-drive --name engineering
+antfly-source sync
+grepaf sources
+grepaf doctor
+grepaf --source engineering 'architecture'
+grepaf --source all --files
+```
+
+Use `--shared-drive-id ID` or `--folder-id ID` when adding a Drive.
+The local source configuration lives in `~/.config/antfly/sources`.
+Discovery lists provider and last sync when published. Doctor checks replay
+progress. A single observation of lag does not establish a stall.
+
+For advanced configurations use an explicit profile and state directory.
+
+
 Create `sources.json` with secret **references**, rather than secret values:
 
 ```json
@@ -88,9 +111,109 @@ for the hosted onboarding flow, scale limits, and qualification requirements.
 antfly-source sync --config sources.json \
   --state-dir /var/lib/antfly-sources --catalog-out ./catalog.json
 
-export ANTFLY_GREP_TABLE_TOKEN="$ANTFLY_READ_KEY"
-antfly-grep --source-catalog ./catalog.json --source manuals 'retry budget'
+export GREPAF_TABLE_TOKEN="$ANTFLY_READ_KEY"
+grepaf --catalog ./catalog.json --source manuals 'retry budget'
 ```
+
+### Coverage reports and quarantine
+
+Sources that report item coverage keep a private report in the state directory.
+Export its not-included files as JSON or CSV, optionally filtered by reason:
+
+```sh
+antfly-source coverage --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111
+antfly-source coverage --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111 --format csv --reason protected
+antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources \
+  --source 11111111-1111-4111-8111-111111111111 --retry-quarantined
+```
+
+The report says whether publication was confirmed and whether the inventory was
+complete. Each listed file has a safe reason (`format_not_supported`, `protected`,
+`too_large` or `could_not_be_read`), an attempt count and a next retry time. A
+`retained_previous_copy` entry means an additive run still serves an older indexed
+revision. Explicit retry bypasses failure backoff while retaining all authority
+checks and publication gates. Successful content remains cached.
+
+Microsoft acquisition supports this coverage contract; its connection setup and
+hosted rollout are tracked in [Colony #1115](https://github.com/antflydb/colony/issues/1115).
+
+### Microsoft 365 sign-in and URL selection
+
+A Microsoft source entry may use a top-level browser `url` instead of manually
+entering drive and folder IDs:
+
+```json
+{
+  "id": "11111111-1111-4111-8111-111111111111",
+  "alias": "research",
+  "connection": "microsoft-work",
+  "table": "knowledge",
+  "publication": "text",
+  "url": "https://contoso.sharepoint.com/sites/research/Documents",
+  "config": {"suffixes": [".txt", ".pdf", ".docx", ".pptx"]},
+  "permissions": {"public": false, "readers": ["user:my-user-id"]}
+}
+```
+
+Connect and write an opaque credential reference into an existing profile:
+
+```sh
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work
+# OneDrive-only scope, or an explicit device-code fallback:
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --service onedrive
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --device-code
+# Customer-owned Entra desktop public client:
+antfly-source connect microsoft-365 --config sources.json --connection microsoft-work --client-id YOUR_CLIENT_UUID
+```
+
+The default Antfly registration still needs publisher verification and native-client
+configuration before live qualification. These commands have local fixture evidence,
+not a qualified Microsoft pilot. A custom client must configure the native redirect
+`http://localhost/microsoft/callback`, public-client/device-code support as needed,
+and the optional `acct` ID-token claim used to distinguish member accounts.
+
+Browser sign-in binds only to IPv4 loopback, uses a localhost ephemeral-port
+redirect, and verifies state, PKCE and a signed ID-token nonce before enrollment.
+`--no-browser` prints the URL and waits for the callback. When the browser cannot
+start, the command tries device-code sign-in; cancellation/denial does not trigger
+that fallback. Device polling honors pending/slow-down and expiry and reports
+policy/consent failures. Only work or school member accounts are supported.
+
+Tokens are encrypted in private record files with per-credential AES-GCM keys
+protected by the current user's OS keystore, before profile writeback. Records live
+under the OS user configuration directory at `antfly-source/microsoft-credentials`;
+only the small encryption keys are stored as native keyring items.
+The connection contains only `provider`, `services` and the opaque
+`microsoft_credential` UUID. Without `--config`, the command prints that connection
+as JSON. A locked or unavailable keystore has no plaintext fallback. Refresh-token
+rotation is persisted with generation-based compare-and-swap. Reconnect must keep
+the same account and public client; changing either requires a new connection.
+Reconnect reuses the original client ID and requested service by default. Use
+`--service` to change the requested access explicitly.
+
+Profile updates are locked, written atomically with mode 0600 and preserve source
+config JSON numbers. If the profile changes during sign-in, the command keeps the
+current file and reports the saved credential reference for recovery. The command
+updates the selected file; it does not edit a running service's separate persisted
+management profile. Applications can alternatively inject a trusted `Runner.Factory`
+with validated Microsoft identity and delegated `AccessTokenSnapshot` evidence.
+
+Before catalog or destination writes, the runner resolves the browser path and
+checks current root access, then durably records its site/drive/folder IDs in
+`SOURCE_ID.microsoft-url.json` under the private state directory. Subsequent runs
+resolve again and reject different content or a changed account, connection,
+URL or destination. Existing explicit IDs must agree with the resolved selection.
+A site-only URL requires a library or folder link. URL query parameters are
+removed before provider resolution and are not persisted in the pin. Pins contain
+no access token or extracted content and use mode 0600.
+
+Keep the state directory across runs, including failed acquisitions and
+`--restart`. A changed link does not automatically replace a pinned selection;
+configure a new source identity for different content. Retarget detection does
+not delete or renew a prior accepted catalog. Its existing access deadline still
+applies. URL pins do not replace the normal per-run content and permission audits.
 
 The runner creates a missing destination through the normal table API, writes
 canonical rows with a write barrier, and checks revision, content digest and
@@ -155,6 +278,172 @@ work. Provider reads still verify pinned content on each publication. Calendar s
 refreshes previously imported Drive attachments, whose files can change without a
 Calendar event update.
 
+## Decision filtering and cited answers
+
+On the same ranked search request, set `task` to `ask` for predicate filtering,
+or `answer` for filtering followed by grounded generation. Omit it for retrieval
+alone. Optional `threshold` is inclusive and defaults to 0.5. This judges a
+bounded ranked window. No score or generation is cached by the source service.
+
+### Named models and instance defaults
+
+Use the same source service profile as grepaf. Set `ANTFLY_PROFILE` or pass
+`--profile demo` after a subcommand. Alternatively set both
+`ANTFLY_SOURCES_URL` (ending in /sources/v1) and `ANTFLY_SOURCES_TOKEN`.
+The service credential and the database credential have different audiences.
+
+    antfly deciders create relevance --provider antfly --model deciders/triage
+    antfly generators create fast --provider antfly --model your-generator
+    antfly sources configure --decider relevance --generator fast --threshold 0.7
+    antfly sources settings
+    grepaf --source docs --ask 'How do replicas recover?' --answer
+
+Choose IDs available on your inference deployment. These names belong to the
+source service and leave the database's static SQL configuration intact.
+Standalone uses the profile database and data-plane credential for its
+decisions API and retrieval agent. Enable the authenticated inference API on
+that database and configure its model providers. Named deciders can refer
+to existing database selectors such as deciders/triage. A generator supplies
+the provider and model used for the agent request.
+
+To use an external generator, pipe a single key into the write-only command.
+Use a trusted secret manager or a protected file. Never pass a key in argv.
+
+    antfly secrets set openai.api_key < /run/secrets/openai-key
+    antfly generators create reasoning --provider openai --model gpt-4.1 --api-key-ref openai.api_key
+    grepaf --source docs --ask 'Why was this chosen?' --answer --generator reasoning
+
+For openai, anthropic, gemini and openrouter, the reference must be the
+provider name followed by .api_key. Standalone sends the key to the native
+database secret store, which must be writable. On read-only mounts provision
+the reference through the operator. The agent gets a secret reference.
+Cloud uses encrypted instance credentials and managed connections.
+
+List settings with generators list or deciders list. Both return the complete
+settings document. Use set to replace a binding or delete to remove it.
+Detach a default first with sources configure --generator - or --decider -.
+A threshold set on the command line takes precedence over the instance default.
+Live inference requires both operator approval and an instance opt-in via
+sources configure --allow-live-inference true. Each live query additionally
+requires user consent. Turning off the instance option keeps retrieval enabled.
+
+GET /inference reads settings. POST /inference applies one change using the
+InferenceChange schema. Create rejects existing names. Supported actions are
+create_generator, create_decider, set_generator, set_decider,
+delete_generator, delete_decider, configure and set_secret. Secrets are never
+included in responses. Search requests accept decider and generator names
+only. Configuration changes during inference invalidate the result.
+
+### Compatibility with standalone environment settings
+
+Until a standalone service saves named settings, it can use the original
+deployment-owned routes. Configure these variables on the source service. Use HTTPS or a loopback
+HTTP listener. Credentials are independent and never derived from a catalog.
+
+```sh
+export ANTFLY_SOURCE_DECISIONS_URL=http://127.0.0.1:8080/ai/v1/decisions
+export ANTFLY_SOURCE_DECISION_MODEL=your-predicate-model
+export ANTFLY_SOURCE_AGENT_URL=http://127.0.0.1:8080/db/v1/agents/retrieval
+export ANTFLY_SOURCE_GENERATOR='{"provider":"antfly","model":"your-generator"}'
+```
+
+Supply `ANTFLY_SOURCE_DECISIONS_TOKEN` and `ANTFLY_SOURCE_AGENT_TOKEN` to
+authenticated routes via the host secret store. Use a decision endpoint with
+batch predicate support and a retrieval agent supporting completed
+`source_search` tool messages. Configure the agent's own inference provider.
+For live or hybrid content, inference is disabled unless the operator sets
+`ANTFLY_SOURCE_LIVE_INFERENCE=true`. Enable it only on authorized routes
+that do not retain or train on requests or responses, including downstream
+model providers, logs and traces. Clients cannot override these routes.
+
+The service resolves current grants and publications around model calls.
+The agent receives the question and numbered titles and snippets, without
+the provider credentials or source URLs. The indexed and live providers
+are called by the source service. The agent runs its generation pipeline
+with no table queries or additional tools. Model citations use one-based
+positions in the returned hits. The service checks citation indices, not
+whether each claim follows logically from its citation.
+
+`answer_status` distinguishes `generated`, `insufficient_evidence`,
+`decision_unavailable` (original excerpts), and `generation_unavailable`
+(filtered excerpts). Partial retrieval suppresses synthesis. Failed decisions
+on an `ask` request return an error. Changed grants or publications can
+invalidate the whole response. Callers should allow up to 48 seconds.
+
+### Supplying completed evidence to the retrieval agent
+
+The source service calls `POST /db/v1/agents/retrieval` in pipeline mode
+with an empty query list and 1–20 completed tool messages. Use consecutive
+decimal IDs starting at 1 and at most 4096 bytes of text per message. Omit
+tools, context management and document templates. The agent treats these as
+caller-supplied documents. It never derives table access from them.
+
+```json
+{
+  "query": "Why was the retry budget introduced?",
+  "stream": false,
+  "queries": [],
+  "messages": [
+    {"role":"tool","name":"source_search","tool_call_id":"1","content":"The design limits repeated work during outages."}
+  ],
+  "generator": {"provider":"antfly","model":"your-generator"},
+  "steps": {"generation":{"system_prompt":"Use only supplied documents. Cite document IDs as [1]."}}
+}
+```
+
+## Hybrid views
+
+A host can supply `ServiceOptions.HybridView` to attach a live provider to a
+published indexed stream, or construct `HybridTarget` in its own resolver.
+The two views need the same logical ID and provider. Supply a stable item key
+that identifies the same authorized object across both views, including its
+namespace. Never infer identity from matching titles. Both views must be
+eligible for retrieval and for processing together under the provider policy.
+
+Ranked queries require live consent. Each worker searches both views in sequence
+and fuses ranks by key. A duplicate keeps the indexed citation. Failure of
+either view withholds that source. Replacing either binding invalidates the
+catalog revision. Hybrid reads cannot promise a single retained snapshot.
+Exact grep covers the indexed view only.
+
+## Federated ranked retrieval
+
+The [management API](../../../specs/openapi/sources/management.yaml) advertises
+`federated_search`. On the authenticated source service mount, page through
+`GET /search/catalog?limit=100` using `next_cursor`. Pass selected IDs and the
+same `revision` to `POST /search`. A change of caller, binding or publication
+requires fresh discovery. The generated models and Go client expose
+`RankedCatalog` and `RankedSearch`.
+
+```json
+{
+  "revision": "revision-from-discovery",
+  "sources": ["id-from-discovery"],
+  "text": "Why did the protocol change?",
+  "allow_live": true,
+  "limit": 10
+}
+```
+
+Each runtime constructs a request-scoped `Federation`. Its resolver supplies
+the authorized catalog and a provider bound to each source. Use
+`ServiceOptions.LiveTargets` to inject live providers into the single-admin
+standalone service. A multi-user host must resolve the current principal and
+policy on both passes. Change a target's fence on account, access, selection
+or publication changes. Scope must identify the authenticated tenant and user.
+A provider must respect the context, cap its response bytes, implement advertised
+filters and return safe citations. It never receives the other targets' results.
+Use `SearchFailure` for safe retry or consent diagnostics.
+
+The default indexed route selects a version 2 full-text stream, then a
+text-queryable semantic stream if no full-text default is available. An
+exact-only source needs a ranked stream before it can serve a ranked query.
+Snapshot-required queries exclude live execution. The coordinator limits
+fan-out to 16 targets and four concurrent calls, verifies access again,
+and merges at most 20 hits per target by reciprocal rank. A capped provider
+window is reported separately from a failed source. No provider cursor or
+hit survives in the catalog. See [grepaf usage](../../../zig/pkg/grepaf/README.md#ranked-source-search).
+
 ## Durable Antfly catalog
 
 The runner publishes one versioned `source_catalog` record per source in the
@@ -167,11 +456,11 @@ runner also retains a private mirror in its state directory for recovery.
 
 ```sh
 antfly-source sync --config sources.json --state-dir /var/lib/antfly-sources
-antfly-grep --source-endpoint https://antfly.example/db/v1 \
+grepaf --url https://antfly.example/db/v1 \
   --source manuals 'retry budget'
 ```
 
-Use `--source-table NAME` for a custom catalog and repeat `--source-principal ID`
+Use `--catalog-table NAME` for a custom catalog and repeat `--source-principal ID`
 for additional local reader filtering on private content. Authenticate with the
 normal data-plane token. Provision server read/row policy for both catalog and
 content tables; only the ingestion identity should be able to write the catalog.
@@ -263,7 +552,7 @@ Colony preserves its job manifests, attempt fences, and ownership ledger, retiri
 legacy rows only after their replacement is query-visible. Source IDs must remain
 stable, and overlapping writers for the same source must be serialized (the
 standalone state lock or Colony's job admission). Distinct sources can sync
-independently. `antfly-grep` continues to use the catalog and ordinary queries;
+independently. `grepaf` continues to use the catalog and ordinary queries;
 it does not schedule ingestion.
 
 
@@ -349,13 +638,13 @@ or authorized-user tokens without scope proof cannot authorize cached Drive data
 ## Local native end-to-end qualification
 
 The regular Go suite uses HTTP protocol fixtures. To exercise the real database,
-first build `antfly` and `antfly-grep` from the same checkout, start a dedicated
+first build `antfly` and `grepaf` from the same checkout, start a dedicated
 loopback-only standalone, and pass its API to the opt-in test:
 
 ```sh
 # From zig/, using the repository's supported compiler and worktree caches:
 make build
-zig build grep -Dgrep-only=true
+zig build grepaf -Dgrep-only=true
 # Start in a separate terminal; keep all server state inside this worktree.
 source_e2e_dir="$PWD/../.cache/source-e2e"
 mkdir -p "$source_e2e_dir"
@@ -371,7 +660,7 @@ EOF
 
 # From go/pkg/sources/:
 ANTFLY_SOURCES_E2E_URL=http://127.0.0.1:18080/db/v1 \
-ANTFLY_GREP_TEST_BINARY="$PWD/../../../zig/zig-out/bin/antfly-grep" \
+GREPAF_TEST_BINARY="$PWD/../../../zig/zig-out/bin/grepaf" \
 GOWORK=off GOEXPERIMENT=simd go test -v -run '^TestLocalAntflySourcePipeline$' -timeout 20m
 ```
 
@@ -661,7 +950,7 @@ versioned URL. For URL-based media embeddings use
 `template: "{{remoteMedia url=content.resource.uri}}"`. Model-aware chunking consumes the
 `content.resource` source-reference object through a JSON-producing source template.
 Do not configure the literal field name `content.resource.uri` as a field selector.
-Text-only consumers such as `antfly-grep` should continue selecting text sources.
+Text-only consumers such as `grepaf` should continue selecting text sources.
 Publication readiness proves the canonical row is query-visible; downstream
 embedding/extraction completion is observed through Antfly's normal index status.
 
@@ -673,7 +962,7 @@ A PDF extraction producer for the canonical media envelope uses:
   "kind": "asset",
   "template": "{{content.resource.uri}}",
   "content_type": "application/json",
-  "producer_json": "{\"type\":\"document_extraction\",\"config\":{}}"
+  "producer": {"type":"document_extraction","config":{}}
 }
 ```
 
@@ -739,6 +1028,37 @@ Catalog bindings advertise media document version 2; text consumers skip media
 bindings and continue accepting version-1 text. Older pre-hash media descriptors
 are revoked; resync to issue verified descriptors after upgrading.
 
+### Opting a text stream into indexed substring search
+
+Use `substring_index: true` in a processing preset, or set
+`TextProcessingPreset.SubstringIndex` in Go. The preview returns the native
+index and stream binding alongside `processing.substring_fields` containing
+the physical source path (normally `text`). The choice belongs to table
+indexing policy: changing it preserves artifact names, producer recipes,
+timestamps and access predicates. Use a server containing Antfly #1942 or its
+v0.3.x backport before enabling field-selected substring search.
+
+Table creation combines the substring fields of all sources in the profile
+that share the destination. When promoting an undeclared string under open
+dynamic indexing, the proposed mapping retains cross-field search and the
+keyword representation. An explicit keyword representation also indexes long
+values that dynamic indexing would omit, so include it in storage estimates.
+
+For an existing shared table, preview the fields declared by a source with
+this read-only command:
+
+```sh
+antfly-source processing --config profile.json --source "$SOURCE_ID" --plan-schema
+```
+
+Review the proposed schema and existing full-text rebuild candidates before
+performing a table schema migration. Use the preview’s `if_match` value as the
+`If-Match` header when submitting its `schema`. A 409 means the schema has
+changed and needs a fresh preview. Reconciliation reports missing mappings
+before submitting any indexes. A single table field can feed several indexes.
+Budget for build time, temporary disk usage, and persistent postings on each
+consumer. Plain lexical indexing stays the default.
+
 ### Shared control protocol and SDKs
 
 All control requests use `Authorization: Bearer <source-admin-token>` and JSON.
@@ -789,7 +1109,9 @@ destination table is immutable; use a new UUID to move destinations. Restored
 connections can resume without losing their ledger.
 
 Failed job receipts include a safe `failure` object with `source_id`, `phase`,
-`code`, and `retryable`. The same fields are logged without raw provider messages,
+`code`, and `retryable`. A failure with `restart_required: true` needs a
+fresh inventory. Use `--restart` on the CLI or pass `"restart": true` to
+`POST /v1/sync`. The same fields are logged without raw provider messages,
 URLs or credentials. Inspect this receipt before retrying; failed and interrupted
 jobs retain their durable acquisition checkpoint.
 
@@ -869,9 +1191,83 @@ endpoint independently of credentials and source policy. Hosting runtimes can
 cache verified byte digests under that namespace, immutable object version and
 length; a digest receipt never replaces live access checks or grants delivery.
 
+### Declaration revisions and preconditions
+
+Every source returned by the shared handler carries a read-only `revision` (also
+sent as an `ETag`). It is derived from declared fields only, so run state, search
+status and knowledge status never change it. Runtimes that advertise
+`revision_preconditions` accept `PUT /sources/{id}` with `If-Match: "<revision>"`
+and return `412 source_revision_mismatch` when another edit landed first; a
+conditional PUT never creates a source. Runtimes implement this by providing
+`management.PreconditionBackend` and comparing under the same lock as the write;
+the shared handler answers `501` for runtimes that do not. Use
+`Client.PutSourceIfMatch` with the revision from a prior read; the server's
+revision is authoritative (do not recompute it client-side).
+
+Optional empty stream/artifact arrays have the same revision as omitted arrays,
+matching their HTTP representation. Clearing either collection converges after
+one write. Public policies with an omitted or empty `readers` list also compare
+as equivalent during manifest planning; the server's opaque revision remains
+authoritative for conditional writes.
+
+Runtimes may expose read-only `reconciliation_status` (`pending`, `failed` or
+`ready`) when desired state is committed before configuration side effects.
+These observations do not change the declaration revision. Matching declarations
+with unfinished recovery plan as `reconcile`; apply retries a conditional PUT and
+reports `reconciled` when ready. A non-ready write response is a failed apply
+result, so partial configuration is never reported as converged.
+
+### Reusable CLI handlers
+
+`sources/management/commands` packages management operations as framework-neutral
+handlers that any CLI can mount against Colony or a standalone server:
+capabilities, paginated listing, status, runs (start with an idempotency key,
+bounded waiting that never cancels hosted work, history, inspection,
+capability-gated cancellation), processing and artifact readiness, archive and
+confirmation-gated purge, and versioned manifests with `PlanManifest` and
+`ApplyManifest`. Handlers take an `Env` (any `API` implementation such as
+`*management.Client`, an output writer, JSON mode, and test clock hooks) and return
+typed `*commands.Error` values whose `ExitCode()` gives stable process statuses.
+Hosting-specific behaviour (identity of manifest entries, connection references,
+default permissions, extensions) is injected through `PlanOptions`.
+
+Build the client with `NewClientWithOptions` to supply your own `http.Client`
+(timeouts; redirects stay disabled) and a per-request token source.
+
+A manifest is strict, versioned JSON (callers may convert YAML first) that reuses
+the shared declaration types:
+
+```json
+{"version": 1, "sources": [{
+  "key": "engineering-docs", "name": "Engineering docs",
+  "connection": "<connection-id>", "table": "knowledge",
+  "config": {"resource": "drive", "folder_id": "..."}
+}]}
+```
+
+Fields an entry omits are left as the server has them. Plan never writes; apply
+writes changed sources and retries unfinished configuration reconciliation. It
+never deletes a source that is absent from the file —
+retire sources explicitly with archive or purge.
+
+Omitted names preserve existing display names; a new source defaults to its key.
+An omitted or empty identity namespace preserves the server-assigned namespace.
+Both `identity: {}` and `identity: {"namespace": ""}` leave that identity intact
+and converge without repeated writes.
+Planning validates every effective search, processing and knowledge declaration
+before any write, using the same pure validators as the runtime adapters.
+Provider access, authorization and native index admission are checked by the
+server. These shared validators live in `internal/declarations`, keeping command
+handlers independent of connector dependencies.
+
+Apply reports `error_code`, `http_status` and `server_code` on failed source
+results when available. If every failure has the same category, the command
+retains that category's exit status. Mixed categories exit 1; each result retains
+its own error details. Successful sources are kept and can converge on rerun.
+
 ## Native source records and searchable artifacts
 
-Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/antfly-grep/schema/document-v3.json):
+Source runs now publish the consumer-independent [v3 envelope](../../../zig/pkg/grepaf/schema/document-v3.json):
 
 ```json
 {
@@ -956,7 +1352,7 @@ No automatic deletion of old Grepstein projection tables or buckets occurs.
 Build the local server and grep in the worktree, then run:
 
 ```sh
-(cd zig && zig build antfly grep -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
+(cd zig && zig build antfly grepaf -Doptimize=Debug -Dmetal=false -Dcuda=false -j2)
 bash scripts/smoke_native_sources.sh
 ```
 
@@ -982,5 +1378,54 @@ checkpoint identities fail before content publication.
 See [Source search streams and native processing](../../../docs/design/source-search-streams.md)
 for search_version=2, semantic-only media, complete query compatibility, external
 vector admission, generic artifact discovery, standalone processing/search commands,
-Colony integration and the model-free local fixture. Legacy TextStream declarations
+Colony integration and the model-free local fixture. Version 1 stream declarations
 remain supported; processing configuration does not change acquisition identity.
+
+## Source knowledge
+
+Optional `knowledge` version 1 discovers native extractor outputs, resolver-backed
+entities and source-owned graphs alongside SearchStreams. See
+[Source knowledge](../../../docs/design/source-knowledge.md) for native builders,
+stable namespaces, curation references, temporal/current-state semantics, bounded
+queries, the standalone fixture and Colony deployment controls. Knowledge is
+fail-closed by default and requires an operator-enforced one-instance/one-audience
+boundary; source JSON cannot enable that boundary.
+
+Discovery-only edits reuse a completed publication only when its canonical
+acquisition identity (including the row-key namespace) and published revision
+match the local publication receipt. JSON object ordering does not change that
+identity. The receipt is written after successful inventory and catalog
+publication; interrupted publication or older state without a receipt requires a
+normal sync before discovery can be refreshed. Refresh never extends the access
+lease or relabels an old row-key generation.
+
+For self-hosted GCS, a trusted profile may set `google_adc: true` on a
+`gcs` connection to use Application Default Credentials with read-only
+storage scope. Leave `credentials_env` and the credentials secret reference
+unset for that connection.
+
+For projected PDF pages, set `publication: "text"` on the GCS source and
+`page_provenance: true` in its config.
+Each object must have `original_pdf_uri`, `original_page`,
+`extraction_revision`, and `content_sha256` custom metadata. The source verifies
+the text digest, retains the projection location in metadata, and cites the
+original PDF URI with its page fragment. Use a generation-pinned original URI
+such as `gs://original-bucket/report.pdf?generation=42`. The cited generation
+must remain available in the original bucket. GCS prefix scans skip zero-byte
+directory markers in native and projected-page modes. Non-marker empty objects
+and explicit exact-key selections are retained.
+
+Projected-page syncs checkpoint each verified publication batch. On resume,
+the sync rechecks the indexed rows and the pinned GCS generations and
+metagenerations before reusing them.
+
+
+Manifest comparison treats equivalent JSON numeric spellings exactly (including
+large integers and decimal exponents); it never converts them to float64 or
+changes the server's opaque revision. Plan and apply prefer
+`Client.GetSourceDeclaration`, using `GET /sources/{id}?view=declaration` to read
+configuration and reconciliation state without native readiness inspection.
+Runtimes implement the optional `management.DeclarationBackend`; older runtimes
+may return the full source view. Status commands continue to request readiness.
+Opaque connector config rejects `management.ReservedSourceConfigFields()` in both
+manifest preflight and the shared HTTP handler.

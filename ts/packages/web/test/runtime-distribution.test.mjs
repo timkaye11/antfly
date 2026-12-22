@@ -9,10 +9,17 @@ import { RUNTIME_COMPATIBILITY } from "../dist/index.js";
 import { prepareRuntime } from "../scripts/prepare-runtime.mjs";
 import { digest, sourceFingerprint, verifyWasm } from "../scripts/runtime-support.mjs";
 const assets = fileURLToPath(new URL("../dist/runtime-assets/", import.meta.url));
-function abiWasm(version = 2) {
-  const name = Buffer.from("extraction_abi_version");
-  const exports = [1, name.length, ...name, 0, 0];
-  return new Uint8Array([
+function abiWasm(version = 2, whisperVersion = 3, parakeetVersion = 2) {
+  const exports = [3];
+  for (const [index, api] of [
+    "extraction_abi_version",
+    "whisper_abi_version",
+    "parakeet_abi_version",
+  ].entries()) {
+    const name = Buffer.from(api);
+    exports.push(name.length, ...name, 0, index);
+  }
+  return Uint8Array.of(
     0,
     97,
     115,
@@ -27,23 +34,35 @@ function abiWasm(version = 2) {
     96,
     0,
     1,
-    127,
+    127, // type: () -> i32
     3,
-    2,
-    1,
+    4,
+    3,
     0,
+    0,
+    0, // three functions of type zero
     7,
     exports.length,
     ...exports,
     10,
-    6,
-    1,
+    16,
+    3,
     4,
     0,
     65,
     version,
     11,
-  ]);
+    4,
+    0,
+    65,
+    whisperVersion,
+    11,
+    4,
+    0,
+    65,
+    parakeetVersion,
+    11
+  );
 }
 test("packaged runtime assets match the manifest and the client identity", async () => {
   const manifest = JSON.parse(await readFile(join(assets, "runtime-manifest.json")));
@@ -135,12 +154,16 @@ test("preparation builds both backends, checks ABI and publishes a complete immu
     await rm(root, { recursive: true, force: true });
   }
 });
-test("preparation rejects WASM with an incompatible extraction ABI", async () => {
+test("preparation rejects incompatible extraction, Whisper, and Parakeet binaries", async () => {
   const root = await mkdtemp(join(tmpdir(), "antfly-runtime-abi-"));
   try {
     const path = join(root, "wrong.wasm");
     await writeFile(path, abiWasm(1));
     await assert.rejects(verifyWasm(path, 2), /ABI mismatch/);
+    await writeFile(path, abiWasm(2, 2));
+    await assert.rejects(verifyWasm(path, 2), /Whisper WASM ABI mismatch/);
+    await writeFile(path, abiWasm(2, 3, 1));
+    await assert.rejects(verifyWasm(path, 2), /Parakeet WASM ABI mismatch/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

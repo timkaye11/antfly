@@ -29,8 +29,15 @@ import pytest
 import requests
 from conftest import IndexReadinessProtocolError, ready_index_status
 from helpers import assert_created_index, json_doc, upsert, wait_until
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    both_replication_backends,
+    three_by_three_backup_cluster as _cluster_fixture,
+)
 
 pytestmark = pytest.mark.reuse_antfly_process
+
+three_by_three_backup_cluster = _cluster_fixture
 
 
 def _table_name(created: dict) -> str:
@@ -213,7 +220,7 @@ def _algebraic_aggregations(stateful_api, table_name: str) -> dict:
     return responses[0].get("aggregations", {})
 
 
-def test_ready_index_status_uses_current_milestones_and_v020_fallback():
+def test_ready_index_status_uses_current_milestones_and_v03_observations():
     ready_status = {
         "status": {
             "rebuilding": False,
@@ -276,6 +283,13 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
         is complete_status["status"]
     )
 
+    current = json.loads(json.dumps(complete_status))
+    observation = current["status"].pop("readiness")
+    current["status"].update(readiness_state=observation["state"], pending_reasons=[])
+    assert ready_index_status(current, until="complete") is current["status"]
+    current["status"].update(published_revision=10, target_revision=11)
+    assert ready_index_status(current, until="complete") is None
+
     canonical_without_receipt = json.loads(json.dumps(complete_status))
     assert (
         ready_index_status(canonical_without_receipt, until="complete")
@@ -327,11 +341,11 @@ def test_ready_index_status_uses_current_milestones_and_v020_fallback():
     del legacy_ready["status"]["milestones"]
     assert ready_index_status(legacy_ready, until="complete") is legacy_ready["status"]
     assert ready_index_status(legacy_ready, until="queryable") is legacy_ready["status"]
-    v020_ready = json.loads(json.dumps(legacy_ready))
-    del v020_ready["status"]["readiness"]
-    v020_ready["status"]["backfill_state"] = "ready"
-    assert ready_index_status(v020_ready, until="complete") is v020_ready["status"]
-    assert ready_index_status(v020_ready, until="queryable") is v020_ready["status"]
+    missing_observation = json.loads(json.dumps(legacy_ready))
+    del missing_observation["status"]["readiness"]
+    missing_observation["status"]["backfill_state"] = "ready"
+    assert ready_index_status(missing_observation, until="complete") is None
+    assert ready_index_status(missing_observation, until="queryable") is None
     legacy_not_queryable = json.loads(json.dumps(legacy_ready))
     legacy_not_queryable["status"]["readiness"]["queryable"] = False
     assert ready_index_status(legacy_not_queryable, until="queryable") is None
@@ -400,19 +414,54 @@ def _retrying_partial_index(
 
 def test_table_index_lifecycle(table_api):
     table_name = f"index_lifecycle_{time.time_ns()}"
-    index_name = "embed_idx"
-
     created = table_api.create_table(table_name)
     assert _table_name(created) == table_name
     assert "full_text_index_v0" in created["indexes"]
+    _assert_table_index_lifecycle(table_api, table_api, table_name)
 
-    indexes = table_api.list_indexes(table_name)
+
+@both_replication_backends
+def test_distributed_table_index_lifecycle(
+    three_by_three_backup_cluster, monkeypatch, request
+):
+    cluster = three_by_three_backup_cluster
+    monkeypatch.setenv("ANTFLY_STATEFUL_URL", cluster.data_urls[0])
+    monkeypatch.setenv("ANTFLY_STATEFUL_API_ROOT", "/db/v1")
+    writer = request.getfixturevalue("stateful_api")
+    observer = type(writer)(writer.s, cluster.data_api_urls[1], None)
+    table_name = f"distributed_index_lifecycle_{time.time_ns()}"
+
+    created = _create_cluster_table_when_admitted(
+        cluster, writer.s, table_name, {"num_shards": 1}
+    )
+    assert _table_name(created) == table_name
+    assert "full_text_index_v0" in created["indexes"]
+    assert wait_until(
+        lambda: cluster.fully_replicated_topology(table_name, shard_count=1),
+        timeout_s=90,
+        interval_s=0.5,
+    ), cluster.debug_logs()
+
+    try:
+        assert wait_until(
+            lambda: _index_exists(observer, table_name, "full_text_index_v0"),
+            timeout_s=30,
+            interval_s=0.5,
+        ), "the observer never listed the built-in index"
+        _assert_table_index_lifecycle(writer, observer, table_name)
+    except (AssertionError, requests.RequestException) as exc:
+        raise AssertionError(f"{exc}\n{cluster.debug_logs()}") from exc
+
+
+def _assert_table_index_lifecycle(writer, observer, table_name):
+    index_name = "embed_idx"
+    indexes = observer.list_indexes(table_name)
     assert "full_text_index_v0" in _index_names(indexes)
 
-    full_text = table_api.get_index(table_name, "full_text_index_v0")
+    full_text = observer.get_index(table_name, "full_text_index_v0")
     assert full_text["config"]["name"] == "full_text_index_v0"
 
-    created_index = table_api.create_index(
+    created_index = writer.create_index(
         table_name,
         index_name,
         {
@@ -426,23 +475,23 @@ def test_table_index_lifecycle(table_api):
 
     assert (
         wait_until(
-            lambda: _index_exists(table_api, table_name, index_name),
+            lambda: _index_exists(observer, table_name, index_name),
             timeout_s=30.0,
             interval_s=0.5,
         )
         is not None
     )
 
-    embed_index = table_api.get_index(table_name, index_name)
+    embed_index = observer.get_index(table_name, index_name)
     assert embed_index["config"]["name"] == index_name
     assert embed_index["config"]["type"] == "embeddings"
 
-    deleted = table_api.delete_index(table_name, index_name)
+    deleted = writer.delete_index(table_name, index_name)
     assert deleted == {}
 
     assert (
         wait_until(
-            lambda: _index_missing(table_api, table_name, index_name),
+            lambda: _index_missing(observer, table_name, index_name),
             timeout_s=30.0,
             interval_s=0.5,
         )
@@ -450,7 +499,7 @@ def test_table_index_lifecycle(table_api):
     )
 
     try:
-        table_api.get_index(table_name, index_name)
+        observer.get_index(table_name, index_name)
     except requests.HTTPError as exc:
         assert exc.response is not None
         assert exc.response.status_code == 404
@@ -616,9 +665,7 @@ def test_stateful_table_registers_public_artifact_enrichment_for_default_full_te
                 "kind": "asset",
                 "field": "url",
                 "content_type": "application/json",
-                "producer_json": json.dumps(
-                    {"type": "document_extraction", "config": {}}
-                ),
+                "producer": {"type": "document_extraction", "config": {}},
             },
         )
         == {}
@@ -734,9 +781,7 @@ def test_stateful_table_cleans_document_full_text_inline_enrichments_on_index_de
                         "kind": "asset",
                         "field": "url",
                         "content_type": "application/json",
-                        "producer_json": json.dumps(
-                            {"type": "document_extraction", "config": {}}
-                        ),
+                        "producer": {"type": "document_extraction", "config": {}},
                     },
                     {
                         "name": "document_chunks_v1",
@@ -1077,6 +1122,64 @@ def test_stateful_back_to_back_external_embedding_indexes_admit_immediate_batch(
         assert _response_hit_ids(result) == ["doc:a"]
 
 
+@pytest.mark.parametrize("chunked", [False, True], ids=["document", "chunked"])
+def test_field_embeddings_ready_with_missing_source(
+    backup_api, openai_embedder, chunked
+):
+    table = f"optional_field_{time.time_ns()}"
+    index = "body_vectors"
+    backup_api.create_table(table, num_shards=1)
+    config = {
+        "type": "embeddings",
+        "field": "body",
+        "dimension": 3,
+        "embedder": {
+            "provider": "openai",
+            "model": "text-embedding-3-small",
+            "url": openai_embedder,
+        },
+    }
+    if chunked:
+        config["chunker"] = {
+            "provider": "antfly",
+            "model": "fixed",
+            "text": {"target_tokens": 64, "overlap_tokens": 0},
+        }
+    backup_api.create_index(table, index, config)
+    backup_api.batch_write(
+        table,
+        inserts={
+            "a": {"body": "alpha"},
+            "b": {"body": "beta"},
+            "c": {"title": "no body"},
+        },
+        sync_level="write",
+    )
+    ready = wait_until(
+        lambda: _ready_index(backup_api, table, index, expected_docs=2),
+        timeout_s=30.0,
+        interval_s=0.25,
+    )
+    assert ready is not None, backup_api.get_index(table, index)
+    assert ready["readiness_state"] == "ready"
+    assert ready["pending_reasons"] == []
+    coverage = ready["source_coverage"]
+    assert coverage["policy"] == "partial"
+    assert coverage["total"] == 3
+    assert coverage["covered"] == 2
+    assert coverage["skipped"] == 1
+    assert coverage["failed"] == 0
+    assert coverage["healthy"] is True
+    result = backup_api.query_table(
+        table, {"semantic_search": "alpha", "indexes": [index], "limit": 3}
+    )
+    hits = result["responses"][0]["hits"]["hits"]
+    source_ids = {
+        hit.get("hierarchy", {}).get("parent_doc_key") or hit["_id"] for hit in hits
+    }
+    assert source_ids == {"a", "b"}, hits
+
+
 def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     stateful_api,
     openai_embedder,
@@ -1096,6 +1199,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
                 "name": index_name,
                 "type": "embeddings",
                 "field": "semantic_content",
+                "coverage_policy": "strict",
                 "dimension": 3,
                 "embedder": {
                     "provider": "openai",
@@ -1168,7 +1272,7 @@ def test_stateful_managed_embeddings_replay_tail_converges_without_probe_write(
     converged = wait_until(converged_replay_status, timeout_s=12.0, interval_s=0.1)
     assert converged is not None, json.dumps(latest_status, indent=2, sort_keys=True)
 
-    # The default strict policy reports the three field-less documents as
+    # The strict policy reports the three field-less documents as
     # settled but uncovered. It must not rewrite the authoritative replay
     # ledger into fake pending work or imply that a worker is still active.
     source_coverage = converged["source_coverage"]
@@ -1760,10 +1864,9 @@ def test_stateful_managed_embeddings_status_reports_partial_retrying_backfill_af
     assert partial["backfill_state"] == "retrying"
     assert partial["backfill_active"] is True
     assert partial["backfill_progress"] < 1.0
-    readiness = partial["readiness"]
-    assert readiness["state"] != "failed"
-    assert readiness["complete"] is False
-    assert "coverage" in readiness["pending_reasons"]
+    assert partial["readiness_state"] != "failed"
+    assert partial["milestones"]["complete"]["reached"] is False
+    assert "coverage" in partial["pending_reasons"]
     # Replay and managed enrichment coverage are independent axes. The write
     # log may be fully consumed while retryable provider work still leaves the
     # derived index partially covered.
@@ -3059,7 +3162,9 @@ def test_serverless_build_status_reports_head_actions_for_text_only_updates(
         lambda current: current.get("head_version", 0) >= target_head_version,
         reason=f"serverless rebuild did not reach head version {target_head_version}",
     )
-    assert status["head_artifact_actions"]["document_segment"] == "rebuild"
+    # Incremental publication reuses the packed body cache; document facts
+    # carry the changed body. Verify visibility as well as reuse below.
+    assert status["head_artifact_actions"]["document_segment"] == "reuse"
     assert status["head_artifact_actions"]["full_text"] == "rebuild"
     assert status["head_artifact_actions"]["dense_vector"] == "reuse"
     assert status["head_artifact_actions"]["sparse_vector"] == "reuse"
@@ -3069,6 +3174,12 @@ def test_serverless_build_status_reports_head_actions_for_text_only_updates(
     )
     assert _named_action(status, "head_vector_index_actions", "semantic_a") == "reuse"
     assert _named_action(status, "head_sparse_index_actions", "sparse_a") == "reuse"
+    published = serverless_api.query_published(table_name)
+    documents = {
+        item["doc_id"]: json.loads(item["body"]) for item in published["documents"]
+    }
+    assert documents["doc-1"]["text"] == "bravo", published
+    assert documents["doc-1"]["_embeddings"]["semantic_a"] == [1.0, 0.0, 0.0]
 
 
 def test_serverless_schema_migration_republishes_versioned_full_text_indexes(
@@ -3219,3 +3330,69 @@ def test_serverless_schema_migration_republishes_versioned_full_text_indexes(
     assert next_index["status"]["head_publication_action"] == "rebuild"
     assert ready_index_status(active_index, until="complete") is not None
     assert ready_index_status(next_index, until="complete") is not None
+
+
+@pytest.mark.parametrize("count", [32, 300], ids=["exact-buffer", "graph"])
+def test_leann_index_returns_exact_nearest_first(stateful_api, count):
+    """LEANN's exact buffer and built graph both rank the nearest first."""
+    table = f"leann_e2e_{time.time_ns()}"
+    index_name = "leann_vectors"
+    dims = 8
+    # Retain the graph case above the default build threshold of 256, and
+    # qualify the equally searchable exact buffer before a graph exists.
+    stateful_api.create_table(table, num_shards=1)
+    stateful_api.create_index(
+        table,
+        index_name,
+        {
+            "type": "embeddings",
+            "external": True,
+            "dimension": dims,
+            "algorithm": "leann",
+            "leann": {"max_degree": 16},
+        },
+    )
+
+    def vector(i: int) -> list[float]:
+        # Deterministic points over a few clusters; the last coordinate makes
+        # each one distinct.
+        base = [float((i * (j + 3)) % 17) + (i % 5) * 0.01 for j in range(dims - 1)]
+        return base + [i * 0.05]
+
+    docs = {
+        f"doc:{i:04d}": {
+            "body": f"leann {i}",
+            "_embeddings": {index_name: _pack_f32_le(vector(i))},
+        }
+        for i in range(count)
+    }
+    stateful_api.batch_write(table, inserts=docs, sync_level="full_index")
+
+    def ready():
+        status = ready_index_status(
+            stateful_api.get_index(table, index_name), until="complete"
+        )
+        if status is None:
+            return None
+        if status.get("total_indexed", status.get("doc_count")) != count:
+            return None
+        return status
+
+    assert wait_until(ready, timeout_s=60, interval_s=0.1), json.dumps(
+        stateful_api.get_index(table, index_name), indent=2
+    )
+
+    for i in (7, min(123, count // 2), count - 1):
+        result = stateful_api.query_table(
+            table,
+            {
+                "embeddings": {index_name: _pack_f32_le(vector(i))},
+                "indexes": [index_name],
+                "limit": 10,
+            },
+        )
+        hits = result["responses"][0]["hits"]["hits"]
+        assert hits, result
+        # The exact match comes first, not merely somewhere in the top 10.
+        assert hits[0]["_id"] == f"doc:{i:04d}", [hit["_id"] for hit in hits]
+        assert len({hit["_id"] for hit in hits}) == len(hits)

@@ -23,9 +23,14 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .total_ns = profile.total_ns,
         .index_lookup_ns = profile.index_lookup_ns,
         .hbc_search_ns = profile.hbc_search_ns,
+        .hbc_index_search_ns = profile.hbc_index_search_ns,
+        .hbc_setup_ns = profile.hbc_setup_ns,
+        .hbc_root_load_ns = profile.hbc_root_load_ns,
+        .hbc_rerank_ns = profile.hbc_rerank_ns,
         .hbc_runtime_txn_ns = profile.hbc_runtime_txn_ns,
         .hbc_admission_wait_ns = profile.hbc_admission_wait_ns,
         .hbc_scan_admission_wait_ns = profile.hbc_scan_admission_wait_ns,
+        .hbc_scan_bandwidth_queue_ns = profile.hbc_scan_bandwidth_queue_ns,
         .hbc_rerank_admission_wait_ns = profile.hbc_rerank_admission_wait_ns,
         .hbc_admission_estimated_scan_bytes = profile.hbc_admission_estimated_scan_bytes,
         .hbc_admission_selected_scan_bytes = profile.hbc_admission_selected_scan_bytes,
@@ -90,14 +95,19 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_leaves_explored = profile.hbc_leaves_explored,
         .hbc_approx_vectors_scored = profile.hbc_approx_vectors_scored,
         .hbc_exact_vectors_scored = profile.hbc_exact_vectors_scored,
+        .hbc_exact_projection_vectors_scored = profile.hbc_exact_projection_vectors_scored,
+        .hbc_exact_vectors_pruned_by_bound = profile.hbc_exact_vectors_pruned_by_bound,
         .hbc_leaf_payload_stale = profile.hbc_leaf_payload_stale,
         .hbc_leaf_payload_missing = profile.hbc_leaf_payload_missing,
         .hbc_native_leaf_scan_hits = profile.hbc_native_leaf_scan_hits,
+        .hbc_native_adjacent_leaf_hints = profile.hbc_native_adjacent_leaf_hints,
+        .hbc_native_adjacent_leaf_hint_bytes = profile.hbc_native_adjacent_leaf_hint_bytes,
         .hbc_subgroup_leaves_scored = profile.hbc_subgroup_leaves_scored,
         .hbc_subgroup_vectors_skipped = profile.hbc_subgroup_vectors_skipped,
         .hbc_subgroup_compact_groups_scored = profile.hbc_subgroup_compact_groups_scored,
         .hbc_subgroup_routing_ns = profile.hbc_subgroup_routing_ns,
         .hbc_native_leaf_scan_fallbacks = profile.hbc_native_leaf_scan_fallbacks,
+        .hbc_fallback_leaf_score_ns = profile.hbc_fallback_leaf_score_ns,
         .hbc_reranked_vectors = profile.hbc_reranked_vectors,
         .hbc_approx_candidate_count = profile.hbc_approx_candidate_count,
         .hbc_rerank_candidate_count = profile.hbc_rerank_candidate_count,
@@ -173,6 +183,15 @@ pub fn fromStorage(profile: db_query_search.DenseSearchProfile) query_api.QueryR
         .hbc_rerank_distance_ns = profile.hbc_rerank_distance_ns,
         .doc_key_resolve_ns = profile.doc_key_resolve_ns,
         .doc_ordinal_lookup_ns = profile.doc_ordinal_lookup_ns,
+        .doc_ordinal_vector_ids = profile.doc_ordinal_vector_ids,
+        .doc_ordinal_vector_lookup_ns = profile.doc_ordinal_vector_lookup_ns,
+        .doc_ordinal_fallback_ids = profile.doc_ordinal_fallback_ids,
+        .doc_ordinal_fallback_lookup_ns = profile.doc_ordinal_fallback_lookup_ns,
+        .db_request_ns = profile.db_request_ns,
+        .db_access_wait_ns = profile.db_access_wait_ns,
+        .request_prepare_ns = profile.request_prepare_ns,
+        .result_finalize_ns = profile.result_finalize_ns,
+        .projected_document_batches = profile.projected_document_batches,
         .load_projected_document_ns = profile.load_projected_document_ns,
         .postprocess_ns = profile.postprocess_ns,
         .raw_hit_count = profile.raw_hit_count,
@@ -201,4 +220,22 @@ fn mapDenseDebugPair(pair: db_query_search.DenseSearchProfile.DebugPair) query_a
         .interval_gap = pair.interval_gap,
         .overlaps = pair.overlaps,
     };
+}
+
+test "public HBC timings preserve nested index and rerank measurements" {
+    const profile = fromStorage(.{
+        .hbc_search_ns = 100,
+        .hbc_index_search_ns = 95,
+        .hbc_setup_ns = 25,
+        .hbc_root_load_ns = 10,
+        .hbc_rerank_ns = 45,
+        .hbc_rerank_vector_load_ns = 30,
+    });
+    const expectEqual = @import("std").testing.expectEqual;
+    try expectEqual(100, profile.hbc_search_ns);
+    try expectEqual(95, profile.hbc_index_search_ns);
+    try expectEqual(25, profile.hbc_setup_ns);
+    try expectEqual(10, profile.hbc_root_load_ns);
+    try expectEqual(45, profile.hbc_rerank_ns);
+    try expectEqual(30, profile.hbc_rerank_vector_load_ns);
 }

@@ -98,6 +98,9 @@ fn fatalItemFailure(err: anyerror) bool {
     return err == error.OutOfMemory or err == error.Cancelled or err == error.Canceled or err == error.Timeout;
 }
 
+const inference_config = @import("../common/config.zig");
+const connection_runtime = @import("../generating/connection_runtime.zig");
+
 pub const Runtime = struct {
     registry: *const registry_mod.Registry,
     resolution_allocator: std.mem.Allocator = std.heap.smp_allocator,
@@ -117,6 +120,10 @@ pub const Runtime = struct {
     antfly_url: ?[]const u8 = null,
     antfly_api_key: ?[]const u8 = null,
     source_table: []const u8 = "",
+    inference_connections: ?*const inference_config.Config.ConnectionsConfig = null,
+    attribution_principal: ?[]const u8 = null,
+    attribution_metadata_json: []const u8 = "",
+    enable_index_attribution: bool = false,
     rows: u64 = 0,
     reserved_rows: u64 = 0,
     input_tokens: u64 = 0,
@@ -134,8 +141,10 @@ pub const Runtime = struct {
     const ResolvedGenerator = struct {
         arena: std.heap.ArenaAllocator,
         cache: remote_capabilities.Cache,
+        http: ?httpx.Client,
         name: []const u8,
         source_table: []const u8,
+        media: ?bool,
         generator: @import("../generating/mod.zig").GeneratorConfig,
         capabilities: @import("antfly_structured").Capabilities,
     };
@@ -149,6 +158,7 @@ pub const Runtime = struct {
         self.stage_budgets = .empty;
         for (self.resolved_generators.items) |entry| {
             entry.cache.deinit();
+            if (entry.http) |*client| client.deinit();
             entry.arena.deinit();
             self.resolution_allocator.destroy(entry);
         }
@@ -156,17 +166,25 @@ pub const Runtime = struct {
         self.resolved_generators = .empty;
     }
 
-    fn resolveGenerator(self: *Runtime, name: []const u8, source_table: []const u8) !*ResolvedGenerator {
+    fn generatorUsesRemoteAntfly(self: *const Runtime, cfg: @import("../generating/mod.zig").GeneratorConfig) bool {
+        if (cfg.provider != .antfly) return false;
+        return cfg.url.len > 0 or (if (self.antfly_url) |url| url.len > 0 else false);
+    }
+
+    fn resolveGenerator(self: *Runtime, name: []const u8, source_table: []const u8, invocation_media: ?bool) !*ResolvedGenerator {
         @import("antfly_platform").sync.lockYielding(&self.resolution_mutex);
         defer self.resolution_mutex.unlock();
-        for (self.resolved_generators.items) |entry| {
-            if (std.mem.eql(u8, entry.name, name) and std.mem.eql(u8, entry.source_table, source_table)) return entry;
-        }
         const cfg = try self.registry.getDeciderConfig(name);
+        const configured = cfg.generator orelse return error.InvalidDeciderConfig;
+        const media = if (self.generatorUsesRemoteAntfly(configured)) invocation_media else null;
+        for (self.resolved_generators.items) |entry| {
+            if (std.mem.eql(u8, entry.name, name) and std.mem.eql(u8, entry.source_table, source_table) and entry.media == media) return entry;
+        }
         var arena = std.heap.ArenaAllocator.init(self.resolution_allocator);
         errdefer arena.deinit();
         const a = arena.allocator();
-        var generator = try (cfg.generator orelse return error.InvalidDeciderConfig).clone(a);
+        var generator = try configured.clone(a);
+        const connection = try connection_runtime.resolveGenerator(self.inference_connections, a, &generator, .decide);
         if (generator.provider == .antfly and generator.url.len == 0) {
             generator.url = try a.dupe(u8, self.antfly_url orelse "");
             if (generator.url.len > 0 and generator.api_key == null) {
@@ -177,15 +195,28 @@ pub const Runtime = struct {
         errdefer self.resolution_allocator.destroy(entry);
         entry.cache = remote_capabilities.Cache.init(self.resolution_allocator, self.io);
         errdefer entry.cache.deinit();
+        entry.http = if (connection) |resolved| try connection_runtime.client(a, self.resolution_allocator, self.io, resolved, generator.url, "decide", .{
+            .principal = self.attribution_principal,
+            .metadata_json = self.attribution_metadata_json,
+            .workload = if (self.enable_index_attribution) .{ .operation = .index_decide, .physical_table = self.source_table } else null,
+            .secret_store = self.secret_store,
+            .max_response_bytes = max_response_bytes,
+        }) else null;
+        errdefer if (entry.http) |*client| client.deinit();
         var engine = self.constrainedRuntime(&entry.cache);
+        if (entry.http) |*client| engine.http = client;
         engine.options.source_table = source_table;
         engine.options.execution.routing.source_table = source_table;
-        const caps = try engine.capabilities(a, &generator);
+        const caps = if (media) |has_media|
+            try engine.capabilitiesForMedia(a, &generator, has_media)
+        else
+            try engine.capabilities(a, &generator);
         const owned_name = try a.dupe(u8, name);
         const owned_table = try a.dupe(u8, source_table);
         entry.arena = arena;
         entry.name = owned_name;
         entry.source_table = owned_table;
+        entry.media = media;
         entry.generator = generator;
         entry.capabilities = caps;
         try self.resolved_generators.append(self.resolution_allocator, entry);
@@ -207,32 +238,31 @@ pub const Runtime = struct {
         try self.provenance.append(stats_a, .{ .decider = decider, .provider = provider_name, .model = owned_model, .rows = 1 });
     }
     pub fn provider(self: *@This()) decisions.DecisionProvider {
-        return .{ .ptr = self, .validate_fn = validatePublic, .evaluate_batch_fn = evaluate, .checkpoint_fn = checkpoint, .capabilities_fn = resolvedCapabilities };
+        return .{ .ptr = self, .validate_fn = validatePublic, .evaluate_batch_fn = evaluate, .checkpoint_fn = checkpoint, .capabilities_fn = resolvedCapabilities, .validate_request_fn = validateRequest };
     }
-    fn resolvedCapabilities(ptr: *anyopaque, name: []const u8, source_table: []const u8) !decisions.Capabilities {
+    fn resolvedCapabilities(ptr: *anyopaque, name: []const u8, _: []const u8) !decisions.Capabilities {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
-        var result = try self.registry.getDeciderCapabilities(name);
-        const cfg = try self.registry.getDeciderConfig(name);
-        if (cfg.decision_method == .cascade) {
-            // Composite admission uses the registered static contract. Native
-            // model discovery belongs to the stage that actually executes.
-            return result;
-        }
-        if (cfg.decision_method == .generated and cfg.generator.?.provider == .antfly and result.images) {
-            result.images = (try self.resolveGenerator(name, if (source_table.len > 0) source_table else self.source_table)).capabilities.images;
-        }
-        return result;
+        return self.registry.getDeciderCapabilities(name);
     }
+
+    fn validateRequest(ptr: *anyopaque, request: decisions.Request, source_table: []const u8) !decisions.Capabilities {
+        if (registry_mod.Registry.isCascadeStageName(request.decider)) return error.UnknownDecider;
+        const resolved = try validate(ptr, request.decider, request.questions, source_table, request.input.imageCount() > 0);
+        var declared = try resolvedCapabilities(ptr, request.decider, source_table);
+        declared.images = declared.images and resolved.images;
+        return declared;
+    }
+
     fn checkpoint(ptr: *anyopaque) !void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         if (self.context) |ctx| try ctx.check();
     }
     fn validatePublic(ptr: *anyopaque, name: []const u8, questions: decisions.Json, source_table: []const u8) !void {
         if (registry_mod.Registry.isCascadeStageName(name)) return error.UnknownDecider;
-        return validate(ptr, name, questions, source_table);
+        _ = try validate(ptr, name, questions, source_table, null);
     }
 
-    fn validate(ptr: *anyopaque, name: []const u8, questions: decisions.Json, source_table: []const u8) !void {
+    fn validate(ptr: *anyopaque, name: []const u8, questions: decisions.Json, source_table: []const u8, media: ?bool) !decisions.Capabilities {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         const cfg = try self.registry.getDeciderConfig(name);
         if (cfg.decision_method == .cascade) {
@@ -250,23 +280,27 @@ pub const Runtime = struct {
                     try c.validateProviderSchema(generator, try c.hostedCapabilities(generator).select(stage_cfg.output, stage_cfg.probabilities), try generated.questionSchema(arena.allocator(), questions));
                 };
             }
-            return;
+            return compiled.capabilities;
         }
         try cfg.validate();
         _ = try quotas.Policy.fromConfig(cfg.rate_limit);
-        try decisions.validateQuestions(questions, cfg.resolvedCapabilities());
+        var caps = cfg.resolvedCapabilities();
+        try decisions.validateQuestions(questions, caps);
         if (cfg.decision_method == .generated) {
-            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
-            defer arena.deinit();
-            const resolved = try self.resolveGenerator(name, if (source_table.len > 0) source_table else self.source_table);
-            const generator = resolved.generator;
-            const mode = try resolved.capabilities.select(cfg.output, cfg.probabilities);
-            try @import("antfly_structured").validateProviderSchema(generator, mode, try generated.questionSchema(arena.allocator(), questions));
             if (cfg.probabilities == .token_logprobs) for (questions.object.values()) |question| {
                 const kind = question.object.get("type").?.string;
                 if (std.mem.eql(u8, kind, "multi_choice") or std.mem.eql(u8, kind, "score")) return error.UnsupportedConstrainedProbabilities;
             };
+            if (media != true and self.generatorUsesRemoteAntfly(cfg.generator.?)) return caps;
+            var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+            defer arena.deinit();
+            const resolved = try self.resolveGenerator(name, if (source_table.len > 0) source_table else self.source_table, media);
+            if (media == true) caps.images = caps.images and resolved.capabilities.images;
+            const generator = resolved.generator;
+            const mode = try resolved.capabilities.select(cfg.output, cfg.probabilities);
+            try @import("antfly_structured").validateProviderSchema(generator, mode, try generated.questionSchema(arena.allocator(), questions));
         }
+        return caps;
     }
     fn constrainedRuntime(self: *Runtime, cache: *remote_capabilities.Cache) constrained_runtime.Runtime {
         return .{ .http = self.http, .cache = cache, .options = .{
@@ -284,7 +318,7 @@ pub const Runtime = struct {
     pub fn evaluateGeneratedPartial(self: *Runtime, a: std.mem.Allocator, name: []const u8, requests: []const decisions.Request) !GeneratedBatch {
         if (requests.len == 0) return error.InvalidDecisionSpecification;
         try self.provider().validateRequests(a, requests);
-        try self.provider().withSourceTable(requests[0].source_table).validate(name, requests[0].questions);
+        _ = try validate(self, name, requests[0].questions, requests[0].source_table, batchHasImages(requests));
         const cfg = try self.registry.getDeciderConfig(name);
         if (cfg.decision_method != .generated) return error.InvalidDeciderConfig;
         var lease = admission.tryAcquireLease() orelse return error.DecisionRateLimited;
@@ -324,11 +358,19 @@ pub const Runtime = struct {
         }
     };
 
+    fn batchHasImages(requests: []const decisions.Request) bool {
+        for (requests) |request| if (request.input.imageCount() > 0) return true;
+        return false;
+    }
+
     fn generateBatchPartial(self: *Runtime, a: std.mem.Allocator, cfg: decisions.DeciderConfig, requests: []const decisions.Request, remaining_input_tokens: u64) !GeneratedBatch {
         const source_table = if (requests[0].source_table.len > 0) requests[0].source_table else self.source_table;
-        const resolved = try self.resolveGenerator(requests[0].decider, source_table);
+        const media = batchHasImages(requests);
+        const resolved = try self.resolveGenerator(requests[0].decider, source_table, media);
         var engine = self.constrainedRuntime(&resolved.cache);
+        if (resolved.http) |*client| engine.http = client;
         engine.capability_snapshot = resolved.capabilities;
+        engine.required_media = media;
         engine.require_execution_lease = resolved.generator.capability_token != null;
         engine.options.source_table = source_table;
         engine.options.execution.routing.source_table = source_table;
@@ -337,6 +379,7 @@ pub const Runtime = struct {
         const caps = resolved.capabilities;
         engine.limits = caps.limits;
         const mode = try caps.select(cfg.output, cfg.probabilities);
+        try @import("antfly_structured").validateProviderSchema(generator, mode, try generated.questionSchema(a, requests[0].questions));
         generator.logprobs = cfg.probabilities == .token_logprobs;
         const inputs = try a.alloc(decisions.Json, requests.len);
         defer a.free(inputs);
@@ -388,6 +431,31 @@ pub const Runtime = struct {
             self.responses[id] = try generated.responseValue(a, self.cfg, self.requests[id].questions, value, proof, id, 0, 0);
         }
     };
+    fn routeTypedDecision(self: *Runtime, a: std.mem.Allocator, cfg: *decisions.DeciderConfig) !?httpx.Client {
+        const reference = (try inference_config.InferenceModelReference.parse(cfg.model)) orelse return null;
+        try cfg.validate();
+        const connections = self.inference_connections orelse return error.ConnectionNotFound;
+        const connection = try inference_config.resolveInferenceConnection(connections, reference.connection, "models.decide");
+        if (!std.mem.eql(u8, connection.provider, @tagName(cfg.provider))) return error.ModelTaskMismatch;
+        cfg.model = reference.model;
+        cfg.account_id = connection.account_id;
+        cfg.gateway_id = connection.gateway_id;
+        cfg.api_key = connection.api_key;
+        cfg.url = connection.url orelse switch (cfg.provider) {
+            .antfly => return error.ConnectionURLMissing,
+            .cloudflare => try @import("antfly_decisions").cloudflare.endpoint(a, cfg.account_id orelse return error.InvalidDeciderConfig, cfg.model),
+            .openai, .jev => cfg.baseUrl(),
+        };
+        try cfg.validate();
+        return try connection_runtime.client(a, a, self.io, .{ .reference = reference, .config = connection }, cfg.url, "decide", .{
+            .principal = self.attribution_principal,
+            .metadata_json = self.attribution_metadata_json,
+            .workload = if (self.enable_index_attribution) .{ .operation = .index_decide, .physical_table = self.source_table } else null,
+            .secret_store = self.secret_store,
+            .max_response_bytes = max_response_bytes,
+        });
+    }
+
     const Job = struct {
         runtime: *Runtime,
         request: decisions.Request,
@@ -415,7 +483,7 @@ pub const Runtime = struct {
         fn invoke(self: *Job) !decisions.Json {
             try checkpoint(self.runtime);
             const a = self.arena.allocator();
-            const cfg = self.cfg;
+            var cfg = self.cfg;
             if (cfg.decision_method == .generated) {
                 const result = try self.runtime.generateBatchPartial(a, cfg, &.{self.request}, cfg.max_input_tokens -| self.runtime.input_tokens);
                 self.usage = .{ .input_tokens = result.input_tokens, .output_tokens = result.output_tokens };
@@ -426,6 +494,9 @@ pub const Runtime = struct {
                 self.usage = .{ .input_tokens = result.input_tokens };
                 return result.values[0] orelse return result.failures[0] orelse error.InvalidDecisionOutput;
             }
+            var scoped_http = try self.runtime.routeTypedDecision(a, &cfg);
+            defer if (scoped_http) |*client| client.deinit();
+            const http = if (scoped_http) |*client| client else self.runtime.http;
             const payload = try requestPayload(a, self.runtime.io, cfg, self.request);
             const body = payload.body;
             const base = if (cfg.provider == .antfly and cfg.url.len == 0) if (self.runtime.antfly_url) |endpoint| try @import("../common/inference_gateway.zig").apiBaseAlloc(a, endpoint) else cfg.baseUrl() else cfg.baseUrl();
@@ -435,13 +506,16 @@ pub const Runtime = struct {
                 .openai => "/decisions",
                 .cloudflare => unreachable,
             } });
-            var key_source = try secrets.SecretValue.initConfigOrEnv(a, cfg.api_key orelse (if (cfg.provider == .antfly and cfg.url.len == 0) self.runtime.antfly_api_key else null), switch (cfg.provider) {
-                .antfly => "ANTFLY_INFERENCE_API_KEY",
-                .jev => "TYPESAFE_API_KEY",
-                .openai => "OPENAI_API_KEY",
-                .cloudflare => "CLOUDFLARE_API_TOKEN",
-            });
-            defer key_source.deinit(a);
+            var key_source: ?secrets.SecretValue = if (scoped_http != null)
+                try secrets.SecretValue.initConfig(a, cfg.api_key)
+            else
+                try secrets.SecretValue.initConfigOrEnv(a, cfg.api_key orelse (if (cfg.provider == .antfly and cfg.url.len == 0) self.runtime.antfly_api_key else null), switch (cfg.provider) {
+                    .antfly => "ANTFLY_INFERENCE_API_KEY",
+                    .jev => "TYPESAFE_API_KEY",
+                    .openai => "OPENAI_API_KEY",
+                    .cloudflare => "CLOUDFLARE_API_TOKEN",
+                });
+            defer if (key_source) |*source| source.deinit(a);
             var quota = try self.runtime.limits.acquire(.{ .operation = .decision, .endpoint = .{
                 .provider = std.meta.stringToEnum(quotas.Provider, @tagName(cfg.provider)).?,
                 .endpoint = if (cfg.provider == .cloudflare) url else base,
@@ -475,7 +549,7 @@ pub const Runtime = struct {
                 self.observeUsage(&reservation, parsed);
                 return parsed;
             };
-            const key = key_source.resolveOwned(a, self.runtime.secret_store) catch |err| return operationalError(err);
+            const key = if (key_source) |source| source.resolveOwned(a, self.runtime.secret_store) catch |err| return operationalError(err) else null;
             if (cfg.provider != .antfly and key == null) return error.MissingDecisionApiKey;
             const headers = try a.alloc([2][]const u8, payload.headers.len + 4);
             var count: usize = 0;
@@ -499,7 +573,7 @@ pub const Runtime = struct {
                 count += 1;
             }
             const ctx = self.runtime.context;
-            var response = self.runtime.http.post(url, .{
+            var response = http.post(url, .{
                 .body = body,
                 .max_response_size = max_response_bytes,
                 .max_retries = 0,
@@ -594,7 +668,6 @@ pub const Runtime = struct {
         var estimated = budget.estimated_input_tokens;
         for (requests) |request| {
             const cfg = try self.registry.getDeciderConfig(request.decider);
-            if (cfg.decision_method == .generated) _ = try self.resolveGenerator(request.decider, if (request.source_table.len > 0) request.source_table else self.source_table);
             if (budget.reserved_rows + requests.len > cfg.max_rows or budget.input_tokens >= cfg.max_input_tokens) return error.DecisionLimitExceeded;
             try request.input.checkLimit(a, cfg.resolvedCapabilities().max_input_bytes);
             // Reserve text bytes plus the configured visual token bound before
@@ -819,12 +892,12 @@ pub const Runtime = struct {
             const first = self.requests[self.group[indices[0]]];
             // Discovery and dynamic schema checks run under the cascade's
             // bounded context and its explicit failure policy.
-            try validate(self.runtime, stage_name, first.questions, first.source_table);
             const stage_requests = try a.alloc(decisions.Request, indices.len);
             for (indices, stage_requests) |index, *request| {
                 request.* = self.requests[self.group[index]];
                 request.decider = stage_name;
             }
+            _ = try validate(self.runtime, stage_name, first.questions, first.source_table, batchHasImages(stage_requests));
             const partial = try self.runtime.evaluateCore(a, stage_requests, true);
             const usage = if (partial.item_usage) |measured| blk: {
                 const items = try a.alloc(decisions.Json, measured.len);
@@ -1224,6 +1297,62 @@ test "decision functions OpenAI HTTP routing alignment provenance budgets and er
     var cancelled = std.atomic.Value(bool).init(true);
     runtime.context = .{ .io = io, .deadline_ns = null, .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&cancelled) };
     try std.testing.expectError(error.Cancelled, runtime.provider().evaluateBatch(alloc, &.{.{ .input = .{ .text = "refund" }, .decider = "openai", .questions = questions }}));
+}
+
+test "decision functions resolve managed generated model attribution" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"judge":{"kind":"inference","capabilities":["models.decide"],"inference":{"provider":"openai","api_key":"fixture-key","url":"https://gateway.internal/v1","allow_private_ips":false,"headers":{"X-Team":"review"},"attribution":{"header":"X-Billing","principals":{"reviewer":"staff"},"workloads":{"index_decide/records":"background"}}}}}}
+    );
+    defer config.deinit();
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    try registry.registerDeciderConfig("judge", .{ .decision_method = .generated, .generator = .{ .provider = .openai, .model = "connections/judge/models/gpt-4.1", .url = "" }, .probabilities = .verdict_only });
+    var runtime = Runtime{ .registry = &registry, .http = &http, .io = std.testing.io, .inference_connections = &config.connections };
+    defer runtime.deinit();
+    try std.testing.expectError(error.InferenceAttributionDenied, runtime.resolveGenerator("judge", "", false));
+    runtime.attribution_principal = "reviewer";
+    {
+        const resolved = try runtime.resolveGenerator("judge", "", false);
+        try std.testing.expectEqualStrings("gpt-4.1", resolved.generator.model);
+        try std.testing.expectEqualStrings("https://gateway.internal/v1", resolved.generator.url);
+        try std.testing.expect(resolved.http.?.config.address_filter != null);
+        try std.testing.expectEqualStrings("review", resolved.http.?.config.default_headers.?[0][1]);
+        try std.testing.expectEqualStrings("staff", resolved.http.?.config.default_headers.?[1][1]);
+    }
+    runtime.attribution_principal = null;
+    runtime.enable_index_attribution = true;
+    runtime.source_table = "records";
+    const background = try runtime.resolveGenerator("judge", "query-table", false);
+    try std.testing.expectEqualStrings("background", background.http.?.config.default_headers.?[1][1]);
+}
+
+test "decision functions route native models through the managed decision connection" {
+    const a = std.testing.allocator;
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"workers":{"kind":"inference","capabilities":["models.decide"],"inference":{"provider":"cloudflare","api_key":"fixture-key","account_id":"worker-account","gateway_id":"worker-gateway","headers":{"X-Team":"review"}}}}}
+    );
+    defer config.deinit();
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    var runtime = Runtime{ .registry = &registry, .http = &http, .io = std.testing.io, .inference_connections = &config.connections };
+    defer runtime.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var cfg: decisions.DeciderConfig = .{ .provider = .cloudflare, .model = "connections/workers/models/@cf/cloudflare/clef" };
+    var overridden = cfg;
+    overridden.url = "https://caller.internal";
+    try std.testing.expectError(error.InvalidDeciderConfig, runtime.routeTypedDecision(arena.allocator(), &overridden));
+    var scoped = (try runtime.routeTypedDecision(arena.allocator(), &cfg)).?;
+    defer scoped.deinit();
+    try std.testing.expectEqualStrings("@cf/cloudflare/clef", cfg.model);
+    try std.testing.expectEqualStrings("https://api.cloudflare.com/client/v4/accounts/worker-account/ai/run/@cf/cloudflare/clef", cfg.url);
+    try std.testing.expectEqualStrings("worker-gateway", cfg.gateway_id.?);
+    try std.testing.expectEqualStrings("review", scoped.config.default_headers.?[0][1]);
 }
 
 test "generating backend generated decisions batch through native constrained output" {
@@ -1970,6 +2099,9 @@ test "decision functions generated statement renews revoked leases without chang
             try authority(req);
             // The concrete execution is /generate, not /generate/batch.
             try std.testing.expectEqualStrings("model=vision&task=generate&operation=generate", req.query);
+            if (req.header(remote_capabilities.discovery_shape_header)) |shape| {
+                try std.testing.expectEqualStrings("2:1:1:256", shape);
+            }
             if (revoked and scenario == .cancelled_discovery) cancellation.store(true, .release);
         }
         fn request(req: httpx.testing_mod.RequestInfo) !void {
@@ -2062,6 +2194,19 @@ test "decision functions generated statement renews revoked leases without chang
                 try std.testing.expectEqual(@as(usize, 2), server.routeHitCount(0));
                 try std.testing.expectEqual(@as(usize, 2), server.routeHitCount(1));
                 routes[0].respond.status = 200;
+                // A failed cold flight imposes a cooldown even after the
+                // endpoint recovers. Advance just that entry's clock.
+                try std.testing.expectError(error.RemoteCapabilityDiscoveryTransient, runtime.provider().evaluateBatch(alloc, &requests));
+                try std.testing.expectEqual(@as(usize, 2), server.routeHitCount(0));
+                const cache = &runtime.resolved_generators.items[0].cache;
+                {
+                    cache.mutex.lockUncancelable(io);
+                    defer cache.mutex.unlock(io);
+                    var entries = cache.entries.valueIterator();
+                    while (entries.next()) |entry| {
+                        if (entry.cold_failure != null) entry.refresh_not_before_ns = 0;
+                    }
+                }
                 _ = try runtime.provider().evaluateBatch(alloc, &requests);
                 try std.testing.expectEqual(@as(usize, 3), server.routeHitCount(0));
                 try std.testing.expectEqual(@as(usize, 3), server.routeHitCount(1));
@@ -2104,6 +2249,7 @@ test "decision functions scoped generated image validation and execution share a
         fn catalog(req: httpx.testing_mod.RequestInfo) !void {
             const table = req.header("X-Antfly-Source-Table") orelse return error.MissingScope;
             try std.testing.expectEqualStrings("model=vision&task=generate&operation=generate", req.query);
+            try std.testing.expectEqualStrings("2:1:3:256", req.header(remote_capabilities.discovery_shape_header) orelse return error.MissingDiscoveryShape);
             routes[0].respond.body = if (std.mem.eql(u8, table, "photos")) vision_catalog else text_catalog;
         }
         fn generate(req: httpx.testing_mod.RequestInfo) !void {
@@ -2150,6 +2296,10 @@ test "decision functions scoped generated image validation and execution share a
         \\[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}]}]
     , .{}));
     const request = decisions.Request{ .decider = "judge", .questions = questions, .input = input };
+    var text_request = request;
+    text_request.input = .{ .text = "Compare this text row" };
+    try runtime.provider().withSourceTable("photos").validateRequests(alloc, &.{ text_request, request });
+    try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
     const first = try runtime.provider().withSourceTable("photos").evaluateBatch(alloc, &.{request});
     try std.testing.expectEqualStrings("same", first[0].object.get("answers").?.array.items[0].object.get("choice").?.string);
     try std.testing.expectEqual(@as(usize, 1), server.routeHitCount(0));
@@ -2258,7 +2408,11 @@ test "decision functions late stale responses preserve a renewed execution lease
         // while the first invocation's stale response is still in flight.
         try servers.concurrent(io, Fixture.serve, .{ &server, &server_failure });
         const cache = &runtime.resolved_generators.items[0].cache;
-        const headers: []const [2][]const u8 = &.{ .{ "Authorization", "Bearer fixture" }, .{ "X-Antfly-Source-Table", "docs" } };
+        const headers: []const [2][]const u8 = &.{
+            .{ "Authorization", "Bearer fixture" },
+            .{ "X-Antfly-Source-Table", "docs" },
+            .{ remote_capabilities.discovery_shape_header, "2:1:1:256" },
+        };
         try cache.invalidateLease(server.baseUrl(), "vision", .generate, headers, try remote_capabilities.LeaseIdentity.init("old-token", Fixture.revision));
         const replacement_token = if (rotate_revision_only) "old-token" else "new-token";
         const replacement_revision = if (rotate_revision_only) "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" else Fixture.revision;
@@ -2343,6 +2497,31 @@ test "decision functions Cloudflare native run transport supports gateway routin
         try std.testing.expectEqual(@as(u64, 7), runtime.input_tokens);
         try std.testing.expectEqual(@as(u64, 1), runtime.rows);
     }
+}
+
+test "decision functions embedding decisions enforce managed embedder attribution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var config = try inference_config.Config.parseFromSlice(a,
+        \\{"connections":{"private":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"openai","url":"https://gateway.internal/v1","api_key":"fixture-key","attribution":{"header":"X-Billing","principals":{"reader":"approved"}}}}}}
+    );
+    defer config.deinit();
+    var registry = registry_mod.Registry.init(a);
+    defer registry.deinit();
+    try registry.registerEmbedderConfig("dense", .{ .provider = .openai, .model = "connections/private/models/text-embedding-3-small", .dimensions = 2 });
+    try registry.registerDeciderConfig("routing", .{ .decision_method = .embedding_similarity, .embedder = "dense", .embedding_options = .{ .dimensions = 2 } });
+    var http = httpx.Client.init(a, std.testing.io);
+    defer http.deinit();
+    var runtime = Runtime{ .registry = &registry, .http = &http, .io = std.testing.io, .inference_connections = &config.connections };
+    defer runtime.deinit();
+    const questions = try std.json.parseFromSliceLeaky(decisions.Json, a,
+        \\{"route":{"type":"choice","instructions":"Choose a category","criteria":{"account":"Account","billing":"Billing"}}}
+    , .{});
+    const req = decisions.Request{ .decider = "routing", .input = .{ .text = "account" }, .questions = questions };
+    const result = try runtime.evaluatePartial(a, &.{req});
+    try std.testing.expect(result.values[0] == null);
+    try std.testing.expectEqual(error.InferenceAttributionDenied, result.failures[0].?);
 }
 
 test "decision provider embedding similarity batches and deduplicates named embedder prototypes" {

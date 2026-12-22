@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const filter_predicate = @import("../query/predicate.zig");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const platform_sync = @import("antfly_platform").sync;
@@ -52,6 +53,7 @@ const regex_mod = @import("../../../search/regex.zig");
 const levenshtein_mod = @import("../../../search/levenshtein.zig");
 const geo_mod = @import("../../../search/geo.zig");
 const wildcard_mod = @import("../../../search/wildcard.zig");
+const wal_trace = @import("../../write_amplification_trace.zig");
 
 const namespace_prefix = "\x00\x00__algebraic__:";
 
@@ -2854,6 +2856,8 @@ pub const Index = struct {
     /// selected by the active-root pointer.
     storage_namespace: []u8,
     parsed: std.json.Parsed(Config),
+    /// Immutable lookup compiled with the config; keys borrow parsed storage.
+    materialization_by_name: std.StringHashMapUnmanaged(usize) = .empty,
     /// Runtime proof that the active physical generation was completely built
     /// for `parsed`. Restored only from that generation's completion marker
     /// with a matching config hash and reset by every config reload.
@@ -2994,11 +2998,14 @@ pub const Index = struct {
         errdefer alloc.free(owned_name);
         const owned_storage_namespace = try alloc.dupe(u8, storage_namespace);
         errdefer alloc.free(owned_storage_namespace);
+        var materialization_by_name = try materializationNamesAlloc(alloc, parsed.value);
+        errdefer materialization_by_name.deinit(alloc);
         var self: Index = .{
             .alloc = alloc,
             .name = owned_name,
             .storage_namespace = owned_storage_namespace,
             .parsed = parsed,
+            .materialization_by_name = materialization_by_name,
         };
         errdefer self.freeHllRegistry();
         // Seed the runtime registry from the static config; adaptive promotions
@@ -3310,10 +3317,14 @@ pub const Index = struct {
         var parsed = try std.json.parseFromSlice(Config, self.alloc, config_json, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try validateConfig(parsed.value);
+        var materialization_by_name = try materializationNamesAlloc(self.alloc, parsed.value);
+        errdefer materialization_by_name.deinit(self.alloc);
         // Cached adaptive specs are derived from the old config; drop them so
         // they are recomputed lazily against the new one.
         self.invalidateAdaptiveReadySpecCache();
         const old = self.parsed;
+        self.materialization_by_name.deinit(self.alloc);
+        self.materialization_by_name = materialization_by_name;
         self.parsed = parsed;
         self.projection_config_ready = false;
         old.deinit();
@@ -3364,6 +3375,7 @@ pub const Index = struct {
         self.clearBulkDirtyPathPromotionDictionaries();
         self.clearPendingHllObservations();
         self.freeHllRegistry();
+        self.materialization_by_name.deinit(self.alloc);
         self.parsed.deinit();
         self.* = undefined;
     }
@@ -3429,12 +3441,14 @@ pub const Index = struct {
         if (self.bulk_dirty_path_promotion_dictionaries.count() > 0) {
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var txn = try store.beginWriteTxn();
+            var txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
             errdefer txn.abort();
-            var accounting = try storage_accounting.txn(&txn);
+            var accounting = try storage_accounting.txn(txn.asTxn());
             defer accounting.deinit();
             try self.flushBulkSessionPathPromotionDictionariesTxn(&accounting);
             try accounting.finish();
+            const wal_trace_scope = wal_trace.scope(.algebraic_bulk_finish);
+            defer wal_trace_scope.end();
             try txn.commit();
         }
         self.clearBulkDirtyPathPromotionDictionaries();
@@ -3464,6 +3478,65 @@ pub const Index = struct {
         self.scheduleHllMaintenanceIfDirty(store);
     }
 
+    /// Single-commit write path (algebraic workstream): applies `batch`
+    /// against `view` -- a `commit_participant.View` onto the SAME host
+    /// native transaction as the write's own primary rows -- instead of
+    /// opening and committing a transaction of its own. Called only from
+    /// `mutation_materialization.zig`'s `InlineAlgebraicPublication.stage`,
+    /// which itself runs only while the host transaction (and the DB-level
+    /// apply fence) is already held by the caller building that same
+    /// transaction, so there is no separate single-writer admission to win
+    /// here. `self.lockWrites()` is still taken: it also protects the
+    /// purely in-memory bookkeeping (`doc_fact_delete_count`,
+    /// `adaptive_ready_spec_cache`, ...) this call touches from a
+    /// concurrent background HLL maintenance pass's pre-transaction dirty
+    /// check (see `applyBatchWithOptions`'s comment above).
+    ///
+    /// Deliberately does not replicate `applyBatchWritesLocked`'s
+    /// append-only-bulk-path and `.bulk_ingest`-mode write-batch branches:
+    /// those open their own transaction/batch, which is exactly what this
+    /// fast path avoids. Routing such a batch through the plain
+    /// `applyBatchMutationsWithTxn` path below instead of those dedicated
+    /// fast paths is slower, never incorrect -- and the caller only takes
+    /// this path for a synchronous small foreground write, never a bulk
+    /// import. The caller commits; this never calls `commit()`.
+    pub fn applyBatchWithOptionsView(
+        self: *Index,
+        view: @import("../../commit_participant.zig").View,
+        batch: derived_types.DerivedBatch,
+        options: ApplyOptions,
+    ) !void {
+        if (builtin.is_test) if (self.test_hll_hooks) |hooks| hooks.foreground_lock(hooks.context);
+        self.lockWrites();
+        defer self.unlockWrites();
+
+        var storage_accounting = self.storageAccountingScope();
+        defer storage_accounting.deinit();
+        var accounting = try storage_accounting.txn(view);
+        defer accounting.deinit();
+        try self.applyBatchMutationsWithTxn(&accounting, batch, options);
+        // Fold any HLL maintenance this same write just dirtied into the
+        // SAME host transaction, instead of leaving `install()` to schedule
+        // a background ride-along job for it. A ride-along job opens its
+        // own transaction and durability ticket on another thread; when no
+        // other foreground write arrives before `ride_along_idle_ns` (50ms)
+        // elapses, `Store.Ticket.waitSequence`'s self-drive fallback forces
+        // that ticket's own commit on the calling thread -- an extra
+        // durable commit per dirtying write (lite-single-commit-write-
+        // path.md §3.3b's "algebraic overwrite" measurement). Running the
+        // (bounded, incremental, already fully txn-scoped) maintenance pass
+        // here instead means the common case needs zero extra commits: the
+        // dirty marker this write itself set is cleared before this same
+        // transaction ever commits. `install()`'s `scheduleHllMaintenanceIfDirty`
+        // remains as a safety net for whatever this pass's row budget left
+        // `pending` (`runHllMaintenanceTxn`'s `tick.pending`) and for the
+        // non-inline worker path, which does not call this function.
+        if (try self.hllAnyDirtyTxn(&accounting)) {
+            _ = try self.runHllMaintenanceTxn(&accounting, self.config().max_hll_maintenance_rows_per_tick);
+        }
+        try accounting.finish();
+    }
+
     fn applyBatchWritesLocked(
         self: *Index,
         store: *docstore_mod.DocStore,
@@ -3487,6 +3560,8 @@ pub const Index = struct {
             defer accounting.deinit();
             try self.applyBatchMutationsWithTxn(&accounting, batch, options);
             try accounting.finish();
+            const wal_trace_scope = wal_trace.scope(.algebraic_apply);
+            defer wal_trace_scope.end();
             try write_batch.commit();
             return;
         }
@@ -3499,6 +3574,8 @@ pub const Index = struct {
         defer accounting.deinit();
         try self.applyBatchMutationsWithTxn(&accounting, batch, options);
         try accounting.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_apply);
+        defer wal_trace_scope.end();
         try txn.commit();
     }
 
@@ -3736,6 +3813,8 @@ pub const Index = struct {
         try self.recordAppliedGenerationTxn(txn, batch.sequence);
 
         try accounting.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_apply);
+        defer wal_trace_scope.end();
         try write_batch.commit();
     }
 
@@ -3821,9 +3900,9 @@ pub const Index = struct {
         defer self.alloc.free(expr_id);
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         const axis_id = try self.ensureSymbol(&txn, axes_canonical);
         self.alloc.free(axis_id);
@@ -3843,12 +3922,16 @@ pub const Index = struct {
                 else => return err,
             };
             try txn.finish();
+            const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+            defer wal_trace_scope.end();
             try raw_txn.commit();
             return;
         };
         defer self.alloc.free(encoded);
         try txn.put(key, encoded);
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
     }
 
@@ -4003,9 +4086,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
 
         var keys = std.ArrayListUnmanaged([]u8).empty;
@@ -4061,6 +4144,8 @@ pub const Index = struct {
         }
 
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         return written;
     }
@@ -6837,7 +6922,20 @@ pub const Index = struct {
         filter_json: []const u8,
         bindings: []const FilterBinding,
     ) !?FilterDocIdSet {
+        return self.docIdSetForFilterJsonWithBindingsCachedAlloc(store, filter_json, bindings, null);
+    }
+
+    /// Reads `cached` (the request's parse of this filter) when it belongs
+    /// to `filter_json` instead of parsing the string again.
+    pub fn docIdSetForFilterJsonWithBindingsCachedAlloc(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        filter_json: []const u8,
+        bindings: []const FilterBinding,
+        cached: ?*const filter_predicate.Parsed,
+    ) !?FilterDocIdSet {
         if (filter_json.len == 0) return null;
+        if (cached) |parsed| if (parsed.matches(filter_json)) return try self.docIdSetForFilterValueWithBindingsAlloc(store, parsed.value, bindings);
         var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
         defer parsed.deinit();
         return try self.docIdSetForFilterValueWithBindingsAlloc(store, parsed.value, bindings);
@@ -6853,9 +6951,25 @@ pub const Index = struct {
         filter_json: []const u8,
         generation: ?u64,
     ) !?doc_set.ResolvedDocFilter {
+        return self.resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(store, filter_json, generation, null);
+    }
+
+    pub fn resolvedDocFilterForFilterJsonAtGenerationCachedAlloc(
+        self: *Index,
+        store: *docstore_mod.DocStore,
+        filter_json: []const u8,
+        generation: ?u64,
+        cached: ?*const filter_predicate.Parsed,
+    ) !?doc_set.ResolvedDocFilter {
         if (filter_json.len == 0) return null;
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
-        defer parsed.deinit();
+        var parsed_storage: ?std.json.Parsed(std.json.Value) = null;
+        defer if (parsed_storage) |*value| value.deinit();
+        const parsed: struct { value: std.json.Value } = if (cached != null and cached.?.matches(filter_json))
+            .{ .value = cached.?.value }
+        else blk: {
+            parsed_storage = std.json.parseFromSlice(std.json.Value, self.alloc, filter_json, .{}) catch return null;
+            break :blk .{ .value = parsed_storage.?.value };
+        };
 
         if (try self.resolvedDocFilterForFilterValueAlloc(store, parsed.value, generation, &.{})) |resolved| {
             var owned_resolved = resolved;
@@ -10398,9 +10512,9 @@ pub const Index = struct {
             const decision = if (should_start_backfill) "schemaless_path_backfill_started" else base_decision;
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var raw_txn = try store.beginWriteTxn();
+            var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
             errdefer raw_txn.abort();
-            var txn = try storage_accounting.txn(&raw_txn);
+            var txn = try storage_accounting.txn(raw_txn.asTxn());
             defer txn.deinit();
             try self.persistPathProfileHistoryTxn(&txn, recommendation);
             const prior_state_payload = txn.get(state_key) catch |err| switch (err) {
@@ -10457,6 +10571,8 @@ pub const Index = struct {
                 try txn.put(progress_key, progress_payload);
             }
             try txn.finish();
+            const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+            defer wal_trace_scope.end();
             try raw_txn.commit();
         }
         return changed;
@@ -12409,22 +12525,26 @@ pub const Index = struct {
         return try self.scanDerivedJoinFoldEntriesTxn(txn, join_cfg, request, law_id, null);
     }
 
-    fn expressionRawValueForMaterializationTxn(
+    const PreparedMaterializedExpressionRead = struct {
+        law_id: law_mod.Id,
+        expression_id: []u8,
+    };
+
+    fn prepareMaterializedExpressionRead(self: *Index, mat: MaterializationConfig) !?PreparedMaterializedExpressionRead {
+        const op = algebra.Op.parse(mat.op) orelse return null;
+        const law_id = self.materializationLawId(mat, op);
+        return .{ .law_id = law_id, .expression_id = try self.materializedExpressionIdForLawAlloc(materializationExpression(mat, law_id), law_id) };
+    }
+
+    fn expressionRawValueForPreparedMaterializationTxn(
         self: *Index,
         txn: anytype,
-        materialization: []const u8,
+        prepared: PreparedMaterializedExpressionRead,
         axes_canonical: []const u8,
         bucket: ?[]const u8,
     ) !?[]u8 {
-        const mat_idx = self.materializationIndex(materialization) orelse return null;
-        const mat = self.config().materializations[mat_idx];
-        const op = algebra.Op.parse(mat.op) orelse return null;
-        const law_id = self.materializationLawId(mat, op);
-        const expr = materializationExpression(mat, law_id);
-        const expr_id = try self.materializedExpressionIdForLawAlloc(expr, law_id);
-        defer self.alloc.free(expr_id);
         const key = try tensor_mod.expressionKeyAlloc(self.alloc, self.storage_namespace, .{
-            .expr_id = expr_id,
+            .expr_id = prepared.expression_id,
             .axes_canonical = axes_canonical,
             .bucket = bucket,
         });
@@ -12433,10 +12553,23 @@ pub const Index = struct {
             error.NotFound => return null,
             else => return err,
         };
-        var row = try tensor_mod.rowFromBytesOrLayoutAlloc(self.alloc, raw_row, &.{law_id});
+        var row = try tensor_mod.rowFromBytesOrLayoutAlloc(self.alloc, raw_row, &.{prepared.law_id});
         defer row.deinit(self.alloc);
         if (row.slots.len == 0) return null;
         return if (row.slots[0].value) |value| try self.alloc.dupe(u8, value) else null;
+    }
+
+    fn expressionRawValueForMaterializationTxn(
+        self: *Index,
+        txn: anytype,
+        materialization: []const u8,
+        axes_canonical: []const u8,
+        bucket: ?[]const u8,
+    ) !?[]u8 {
+        const mat_idx = self.materializationIndex(materialization) orelse return null;
+        const prepared = (try self.prepareMaterializedExpressionRead(self.config().materializations[mat_idx])) orelse return null;
+        defer self.alloc.free(prepared.expression_id);
+        return self.expressionRawValueForPreparedMaterializationTxn(txn, prepared, axes_canonical, bucket);
     }
 
     pub fn scanMaterializedExpressionRowsBounded(self: *Index, store: *docstore_mod.DocStore, materializations: []const []const u8, budget: *TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
@@ -12450,21 +12583,48 @@ pub const Index = struct {
         return self.scanMaterializedExpressionRowsBudgetedTxn(txn, materializations, null);
     }
 
+    fn checkMaterializedExpressionScanAdmission(self: *const Index, budget: *TemporalScanBudget, scanned: usize, width: usize) !void {
+        try budget.control.check();
+        if (scanned >= (self.config().max_planner_scan_rows orelse std.math.maxInt(usize)) or width > budget.remaining_cells) return error.QueryCandidateBudgetExceeded;
+    }
+
     fn scanMaterializedExpressionRowsBudgetedTxn(self: *Index, txn: anytype, materializations: []const []const u8, budget: ?*TemporalScanBudget) !?[]MaterializedExpressionRowEntry {
+        if (materializations.len == 0) return null;
+        if (budget) |limit| try limit.control.check();
         const first_mat_idx = self.materializationIndex(materializations[0]) orelse return null;
         const first_mat = self.config().materializations[first_mat_idx];
-        const first_op = algebra.Op.parse(first_mat.op) orelse return null;
-        const first_law_id = self.materializationLawId(first_mat, first_op);
-        const first_expr = materializationExpression(first_mat, first_law_id);
-        const first_expr_id = try self.materializedExpressionIdForLawAlloc(first_expr, first_law_id);
-        defer self.alloc.free(first_expr_id);
+        // Validate every requested name/layout even for an empty prefix. This
+        // uses the immutable catalog lookup without allocating expression plans.
         for (materializations[1..]) |name| {
+            if (budget) |limit| try limit.control.check();
             const mat_idx = self.materializationIndex(name) orelse return null;
             if (!sameLayoutShape(first_mat, self.config().materializations[mat_idx])) return null;
         }
-        const prefix = try tensor_mod.expressionPrefixAlloc(self.alloc, self.storage_namespace, first_expr_id);
+        const first = (try self.prepareMaterializedExpressionRead(first_mat)) orelse return null;
+        defer self.alloc.free(first.expression_id);
+        const first_law_id = first.law_id;
+        const prefix = try tensor_mod.expressionPrefixAlloc(self.alloc, self.storage_namespace, first.expression_id);
         defer self.alloc.free(prefix);
-
+        var cursor = try txn.openCursor();
+        defer cursor.close();
+        var entry_opt = try cursor.seekAtOrAfter(prefix);
+        if (budget) |limit| try limit.control.check();
+        if (entry_opt == null or !std.mem.startsWith(u8, entry_opt.?.key, prefix)) return try self.alloc.alloc(MaterializedExpressionRowEntry, 0);
+        // No bulk preparation until a matching row can be admitted. The first
+        // row is charged in the loop, together with every other visited row.
+        if (budget) |limit| try self.checkMaterializedExpressionScanAdmission(limit, 0, materializations.len);
+        const columns = try self.alloc.alloc(PreparedMaterializedExpressionRead, materializations.len - 1);
+        var prepared_count: usize = 0;
+        defer {
+            for (columns[0..prepared_count]) |column| self.alloc.free(column.expression_id);
+            self.alloc.free(columns);
+        }
+        for (materializations[1..], columns) |name, *column| {
+            if (budget) |limit| try limit.control.check();
+            const mat_idx = self.materializationIndex(name) orelse return null;
+            column.* = (try self.prepareMaterializedExpressionRead(self.config().materializations[mat_idx])) orelse return null;
+            prepared_count += 1;
+        }
         var out = std.ArrayListUnmanaged(MaterializedExpressionRowEntry).empty;
         errdefer {
             for (out.items) |*entry| entry.deinit(self.alloc);
@@ -12472,15 +12632,11 @@ pub const Index = struct {
         }
         var symbols = SymbolCache{};
         defer symbols.deinit(self.alloc);
-        var cursor = try txn.openCursor();
-        defer cursor.close();
-        var entry_opt = try cursor.seekAtOrAfter(prefix);
         var scanned: usize = 0;
         while (entry_opt) |entry| : (entry_opt = try cursor.next()) {
             if (!std.mem.startsWith(u8, entry.key, prefix)) break;
             if (budget) |limit| {
-                try limit.control.check();
-                if (scanned >= (self.config().max_planner_scan_rows orelse std.math.maxInt(usize)) or materializations.len > limit.remaining_cells) return error.QueryCandidateBudgetExceeded;
+                try self.checkMaterializedExpressionScanAdmission(limit, scanned, materializations.len);
                 // Charge every visited row, even if decoding or predicates later
                 // discard it. Admission and execution share this one scan.
                 limit.remaining_cells -= materializations.len;
@@ -12544,8 +12700,9 @@ pub const Index = struct {
                 values[0] = if (row.slots[0].value) |value| try self.alloc.dupe(u8, value) else null;
             }
             var any_value = values[0] != null;
-            for (materializations[1..], 1..) |name, i| {
-                values[i] = try self.expressionRawValueForMaterializationTxn(txn, name, canonical_group, bucket_start);
+            for (columns, 1..) |column, i| {
+                if (budget) |limit| try limit.control.check();
+                values[i] = try self.expressionRawValueForPreparedMaterializationTxn(txn, column, canonical_group, bucket_start);
                 if (values[i] != null) any_value = true;
             }
             if (!any_value) {
@@ -13339,9 +13496,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         const state = try self.encodePersistedMaterializationStateAlloc(recommendation, lifecycle, existing_state.observation_count);
         defer self.alloc.free(state);
@@ -13359,6 +13516,8 @@ pub const Index = struct {
             try txn.put(update.key, encoded);
         }
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         self.invalidateAdaptiveReadySpecCache();
     }
@@ -13401,9 +13560,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         const existing = txn.get(key) catch |err| switch (err) {
             error.NotFound => null,
@@ -13426,6 +13585,8 @@ pub const Index = struct {
             try txn.put(state_key, state);
         }
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         self.invalidateAdaptiveReadySpecCache();
     }
@@ -13447,9 +13608,9 @@ pub const Index = struct {
         defer self.alloc.free(state_key);
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         try txn.put(key, encoded);
         if (txn.get(state_key)) |existing| {
@@ -13465,6 +13626,8 @@ pub const Index = struct {
             else => return err,
         }
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
     }
 
@@ -13631,9 +13794,9 @@ pub const Index = struct {
         defer self.alloc.free(key);
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         var prior_candidate: ?PersistedAdaptiveCandidate = null;
         const prior_payload = txn.get(key) catch |err| switch (err) {
@@ -13654,6 +13817,8 @@ pub const Index = struct {
         try txn.put(key, payload);
         try txn.put(history_key, history_payload);
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
     }
 
@@ -13675,12 +13840,14 @@ pub const Index = struct {
         defer self.alloc.free(payload);
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         try txn.put(key, payload);
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         self.invalidateAdaptiveReadySpecCache();
     }
@@ -13762,12 +13929,14 @@ pub const Index = struct {
             if (progress.lifecycle == .rebuild_required) continue;
             var storage_accounting = self.storageAccountingScope();
             defer storage_accounting.deinit();
-            var raw_txn = try store.beginWriteTxn();
+            var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
             errdefer raw_txn.abort();
-            var txn = try storage_accounting.txn(&raw_txn);
+            var txn = try storage_accounting.txn(raw_txn.asTxn());
             defer txn.deinit();
             try self.markAdaptiveMaterializationRebuildRequiredTxn(&txn, progress);
             try txn.finish();
+            const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+            defer wal_trace_scope.end();
             try raw_txn.commit();
             changed += 1;
         }
@@ -14156,9 +14325,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         for (payloads.items) |item| {
             var facts = fact_mod.decodeListAlloc(self.alloc, item.payload) catch |err| switch (err) {
@@ -14186,6 +14355,8 @@ pub const Index = struct {
             cursor_key,
         );
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         if (reached_end and next_cursor_key.len > 0) {
             self.alloc.free(next_cursor_key);
@@ -14311,9 +14482,9 @@ pub const Index = struct {
         const total_processed = progress.rows_processed + processed;
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         const owns_dictionary = try self.putPathPromotionDictionaryRegistryTxn(&txn, spec, if (reached_end) "ready" else "building");
         for (items.items) |item| {
@@ -14376,6 +14547,8 @@ pub const Index = struct {
             cursor_key,
         );
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         if (reached_end and next_cursor_key.len > 0) {
             self.alloc.free(next_cursor_key);
@@ -14492,9 +14665,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         for (payloads.items) |item| {
             var changed_fact = ProjectedFact.decode(self.alloc, item.payload) catch |err| switch (err) {
@@ -14522,6 +14695,8 @@ pub const Index = struct {
             cursor_key,
         );
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         if (reached_end and next_cursor_key.len > 0) {
             self.alloc.free(next_cursor_key);
@@ -14595,9 +14770,9 @@ pub const Index = struct {
 
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         for (keys.items) |key| txn.delete(key) catch |err| switch (err) {
             error.NotFound => {},
@@ -14613,6 +14788,8 @@ pub const Index = struct {
         };
         try self.deleteAdaptiveDictionaryIfOwnedTxn(&txn, recommendation, materialization_id);
         try txn.finish();
+        const wal_trace_scope = wal_trace.scope(.algebraic_adaptive);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
     }
 
@@ -15721,11 +15898,16 @@ pub const Index = struct {
         return try self.alloc.dupe(u8, raw);
     }
 
+    fn materializationNamesAlloc(a: Allocator, cfg: Config) !std.StringHashMapUnmanaged(usize) {
+        var names: std.StringHashMapUnmanaged(usize) = .empty;
+        errdefer names.deinit(a);
+        try names.ensureTotalCapacity(a, @intCast(cfg.materializations.len));
+        for (cfg.materializations, 0..) |mat, i| names.putAssumeCapacity(mat.name, i);
+        return names;
+    }
+
     fn materializationIndex(self: *const Index, materialization: []const u8) ?usize {
-        for (self.config().materializations, 0..) |mat, i| {
-            if (std.mem.eql(u8, mat.name, materialization)) return i;
-        }
-        return null;
+        return self.materialization_by_name.get(materialization);
     }
 
     fn joinConfigByName(self: *const Index, name: []const u8) ?JoinConfig {
@@ -18272,17 +18454,39 @@ pub const Index = struct {
         // write txn never overlaps a foreground applyBatch write (single-writer
         // store). The dirty re-check inside the lock collapses redundant jobs.
         self.lockWrites();
-        defer self.unlockWrites();
+        var locked = true;
+        defer if (locked) self.unlockWrites();
         if (builtin.is_test) if (self.test_hll_hooks) |hooks| hooks.maintenance_locked(hooks.context);
         if (!try self.anyHllCardinalityDirty(store)) return false;
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        // Background maintenance: never pay its own fsync. This commit rides
+        // along the next foreground group (or the idle-flush/close barrier);
+        // losing it in a crash is safe because it is redone from the durable
+        // dirty marker it has not yet cleared.
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         const tick = try self.runHllMaintenanceTxn(&txn, self.config().max_hll_maintenance_rows_per_tick);
         try txn.finish();
+        // Release the write lock before the durability wait (WS3: "release
+        // the apply lock before the wait," the same reasoning
+        // `InlineAlgebraicPublication.stage` already applies). Staging
+        // (runHllMaintenanceTxn/txn.finish above) is done; only the
+        // physical commit and its ticket.wait() remain, and neither
+        // touches this Index's in-memory state. Holding the lock through
+        // the wait is a real deadlock, not just a missed optimization: a
+        // foreground write to this same index needs this same lock to
+        // even stage its own commit, so if nothing else is ever going to
+        // drain this ride-along ticket's group (the idle-flush timer
+        // disabled or set long enough not to matter -- see the
+        // write-amplification harness's algebraic-overwrite modes), that
+        // foreground write can never arrive to drain it either.
+        self.unlockWrites();
+        locked = false;
+        const wal_trace_scope = wal_trace.scope(.algebraic_hll_maintenance);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
         return tick.work_units != 0;
     }
@@ -18396,12 +18600,16 @@ pub const Index = struct {
         if (self.hll_pending_observations.count() == 0) return;
 
         self.lockWrites();
-        defer self.unlockWrites();
+        var locked = true;
+        defer if (locked) self.unlockWrites();
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        // Telemetry counters: safe to lose on a crash (observation history
+        // only gates promotion), so this rides along rather than paying its
+        // own fsync.
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
         var it = self.hll_pending_observations.iterator();
         while (it.next()) |entry| {
@@ -18418,6 +18626,15 @@ pub const Index = struct {
             try txn.put(entry.key_ptr.*, next_text);
         }
         try txn.finish();
+        // See `runHllMaintenance`'s identical fix: release before the
+        // durability wait, not after. The post-commit cleanup below only
+        // touches `hll_pending_observations`/`hll_pending_observation_bytes`,
+        // guarded by `hll_observation_mutex` (held for this whole function
+        // via the outer `defer` above), not `lockWrites()`.
+        self.unlockWrites();
+        locked = false;
+        const wal_trace_scope = wal_trace.scope(.algebraic_hll_maintenance);
+        defer wal_trace_scope.end();
         try raw_txn.commit();
 
         // Only discard observations after their durable transaction commits.
@@ -18546,6 +18763,12 @@ pub const Index = struct {
                 defer txn.deinit();
                 try self.promoteAdaptiveHllTxn(&txn, name, p.group, p.value);
                 try txn.finish();
+                // Kept durable (not ride-along): the in-memory registry
+                // publish just below is unconditional on this call
+                // returning, so a lost promotion here must not be
+                // observable as already-promoted in memory.
+                const wal_trace_scope = wal_trace.scope(.algebraic_hll_maintenance);
+                defer wal_trace_scope.end();
                 try raw_txn.commit();
                 self.hll_registry.appendAssumeCapacity(owned.?);
                 owned = null;
@@ -18630,12 +18853,16 @@ pub const Index = struct {
         var work_units: u64 = 0;
 
         self.lockWrites();
-        defer self.unlockWrites();
+        var locked = true;
+        defer if (locked) self.unlockWrites();
         var storage_accounting = self.storageAccountingScope();
         defer storage_accounting.deinit();
-        var raw_txn = try store.beginWriteTxn();
+        // Backfill progress is catch-up progress: losing it in a crash only
+        // costs redoing some rows on the next tick, and HLL union is
+        // idempotent, so this rides along instead of paying its own fsync.
+        var raw_txn = try store.beginWriteBatchWithOptions(.{ .durability = .ride_along });
         errdefer raw_txn.abort();
-        var txn = try storage_accounting.txn(&raw_txn);
+        var txn = try storage_accounting.txn(raw_txn.asTxn());
         defer txn.deinit();
 
         var registry = self.lockHllRegistry();
@@ -18722,6 +18949,11 @@ pub const Index = struct {
         }
 
         try txn.finish();
+        // See `runHllMaintenance`'s identical fix: release before the
+        // durability wait, not after. `registry`'s own lock (released by
+        // its own `defer` above, at function exit) is unaffected.
+        self.unlockWrites();
+        locked = false;
         try raw_txn.commit();
         return work_units;
     }
@@ -18806,7 +19038,7 @@ pub const Index = struct {
     // the persisted marker remains set and the next batch — or an explicit
     // runHllMaintenance — picks it up; meanwhile the dirty-aware read gate keeps
     // queries correct by falling back to the exact scan.
-    fn scheduleHllMaintenanceIfDirty(self: *Index, store: *docstore_mod.DocStore) void {
+    pub fn scheduleHllMaintenanceIfDirty(self: *Index, store: *docstore_mod.DocStore) void {
         if (self.hll_maintenance_lane == null) return;
         if (self.hllRegistryCount() == 0) return;
         const dirty = self.anyHllCardinalityDirty(store) catch |err| {
@@ -30578,4 +30810,314 @@ test "algebraic adaptive backfill supports configured join tensors" {
     var expr_after_delete = (try idx.adaptiveMaterializedExpressionRawValueForRecommendationAlloc(&store, recommendation, axes, null)).?;
     defer expr_after_delete.deinit(idx.alloc);
     try std.testing.expectEqual(@as(f64, 32), try algebra.parseF64(expr_after_delete.raw.?));
+}
+
+test "time series prepared materialized scans release metadata on every allocation failure" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+            defer backend.close();
+            var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+            defer store.close();
+            var index = try Index.open(a, "series",
+                \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"measure_fields":[{"name":"v","path":"v","type":"number"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"5m"},{"name":"total","op":"sum","measure":"v","time":"ts","bucket":"5m"},{"name":"global","op":"count"}]}
+            );
+            defer index.close();
+            var budget = TemporalScanBudget{};
+            const rows = (try index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "total" }, &budget)) orelse return error.MissingTemporalResult;
+            defer {
+                for (rows) |*row| row.deinit(a);
+                a.free(rows);
+            }
+            try std.testing.expectEqual(@as(usize, 0), rows.len);
+            try std.testing.expectEqual(@as(usize, 1_000_000), budget.remaining_cells);
+            try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "total", "missing" }, &budget)) == null);
+            try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "global" }, &budget)) == null);
+            try std.testing.expect((try index.scanMaterializedExpressionRowsBounded(&store, &.{}, &budget)) == null);
+        }
+    };
+    var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Fixture.run, .{});
+}
+
+test "time series prepared populated scans clean failures and cancellation between columns" {
+    const a = std.testing.allocator;
+    var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+    defer backend.close();
+    var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    var index = try Index.open(a, "series",
+        \\{"version":1,"table":"readings","time_fields":[{"name":"ts","path":"ts","type":"timestamp"}],"measure_fields":[{"name":"v","path":"v","type":"number"}],"materializations":[{"name":"rows","op":"count","time":"ts","bucket":"5m"},{"name":"total","op":"sum","measure":"v","time":"ts","bucket":"5m"},{"name":"mean","op":"avg","measure":"v","time":"ts","bucket":"5m"}]}
+    );
+    defer index.close();
+    try index.applyBatch(&store, .{ .documents = &.{
+        .{ .key = "a", .action = .upsert, .cleaned_value = "{\"ts\":\"2026-11-06T12:01:00Z\",\"v\":10}" },
+        .{ .key = "b", .action = .upsert, .cleaned_value = "{\"ts\":\"2026-11-06T12:06:00Z\"}" },
+    } });
+    const Fixture = struct {
+        fn run(alloc: Allocator, idx: *Index, db: *docstore_mod.DocStore) !void {
+            const previous = idx.alloc;
+            idx.alloc = alloc;
+            defer idx.alloc = previous;
+            var budget = TemporalScanBudget{};
+            const rows = (try idx.scanMaterializedExpressionRowsBounded(db, &.{ "rows", "total", "mean" }, &budget)) orelse return error.MissingTemporalResult;
+            defer {
+                for (rows) |*row| row.deinit(alloc);
+                alloc.free(rows);
+            }
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            var missing: usize = 0;
+            for (rows) |row| {
+                try std.testing.expectEqualStrings("1", row.values[0].?);
+                if (row.values[1]) |sum| {
+                    try std.testing.expectEqualStrings("10", sum);
+                    try std.testing.expect(row.values[2] != null);
+                } else {
+                    missing += 1;
+                    try std.testing.expect(row.values[2] == null);
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 1), missing);
+            try std.testing.expectEqual(@as(usize, 999994), budget.remaining_cells);
+        }
+    };
+    var no_resize = std.testing.FailingAllocator.init(a, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Fixture.run, .{ &index, &store });
+    const Counter = struct {
+        remaining: usize,
+        fn cancelled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.remaining == 0) return true;
+            self.remaining -= 1;
+            return false;
+        }
+    };
+    var cancellations: usize = 0;
+    var in_row_cancellations: usize = 0;
+    var completions: usize = 0;
+    for (0..24) |stop| {
+        var counter = Counter{ .remaining = stop };
+        var budget = TemporalScanBudget{ .control = .{ .cancellation = .{ .ptr = &counter, .is_cancelled_fn = Counter.cancelled } } };
+        const rows = (index.scanMaterializedExpressionRowsBounded(&store, &.{ "rows", "total", "mean" }, &budget) catch |err| {
+            try std.testing.expectEqual(error.Canceled, err);
+            cancellations += 1;
+            if (budget.remaining_cells < 1_000_000) in_row_cancellations += 1;
+            continue;
+        }) orelse return error.MissingTemporalResult;
+        for (rows) |*row| row.deinit(a);
+        a.free(rows);
+        completions += 1;
+    }
+    try std.testing.expect(cancellations > 0 and in_row_cancellations > 0 and completions > 0);
+}
+
+test "time series materialization catalog reload is failure atomic" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var index = try Index.open(a, "series",
+                \\{"version":1,"table":"readings","materializations":[{"name":"old","op":"count"}]}
+            );
+            defer index.close();
+            index.reloadConfigJson(
+                \\{"version":1,"table":"readings","materializations":[{"name":"new","op":"count"}]}
+            ) catch |err| {
+                try std.testing.expectEqual(@as(?usize, 0), index.materializationIndex("old"));
+                try std.testing.expect(index.materializationIndex("new") == null);
+                return err;
+            };
+            try std.testing.expect(index.materializationIndex("old") == null);
+            try std.testing.expectEqual(@as(?usize, 0), index.materializationIndex("new"));
+            index.reloadConfigJson(
+                \\{"version":1,"table":"readings"}
+            ) catch |err| {
+                try std.testing.expectEqual(@as(?usize, 0), index.materializationIndex("new"));
+                return err;
+            };
+            try std.testing.expect(index.materializationIndex("new") == null);
+            try std.testing.expectEqual(@as(usize, 0), index.materialization_by_name.count());
+        }
+    };
+    var no_resize = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
+    try std.testing.checkAllAllocationFailures(no_resize.allocator(), Fixture.run, .{});
+}
+
+test "time series prepared scan benchmark covers narrow and wide catalogs" {
+    for ([_]usize{ 100, 1000, 4000 }) |width| {
+        const a = std.testing.allocator;
+        var config_json = std.Io.Writer.Allocating.init(a);
+        defer config_json.deinit();
+        try config_json.writer.writeAll("{\"version\":1,\"table\":\"readings\",\"group_fields\":[{\"name\":\"device\",\"path\":\"device\",\"type\":\"keyword\"}],\"materializations\":[");
+        const names = try a.alloc([]const u8, width);
+        defer a.free(names);
+        var initialized: usize = 0;
+        defer for (names[0..initialized]) |name| a.free(name);
+        for (names, 0..) |*name, i| {
+            name.* = try std.fmt.allocPrint(a, "rows_{d}", .{i});
+            initialized += 1;
+            if (i > 0) try config_json.writer.writeByte(',');
+            try config_json.writer.print("{{\"name\":\"{s}\",\"op\":\"count\",\"group_by\":[\"device\"]}}", .{name.*});
+        }
+        try config_json.writer.writeAll("]}");
+        var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+        defer backend.close();
+        var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+        defer store.close();
+        // Populate only the endpoints through a small catalog. Ingestion and
+        // large-catalog validation are setup, not part of scanner timings.
+        const seed_config = try std.fmt.allocPrint(a, "{{\"version\":1,\"table\":\"readings\",\"group_fields\":[{{\"name\":\"device\",\"path\":\"device\",\"type\":\"keyword\"}}],\"materializations\":[{{\"name\":\"{s}\",\"op\":\"count\",\"group_by\":[\"device\"]}},{{\"name\":\"{s}\",\"op\":\"count\",\"group_by\":[\"device\"]}}]}}", .{ names[0], names[width - 1] });
+        defer a.free(seed_config);
+        {
+            var seed = try Index.open(a, "series", seed_config);
+            defer seed.close();
+            try seed.applyBatch(&store, .{ .documents = &.{
+                .{ .key = "a", .action = .upsert, .cleaned_value = "{\"device\":\"one\"}" },
+                .{ .key = "b", .action = .upsert, .cleaned_value = "{\"device\":\"two\"}" },
+            } });
+        }
+        var index = try Index.open(a, "series", config_json.written());
+        defer index.close();
+        for ([_]usize{ 1, width }) |requested| {
+            var budget = TemporalScanBudget{};
+            const clock = @import("antfly_platform").time;
+            const started = clock.monotonicNs();
+            const selected = if (requested == 1) names[width - 1 ..] else names;
+            const rows = (try index.scanMaterializedExpressionRowsBounded(&store, selected, &budget)) orelse return error.MissingTemporalResult;
+            defer {
+                for (rows) |*row| row.deinit(a);
+                a.free(rows);
+            }
+            std.debug.print("TEMPORAL_SCAN catalog={d} requested={d} rows={d} elapsed_us={d}\n", .{ width, requested, rows.len, (clock.monotonicNs() - started) / std.time.ns_per_us });
+            try std.testing.expectEqual(@as(usize, 2), rows.len);
+            try std.testing.expectEqual(@as(usize, 1_000_000) - requested * rows.len, budget.remaining_cells);
+            for (rows) |row| {
+                try std.testing.expectEqual(requested, row.values.len);
+                try std.testing.expectEqualStrings("1", row.values[0].?);
+                try std.testing.expectEqualStrings("1", row.values[row.values.len - 1].?);
+                for (row.values) |value| if (value) |raw| try std.testing.expectEqualStrings("1", raw);
+            }
+        }
+    }
+}
+
+test "time series prepared scans bound empty and rejected preparation work" {
+    const Work = struct { allocations: usize, bytes: usize };
+    const CancelAfterValidation = struct {
+        remaining: usize,
+        fn cancelled(raw: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            if (self.remaining == 0) return true;
+            self.remaining -= 1;
+            return false;
+        }
+    };
+    const Fixture = struct {
+        fn measure(idx: *Index, db: *docstore_mod.DocStore, names: []const []const u8, empty: bool, budget: *TemporalScanBudget) !Work {
+            const previous = idx.alloc;
+            // In-place resize success depends on heap history; force the same
+            // allocation path for every catalog width and admission outcome.
+            var counter = std.testing.FailingAllocator.init(previous, .{ .resize_fail_index = 0 });
+            idx.alloc = counter.allocator();
+            defer idx.alloc = previous;
+            const cells = budget.remaining_cells;
+            const bytes = budget.remaining_bytes;
+            var rejected = false;
+            const clock = @import("antfly_platform").time;
+            const started = clock.monotonicNs();
+            {
+                const rows = idx.scanMaterializedExpressionRowsBounded(db, names, budget) catch |err| blk: {
+                    try std.testing.expect(!empty);
+                    try std.testing.expectEqual(error.QueryCandidateBudgetExceeded, err);
+                    rejected = true;
+                    break :blk null;
+                };
+                if (rows) |entries| {
+                    defer {
+                        for (entries) |*entry| entry.deinit(idx.alloc);
+                        idx.alloc.free(entries);
+                    }
+                    try std.testing.expect(empty);
+                    try std.testing.expectEqual(@as(usize, 0), entries.len);
+                } else try std.testing.expect(!empty and rejected);
+            }
+            try std.testing.expectEqual(cells, budget.remaining_cells);
+            try std.testing.expectEqual(bytes, budget.remaining_bytes);
+            try std.testing.expectEqual(counter.allocated_bytes, counter.freed_bytes);
+            std.debug.print("TEMPORAL_SCAN_ADMISSION width={d} empty={any} allocations={d} bytes={d} elapsed_us={d}\n", .{ names.len, empty, counter.alloc_index, counter.allocated_bytes, (clock.monotonicNs() - started) / std.time.ns_per_us });
+            return .{ .allocations = counter.alloc_index, .bytes = counter.allocated_bytes };
+        }
+    };
+    const a = std.testing.allocator;
+    var empty_work: ?Work = null;
+    var cells_work: ?Work = null;
+    var limit_work: ?Work = null;
+    for ([_]usize{ 1, 100, 1000 }) |width| {
+        var config_json = std.Io.Writer.Allocating.init(a);
+        defer config_json.deinit();
+        try config_json.writer.writeAll("{\"version\":1,\"table\":\"readings\",\"group_fields\":[{\"name\":\"device\",\"path\":\"device\",\"type\":\"keyword\"}],\"materializations\":[");
+        const names = try a.alloc([]const u8, width);
+        defer a.free(names);
+        var initialized: usize = 0;
+        defer for (names[0..initialized]) |name| a.free(name);
+        for (names, 0..) |*name, i| {
+            name.* = try std.fmt.allocPrint(a, "rows_{d}", .{i});
+            initialized += 1;
+            if (i > 0) try config_json.writer.writeByte(',');
+            try config_json.writer.print("{{\"name\":\"{s}\",\"op\":\"count\",\"group_by\":[\"device\"]}}", .{name.*});
+        }
+        try config_json.writer.writeAll("]}");
+        var backend = @import("../../mem_backend.zig").Backend.init(a, .{});
+        defer backend.close();
+        var store = try docstore_mod.DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+        defer store.close();
+        var index = try Index.open(a, "series", config_json.written());
+        defer index.close();
+        const seed_config =
+            \\{"version":1,"table":"readings","group_fields":[{"name":"device","path":"device","type":"keyword"}],"materializations":[{"name":"rows_0","op":"count","group_by":["device"]}]}
+        ;
+        const documents = [_]derived_types.DerivedDocument{
+            .{ .key = "a", .action = .upsert, .cleaned_value = "{\"device\":\"one\"}" },
+            .{ .key = "b", .action = .upsert, .cleaned_value = "{\"device\":\"two\"}" },
+        };
+        // A nonmatching successor must behave like an empty cursor. Keep this
+        // legal index data rather than relying on an entirely empty backend.
+        {
+            var unrelated = try Index.openWithStorageNamespace(a, "unrelated", "series_zz", seed_config);
+            defer unrelated.close();
+            try unrelated.applyBatch(&store, .{ .documents = &documents });
+            const prepared = (try index.prepareMaterializedExpressionRead(index.config().materializations[0])).?;
+            defer a.free(prepared.expression_id);
+            const prefix = try tensor_mod.expressionPrefixAlloc(a, index.storage_namespace, prepared.expression_id);
+            defer a.free(prefix);
+            var txn = try store.beginReadTxn();
+            defer txn.abort();
+            var cursor = try txn.openCursor();
+            defer cursor.close();
+            const next = (try cursor.seekAtOrAfter(prefix)) orelse return error.MissingTemporalResult;
+            try std.testing.expect(!std.mem.startsWith(u8, next.key, prefix));
+        }
+        var cancellation = CancelAfterValidation{ .remaining = width };
+        var canceled_budget = TemporalScanBudget{ .control = .{ .cancellation = .{ .ptr = &cancellation, .is_cancelled_fn = CancelAfterValidation.cancelled } } };
+        try std.testing.expectError(error.Canceled, index.scanMaterializedExpressionRowsBounded(&store, names, &canceled_budget));
+        try std.testing.expectEqual(@as(usize, 1_000_000), canceled_budget.remaining_cells);
+        var empty_budget = TemporalScanBudget{ .remaining_cells = 0, .remaining_bytes = 0 };
+        const current_empty = try Fixture.measure(&index, &store, names, true, &empty_budget);
+        if (empty_work) |baseline| try std.testing.expectEqualDeep(baseline, current_empty) else empty_work = current_empty;
+        {
+            var seed = try Index.open(a, "series", seed_config);
+            defer seed.close();
+            try seed.applyBatch(&store, .{ .documents = &documents });
+        }
+        for ([_]usize{ 0, width - 1 }) |remaining| {
+            var budget = TemporalScanBudget{ .remaining_cells = remaining };
+            const current = try Fixture.measure(&index, &store, names, false, &budget);
+            if (cells_work) |baseline| try std.testing.expectEqualDeep(baseline, current) else cells_work = current;
+        }
+        const limited_json = try std.fmt.allocPrint(a, "{{\"max_planner_scan_rows\":0,{s}", .{config_json.written()[1..]});
+        defer a.free(limited_json);
+        var limited = try Index.open(a, "series", limited_json);
+        defer limited.close();
+        var budget = TemporalScanBudget{};
+        const current = try Fixture.measure(&limited, &store, names, false, &budget);
+        if (limit_work) |baseline| try std.testing.expectEqualDeep(baseline, current) else limit_work = current;
+    }
 }

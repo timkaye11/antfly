@@ -13,11 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Real routed UNIQUE/FK recovery, using owner-link faults and durable Raft."""
+"""Distributed UNIQUE and foreign-key recovery under owner-link faults."""
 
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 
 import pytest
 import requests
@@ -404,7 +406,11 @@ def test_transaction_fault_requires_observed_durable_coordinator_decision():
             "_fault_path": f"/internal/v1/groups/{group}/tables/parent/txn-{phase}",
         }
 
-    fault.observe_request(control(11, "begin"))
+    begin = control(11, "begin")
+    envelope = json.dumps(["producer-begin-v1", "ordinary", {"txn_id": "target"}])
+    fault.observe_request(
+        merge_faults.parse_owner_control(envelope, begin["_fault_path"])
+    )
     fault.observe_request(control(12, "begin"))
     assert not fault.block(0, control(11, "resolve"))
     assert not fault.block(1, control(12, "resolve"))
@@ -431,7 +437,10 @@ def test_transaction_fault_requires_observed_durable_coordinator_decision():
 
 @pytest.fixture
 def integrity_cluster(owner_link_fault, three_by_three_backup_cluster):
-    return three_by_three_backup_cluster
+    cluster = three_by_three_backup_cluster
+    if cluster.backend == "quepaxa":
+        cluster._enroll_store_roots()
+    return cluster
 
 
 def _schema(parent=None):
@@ -465,9 +474,37 @@ def _schema(parent=None):
 
 
 @pytest.mark.parametrize(
-    "owner_link_fault,crash",
-    [("transaction_resolve", "owner"), ("transaction_resolve", "reply_loss")],
-    indirect=["owner_link_fault"],
+    "owner_link_fault,crash,three_by_three_backup_cluster",
+    [
+        ("transaction_resolve", "owner", None),
+        ("transaction_resolve", "reply_loss", None),
+        *[
+            pytest.param(
+                "transaction_resolve",
+                crash,
+                {"backend": "quepaxa"},
+                id=f"quepaxa-{crash}",
+                marks=pytest.mark.skipif(
+                    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
+                    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
+                ),
+            )
+            for crash in ("owner", "reply_loss", "frontend")
+        ],
+        pytest.param(
+            "transaction_resolve",
+            "reply_loss",
+            {
+                "pgwire": {
+                    "max_transactions": 1,
+                    "max_transaction_waiters": 0,
+                    "idle_transaction_timeout_ms": 180000,
+                }
+            },
+            id="reply-loss-with-full-pgwire-pools",
+        ),
+    ],
+    indirect=["owner_link_fault", "three_by_three_backup_cluster"],
 )
 def test_fk_cascade_recovers_claims_references_and_rows(
     integrity_cluster, owner_link_fault, crash
@@ -475,7 +512,10 @@ def test_fk_cascade_recovers_claims_references_and_rows(
     cluster, fault = integrity_cluster, owner_link_fault
     fault.heal()  # Only the test mutation, not activation/seed, is faulted.
     parent, child = (f"integrity_{kind}_{time.time_ns()}" for kind in ("p", "c"))
-    with requests.Session() as session:
+    with requests.Session() as session, ExitStack() as pressure:
+        holders = []
+        if isinstance(cluster, backups.PgwireBackupCluster):
+            session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
         session.headers.update({"Connection": "close"})
         for table, schema in ((parent, _schema()), (child, _schema(parent))):
             backups._create_cluster_table_when_admitted(
@@ -503,6 +543,30 @@ def test_fk_cascade_recovers_claims_references_and_rows(
         children = {f"{prefix}:child": {"id": 17} for prefix in ("0", "8", "z")}
         backups._seed_cluster_docs_when_writable(cluster, session, child, children)
 
+        if isinstance(cluster, backups.PgwireBackupCluster):
+            psycopg = pytest.importorskip("psycopg")
+
+            def connect(port):
+                return psycopg.connect(
+                    host=cluster.host,
+                    port=port,
+                    dbname="default",
+                    user="admin",
+                    password=backups.AUTH_BOOTSTRAP_PASSWORD,
+                    sslmode="disable",
+                    autocommit=True,
+                    connect_timeout=5,
+                )
+
+            for port in cluster.pgwire_ports:
+                owner = pressure.enter_context(connect(port))
+                peer = pressure.enter_context(connect(port))
+                owner.execute("BEGIN")
+                with pytest.raises(psycopg.Error) as refused:
+                    peer.execute("BEGIN")
+                assert refused.value.sqlstate == "53300"
+                holders.append((owner, peer))
+
         with fault.lock:
             fault.healed = False
             fault.hits.clear()
@@ -512,28 +576,62 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 # its successful reply directly, not a prior rejected attempt.
                 fault.lose_first_committed_reply = True
                 fault.drop_next_reply = True
-        # Coordinate from metadata, which owns no data group. Every participant
-        # resolution must cross the proxy even if all groups elect one owner.
-        mutation_api = cluster.metadata_leader_public_url(timeout_s=30)
+        # Coordinate from a server that hosts no participant group. Every
+        # participant resolution must cross the proxy.
+        frontend_log = None
+        frontend_process = None
+        if cluster.backend == "quepaxa":
+            mutation_api, frontend_log, frontend_process = pressure.enter_context(
+                cluster.additional_data_frontend()
+            )
+
+            def frontend_ready():
+                response = session.get(
+                    f"{mutation_api}/tables/{parent}/documents/0:parent",
+                    params={"consistency": "read_index"},
+                    timeout=5,
+                )
+                if response.status_code == 503:
+                    return False
+                return backups._check_response(response).get("id") == 17
+
+            assert wait_until(frontend_ready, timeout_s=15), (
+                "frontend could not read the seeded parent through a remote voter\n"
+                f"{backups._read_log_tail(frontend_log)}\n{cluster.debug_logs()}"
+            )
+        else:
+            mutation_api = cluster.metadata_leader_public_url(timeout_s=30)
+
+        def transaction_diagnostics():
+            frontend = backups._read_log_tail(frontend_log) if frontend_log else ""
+            return (
+                f"transaction transport={fault.transaction_observations}\n"
+                f"owner errors={fault.failed_responses()}\n{frontend}\n"
+                f"{cluster.debug_logs()}"
+            )
 
         def delete_parent():
             # Only explicit pre-commit unavailability permits a new attempt.
             # Neither transport loss nor post-decision 503 may be replayed.
             deadline = time.monotonic() + 60
-            while True:
+            result = None
+            while (remaining := deadline - time.monotonic()) > 0.1:
                 result = requests.post(
                     f"{mutation_api}/tables/{parent}/batch",
                     json={"deletes": ["0:parent"], "sync_level": "write"},
-                    timeout=max(0.001, deadline - time.monotonic()),
+                    timeout=remaining,
                     headers={"Connection": "close"},
                 )
+                with fault.lock:
+                    decision_seen = bool(fault.committed_decisions)
                 if (
-                    result.status_code != 503
+                    decision_seen
+                    or result.status_code != 503
                     or result.text.strip() != "write unavailable"
-                    or time.monotonic() >= deadline
                 ):
                     return result
                 time.sleep(0.1)
+            return result
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             pending = executor.submit(delete_parent)
@@ -544,16 +642,30 @@ def test_fk_cascade_recovers_claims_references_and_rows(
             )
             observed = fault.observed()
             if not observed:
-                result = pending.result(timeout=65)
+                try:
+                    result = pending.result(timeout=65)
+                except requests.RequestException as exc:
+                    pytest.fail(
+                        f"transaction request lost before fault: {exc}\n{transaction_diagnostics()}"
+                    )
+                response = (
+                    f"{result.status_code} {result.text}"
+                    if result is not None
+                    else "no response"
+                )
                 pytest.fail(
-                    f"never reached post-decision resolution: response={result.status_code} {result.text}\n"
-                    f"transaction transport={fault.transaction_observations}\n"
-                    f"{cluster.debug_logs()}"
+                    f"never reached post-decision resolution: response={response}\n"
+                    f"{transaction_diagnostics()}"
                 )
             if crash == "reply_loss":
                 assert fault.reply_dropped.is_set(), (
                     "no accepted resolution reply dropped"
                 )
+                fault.heal()
+            elif crash == "frontend":
+                assert frontend_process is not None
+                frontend_process.kill()
+                frontend_process.wait(timeout=10)
                 fault.heal()
             else:
                 # Kill an owner reached by the transaction protocol, then
@@ -567,10 +679,11 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                     cluster.restart_crashed_node(metadata=False, index=index)
             try:
                 result = pending.result(timeout=65)
+                assert result is not None
                 assert result.status_code in (200, 201, 202, 503), result.text
             except requests.RequestException:
-                # Killing the frontend can lose the response after a durable
-                # commit. The externally observed database below is the proof.
+                # A crash can lose the response after a durable commit.
+                # The surviving voters must finish the transaction.
                 pass
 
         parent_keys = ["0:parent"]
@@ -594,7 +707,7 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                             return False
             return True
 
-        assert wait_until(all_absent, timeout_s=90), cluster.debug_logs()
+        assert wait_until(all_absent, timeout_s=90), transaction_diagnostics()
         # Reusing the exact logical tuple detects leaked claim/reference
         # ownership. Bad row counts alone would miss those invisible records.
         backups._seed_cluster_docs_when_writable(
@@ -620,6 +733,12 @@ def test_fk_cascade_recovers_claims_references_and_rows(
         )
         parent_keys.append("z:replacement")
         assert wait_until(all_absent, timeout_s=60), cluster.debug_logs()
+        for owner, peer in holders:
+            with pytest.raises(psycopg.Error) as refused:
+                peer.execute("BEGIN")
+            assert refused.value.sqlstate == "53300"
+            owner.execute("ROLLBACK")
+            assert peer.execute("SELECT 1").fetchone() == (1,)
 
 
 @pytest.mark.parametrize(

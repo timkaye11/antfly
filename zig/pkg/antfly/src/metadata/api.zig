@@ -49,6 +49,7 @@ pub const TableTopologyProtocolStatus = struct {
 
 pub const MetadataStatus = struct {
     metadata_group_id: u64,
+    managed_iceberg_sources: bool = false,
     /// Zero means the peer predates the causal reallocation barrier.
     reallocation_barrier_protocol_version: u16 = 0,
     /// Zero means the peer cannot decode atomic table-topology transitions.
@@ -63,6 +64,7 @@ pub const MetadataStatus = struct {
     /// This may lead activation by one command and can be lower than this
     /// process's current codec during a rolling upgrade.
     runtime_status_protocol_ready_version: u16 = 0,
+    runtime_status_graph_relation_drops_supported: bool = false,
     /// Highest dense-native storage protocol durably activated by the
     /// metadata state machine after every table-serving store advertised it.
     /// Once non-zero, legacy table stores can no longer be admitted.
@@ -257,11 +259,12 @@ pub const ReplicationSourceActionHint = struct {
     reseed_exact_cutover_path: []u8,
 };
 
-/// Internal admission result. A successful response means the current
-/// metadata membership has durably activated the store-root UUID decoder.
-pub const StoreRootReadiness = struct {
+/// Internal admission result for an exact durable metadata decoder activation.
+/// The requesting route defines the required decoder profile.
+pub const StoreDecoderReadiness = struct {
     activated_version: u16,
 };
+pub const StoreRootReadiness = StoreDecoderReadiness;
 
 pub const AdminSnapshot = struct {
     /// Compact observational peer view. Never substitutes for a catalog view.
@@ -282,6 +285,7 @@ pub const AdminSnapshot = struct {
     replication_source_statuses: []table_manager.ReplicationSourceStatusRecord = &.{},
     replication_source_action_hints: []ReplicationSourceActionHint = &.{},
     extension_packages: []extension_domain.PackageManifest = &.{},
+    sql_extension_controls: []extension_domain.sql_package.PackageControl = &.{},
     installed_extensions: []extension_domain.InstalledExtension = &.{},
     extension_members: []extension_domain.ExtensionMember = &.{},
     extension_dependencies: []extension_domain.ExtensionDependency = &.{},
@@ -308,6 +312,49 @@ pub const CatalogRoutingSnapshot = struct {
     change_token: CatalogRoutingChangeToken = .{},
     tables: []table_manager.TableRecord,
     ranges: []table_manager.RangeRecord,
+};
+
+/// Selected physical owners, bound to the same namespace as their routing cut.
+pub const DecisionAdmissionRequest = struct {
+    table_id: u64,
+    table_name: []const u8,
+    route_check: ?RouteCheck = null,
+    table_batch: ?TableBatch = null,
+
+    pub const TableCheck = struct { table_id: u64, table_name: []const u8, topology_epoch: u64 };
+    pub const TableBatch = struct { verified_revision: u64, tables: []const TableCheck };
+
+    pub const RouteCheck = struct {
+        topology_epoch: u64,
+        route: CatalogGroupRoute,
+        // The caller already verified this exact route on this revision.
+        verified_revision: ?u64 = null,
+    };
+};
+pub const DecisionAdmission = struct {
+    metadata_group_id: u64,
+    metadata_incarnation: ?MetadataClusterIncarnation,
+    catalog_revision: u64,
+    stable: bool,
+    route_checked: bool = false,
+    tables_checked: bool = false,
+    /// Enlisted table that failed a batched check, when the failure is table-specific.
+    rejected_table_id: ?u64 = null,
+};
+
+pub const OwnerReadinessRequest = struct {
+    table_id: u64,
+    owners: []const Owner,
+    pub const Owner = struct { group_id: u64, shard_id: u64, range_id: u64 };
+};
+/// Selected roles only; catalog permission is not runtime reassignment state.
+pub const OwnerTransitionCheck = struct { id: u64, donor: bool = false, receiver: bool = false };
+
+pub const OwnerReadiness = struct {
+    // Required on wire: a legacy boolean reply cannot license a capture.
+    status: enum { ready, topology_changed, identity_unavailable },
+    metadata_group_id: u64 = 0,
+    metadata_incarnation: ?MetadataClusterIncarnation = null,
 };
 
 /// Fixed-size authoritative privacy binding; no schema, producer or job bytes.
@@ -785,6 +832,7 @@ fn catalogRangeTopologyDigest(range: table_manager.RangeRecord) [std.crypto.hash
     hasher.update(std.mem.asBytes(&range.restore_native_manifest_size_bytes));
     hashCatalogTopologyBytes(&hasher, range.restore_native_manifest_sha256);
     hasher.update(&range.completed_restore_fingerprint);
+    hasher.update(&range.restore_admission_fingerprint);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     hasher.final(&digest);
     return digest;
@@ -926,6 +974,19 @@ test "catalog table topology is order independent and detects range mutation" {
 }
 
 pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot {
+    return captureSnapshotWithBudget(alloc, source, .{});
+}
+
+pub fn captureSnapshotWithBudget(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
+    var snapshot = try captureSnapshotProjection(alloc, source, budget);
+    errdefer freeSnapshot(alloc, source, &snapshot);
+    try finishSnapshot(alloc, &snapshot, budget);
+    return snapshot;
+}
+
+/// Copy the authoritative records while the caller holds its read fence.
+pub fn captureSnapshotProjection(alloc: std.mem.Allocator, source: anytype, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !AdminSnapshot {
+    try budget.checkpoint();
     const SourceType = @TypeOf(source);
     const SourceDeclType = switch (@typeInfo(SourceType)) {
         .pointer => |pointer| pointer.child,
@@ -944,11 +1005,14 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "getProjectedReallocationRequest")) {
         snapshot.reallocation_request = try source.getProjectedReallocationRequest();
     }
+    try budget.checkpoint();
     snapshot.tables = try source.listProjectedTables(alloc);
+    try budget.checkpoint();
     snapshot.ranges = try source.listProjectedRanges(alloc);
     if (@hasDecl(SourceDeclType, "listProjectedNodes")) {
         snapshot.nodes = try source.listProjectedNodes(alloc);
     }
+    try budget.checkpoint();
     snapshot.stores = try source.listProjectedStores(alloc);
     snapshot.placement_intents = try source.listProjectedPlacementIntents(alloc);
     if (@hasDecl(SourceDeclType, "listProjectedShuffleJoinLeases")) {
@@ -969,6 +1033,9 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "listProjectedExtensionPackages")) {
         snapshot.extension_packages = try source.listProjectedExtensionPackages(alloc);
     }
+    if (@hasDecl(SourceDeclType, "listProjectedSqlExtensionControls")) {
+        snapshot.sql_extension_controls = try source.listProjectedSqlExtensionControls(alloc);
+    }
     if (@hasDecl(SourceDeclType, "listProjectedInstalledExtensions")) {
         snapshot.installed_extensions = try source.listProjectedInstalledExtensions(alloc);
     }
@@ -978,7 +1045,7 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "listProjectedExtensionDependencies")) {
         snapshot.extension_dependencies = try source.listProjectedExtensionDependencies(alloc);
     }
-    snapshot.replication_source_action_hints = try deriveReplicationSourceActionHints(alloc, snapshot.tables, snapshot.replication_source_statuses);
+    try budget.checkpoint();
     snapshot.split_transitions = try source.listProjectedSplitTransitions(alloc);
     snapshot.merge_transitions = try source.listProjectedMergeTransitions(alloc);
     if (@hasDecl(SourceDeclType, "observeSplitTransition")) {
@@ -987,10 +1054,19 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
     if (@hasDecl(SourceDeclType, "observeMergeTransition")) {
         snapshot.merge_observations = try captureMergeObservations(alloc, source, snapshot.merge_transitions);
     }
+    try budget.checkpoint();
+    return snapshot;
+}
+
+/// Derive presentation data from the owned projection after releasing the read fence.
+pub fn finishSnapshot(alloc: std.mem.Allocator, snapshot: *AdminSnapshot, budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget) !void {
+    try budget.checkpoint();
+    snapshot.replication_source_action_hints = try deriveReplicationSourceActionHints(alloc, snapshot.tables, snapshot.replication_source_statuses);
     const merged_split_observations = try cloneSplitRuntimeObservations(alloc, snapshot.split_observations);
     defer if (merged_split_observations.len > 0) alloc.free(merged_split_observations);
     const merged_merge_observations = try cloneMergeRuntimeObservations(alloc, snapshot.merge_observations);
     defer if (merged_merge_observations.len > 0) alloc.free(merged_merge_observations);
+    try budget.checkpoint();
     snapshot.merged_group_statuses = try metadata_state.mergeHealthyGroupStatuses(
         alloc,
         snapshot.tables,
@@ -1003,7 +1079,7 @@ pub fn captureSnapshot(alloc: std.mem.Allocator, source: anytype) !AdminSnapshot
         merged_split_observations,
         merged_merge_observations,
     );
-    return snapshot;
+    try budget.checkpoint();
 }
 
 pub fn freeSnapshot(alloc: std.mem.Allocator, source: anytype, snapshot: *AdminSnapshot) void {
@@ -1036,6 +1112,9 @@ pub fn freeSnapshot(alloc: std.mem.Allocator, source: anytype, snapshot: *AdminS
     }
     if (@hasDecl(SourceDeclType, "freeProjectedExtensionPackages") and snapshot.extension_packages.len > 0) {
         source.freeProjectedExtensionPackages(alloc, snapshot.extension_packages);
+    }
+    if (@hasDecl(SourceDeclType, "freeProjectedSqlExtensionControls") and snapshot.sql_extension_controls.len > 0) {
+        source.freeProjectedSqlExtensionControls(alloc, snapshot.sql_extension_controls);
     }
     if (@hasDecl(SourceDeclType, "freeProjectedInstalledExtensions") and snapshot.installed_extensions.len > 0) {
         source.freeProjectedInstalledExtensions(alloc, snapshot.installed_extensions);
@@ -1648,4 +1727,17 @@ test "metadata admin snapshot derives replication source action hints for reseed
     try std.testing.expectEqualStrings("existing_slot_non_exact_cutover", snapshot.replication_source_action_hints[0].reason);
     try std.testing.expectEqualStrings("docs", snapshot.replication_source_action_hints[0].table_name);
     try std.testing.expect(std.mem.indexOf(u8, snapshot.replication_source_action_hints[0].reseed_exact_cutover_path, "/internal/v1/tables/docs/replication-sources/0/reseed-exact-cutover") != null);
+}
+
+/// Delivery hint for admitted native control. Exact physical store and node;
+/// health/drain do not revoke an already-admitted cleanup authority.
+pub fn nativeOwnerDataUri(alloc: std.mem.Allocator, stores: []const table_manager.StoreRecord, node_id: u64, store_id: u64) !?[]u8 {
+    if (node_id == 0 or store_id == 0) return error.InvalidCatalogRecord;
+    var selected: ?[]const u8 = null;
+    for (stores) |store| {
+        if (store.store_id != store_id) continue;
+        if (selected != null or store.node_id != node_id or !table_manager.storeServesTableData(store.role) or store.api_url.len == 0) return null;
+        selected = store.api_url;
+    }
+    return try alloc.dupe(u8, selected orelse return null);
 }

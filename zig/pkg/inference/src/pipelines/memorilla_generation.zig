@@ -336,6 +336,11 @@ pub const ResourcePlan = struct {
         };
     }
 
+    pub fn admissionAmounts(self: ResourcePlan) !memory.AdmissionAmounts {
+        const decoder = try memory.AdmissionAmounts.fromEstimate(self.decoder);
+        return decoder.merge(try memory.AdmissionAmounts.fromEstimate(self.host));
+    }
+
     pub fn reserve(self: ResourcePlan, budget: *memory.RunBudget) !Reservation {
         try budget.reserveEstimate(self.decoder);
         errdefer budget.releaseEstimate(self.decoder);
@@ -483,7 +488,7 @@ pub const Decoder = struct {
         if (self.backend.kind() != .cuda) return error.UnsupportedMemorillaBackend;
         if (comptime build_options.enable_cuda) {
             const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(self.backend.ptr));
-            if (!compute.strict_f32_weights or compute.lazy_host_store != null or compute.capability_profile != .qwen3_generation or compute.capture_gates.persistent_replay or
+            if (!compute.strict_f32_weights or compute.lazy_host_store != null or compute.capability_profile != .causal_transformer or compute.capture_gates.persistent_replay or
                 platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null or
                 platform.env.getenvBool("ANTFLY_GEMMA4_MTP_UNSAFE_TARGET_REPLAY") or
                 platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") != null)
@@ -694,7 +699,7 @@ fn run(a: A, decoder: Decoder, cb: *const CB, prompt: Prompt, request: Request, 
     var manager = runtime.kv.manager.KvManager.init(a);
     defer manager.deinit();
     const backend = try kvBackend(cb.kind());
-    var pool_config = generation.kvPoolConfig(backend, .f32, decoder.config, false);
+    var pool_config = @import("../execution/decoder_storage.zig").poolPlan(backend, .f32, &decoder.config, .{});
     if (backend != .native) pool_config.store_cpu_bytes = false;
     const pool = try manager.addPool(pool_config);
     var storage = try runtime.kv.storage_runtime.KvStorageRuntime.init(a, pool_config);

@@ -40,8 +40,11 @@ export type InferenceState = Readonly<{
     | "validate"
     | "extract"
     | "decide"
+    | "embed"
+    | "transcribe"
     | "validate-extraction"
     | "validate-decision"
+    | "validate-embedding"
     | null;
   recovery: "none" | "reload-on-next-run";
   error: Readonly<{ code: InferenceErrorCode; message: string }> | null;

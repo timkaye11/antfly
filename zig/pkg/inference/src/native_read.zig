@@ -38,14 +38,17 @@ const BackendChoice = enum {
     native,
     metal,
     cuda,
+    xla,
 };
 
 const Options = struct {
     model_dir: []const u8,
     image_path: []const u8,
     backend: BackendChoice = .auto,
+    pjrt: @import("execution/pjrt_options.zig").Options = .{},
     prompt: ?[]const u8 = null,
     max_tokens: ?usize = null,
+    allow_incomplete: bool = false,
     cache_dtype: ?[]const u8 = null,
     warmup_iters: usize = 1,
     measure_iters: ?usize = null,
@@ -64,9 +67,11 @@ const Timing = struct {
 
 const ReadBenchmarkResult = struct {
     load_ns: u64,
+    executor: enum { encoder_decoder, generation } = .encoder_decoder,
     timing: Timing,
     image_bytes: usize,
     last_text: []const u8,
+    completion: @import("antfly_readers").Completion,
     telemetry: reading_pipeline.ReadTelemetry,
     metal_generated_quant: metal_generated_quant_stats.Stats = .{},
 };
@@ -77,15 +82,25 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     const image_data = try c_file.readFile(allocator, opts.image_path);
     defer allocator.free(image_data);
 
+    // Generator-backed readers use the resident server executor, which owns
+    // recurrent state, vision preparation, completion and memory admission.
+    const load_start_ns = nowNs();
+    if (try usesGenerativeReadExecutor(allocator, opts.model_dir))
+        return runGenerativeReader(allocator, io, opts, image_data, load_start_ns);
+
+    try opts.pjrt.validateTask(.legacy_extraction);
     var session_manager = backends.SessionManager.initWithIo(allocator, io);
+    session_manager.native_call_policy = .in_process;
+    session_manager.process_termination_available = false;
     configureBackendPreference(&session_manager, opts.backend);
+    try opts.pjrt.applyPolicy(&session_manager);
+    if (opts.backend == .xla) try opts.pjrt.configure(&session_manager);
 
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
 
     const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
     if (debug_cuda_session) std.log.info("read: load reader start model={s}", .{opts.model_dir});
-    const load_start_ns = nowNs();
     var reader = try readers_mod.LoadedReader.loadFromDir(
         allocator,
         opts.model_dir,
@@ -115,7 +130,104 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     });
     if (debug_cuda_session) std.log.info("read: inference done model={s}", .{opts.model_dir});
     defer result.deinit();
-    try writeResultJson(allocator, io, opts.model_dir, result);
+    try writeResultJson(allocator, io, opts.model_dir, result, false);
+}
+
+/// Adapt the common encoded-read executor to the CLI's existing output and
+/// timing format. Encoder-decoder readers retain their richer region/field
+/// and kernel telemetry interface; generator-backed readers return plain text.
+const GenerativeReader = struct {
+    node: *@import("server/server.zig").Node,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    allow_incomplete: bool,
+
+    fn read(self: *@This(), bytes: []const u8, options: readers_mod.ReadOptions) !readers_mod.Result {
+        reading_pipeline.resetLastReadTelemetry();
+        var batch = try self.node.readEncodedImagesReportedDirect(self.allocator, self.model_dir, .{
+            .images = &.{.{ .bytes = bytes, .mime_type = try encodedImageMime(bytes) }},
+            .prompt = options.prompt,
+            .allow_incomplete = self.allow_incomplete,
+            .max_tokens = if (options.max_tokens) |count| std.math.cast(i64, count) orelse return error.InvalidMaxTokens else null,
+        });
+        defer batch.deinit(self.allocator);
+        if (batch.items.len != 1) return error.InvalidReadResultCount;
+        return .{
+            .allocator = self.allocator,
+            .text = try self.allocator.dupe(u8, batch.items[0].text),
+            .completion = batch.items[0].completion,
+            .completion_tokens = batch.items[0].completion_tokens,
+        };
+    }
+
+    fn snapshotMetalGeneratedQuantStats(_: *@This(), _: std.mem.Allocator) metal_generated_quant_stats.Stats {
+        // The generation executor does not expose encoder-decoder kernel counters.
+        return .{};
+    }
+};
+
+fn encodedImageMime(bytes: []const u8) ![]const u8 {
+    return @import("pipelines/image.zig").mimeEssenceForEncoded(bytes) orelse error.UnsupportedImageFormat;
+}
+
+fn usesGenerativeReadExecutor(allocator: std.mem.Allocator, model_dir: []const u8) !bool {
+    // Routing needs architecture/task metadata, never vocabulary-sized tokenizer
+    // data or weight inspection. The selected executor performs full loading.
+    var manifest = try @import("models/manifest.zig").loadListingFromDir(allocator, model_dir);
+    defer manifest.deinit();
+    return manifest.isGenerativeReader();
+}
+
+fn runGenerativeReader(allocator: std.mem.Allocator, io: std.Io, opts: Options, image_data: []const u8, load_start_ns: u64) !void {
+    try opts.pjrt.validateTask(.generation);
+    // /read uses its selected model's cache policy. Do not silently accept an
+    // encoder-decoder-only cache override which this executor cannot honor.
+    if (opts.cache_dtype != null) return error.UnsupportedReaderCacheDtype;
+    const server = @import("server/server.zig");
+    const model_dir = try std.Io.Dir.cwd().realPathFileAlloc(io, opts.model_dir, allocator);
+    defer allocator.free(model_dir);
+    const provider_options = try opts.pjrt.sessionOptions();
+    var node = try server.Node.init(allocator, .{
+        .models_dir = std.fs.path.dirname(model_dir) orelse ".",
+        .pjrt_memory_policy = provider_options.memory_policy,
+        .pjrt_precision = provider_options.precision,
+        .pjrt_gemm = provider_options.gemm,
+        .pjrt_media_bucket_rows = opts.pjrt.media_bucket_rows,
+        .pjrt_decoder_cache = opts.pjrt.decoder_cache,
+        .native_call_policy = .in_process,
+        .process_termination_available = false,
+    });
+    defer node.deinit();
+    try node.attachIo(io);
+    if (opts.backend == .xla) {
+        try opts.pjrt.configure(&node.session_manager);
+        try opts.pjrt.configure(&node.model_manager.session_manager);
+    }
+    if (opts.backend != .auto) {
+        const choice = @import("native_backend_choice.zig").parse(@tagName(opts.backend)).?;
+        @import("native_backend_choice.zig").configureDirectSession(&node.session_manager, choice);
+        @import("native_backend_choice.zig").configureDirectSession(&node.model_manager.session_manager, choice);
+    }
+    try opts.pjrt.validateTaskPlacement(node.session_manager.required_backend == .pjrt);
+    const backend: ?backends.BackendType = switch (opts.backend) {
+        .auto => null,
+        .native => .native,
+        .metal => .metal,
+        .cuda => .cuda,
+        .xla => .pjrt,
+    };
+    try node.warmModel(allocator, .{ .name = model_dir, .kind = .reader, .backend = backend });
+    const load_ns = nowNs() - load_start_ns;
+    var reader = GenerativeReader{ .node = &node, .allocator = allocator, .model_dir = model_dir, .allow_incomplete = opts.allow_incomplete };
+    if (opts.measure_iters != null) {
+        var bench = try runWarmBenchmark(allocator, &reader, image_data, opts, load_ns);
+        defer allocator.free(bench.last_text);
+        bench.executor = .generation;
+        return writeBenchmarkJson(allocator, io, opts.model_dir, opts, bench);
+    }
+    var result = try reader.read(image_data, .{ .prompt = opts.prompt, .max_tokens = opts.max_tokens });
+    defer result.deinit();
+    try writeResultJson(allocator, io, opts.model_dir, result, opts.allow_incomplete);
 }
 
 fn parseArgs(args: []const []const u8) !Options {
@@ -132,7 +244,11 @@ fn parseArgs(args: []const []const u8) !Options {
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (std.mem.eql(u8, arg, "--backend")) {
+        if (std.mem.startsWith(u8, arg, "--pjrt-")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            if (!try opts.pjrt.parse(arg, args[i])) return error.InvalidArguments;
+        } else if (std.mem.eql(u8, arg, "--backend")) {
             i += 1;
             if (i >= args.len) return error.MissingBackendValue;
             opts.backend = parseBackendChoice(args[i]) orelse return error.InvalidBackend;
@@ -145,6 +261,8 @@ fn parseArgs(args: []const []const u8) !Options {
             if (i >= args.len) return error.MissingMaxTokensValue;
             opts.max_tokens = try std.fmt.parseInt(usize, args[i], 10);
             if (opts.max_tokens.? == 0) return error.InvalidMaxTokens;
+        } else if (std.mem.eql(u8, arg, "--allow-incomplete")) {
+            opts.allow_incomplete = true;
         } else if (std.mem.eql(u8, arg, "--cache-dtype")) {
             i += 1;
             if (i >= args.len) return error.MissingCacheDtype;
@@ -174,7 +292,7 @@ fn parseArgs(args: []const []const u8) !Options {
 
 fn runWarmBenchmark(
     allocator: std.mem.Allocator,
-    reader: *readers_mod.LoadedReader,
+    reader: anytype,
     image_data: []const u8,
     opts: Options,
     load_ns: u64,
@@ -197,6 +315,7 @@ fn runWarmBenchmark(
 
     var last_text: []const u8 = "";
     var telemetry: reading_pipeline.ReadTelemetry = undefined;
+    var completion: @import("antfly_readers").Completion = .unresolved;
     var have_baseline = false;
     errdefer if (have_baseline) allocator.free(last_text);
     for (samples) |*sample| {
@@ -204,12 +323,14 @@ fn runWarmBenchmark(
         var result = try reader.read(image_data, read_opts);
         defer result.deinit();
         sample.* = nowNs() - start;
-        const current_telemetry = reading_pipeline.lastReadTelemetry();
+        var current_telemetry = reading_pipeline.lastReadTelemetry();
+        if (result.completion_tokens) |count| current_telemetry.generated_tokens = count;
         if (!have_baseline) {
             last_text = try allocator.dupe(u8, result.text);
             telemetry = current_telemetry;
+            completion = result.completion;
             have_baseline = true;
-        } else if (!std.mem.eql(u8, last_text, result.text)) {
+        } else if (completion != result.completion or !std.mem.eql(u8, last_text, result.text)) {
             return error.BenchmarkOutputDrift;
         } else if (!readTelemetryEql(telemetry, current_telemetry)) {
             return error.BenchmarkTelemetryDrift;
@@ -222,6 +343,7 @@ fn runWarmBenchmark(
         .timing = try timingFromSamples(allocator, samples),
         .image_bytes = image_data.len,
         .last_text = last_text,
+        .completion = completion,
         .telemetry = telemetry,
         .metal_generated_quant = metal_generated_quant_stats.Stats.diff(before_metal_generated, after_metal_generated),
     };
@@ -325,7 +447,7 @@ fn parseJsonFloatArray(data: []const u8, key: []const u8) ?[3]f32 {
     return result;
 }
 
-fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const u8, result: readers_mod.Result) !void {
+fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const u8, result: readers_mod.Result, include_completion: bool) !void {
     var buf = std.ArrayListUnmanaged(u8).empty;
     defer buf.deinit(allocator);
 
@@ -333,6 +455,10 @@ fn writeResultJson(allocator: std.mem.Allocator, io: std.Io, model_name: []const
     try jsonEncodeString(&buf, allocator, model_name);
     try buf.appendSlice(allocator, ",\"text\":");
     try jsonEncodeString(&buf, allocator, result.text);
+    if (include_completion) {
+        try buf.appendSlice(allocator, ",\"completion\":");
+        try jsonEncodeString(&buf, allocator, @tagName(result.completion));
+    }
     if (result.fields.len > 0) {
         try buf.appendSlice(allocator, ",\"fields\":{");
         for (result.fields, 0..) |field, i| {
@@ -406,6 +532,10 @@ fn writeBenchmarkJson(allocator: std.mem.Allocator, io: std.Io, model_name: []co
     } else {
         try buf.appendSlice(allocator, "null");
     }
+    try buf.appendSlice(allocator, ",\"executor\":");
+    try jsonEncodeString(&buf, allocator, @tagName(result.executor));
+    try buf.appendSlice(allocator, ",\"encoder_decoder_telemetry_available\":");
+    try appendBoolJson(&buf, allocator, result.executor == .encoder_decoder);
     try buf.appendSlice(allocator, ",\"image_bytes\":");
     try appendIntJson(&buf, allocator, result.image_bytes);
     try buf.appendSlice(allocator, ",\"warmup_iters\":");
@@ -427,6 +557,8 @@ fn writeBenchmarkJson(allocator: std.mem.Allocator, io: std.Io, model_name: []co
     try appendFloatJson(&buf, allocator, nsToMs(result.timing.max_ns));
     try buf.appendSlice(allocator, ",\"total_ms\":");
     try appendFloatJson(&buf, allocator, nsToMs(result.timing.total_ns));
+    try buf.appendSlice(allocator, ",\"completion\":");
+    try jsonEncodeString(&buf, allocator, @tagName(result.completion));
     try buf.appendSlice(allocator, ",\"generated_tokens\":");
     if (result.telemetry.generated_tokens) |generated_tokens| {
         try appendIntJson(&buf, allocator, generated_tokens);
@@ -556,6 +688,7 @@ fn jsonEncodeString(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocat
 }
 
 fn parseBackendChoice(value: []const u8) ?BackendChoice {
+    if (std.mem.eql(u8, value, "xla") or std.mem.eql(u8, value, "pjrt")) return .xla;
     if (std.mem.eql(u8, value, "auto")) return .auto;
     if (std.mem.eql(u8, value, "native")) return .native;
     if (std.mem.eql(u8, value, "metal")) return .metal;
@@ -564,21 +697,21 @@ fn parseBackendChoice(value: []const u8) ?BackendChoice {
 }
 
 fn configureBackendPreference(session_manager: *backends.SessionManager, choice: BackendChoice) void {
-    session_manager.preferred_backends = switch (choice) {
-        .auto => if (build_options.enable_cuda)
-            &.{ backends.BackendType.cuda, backends.BackendType.native }
-        else if (build_options.enable_metal)
-            &.{ backends.BackendType.metal, backends.BackendType.native }
-        else
-            &.{backends.BackendType.native},
-        .native => &.{backends.BackendType.native},
-        .metal => if (build_options.enable_metal) &.{backends.BackendType.metal} else &.{backends.BackendType.native},
-        .cuda => if (build_options.enable_cuda) &.{backends.BackendType.cuda} else &.{backends.BackendType.native},
-    };
+    if (choice != .auto) {
+        @import("native_backend_choice.zig").configureDirectSession(session_manager, @import("native_backend_choice.zig").parse(@tagName(choice)).?);
+        return;
+    }
+    session_manager.preferred_backends = if (build_options.enable_cuda)
+        &.{ backends.BackendType.cuda, backends.BackendType.native }
+    else if (build_options.enable_metal)
+        &.{ backends.BackendType.metal, backends.BackendType.native }
+    else
+        &.{backends.BackendType.native};
 }
 
 fn ensureRequestedBackendAvailable(choice: BackendChoice) !void {
     switch (choice) {
+        .xla => if (!build_options.enable_pjrt) return error.PjrtNotEnabled,
         .auto, .native => return,
         .cuda => if (!build_options.enable_cuda) return error.BackendUnavailable,
         .metal => {
@@ -593,11 +726,13 @@ fn ensureRequestedBackendAvailable(choice: BackendChoice) !void {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference read <model-dir> <image-path> [--backend auto|native|metal|cuda] [--prompt <prompt>] [--max-tokens <n>] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--warmup-iters <n>] [--measure-iters <n>] [--json-timing <path>]
+        \\usage: antfly inference read <model-dir> <image-path> [--backend auto|native|metal|cuda|xla] [--prompt <prompt>] [--max-tokens <n>] [--allow-incomplete] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--warmup-iters <n>] [--measure-iters <n>] [--json-timing <path>]
         \\  Runs local document/image reading and prints a JSON response to stdout.
+        \\  --allow-incomplete returns length-limited text and includes the completion status for generation readers.
         \\  With --measure-iters, keeps the model loaded and prints warm request latency JSON. --json-timing also writes that JSON to a file.
         \\
     , .{});
+    print("{s}\n", .{@import("execution/pjrt_options.zig").usage});
 }
 
 test "parseArgs accepts backend, prompt, and max tokens" {
@@ -612,6 +747,7 @@ test "parseArgs accepts backend, prompt, and max tokens" {
         "128",
         "--cache-dtype",
         "turbo3",
+        "--allow-incomplete",
         "--warmup-iters",
         "2",
         "--measure-iters",
@@ -624,6 +760,7 @@ test "parseArgs accepts backend, prompt, and max tokens" {
     try std.testing.expectEqualStrings("/tmp/image.jpg", opts.image_path);
     try std.testing.expectEqual(BackendChoice.metal, opts.backend);
     try std.testing.expectEqualStrings("<CAPTION>", opts.prompt.?);
+    try std.testing.expect(opts.allow_incomplete);
     try std.testing.expectEqual(@as(?usize, 128), opts.max_tokens);
     try std.testing.expectEqualStrings("turbo3", opts.cache_dtype.?);
     try std.testing.expectEqual(@as(usize, 2), opts.warmup_iters);
@@ -663,14 +800,23 @@ test "benchmark telemetry equality detects drift" {
 }
 
 test "Florence CUDA pinned OCR reads invoice fixture" {
-    if (!build_options.enable_cuda) return error.SkipZigTest;
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    try checkFlorencePinnedOcr(.cuda);
+}
+
+test "Florence Metal pinned OCR reads invoice fixture" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    try checkFlorencePinnedOcr(.metal);
+}
+
+fn checkFlorencePinnedOcr(backend: backends.BackendType) !void {
     const directory = platform.env.getenv("ANTFLY_FLORENCE2_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const image_data = try c_file.readFile(a, "../../lib/readers/src/testdata/apple-ocr.png");
     defer a.free(image_data);
     var sessions = backends.SessionManager.initWithIo(a, std.testing.io);
-    sessions.preferred_backends = &.{.cuda};
-    sessions.required_backend = .cuda;
+    sessions.preferred_backends = &.{backend};
+    sessions.required_backend = backend;
     sessions.process_termination_available = true;
     var manager = model_manager_mod.ModelManager.init(a, sessions);
     defer manager.deinit();
@@ -685,17 +831,15 @@ test "Florence CUDA pinned OCR reads invoice fixture" {
     defer reader.deinit();
     var fence = (try readers_mod.LoadedReader.acquireExecutionFence(directory, &manager, control)) orelse return error.MissingFlorenceExecutionFence;
     defer fence.deinit();
-    try std.testing.expectEqual(backends.BackendType.cuda, fence.backend());
+    try std.testing.expectEqual(backend, fence.backend());
     var result = try reader.read(image_data, .{ .prompt = "<OCR>", .max_tokens = 128, .execution_control = control });
     defer result.deinit();
     const lower = try std.ascii.allocLowerString(a, result.text);
     defer a.free(lower);
-    errdefer std.debug.print("Florence CUDA invoice output: {s}\n", .{result.text});
+    errdefer std.debug.print("Florence {s} invoice output: {s}\n", .{ @tagName(backend), result.text });
     for ([_][]const u8{ "invoice", "12345", "42.00" }) |text|
         try std.testing.expect(std.mem.indexOf(u8, lower, text) != null);
-    // This is CUDA implementation parity, not a claim of exact transcription.
-    // The model can misspell the uncommon brand in this fixture; preserve the
-    // complete CPU output as the reference rather than accepting a CUDA drift.
+    // Match the complete CPU output, including the model's spelling of the brand.
     var cpu_sessions = backends.SessionManager.initWithIo(a, std.testing.io);
     cpu_sessions.preferred_backends = &.{.native};
     cpu_sessions.required_backend = .native;
@@ -706,4 +850,62 @@ test "Florence CUDA pinned OCR reads invoice fixture" {
     var cpu_result = try cpu_reader.read(image_data, .{ .prompt = "<OCR>", .max_tokens = 128, .execution_control = control });
     defer cpu_result.deinit();
     try std.testing.expectEqualStrings(cpu_result.text, result.text);
+    if (backend == .metal) {
+        const batch = try reader.readBatchReported(&.{ image_data, image_data }, .{ .prompt = "<OCR>", .max_tokens = 128, .execution_control = control });
+        defer {
+            for (batch.results) |*item| item.deinit();
+            a.free(batch.results);
+        }
+        try std.testing.expectEqual(.native, batch.mode);
+        try std.testing.expectEqual(@as(usize, 2), batch.results.len);
+        for (batch.results) |item| try std.testing.expectEqualStrings(cpu_result.text, item.text);
+    }
+}
+
+test "standalone reader derives MIME from encoded bytes rather than filename" {
+    try std.testing.expectEqualStrings("image/png", try encodedImageMime("\x89PNG\r\n\x1a\nrest"));
+    try std.testing.expectEqualStrings("image/jpeg", try encodedImageMime("\xff\xd8\xffrest"));
+    try std.testing.expectEqualStrings("image/webp", try encodedImageMime("RIFF1234WEBPrest"));
+    try std.testing.expectError(error.UnsupportedImageFormat, encodedImageMime("not an image"));
+}
+
+test "standalone reader discovery skips vocabulary-sized tokenizer files" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("models/testdata/lightonocr3/config.json") });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model_manifest.json", .data = @import("readers/lightonocr3.zig").manifest_json });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "" });
+    const tokenizer = try allocator.alloc(u8, 2 * 1024 * 1024);
+    defer allocator.free(tokenizer);
+    @memset(tokenizer, ' ');
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = tokenizer });
+    const path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(path);
+    // Full discovery cannot even read this vocabulary within the budget.
+    // Lightweight routing still succeeds and leaves validation to the loader.
+    var bounded = @import("runtime/bounded_allocator.zig").BoundedAllocator{ .backing = allocator, .limit = 128 * 1024 };
+    try std.testing.expect(try usesGenerativeReadExecutor(bounded.allocator(), path));
+    try std.testing.expect(!bounded.denied);
+}
+
+test "task CLI accepts explicit PJRT device precision and memory policy" {
+    const options = try parseArgs(&.{ "model", "image.png", "--backend", "xla", "--pjrt-device", "cuda", "--pjrt-capacity-bytes", "1024", "--pjrt-device-bytes", "4096", "--pjrt-precision", "bf16" });
+    try std.testing.expectEqual(BackendChoice.xla, options.backend);
+    const policy = try options.pjrt.sessionOptions();
+    try std.testing.expect(policy.memory_policy.? == .cuda);
+    try std.testing.expectEqual(@as(usize, 1024), policy.memory_policy.?.cuda.capacity_bytes);
+    try std.testing.expectEqual(BackendChoice.xla, parseBackendChoice("pjrt").?);
+}
+
+test "task direct legacy reader honors explicit placement over inherited policy" {
+    var manager = backends.SessionManager.init(std.testing.allocator);
+    manager.required_backend = .pjrt;
+    manager.required_backend_invalid = true;
+    configureBackendPreference(&manager, .native);
+    var storage: [1]backends.BackendType = undefined;
+    const order = try manager.requiredBackendCandidates(&.{.pjrt}, &storage);
+    try std.testing.expectEqualSlices(backends.BackendType, &.{.native}, order);
+    try std.testing.expect(!manager.required_backend_invalid);
 }

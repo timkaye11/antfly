@@ -16,6 +16,7 @@
 const std = @import("std");
 const addRuntimeTestFilters = @import("../../../build_support/antfly/test_support.zig").addRuntimeTestFilters;
 const compileFiltersWithAnchors = @import("../../../build_support/antfly/test_support.zig").compileFiltersWithAnchors;
+const addFilteredTestRunArtifactWithRuntimeFilters = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifactWithRuntimeFilters;
 const addFilteredTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifact;
 const addCuratedTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addCuratedTestRunArtifact;
 const selectTestFilters = @import("../../../build_support/antfly/test_support.zig").selectTestFilters;
@@ -33,6 +34,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const antfly_test_mod = options.antfly_test_mod;
     const native_query_maintenance_filters = [_][]const u8{
         "db native checkpoint warming",
+        "db native checkpoint discovery",
         "db idle dense query captures",
         "external lake native warming",
         "source vector payloads debt policy bounds background deferral",
@@ -57,6 +59,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "relational cumulative prepares",
         "relational preparation budget",
         "relational transform preparation releases",
+        "trigger prepared DOM owns one row authority",
+        "SQL trigger document candidates share native null provenance for OLD NEW and selected writes",
+        "SQL trigger AFTER row dispatcher admits one captured attachment for ordered FK interleaving",
+        "distributed txn trigger coordinator prepares generated FK rows once and runs empty child statements",
+        "SQL relation lifetime native participant records pin actual images across every decision mutation",
+        "SQL relation lifetime integrity preparation retains trusted lookup minter and rejects owner substitution",
+        "native local frozen cut proves actual sequence and owner without inventing raft positions",
+        "internal batch owner",
         "db transaction recovery",
     };
     const row_preparation_tests = b.addTest(.{
@@ -72,14 +82,21 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "producer readiness",
         "derived coverage outcome transitions are exclusive and idempotent",
         "graph projection preserves numeric literals in enrichment metadata and templates",
+        "db control-only publication preserves empty catalog while real user mutations remain conservative across cold reopen",
     };
     const producer_receipt_tests = b.addTest(.{
+        .name = "producer-receipt-tests",
         .root_module = antfly_test_mod,
         .filters = &producer_receipt_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        // The curated native macOS Debug closure measured 7 GiB. Retain
+        // headroom without changing other host/profile claims.
+        .max_rss = if (b.graph.host.result.os.tag == .macos and antfly_test_mod.optimize == .debug) 9 * 1024 * 1024 * 1024 else 0,
     });
+    const producer_receipt_run = addCuratedTestRunArtifact(b, producer_receipt_tests, &producer_receipt_filters);
+    producer_receipt_run.addArg("--require-no-skips");
     b.step("antfly-storage-producer-receipts-test", "Run primary revision receipt and cached graph publication regressions")
-        .dependOn(&addCuratedTestRunArtifact(b, producer_receipt_tests, &producer_receipt_filters).step);
+        .dependOn(&producer_receipt_run.step);
     const relationship_identity_filters = [_][]const u8{
         "db graph endpoint cleanup pages",
         "db graph endpoint cleanup transaction graph effects",
@@ -90,8 +107,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "bulk append index",
         "graph relationship integration",
         "graph relationship artifact identity",
-        "derived log record",
-        "derived log relationship identities",
+        "derived batch clone preserves graph relationship identity",
         "k shortest paths preserve",
         "fact temporal predicates",
         "exact two-edge pattern preserves",
@@ -122,7 +138,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "graph projection pages account for complete relationship identities",
         "graph artifact mapping and source clones release partial allocations",
         "graph pattern path conversion releases partial relationship allocations",
-        "graph replay truncated relationship fields release all allocations",
         "db algebraic path conversion preserves provenance under allocation failures",
         "portable backup relationships preserve parallel identities and arbitrary endpoints",
         "relationship predicate roots reject every nonobject JSON type",
@@ -170,7 +185,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addFilteredTestRunArtifact(b, retirement_tests).step);
     const ordered_artifact_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "document extraction metadata fingerprint", "document extraction v5 fingerprint", "document extraction checksum", "document extraction rejects a malformed digest", "document extraction verified fingerprints", "document extraction fingerprint binds", "shared PDF enrollment skips completed metadata", "ordered artifact inventory", "storage.db.derived.apply_state", "artifact footprint", "artifact publication upload", "artifact publication compact transport", "db derived coverage snapshot", "db dense target reads atomic outcome and source coverage snapshot", "db dense target reads atomic artifact and source coverage snapshot", "online admission facts are unbound", "native source admission", "api module compiles", "metadata module compiles", "db lookup includes chunk artifacts", "db search includes chunk artifacts", "db scan includes chunk artifacts", "db lookup does not load chunks", "db lookup loads chunks" },
+        .filters = &.{ "document extraction metadata fingerprint", "document extraction v5 fingerprint", "document extraction checksum", "document extraction rejects a malformed digest", "document extraction verified fingerprints", "document extraction fingerprint binds", "shared PDF enrollment skips completed metadata", "ordered artifact inventory", "storage.db.derived.apply_state", "artifact footprint", "artifact publication upload", "artifact publication compact transport", "db derived coverage snapshot", "db dense target reads atomic outcome and source coverage snapshot", "db dense target reads atomic artifact and source coverage snapshot", "online admission facts are unbound", "native source admission", "api module compiles", "metadata module compiles", "db lookup includes chunk artifacts", "db search includes chunk artifacts", "db scan includes chunk artifacts", "db lookup loads chunks", "DAG field ownership survives" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-ordered-artifact-test", "Run ordered artifact inventory, wire, and durable owner regressions")
@@ -182,21 +197,47 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.derived.index_repair_state",
             "db dense shadow activation rejects surplus candidate coverage",
             "db paused dense repair resumes its durable candidate after restart",
+            "db dense repair durably yields and resumes",
+            "db full text repair yields resumes after reopen",
+            "index repair resumes promptly only for runnable material progress",
+            "storage owner reports a resumable full text repair page",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-storage-repair-activation-test", "Run bounded index activation, coverage, and candidate-resume regressions")
         .dependOn(&addFilteredTestRunArtifact(b, repair_activation_tests).step);
     const db_enrichment_filters: []const []const u8 = selectTestFilters(b, &.{
+        "ordered materialized chunk embeddings recover from shared transport pressure",
+        "ordered materialized chunk embeddings keep the receipt barrier under transport pressure",
+        "ordered standalone sparse chunks keep the receipt barrier under transport pressure",
+        "ordered artifact inventory chunk vector callback publishes and retires without reinference after acceptance",
+        "ordered artifact inventory accepted asset callback waits for graph publication including absence",
+        "ordered artifact inventory deferred asset callback completes graph without reinference",
+        "ordered artifact inventory unit chunk callback reconstructs publishes and retires accepted inputs",
+        "ordered artifact inventory chunk callback waits for acceptance and atomically publishes empty streams",
+        "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
+        "ordered resolver preparation binds output to exact source and configured generation",
+        "model aware media ordered generation publishes beyond 4095 chunks and resumes private pages after reopen",
         "#1210",
+        "relational prepared writes validate orphan vector receipts",
         "db public artifact reprocess accepts durable work despite unrelated provider retries",
+        "extraction receipt requires its own publication witness",
+        "explicit retry keeps the scheduling deadline and starts fresh attempt accounting",
         "db public extraction budget rejection publishes a failure manifest",
         "db document extraction manifest inspection and reprocess API",
+        "db execution policy retains legacy local asset publications",
+        "db document extraction completes image OCR with reader producer",
+        "structured Reader stores attribution only for its matching complete text",
+        "structured Reader persists mixed attribution with authenticated text spans",
+        "db document extraction reads extensionless TIFF and BMP through a raster-only reader",
+        "encoded attachment execution limits apply per media",
+        "PDF page embedding identity covers source",
         "db artifact manifest list",
         "db generic artifact repair queue",
         "db successful asset publication clears terminal debt",
         "db artifact repair kind",
         "source vector sealed backup",
+        "source vector checkpoint serves filtered dense reads",
         "db shared repair completion",
         "db repair completion cannot clear debt behind terminal coverage",
         "db resolver workers recover pending journal targets after reopen without new writes",
@@ -222,8 +263,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.db.db.test.db retryable chunked producer does not block independent dense publication",
         "storage.db.db.test.db retryable asset producer batches do not block independent dense publication",
         "storage.db.db.test.db asset consumes another asset artifact and re-derives on upstream change",
+        "db mixed extraction batches retain document checkpoint ownership in either order",
         "storage.db.db.test.db asset consuming asset validates upstream references at admission",
-        "generic scalar chunks reject stale upstream and fence publication",
+        "generic scalar chunks reject stale upstream and fence seed replacements",
+        "grouped source upstream receipt narrows to the group unit, not the whole raw document",
         "asset preparation is lazy and byte bounded across retryable provider batches",
         "asset planning groups interleaved providers",
         "asset producer neighbor context samples local graph adjacency into the input and skip state",
@@ -292,6 +335,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "prepared document source cache isolates credentials and reuses bytes",
         "prepared document source cache accounts retained bytes through eviction",
         "prepared document cache single-flights concurrent PDF variants and drains leases",
+        "prepared document cache detaches a timed-out waiter without canceling the flight",
         "document unit spool admits replay memory before opening a read transaction",
         "document publication spool reads ordered segments with one transaction",
         "document publication spool admits replay memory before opening a read transaction",
@@ -299,7 +343,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "inference timeout policy avoids inline retry storms",
         "inference recovery is scoped by model and backend",
         "asset inference recovery uses one identity from plan through provider call",
-        "post-provider deadline records timeout recovery before returning",
+        "post-provider caller deadline records a metric without changing admission",
         "budgeted document download composes with materialization accounting",
         "retained document collection allocations compose with the hard working-set cap",
         "document replay payloads are admitted before persistent allocation",
@@ -315,21 +359,26 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "document extraction missing model and truncated OCR are actionable terminal unit failures",
         "asset batch fallback isolates malformed envelope and preserves typed mixed results",
         "asset batch fallback keeps the logical request retry budget",
+        "shared PDF consumers borrow one window and retain independent typed results",
+        "enrichment PDF preparers retain owner cancellation across operation retries",
         "document-wide OCR resource failure preserves units and marks pending pages",
         "OCR pending metadata construction is allocation-failure safe",
         "OCR text selection preserves dense embedded numeric tables",
         "numeric recall limits preserve embedded text without exhausting scratch memory",
         "PDF render quality warning preserves prior diagnostics and fallback reason",
         "PDF render deadline installs an active monotonic cancellation probe",
+        "PDF operation timeouts retain their stage and request retry ownership",
+        "PDF inspection budget excludes downstream time without replenishing work",
         "OCR control-plane batch ceiling is absolute",
         "generated media staging follows pending work",
         "generated text provider config is validated while parsing extraction config",
         "PDF text regions use reconstructed output spans",
         "native text diagnostics distinguish extraction completion and semantic coverage",
+        "document unit chunk publication preserves observed glyph mappings",
         "native text neutral provenance owns nested JSON through allocation failure",
         "document extraction parses independent native text policy and quality",
+        "execution budgets preserve extraction fingerprints",
         "document extraction client clone owns native metadata arrays",
-        "document extraction runtime fingerprints independent native quality and policy without OCR",
         "ordered artifact inventory typed unit payload",
         "public enrichment validation rejects invalid execution and producer config",
         "transcriber shorthand expands to a document extraction producer",
@@ -353,6 +402,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "recordings in video containers take the transcription route",
         "transcript spans split a timed phrase at sentence ends using its words",
         "db canonical hierarchy traversal rejects typed retrieval controls",
+        "leann synchronous document provenance pins revisions and tolerates inference float variation",
+        "db paper evaluation",
+        "db document extraction pins provider generation across batches rows and final preparation",
         "db templated dense artifact reuse follows the resolved model revision",
         "db templated dense backfill batches rendered text and preserves media",
         "db templated dense retry preserves document debt and independent text progress",
@@ -360,8 +412,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db templated dense batches respect provider item ceilings",
         "dense text batch boundary preserves limits order cancellation and allocation cleanup",
         "dense text planning retains metadata-only custom provider compatibility",
-        "dense text planning fences legacy model revisions before returning results",
-        "dense grouped parts fence revisions and consume the captured lease",
+        "commit requirements dense text rejects revision-bearing legacy execution before dispatch",
+        "commit requirements dense grouped parts require and consume the captured lease",
+        "commit requirements dense text batches reject a deployment after inference",
         "dense text metadata checks cancellation before and after its snapshot",
         "dense capability snapshots prefer controlled leases over legacy discovery",
         "dense text planning rejects expired requests before discovery",
@@ -376,12 +429,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "pending document-unit dense embedding collection releases every failed allocation",
         "pending document-unit sparse embedding collection releases every failed allocation",
         "pending document-unit chunk sources append atomically under allocation failure",
+        "db graph fact orphan stages recover after reopen with no replay debt",
         "db document extraction completes audio transcription with transcriber producer",
         "db document extraction transcript segments time chunk artifacts",
         "db document extraction keeps diarized speakers through reopen",
         "db public artifact lookup strips private hierarchy metadata without changing internal records",
         "db hierarchy navigation seeks only the descriptor blocks needed by the page",
         "db hierarchy cursor binds every unit artifact revision under its source",
+        "db artifact member navigation reads selected logical chunks without whole-source completion",
+        "db _hierarchy graph traverses _contains edges in position order with edge properties",
+        "db query.bool.filter reachable and similar membership predicates lower to doc_id",
         "enrichment provider deadlines and progress cross native clock boundaries",
         "db merge artifact import holds both apply locks through copy failure",
         // Preserve the additional selections from the former focused DB root.
@@ -419,6 +476,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.db.db.test.db enrichment repair never clears a newer failure revision",
         "storage.db.db.test.db enrichment restart supervisor recovers transient start failures",
         "storage.db.db.test.db enrichment status changes notify query visibility hook",
+        "storage.db.db.test.db enrichment status changes notify only after atomic publication",
+        "storage.db.db.test.db enrichment status changes notify after discarding corrupt optional cursors",
         "storage.db.db.test.db enrichment status does not wait for lifecycle mutation",
         "storage.db.db.test.db enrichments precomputed watermark advances across replay entries without enrichment debt",
         "storage.db.db.test.db enrichments precomputes generated enrichments into the committed batch",
@@ -499,12 +558,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "enrichment inline backoff wakes for teardown before and during wait admission",
         "storage.db.enrichment.enrichment_runtime.test.foreground enrichment catch-up guard has a monotonic deadline",
         "storage.db.enrichment.enrichment_runtime.test.foreground enrichment catch-up treats cancellation as a waiter outcome",
+        "enrichment cancellation recovery reserves one replay pass without resetting debt",
+        "enrichment cancellation distinguishes PDF deadlines and asset invocation failures",
+        "enrichment cancellation defers dense sparse and multimodal provider calls without inline retry",
+        "enrichment boundary failure readmission preserves durable debt and bounds crash reopen",
         "storage.db.enrichment.enrichment_runtime.test.isolated enrichment request does not advance when durable parking fails",
         "storage.db.enrichment.enrichment_runtime.test.optional enrichment reads never classify contention as source absence",
         "storage.db.enrichment.enrichment_state.test.enrichment apply state works with lsm backend store",
         "storage.db.enrichment.enrichment_state.test.enrichment apply state works with memory backend store",
         "storage.db.enrichment.enrichment_state.test.enrichment projection checkpoint persists status and identity fields",
         "storage.db.enrichment.enrichment_state.test.enrichment projection checkpoint rejects malformed structured state",
+        "storage.db.enrichment.enrichment_state.test.enrichment status publication keeps progress advanced before write admission",
         "storage.db.enrichment.enrichment_state.test.enrichment replay cursor rejects corruption",
         "storage.db.enrichment.enrichment_state.test.enrichment replay cursor round trips and clears independently",
         "storage.db.enrichment.enrichment_state.test.enrichment state lsm point loads do not clone mutable snapshot",
@@ -561,6 +625,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "durable enrichment server retry deadline survives restart without early execution",
         "durable enrichment scoped retry",
         "scoped retry workset",
+        "document extraction generated OCR rejects malformed envelopes",
         "db scoped retry workset",
         "model aware media URL fields",
         "provider retry guidance preserves server minimum beyond bounded worker backoff",
@@ -588,7 +653,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "inference timeout policy avoids inline retry storms",
         "inference recovery is scoped by model and backend",
         "asset inference recovery uses one identity from plan through provider call",
-        "post-provider deadline records timeout recovery before returning",
+        "post-provider caller deadline records a metric without changing admission",
         "PDF render memory budget jointly bounds scratch and retained output",
         "PDF separately owned invocation budget follows allocator ownership",
         "budgeted document download composes with materialization accounting",
@@ -601,13 +666,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "numeric recall limits preserve embedded text without exhausting scratch memory",
         "PDF render quality warning preserves prior diagnostics and fallback reason",
         "PDF render deadline installs an active monotonic cancellation probe",
+        "PDF operation timeouts retain their stage and request retry ownership",
+        "PDF inspection budget excludes downstream time without replenishing work",
         "generated text provider config is validated while parsing extraction config",
         "PDF text regions use reconstructed output spans",
         "native text diagnostics distinguish extraction completion and semantic coverage",
+        "document unit chunk publication preserves observed glyph mappings",
         "native text neutral provenance owns nested JSON through allocation failure",
         "document extraction parses independent native text policy and quality",
+        "execution budgets preserve extraction fingerprints",
         "document extraction client clone owns native metadata arrays",
-        "document extraction runtime fingerprints independent native quality and policy without OCR",
         "ordered artifact inventory typed unit payload",
         "public enrichment validation rejects invalid execution and producer config",
         "transcriber shorthand expands to a document extraction producer",
@@ -631,6 +699,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "recordings in video containers take the transcription route",
         "transcript spans split a timed phrase at sentence ends using its words",
         "db canonical hierarchy traversal rejects typed retrieval controls",
+        "leann synchronous document provenance pins revisions and tolerates inference float variation",
+        "db paper evaluation",
+        "db document extraction pins provider generation across batches rows and final preparation",
         "db templated dense artifact reuse follows the resolved model revision",
         "db templated dense backfill batches rendered text and preserves media",
         "db templated dense retry preserves document debt and independent text progress",
@@ -638,8 +709,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db templated dense batches respect provider item ceilings",
         "dense text batch boundary preserves limits order cancellation and allocation cleanup",
         "dense text planning retains metadata-only custom provider compatibility",
-        "dense text planning fences legacy model revisions before returning results",
-        "dense grouped parts fence revisions and consume the captured lease",
+        "commit requirements dense text rejects revision-bearing legacy execution before dispatch",
+        "commit requirements dense grouped parts require and consume the captured lease",
+        "commit requirements dense text batches reject a deployment after inference",
         "dense text metadata checks cancellation before and after its snapshot",
         "dense capability snapshots prefer controlled leases over legacy discovery",
         "dense text planning rejects expired requests before discovery",
@@ -673,11 +745,23 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "each execution lane persists and clears its own replay cursor scope",
         "asset producer runtime accepts an unrequested boundary-model schema_version upgrade",
         "asset producer runtime batch path accepts an unrequested boundary-model schema_version upgrade",
+        "graph artifact mappings can project accepted extractor identity",
+        "streamed full text projection reuses analyzed text across OCR proof revisions",
+        "artifact seed extractor evidence is declared for row and envelope imports",
+        "db artifact seed stores extractor provenance as user declared without inference",
+        "db artifact seeds accept extracted units with pages, transcripts and unit-scoped chunks",
+        "document reader provenance marker is installed only for the v10 catalog floor",
+        "partial OCR recovery keeps the producer of retained text",
+        "whole OCR recovery attributes the accepted bytes of each crop",
         "db dense index consuming a chunk-then-embed source via plural sources config converges its target counter",
         "runUntilIdle no-progress guard fails fast with a named stuck-index diagnostic",
         "target advance stuck tracking records first-seen time and clears on success",
+        "db durable replay notification",
+        "WS5 hosted replay retirement is leader-gated: the leader bounds the journal, a non-leader never retires",
+        "WS5 runUntilIdle drains journal retirement to completion at credit capacity",
     });
     const lib_db_enrichment_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = compileFiltersWithAnchors(b, &.{"api module compiles"}, db_enrichment_filters),
     });
@@ -686,9 +770,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_enrichment_step.dependOn(&run_lib_db_enrichment_tests.step);
 
     const lib_db_query_default_filters = [_][]const u8{
+        "optional numeric range",
         "(#1095)",
         "db query drops full text hits whose stored document row was deleted directly from the store",
         "db native document filters preserve paged totals across representations",
+        "db document SQL sessions deliver typed timestamp cells and compare pushed conditions",
+        "db aggregation reruns read declared doc-value columns instead of stored documents",
         "db text totals require presence proof beyond the requested page",
         "db document extraction chunks units through source artifact enrichment",
         "composed fusion preserves the coordinator reranker window",
@@ -701,8 +788,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "storage.db.db.test.db dense ",
         "storage.db.db.test.db sparse ",
         "storage.db.db.test.db graph ",
-        "derived log record binary round trips",
-        "derived log relationship identities select",
+        "derived batch clone preserves graph relationship identity",
         "graph replay node clears do not subsume independently owned fact deletions",
         "graph relationship artifact identity is versioned and owner scoped",
         "storage.db.db.test.db search ",
@@ -816,15 +902,22 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .dependOn(&addCuratedTestRunArtifact(b, parent_match_all_tests, &parent_match_all_filters).step);
     const logical_db_tests = b.addTest(.{
         .root_module = antfly_test_mod,
-        .filters = &.{ "logical query primary", "logical query sort", "logical source certificates" },
+        .filters = &.{
+            "logical query primary",
+            "logical query sort",
+            "logical source certificates",
+            "bounded stored residual",
+            "prepared pattern filters retain lazy regex allocator ownership",
+        },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     const logical_db_step = b.step("logical-field-db-test", "Run logical-field native primary and indexed query contracts");
     logical_db_step.dependOn(&addFilteredTestRunArtifact(b, logical_db_tests).step);
-    const source_proof_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const source_proof_tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .root_module = b.createModule(.{
         .root_source_file = b.path("pkg/antfly-embedded/src/storage/source_proof_registry.zig"),
         .target = antfly_test_mod.resolved_target,
         .optimize = antfly_test_mod.optimize,
+        .imports = &.{.{ .name = "antfly_platform", .module = antfly_test_mod.import_table.get("antfly_platform").? }},
     }) });
     const source_proof_run = b.addRunArtifact(source_proof_tests);
     logical_db_step.dependOn(&source_proof_run.step);
@@ -867,6 +960,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_text_query_step.dependOn(&run_lib_db_text_query_tests.step);
 
     const native_artifact_stream_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{ "native asset members hydrate source authority and revision identity", "native unit ancestry uses its configured producer name", "native member logical filters use parent values and shared verification budgets", "missing modality producers and transcription failures remain incomplete" },
     });
@@ -874,7 +968,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lib_db_result_shape_tests = b.addTest(.{
         .root_module = antfly_test_mod,
         .filters = &.{
+            "externalizeSearchResultArtifactIds",
             "native asset members hydrate source authority and revision identity",
+            "direct PDF member",
             "native unit ancestry uses its configured producer name",
             "native member logical filters use parent values and shared verification budgets",
             "missing modality producers and transcription failures remain incomplete",
@@ -910,8 +1006,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db search marks a truncated fused candidate union as a lower bound",
             "fuseNamedSets deduplicates aliases by ordinal when complete",
             "fuseNamedSets drops conflicting source hit ordinals",
-            "applyGraphUnion deduplicates by ordinals when hit pages are complete",
-            "applyGraphIntersection uses ordinals when hit pages are complete",
             "reshapeChunkBackedResult uses the best descendant relevance score and distance",
             "reshapeChunkBackedResult groups matching chunks by unit",
             "unit grouping independently batch-hydrates projected unit and deduplicated source ancestors",
@@ -927,8 +1021,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     const run_lib_db_result_shape_tests = addFilteredTestRunArtifact(b, lib_db_result_shape_tests);
     lib_db_query_step.dependOn(&run_lib_db_result_shape_tests.step);
+    const alias_provenance_run = addFilteredTestRunArtifactWithRuntimeFilters(b, lib_db_result_shape_tests, &.{ "externalizeSearchResultArtifactIds", "direct PDF member" });
+    b.step("antfly-index-alias-provenance-test", "Verify repeated member identity conversion and allocation cleanup")
+        .dependOn(&alias_provenance_run.step);
 
     const lib_db_reopen_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = &.{
             "storage.db.db.test.db reopens persisted",
@@ -950,6 +1048,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     lib_db_reopen_step.dependOn(&run_lib_db_reopen_tests.step);
 
     const lib_db_txn_tests = b.addTest(.{
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = antfly_test_mod,
         .filters = selectTestFilters(b, &.{
             "storage.db.db.test.db writes and reads timestamp",
@@ -966,6 +1065,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "coordinator recovery durably aborts a stale prepared transaction",
             "idempotent begin upgrades a legacy transaction coordinator role",
             "transaction participant batch",
+            "version predicate conflict",
             "transaction trace retains every key",
             "relational integrity ",
             "distributed txn deferred reference handoff",

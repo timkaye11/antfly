@@ -96,7 +96,16 @@ def sync_detailed(
     """Register or replace an artifact enrichment
 
      Registers a table-level generated artifact definition. Reusing the same
-    artifact name replaces the existing mapping. Chunk or asset enrichments
+    artifact name replaces the existing mapping.
+    Omitting all producer fields (producer and transcriber)
+    on an existing same-kind artifact retains its admitted producer. Supplying
+    any one of these fields explicitly replaces the producer; mutually
+    exclusive spellings cannot be combined. Execution-policy updates persist
+    separately from publication authority, without reading credentials,
+    reconstructing the recipe, or invalidating completed output.
+    Changing execution alone preserves completed artifacts; changing producer
+    semantics may invalidate them. Use explicit reprocessing for incomplete
+    or all existing work. Chunk or asset enrichments
     may set `full_text_index: true` to map generated text into the table's
     default full-text index.
 
@@ -105,7 +114,14 @@ def sync_detailed(
         artifact_name (str):
         body (EnrichmentConfig): Inline managed enrichment definition. Enrichments materialize
             generated artifacts before indexing and may target source rows or previously generated
-            artifact streams.
+            artifact streams. An asset enrichment with no producer and no input (no field, template or
+            source artifact) is maintained outside Antfly: only artifact seeds write it
+            (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are
+            accepted unconditionally, a differing value always replaces the stored one, a seed-only
+            transform needs no `expected_version`, and source rewrites keep it. Reads report it with
+            `origin: external`. Chunk collections and asset producers may consume it: they bind to its
+            seeded bytes and are regenerated when a seed changes them. Full-text projection of the
+            asset itself may not.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -138,7 +154,16 @@ def sync(
     """Register or replace an artifact enrichment
 
      Registers a table-level generated artifact definition. Reusing the same
-    artifact name replaces the existing mapping. Chunk or asset enrichments
+    artifact name replaces the existing mapping.
+    Omitting all producer fields (producer and transcriber)
+    on an existing same-kind artifact retains its admitted producer. Supplying
+    any one of these fields explicitly replaces the producer; mutually
+    exclusive spellings cannot be combined. Execution-policy updates persist
+    separately from publication authority, without reading credentials,
+    reconstructing the recipe, or invalidating completed output.
+    Changing execution alone preserves completed artifacts; changing producer
+    semantics may invalidate them. Use explicit reprocessing for incomplete
+    or all existing work. Chunk or asset enrichments
     may set `full_text_index: true` to map generated text into the table's
     default full-text index.
 
@@ -147,7 +172,14 @@ def sync(
         artifact_name (str):
         body (EnrichmentConfig): Inline managed enrichment definition. Enrichments materialize
             generated artifacts before indexing and may target source rows or previously generated
-            artifact streams.
+            artifact streams. An asset enrichment with no producer and no input (no field, template or
+            source artifact) is maintained outside Antfly: only artifact seeds write it
+            (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are
+            accepted unconditionally, a differing value always replaces the stored one, a seed-only
+            transform needs no `expected_version`, and source rewrites keep it. Reads report it with
+            `origin: external`. Chunk collections and asset producers may consume it: they bind to its
+            seeded bytes and are regenerated when a seed changes them. Full-text projection of the
+            asset itself may not.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -175,7 +207,16 @@ async def asyncio_detailed(
     """Register or replace an artifact enrichment
 
      Registers a table-level generated artifact definition. Reusing the same
-    artifact name replaces the existing mapping. Chunk or asset enrichments
+    artifact name replaces the existing mapping.
+    Omitting all producer fields (producer and transcriber)
+    on an existing same-kind artifact retains its admitted producer. Supplying
+    any one of these fields explicitly replaces the producer; mutually
+    exclusive spellings cannot be combined. Execution-policy updates persist
+    separately from publication authority, without reading credentials,
+    reconstructing the recipe, or invalidating completed output.
+    Changing execution alone preserves completed artifacts; changing producer
+    semantics may invalidate them. Use explicit reprocessing for incomplete
+    or all existing work. Chunk or asset enrichments
     may set `full_text_index: true` to map generated text into the table's
     default full-text index.
 
@@ -184,7 +225,14 @@ async def asyncio_detailed(
         artifact_name (str):
         body (EnrichmentConfig): Inline managed enrichment definition. Enrichments materialize
             generated artifacts before indexing and may target source rows or previously generated
-            artifact streams.
+            artifact streams. An asset enrichment with no producer and no input (no field, template or
+            source artifact) is maintained outside Antfly: only artifact seeds write it
+            (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are
+            accepted unconditionally, a differing value always replaces the stored one, a seed-only
+            transform needs no `expected_version`, and source rewrites keep it. Reads report it with
+            `origin: external`. Chunk collections and asset producers may consume it: they bind to its
+            seeded bytes and are regenerated when a seed changes them. Full-text projection of the
+            asset itself may not.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -215,7 +263,16 @@ async def asyncio(
     """Register or replace an artifact enrichment
 
      Registers a table-level generated artifact definition. Reusing the same
-    artifact name replaces the existing mapping. Chunk or asset enrichments
+    artifact name replaces the existing mapping.
+    Omitting all producer fields (producer and transcriber)
+    on an existing same-kind artifact retains its admitted producer. Supplying
+    any one of these fields explicitly replaces the producer; mutually
+    exclusive spellings cannot be combined. Execution-policy updates persist
+    separately from publication authority, without reading credentials,
+    reconstructing the recipe, or invalidating completed output.
+    Changing execution alone preserves completed artifacts; changing producer
+    semantics may invalidate them. Use explicit reprocessing for incomplete
+    or all existing work. Chunk or asset enrichments
     may set `full_text_index: true` to map generated text into the table's
     default full-text index.
 
@@ -224,7 +281,14 @@ async def asyncio(
         artifact_name (str):
         body (EnrichmentConfig): Inline managed enrichment definition. Enrichments materialize
             generated artifacts before indexing and may target source rows or previously generated
-            artifact streams.
+            artifact streams. An asset enrichment with no producer and no input (no field, template or
+            source artifact) is maintained outside Antfly: only artifact seeds write it
+            (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are
+            accepted unconditionally, a differing value always replaces the stored one, a seed-only
+            transform needs no `expected_version`, and source rewrites keep it. Reads report it with
+            `origin: external`. Chunk collections and asset producers may consume it: they bind to its
+            seeded bytes and are regenerated when a seed changes them. Full-text projection of the
+            asset itself may not.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

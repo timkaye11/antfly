@@ -52,7 +52,7 @@ const raft_reconciler = @import("../raft/reconciler.zig");
 const read_gate = @import("../raft/read_gate.zig");
 const raft_shard_ops = @import("../raft/shard_ops.zig");
 const raft_state_machine = @import("../raft/state_machine/mod.zig");
-const peer_resolver = @import("../raft/peer_resolver.zig");
+const peer_resolver = @import("../replication/peer_resolver.zig");
 const raft_vopr = @import("../raft/vopr_harness.zig");
 const raft_transport = @import("../raft/transport/mod.zig");
 const transition_runtime = @import("../raft/transition_runtime.zig");
@@ -1222,12 +1222,17 @@ pub fn mirrorGroupBatchToActiveReplicas(
         if (cluster.node(i).status(group_id) != .active) continue;
         var response = try client.fetchGroupBatch(base_uri, group_id, table_name, body);
         defer response.deinit(client.alloc);
-        // This coarse fixture has no DataServer repair scheduler. Own the
-        // bounded initial-index materialization through the production repair
-        // endpoint before treating the mirrored replica as query-ready.
+        // This coarse fixture has no DataServer repair scheduler, so nothing
+        // else will ever wait out a scheduler-paced retry backoff on this
+        // repair's behalf; `force` tells the synchronous fallback that this
+        // call is the next attempt and must not stall behind that backoff
+        // (see `req.force`'s handling in repairIndexGenerationIssuesWithRequest).
+        // Own the bounded initial-index materialization through the
+        // production repair endpoint before treating the mirrored replica as
+        // query-ready.
         for (0..40) |_| {
             var repair = try client.fetchGroupArtifactRepairRun(base_uri, group_id, table_name,
-                \\{"target":"index","index_name":"full_text_index_v0","limit":16}
+                \\{"target":"index","index_name":"full_text_index_v0","limit":16,"force":true}
             );
             defer repair.deinit(client.alloc);
             var result = try std.json.parseFromSlice(struct { debt_remaining: bool, has_more: bool }, cluster.alloc, repair.body, .{ .ignore_unknown_fields = true });
@@ -3466,13 +3471,25 @@ const TestDescriptorFactory = struct {
                     .pre_vote = false,
                     .check_quorum = true,
                     .step_down_on_removal = true,
+                    // Deterministic per-node jitter, derived the same way as
+                    // the production metadata/data Raft runtimes
+                    // (metadata/runtime.zig, data/runtime.zig). Without it
+                    // every simulated node shares the same election_tick
+                    // countdown and, once in lockstep, candidates campaign
+                    // and collide on every tick under resource pressure
+                    // (split vote that never resolves). Seeding from the
+                    // sim's own (group_id, local_node_id) keeps exact replay
+                    // reproducible -- it must never come from host entropy.
+                    .random_seed = raft_host.stableRandomSeed(record.group_id, record.local_node_id),
                     .trace_logger = if (self.trace_group_id == record.group_id) self.trace_logger else null,
                 },
                 .storage = store.storage(),
             },
             .bootstrap = switch (record.bootstrap_mode) {
+                .quepaxa_genesis => unreachable,
                 .empty => .empty,
                 .persisted => .persisted,
+                .native_raft_return => return error.ReplicaAdmissionRejected,
                 .fetch_snapshot => .persisted,
             },
         };
@@ -4856,7 +4873,20 @@ pub const MetadataHttpClusterVopr = struct {
         return self.backend_runtimes[index].ptr();
     }
 
+    /// Give a suspended wire delivery time to complete before advancing
+    /// elections. Skip the round if a nested call would wait on itself.
+    fn waitForSerializedDrain(self: *MetadataHttpClusterVopr) !bool {
+        if (!self.virtual_network.serializedDrainBusy()) return true;
+        const io = self.backendRuntime(0).io() orelse return false;
+        for (0..4096) |_| {
+            try io.sleep(.fromMilliseconds(1), .awake);
+            if (!self.virtual_network.serializedDrainBusy()) return true;
+        }
+        return false;
+    }
+
     pub fn stepAll(self: *MetadataHttpClusterVopr) anyerror!void {
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         for (self.cluster.node_live) |live| if (!live) return error.SimulationNodeUnavailable;
@@ -4892,6 +4922,7 @@ pub const MetadataHttpClusterVopr = struct {
     }
 
     pub fn stepAllExcept(self: *MetadataHttpClusterVopr, stalled_index: usize) anyerror!void {
+        if (!try self.waitForSerializedDrain()) return;
         self.scheduler_gate.lock();
         defer self.scheduler_gate.unlock();
         std.debug.assert(stalled_index < self.cluster.nodes.len);
@@ -6862,6 +6893,7 @@ pub const MetadataAdminVoprSource = struct {
                 .routing_snapshot = routingSnapshot,
                 .linearizable_routing_snapshot = linearizableRoutingSnapshot,
                 .free_routing_snapshot = freeRoutingSnapshot,
+                .privacy_policy_binding = privacyPolicyBinding,
                 .validate_publication = validatePublication,
                 .validate_table_publication = validateTablePublication,
                 .free_admin_snapshot = freeAdminSnapshot,
@@ -6894,6 +6926,21 @@ pub const MetadataAdminVoprSource = struct {
         };
     }
 
+    fn privacyPolicyBinding(ptr: *anyopaque, table_name: []const u8, request: api_operation.RequestContext) !metadata_api.PrivacyPolicyBinding {
+        try request.ensureActive();
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        const budget: api_table_catalog.RoutingBudget = .{
+            .deadline_ns = request.deadline_ns,
+            .io = request.deadline_io,
+            .cancellation = request.cancellation,
+        };
+        const target = try authoritativePublicApiRoutingNode(self.node, budget, null);
+        target.cluster.scheduler_gate.lock();
+        defer target.cluster.scheduler_gate.unlock();
+        const store = target.sim().runtime.svc.host.owned_metadata_store orelse return error.MissingMetadataStore;
+        return store.capturePrivacyPolicyBinding(target.cluster.alloc, target.cluster.metadata_group_id, table_name, budget);
+    }
+
     fn systemCatalog(ptr: *anyopaque, alloc: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
         try context.ensureActive();
         const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -6903,21 +6950,123 @@ pub const MetadataAdminVoprSource = struct {
         const group_id = target.cluster.metadata_group_id;
         const result = switch (input) {
             .setting_snapshot => |scope| try store.sqlSettingSnapshotJson(alloc, group_id, scope),
+            .policy_definition_read => |request| try store.policyDefinitionRead(alloc, group_id, request),
             .policy_snapshot => |request| try store.sqlPolicySnapshotJson(alloc, group_id, request.table_id, request.principal, request.database, request.roles),
+            // Public lookups use this stamp for the row-policy proof.
+            .policy_publication_status => |table_id| blk: {
+                if (!context.row_policy_install_authority or table_id == 0) return error.Forbidden;
+                break :blk try store.sqlPolicyPublicationStatusJson(alloc, group_id, table_id);
+            },
             .setting_mutate => return error.Forbidden,
             // VOPR's public catalog façade does not own the private
             // publication/coordination protocols. Keep these explicit so a
             // newly added Call remains visible to exhaustive compilation.
             .resolver_authority_mutate,
-            .native_memory_create,
+            .restore_coordinator_read,
+            .restore_coordinator_progress,
+            .restore_coordinator_receipt,
+            .restore_coordinator_apply,
+            .restore_coordinator_ack,
+            .restore_worker_apply,
+            .backup_cohort_read,
+            .backup_cohort_first,
+            .backup_cohort_write,
             .lake_source_owner_read,
             .lake_index_lifecycle_read,
+            .sql_population_lineage,
+            .sql_snapshot_cohort,
+            .scope_retirement_prepare,
+            .store_report_basis,
+            .quepaxa_replica_admission,
+            .native_raft_return_cutover,
+            .reserve_quepaxa_successor,
+            .quepaxa_successor_plan,
+            .record_quepaxa_successor_readiness,
+            .quepaxa_successor_ready_cut,
+            .quepaxa_replacement_candidate,
+            .activate_quepaxa_successor,
+            .sql_relation_boot_read,
+            .sql_relation_lifetime_page,
+            .sql_relation_boot_submit,
+            .scope_retirement_work,
+            .scope_retirement_manifest,
+            .scope_retirement_submit,
+            .scope_retirement_observation,
+            .table_retirement_prepare,
+            .table_retirement_submit,
+            .table_retirement_receipt,
+            .table_retirement_queue,
+            .table_retirement_effects,
+            .table_retirement_owner_work,
+            .relational_index_status,
+            .relational_index_prepare,
+            .relational_index_begin,
+            .relational_index_admission_status,
+            .relational_index_publish_decide,
+            .relational_index_publish_status,
+            .relational_index_cancel,
+            .relational_index_cancel_status,
+            .sql_index_annotations,
+            .sql_catalog_prepare,
+            .sql_catalog_mutate,
+            .sql_catalog_outcome,
+            .sql_native_index_prepare,
+            .sql_native_index_mutate,
+            .sql_native_index_outcome,
+            .relation_description_mutate,
+            .native_memory_create,
+            .native_memory_drop,
+            .schema_validation_discover,
+            .schema_validation_work,
+            .schema_validation_prepare,
+            .schema_validation_status,
+            .sql_view_mutate,
+            .sql_lock_read,
+            .sql_lock_mutate,
+            .sql_lock_outcome,
+            .sql_prepared_read,
+            .sql_prepared_mutate,
+            .sql_prepared_outcome,
+            .sql_restore_progress,
+            .sql_restore_reserve,
+            .sql_collation_snapshot,
+            .sql_publication_capture_work,
+            .sql_publication_advance,
+            .sql_publication_slot_control,
+            .sql_publication_collection_ack,
+            .sql_authorization_read,
+            .sql_authorization_mutate,
+            .sql_authorization_outcome,
+            .sql_type_mutate,
+            .sql_type_snapshot,
+            .sql_type_bindings,
+            .sql_type_outcome,
+            .sql_cast_mutate,
+            .sql_cast_snapshot,
+            .sql_cast_outcome,
+            .sql_extension_snapshot,
+            .sql_extension_mutate,
+            .sql_extension_outcome,
+            .sql_routine_mutate,
+            .sql_graph_preparation_read,
+            .sql_graph_preparation_admit,
+            .sql_graph_preparation_outcome,
+            .sql_trigger_snapshot,
+            .sql_routine_snapshot,
+            .sql_routine_outcome,
+            .sql_sequence_admission_head,
+            .sql_sequence_snapshot,
+            .sql_column_sequence_handoffs,
+            .sql_sequence_mutate,
+            .sql_sequence_outcome,
+            .sql_sequence_counter_mutate,
+            .sql_sequence_prepare,
+            .sql_sequence_counter_outcome,
             .lake_index_lifecycle_work,
             .lake_index_lifecycle_mutate,
             .relation_replace,
             .relation_schema_mutate,
             .policy_install_snapshot,
-            .policy_publication_status,
             .policy_publication_work,
             .policy_publication_begin,
             .policy_definition_mutate,
@@ -6932,7 +7081,20 @@ pub const MetadataAdminVoprSource = struct {
             .fk_generation_publication_work,
             .fk_generation_publication_decision,
             .fk_generation_publication_source_decision,
+            .relational_index_owner_decision,
+            .schema_validation_owner_read,
+            .schema_validation_receipt_read,
+            .schema_validation_submit,
+            .relational_index_owner_ack,
+            .relational_index_owner_ack_status,
+            .relational_index_source_accept,
+            .relational_index_source_complete,
+            .relational_index_source_accept_status,
             .fk_initial_create_prepare,
+            .query_population_prepare,
+            .query_population_job,
+            .constraint_name_prepare,
+            .constraint_name_check,
             .fk_initial_child_decision,
             .fk_initial_create_begin,
             .fk_initial_create_mutate,
@@ -8530,7 +8692,11 @@ pub const VoprPublicClusterFixture = struct {
             for (self.api_base_uris[0..self.uri_count], 0..) |base_uri, node_index| {
                 if (self.cluster.node(node_index).status(group_id) != .active) continue;
                 for ([_][]const u8{ graph_index_name, api_tables.default_full_text_index_name }) |index_name| {
-                    const body = try std.fmt.allocPrint(self.alloc, "{{\"target\":\"index\",\"index_name\":\"{s}\",\"limit\":16}}", .{index_name});
+                    // `force` tells the synchronous fallback this call is the
+                    // next attempt; this coarse fixture has no DataServer
+                    // scheduler to ever wait out a scheduler-paced retry
+                    // backoff on its behalf (see mirrorGroupBatchToActiveReplicas).
+                    const body = try std.fmt.allocPrint(self.alloc, "{{\"target\":\"index\",\"index_name\":\"{s}\",\"limit\":16,\"force\":true}}", .{index_name});
                     defer self.alloc.free(body);
                     for (0..40) |_| {
                         var response = try repair_client.fetchGroupArtifactRepairRun(base_uri, group_id, "docs", body);

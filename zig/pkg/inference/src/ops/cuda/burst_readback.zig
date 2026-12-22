@@ -21,53 +21,83 @@ const context = @import("context.zig");
 const buffer = @import("buffer.zig");
 const driver = @import("driver.zig");
 const memory = @import("../../runtime/tier/memory.zig");
+const Quota = @import("cache_quota.zig").Quota;
+const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 
 pub const capacity = 128 * 8 * @sizeOf(u32);
 pub const Slot = struct {
     host: buffer.HostBuffer = .{},
     event: driver.CUevent = null,
-    lease: ?memory.AdmissionLease = null,
+    quota: Quota = .none,
     busy: bool = false,
     failed: bool = false,
     generation: u64 = 0,
 
+    /// Explicit legacy raw/outside entry. Managed callers provide NOW B.
     pub fn clear(self: *Slot, ctx: *context.CudaContext) !void {
+        try self.quota.validateLegacyRaw();
+        return self.clearWithCleanup(ctx, .{ .outside_execution = true });
+    }
+    pub fn clearWithCleanup(self: *Slot, ctx: *context.CudaContext, current: Cleanup) !void {
+        try self.quota.validateCleanup(current);
+        try self.clearPayloadChecked(ctx);
+        var retired = self.quota;
+        const generation = self.generation;
+        self.* = .{ .generation = generation }; // consume BEFORE callback reentry
+        retired.releaseAfterSdkDeath(current) catch |err| {
+            self.quota = retired; // registration fails before external callbacks
+            return err;
+        };
+    }
+    /// Payload only: the containing cache owner retires quota after unlocking.
+    pub fn clearPayloadChecked(self: *Slot, ctx: *context.CudaContext) !void {
         errdefer self.failed = true;
-        if (self.busy) {
+        if (self.busy or self.failed) {
             try ctx.synchronize();
             self.busy = false;
         }
         try self.host.freeChecked(ctx);
-        ctx.destroyEvent(self.event);
-        if (self.lease) |*lease| lease.release();
-        const generation = self.generation;
-        self.* = .{ .generation = generation };
+        if (self.event != null) {
+            try ctx.makeCurrent();
+            if (ctx.driver.fns.cuEventDestroy(self.event) != driver.CUDA_SUCCESS) return error.CudaDriverError;
+            self.event = null;
+        }
+        self.failed = false;
     }
 
-    pub fn deinit(self: *Slot, ctx: *context.CudaContext) void {
-        self.clear(ctx) catch {
-            std.log.err("CUDA OCR burst readback could not retire its admitted host buffer", .{});
+    /// A synchronous borrow of the exact cold token; no supplier on this path.
+    pub fn prepareAdmitted(self: *Slot, ctx: *context.CudaContext, lease: *@import("prepared_cache.zig").Lease, current: Cleanup) !bool {
+        if (self.host.ptr != null or self.event != null or self.quota.hasLease() or self.failed or self.busy) return error.InvalidCacheRetirementState;
+        try lease.validatePinnedHost(.burst_readback_host, capacity, current);
+        self.host = buffer.HostBuffer.alloc(ctx, capacity) catch return false;
+        self.quota = lease.publishQuota();
+        self.event = ctx.createStreamEvent() catch {
+            try self.clearWithCleanup(ctx, current);
+            return false;
         };
+        return true;
     }
-
-    pub fn begin(self: *Slot, ctx: *context.CudaContext, source: buffer.DeviceBuffer, bytes: usize) !?Pending {
-        if (self.busy or self.failed or bytes == 0 or bytes > capacity or ctx.debug_graph_capture_active) return null;
+    pub fn beginUnadmitted(self: *Slot, ctx: *context.CudaContext, source: buffer.DeviceBuffer, bytes: usize) !?Pending {
+        if (ctx.video_cache_budget.admission != null or self.quota.hasLease()) return null;
+        if (!self.canBegin(ctx, bytes)) return null;
         if (source.ptr == 0 or source.len < bytes) return error.InvalidShape;
         if (self.host.ptr == null) {
-            var lease: ?memory.AdmissionLease = null;
-            if (ctx.video_cache_budget.admission) |policy|
-                lease = policy.controller.tryAcquire(.gpu, policy.limits, .{ .host_scratch_bytes = capacity }, policy.check_live_memory) catch return null;
-            const host = buffer.HostBuffer.alloc(ctx, capacity) catch {
-                if (lease) |*owned| owned.release();
-                return null;
-            };
-            self.host = host;
-            self.lease = lease;
+            self.host = buffer.HostBuffer.alloc(ctx, capacity) catch return null;
             self.event = ctx.createStreamEvent() catch {
                 self.clear(ctx) catch {};
                 return null;
             };
         }
+        return self.beginPrepared(ctx, source, bytes);
+    }
+
+    fn canBegin(self: *const Slot, ctx: *const context.CudaContext, bytes: usize) bool {
+        return !self.busy and !self.failed and bytes != 0 and bytes <= capacity and !ctx.debug_graph_capture_active;
+    }
+
+    pub fn beginPrepared(self: *Slot, ctx: *context.CudaContext, source: buffer.DeviceBuffer, bytes: usize) !?Pending {
+        if (!self.canBegin(ctx, bytes) or self.host.ptr == null or self.event == null) return null;
+        if (source.ptr == 0 or source.len < bytes) return error.InvalidShape;
         // Set ownership before enqueueing. A copy or event-record failure
         // drains before storage can be reused, exactly as cancellation does.
         self.busy = true;
@@ -100,7 +130,7 @@ pub const Pending = struct {
     /// Do not change context counters, slot state, or model allocations here.
     pub fn wait(self: *Pending) !void {
         try self.ctx.makeCurrent();
-        try self.ctx.driver.check(self.ctx.driver.fns.cuEventSynchronize(self.event));
+        try self.ctx.driver.check(self.ctx.synchronizeEventResult(self.event));
         self.drained = true;
     }
 
@@ -126,24 +156,32 @@ test "LightOnOCR3 CUDA burst readback failed physical free retains ownership and
         fn current(_: driver.CUcontext) callconv(.c) driver.CUresult {
             return driver.CUDA_SUCCESS;
         }
+        fn synchronize(_: driver.CUstream) callconv(.c) driver.CUresult {
+            return driver.CUDA_SUCCESS;
+        }
         fn free(_: ?*anyopaque) callconv(.c) driver.CUresult {
             return if (reject) 1 else driver.CUDA_SUCCESS;
         }
     };
     var controller = memory.AdmissionController{};
-    var slot = Slot{ .generation = 7, .host = .{ .ptr = @ptrFromInt(1), .len = capacity }, .lease = try controller.tryAcquire(.gpu, .{ .host_limit_bytes = capacity }, .{ .host_scratch_bytes = capacity }, false) };
+    var slot = Slot{ .generation = 7, .host = .{ .ptr = @ptrFromInt(1), .len = capacity }, .quota = Quota.fromRawAdmission(try controller.tryAcquire(.gpu, .{ .host_limit_bytes = capacity }, .{ .host_scratch_bytes = capacity }, false)) };
     var ctx: context.CudaContext = undefined;
+    ctx.observation.store(null, .release);
+    ctx.observation_enable_failed.store(false, .release);
     ctx.ctx = @ptrFromInt(1);
     ctx.driver.fns.cuCtxSetCurrent = Fake.current;
     ctx.driver.fns.cuMemFreeHost = Fake.free;
+    ctx.stream = null;
+    ctx.stats = .{};
+    ctx.driver.fns.cuStreamSynchronize = Fake.synchronize;
     Fake.reject = true;
     try std.testing.expectError(error.CudaDriverError, slot.clear(&ctx));
-    try std.testing.expect(slot.failed and slot.host.ptr != null and slot.lease != null);
+    try std.testing.expect(slot.failed and slot.host.ptr != null and slot.quota.hasLease());
     try std.testing.expectEqual(@as(usize, capacity), controller.snapshot().host_scratch_bytes);
-    try std.testing.expect((try slot.begin(&ctx, .{}, 4)) == null);
+    try std.testing.expect((try slot.beginPrepared(&ctx, .{}, 4)) == null);
     Fake.reject = false;
     try slot.clear(&ctx);
-    try std.testing.expect(slot.host.ptr == null and slot.lease == null);
+    try std.testing.expect(slot.host.ptr == null and !slot.quota.hasLease());
     try std.testing.expectEqual(@as(u64, 7), slot.generation);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
 }

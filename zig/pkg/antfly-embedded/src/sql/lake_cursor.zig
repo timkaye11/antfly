@@ -46,7 +46,7 @@ pub fn openWithCache(alloc: Allocator, table: catalog.Table, request: catalog.Sc
 /// Fractional equality uses an inclusive superset; the typed residual remains
 /// authoritative. Non-finite/out-of-range operands decline optional pruning.
 fn numericPruning(a: std.mem.Allocator, column: []const u8, op: catalog.Condition.Op, datum: scalar.Datum) !?@import("../serverless/query/lake_stream.zig").Predicate {
-    const numeric = @import("numeric_value.zig");
+    const numeric = @import("numeric/value.zig");
     const Predicate = @import("../serverless/query/lake_stream.zig").Predicate;
     var operator = std.meta.stringToEnum(Predicate.Op, @tagName(op)) orelse return null;
     var integer: i64 = undefined;
@@ -91,7 +91,7 @@ fn typedPruning(a: Allocator, column: catalog.Column, op: catalog.Condition.Op, 
         const datum = try @import("lake_values.zig").comparisonDatum(a, raw, column);
         const number = datum.numeric orelse return null;
         if (number.kind != .finite or number.scale > 38) return null;
-        const coefficient = @import("numeric_value.zig").coefficientAtScale(number.*, number.scale) orelse return null;
+        const coefficient = @import("numeric/value.zig").coefficientAtScale(number.*, number.scale) orelse return null;
         return .{ .column = column.path, .op = operator, .value = .{ .decimal = .{ .coefficient = coefficient, .scale = number.scale, .max_physical_scale = if (column.numeric_modifier) |modifier| std.math.cast(u16, modifier.scale) else null } } };
     }
     if (column.type == .datetime) {
@@ -217,6 +217,7 @@ fn openPinnedMaterializedMode(alloc: Allocator, table: catalog.Table, request: c
     const Stream = @import("../serverless/query/lake_stream.zig").Stream;
     var stream = if (partition != null) try Stream.initMaterialized(alloc, source, columns.items, pruning.items, .{ .deadline_ns = normalized.deadline_ns, .cancellation = @import("../storage/object_storage.zig").CancellationToken.fromCallback(normalized.cancellation.ptr, normalized.cancellation.is_cancelled_fn) }, .{}) else try Stream.init(alloc, source, columns.items, pruning.items, .{ .deadline_ns = normalized.deadline_ns, .cancellation = @import("../storage/object_storage.zig").CancellationToken.fromCallback(normalized.cancellation.ptr, normalized.cancellation.is_cancelled_fn) }, .{});
     errdefer stream.deinit();
+    stream.speculation = request.lake_speculation;
     if (partition) |part| try stream.partitionRows(part.index, part.count);
     stream.identity_only = identity_only;
     if (request.physical_selection) |selection| {
@@ -423,7 +424,7 @@ pub fn projectedRow(alloc: Allocator, table: catalog.Table, row: rows.ProjectedR
             .i64 => |v| .{ .integer = v },
             .f64 => |v| .{ .float = v },
             .bool => |v| .{ .bool = v },
-            .vector_f32 => return error.UnsupportedSqlExecution,
+            .vector_f32 => |v| try (@import("../storage/rowsource/types.zig").ColumnValues{ .vector_f32 = &.{v} }).jsonAt(alloc, 0),
         } else .null;
         try object.put(alloc, column.name, value);
         try nulls.append(alloc, cell.value == null);
@@ -742,7 +743,11 @@ const Owner = struct {
             // its row groups; unordered scans may freeze a few files below.
             if (self.stream.iterator_parent.?.fileCount() != 1 or !try self.stream.freezeSmallEnumeration(maximum)) return self.splitEnumerated(a, maximum);
         }
-        if (self.stream.selection != null) return null;
+        if (self.stream.selection != null) {
+            if (self.stream.files.len == 1) return self.splitSelectedGroups(a, maximum);
+            if (self.stream.files.len == 0) return null;
+            return try self.splitChildren(a, @min(maximum, self.stream.files.len), true);
+        }
         if (self.started or self.dynamic != null or self.stream.partition_count != 1 or maximum < 2 or self.stream.source.scanner.shared_reader == null) return null;
         // Multiple files form lazy contiguous ranges. Opening a later footer
         // must not move its error ahead of an earlier successfully read prefix.
@@ -1059,7 +1064,38 @@ const Owner = struct {
         self.started = true;
         return cursors;
     }
+    fn splitSelectedGroups(self: *Owner, a: Allocator, maximum: usize) !?[]catalog.Cursor {
+        const selection = self.stream.selection orelse return null;
+        const file = self.stream.files[0];
+        var groups = selection.groups(file);
+        var group_count: usize = 0;
+        while (groups.next() != null) {
+            if (group_count % 1024 == 0) try self.stream.context.ensureActive();
+            group_count += 1;
+        }
+        const count = @min(maximum, group_count);
+        if (count < 2) return null;
+        // Two linear passes over already sorted selections, O(lanes) memory.
+        // Archive-scale bitmap selections never become an ordinal array.
+        const windows = try a.alloc(@import("../serverless/query/lake_row_selection.zig").Selection, count);
+        defer a.free(windows);
+        groups = selection.groups(file);
+        var consumed: usize = 0;
+        for (windows, 0..) |*window, i| {
+            const first = groups.next().?;
+            consumed += 1;
+            var last = first;
+            // Quotient/remainder avoids multiplying archive-sized counts.
+            const end = (group_count / count) * (i + 1) + @min(i + 1, group_count % count);
+            while (consumed < end) : (consumed += 1) last = groups.next().?;
+            window.* = selection.groupWindow(file, first, last);
+        }
+        return try self.splitChildrenMode(a, count, true, windows);
+    }
     fn splitChildren(self: *Owner, a: Allocator, count: usize, ordered_files: bool) ![]catalog.Cursor {
+        return self.splitChildrenMode(a, count, ordered_files, null);
+    }
+    fn splitChildrenMode(self: *Owner, a: Allocator, count: usize, ordered_files: bool, windows: ?[]const @import("../serverless/query/lake_row_selection.zig").Selection) ![]catalog.Cursor {
         // Publish one query-owned qualifier before independent lanes borrow
         // source state, including manually supplied embedded source owners.
         _ = try self.stream.source.qualifiedDeletes(self.stream.context);
@@ -1079,7 +1115,7 @@ const Owner = struct {
             errdefer a.destroy(reader);
             reader.* = .{ .cache = parent_reader.cache, .base = parent_reader.base, .scope = parent_reader.scope, .context = parent_reader.context };
             source.scanner.shared_reader = reader;
-            cursor.* = try openPinned(a, self.table, .{ .fields = self.stream.columns, .conditions = self.conditions, .after = self.after, .before = self.before, .primary_key = self.primary_key, .limit = 1024 }, self.context, source);
+            cursor.* = try openPinned(a, self.table, .{ .fields = self.stream.columns, .conditions = self.conditions, .after = self.after, .before = self.before, .primary_key = self.primary_key, .physical_selection = if (windows) |selected| selected[index] else self.stream.selection, .limit = 1024 }, self.context, source);
             const child: *Owner = @ptrCast(@alignCast(cursor.ptr));
             child.stream.examined = self.stream.examined;
             child.stream.limits = self.stream.limits;
@@ -1087,8 +1123,8 @@ const Owner = struct {
             child.partition_versions_owned = ordered_files;
             child.borrowed_prepared = source.prepared_deletes;
             if (!ordered_files) child.stream.work = self.stream.work;
-            child.stream.partition_index = index;
-            child.stream.partition_count = count;
+            child.stream.partition_index = if (windows != null) 0 else index;
+            child.stream.partition_count = if (windows != null) 1 else count;
             opened += 1;
             if (self.dynamic) |filter| if (!try cursor.set_dynamic_filter.?(cursor.ptr, filter)) return error.InvalidSqlBackendResponse;
         }
@@ -1503,10 +1539,44 @@ test "lake SQL candidate hydration prunes files and applies residuals before del
     try std.testing.expectError(error.InvalidLakeCandidateReference, invalid_cursor.next(invalid_cursor.ptr, a, 1));
 }
 
-test "lake SQL typed stream applies Iceberg equality and position deletes before limits" {
-    const alloc = std.testing.allocator;
+fn testDeletePlan(alloc: Allocator, lake: *TestLake) !@import("../serverless/query/lake_iceberg_snapshot.zig").IcebergDeletePlan {
     const parquet = @import("../serverless/query/lake_parquet_rowgroup.zig");
     const iceberg = @import("../serverless/query/lake_iceberg_snapshot.zig");
+    const equal_bytes = try parquet.buildTestPlainI64ParquetObjectAlloc(alloc, &.{.{ .column_id = "amount", .field_id = 1, .values = &.{2} }});
+    defer alloc.free(equal_bytes);
+    const pos_bytes = try parquet.buildTestPlainI64AndByteArrayParquetObjectAlloc(alloc, &.{.{ .column_id = "pos", .values = &.{3} }}, &.{.{ .column_id = "file_path", .values = &.{lake.inventory.files[0].object_uri} }});
+    defer alloc.free(pos_bytes);
+    var client = lake.memory.client();
+    var equal_put = try client.putObject("bucket", "deletes/equal.parquet", equal_bytes, .{});
+    defer equal_put.deinit(alloc);
+    var pos_put = try client.putObject("bucket", "deletes/pos.parquet", pos_bytes, .{});
+    defer pos_put.deinit(alloc);
+    const files = try alloc.alloc(iceberg.IcebergDeleteFile, 2);
+    for (files, 0..) |*file, i| file.* = .{
+        .content = if (i == 0) .equality_deletes else .position_deletes,
+        .file_path = &.{},
+        .file_format = &.{},
+        .snapshot_id = 12,
+        .data_sequence_number = 7,
+        .file_sequence_number = @intCast(8 + i),
+        .record_count = 1,
+        .file_size_in_bytes = if (i == 0) equal_bytes.len else pos_bytes.len,
+    };
+    var plan: iceberg.IcebergDeletePlan = .{ .files = files };
+    errdefer plan.deinit(alloc);
+    for (files, [_][]const u8{ "s3://bucket/deletes/equal.parquet", "s3://bucket/deletes/pos.parquet" }) |*file, path| {
+        file.file_path = try alloc.dupe(u8, path);
+        file.file_format = try alloc.dupe(u8, "PARQUET");
+    }
+    files[0].equality_ids = try alloc.dupe(i32, &.{1});
+    files[0].equality_columns = try alloc.alloc([]u8, 1);
+    files[0].equality_columns[0] = &.{};
+    files[0].equality_columns[0] = try alloc.dupe(u8, "amount");
+    return plan;
+}
+
+test "lake SQL typed stream applies Iceberg equality and position deletes before limits" {
+    const alloc = std.testing.allocator;
     var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(alloc);
     defer cache.deinit();
     var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(alloc) };
@@ -1518,20 +1588,8 @@ test "lake SQL typed stream applies Iceberg equality and position deletes before
     lake.inventory.files[0].partition_spec_id = 0;
     lake.source.inventory = lake.inventory;
     lake.table.external_base_source.?.binding.format = .iceberg;
-    const equal_bytes = try parquet.buildTestPlainI64ParquetObjectAlloc(alloc, &.{.{ .column_id = "amount", .field_id = 1, .values = &.{2} }});
-    defer alloc.free(equal_bytes);
-    const pos_bytes = try parquet.buildTestPlainI64AndByteArrayParquetObjectAlloc(alloc, &.{.{ .column_id = "pos", .values = &.{3} }}, &.{.{ .column_id = "file_path", .values = &.{lake.inventory.files[0].object_uri} }});
-    defer alloc.free(pos_bytes);
-    var client = lake.memory.client();
-    var equal_put = try client.putObject("bucket", "deletes/equal.parquet", equal_bytes, .{});
-    defer equal_put.deinit(alloc);
-    var pos_put = try client.putObject("bucket", "deletes/pos.parquet", pos_bytes, .{});
-    defer pos_put.deinit(alloc);
-    var plan: iceberg.IcebergDeletePlan = .{ .files = try alloc.alloc(iceberg.IcebergDeleteFile, 2) };
+    var plan = try testDeletePlan(alloc, &lake);
     defer plan.deinit(alloc);
-    plan.files[0] = .{ .content = .equality_deletes, .file_path = try alloc.dupe(u8, "s3://bucket/deletes/equal.parquet"), .file_format = try alloc.dupe(u8, "PARQUET"), .snapshot_id = 12, .data_sequence_number = 7, .file_sequence_number = 8, .record_count = 1, .file_size_in_bytes = equal_bytes.len, .equality_ids = try alloc.dupe(i32, &.{1}), .equality_columns = try alloc.alloc([]u8, 1) };
-    plan.files[0].equality_columns[0] = try alloc.dupe(u8, "amount");
-    plan.files[1] = .{ .content = .position_deletes, .file_path = try alloc.dupe(u8, "s3://bucket/deletes/pos.parquet"), .file_format = try alloc.dupe(u8, "PARQUET"), .snapshot_id = 12, .data_sequence_number = 7, .file_sequence_number = 9, .record_count = 1, .file_size_in_bytes = pos_bytes.len };
     lake.source.scanner.iceberg_delete_plan = plan;
     try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{});
     const cursor = try openPinned(alloc, lake.table, .{ .fields = &.{"amount"}, .limit = 1 }, .{}, &lake.source);
@@ -2191,7 +2249,7 @@ test "lake SQL candidate windows share owned projected reader plans after cursor
 
 test "external lake exact NUMERIC integer pruning retains signed fractional and large boundaries" {
     const a = std.testing.allocator;
-    var work: @import("array_value.zig").Budget = .{};
+    var work: @import("array/value.zig").Budget = .{};
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const cases = [_]struct { text: []const u8, op: catalog.Condition.Op, result_op: @import("../serverless/query/lake_stream.zig").Predicate.Op, integer: i64 }{
@@ -2407,6 +2465,24 @@ test "lake SQL paged publication scans retain one file and split independent ord
     defer counted.close(counted.ptr);
     try std.testing.expectEqual(@as(?u64, 30), try counted.count_rows.?(counted.ptr));
     try std.testing.expectEqual(@as(?u64, null), try counted.count_rows.?(counted.ptr));
+    const IsolatedSweep = struct {
+        fn run(alloc: Allocator, exercise: *const fn (Allocator, catalog.Table, *serving.ServingSource) anyerror!void, table: catalog.Table, source: *serving.ServingSource) !void {
+            // Allocation sweeps require deterministic planning. Exercise the
+            // concurrent path above and below with independent task allocators.
+            const original = source.scanner.shared_reader.?;
+            // Every injected-failure attempt starts from the same cache state.
+            // A previous failed attempt may otherwise warm decoded pages and
+            // reduce the allocation count of the next attempt.
+            var isolated = @import("../serverless/query/lake_serving_cache.zig").Cache.init(std.testing.allocator);
+            defer isolated.deinit();
+            var reader = original.*;
+            reader.cache = &isolated;
+            reader.context.io = null;
+            source.scanner.shared_reader = &reader;
+            defer source.scanner.shared_reader = original;
+            try exercise(alloc, table, source);
+        }
+    };
     const Failure = struct {
         fn run(alloc: Allocator, table: catalog.Table, source: *serving.ServingSource) !void {
             const cursor = try openPinned(alloc, table, .{ .fields = &.{"amount"}, .limit = 1024 }, .{}, source);
@@ -2418,11 +2494,11 @@ test "lake SQL paged publication scans retain one file and split independent ord
             }
         }
     };
-    try std.testing.checkAllAllocationFailures(a, Failure.run, .{ lake.table, &lake.source });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, IsolatedSweep.run, .{ Failure.run, lake.table, &lake.source });
     // Tiny inventories use private bounded views, leaving the source unchanged.
     navigation.order = order[0..2];
     lake.source.file_navigation.?.count = 2;
-    try std.testing.checkAllAllocationFailures(a, Failure.run, .{ lake.table, &lake.source });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, IsolatedSweep.run, .{ Failure.run, lake.table, &lake.source });
     const Small = struct {
         fn run(alloc: Allocator, table: catalog.Table, source: *serving.ServingSource) !void {
             const cursor = try openPinned(alloc, table, .{ .fields = &.{"amount"}, .limit = 1024 }, .{}, source);
@@ -2446,25 +2522,9 @@ test "lake SQL paged publication scans retain one file and split independent ord
             };
             try std.testing.expectEqual(@as(usize, 6), rows_seen);
         }
-        fn failureRun(alloc: Allocator, table: catalog.Table, source: *serving.ServingSource) !void {
-            // Allocation sweeps require deterministic planning. Exercise the
-            // concurrent path above and below with independent task allocators.
-            const original = source.scanner.shared_reader.?;
-            // Every injected-failure attempt starts from the same cache state.
-            // A previous failed attempt may otherwise warm decoded pages and
-            // reduce the allocation count of the next attempt.
-            var isolated = @import("../serverless/query/lake_serving_cache.zig").Cache.init(std.testing.allocator);
-            defer isolated.deinit();
-            var reader = original.*;
-            reader.cache = &isolated;
-            reader.context.io = null;
-            source.scanner.shared_reader = &reader;
-            defer source.scanner.shared_reader = original;
-            try run(alloc, table, source);
-        }
     };
     try Small.run(a, lake.table, &lake.source);
-    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Small.failureRun, .{ lake.table, &lake.source });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, IsolatedSweep.run, .{ Small.run, lake.table, &lake.source });
     // One independently produced Parquet file still exposes multiple workers.
     var single: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
     try single.populateData(a, 1, @embedFile("../serverless/query/testdata/pyarrow_plain_nullable_snappy.parquet"));
@@ -2992,4 +3052,277 @@ test "lake SQL compact encodings accept all-null delta headers in full and selec
         try std.testing.expectEqual(@as(usize, if (selective) 1 else 4), result.rows.len);
         for (result.rows) |row| for ([_][]const u8{ "v", "lengths", "prefixes" }) |field| try std.testing.expect(row.value.object.get(field).? == .null);
     };
+}
+
+test "lake SQL bounded window profiles selected file lanes preserve exact rows and canonical order" {
+    const a = std.testing.allocator;
+    var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+    try lake.populateData(a, 3, @embedFile("../serverless/query/testdata/pyarrow_plain_nullable_snappy.parquet"));
+    defer lake.deinit(a);
+    var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(a);
+    defer cache.deinit();
+    try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{});
+    var refs: [3]@import("../storage/rowsource/types.zig").RowRef = undefined;
+    for (&refs, [_]usize{ 2, 0, 2 }) |*ref, index| ref.* = .{ .external = .{ .source_id = lake.inventory.source_id, .snapshot_id = lake.inventory.snapshot_id, .file_id = lake.inventory.files[index].file_id, .row_group_ordinal = 0, .row_ordinal = 0 } };
+    const request: catalog.Scan = .{ .fields = &.{"amount"}, .row_refs = &refs, .limit = 1024 };
+    var expected: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (expected.items) |id| a.free(id);
+        expected.deinit(a);
+    }
+    {
+        const serial = try openPinned(a, lake.table, request, .{}, &lake.source);
+        defer serial.close(serial.ptr);
+        while (true) {
+            const page = try serial.next(serial.ptr, a, 128);
+            defer page.deinit();
+            for (page.rows) |row| try expected.append(a, try a.dupe(u8, row.id));
+            if (page.after == null) break;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), expected.items.len);
+    const parallel = try openPinned(a, lake.table, request, .{}, &lake.source);
+    defer parallel.close(parallel.ptr);
+    const lanes = (try parallel.split_ordered.?(parallel.ptr, a, 4)).?;
+    defer {
+        for (lanes) |lane| lane.close(lane.ptr);
+        a.free(lanes);
+    }
+    try std.testing.expectEqual(@as(usize, 2), lanes.len);
+    var seen: usize = 0;
+    for (lanes) |lane| while (true) {
+        const page = try lane.next(lane.ptr, a, 128);
+        defer page.deinit();
+        for (page.rows) |row| {
+            try std.testing.expect(seen < expected.items.len);
+            try std.testing.expectEqualStrings(expected.items[seen], row.id);
+            seen += 1;
+        }
+        if (page.after == null) break;
+    };
+    try std.testing.expectEqual(expected.items.len, seen);
+}
+
+test "lake SQL bounded window profiles single file selected group lanes preserve mixed candidates" {
+    const a = std.testing.allocator;
+    var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+    try lake.populateData(a, 1, @embedFile("../serverless/query/testdata/pyarrow_plain_nullable_snappy.parquet"));
+    defer lake.deinit(a);
+    var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(a);
+    defer cache.deinit();
+    try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{});
+    const Selection = @import("../serverless/query/lake_row_selection.zig").Selection;
+    const Coordinate = @import("../serverless/query/lake_row_selection.zig").Coordinate;
+    var bitmap = @import("../encoding/roaring.zig").RoaringBitmap.init(a);
+    defer bitmap.deinit();
+    try bitmap.add(0);
+    const points = [_]Coordinate{ .{ .file = 0, .group = 0, .row = 0 }, .{ .file = 0, .group = 2, .row = 0 }, .{ .file = 0, .group = 4, .row = 0 } };
+    const blocks = [_]Selection.Block{ .{ .file = 0, .group = 1, .high = 0, .rows = &bitmap }, .{ .file = 0, .group = 2, .high = 0, .rows = &bitmap } };
+    const request: catalog.Scan = .{ .fields = &.{"amount"}, .physical_selection = .{ .coordinates = &points, .blocks = &blocks }, .limit = 1024 };
+    var expected: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (expected.items) |id| a.free(id);
+        expected.deinit(a);
+    }
+    {
+        const serial = try openPinned(a, lake.table, request, .{}, &lake.source);
+        defer serial.close(serial.ptr);
+        while (true) {
+            const page = try serial.next(serial.ptr, a, 1);
+            defer page.deinit();
+            for (page.rows) |row| try expected.append(a, try a.dupe(u8, row.id));
+            if (page.after == null) break;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), expected.items.len);
+    for ([_]usize{ 2, 3, 8 }) |maximum| {
+        const parallel = try openPinned(a, lake.table, request, .{}, &lake.source);
+        defer parallel.close(parallel.ptr);
+        const lanes = (try parallel.split_ordered.?(parallel.ptr, a, maximum)).?;
+        defer {
+            for (lanes) |lane| lane.close(lane.ptr);
+            a.free(lanes);
+        }
+        try std.testing.expectEqual(@min(maximum, @as(usize, 4)), lanes.len);
+        var seen: usize = 0;
+        for (lanes) |lane| while (true) {
+            const page = try lane.next(lane.ptr, a, 1);
+            defer page.deinit();
+            for (page.rows) |row| {
+                try std.testing.expect(seen < expected.items.len);
+                try std.testing.expectEqualStrings(expected.items[seen], row.id);
+                seen += 1;
+            }
+            if (page.after == null) break;
+        };
+        try std.testing.expectEqual(expected.items.len, seen);
+        try std.testing.expect(try parallel.split_ordered.?(parallel.ptr, a, maximum) == null);
+    }
+}
+
+test "lake SQL bounded window profiles selected small chunks avoid separate header and payload reads" {
+    const a = std.testing.allocator;
+    const values = try a.alloc(i64, 20000);
+    defer a.free(values);
+    for (values, 0..) |*value, i| value.* = @intCast(i);
+    var calls: [2]usize = undefined;
+    for ([_]bool{ false, true }, 0..) |selected, i| {
+        var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+        try lake.populate(a, 1, values);
+        defer lake.deinit(a);
+        var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(a);
+        defer cache.deinit();
+        var trace: @import("../serverless/query/lake_read_context.zig").IoTrace = .{};
+        // Native ranking may already have spent the shared read-ahead budget.
+        // This must still eliminate the extra header RTT without widening the
+        // object or relying on a previously warmed 1 MiB window.
+        trace.read_ahead_budget.used.store(8 * 1024 * 1024, .release);
+        try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{ .trace = &trace });
+        const points = [_]@import("../serverless/query/lake_row_selection.zig").Coordinate{.{ .file = 0, .group = 0, .row = 0 }};
+        const cursor = try openPinned(a, lake.table, .{ .fields = &.{"amount"}, .physical_selection = if (selected) .{ .coordinates = &points } else null, .limit = 1 }, .{}, &lake.source);
+        defer cursor.close(cursor.ptr);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const page = try cursor.next_columns.?(cursor.ptr, arena.allocator(), 1);
+        try std.testing.expectEqual(@as(usize, 1), page.selection.len);
+        try std.testing.expectEqual(@as(i64, 0), (try page.cell(arena.allocator(), 0, "amount")).value.integer);
+        calls[i] = lake.meter.reads;
+    }
+    try std.testing.expectEqual(calls[1] + 1, calls[0]);
+}
+
+test "lake SQL typed composite batching measures projected Parquet bytes" {
+    const a = std.testing.allocator;
+    var tenant: [1024]i64 = undefined;
+    var time: [1024]i64 = undefined;
+    var payload: [1024]i64 = undefined;
+    for (&tenant, &time, &payload, 0..) |*key, *ts, *value, i| {
+        key.* = @intCast(i / 512);
+        ts.* = @as(i64, @intCast(i % 512)) * std.time.us_per_s;
+        value.* = @intCast(i);
+    }
+    const data = try @import("../serverless/query/lake_parquet_rowgroup.zig").buildTestPlainI64ParquetObjectAlloc(a, &.{
+        .{ .column_id = "tenant", .values = &tenant, .field_id = 1, .page_rows = 128, .write_statistics = true },
+        .{ .column_id = "observed", .values = &time, .field_id = 2, .converted_type = 10, .page_rows = 128, .write_statistics = true },
+        .{ .column_id = "payload", .values = &payload, .field_id = 3, .page_rows = 128 },
+    });
+    defer a.free(data);
+    var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+    try lake.populateData(a, 1, data);
+    defer lake.deinit(a);
+    lake.table.columns = &.{
+        .{ .name = "tenant", .path = "tenant", .type = .integer },
+        .{ .name = "observed", .path = "observed", .type = .datetime },
+        .{ .name = "payload", .path = "payload", .type = .integer },
+    };
+    const first: std.json.Value = .{ .string = "1970-01-01T00:00:05Z" };
+    const last: std.json.Value = .{ .string = "1970-01-01T00:00:12Z" };
+    const keys: []const []const u8 = &.{ "tenant", "observed" };
+    const fields: []const []const u8 = &.{ "tenant", "observed", "payload" };
+    const scan = struct {
+        fn count(alloc: Allocator, fixture: *TestLake, columns: []const []const u8, conditions: []const catalog.Condition) !usize {
+            const cursor = try openPinned(alloc, fixture.table, .{ .fields = columns, .conditions = conditions, .limit = 4 }, .{}, &fixture.source);
+            defer cursor.close(cursor.ptr);
+            var seen: usize = 0;
+            while (true) {
+                const page = try cursor.next(cursor.ptr, alloc, 4);
+                defer page.deinit();
+                seen += page.rows.len;
+                if (page.after == null) return seen;
+            }
+        }
+    };
+    for ([_]std.json.Value{ first, last }) |key| {
+        try std.testing.expectEqual(@as(usize, 1), try scan.count(a, &lake, fields, &.{
+            .{ .column = "tenant", .op = .eq, .value = .{ .integer = 0 } },
+            .{ .column = "observed", .op = .eq, .value = key },
+        }));
+    }
+    const point_bytes = lake.meter.bytes;
+    const range: []const catalog.Condition = &.{
+        .{ .column = "tenant", .op = .eq, .value = .{ .integer = 0 } },
+        .{ .column = "observed", .op = .gte, .value = first },
+        .{ .column = "observed", .op = .lte, .value = last },
+    };
+    try std.testing.expectEqual(@as(usize, 8), try scan.count(a, &lake, fields, range));
+    const batch_bytes = lake.meter.bytes - point_bytes;
+    try std.testing.expectEqual(@as(usize, 8), try scan.count(a, &lake, keys, range));
+    const keys_bytes = lake.meter.bytes - point_bytes - batch_bytes;
+    std.debug.print("typed composite scan bytes: points={d} (2 cursors), rows={d} (1 cursor), keys={d} (1 cursor)\n", .{ point_bytes, batch_bytes, keys_bytes });
+    try std.testing.expect(batch_bytes < point_bytes);
+    try std.testing.expect(keys_bytes < batch_bytes);
+}
+
+test "lake SQL unordered splits share pinned file plans with Iceberg deletes" {
+    const a = std.testing.allocator;
+    var cache = @import("../serverless/query/lake_serving_cache.zig").Cache.init(a);
+    defer cache.deinit();
+    var lake: TestLake = .{ .memory = TestLake.storage.MemoryObjectStorage.init(a) };
+    try lake.populate(a, 2, &.{ 1, 2, 3, 4, 5 });
+    defer lake.deinit(a);
+    lake.inventory.format = .iceberg;
+    for (lake.inventory.files) |*file| {
+        // The manifest carries a logical version. Planning must replace it
+        // with the physical object version before children consume the plan.
+        const version = try a.dupe(u8, "iceberg:v1:data_seq=5");
+        a.free(file.version_id);
+        file.version_id = version;
+        file.row_count = 5;
+        file.data_sequence_number = 5;
+        file.partition_spec_id = 0;
+    }
+    lake.source.inventory = lake.inventory;
+    lake.table.external_base_source.?.binding.format = .iceberg;
+    var plan = try testDeletePlan(a, &lake);
+    defer plan.deinit(a);
+    lake.source.scanner.iceberg_delete_plan = plan;
+    lake.source.lazy_versions = true;
+    try lake.source.attachCache(&cache, lake.table.external_base_source.?.binding, .{ .io = std.testing.io });
+    const parent = try openPinned(a, lake.table, .{ .fields = &.{"amount"}, .limit = 8 }, .{}, &lake.source);
+    defer parent.close(parent.ptr);
+    const children = (try parent.split_scan.?(parent.ptr, a, 2)).?;
+    defer a.free(children);
+    defer for (children) |child| child.close(child.ptr);
+    try std.testing.expectEqual(@as(usize, 2), children.len);
+    const owner: *Owner = @ptrCast(@alignCast(parent.ptr));
+    const work = owner.stream.work.?;
+    var object_client = lake.memory.client();
+    for (work.plans, 0..) |prepared, index| {
+        const file = prepared.?.discovered.inventory.files[0];
+        const key = try std.fmt.allocPrint(a, "events/{d}.parquet", .{index});
+        defer a.free(key);
+        var meta = try object_client.statObject("bucket", key);
+        defer meta.deinit(a);
+        try std.testing.expectEqualStrings(meta.etag.?, file.etag);
+        try std.testing.expectEqualStrings(meta.version_id orelse "", file.version_id);
+    }
+    const stats = lake.meter.stats;
+    const planning_reads = lake.meter.reads;
+    // Two data files and two delete files. Children reuse the pinned plans.
+    try std.testing.expectEqual(@as(usize, 4), stats);
+    const Drain = struct {
+        fn run(cursor: catalog.Cursor) anyerror![6]usize {
+            var counts: [6]usize = @splat(0);
+            while (true) {
+                const page = try cursor.next(cursor.ptr, std.testing.allocator, 1);
+                defer page.deinit();
+                for (page.rows) |row| {
+                    const n = row.value.object.get("amount").?.integer;
+                    if (n < 1 or n > 5) return error.UnexpectedAmount;
+                    counts[@intCast(n)] += 1;
+                }
+                if (page.after == null) return counts;
+            }
+        }
+    };
+    const io = std.testing.io;
+    var task = try io.concurrent(Drain.run, .{children[0]});
+    defer _ = task.cancel(io) catch {};
+    var counts = try Drain.run(children[1]);
+    const other = try task.await(io);
+    for (&counts, other) |*n, extra| n.* += extra;
+    try std.testing.expectEqual([6]usize{ 0, 2, 0, 2, 1, 2 }, counts);
+    try std.testing.expectEqual(stats, lake.meter.stats);
+    try std.testing.expect(lake.meter.reads - planning_reads <= work.plans.len);
+    std.debug.print("unordered Iceberg splits files={d} HEADs={d} planning_GETs={d} scan_GETs={d}\n", .{ work.plans.len, stats, planning_reads, lake.meter.reads - planning_reads });
 }

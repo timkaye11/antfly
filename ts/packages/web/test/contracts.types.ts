@@ -1,11 +1,15 @@
-import {
-  InferenceClient,
-  type InferenceRequest,
-  type LayaRequestV2,
-  type InferenceState,
-  type ClassificationTask,
+import type {
+  ClassificationTask,
+  Inference,
+  InferenceRequest,
+  InferenceState,
+  LayaRequestV2,
+  ModelFamily,
+  ParakeetTranscribeRequest,
+  RuntimeArchitecture,
 } from "../src/index.js";
-async function contracts(client: InferenceClient) {
+
+async function contracts(client: Inference) {
   const v1 = await client.run({
     schema_version: 1,
     model: "local",
@@ -63,7 +67,8 @@ async function contracts(client: InferenceClient) {
 }
 void contracts;
 
-import { Inference, type LayaQuestion, type DecisionRequest } from "../src/inference.js";
+import type { DecisionRequest, LayaQuestion } from "../src/inference.js";
+
 async function publicTasks(inference: Inference, request: DecisionRequest) {
   const result = await inference.decide(request);
   const inputTokens: number = result.value.usage.input_tokens;
@@ -115,3 +120,38 @@ async function extractionResult(inference: Inference) {
   result.value.data[0].decisions;
 }
 void extractionResult;
+
+async function transcriptionResult(inference: Inference) {
+  const result = await inference.transcribe({ audio: new Blob(["audio"]), max_tokens: 32 });
+  const text: string = result.value.text;
+  await inference.transcribe({ audio: new ArrayBuffer(8) });
+  await inference.transcribe({ audio: new Uint8Array(8) });
+  await inference.transcribe({ audio: new Uint8Array(8), prompt: "Glossary: Antfly, GLiNER." });
+  // @ts-expect-error A prompt is text, not a list of terms.
+  inference.transcribe({ audio: new Uint8Array(8), prompt: ["Antfly"] });
+  // @ts-expect-error Audio is binary, not text or an inference JSON request.
+  inference.transcribe({ audio: "a transcript" });
+  // @ts-expect-error Transcription has no extraction outputs.
+  result.value.entities;
+  void text;
+}
+void transcriptionResult;
+
+async function parakeetTranscription(inference: Inference) {
+  const family: ModelFamily = "parakeet";
+  const architecture: RuntimeArchitecture = "parakeet";
+  const request: ParakeetTranscribeRequest = {
+    audio: new Blob(["audio"]),
+    dictionary: ["Antfly", "Kwabena Osei"] as const,
+  };
+  const result = await inference.transcribe(request);
+  const entries: number | undefined = result.value.dictionary_entries_used;
+  // @ts-expect-error Parakeet has no Whisper prompt.
+  const prompt: ParakeetTranscribeRequest = { audio: new Blob(), prompt: "" };
+  // @ts-expect-error Parakeet has no decoder token budget.
+  const budget: ParakeetTranscribeRequest = { audio: new Blob(), max_tokens: 8 };
+  // @ts-expect-error Dictionary entries are text.
+  inference.transcribe({ audio: new Blob(), dictionary: [1] });
+  void [family, architecture, entries, prompt, budget];
+}
+void parakeetTranscription;

@@ -70,7 +70,7 @@ pub fn initializeOwnerRange(alloc: Allocator, store: *docstore_mod.DocStore, ini
     if (present != null) return;
     if (try @import("doc_identity.zig").loadNamespaceTxn(&txn)) |namespace|
         if (!namespace.eql(initial.namespace)) return error.IdentityNamespaceMismatch;
-    try @import("relational_integrity_topology.zig").requireUnfenced(&txn);
+    try @import("relational/integrity/topology.zig").requireUnfenced(&txn);
     var scratch: std.ArrayListUnmanaged(u8) = .empty;
     defer scratch.deinit(alloc);
     {
@@ -142,30 +142,37 @@ pub fn loadRangeAtKey(alloc: Allocator, store: anytype, key: []const u8) !docsto
         error.NotFound => return .{ .start = "", .end = "" },
         else => return err,
     };
-    const raw = try alloc.dupe(u8, borrowed);
-    defer alloc.free(raw);
-    return try decodeRangeAlloc(alloc, raw);
+    return decodeRangeAlloc(alloc, borrowed);
 }
 
-pub fn decodeRangeAlloc(alloc: Allocator, raw: []const u8) !docstore_mod.ByteRange {
+/// The returned bounds borrow raw; the caller must keep it alive until both
+/// bounds have been consumed. Validate all lengths before exposing either span.
+pub fn decodeRangeBorrowed(raw: []const u8) !docstore_mod.ByteRange {
     if (raw.len < 8) return error.InvalidRangeState;
     var pos: usize = 0;
     const start_len: usize = std.mem.readInt(u32, raw[pos..][0..4], .little);
     pos += 4;
     if (start_len > raw.len - pos or raw.len - pos - start_len < 4) return error.InvalidRangeState;
-    const start = try alloc.dupe(u8, raw[pos .. pos + start_len]);
+    const start = raw[pos .. pos + start_len];
     pos += start_len;
-    errdefer alloc.free(start);
 
     const end_len: usize = std.mem.readInt(u32, raw[pos..][0..4], .little);
     pos += 4;
     if (end_len != raw.len - pos) return error.InvalidRangeState;
-    const end = try alloc.dupe(u8, raw[pos .. pos + end_len]);
+    const end = raw[pos .. pos + end_len];
 
     return .{
         .start = start,
         .end = end,
     };
+}
+
+pub fn decodeRangeAlloc(alloc: Allocator, raw: []const u8) !docstore_mod.ByteRange {
+    const borrowed = try decodeRangeBorrowed(raw);
+    const start = try alloc.dupe(u8, borrowed.start);
+    errdefer alloc.free(start);
+    const end = try alloc.dupe(u8, borrowed.end);
+    return .{ .start = start, .end = end };
 }
 
 pub fn freeRange(alloc: Allocator, byte_range: docstore_mod.ByteRange) void {
@@ -213,12 +220,14 @@ pub fn loadSplitDeltaFinalSeq(alloc: Allocator, store: anytype) !u64 {
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
-    const borrowed = txn.get(split_delta_final_seq_key) catch |err| switch (err) {
-        error.NotFound => return 0,
+    return (try readSplitDeltaFinalSeq(&txn)) orelse 0;
+}
+
+fn readSplitDeltaFinalSeq(txn: anytype) !?u64 {
+    const raw = txn.get(split_delta_final_seq_key) catch |err| switch (err) {
+        error.NotFound => return null,
         else => return err,
     };
-    const raw = try alloc.dupe(u8, borrowed);
-    defer alloc.free(raw);
     if (raw.len != 8) return error.InvalidSplitDeltaFinalSeq;
     return std.mem.readInt(u64, raw[0..8], .little);
 }
@@ -251,6 +260,33 @@ pub fn loadSplitBootstrapMarker(alloc: Allocator, store: anytype) !?SplitBootstr
     defer runtime.deinit();
     var txn = try runtime.store.beginProbe();
     defer txn.abort();
+    return readSplitBootstrapMarker(&txn);
+}
+
+pub const SplitImportProgress = struct {
+    marker: SplitBootstrapMarker,
+    sequence: u64,
+};
+
+/// Both facts must describe the same committed destination state.
+pub fn loadSplitImportProgress(alloc: Allocator, store: anytype, expected: docstore_mod.ByteRange) !?SplitImportProgress {
+    var runtime = try initRuntimeStore(alloc, store);
+    defer runtime.deinit();
+    var txn = try runtime.store.beginProbe();
+    defer txn.abort();
+    const marker = (try readSplitBootstrapMarker(&txn)) orelse return null;
+    const encoded_range = txn.get(range_key) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    const range = try decodeRangeBorrowed(encoded_range);
+    if (!std.mem.eql(u8, range.start, expected.start) or !std.mem.eql(u8, range.end, expected.end))
+        return null;
+    const sequence = (try readSplitDeltaFinalSeq(&txn)) orelse return null;
+    return .{ .marker = marker, .sequence = sequence };
+}
+
+fn readSplitBootstrapMarker(txn: anytype) !?SplitBootstrapMarker {
     const borrowed = txn.get(split_bootstrap_marker_key) catch |err| switch (err) {
         error.NotFound => return null,
         else => return err,
@@ -516,4 +552,22 @@ test "range state lsm point loads do not clone mutable snapshot" {
     try std.testing.expectEqual(@as(u64, 34), try loadSplitDeltaFinalSeq(std.testing.allocator, runtime));
     const after = backend.snapshotMaintenanceStats();
     try std.testing.expectEqual(before.mutable_snapshot_clone_calls, after.mutable_snapshot_clone_calls);
+}
+
+test "range state borrowed decode validates complete framing before allocation and retains binary bounds" {
+    const raw = "\x02\x00\x00\x00\x00a\x02\x00\x00\x00\xff\x00";
+    const borrowed = try decodeRangeBorrowed(raw);
+    try std.testing.expectEqualStrings("\x00a", borrowed.start);
+    try std.testing.expectEqualStrings("\xff\x00", borrowed.end);
+    const owned = try decodeRangeAlloc(std.testing.allocator, raw);
+    defer freeRange(std.testing.allocator, owned);
+    try std.testing.expectEqualStrings(borrowed.start, owned.start);
+    try std.testing.expectEqualStrings(borrowed.end, owned.end);
+    var none = std.heap.FixedBufferAllocator.init(&.{});
+    for (0..raw.len) |length| {
+        try std.testing.expectError(error.InvalidRangeState, decodeRangeBorrowed(raw[0..length]));
+        try std.testing.expectError(error.InvalidRangeState, decodeRangeAlloc(none.allocator(), raw[0..length]));
+    }
+    try std.testing.expectError(error.InvalidRangeState, decodeRangeBorrowed(raw ++ "extra"));
+    try std.testing.expectError(error.InvalidRangeState, decodeRangeBorrowed("\xff\xff\xff\xff\x00\x00\x00\x00"));
 }

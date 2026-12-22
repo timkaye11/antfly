@@ -16,6 +16,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -28,6 +29,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/antflydb/antfly/go/pkg/sources/internal/declarations"
 	"github.com/antflydb/antfly/go/pkg/sources/management"
 )
 
@@ -57,25 +59,87 @@ func VectorSpaceIdentity(space VectorSpace) string {
 	return "sources:v2:" + hex.EncodeToString(sum[:])
 }
 
+type nativeSourceObservation struct {
+	Artifact string
+	State    string
+	Complete bool
+}
+
+type nativeIndexReadiness struct {
+	State     string
+	Complete  bool
+	Queryable bool
+	Sources   []nativeSourceObservation
+}
+
 type nativeSearchIndex struct {
-	Config map[string]any `json:"config"`
-	Status struct {
-		Readiness struct {
-			State     string `json:"state"`
-			Complete  bool   `json:"complete"`
-			Queryable bool   `json:"queryable"`
-			Sources   []struct {
-				Artifact string `json:"artifact"`
-				State    string `json:"state"`
-				Complete bool   `json:"complete"`
-			} `json:"sources"`
-		} `json:"readiness"`
-	} `json:"status"`
+	Config map[string]any
+	Status nativeIndexStatus
+}
+
+type nativeIndexStatus struct {
+	ResolverReplay *struct {
+		Resolvers []nativeKnowledgeResolver
+	}
+	Readiness nativeIndexReadiness
+	// Preserve exact revision numbers and the complete per-source fences for
+	// the before/after observation around search and knowledge queries.
+	fence json.RawMessage
+}
+
+func (s *nativeIndexStatus) UnmarshalJSON(raw []byte) error {
+	var wire struct {
+		ResolverReplay *struct{ Resolvers []nativeKnowledgeResolver } `json:"resolver_replay"`
+		Milestones     *struct {
+			Queryable struct{ Reached bool }
+			Complete  struct{ Reached bool }
+		}
+		State       string `json:"readiness_state"`
+		Incarnation json.RawMessage
+		Target      json.RawMessage `json:"target_revision"`
+		Published   json.RawMessage `json:"published_revision"`
+		Sources     json.RawMessage
+		Pending     json.RawMessage `json:"pending_reasons"`
+		Readiness   json.RawMessage
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return err
+	}
+	*s = nativeIndexStatus{ResolverReplay: wire.ResolverReplay}
+	if wire.Milestones == nil {
+		// v0.3.x lake and serverless responses can have only the nested observation.
+		if len(wire.Readiness) == 0 {
+			return nil
+		}
+		s.fence = wire.Readiness
+		return json.Unmarshal(wire.Readiness, &s.Readiness)
+	}
+	if wire.State == "" && len(wire.Readiness) > 0 {
+		// Cluster v0.3.x already emits milestones; its per-source evidence
+		// and state are still inside readiness.
+		if err := json.Unmarshal(wire.Readiness, &s.Readiness); err != nil {
+			return err
+		}
+	} else {
+		s.Readiness.State = wire.State
+		if len(wire.Sources) > 0 {
+			if err := json.Unmarshal(wire.Sources, &s.Readiness.Sources); err != nil {
+				return err
+			}
+		}
+	}
+	s.Readiness.Queryable = wire.Milestones.Queryable.Reached
+	s.Readiness.Complete = wire.Milestones.Complete.Reached
+	var err error
+	s.fence, err = json.Marshal([]any{wire.Milestones, wire.State, wire.Incarnation, wire.Target, wire.Published, wire.Sources, wire.Pending, wire.Readiness})
+	return err
 }
 
 func decodeSearchIndex(raw []byte) (nativeSearchIndex, error) {
 	var out nativeSearchIndex
-	err := json.Unmarshal(raw, &out)
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	err := decoder.Decode(&out)
 	if err == nil && out.Config == nil {
 		err = fmt.Errorf("native index configuration missing")
 	}
@@ -302,6 +366,21 @@ func ReconcileProcessing(ctx context.Context, client SearchIndexClient, table st
 	if err := ValidateProcessing(plan); err != nil {
 		return err
 	}
+	if len(plan.SubstringFields) > 0 {
+		checker, ok := client.(interface {
+			PreviewSubstringSchema(context.Context, string, []string) (SubstringSchemaPlan, error)
+		})
+		if !ok {
+			return fmt.Errorf("checking substring mappings requires a table-schema reader")
+		}
+		preview, err := checker.PreviewSubstringSchema(ctx, table, plan.SubstringFields)
+		if err != nil {
+			return err
+		}
+		if preview.Schema != nil {
+			return fmt.Errorf("table %s needs a substring schema migration for %v; full-text indexes to budget for: %v", table, preview.ChangedFields, preview.FullTextRebuildCandidates)
+		}
+	}
 	for _, declaration := range plan.Indexes {
 		raw, err := client.InspectSearchIndex(ctx, table, declaration.Name)
 		var httpErr interface{ HTTPStatus() int }
@@ -387,53 +466,11 @@ func containsNativeConfig(actual, desired map[string]any) bool {
 // NativeIndexName makes immutable recipe migrations explicit, including fields
 // native readback deliberately redacts. Existing indexes are never overwritten.
 func NativeIndexName(prefix string, config map[string]any) string {
-	raw, _ := json.Marshal(config)
-	sum := sha256.Sum256(raw)
-	return prefix + "-" + hex.EncodeToString(sum[:16])
-}
-func hasWriteOnlyProducer(v any) bool {
-	switch value := v.(type) {
-	case map[string]any:
-		for k, v := range value {
-			if k == "producer" || k == "producer_json" || k == "transcriber" || processingCredentialField(k) {
-				return true
-			}
-			if hasWriteOnlyProducer(v) {
-				return true
-			}
-		}
-	case []any:
-		for _, v := range value {
-			if hasWriteOnlyProducer(v) {
-				return true
-			}
-		}
-	}
-	return false
+	return declarations.NativeIndexName(prefix, config)
 }
 
 func ValidateProcessing(plan *ProcessingDeclaration) error {
-	if plan == nil {
-		return nil
-	}
-	if len(plan.Indexes) > 32 {
-		return fmt.Errorf("too many processing indexes")
-	}
-	names := map[string]bool{}
-	for _, index := range plan.Indexes {
-		if err := validateProcessingSecrets(index.Config); err != nil {
-			return err
-		}
-		if hasWriteOnlyProducer(index.Config) && !strings.HasSuffix(index.Name, NativeIndexName("", index.Config)) {
-			return fmt.Errorf("write-only producer recipes require a content-addressed native index name")
-		}
-
-		if !validBindingName(index.Name) || names[index.Name] || index.Config["type"] == nil {
-			return fmt.Errorf("invalid native index declaration")
-		}
-		names[index.Name] = true
-	}
-	return nil
+	return declarations.ValidateProcessing(plan)
 }
 
 // ObserveSearch checks native bindings once per distinct index, with bounded
@@ -442,8 +479,13 @@ func ValidateProcessing(plan *ProcessingDeclaration) error {
 func ObserveSearch(ctx context.Context, client SearchIndexClient, binding Binding) management.SearchStatus {
 	ctx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
-	out := management.SearchStatus{Version: SearchVersion, ObservedAt: int(time.Now().Unix()), Consistency: "unknown", Streams: []management.RepresentationStatus{}, Artifacts: []management.RepresentationStatus{}}
 	cache, failures := observeSearchIndexes(ctx, client, binding)
+	return searchStatusFromIndexes(binding, cache, failures)
+}
+
+func searchStatusFromIndexes(binding Binding, cache map[string]nativeSearchIndex, failures map[string]error) management.SearchStatus {
+	out := management.SearchStatus{Version: SearchVersion, ObservedAt: int(time.Now().Unix()), Consistency: "unknown", Streams: []management.RepresentationStatus{}, Artifacts: []management.RepresentationStatus{}}
+
 	inspect := func(name string) (nativeSearchIndex, error) {
 		if index, ok := cache[name]; ok {
 			return index, nil
@@ -547,52 +589,24 @@ var _ SearchIndexClient = (*Publisher)(nil)
 
 // Processing is driven independently of acquisition. Runtime adapters can call
 // this after desired state persistence, and retry it without provider downloads.
-func ReconcileSourceSearch(ctx context.Context, client SearchIndexClient, source Source) error {
+func ReconcileSourceSearch(ctx context.Context, client SearchIndexClient, source Source, audiences ...string) error {
+	audience := ""
+	if len(audiences) == 1 {
+		audience = audiences[0]
+	}
+	if err := ValidateKnowledgeProcessing(source.Knowledge, source.Processing, audience); err != nil {
+		return err
+	}
 	if err := ValidateSearchBindings(source.SearchVersion, source.Streams, source.Artifacts); err != nil {
 		return err
 	}
-	return ReconcileProcessing(ctx, client, source.Table, source.Processing)
+	if err := ReconcileProcessing(ctx, client, source.Table, source.Processing); err != nil {
+		return err
+	}
+	return ValidateInstalledKnowledge(ctx, client, Binding{Table: source.Table, Knowledge: source.Knowledge}, audience)
 }
 
-func validateProcessingSecrets(value any) error { return validateProcessingSecretsDepth(value, 0) }
-
-func validateProcessingSecretsDepth(value any, depth int) error {
-	if depth > 64 {
-		return fmt.Errorf("processing declaration exceeds depth budget")
-	}
-	switch v := value.(type) {
-	case map[string]any:
-		for key, value := range v {
-			if text, ok := value.(string); ok && text != "" && strings.HasSuffix(key, "_json") {
-				var decoded any
-				if err := json.Unmarshal([]byte(text), &decoded); err != nil {
-					return fmt.Errorf("invalid native processing JSON configuration")
-				}
-				if err := validateProcessingSecretsDepth(decoded, depth+1); err != nil {
-					return err
-				}
-			}
-			if processingCredentialField(key) {
-				if text, ok := value.(string); ok && text != "" && !processingSecretReference(text) {
-					return fmt.Errorf("processing credentials require native secret references")
-				}
-			}
-			if text, ok := value.(string); ok && processingEndpointField(key) && processingURLCredentials(text) {
-				return fmt.Errorf("processing endpoint credentials require native secret references")
-			}
-			if err := validateProcessingSecretsDepth(value, depth+1); err != nil {
-				return err
-			}
-		}
-	case []any:
-		for _, value := range v {
-			if err := validateProcessingSecretsDepth(value, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
+func validateProcessingSecrets(value any) error { return declarations.ValidateProcessingSecrets(value) }
 
 // SourceTableConfig declares source ownership predicates as exact keyword
 // columns up front. Inferred prose fields are not an indexed equality contract.
@@ -690,6 +704,14 @@ func observeSearchIndexes(ctx context.Context, client SearchIndexClient, binding
 			}
 		} else {
 			add(stream.Index)
+		}
+	}
+	if binding.Knowledge != nil {
+		for _, g := range binding.Knowledge.Graphs {
+			add(g.Index)
+		}
+		for _, e := range binding.Knowledge.Entities {
+			add(e.Index)
 		}
 	}
 	close(jobs)

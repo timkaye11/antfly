@@ -16,7 +16,7 @@ order: 5
 ## The Result
 
 The authenticated examples use `ANTFLY_ADMIN_PASSWORD` for your provisioned
-administrator credential. See [secure deployment](https://github.com/antflydb/antfly/blob/main/docs/auth.md#secure-deployment)
+administrator credential. See [secure deployment](/docs/reference/auth#secure-deployment)
 for setup; do not use the legacy `admin:admin` password.
 
 Every insert, update, and delete on a PostgreSQL table lands in an Antfly table without a sync job or a daemon in between. Antfly subscribes to PostgreSQL logical replication, backfills the existing rows, then follows the stream. Nothing changes in the application that writes to PostgreSQL. The table is created with a replication source, and rows can be read back from Antfly as soon as they land:
@@ -163,7 +163,9 @@ Three fields on the source control how a row becomes a document.
 "key_template": "{{tenant_id}}:{{user_id}}"
 ```
 
-**`publication_filter`** is a PostgreSQL 15+ row filter, applied only when Antfly creates the publication. Changing it later does not alter an existing publication.
+Use PostgreSQL replica identity columns in a custom key, or set `REPLICA IDENTITY FULL` so Antfly can recover the old key for updates and deletes.
+
+**`publication_filter`** is a PostgreSQL 15+ row filter. Antfly applies it when creating the publication and checks that an existing publication has the same predicate when binding the source. This check creates a comparison publication in a rolled-back transaction, so the source role needs `CREATE` on the database and ownership of the published table. To change a bound predicate, configure a new matching publication and rebind the source.
 
 **`on_update`** replaces passthrough with explicit transforms for inserts and updates. Column references resolve to the row; literals are set every time:
 
@@ -277,3 +279,5 @@ Then prompt it with the outcome, for example "Stream my Postgres orders table in
 - [Route Tickets with Retrieval](/docs/guides/ticket-routing): a replicated table doing real work, with a semantic index added in the same create call
 - [Build a Support Answer Agent](/docs/guides/support-answer-agent): answer questions from content that arrives this way
 - [Document Engine](/docs/guides/document-engine): how the replicated fields become searchable, filterable, and sortable
+
+Related: to query a PostgreSQL table live without mirroring it, use [foreign sources](/docs/guides/foreign-sources); to reach Antfly tables from `psql` and PostgreSQL drivers, see [Query Antfly with SQL and psql](/docs/guides/sql-and-psql).

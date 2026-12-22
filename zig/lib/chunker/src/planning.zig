@@ -39,10 +39,15 @@ pub const Coordinates = struct {
     timescale: ?u32 = null,
     page_box: ?[4]f64 = null,
     page_rotation: ?i32 = null,
-    speaker_index: ?u32 = null,
+    /// The one speaker heard in a chunk cut at speaker turns.
+    speaker: ?@import("diarization.zig").SpeakerId = null,
+    /// Every speaker heard in a chunk cut at speaker turns, ordered by index.
+    speakers: ?@import("diarization.zig").SpeakerSet = null,
 
     pub fn validate(self: Coordinates) !void {
-        if (self.speaker_index) |index| if (self.kind != .audio or index >= 64) return error.InvalidChunkCoordinates;
+        const timed = self.kind == .audio or self.kind == .video;
+        if (self.speaker) |id| if (!timed or id.index >= 8) return error.InvalidChunkCoordinates;
+        if (self.speakers) |set| if (!timed or (self.speaker != null and set.bits != (@as(u8, 1) << @intCast(self.speaker.?.index)))) return error.InvalidChunkCoordinates;
         if ((self.raster_width == null) != (self.raster_height == null)) return error.InvalidChunkCoordinates;
         if (self.raster_width) |width| if (width == 0 or self.raster_height.? == 0) return error.InvalidChunkCoordinates;
         if (self.region) |box| {
@@ -101,11 +106,14 @@ pub const Policy = struct {
     tile_height: u32 = 0,
     tile_overlap: u32 = 0,
     audio_speaker_turns: bool = false,
+    /// Close video windows at detected shot boundaries.
+    video_shot_cuts: bool = false,
     audio_pause_ns: i64 = 0,
     audio_pause_search_ns: i64 = 5 * std.time.ns_per_s,
     audio_silence_milli: u16 = 10,
     pub fn validate(self: Policy) !void {
         if (self.audio_speaker_turns and (self.overlap_ns != 0 or self.audio_pause_ns != 0)) return error.InvalidChunkPolicy;
+        if (self.video_shot_cuts and self.overlap_ns != 0) return error.InvalidChunkPolicy;
         if (self.video_hold > 1) return error.InvalidChunkPolicy;
         if (self.max_text_bytes < 4 or self.max_text_bytes > 16 * 1024 * 1024) return error.InvalidChunkPolicy;
         if (self.audio_pause_ns < 0 or self.audio_pause_search_ns < 0 or self.audio_silence_milli > 1000) return error.InvalidChunkPolicy;
@@ -128,6 +136,10 @@ pub const Control = struct {
         if (self.check_fn) |f| try f(self.context);
     }
 };
+// Container dispatch can sniff the payload after a metadata-only plan probe.
+// Scope the revision to all audio and video plans so both routes agree.
+pub const media_playback_recipe = "media-playback-v3";
+
 pub const Identity = struct {
     source: [32]u8,
     plan: [32]u8,
@@ -169,10 +181,21 @@ pub const Identity = struct {
         inline for (@typeInfo(Policy).@"struct".field_names) |name| {
             if (comptime std.mem.eql(u8, name, "audio_speaker_turns")) {
                 if (policy.audio_speaker_turns) field(&plan, "speaker-turns-v1");
+            } else if (comptime std.mem.eql(u8, name, "video_shot_cuts")) {
+                // Hashed only when set, so existing plans keep their identity.
+                if (policy.video_shot_cuts) field(&plan, "shot-cuts-v1");
             } else number(&plan, @intCast(@field(policy, name)));
         }
         return .{ .source = fingerprint, .plan = plan.finalResult() };
     }
+    pub fn withPlaybackRecipe(self: Identity, recipe: []const u8) Identity {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly-chunk-playback-recipe-v1");
+        hash.update(&self.plan);
+        field(&hash, recipe);
+        return .{ .source = self.source, .plan = hash.finalResult() };
+    }
+
     fn field(hash: *std.crypto.hash.sha2.Sha256, bytes: []const u8) void {
         number(hash, bytes.len);
         hash.update(bytes);
@@ -283,6 +306,19 @@ pub const Temporal = struct {
     picture_tokens: usize,
     offset_ns: i64 = 0,
     ordinal: u64 = 0,
+    /// Position a fresh video cursor at a continuation, clamping to the actual
+    /// number of windows so the caller can distinguish EOF from a stale token.
+    pub fn seekVideo(self: *Temporal, ordinal: u64) !void {
+        if (self.kind != .video or self.ordinal != 0 or self.offset_ns != 0) return error.InvalidChunkPolicy;
+        if (ordinal == 0) return;
+        const first = (try self.next()) orelse return;
+        if (self.offset_ns == self.end_ns) return;
+        const stride: u64 = @intCast(self.offset_ns);
+        const tail: u64 = @intCast(self.end_ns - first.coordinates.end_ns.?);
+        const count = 1 + try std.math.divCeil(u64, tail, stride);
+        self.ordinal = @min(count, ordinal);
+        self.offset_ns = if (self.ordinal == count) self.end_ns else @intCast(self.ordinal * stride);
+    }
     pub fn next(self: *Temporal) !?Descriptor {
         try self.policy.validate();
         const budget = try self.model.capacity();
@@ -369,6 +405,23 @@ test "time windows retain cadence rather than sparsifying long clips and cover t
     var audio = Temporal{ .kind = .audio, .end_ns = 31 * std.time.ns_per_s, .model = planner.model, .policy = .{}, .picture_tokens = 0 };
     try std.testing.expectEqual(@as(i64, 30 * std.time.ns_per_s), (try audio.next()).?.coordinates.end_ns.?);
 }
+test "video continuation seek matches iteration through overlapping and terminal windows" {
+    const second = std.time.ns_per_s;
+    for ([_]i64{ 0, 1, 8, 9, 16, 17, 31 }) |seconds| {
+        const initial = Temporal{ .kind = .video, .end_ns = seconds * second, .model = .{ .planning_identity = "test", .context_tokens = 8192 }, .policy = .{ .window_ns = 8 * second, .overlap_ns = 3 * second }, .picture_tokens = 140 };
+        var linear = initial;
+        for (0..12) |page| {
+            var resumed = initial;
+            try resumed.seekVideo(page);
+            try std.testing.expectEqual(linear.ordinal, resumed.ordinal);
+            try std.testing.expectEqual(try linear.next(), try resumed.next());
+        }
+        var beyond = initial;
+        try beyond.seekVideo(std.math.maxInt(u64));
+        try std.testing.expectEqual(linear.ordinal, beyond.ordinal);
+    }
+}
+
 test "continuation binds source model and semantic policy while tiling covers original regions" {
     const model = Model{ .planning_identity = "tokenizer+geometry-v1", .context_tokens = 8192 };
     const original = try Identity.init("source", "video/mp4", "version1", model, .{});
@@ -403,4 +456,13 @@ test "model chunk coordinates retain the full raster basis and reject inconsiste
     try std.testing.expectError(error.InvalidChunkCoordinates, coordinates.validate());
     try std.testing.expectError(error.InvalidChunkCoordinates, (Coordinates{ .kind = .text, .start_byte = 9, .end_byte = 8 }).validate());
     try std.testing.expectError(error.InvalidChunkCoordinates, (Coordinates{ .kind = .audio, .start_sample = 0, .end_sample = 100 }).validate());
+}
+
+test "a chunk with overlapping speakers cannot claim one exclusive speaker" {
+    var coordinates = Coordinates{ .kind = .audio, .speaker = .{ .index = 0 }, .speakers = .{ .bits = 1 } };
+    try coordinates.validate();
+    coordinates.speakers = .{ .bits = 3 };
+    try std.testing.expectError(error.InvalidChunkCoordinates, coordinates.validate());
+    coordinates.speaker = null;
+    try coordinates.validate();
 }

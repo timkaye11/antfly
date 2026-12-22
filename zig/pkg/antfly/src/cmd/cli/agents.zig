@@ -44,6 +44,7 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
     var table_name: ?[]const u8 = null;
     var web_connection: ?[]const u8 = null;
     var generator_json: ?[]const u8 = null;
+    var context_json: ?[]const u8 = null;
     var semantic_search: ?[]const u8 = null;
     var full_text_search: ?[]const u8 = null;
     var indexes_str: ?[]const u8 = null;
@@ -74,13 +75,15 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
             takeUniqueValue(args, &table_name, arg);
         } else if (std.mem.eql(u8, arg, "--web-search-connection")) {
             takeUniqueValue(args, &web_connection, arg);
+        } else if (std.mem.eql(u8, arg, "--context-management")) {
+            takeUniqueValue(args, &context_json, arg);
         } else if (std.mem.eql(u8, arg, "--generator")) {
             takeUniqueValue(args, &generator_json, arg);
         } else if (std.mem.eql(u8, arg, "--max-internal-iterations")) {
             takeUniqueValue(args, &iterations_arg, arg);
-        } else if (std.mem.eql(u8, arg, "--semantic-search")) {
+        } else if (std.mem.eql(u8, arg, "--semantic") or std.mem.eql(u8, arg, "--semantic-search")) {
             takeUniqueValue(args, &semantic_search, arg);
-        } else if (std.mem.eql(u8, arg, "--full-text-search")) {
+        } else if (std.mem.eql(u8, arg, "--text") or std.mem.eql(u8, arg, "--full-text-search")) {
             takeUniqueValue(args, &full_text_search, arg);
         } else if (std.mem.eql(u8, arg, "--indexes") or std.mem.eql(u8, arg, "-i")) {
             takeUniqueValue(args, &indexes_str, arg);
@@ -134,13 +137,15 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
     if (table_name == null and web_connection == null) cli.argumentError("--table or --web-search-connection is required", .{});
     if (table_name == null and (semantic_search != null or full_text_search != null or indexes_str != null or fields_str != null or reranker_json != null or pruner_json != null)) cli.argumentError("database search options require --table", .{});
     const intent_only = semantic_search == null and full_text_search == null;
-    if (intent_only and prompt == null) cli.argumentError("provide --intent, --semantic-search, or --full-text-search", .{});
+    if (intent_only and prompt == null) cli.argumentError("provide --intent, --semantic, or --text", .{});
     const iterations = try parseIterations(iterations_arg orelse if (intent_only or web_connection != null) "8" else "0");
     if ((intent_only or web_connection != null) and iterations == 0) cli.argumentError("--intent without a query requires positive --max-internal-iterations", .{});
     const query_text = prompt orelse semantic_search orelse full_text_search orelse "";
 
     var generator_value = parseJsonArg(antfly_client.types.GeneratorConfig, allocator, "--generator", gen_json);
     defer generator_value.deinit();
+    var context_value = if (context_json) |raw| parseJsonArg(antfly_client.types.AgentContextManagement, allocator, "--context-management", raw) else null;
+    defer if (context_value) |*value| value.deinit();
 
     var full_text_value: ?std.json.Parsed(antfly_client.types.RawQuery) = null;
     defer if (full_text_value) |*parsed| parsed.deinit();
@@ -175,20 +180,14 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
     const queries = [_]antfly_client.types.QueryRequest{retrieval_query};
 
     const steps = antfly_client.types.RetrievalAgentSteps{
-        .classification = .{
-            .enabled = classify or reasoning,
+        .classification = if (classify or reasoning) .{
             .with_reasoning = reasoning,
-        },
-        .generation = .{
-            .enabled = generate or intent_only or web_connection != null,
+        } else null,
+        .generation = if (generate or intent_only or web_connection != null) .{
             .system_prompt = system_prompt,
-        },
-        .followup = .{
-            .enabled = followup,
-        },
-        .confidence = .{
-            .enabled = confidence,
-        },
+        } else null,
+        .followup = if (followup) .{} else null,
+        .confidence = if (confidence) .{} else null,
     };
 
     const body = antfly_client.types.RetrievalAgentRequest{
@@ -199,6 +198,7 @@ fn retrieval(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.An
         .max_internal_iterations = iterations,
         .stream = streaming,
         .generator = generator_value.value,
+        .context_management = if (context_value) |value| value.value else null,
         .steps = steps,
     };
 
@@ -341,6 +341,7 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
     var question: ?[]const u8 = null;
     var table_name: ?[]const u8 = null;
     var generator_json: ?[]const u8 = null;
+    var context_json: ?[]const u8 = null;
     var full_text_search: ?[]const u8 = null;
     var semantic_search: ?[]const u8 = null;
     var indexes_str: ?[]const u8 = null;
@@ -368,11 +369,13 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
             takeUniqueValue(args, &question, arg);
         } else if (std.mem.eql(u8, arg, "--table") or std.mem.eql(u8, arg, "-t")) {
             takeUniqueValue(args, &table_name, arg);
+        } else if (std.mem.eql(u8, arg, "--context-management")) {
+            takeUniqueValue(args, &context_json, arg);
         } else if (std.mem.eql(u8, arg, "--generator")) {
             takeUniqueValue(args, &generator_json, arg);
-        } else if (std.mem.eql(u8, arg, "--full-text-search")) {
+        } else if (std.mem.eql(u8, arg, "--text") or std.mem.eql(u8, arg, "--full-text-search")) {
             takeUniqueValue(args, &full_text_search, arg);
-        } else if (std.mem.eql(u8, arg, "--semantic-search")) {
+        } else if (std.mem.eql(u8, arg, "--semantic") or std.mem.eql(u8, arg, "--semantic-search")) {
             takeUniqueValue(args, &semantic_search, arg);
         } else if (std.mem.eql(u8, arg, "--indexes") or std.mem.eql(u8, arg, "-i")) {
             takeUniqueValue(args, &indexes_str, arg);
@@ -424,6 +427,8 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
 
     var generator_value = parseJsonArg(antfly_client.types.GeneratorConfig, allocator, "--generator", gen_json);
     defer generator_value.deinit();
+    var context_value = if (context_json) |raw| parseJsonArg(antfly_client.types.AgentContextManagement, allocator, "--context-management", raw) else null;
+    defer if (context_value) |*value| value.deinit();
     var full_text_value: ?std.json.Parsed(antfly_client.types.RawQuery) = null;
     defer if (full_text_value) |*parsed| parsed.deinit();
     if (full_text_search) |text| full_text_value = buildFullTextSearchValue(allocator, text);
@@ -449,6 +454,7 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
         .queries = if (table_name != null) queries[0..] else &.{},
         .agent_knowledge = knowledge,
         .generator = generator_value.value,
+        .context_management = if (context_value) |value| value.value else null,
         .tools = if (web_connection != null or hosts != null) .{
             .web_search_connection = web_connection,
             .fetch_config = if (hosts) |list| .{ .allowed_hosts = list } else null,
@@ -475,6 +481,7 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
         const job_id = try allocator.dupe(u8, record.value.job_id);
         defer allocator.free(job_id);
         cli.output.notice("research job {s}: {s} (phase {s})\n", .{ job_id, @tagName(record.value.state), @tagName(record.value.phase) });
+        if (try reportStoppedResearchJob(allocator, io, record.value)) return;
         return advanceResearchJobUntilDone(allocator, io, client, job_id);
     }
     if (streaming) {
@@ -497,8 +504,8 @@ fn research(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.Ant
     if (response_failed) return error.ResearchAgentResponseError;
 }
 
-/// Advance one phase per request until the job is terminal, reporting each
-/// checkpoint on stderr and the final job (with its report) on stdout.
+/// Advance one phase per request until completion or a phase failure.
+/// Report checkpoints on stderr and the resulting job on stdout.
 fn advanceResearchJobUntilDone(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, job_id: []const u8) !void {
     while (true) {
         var advanced = try client.advanceResearchJob(job_id, 1);
@@ -511,16 +518,23 @@ fn advanceResearchJobUntilDone(allocator: std.mem.Allocator, io: std.Io, client:
             continue;
         }
         cli.output.notice("research job {s}: {s} (phase {s}, advances {d})\n", .{ job_id, @tagName(state), @tagName(record.value.phase), record.value.advances orelse 0 });
-        switch (state) {
-            .queued, .running => continue,
-            .succeeded, .failed, .cancelled => {
-                cli.output.context = .{ .scope = .workflow, .execution = if (state == .succeeded) .complete else .partial };
-                try cli.writeJson(allocator, io, record.value);
-                if (state != .succeeded) return error.ResearchAgentResponseError;
-                return;
-            },
-        }
+        if (try reportStoppedResearchJob(allocator, io, record.value)) return;
     }
+}
+
+fn reportStoppedResearchJob(allocator: std.mem.Allocator, io: std.Io, job: antfly_client.types.ResearchJob) !bool {
+    switch (job.state) {
+        .running => return false,
+        .queued => {
+            const message = job.last_error orelse return false;
+            cli.output.notice("research job {s}: {s}; resume with --resume-job {s}\n", .{ job.job_id, message, job.job_id });
+        },
+        .succeeded, .failed, .cancelled => {},
+    }
+    cli.output.context = .{ .scope = .workflow, .execution = if (job.state == .succeeded) .complete else .partial };
+    try cli.writeJson(allocator, io, job);
+    if (job.state != .succeeded) return error.ResearchAgentResponseError;
+    return true;
 }
 
 fn queryBuilder(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client.AntflyClient, args: *std.process.Args.Iterator) !void {
@@ -580,7 +594,7 @@ fn queryBuilder(allocator: std.mem.Allocator, io: std.Io, client: *antfly_client
             .agent_knowledge = knowledge,
             .stream = streaming,
             .max_internal_iterations = iterations,
-            .steps = .{ .generation = .{ .enabled = true } },
+            .steps = .{ .generation = .{} },
         });
     }
 
@@ -629,15 +643,20 @@ test "agent CLI execution request round trips through the server schema" {
         .query = "Find anatomy",
         .queries = &.{.{ .table = "docs", .full_text_search = .{ .bytes = "{\"match\":\"anatomy\",\"field\":\"title\"}" }, .limit = 10 }},
         .generator = .{ .provider = "antfly", .model = "ggml-org/gemma-4-E4B-it-GGUF", .max_tokens = 512, .temperature = 0 },
+        .context_management = .{ .context_window_tokens = 32768, .target_input_tokens = 12000, .summarizer = .{ .provider = "openai", .model = "summary" } },
         .stream = false,
         .max_internal_iterations = 4,
-        .steps = .{ .generation = .{ .enabled = true } },
+        .steps = .{ .generation = .{} },
     };
     const body = try std.json.Stringify.valueAlloc(alloc, request, .{});
     defer alloc.free(body);
     var parsed = try std.json.parseFromSlice(@import("antfly_metadata_openapi").RetrievalAgentRequest, alloc, body, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(?i64, 4), parsed.value.max_internal_iterations);
+    try std.testing.expectEqual(@as(?i64, 12000), parsed.value.context_management.?.target_input_tokens);
+    const summary_json = try std.json.Stringify.valueAlloc(alloc, parsed.value.context_management.?.summarizer.?, .{});
+    defer alloc.free(summary_json);
+    try std.testing.expect(std.mem.indexOf(u8, summary_json, "summary") != null);
 }
 
 fn buildFullTextSearchValue(allocator: std.mem.Allocator, query: []const u8) std.json.Parsed(antfly_client.types.RawQuery) {

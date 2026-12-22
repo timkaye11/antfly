@@ -1,0 +1,1021 @@
+[
+  {
+    "family": "attention_inputs",
+    "file": "attention_inputs_partial_mrope_f32.ptx",
+    "entry": "lighton_qk_norm_partial_mrope_gate",
+    "producer": "attention_inputs_partial_mrope_f32.cu",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "encoder_block",
+    "file": "encoder_block_phases_bf16.ptx",
+    "entry": "lighton_bf16_vision_norm",
+    "producer": "encoder_block_phases_bf16.cu",
+    "exports": [
+      "lighton_bf16_vision_norm",
+      "lighton_bf16_vision_add",
+      "lighton_bf16_vision_gelu",
+      "lighton_bf16_vision_qkv_rope"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "projection_gelu",
+    "file": "projection_gelu_sm121_k768_n3072_bias_f32.ptx",
+    "entry": "lighton_vision_up",
+    "producer": "projection_gelu_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 24576,
+    "hidden": 768,
+    "wide": 3072,
+    "bf16": false
+  },
+  {
+    "family": "projection_gelu",
+    "file": "projection_gelu_sm121_k768_n3072_bias_bf16.ptx",
+    "entry": "lighton_vision_up",
+    "producer": "projection_gelu_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 24576,
+    "hidden": 768,
+    "wide": 3072,
+    "bf16": true
+  },
+  {
+    "family": "projection_gelu",
+    "file": "projection_gelu_sm121_k1024_n4096_bias_f32.ptx",
+    "entry": "lighton_vision_up",
+    "producer": "projection_gelu_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 24576,
+    "hidden": 1024,
+    "wide": 4096,
+    "bf16": false
+  },
+  {
+    "family": "projection_gelu",
+    "file": "projection_gelu_sm121_k1024_n4096_bias_bf16.ptx",
+    "entry": "lighton_vision_up",
+    "producer": "projection_gelu_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 24576,
+    "hidden": 1024,
+    "wide": 4096,
+    "bf16": true
+  },
+  {
+    "family": "projection_residual",
+    "file": "projection_residual_sm121_k3072_n768_io_f32.ptx",
+    "entry": "lighton_vision_down",
+    "producer": "projection_residual_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 49152,
+    "hidden": 768,
+    "wide": 3072,
+    "bf16": false
+  },
+  {
+    "family": "projection_residual",
+    "file": "projection_residual_sm121_k3072_n768_io_bf16.ptx",
+    "entry": "lighton_vision_down",
+    "producer": "projection_residual_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 49152,
+    "hidden": 768,
+    "wide": 3072,
+    "bf16": true
+  },
+  {
+    "family": "projection_residual",
+    "file": "projection_residual_sm121_k4096_n1024_io_f32.ptx",
+    "entry": "lighton_vision_down",
+    "producer": "projection_residual_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 49152,
+    "hidden": 1024,
+    "wide": 4096,
+    "bf16": false
+  },
+  {
+    "family": "projection_residual",
+    "file": "projection_residual_sm121_k4096_n1024_io_bf16.ptx",
+    "entry": "lighton_vision_down",
+    "producer": "projection_residual_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 49152,
+    "hidden": 1024,
+    "wide": 4096,
+    "bf16": true
+  },
+  {
+    "family": "projection_top1_partial",
+    "file": "projection_top1_bf16_k1024_n248320_partial.ptx",
+    "entry": "lighton_head_top1_partial",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 256,
+    "shared": 32768,
+    "hidden": 1024,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
+    "family": "projection_top1_finish",
+    "file": "projection_top1_bf16_k1024_n248320_finish.ptx",
+    "entry": "lighton_head_top1_finish",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 16,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "projection_top1_partial",
+    "file": "projection_top1_bf16_runtime_k_rows128.ptx",
+    "entry": "projection_top1_bf16_partial_runtime_k",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 256,
+    "shared": 32768,
+    "hidden": 0,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
+    "family": "paged_causal_prefill_f16",
+    "file": "paged_causal_prefill_f16_d256.ptx",
+    "entry": "antfly_paged_causal_prefill_f16_d256",
+    "producer": "paged_causal_prefill_f16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 73728,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "activation_bf16",
+    "file": "lighton_activation.ptx",
+    "entry": "antfly_silu_product_strided_f16",
+    "producer": "bf16_activation_programs.cu",
+    "exports": [
+      "antfly_silu_product_strided_f16",
+      "antfly_head_rms_silu_f16_d128",
+      "antfly_head_sigmoid_product_f16_d256",
+      "antfly_head_rms_partial_rope_d256",
+      "antfly_softmax_strided_f16_4096",
+      "antfly_softmax_strided_f16_8192",
+      "lighton_silu_up_bf16",
+      "lighton_packed_silu_up_bf16",
+      "antfly_rms_tree_bf16",
+      "antfly_rms_tree_f16",
+      "lighton_silu_up_bf16_inputs",
+      "lighton_bf16_residual_f32"
+    ],
+    "nvcc_flags": [],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "paged_attention_bf16",
+    "file": "lighton_attention.ptx",
+    "entry": "lighton_attention_chunks",
+    "producer": "paged_attention_bf16_programs.cu",
+    "exports": [
+      "lighton_attention_chunks",
+      "antfly_paged_attention_combine_partials_d256",
+      "lighton_attention_write_suffix",
+      "lighton_attention_chunks128",
+      "lighton_graph_advance",
+      "lighton_attention_grouped_chunks32",
+      "lighton_attention_grouped_chunks128",
+      "antfly_paged_gqa_pair_chunks32_d256",
+      "antfly_paged_kv_write_pair_f32_f16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "gated_delta",
+    "file": "lighton_recurrent.ptx",
+    "entry": "antfly_gdn_causal_conv",
+    "producer": "gated_delta_recurrent.cu",
+    "exports": [
+      "antfly_gdn_causal_conv",
+      "lighton_normalize",
+      "lighton_recurrent",
+      "lighton_gated_norm",
+      "lighton_batch_conv",
+      "lighton_batch_recurrent",
+      "lighton_batch_conv_normalize",
+      "lighton_batch_recurrent_norm",
+      "lighton_batch_conv_normalize_cached_gates",
+      "lighton_batch_recurrent_norm_cached_gates",
+      "lighton_conv_cached_gates",
+      "lighton_recurrent_cached_gates",
+      "lighton_split_projections",
+      "lighton_prefix_conv_normalize_cached_gates",
+      "lighton_prefix_batch_conv_normalize",
+      "lighton_prefix_batch_recurrent",
+      "lighton_prefix_batch_recurrent_shared_qk",
+      "lighton_ragged_conv_normalize_cached_gates",
+      "lighton_ragged_recurrent_shared_qk",
+      "lighton_ragged_prefix_conv",
+      "lighton_ragged_recurrent_prefix_only",
+      "lighton_ragged_prefix_gated_norm",
+      "lighton_decode_fused_p2",
+      "antfly_gdn_decode_p2_device_pages",
+      "antfly_gdn_verify_proposal_p2",
+      "antfly_gdn_commit_matching_pair_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "vision_projection_bf16",
+    "file": "lighton_vision.ptx",
+    "entry": "lighton_vision_norm_bf16",
+    "producer": "vision_projection_programs.cu",
+    "exports": [
+      "lighton_vision_norm_bf16",
+      "lighton_vision_bias_gelu_bf16",
+      "lighton_vision_bias_residual_f32",
+      "antfly_qkv_rope_two_axis_bf16",
+      "lighton_vision_learned_positions_f32"
+    ],
+    "nvcc_flags": [],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "encoder_decoder_f16",
+    "file": "florence_fused.ptx",
+    "entry": "antfly_depthwise_3x3_residual_f32",
+    "producer": "vision_f16_programs.cu",
+    "exports": [
+      "antfly_depthwise_3x3_residual_f32",
+      "antfly_layer_norm_warp_finish_f16",
+      "florence_exact_gelu_f16",
+      "florence_cross_q1_f32",
+      "antfly_window_layer_norm_warp_finish_f16",
+      "florence_split_qkv_f16",
+      "florence_append_self_kv_f32"
+    ],
+    "nvcc_flags": [],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "row_selection_stats_f32",
+    "file": "row_selection_stats_f32.ptx",
+    "entry": "antfly_tile_whisper_logits_partials",
+    "producer": "row_selection_f32.cu",
+    "exports": [
+      "antfly_tile_whisper_logits_partials",
+      "antfly_tile_whisper_logits_partials_combine",
+      "antfly_argmax_rows_f32_partials"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "gated_residual_streams_f32",
+    "file": "gated_residual_streams_f32.ptx",
+    "entry": "antfly_stream_gated_mean_f32",
+    "producer": "gated_residual_streams_f32.cu",
+    "exports": [
+      "antfly_stream_gated_mean_f32",
+      "antfly_stream_gated_add_f32",
+      "antfly_stream_gated_add_strided_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 128,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "pooled_key_selection",
+    "file": "pooled_key_selection.ptx",
+    "entry": "antfly_indexed_block_mean_f32",
+    "producer": "pooled_key_selection.cu",
+    "exports": [
+      "antfly_indexed_block_mean_f32",
+      "antfly_pooled_relu_dot_f32_warp32",
+      "antfly_top_block_tail_mask_f16_block128",
+      "antfly_pool_score_histogram_radix256",
+      "antfly_pool_score_cutoff_radix256",
+      "antfly_top_block_tail_scatter_f16_block128"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17",
+      "-Xcicc",
+      "--orig_src_path_name,pooled_key_selection.cu"
+    ],
+    "target": 75,
+    "threads": 128,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "routed_block_scaled_projection",
+    "file": "routed_block_scaled_projection.ptx",
+    "entry": "antfly_routed_e2m1_e4m3_projection_bf16",
+    "producer": "routed_block_scaled_projection.cu",
+    "exports": [
+      "antfly_routed_e2m1_e4m3_projection_bf16",
+      "antfly_routed_e4m3_e8m0_projection_bf16",
+      "antfly_quantize_bf16_rows_e2m1_e4m3",
+      "antfly_quantize_bf16_rows_e2m1_e4m3_calibrated",
+      "antfly_quantize_bf16_rows_e4m3_e8m0",
+      "antfly_route_biased_sigmoid_topk_f32",
+      "antfly_weighted_softcapped_swiglu_interleaved_bf16",
+      "antfly_routed_swiglu_separate_bf16",
+      "antfly_reduce_routed_rows_bf16",
+      "antfly_reduce_weighted_routed_rows_bf16",
+      "antfly_pack_routed_input_and_adjoint_bf16",
+      "antfly_combine_weighted_routed_outputs_bf16",
+      "antfly_softcapped_swiglu_split_bf16",
+      "antfly_softcapped_swiglu_split_input_vjp_bf16",
+      "antfly_softcapped_swiglu_split_fused_gate_input_vjp_bf16",
+      "antfly_routed_output_weight_input_vjp_bf16_f32",
+      "antfly_normalized_sigmoid_topk_input_vjp_f32",
+      "antfly_accumulate_routed_input_adjoints_f32",
+      "antfly_training_gather_sigmoid_top8",
+      "antfly_training_combine_four_partials",
+      "antfly_accumulate_ordered_routed_input_adjoints_bf16_f32",
+      "antfly_routed_weight_adjoint_vec4_f32",
+      "antfly_gather_sigmoid_top8_adjoint_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "paged_relative_attention_bf16",
+    "file": "paged_relative_attention_bf16.ptx",
+    "entry": "antfly_paged_relative_gqa_d128_bf16_chunks",
+    "producer": "paged_relative_attention_bf16.cu",
+    "exports": [
+      "antfly_paged_relative_gqa_d128_bf16_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_global_rows4_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_page16_global_rows4_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_page16_sliding_rows4_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative",
+      "antfly_paged_relative_gqa_d128_bf16_parallel_chunks",
+      "antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks",
+      "antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks",
+      "antfly_paged_relative_gqa_d128_bf16_reduce_sink_gate",
+      "antfly_paged_kv_append_bf16",
+      "antfly_paged_kv_append_rows_bf16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "causal_depthwise4_bf16",
+    "file": "causal_depthwise4_bf16.ptx",
+    "entry": "antfly_causal_depthwise4_bf16_staged_history",
+    "producer": "causal_depthwise4_bf16.cu",
+    "exports": [
+      "antfly_causal_depthwise4_bf16_staged_history",
+      "antfly_causal_depthwise4_head_norm_d128_bf16",
+      "antfly_causal_depthwise4_head_norm_d128_warp2_bf16",
+      "antfly_causal_depthwise4_input_vjp_bf16_f32",
+      "antfly_causal_depthwise4_dynamic_published_input_vjp_bf16_f32",
+      "antfly_causal_depthwise4_dynamic_published_tap_vjp_bf16_f32",
+      "antfly_causal_depthwise4_static_published_input_vjp_bf16_f32",
+      "antfly_causal_depthwise4_dynamic_vjp_bf16_f32",
+      "antfly_causal_depthwise4_bf16_staged_history_training",
+      "antfly_causal_depthwise4_head_norm_d128_bf16_training",
+      "antfly_causal_depthwise4_head_norm_d128_warp2_bf16_training"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "head_norm_bf16",
+    "file": "head_norm_bf16.ptx",
+    "entry": "antfly_head_scaled_norm_bf16",
+    "producer": "head_norm_bf16.cu",
+    "exports": [
+      "antfly_head_scaled_norm_bf16",
+      "antfly_head_scaled_norm_pair_bf16",
+      "antfly_head_scaled_norm_pair_at_position_bf16",
+      "antfly_head_scaled_norm_pair_warp4_bf16",
+      "antfly_head_scaled_norm_input_vjp_bf16_f32",
+      "antfly_head_scaled_norm_input_vec4_vjp_bf16_f32",
+      "antfly_head_scaled_norm_bf16_training",
+      "antfly_head_scaled_norm_pair_bf16_training",
+      "antfly_head_scaled_norm_pair_warp4_bf16_training"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "residual_block_mix_bf16",
+    "file": "residual_block_mix_bf16.ptx",
+    "entry": "antfly_mix_normalized_residual_blocks_bf16_f32",
+    "producer": "residual_block_mix_bf16.cu",
+    "exports": [
+      "antfly_mix_normalized_residual_blocks_bf16_f32",
+      "antfly_mix_residual_blocks_rms_bf16",
+      "antfly_mix_two_blocks_normalize_pair_bf16",
+      "antfly_mix_two_blocks_normalize_three_pairs_bf16",
+      "antfly_controller_blend_rms_f32_bf16",
+      "antfly_controller_blend_rms_w2304_f32_bf16",
+      "antfly_controller_blend_three_rms_f32_bf16",
+      "antfly_rms_norm_to_bf16",
+      "antfly_gather_rows_rms_bf16",
+      "antfly_residual_sum3_bf16",
+      "antfly_softcap_logits_f32",
+      "antfly_mix_residual_blocks_input_vjp_bf16_f32",
+      "antfly_staged_residual_input_vjp",
+      "antfly_row_rms_scaled_input_vjp_vec4_f32",
+      "antfly_scaled_softmax_input_vjp_warp8_f32",
+      "antfly_residual_three_normalized_vjp",
+      "antfly_residual_joint_source_vjp",
+      "antfly_residual_weighted_source_vjp_vec4_f32",
+      "antfly_controller_blend_rms_input_vjp_f32",
+      "antfly_controller_blend_row_rms_input_vjp_f32",
+      "antfly_normalized_pair_accumulate_input_vjp_f32",
+      "antfly_normalized_pair_row_rms_accumulate_input_vjp_f32",
+      "antfly_residual_training_normalized_sources",
+      "antfly_residual_training_scaled_softmax",
+      "antfly_residual_training_mixed_rms",
+      "antfly_residual_training_group_rms",
+      "antfly_residual_training_select_three",
+      "antfly_residual_training_normalize_controller_pair",
+      "antfly_residual_training_controller_value",
+      "antfly_residual_training_plain_rms"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "patch_transformer_bf16",
+    "file": "patch_transformer_bf16.ptx",
+    "entry": "antfly_rgb_patches20_bf16",
+    "producer": "patch_transformer_bf16.cu",
+    "exports": [
+      "antfly_rgb_patches20_bf16",
+      "antfly_patch_position_bf16",
+      "antfly_apply_patch_rotary_bf16",
+      "antfly_bidirectional_attention_d64_bf16",
+      "antfly_layer_scale_residual_bf16",
+      "antfly_exact_gelu_bf16",
+      "antfly_merge_2x2_patch_rows_bf16",
+      "antfly_patch_layer_norm_bf16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "routed_block_scaled_matvec_sm120",
+    "file": "routed_block_scaled_matvec_sm120.ptx",
+    "entry": "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
+    "producer": "routed_block_scaled_matvec_sm120.cu",
+    "exports": [
+      "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
+      "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
+      "antfly_quantize_bf16_routed_e2m1_e4m3_calibrated",
+      "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
+      "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
+      "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
+      "antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120",
+      "antfly_weighted_swiglu_1152_e2m1_e4m3_sm120",
+      "antfly_weighted_swiglu_1152_e4m3_e8m0_sm120",
+      "antfly_pack_m16n8_routed_weights_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120",
+      "antfly_group_routed_rows8",
+      "antfly_group_routed_rows8_512",
+      "antfly_group_routed_rows32_4096",
+      "antfly_group_routed_rows8_count",
+      "antfly_group_routed_rows8_scatter",
+      "antfly_group_routed_rows64_count",
+      "antfly_group_routed_rows64_scatter",
+      "antfly_routed_e2m1_e4m3_bf16_input_grouped_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_grouped_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_routes32_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_routes32_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_routes8_m16n8k64_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes8_m16n8k32_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes32_m16n8k64_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes32_m16n8k32_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_routes64_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_routes64_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120"
+    ],
+    "nvcc_flags": [
+      "-arch=compute_120f",
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 120,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "dense_bf16_matvec",
+    "file": "dense_bf16_matvec.ptx",
+    "entry": "antfly_dense_bf16_matvec_f32_2304",
+    "producer": "dense_bf16_matvec.cu",
+    "exports": [
+      "antfly_dense_bf16_matvec_f32_2304",
+      "antfly_dense_bf16_matvec_f32_64",
+      "antfly_dense_bf16_matvec_three_f32_64",
+      "antfly_dense_bf16_matvec_bf16_2304",
+      "antfly_dense_bf16_matvec_bf16_3072",
+      "antfly_count_bf16_exponent_spill_tiles",
+      "antfly_pack_bf16_exponent_tiles",
+      "antfly_dense_packed_bf16_matvec_f32_2304",
+      "antfly_dense_interleaved_bf16_matvec_bf16_2304",
+      "antfly_dense_interleaved_bf16_matvec_bf16_3072",
+      "antfly_dense_interleaved_bf16_matvec_batch_bf16_3072",
+      "antfly_dense_interleaved_bf16_segmented_matvec_bf16_2304",
+      "antfly_dense_interleaved_stream_matvec_bf16_2304",
+      "antfly_dense_interleaved_stream_matvec_bf16_3072",
+      "antfly_dense_interleaved_stream_segmented_matvec_bf16_2304",
+      "antfly_pack_interleaved_int8_matvec_tiles",
+      "antfly_dense_interleaved_int8_matvec_bf16_2304",
+      "antfly_dense_interleaved_int8_matvec_bf16_3072",
+      "antfly_dense_interleaved_int8_segmented_matvec_bf16_2304",
+      "antfly_pack_q4_projection_bounds_2304",
+      "antfly_quantize_q8_projection_bounds_2304",
+      "antfly_q4_q8_projection_upper_bounds_2304",
+      "antfly_bf16_projection_seed_score_2304",
+      "antfly_bf16_projection_refine_candidates_2304",
+      "antfly_projection_greedy_index",
+      "antfly_unpack_bf16_exponent_tiles",
+      "antfly_dense_packed_bf16_f32_rows_2048",
+      "antfly_count_adaptive_bf16_spill_tiles",
+      "antfly_pack_adaptive_bf16_tiles",
+      "antfly_dense_bf16_shared_expert_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "block_decoder_bf16",
+    "file": "block_decoder_bf16.ptx",
+    "entry": "antfly_weighted_four_rows_rms_bf16",
+    "producer": "block_decoder_bf16.cu",
+    "exports": [
+      "antfly_weighted_four_rows_rms_bf16",
+      "antfly_residual_add_rms_bf16",
+      "antfly_head_rms_neox_rope_d128_bf16",
+      "antfly_swiglu_separate_bf16",
+      "antfly_bshd_block_gqa_d128_bf16",
+      "antfly_low_rank_recurrent_gate_bf16",
+      "antfly_gather_indexed_row_bf16",
+      "antfly_softcapped_sum_argmax_bf16_tiles",
+      "antfly_softcapped_argmax_rows_f32_tiles",
+      "antfly_argmax_merge_tiles_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "merged_lora_q8",
+    "file": "merged_lora_q8.ptx",
+    "entry": "antfly_merged_lora_bf16_q8_0",
+    "producer": "merged_lora_q8.cu",
+    "exports": [
+      "antfly_merged_lora_bf16_q8_0",
+      "antfly_merged_lora_bf16_q4_k"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "adamw_f32",
+    "file": "adamw_f32.ptx",
+    "entry": "antfly_adamw_f32_fused_moments",
+    "producer": "adamw_f32.cu",
+    "exports": [
+      "antfly_adamw_f32_fused_moments"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "softcapped_cross_entropy_f32",
+    "file": "softcapped_cross_entropy_f32.ptx",
+    "entry": "antfly_convert_bf16_f32",
+    "producer": "softcapped_cross_entropy_f32.cu",
+    "exports": [
+      "antfly_convert_bf16_f32",
+      "antfly_convert_f32_bf16",
+      "antfly_accumulate_f32",
+      "antfly_zero_f32",
+      "antfly_softcapped_sparse_cross_entropy_f32",
+      "antfly_softcapped_log_softmax_nll_vjp_wide_f32",
+      "antfly_round_f32_through_bf16",
+      "antfly_sparse_cross_entropy_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "block_scaled_weight_decode_bf16",
+    "file": "block_scaled_weight_decode_bf16.ptx",
+    "entry": "antfly_decode_e2m1_e4m3_bf16",
+    "producer": "block_scaled_weight_decode_bf16.cu",
+    "exports": [
+      "antfly_decode_e2m1_e4m3_bf16",
+      "antfly_decode_e4m3_e8m0_bf16",
+      "antfly_decode_nf4_block64_f16",
+      "antfly_encode_bf16_nf4_block64"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "causal_relative_gqa_training",
+    "file": "causal_relative_gqa_training.ptx",
+    "entry": "antfly_gqa_adjoint_prepare",
+    "producer": "causal_relative_gqa_training.cu",
+    "exports": [
+      "antfly_gqa_adjoint_prepare",
+      "antfly_gqa_adjoint_pack",
+      "antfly_gqa_adjoint_contract_k8",
+      "antfly_gqa_adjoint_weights",
+      "antfly_gqa_adjoint_publish",
+      "antfly_causal_relative_gqa_d128_bf16_training_forward",
+      "antfly_causal_relative_gqa_d128_bf16_training_single_tile",
+      "antfly_causal_relative_gqa_d128_bf16_training_query_vjp",
+      "antfly_causal_relative_gqa_d128_bf16_training_kv_vjp",
+      "antfly_causal_relative_gqa_d128_bf16_training_tiled"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "bidirectional_delta_training",
+    "file": "bidirectional_delta_training.ptx",
+    "entry": "row_norm_f32_vjp",
+    "producer": "bidirectional_delta_training.cu",
+    "exports": [
+      "row_norm_f32_vjp",
+      "activation_product_f32_vjp",
+      "add_low_rank_bf16",
+      "rotary_grouped_heads_f32",
+      "softmax_rows_scaled_f32_vjp",
+      "causal_depthwise4_l2_f32_vjp",
+      "causal_depthwise4_f32_adjoint",
+      "delta_gates_f32",
+      "delta128_innovation_f32",
+      "delta128_value_adjoint_f32",
+      "delta128_key_adjoint_f32",
+      "delta128_gate_adjoint_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "relative_score_softmax_f32",
+    "file": "relative_score_softmax_f32.ptx",
+    "entry": "antfly_attention_relative_score_softmax_f32_warp32",
+    "producer": "relative_score_softmax_f32.cu",
+    "exports": [
+      "antfly_attention_relative_score_softmax_f32_warp32",
+      "antfly_attention_merge_normalized_f32_warp32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 75,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "quant_plane_f16",
+    "file": "quant_plane_f16.ptx",
+    "entry": "antfly_q4_k_plane_f16",
+    "producer": "quant_plane_f16.cu",
+    "exports": [
+      "antfly_q4_k_plane_f16",
+      "antfly_q6_k_plane_f16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "paged_causal_prefill_f16_m128n64",
+    "file": "paged_causal_prefill_f16_m128n64.ptx",
+    "entry": "antfly_paged_causal_prefill_f16_d128_m128n64",
+    "producer": "paged_causal_prefill_f16_m128n64.cu",
+    "exports": [
+      "antfly_paged_causal_prefill_f16_d128_m128n64",
+      "antfly_paged_causal_prefill_f16_d256_m64n64"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "memorilla",
+    "file": "memorilla_tiled_prefill.ptx",
+    "entry": "memorilla_gqa_prefill_tiled_f32",
+    "producer": "memorilla_tiled_prefill.cu",
+    "exports": [
+      "memorilla_gqa_prefill_tiled_f32",
+      "memorilla_gqa_prefill_flash_bf16",
+      "memorilla_lora_up_add_f32"
+    ],
+    "nvcc_flags": [
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  }
+]

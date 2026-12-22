@@ -162,8 +162,8 @@ if __name__ == "__main__":
     # Grep consumes only search bindings, but their wire schema must remain
     # identical to management, including semantic member projections.
     for target in [
-        "zig/pkg/antfly-grep/schema/sources-v2.json",
-        "zig/pkg/antfly-grep/schema/tables-v1.json",
+        "zig/pkg/grepaf/schema/sources-v2.json",
+        "zig/pkg/grepaf/schema/tables-v1.json",
     ]:
         path = ROOT / target
         data = json.loads(path.read_text())
@@ -175,11 +175,51 @@ if __name__ == "__main__":
             "SemanticRetrieval",
             "VectorSpace",
             "ArtifactBinding",
+            "KnowledgeDeclaration",
+            "EntityBinding",
+            "GraphBinding",
+            "GraphTemporalBinding",
         ]:
             schema = json.loads(
                 json.dumps(SCHEMAS[name]).replace("#/components/schemas/", "#/$defs/")
             )
             data["$defs"][name] = schema
+
+        # Local table bindings can narrow the displayed artifact location
+        # without changing a source's published retrieval declaration.
+        if path.name == "tables-v1.json":
+            stream = data["$defs"]["SearchStream"]
+            stream["dependentSchemas"] = {
+                "location_projection": {
+                    "required": ["artifact"],
+                    "properties": {"field": {"not": {"const": "$"}}},
+                }
+            }
+            stream["properties"]["location_projection"] = {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 64,
+                "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": r"^[^.\u0000\r\n]+(?:\.[^.\u0000\r\n]+)*$",
+                },
+                "description": "Member paths relative to location_field. Omit to return the complete location.",
+            }
+
+        def add_knowledge(node):
+            if isinstance(node, dict):
+                props = node.get("properties", {})
+                if "search_version" in props and "artifacts" in props:
+                    props["knowledge"] = {"$ref": "#/$defs/KnowledgeDeclaration"}
+                for value in list(node.values()):
+                    add_knowledge(value)
+            elif isinstance(node, list):
+                for value in node:
+                    add_knowledge(value)
+
+        add_knowledge(data)
         content = json.dumps(data, indent=2) + "\n"
         if args.check:
             if path.read_text() != content:

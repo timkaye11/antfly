@@ -63,19 +63,19 @@ export async function configurationReason(files, config, encoderConfig, precisio
   if (wasm.extraction_abi_version?.() !== 2) throw new Error('Extraction WASM ABI mismatch; rebuild browser assets');
   const abi = createWasmAbi(wasm);
   const metadata = { config: JSON.stringify(config), encoder_config: JSON.stringify(encoderConfig), tokenizer_config: '{}', precision };
+  if (config.glideDecision) metadata.decision_config = JSON.stringify(config.glideDecision);
   if (['embedding_gemma2', 'embedding_gemma2_text'].includes(config.model_type)) {
     const { readJson } = await import('./extraction-bundle.js');
     metadata.processor_config = JSON.stringify(await readJson(files, 'processor_config.json'));
   }
   const bytes = new TextEncoder().encode(JSON.stringify(metadata));
-  const ptr = abi.alloc(bytes.length);
-  if (!ptr) throw new Error('WASM memory budget exceeded');
+  const ptr = abi.invoke('wasm_alloc', [abi.size(bytes.length)]);
   try {
     abi.copyBytesIn(ptr, bytes);
-    if (wasm.extraction_create(ptr, abi.size(bytes.length))) return undefined;
-    return new TextDecoder().decode(abi.view(Uint8Array, wasm.extraction_error_ptr(), Number(wasm.extraction_error_len())));
+    if (abi.exports.extraction_create(ptr, abi.size(bytes.length))) return undefined;
+    return abi.diagnostic();
   } finally {
-    wasm.extraction_unload();
+    if (!abi.invalidated) abi.invoke('extraction_unload');
     abi.free(ptr, bytes.length);
   }
 }

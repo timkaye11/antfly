@@ -27,15 +27,17 @@ pub const Key = struct {
     path: []const u8,
     type: @import("ast.zig").ColumnType,
     nullable: bool,
-    element_type: ?@import("array_value.zig").ElementType = null,
+    element_type: ?@import("array/value.zig").ElementType = null,
     numeric_modifier: ?@import("../common/sql_builtin_type.zig").NumericModifier = null,
+    enum_view: ?*const @import("../common/sql_enum_value.zig").View = null,
+    domain_view: ?*const @import("../schema/domain_value.zig").View = null,
 
     pub fn fromColumn(column: catalog.Column) Key {
         const descriptor = scalar.columnType(column);
-        return .{ .path = column.path, .type = column.type, .nullable = column.nullable, .element_type = descriptor.element_type, .numeric_modifier = descriptor.numeric_modifier };
+        return .{ .path = column.path, .type = column.type, .nullable = column.nullable, .element_type = descriptor.element_type, .numeric_modifier = descriptor.numeric_modifier, .enum_view = descriptor.enum_view, .domain_view = scalar.domainViewOf(descriptor) };
     }
     pub fn definition(self: Key) scalar.Column {
-        return .{ .name = self.path, .type = self.type, .nullable = self.nullable, .element_type = self.element_type, .numeric_modifier = self.numeric_modifier };
+        return .{ .name = self.path, .type = self.type, .nullable = self.nullable, .element_type = self.element_type, .numeric_modifier = self.numeric_modifier, .enum_view = self.enum_view, .domain_view = scalar.domainViewOf(self) };
     }
 };
 pub const Input = struct {
@@ -74,7 +76,7 @@ pub const Recipe = struct {
     }
 };
 fn keyEql(left: Key, right: Key) bool {
-    return left.type == right.type and left.nullable == right.nullable and left.element_type == right.element_type and @import("../common/sql_builtin_type.zig").NumericModifier.eql(left.numeric_modifier, right.numeric_modifier) and std.mem.eql(u8, left.path, right.path);
+    return left.type == right.type and left.nullable == right.nullable and left.element_type == right.element_type and @import("../common/sql_builtin_type.zig").NumericModifier.eql(left.numeric_modifier, right.numeric_modifier) and scalar.sameEnumDomain(left.enum_view, right.enum_view) and std.mem.eql(u8, left.path, right.path);
 }
 fn word(hash: *std.crypto.hash.sha2.Sha256, value: usize) void {
     var bytes: [8]u8 = undefined;
@@ -90,6 +92,11 @@ fn keyHash(hash: *std.crypto.hash.sha2.Sha256, key: Key) void {
     part(hash, @tagName(key.type));
     hash.update(&.{@intFromBool(key.nullable)});
     if (key.element_type) |identity| part(hash, @tagName(identity)) else part(hash, "*");
+    if (key.enum_view) |view| {
+        part(hash, "enum-domain");
+        word(hash, @intCast(view.record.identity.id));
+        part(hash, &view.record.identity.origin_id);
+    }
     if (key.numeric_modifier) |modifier| {
         var bytes: [4]u8 = undefined;
         std.mem.writeInt(u16, bytes[0..2], modifier.precision, .little);
@@ -117,6 +124,7 @@ pub fn fromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Recipe {
 }
 
 fn recipeFromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Recipe {
+    if (bound.collections.len != 0) return null;
     const keys = try a.alloc(Key, bound.group_count);
     errdefer a.free(keys);
     for (keys, bound.input.projections[0..keys.len]) |*key, program| {
@@ -129,7 +137,7 @@ fn recipeFromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Recipe {
     errdefer a.free(inputs);
     for (inputs, bound.inputs, bound.specs) |*input, slot, spec| {
         if (slot == null and spec.kind != .count) return error.InvalidSqlBackendResponse;
-        if (spec.kind == .pattern_set) {
+        if (spec.kind == .pattern_set or spec.kind == .array_agg) {
             a.free(keys);
             a.free(inputs);
             return null;
@@ -182,6 +190,13 @@ pub fn reuseFromBound(a: A, table: catalog.Table, bound: binding.Bound) !?Reuse 
 fn groupConstant(program: scalar.Program, columns: []const u32) bool {
     for (program.instructions) |instruction| switch (instruction.operation) {
         .literal, .parameter, .in_list => {},
+        // The comparison binder widens integer keys to NUMERIC for decimal
+        // literals. This lossless conversion depends only on the group key.
+        .cast => |cast| {
+            if (cast.type != .number or cast.element_type != .numeric or
+                cast.numeric_modifier != null or cast.domain_check or
+                program.instructions[cast.operand].type.kind != .integer) return false;
+        },
         .column => |column| if (std.mem.indexOfScalar(u32, columns, column) == null) return false,
         .unary => |unary| switch (unary.op) {
             .positive, .negative => return false,
@@ -245,6 +260,7 @@ test "SQL native materialization recipe proves bound columns and null semantics"
         "SELECT COUNT(*) FROM docs HAVING COUNT(*) >= 0",
         "SELECT COUNT(n) FROM docs",
         "SELECT COUNT(DISTINCT n) FROM docs",
+        "SELECT n, COUNT(*) FROM docs WHERE n = 3.0 GROUP BY n",
     };
     var reference: ?[32]u8 = null;
     var count_star: ?[32]u8 = null;
@@ -281,6 +297,12 @@ test "SQL native materialization recipe proves bound columns and null semantics"
                 var owned = program;
                 owned.deinit();
             }
+        }
+        if (index == 10) {
+            const reuse = try reuseFromBound(scratch, table, bound);
+            try std.testing.expect(reuse != null);
+            try std.testing.expectEqualStrings("n", reuse.?.recipe.keys[0].path);
+            continue;
         }
         const recipe = try fromBound(scratch, table, bound);
         if (index >= 2 and index <= 6) {

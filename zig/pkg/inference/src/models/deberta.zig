@@ -49,6 +49,8 @@ pub const Config = struct {
     /// JSON: the session loader enables it only after authenticating an exact
     /// artifact whose reviewed Metal parity requires F32 encoder mirrors.
     metal_require_f32_weight_mirrors: bool = false,
+    /// Installed only after authenticating an exact FP32 or Q8 Decide artifact.
+    metal_decide_execution_policy: bool = false,
 };
 
 pub const GlinerCountLayer = enum { count_lstm, count_lstm_v2 };
@@ -63,7 +65,7 @@ pub const GlinerCountLayer = enum { count_lstm, count_lstm_v2 };
 /// session uses this same policy so its prepared encoder slots agree.
 pub fn glinerPrefersWeightMirrors(config: Config) bool {
     if (config.hidden_size < 1024 or !config.gliner_quantized_weights) return true;
-    return @import("antfly_platform").env.getenvBool("TERMITE_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
+    return @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
 }
 
 pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {

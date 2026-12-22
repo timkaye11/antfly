@@ -18,6 +18,7 @@ const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const replay_source_mod = @import("replay_source.zig");
 const derived_types = @import("derived_types.zig");
+const wal_trace = @import("../../write_amplification_trace.zig");
 const backlog_tracker_mod = @import("backlog_tracker.zig");
 const resource_manager_mod = @import("../../resource_manager.zig");
 const runtime_backend = @import("../../runtime_backend.zig");
@@ -33,6 +34,8 @@ const io_threaded_runtime_mod = @import("io_threaded_runtime.zig");
 
 pub const ApplyFn = runtime_types.ApplyFn;
 pub const PersistFn = runtime_types.PersistFn;
+pub const PersistBatchFn = runtime_types.PersistBatchFn;
+pub const PersistSnapshotArg = runtime_types.PersistSnapshotArg;
 pub const TruncateFn = runtime_types.TruncateFn;
 pub const BeginCatchUpFn = runtime_types.BeginCatchUpFn;
 pub const FinishCatchUpFn = runtime_types.FinishCatchUpFn;
@@ -62,8 +65,14 @@ pub const Executor = struct {
         pause_worker: *const fn (ptr: *anyopaque, name: []const u8) anyerror!bool,
         resume_worker: *const fn (ptr: *anyopaque, name: []const u8) void,
         remove_worker: *const fn (ptr: *anyopaque, name: []const u8) void,
+        capacity_blocked: ?*const fn (*anyopaque, []const u8) bool = null,
         applied_sequence: *const fn (ptr: *anyopaque, name: []const u8) ?u64,
+        adopt_durable_progress: *const fn (*anyopaque, []const u8, u64) bool,
+        advance_applied_sequence_if_contiguous: *const fn (ptr: *anyopaque, name: []const u8, sequence: u64) bool,
+        fast_forward_applied_sequence: *const fn (ptr: *anyopaque, name: []const u8, expected: u64, sequence: u64) bool,
         snapshot_stats: *const fn (ptr: *anyopaque) types.DerivedWorkerStats,
+        request_sequence: *const fn (ptr: *anyopaque, sequence: u64) void,
+        request_indexes: *const fn (ptr: *anyopaque, sequence: u64, index_names: []const []const u8) void,
         notify_sequence: *const fn (ptr: *anyopaque, sequence: u64) void,
         notify_indexes: *const fn (ptr: *anyopaque, sequence: u64, index_names: []const []const u8) void,
         notify_except_kind: *const fn (ptr: *anyopaque, sequence: u64, excluded_kind: types.IndexKind) void,
@@ -126,12 +135,47 @@ pub const Executor = struct {
         self.vtable.remove_worker(self.ptr, name);
     }
 
+    pub fn capacityBlocked(self: *Executor, name: []const u8) bool {
+        const check = self.vtable.capacity_blocked orelse return false;
+        return check(self.ptr, name);
+    }
+
     pub fn appliedSequence(self: *Executor, name: []const u8) ?u64 {
         return self.vtable.applied_sequence(self.ptr, name);
     }
 
+    /// WS4 phase 2: fast-forward a worker's in-memory applied sequence to
+    /// `sequence` without a journal scan, when an inline publication has
+    /// just durably installed `name`'s effects for `sequence` in the
+    /// primary write's own native transaction. Returns `false` (safe
+    /// no-op) whenever there is no worker for `name`, or the worker is
+    /// not exactly caught up to `sequence - 1`, in which case its own
+    /// catch-up path remains the only way forward for the gap.
+    /// Only for a proven durable peer publication of an installed index.
+    pub fn adoptDurableProgress(self: *Executor, name: []const u8, sequence: u64) bool {
+        return self.vtable.adopt_durable_progress(self.ptr, name, sequence);
+    }
+
+    pub fn advanceAppliedSequenceIfContiguous(self: *Executor, name: []const u8, sequence: u64) bool {
+        return self.vtable.advance_applied_sequence_if_contiguous(self.ptr, name, sequence);
+    }
+
+    /// Moves a worker that has applied exactly `expected` straight to
+    /// `sequence`, when the caller proved no record in between has work
+    /// for it. False (no change) when the worker moved meanwhile.
+    pub fn fastForwardAppliedSequence(self: *Executor, name: []const u8, expected: u64, sequence: u64) bool {
+        return self.vtable.fast_forward_applied_sequence(self.ptr, name, expected, sequence);
+    }
+
     pub fn snapshotStats(self: *Executor) types.DerivedWorkerStats {
         return self.vtable.snapshot_stats(self.ptr);
+    }
+
+    pub fn requestSequence(self: *Executor, sequence: u64) void {
+        self.vtable.request_sequence(self.ptr, sequence);
+    }
+    pub fn requestIndexes(self: *Executor, sequence: u64, names: []const []const u8) void {
+        self.vtable.request_indexes(self.ptr, sequence, names);
     }
 
     pub fn notifySequence(self: *Executor, sequence: u64) void {
@@ -201,11 +245,12 @@ pub fn init(
     applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
     resource_manager: ?*resource_manager_mod.ResourceManager,
     backend_runtime: ?*background_runtime_mod.BackendRuntime,
+    persist_batch_fn: ?runtime_types.PersistBatchFn,
 ) !Executor {
     try runtime_backend.ensureExecutorBackendAvailable(config.backend);
     return switch (config.backend) {
-        .manual => try initManual(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager),
-        .io_threaded => try initIoThreaded(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, backend_runtime),
+        .manual => try initManual(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn),
+        .io_threaded => try initIoThreaded(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, backend_runtime, persist_batch_fn),
     };
 }
 
@@ -229,6 +274,7 @@ const ManualRuntime = struct {
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
     applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
     backlog: backlog_tracker_mod.Tracker,
+    backlog_mutex: std.atomic.Mutex = .unlocked,
     workers: std.ArrayListUnmanaged(ManualWorker) = .empty,
 
     pub fn deinit(self: *ManualRuntime) void {
@@ -291,6 +337,36 @@ const ManualRuntime = struct {
         return null;
     }
 
+    /// See `DerivedRuntime.advanceAppliedSequenceIfContiguous` (io_threaded_runtime.zig)
+    /// for the safety argument; this manual backend mirrors it exactly.
+    fn advanceAppliedSequenceIfContiguous(self: *ManualRuntime, name: []const u8, sequence: u64) bool {
+        if (sequence == 0) return false;
+        return self.fastForwardAppliedSequence(name, sequence - 1, sequence);
+    }
+
+    fn fastForwardAppliedSequence(self: *ManualRuntime, name: []const u8, expected: u64, sequence: u64) bool {
+        for (self.workers.items) |*worker| {
+            if (!std.mem.eql(u8, worker.name, name)) continue;
+            if (worker.applied_sequence != expected or sequence < expected) return false;
+            worker.applied_sequence = sequence;
+            worker.target_sequence = @max(worker.target_sequence, sequence);
+            return true;
+        }
+        return false;
+    }
+
+    fn adoptDurableProgress(self: *ManualRuntime, name: []const u8, sequence: u64) bool {
+        for (self.workers.items) |*worker| {
+            if (!std.mem.eql(u8, worker.name, name)) continue;
+            // Inline publications and no-work advances can leave the local
+            // worker ahead of the authoritative persisted replay watermark.
+            worker.applied_sequence = @max(worker.applied_sequence, sequence);
+            worker.target_sequence = @max(worker.target_sequence, sequence);
+            return true;
+        }
+        return false;
+    }
+
     fn snapshotStats(self: *ManualRuntime) types.DerivedWorkerStats {
         var stats = types.DerivedWorkerStats{
             .workers = @intCast(self.workers.items.len),
@@ -328,28 +404,38 @@ const ManualRuntime = struct {
     }
 
     fn trackBacklogBytes(self: *ManualRuntime, sequence: u64, bytes: u64) !void {
+        @import("antfly_platform").sync.lockYielding(&self.backlog_mutex);
+        defer self.backlog_mutex.unlock();
         return try self.backlog.track(self.alloc, sequence, bytes);
     }
 
     fn admitBacklogBytes(self: *ManualRuntime, bytes: u64) !BacklogAdmission {
+        @import("antfly_platform").sync.lockYielding(&self.backlog_mutex);
+        defer self.backlog_mutex.unlock();
         return try self.backlog.admit(self.alloc, bytes);
     }
 
     fn commitBacklogAdmission(self: *ManualRuntime, sequence: u64, admission: *BacklogAdmission) void {
+        @import("antfly_platform").sync.lockYielding(&self.backlog_mutex);
+        defer self.backlog_mutex.unlock();
         self.backlog.commitAdmission(sequence, admission);
     }
 
     fn backlogThrottleTargetSequence(self: *ManualRuntime) ?u64 {
+        @import("antfly_platform").sync.lockYielding(&self.backlog_mutex);
+        defer self.backlog_mutex.unlock();
         return self.backlog.throttleTargetSequence();
     }
 
     fn releaseBacklogThrough(self: *ManualRuntime, sequence: u64) void {
+        @import("antfly_platform").sync.lockYielding(&self.backlog_mutex);
+        defer self.backlog_mutex.unlock();
         self.backlog.releaseThrough(sequence);
     }
 
-    fn canAdvanceToTarget(self: *ManualRuntime, worker: *ManualWorker, from_sequence: u64, target_sequence: u64) !bool {
+    fn canAdvanceToTarget(self: *ManualRuntime, worker: *ManualWorker, from_sequence: u64, target_sequence: u64, replayed_through_sequence: u64) !bool {
         if (self.can_advance_to_target_fn) |callback| {
-            return try callback(self.ctx, worker.kind, from_sequence, target_sequence);
+            return try callback(self.ctx, worker.kind, from_sequence, target_sequence, replayed_through_sequence);
         }
         return true;
     }
@@ -360,6 +446,7 @@ const ManualRuntime = struct {
     };
 
     fn catchUpWorker(self: *ManualRuntime, worker: *ManualWorker) !CatchUpResult {
+        wal_trace.recordOp(.derived_worker_turn);
         const token = if (self.begin_catch_up_fn) |begin_catch_up|
             try begin_catch_up(self.ctx, worker.kind)
         else
@@ -415,7 +502,7 @@ const ManualRuntime = struct {
             const caught_up_sequence = if (stats.appliedSequenceAdvance(worker.applied_sequence)) |applied_sequence|
                 applied_sequence
             else if (stats.shouldTryTargetAdvance(worker.applied_sequence, worker.target_sequence) and
-                try self.canAdvanceToTarget(worker, worker.applied_sequence, worker.target_sequence))
+                try self.canAdvanceToTarget(worker, worker.applied_sequence, worker.target_sequence, stats.targetAdvanceFromSequence(worker.applied_sequence, worker.target_sequence)))
                 worker.target_sequence
             else
                 worker.applied_sequence;
@@ -439,7 +526,7 @@ const ManualRuntime = struct {
         const min_applied = computeMinApplied(self.workers.items);
         if (min_applied > 0) {
             try self.truncate_fn(self.ctx, min_applied);
-            self.backlog.releaseThrough(min_applied);
+            self.releaseBacklogThrough(min_applied);
         }
     }
 
@@ -465,7 +552,7 @@ const ManualRuntime = struct {
             const caught_up_sequence = if (stats.appliedSequenceAdvance(worker.applied_sequence)) |applied_sequence|
                 applied_sequence
             else if (stats.shouldTryTargetAdvance(worker.applied_sequence, worker.target_sequence) and
-                try self.canAdvanceToTarget(worker, worker.applied_sequence, worker.target_sequence))
+                try self.canAdvanceToTarget(worker, worker.applied_sequence, worker.target_sequence, stats.targetAdvanceFromSequence(worker.applied_sequence, worker.target_sequence)))
                 worker.target_sequence
             else
                 worker.applied_sequence;
@@ -489,7 +576,7 @@ const ManualRuntime = struct {
         const min_applied = computeMinApplied(self.workers.items);
         if (min_applied > 0) {
             try self.truncate_fn(self.ctx, min_applied);
-            self.backlog.releaseThrough(min_applied);
+            self.releaseBacklogThrough(min_applied);
         }
     }
 };
@@ -522,7 +609,14 @@ fn initManual(
     can_advance_to_target_fn: ?CanAdvanceToTargetFn,
     applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
     resource_manager: ?*resource_manager_mod.ResourceManager,
+    persist_batch_fn: ?runtime_types.PersistBatchFn,
 ) !Executor {
+    // ManualRuntime interleaves each worker's own persist call with that
+    // worker's catch-up work (see `waitForIndexes`/`waitForAll` above), so
+    // there is no "collect every consumer, then flush once" point to hook
+    // a batch variant into the way `io_threaded_runtime.zig`'s wait loops
+    // have -- unused here on purpose.
+    _ = persist_batch_fn;
     const runtime = try alloc.create(ManualRuntime);
     errdefer alloc.destroy(runtime);
     runtime.* = .{
@@ -554,7 +648,12 @@ const manual_vtable = Executor.VTable{
     .resume_worker = manualResumeWorker,
     .remove_worker = manualRemoveWorker,
     .applied_sequence = manualAppliedSequence,
+    .adopt_durable_progress = manualAdoptDurableProgress,
+    .advance_applied_sequence_if_contiguous = manualAdvanceAppliedSequenceIfContiguous,
+    .fast_forward_applied_sequence = manualFastForwardAppliedSequence,
     .snapshot_stats = manualSnapshotStats,
+    .request_sequence = manualNotifySequence,
+    .request_indexes = manualNotifyIndexes,
     .notify_sequence = manualNotifySequence,
     .notify_indexes = manualNotifyIndexes,
     .notify_except_kind = manualNotifyExceptKind,
@@ -609,6 +708,21 @@ fn manualRemoveWorker(ptr: *anyopaque, name: []const u8) void {
 fn manualAppliedSequence(ptr: *anyopaque, name: []const u8) ?u64 {
     const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
     return runtime.appliedSequence(name);
+}
+
+fn manualAdoptDurableProgress(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.adoptDurableProgress(name, sequence);
+}
+
+fn manualAdvanceAppliedSequenceIfContiguous(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.advanceAppliedSequenceIfContiguous(name, sequence);
+}
+
+fn manualFastForwardAppliedSequence(ptr: *anyopaque, name: []const u8, expected: u64, sequence: u64) bool {
+    const runtime: *ManualRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.fastForwardAppliedSequence(name, expected, sequence);
 }
 
 fn manualSnapshotStats(ptr: *anyopaque) types.DerivedWorkerStats {
@@ -684,6 +798,7 @@ fn initIoThreaded(
     applied_sequence_advanced_fn: ?AppliedSequenceAdvancedFn,
     resource_manager: ?*resource_manager_mod.ResourceManager,
     backend_runtime: ?*background_runtime_mod.BackendRuntime,
+    persist_batch_fn: ?runtime_types.PersistBatchFn,
 ) !Executor {
     if (comptime builtin.os.tag == .freestanding) return error.UnsupportedPlatform;
 
@@ -691,10 +806,10 @@ fn initIoThreaded(
     errdefer alloc.destroy(runtime);
     if (backend_runtime) |bg| {
         const io_impl = bg.io_impl orelse return error.MissingBackendRuntimeIo;
-        runtime.* = io_threaded_runtime_mod.DerivedRuntime.initBorrowed(alloc, io_impl, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager);
+        runtime.* = io_threaded_runtime_mod.DerivedRuntime.initBorrowed(alloc, io_impl, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn);
         runtime.scheduler = try bg.maintenanceScheduler();
     } else {
-        runtime.* = try io_threaded_runtime_mod.DerivedRuntime.init(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager);
+        runtime.* = try io_threaded_runtime_mod.DerivedRuntime.init(alloc, replay_source, ctx, apply_fn, persist_fn, truncate_fn, begin_catch_up_fn, finish_catch_up_fn, can_advance_to_target_fn, applied_sequence_advanced_fn, resource_manager, persist_batch_fn);
     }
     return .{
         .ptr = runtime,
@@ -711,8 +826,14 @@ const io_threaded_vtable = Executor.VTable{
     .pause_worker = ioThreadedPauseWorker,
     .resume_worker = ioThreadedResumeWorker,
     .remove_worker = ioThreadedRemoveWorker,
+    .capacity_blocked = ioThreadedCapacityBlocked,
     .applied_sequence = ioThreadedAppliedSequence,
+    .adopt_durable_progress = ioThreadedAdoptDurableProgress,
+    .advance_applied_sequence_if_contiguous = ioThreadedAdvanceAppliedSequenceIfContiguous,
+    .fast_forward_applied_sequence = ioThreadedFastForwardAppliedSequence,
     .snapshot_stats = ioThreadedSnapshotStats,
+    .request_sequence = ioThreadedRequestSequence,
+    .request_indexes = ioThreadedRequestIndexes,
     .notify_sequence = ioThreadedNotifySequence,
     .notify_indexes = ioThreadedNotifyIndexes,
     .notify_except_kind = ioThreadedNotifyExceptKind,
@@ -767,14 +888,44 @@ fn ioThreadedRemoveWorker(ptr: *anyopaque, name: []const u8) void {
     runtime.removeWorker(name);
 }
 
+fn ioThreadedCapacityBlocked(ptr: *anyopaque, name: []const u8) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    if (comptime !@hasDecl(io_threaded_runtime_mod.DerivedRuntime, "capacityBlocked")) return false;
+    return runtime.capacityBlocked(name);
+}
+
 fn ioThreadedAppliedSequence(ptr: *anyopaque, name: []const u8) ?u64 {
     const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
     return runtime.appliedSequence(name);
 }
 
+fn ioThreadedAdoptDurableProgress(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.adoptDurableProgress(name, sequence);
+}
+
+fn ioThreadedAdvanceAppliedSequenceIfContiguous(ptr: *anyopaque, name: []const u8, sequence: u64) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.advanceAppliedSequenceIfContiguous(name, sequence);
+}
+
+fn ioThreadedFastForwardAppliedSequence(ptr: *anyopaque, name: []const u8, expected: u64, sequence: u64) bool {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    return runtime.fastForwardAppliedSequence(name, expected, sequence);
+}
+
 fn ioThreadedSnapshotStats(ptr: *anyopaque) types.DerivedWorkerStats {
     const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
     return runtime.snapshotStats();
+}
+
+fn ioThreadedRequestSequence(ptr: *anyopaque, sequence: u64) void {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    runtime.requestSequence(sequence);
+}
+fn ioThreadedRequestIndexes(ptr: *anyopaque, sequence: u64, names: []const []const u8) void {
+    const runtime: *io_threaded_runtime_mod.DerivedRuntime = @ptrCast(@alignCast(ptr));
+    runtime.requestIndexes(sequence, names);
 }
 
 fn ioThreadedNotifySequence(ptr: *anyopaque, sequence: u64) void {

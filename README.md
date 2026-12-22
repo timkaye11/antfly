@@ -23,9 +23,11 @@ make build && ./antfly standalone
 docker run -p 127.0.0.1:8080:8080 ghcr.io/antflydb/antfly:latest standalone --host 0.0.0.0
 ```
 
+For production, [configure and verify the process open-file limit](docs/operations/open-file-limits.md) (recommended: 65,536; supported minimum: 256).
+
 These quickstarts run without authentication and are intended for local development. Keep Docker ports bound to loopback. Before allowing remote access, [enable authentication and provision a unique admin password](docs/reference/auth.md#secure-deployment), then configure TLS at a reverse proxy.
 
-That gives you the [Antfarm dashboard](ts/apps/antfarm) at `http://localhost:8080` — playgrounds for search, RAG, knowledge graphs, embeddings, reranking, and more.
+That gives you the [Antfarm console](ts/apps/antfarm) at `http://localhost:8080`, with pages for tables, search, Ask, evals, graphs, SQL, models and the model playground.
 
 See the [quickstart guide](https://antfly.io/docs/guides/quickstart) for a full walkthrough.
 
@@ -75,7 +77,7 @@ See [LICENSING.md](LICENSING.md) for third-party notices and source ownership.
 - **RAG agents** — built-in [retrieval-augmented generation](zig/pkg/antfly/src/api/retrieval_agent.zig) with streaming, multi-turn chat, tool calling (graph traversal, plus web search through an Exa connection), confidence scoring, and [TOON](docs/reference/toon-format.md) document rendering to cut prompt tokens
 - **Query-builder agent** — turns a natural-language question into a structured Antfly query
 - **Graph indexes** — automatic relationship extraction and [graph traversal](zig/pkg/antfly-embedded/src/graph) over your data
-- **Multimodal** — index and search [images, audio, and video](docs/guides/multimodal.mdx) with CLIP, CLAP, and vision-language models
+- **Multimodal** — index and search [images, audio, and video](docs/guides/multimodal.mdx) in one vector space with [EmbeddingGemma 2](docs/guides/models/embeddinggemma2.mdx)
 - **Reranking** — cross-encoder and [late-interaction](https://arxiv.org/abs/2004.12832) ([ColBERT](zig/pkg/inference/RERANKING.md), ColQwen2) reranking with score-based pruning to cut the noise
 - **Aggregations** — stats, terms facets, histogram, date histogram, range, and geo-distance [aggregations](zig/pkg/antfly-embedded/src/search/aggregation.zig) for analytics
 - **Transactions** — ACID transactions at the shard level with distributed coordination
@@ -97,11 +99,9 @@ See [LICENSING.md](LICENSING.md) for third-party notices and source ownership.
 - **Self-hosting examples** — deploy with [Docker Compose](devops/docker-compose) or [Kubernetes manifests](devops/minikube)
 - **MCP and A2A protocols** — [protocol adapters](zig/pkg/antfly/src/api/protocol_adapters.zig) let agents and LLMs use Antfly directly, and an [n8n guide](docs/guides/n8n.mdx) wires it into workflows
 - **Relational tables** — `storage_mode: relational` tables with typed packed rows, `relational` indexes, row query and mutate APIs, databases, a system catalog, and tablespaces
-- **Antfarm** — [web dashboard](ts/apps/antfarm) with playgrounds for search, RAG, chat, knowledge graphs, embeddings, reranking, chunking, extraction, OCR, transcription, and evals
-
-### In progress
-
-- **SQL and the Postgres wire protocol** — SQL lowered to native typed plans, a `psql`-compatible server, and lake tables over Iceberg and Parquet. Tracked in [#145](https://github.com/antflydb/antfly/pull/145)
+- **Antfarm** is a [web console](ts/apps/antfarm) for tables, documents and indexes, search, Ask and the answer pipeline, evals, graphs, SQL, models, the model playground (chunk, extract, rerank, knowledge graph, embed, read image, transcribe), connections, the cluster, users and secrets
+- **SQL and the Postgres wire protocol** — SQL lowered to native typed plans and an opt-in [`psql`-compatible server](zig/pkg/antfly/src/pgwire/README.md) with transactions, prepared statements, and cursors
+- **Lake tables** — query read-only [Parquet and Iceberg](zig/LAKES.md) data in object storage in place, with search indexes stored alongside it
 
 ## Documentation
 
@@ -164,7 +164,7 @@ The distributed database server uses a multi-[Raft](https://raft.github.io/raft.
 - **Metadata raft** — table schemas, shard assignments, cluster topology
 - **Storage rafts** — one per shard, handling data, indexes, and queries
 
-The runtime includes our own [Raft](zig/pkg/antfly/src/raft), [LSM](zig/pkg/antfly-embedded/src/storage/lsm), WAL, [full-text search](zig/pkg/antfly-embedded/src/search), HTTP/2 and HTTP/3, and inference implementations. The repository also maintains a standalone [Zig LMDB-compatible B+tree](zig/lib/lmdb/src) and a vendored [C LMDB oracle](zig/deps/lmdb) for compatibility testing; neither is a production storage backend. Bundled and adapted third-party code retains its original licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Our [Snowball fork](zig/deps/snowball) generates the checked-in stemmer tables. The engine runs under a deterministic [VOPR](zig/pkg/antfly/src/vopr) simulation harness that injects storage, network, concurrency, and clock faults, in the style of [TigerBeetle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
+The runtime includes our own [Raft](zig/pkg/antfly/src/raft), [LSM](zig/pkg/antfly-embedded/src/storage/lsm), WAL, [full-text search](zig/pkg/antfly-embedded/src/search), HTTP/2 and HTTP/3, and inference implementations. Bundled and adapted third-party code retains its original licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Our [Snowball fork](zig/deps/snowball) generates the checked-in stemmer tables. The engine runs under a deterministic [VOPR](zig/pkg/antfly/src/vopr) simulation harness that injects storage, network, concurrency, and clock faults, in the style of [TigerBeetle](https://github.com/tigerbeetle/tigerbeetle/blob/main/docs/TIGER_STYLE.md).
 
 End-to-end [chaos tests](zig/e2e/antfly) — inspired by [Jepsen](https://jepsen.io/) — cover node crashes, leader failures, shard splits under load, and cluster scaling. These tests run real multi-node clusters and inject faults to verify that Raft consensus, transactions, and replication behave correctly under failure.
 

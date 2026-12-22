@@ -709,36 +709,87 @@ pub fn encodeSingleTableStatusWithDefinitions(
 // Clone only the final wire projection into its owning arena. Generated JSON
 // parsers and capability aggregation allocate intermediate trees and indexes;
 // retaining those would make cache capacity depend on parser implementation.
-fn cloneSchemaProjection(comptime T: type, alloc: std.mem.Allocator, value: T) std.mem.Allocator.Error!T {
-    if (T == std.json.Value) return cloneJsonValueAlloc(alloc, value);
-    return switch (@typeInfo(T)) {
-        .optional => |info| if (value) |item| try cloneSchemaProjection(info.child, alloc, item) else null,
-        .pointer => |info| blk: {
-            if (info.size != .slice) @compileError("schema projection must contain owned slices");
-            const out = try alloc.alloc(info.child, value.len);
-            for (value, out) |item, *dest| dest.* = try cloneSchemaProjection(info.child, alloc, item);
-            break :blk out;
-        },
-        .@"struct" => |info| blk: {
-            if (@hasField(T, "map")) {
-                var out: T = .{};
-                try out.map.ensureTotalCapacity(alloc, value.map.count());
-                var it = value.map.iterator();
-                while (it.next()) |item| {
-                    out.map.putAssumeCapacity(try alloc.dupe(u8, item.key_ptr.*), try cloneSchemaProjection(@TypeOf(item.value_ptr.*), alloc, item.value_ptr.*));
+const SchemaProjectionCloner = struct {
+    // All destinations share one immutable owning arena. The intern index is
+    // compiler scratch; repeated schema paths and capability labels retain
+    // one owned byte slice across the wire and runtime projections.
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    strings: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    fn string(self: *@This(), value: []const u8) ![]u8 {
+        const slot = try self.strings.getOrPut(self.scratch, value);
+        if (slot.found_existing) return slot.value_ptr.*;
+        const owned = try self.alloc.dupe(u8, value);
+        slot.key_ptr.* = owned;
+        slot.value_ptr.* = owned;
+        return owned;
+    }
+
+    fn json(self: *@This(), value: std.json.Value) anyerror!std.json.Value {
+        return switch (value) {
+            .string => |text| .{ .string = try self.string(text) },
+            .number_string => |text| .{ .number_string = try self.string(text) },
+            .array => |array| blk: {
+                var out = std.json.Array.init(self.alloc);
+                try out.ensureTotalCapacity(array.items.len);
+                for (array.items) |item| out.appendAssumeCapacity(try self.json(item));
+                break :blk .{ .array = out };
+            },
+            .object => |object| blk: {
+                var out: std.json.ObjectMap = .empty;
+                try out.ensureTotalCapacity(self.alloc, object.count());
+                var it = object.iterator();
+                while (it.next()) |item| out.putAssumeCapacity(try self.string(item.key_ptr.*), try self.json(item.value_ptr.*));
+                break :blk .{ .object = out };
+            },
+            else => value,
+        };
+    }
+
+    fn clone(self: *@This(), comptime T: type, value: T) anyerror!T {
+        const alloc = self.alloc;
+        if (T == std.json.Value) return self.json(value);
+        const external = @import("antfly_local_sources").serverless_external_source_schema_binding;
+        // This binding owns parsed JSON arenas as well as slices. Its explicit
+        // clone rebinds interior references; reflecting its allocator would copy
+        // execution state and leave pointers into the compiler's scratch arena.
+        if (T == external.OwnedExternalTableBinding) return external.cloneAlloc(alloc, value);
+        return switch (@typeInfo(T)) {
+            .optional => |info| if (value) |item| try self.clone(info.child, item) else null,
+            .pointer => |info| blk: {
+                if (info.size == .one) {
+                    const out = try alloc.create(info.child);
+                    out.* = try self.clone(info.child, value.*);
+                    break :blk out;
                 }
+                if (info.size != .slice) @compileError("schema projection must contain owned pointers or slices");
+                if (info.child == u8) return self.string(value);
+                const out = try alloc.alloc(info.child, value.len);
+                for (value, out) |item, *dest| dest.* = try self.clone(info.child, item);
                 break :blk out;
-            }
-            var out: T = undefined;
-            inline for (info.field_names, info.field_types) |reflected_name, field_type| @field(out, reflected_name) = try cloneSchemaProjection(field_type, alloc, @field(value, reflected_name));
-            break :blk out;
-        },
-        .@"union" => switch (value) {
-            inline else => |item, tag| @unionInit(T, @tagName(tag), try cloneSchemaProjection(@TypeOf(item), alloc, item)),
-        },
-        else => value,
-    };
-}
+            },
+            .@"struct" => |info| blk: {
+                if (@hasField(T, "map")) {
+                    var out: T = .{};
+                    try out.map.ensureTotalCapacity(alloc, value.map.count());
+                    var it = value.map.iterator();
+                    while (it.next()) |item| {
+                        out.map.putAssumeCapacity(try self.string(item.key_ptr.*), try self.clone(@TypeOf(item.value_ptr.*), item.value_ptr.*));
+                    }
+                    break :blk out;
+                }
+                var out: T = undefined;
+                inline for (info.field_names, info.field_types) |reflected_name, field_type| @field(out, reflected_name) = try self.clone(field_type, @field(value, reflected_name));
+                break :blk out;
+            },
+            .@"union" => switch (value) {
+                inline else => |item, tag| @unionInit(T, @tagName(tag), try self.clone(@TypeOf(item), item)),
+            },
+            else => value,
+        };
+    }
+};
 
 /// Content-addressed schemas only: table-specific index incarnations and runtime
 /// status are read afresh. Compiler scratch never consumes the retained budget.
@@ -799,12 +850,15 @@ pub const DefinitionCache = struct {
         fn create(alloc: std.mem.Allocator, key: [32]u8, table: *const metadata_table_manager.TableRecord) !*Entry {
             const entry = try alloc.create(Entry);
             errdefer alloc.destroy(entry);
-            var arena = std.heap.ArenaAllocator.init(alloc);
-            errdefer arena.deinit();
-            const a = arena.allocator();
+            // Managed JSON values retain their allocator. Construct the arena
+            // at its final address before creating any interior owner.
+            entry.* = .{ .alloc = alloc, .arena = .init(alloc), .key = key, .schema = null, .read_schema = null, .declared = null, .runtime_schema = null, .capabilities = null };
+            errdefer entry.arena.deinit();
+            const a = entry.arena.allocator();
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
             const temporary = scratch.allocator();
+            var cloner: SchemaProjectionCloner = .{ .alloc = a, .scratch = temporary };
             const schema_json = if (table.read_schema_json.len > 0) table.read_schema_json else effectiveSchemaJson(table.schema_json);
             const runtime: ?runtime_schema_mod.TableSchema = runtime: {
                 const parsed = schema_mod.parseValidatedTableSchema(temporary, schema_json) catch |err| {
@@ -818,21 +872,17 @@ pub const DefinitionCache = struct {
                 // Keep the same immutable routing model as executable queries.
                 // Durable round-trip owns every string inside the bounded cache.
                 const encoded = try runtime_schema_mod.serializeSchema(temporary, derived);
-                break :runtime try runtime_schema_mod.deserializeSchema(a, encoded);
+                // Decoder validation builds transient indexes. Retain only the
+                // finished immutable projection, not its parser/validator arena.
+                const decoded = try runtime_schema_mod.deserializeSchema(temporary, encoded);
+                break :runtime try cloner.clone(runtime_schema_mod.TableSchema, decoded);
             };
             const declared = if (runtime) |value| try runtime_schema_mod.fieldCapabilitiesAlloc(a, value) else null;
-            entry.* = .{
-                .alloc = alloc,
-                .arena = arena,
-                .key = key,
-                .schema = try cloneSchemaProjection(?schema_openapi.TableSchema, a, try parseOptionalTableSchema(temporary, table.schema_json)),
-                .read_schema = if (table.read_schema_json.len > 0) try cloneSchemaProjection(schema_openapi.TableSchema, a, try parseTableSchema(temporary, table.read_schema_json)) else null,
-                .declared = declared,
-                .runtime_schema = runtime,
-                .capabilities = if (declared) |caps| try cloneSchemaProjection([]const metadata_openapi.FieldCapability, a, try generatedFieldCapabilitiesFromSchema(temporary, caps, null, runtime.?)) else null,
-            };
-            // Entry fields above can grow the local arena after its first copy.
-            entry.arena = arena;
+            entry.schema = try cloner.clone(?schema_openapi.TableSchema, try parseOptionalTableSchema(temporary, table.schema_json));
+            entry.read_schema = if (table.read_schema_json.len > 0) try cloner.clone(schema_openapi.TableSchema, try parseTableSchema(temporary, table.read_schema_json)) else null;
+            entry.declared = declared;
+            entry.runtime_schema = runtime;
+            entry.capabilities = if (declared) |caps| try cloner.clone([]const metadata_openapi.FieldCapability, try generatedFieldCapabilitiesFromSchema(temporary, caps, null, runtime.?)) else null;
             return entry;
         }
     };
@@ -1094,10 +1144,23 @@ pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !Crea
     return parseCreateTableRequestWithOptions(alloc, body, false);
 }
 
+pub const external_table_replication_sources_error_message = "external tables with local storage do not accept replication sources";
+
 pub fn validateObjectCreateDefinition(alloc: std.mem.Allocator, req: CreateTableRequest) !void {
     const storage = req.storage orelse @import("antfly_local_sources").common_table_storage.Settings{};
-    if (storage.engine != .object) return;
-    try storage.validateCreate(req.num_shards, if (req.replication_sources_json) |sources| !std.mem.eql(u8, sources, "[]") else false);
+    const has_replication_sources = if (req.replication_sources_json) |sources| !std.mem.eql(u8, sources, "[]") else false;
+    if (storage.engine != .object) {
+        if (has_replication_sources and req.schema_json != null) {
+            const bindings = @import("antfly_local_sources").serverless_external_source_schema_binding;
+            if (try bindings.externalBindingFromSchemaJsonAlloc(alloc, req.schema_json.?)) |external| {
+                var binding = external;
+                binding.deinit(alloc);
+                return error.ExternalTableReplicationSourcesUnsupported;
+            }
+        }
+        return;
+    }
+    try storage.validateCreate(req.num_shards, has_replication_sources);
     const validated = try @import("antfly_local_sources").schema_table_schema_impl.parseCreateSchemaRequest(alloc, effectiveSchemaJson(req.schema_json));
     defer alloc.free(validated);
     var schema = try std.json.parseFromSlice(std.json.Value, alloc, validated, .{});
@@ -1117,6 +1180,53 @@ pub fn parseStoredCreateTableRequest(alloc: std.mem.Allocator, body: []const u8)
     return parseCreateTableRequestWithOptions(alloc, body, true);
 }
 
+test "SQL relation lifetime private create preserves full width identities and rejects public injection" {
+    const descriptor: @import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor = .{
+        .kind = .unlogged,
+        .owner_node_id = std.math.maxInt(u64) - 7,
+        .owner_store_id = std.math.maxInt(u64) - 9,
+        .generation_instance = @splat(5),
+        .data_generation = std.math.maxInt(u64) - 11,
+    };
+    const Fixture = struct {
+        fn run(a: std.mem.Allocator, expected: @TypeOf(descriptor)) !void {
+            const request: CreateTableRequest = .{ .sql_persistence = expected, .indexes_json = @constCast("{}") };
+            const body = try encodeStoredCreateTableRequestAlloc(a, request);
+            defer a.free(body);
+            var restored = try parseStoredCreateTableRequest(a, body);
+            defer restored.deinit(a);
+            try std.testing.expectEqualDeep(expected, restored.sql_persistence.?);
+            const record = deriveTableRecord("lifetime-native", restored);
+            try std.testing.expectEqualDeep(expected, record.sql_persistence.?);
+            try std.testing.expectEqual(@as(u16, 1), record.desired_replica_count);
+            // Manager insertion, rollback and snapshot projections all use
+            // this owned clone. Losing the descriptor here routes a native
+            // relation through permanent durability before its first write.
+            const owned = try metadata_table_manager.cloneTable(a, record);
+            defer metadata_table_manager.freeTable(a, owned);
+            try std.testing.expectEqualDeep(expected, owned.sql_persistence.?);
+            const encoded = try std.json.Stringify.valueAlloc(a, owned, .{});
+            defer a.free(encoded);
+            var cold = try std.json.parseFromSlice(metadata_table_manager.TableRecord, a, encoded, .{});
+            defer cold.deinit();
+            try std.testing.expectEqualDeep(expected, cold.value.sql_persistence.?);
+            const routing = try metadata_table_manager.cloneRoutingTable(a, record);
+            defer metadata_table_manager.freeTable(a, routing);
+            try std.testing.expectEqualDeep(expected, routing.sql_persistence.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{descriptor});
+    const a = std.testing.allocator;
+    const request: CreateTableRequest = .{ .sql_persistence = descriptor };
+    const body = try encodeStoredCreateTableRequestAlloc(a, request);
+    defer a.free(body);
+    try std.testing.expectError(error.InvalidCreateTableRequest, parseCreateTableRequest(a, body));
+    try std.testing.expectError(error.InvalidCreateTableRequest, @import("table_contract.zig").parseCreateTableRequest(a, body));
+    try std.testing.expectError(error.InvalidCreateTableRequest, @import("table_contract.zig").encodeCreateTableRequest(a, request));
+    try std.testing.expectError(error.InvalidCreateTableRequest, parseCreateTableRequest(std.testing.allocator, "{\"sql_persistence\":null}"));
+    try std.testing.expectError(error.InvalidCreateTableRequest, @import("table_contract.zig").parseCreateTableRequest(std.testing.allocator, "{\"sql_persistence\":null}"));
+}
+
 /// Encodes an already-normalized request for the trusted internal metadata
 /// hop. The output must round-trip through `parseStoredCreateTableRequest`;
 /// the stricter public parser intentionally rejects normalized artifacts such
@@ -1126,6 +1236,11 @@ pub fn encodeStoredCreateTableRequestAlloc(alloc: std.mem.Allocator, req: Create
     defer arena_impl.deinit();
     const arena = arena_impl.allocator();
     var root = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{}", .{});
+    if (req.sql_persistence) |descriptor| {
+        try descriptor.validate();
+        const encoded = try std.json.Stringify.valueAlloc(arena, descriptor, .{});
+        try root.object.put(arena, "sql_persistence", try std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{ .parse_numbers = false }));
+    }
     if (req.tablespace_name) |name| try root.object.put(arena, "tablespace_name", .{ .string = name });
     if (req.storage) |storage|
         try root.object.put(arena, "storage", try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, storage, .{}), .{}));
@@ -1149,6 +1264,7 @@ pub fn encodeStoredCreateTableRequestAlloc(alloc: std.mem.Allocator, req: Create
 
 pub fn validateCreateSchemaVersion(value: std.json.Value, comptime allow_normalized_version_zero: bool) !void {
     if (value != .object) return error.InvalidCreateTableRequest;
+    if (!allow_normalized_version_zero and @import("antfly_local_sources").schema_table_schema_impl.hasFlatTtlFields(value)) return error.InvalidCreateTableSchemaRequest;
     const version = value.object.get("version") orelse return;
     switch (version) {
         .null => return,
@@ -1168,7 +1284,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     defer parsed.deinit();
     // Keep typed expression operands exact without changing the numeric value
     // representation expected by storage settings and artifact index parsers.
-    var exact_schema = try std.json.parseFromSlice(struct { schema: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
+    var exact_schema = try std.json.parseFromSlice(struct { schema: ?std.json.Value = null, sql_persistence: ?std.json.Value = null }, alloc, body, .{ .ignore_unknown_fields = true, .parse_numbers = false });
     defer exact_schema.deinit();
 
     const root = switch (parsed.value) {
@@ -1178,6 +1294,14 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
 
     var req: CreateTableRequest = .{};
     errdefer req.deinit(alloc);
+
+    if (root.get("sql_persistence") != null) {
+        if (!allow_private_index_fields) return error.InvalidCreateTableRequest;
+        if (exact_schema.value.sql_persistence) |value| {
+            req.sql_persistence = std.json.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
+            req.sql_persistence.?.validate() catch return error.InvalidCreateTableRequest;
+        } else return error.InvalidCreateTableRequest;
+    }
 
     if (root.get("tablespace_name")) |value| {
         if (value != .null) {
@@ -1225,7 +1349,11 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
         if (value != .null) {
             const encoded_schema = try stringifyJsonValue(alloc, value);
             defer alloc.free(encoded_schema);
-            const validated_schema = @import("antfly_local_sources").schema_table_schema_impl.parseCreateSchemaRequest(alloc, encoded_schema) catch |err| switch (err) {
+            const schema_parser = if (allow_private_index_fields)
+                @import("antfly_local_sources").schema_table_schema_impl.parseStoredCreateSchemaRequest
+            else
+                @import("antfly_local_sources").schema_table_schema_impl.parseCreateSchemaRequest;
+            const validated_schema = schema_parser(alloc, encoded_schema) catch |err| switch (err) {
                 error.InvalidSchemaUpdateRequest => return error.InvalidCreateTableRequest,
                 else => return err,
             };
@@ -1385,10 +1513,12 @@ fn regenerateAlgebraicIndexValueAlloc(
     if (derived != .object) return error.InvalidSchemaUpdateRequest;
     try derived.object.put(alloc, try alloc.dupe(u8, "type"), .{ .string = try alloc.dupe(u8, "algebraic") });
 
-    // Schema-derived fields stay authoritative; only carry forward user knobs.
+    // Preserve runtime knobs and catalog identity; schema-derived fields stay authoritative.
     var it = source.object.iterator();
     while (it.next()) |entry| {
-        if (!isAlgebraicUserTunableField(entry.key_ptr.*)) continue;
+        // Incarnation belongs to catalog custody, independently of schema-derived
+        // runtime config. Rebuilding capabilities does not recreate the SQL name.
+        if (!std.mem.eql(u8, entry.key_ptr.*, "_index_incarnation") and !isAlgebraicUserTunableField(entry.key_ptr.*)) continue;
         try derived.object.put(
             alloc,
             try alloc.dupe(u8, entry.key_ptr.*),
@@ -1586,6 +1716,18 @@ pub fn mergeSchemaPatchRequest(
     current_schema_json: []const u8,
     patch_json: []const u8,
 ) ![]u8 {
+    const merged = try mergeSchemaPatchDocumentAlloc(alloc, current_schema_json, patch_json);
+    defer alloc.free(merged);
+    return parseSchemaUpdateRequest(alloc, merged);
+}
+
+/// Internal admission stage: merge exact JSON tokens before catalog type
+/// binding. This result must be fully compiled before any metadata mutation.
+pub fn mergeSchemaPatchDocumentAlloc(
+    alloc: std.mem.Allocator,
+    current_schema_json: []const u8,
+    patch_json: []const u8,
+) ![]u8 {
     if (patch_json.len == 0) return error.InvalidSchemaUpdateRequest;
 
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
@@ -1596,17 +1738,18 @@ pub fn mergeSchemaPatchRequest(
     const patch = std.json.parseFromSliceLeaky(std.json.Value, arena, patch_json, .{ .parse_numbers = false }) catch
         return error.InvalidSchemaUpdateRequest;
     if (current != .object or patch != .object) return error.InvalidSchemaUpdateRequest;
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    if (schema_impl.hasFlatTtlFields(patch)) return error.InvalidSchemaUpdateRequest;
+    try schema_impl.normalizeStoredTtl(arena, &current);
+    try schema_mod.table_triggers.rejectPublic(patch);
+    _ = current.object.orderedRemove("sql_triggers");
     if (patch.object.get("version")) |version| {
         if (version != .null) return error.SchemaVersionManagedByBackend;
     }
 
     try applyJsonMergePatch(arena, &current, patch);
     _ = current.object.orderedRemove("version");
-    const merged = try std.json.Stringify.valueAlloc(alloc, current, .{});
-    errdefer alloc.free(merged);
-    const validated = try parseSchemaUpdateRequest(alloc, merged);
-    alloc.free(merged);
-    return validated;
+    return std.json.Stringify.valueAlloc(alloc, current, .{});
 }
 
 fn applyJsonMergePatch(alloc: std.mem.Allocator, target: *std.json.Value, patch: std.json.Value) !void {
@@ -1644,7 +1787,23 @@ pub fn applySchemaMutationRecord(
         .merge_patch => try mergeSchemaPatchRequest(alloc, table.schema_json, body),
     };
     defer alloc.free(schema_json);
-    return try applySchemaUpdateRecord(alloc, table, schema_json);
+    const preserved = try schema_mod.table_triggers.preserve(alloc, table.schema_json, schema_json);
+    defer alloc.free(preserved);
+    return try applySchemaUpdateRecord(alloc, table, preserved);
+}
+
+/// Only the private SQL attachment intent can change executable references.
+/// The native catalog transaction rechecks actual routine IDs and dependencies.
+pub fn applySqlSchemaMutationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, body: []const u8) !metadata_table_manager.TableRecord {
+    const public = try schema_mod.table_triggers.stripUnchanged(alloc, table.schema_json, body);
+    defer alloc.free(public);
+    return applySchemaMutationRecord(alloc, table, .replace, public);
+}
+
+pub fn applyTriggerSchemaMutationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, body: []const u8) !metadata_table_manager.TableRecord {
+    const parsed = try @import("antfly_local_sources").schema_table_schema_impl.parseStoredCreateSchemaRequest(alloc, body);
+    defer alloc.free(parsed);
+    return applySchemaUpdateRecord(alloc, table, parsed);
 }
 
 pub const parseValidatedTableSchema = @import("antfly_local_sources").api_local_tables.parseValidatedTableSchema;
@@ -1667,7 +1826,7 @@ pub fn applySchemaUpdateRecord(
     schema_json: []const u8,
 ) !metadata_table_manager.TableRecord {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
-    return applySchemaRecord(alloc, table, schema_json, false, false, null);
+    return applySchemaRecord(alloc, table, schema_json, .{});
 }
 
 /// Recompute an already prepared schema update without minting a second index
@@ -1681,27 +1840,129 @@ pub fn applySchemaUpdateRecordWithIncarnation(
 ) !metadata_table_manager.TableRecord {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
     if (!@import("antfly_local_sources").storage_coverage_identity.isValid(incarnation)) return error.InvalidIndexConfig;
-    return applySchemaRecord(alloc, table, schema_json, false, false, incarnation);
+    return applySchemaRecord(alloc, table, schema_json, .{ .pinned_incarnation = incarnation });
+}
+
+pub fn reconstructSchemaUpdateRecord(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    schema_json: []const u8,
+    incarnation: u64,
+    format: SchemaRecordFormat,
+) !metadata_table_manager.TableRecord {
+    return witnessSupportRecord(alloc, table, schema_json, incarnation, format);
+}
+
+/// Initial MATCH PARTIAL plans persist the exact parent update. Use the
+/// same read-schema encoding when preparing a plan and replaying its log.
+/// Only replay supplies an existing index incarnation.
+pub fn witnessSupportRecord(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    schema_json: []const u8,
+    incarnation: ?u64,
+    format: SchemaRecordFormat,
+) !metadata_table_manager.TableRecord {
+    try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, table.indexes_json, "");
+    if (incarnation) |token| if (!@import("antfly_local_sources").storage_coverage_identity.isValid(token)) return error.InvalidIndexConfig;
+    return applySchemaRecord(alloc, table, schema_json, .{ .pinned_incarnation = incarnation, .witness_format = format });
 }
 
 /// Only the fresh-generation rewrite reservation may use this constructor.
 /// It does not publish the schema or permit changing existing stored rows.
 pub fn prepareSchemaRewriteRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
-    return applySchemaRecord(alloc, table, schema_json, true, false, null);
+    return applySchemaRecord(alloc, table, schema_json, .{ .rewrite = true });
 }
 
 /// Construct the immutable candidate for a coordinated FK generation plan.
 /// This does not publish the table: metadata's dedicated fenced state machine
 /// is the only consumer allowed to commit the returned record.
 pub fn prepareForeignKeyPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
-    return applySchemaRecord(alloc, table, schema_json, false, true, null);
+    return applySchemaRecord(alloc, table, schema_json, .{ .fk_publication = true });
+}
+
+/// DROP needs a distinct private source-fence epoch even when no outgoing FK
+/// changes. This image is consumed only by the validated deletion protocol;
+/// ordinary idempotent ALTERs continue to retain their current epoch.
+pub fn prepareSqlDropPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8) !metadata_table_manager.TableRecord {
+    return applySchemaRecord(alloc, table, schema_json, .{ .fk_publication = true, .force_epoch = true });
+}
+
+/// Prepare, but never publish, the exact validation-only NOT NULL successor.
+/// Physical rows, index declarations/incarnations and read projections remain
+/// unchanged. The metadata owner must authenticate the complete owner cohort,
+/// durably decide installation, and collect installed ACKs before publishing.
+pub fn prepareNullabilityPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, columns: []const []const u8) !metadata_table_manager.TableRecord {
+    return prepareSchemaValidationPublicationRecord(alloc, table, .{ .not_null = columns });
+}
+
+/// Shared declaration-only successor. Both kinds retain physical row and index
+/// identity; historical proof belongs to the coordinated owner installation.
+pub fn prepareSchemaValidationPublicationRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, selection: @import("antfly_local_sources").storage_db_relational_schema_owner_contract.Selection) !metadata_table_manager.TableRecord {
+    const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+    const nullability = @import("antfly_local_sources").schema_column_nullability;
+    const columns = selection.names();
+    if ((selection != .object_rename and columns.len == 0) or columns.len > contract.max_columns or table.table_id == 0 or
+        table.schema_json.len == 0 or table.schema_json.len > contract.max_schema or
+        table.storage.engine != .local or table.storage_migration != null or
+        table.read_schema_json.len != 0 or table.restore_backup_id.len != 0 or
+        table.relational_retirement_json.len != 0) return error.InvalidSchemaValidationJob;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const before = try std.json.parseFromSliceLeaky(std.json.Value, scratch, table.schema_json, .{ .parse_numbers = false });
+    try selection.validate();
+    var foreign: ?@import("antfly_local_sources").schema_foreign_key_validation.Prepared = null;
+    defer if (foreign) |*value| value.deinit();
+    var candidate: std.json.Value = switch (selection) {
+        .object_rename => |renames| block: {
+            var changed = before;
+            try @import("antfly_local_sources").system_catalog_domain.object_definitions.renameSchemaValue(scratch, &changed, renames);
+            break :block changed;
+        },
+        .not_null => block: {
+            const changes = try scratch.alloc(nullability.Change, columns.len);
+            for (columns, changes) |name, *change| change.* = .{ .column = name, .nullable = false };
+            const prepared = try nullability.prepareBorrowed(&arena, before, changes, .{});
+            if (prepared.summary.changed != columns.len or prepared.summary.tightened != columns.len) return error.InvalidSchemaValidationJob;
+            break :block prepared.schema;
+        },
+        .foreign_keys => block: {
+            foreign = try @import("antfly_local_sources").schema_foreign_key_validation.prepare(scratch, before, columns);
+            if (foreign.?.summary.changed != columns.len) return error.InvalidSchemaValidationJob;
+            break :block foreign.?.schema;
+        },
+    };
+    const next_version = std.math.add(u32, try schemaVersion(table.schema_json), 1) catch return error.SchemaVersionExhausted;
+    const candidate_alloc = if (foreign) |*value| value.arena.allocator() else scratch;
+    try candidate.object.put(candidate_alloc, "version", .{ .integer = next_version });
+    const schema_json = try std.json.Stringify.valueAlloc(alloc, candidate, .{});
+    var schema_owned = true;
+    defer if (schema_owned) alloc.free(schema_json);
+    var compiled = try schema_mod.PreparedSchemaDefinition.init(alloc, schema_json);
+    defer compiled.deinit(alloc);
+    if (compiled.runtime_schema.storage_mode != .relational or compiled.runtime_schema.external_base_source != null)
+        return error.InvalidSchemaValidationJob;
+    const read_index = try selectActiveFullTextIndexName(alloc, table);
+    var read_index_owned = true;
+    defer if (read_index_owned) if (read_index) |name| alloc.free(name);
+    var updated = try metadata_table_manager.cloneTable(alloc, table.*);
+    errdefer metadata_table_manager.freeTable(alloc, updated);
+    alloc.free(updated.schema_json);
+    updated.schema_json = schema_json;
+    schema_owned = false;
+    if (updated.full_text_read_index) |name| alloc.free(name);
+    updated.full_text_read_index = read_index;
+    read_index_owned = false;
+    updated.schema_reader_requirements = compiled.readerRequirements();
+    return updated;
 }
 
 /// Recompute the only index-catalog delta a generation publication may carry.
 /// The next full-text index has a freshly allocated private incarnation, so
 /// take that one value from the candidate; every other byte must be derived
 /// from the old catalog and accepted successor schema by the normal DDL path.
-pub fn foreignKeyPublicationIndexesValid(alloc: std.mem.Allocator, table_name: []const u8, before_indexes_json: []const u8, after_indexes_json: []const u8, after_schema_json: []const u8, next_version: u32) !bool {
+pub fn foreignKeyPublicationIndexesValid(alloc: std.mem.Allocator, table_name: []const u8, before_indexes_json: []const u8, after_indexes_json: []const u8, after_schema_json: []const u8, next_version: u32, read_index: ?[]const u8) !bool {
     if (next_version == 0) return false;
     var candidate = try std.json.parseFromSlice(std.json.Value, alloc, after_indexes_json, .{});
     defer candidate.deinit();
@@ -1724,18 +1985,60 @@ pub fn foreignKeyPublicationIndexesValid(alloc: std.mem.Allocator, table_name: [
     }
     const regenerated = try regenerateAlgebraicIndexesFromSchemaAlloc(alloc, table_name, before_indexes_json, after_schema_json);
     defer alloc.free(regenerated);
-    const expected = try upsertVersionedFullTextIndex(alloc, regenerated, next_version - 1, next_version, incarnation);
+    const expected = try upsertVersionedFullTextIndexFromReadIndex(alloc, regenerated, next_version - 1, next_version, incarnation, read_index);
     defer alloc.free(expected);
     return std.mem.eql(u8, expected, after_indexes_json);
 }
 
-fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, rewrite: bool, fk_publication: bool, pinned_incarnation: ?u64) !metadata_table_manager.TableRecord {
+pub const SchemaRecordFormat = enum { legacy, lineage_v1 };
+
+const SchemaRecordOptions = struct {
+    rewrite: bool = false,
+    fk_publication: bool = false,
+    force_epoch: bool = false,
+    pinned_incarnation: ?u64 = null,
+    witness_format: ?SchemaRecordFormat = null,
+};
+
+fn hasRelationalContract(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
+    if (schema_json.len == 0) return false;
+    var parsed = parseValidatedTableSchema(alloc, schema_json) catch |err| switch (err) {
+        error.InvalidSchemaUpdateRequest => return declaresRelationalStorage(alloc, schema_json),
+        else => return err,
+    };
+    defer parsed.deinit(alloc);
+    const runtime_schema = deriveRuntimeTableSchema(alloc, parsed) catch |err| switch (err) {
+        error.InvalidSchemaUpdateRequest => return declaresRelationalStorage(alloc, schema_json),
+        else => return err,
+    };
+    runtime_schema_mod.freeSchema(alloc, runtime_schema);
+    return true;
+}
+
+fn declaresRelationalStorage(alloc: std.mem.Allocator, schema_json: []const u8) !bool {
+    var raw = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{}) catch return true;
+    defer raw.deinit();
+    if (raw.value != .object) return true;
+    const mode = raw.value.object.get("storage_mode") orelse return false;
+    return mode != .string or !std.mem.eql(u8, mode.string, "document");
+}
+
+fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord, schema_json: []const u8, options: SchemaRecordOptions) !metadata_table_manager.TableRecord {
+    try @import("../system_catalog/native_indexes.zig").validateStoredGinBindings(alloc, schema_json, table.indexes_json, table.sql_native_indexes_json);
     try @import("antfly_local_sources").schema_relational_index_namespace.validate(alloc, schema_json, table.indexes_json);
     const current_version = try schemaVersion(table.schema_json);
-    const schema_changed = !try schemasSemanticallyEqual(alloc, table.schema_json, schema_json);
-    if (schema_changed and !rewrite) {
+    const comparison = try compareSchemaDefinitions(alloc, table.schema_json, schema_json);
+    const schema_changed = options.force_epoch or !comparison.equal;
+    // A legacy document schema that cannot derive runtime mappings has no
+    // relational contract to preserve; repairing it validates only the
+    // replacement. A declared relational schema always keeps the checks.
+    if (schema_changed and !options.rewrite and try hasRelationalContract(alloc, table.schema_json)) {
+        try @import("antfly_local_sources").schema_column_nullability.validateSchemaUpdate(alloc, table.schema_json, schema_json);
         try @import("antfly_local_sources").schema_relational_expression.validateSchemaUpdate(alloc, table.schema_json, schema_json);
-        if (!fk_publication and !try foreignKeyDefinitionsUnchanged(alloc, table.schema_json, schema_json))
+        try @import("antfly_local_sources").schema_relational_checks.validateSchemaUpdate(alloc, table.schema_json, schema_json);
+    }
+    if (schema_changed and !options.rewrite) {
+        if (!options.fk_publication and !try foreignKeyDefinitionsUnchanged(alloc, table.schema_json, schema_json))
             return error.ForeignKeyGenerationPublicationRequired;
     }
     const next_version = if (schema_changed)
@@ -1748,7 +2051,7 @@ fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_mana
     var updated = try metadata_table_manager.cloneTable(alloc, table.*);
     errdefer metadata_table_manager.freeTable(alloc, updated);
 
-    const normalized_schema_json = try normalizeSchemaVersion(alloc, schema_json, next_version);
+    const normalized_schema_json = try normalizeSchemaRecord(alloc, schema_json, next_version, table.schema_json, options.witness_format orelse .lineage_v1);
     var normalized_schema_json_owned = true;
     errdefer if (normalized_schema_json_owned) alloc.free(normalized_schema_json);
     // schemasSemanticallyEqual derives both runtime schemas, so the candidate
@@ -1765,21 +2068,98 @@ fn applySchemaRecord(alloc: std.mem.Allocator, table: *const metadata_table_mana
     alloc.free(updated.indexes_json);
     updated.indexes_json = refreshed_indexes_json;
 
-    if (!schema_changed) return updated;
+    if (!schema_changed) {
+        try refreshSchemaReaderRequirements(alloc, &updated, comparison.next_requirements, null);
+        return updated;
+    }
 
     if (table.read_schema_json.len == 0) {
-        const normalized_read_schema_json = if (table.schema_json.len > 0)
-            try normalizeSchemaVersion(alloc, table.schema_json, current_version)
+        const normalized_read_schema_json = if (table.schema_json.len == 0)
+            try normalizeSchemaVersion(alloc, "{}", 0)
+        else if (options.witness_format) |format|
+            try normalizeSchemaRecord(alloc, table.schema_json, current_version, null, format)
         else
-            try normalizeSchemaVersion(alloc, "{}", 0);
+            try pinnedReadSchema(alloc, table.schema_json, current_version);
         alloc.free(updated.read_schema_json);
         updated.read_schema_json = normalized_read_schema_json;
     }
 
-    const next_indexes_json = try upsertVersionedFullTextIndex(alloc, updated.indexes_json, current_version, next_version, pinned_incarnation);
+    const next_indexes_json = try upsertVersionedFullTextIndexFromReadIndex(alloc, updated.indexes_json, current_version, next_version, options.pinned_incarnation, table.full_text_read_index);
     alloc.free(updated.indexes_json);
     updated.indexes_json = next_indexes_json;
+    try refreshSchemaReaderRequirements(alloc, &updated, comparison.next_requirements, if (table.read_schema_json.len == 0) comparison.previous_requirements else null);
     return updated;
+}
+
+/// Marked definitions must not carry a predecessor's reader requirements
+/// through ALTER or migration preparation. Do not activate legacy/unmarked
+/// producers here: publication still needs its atomic decoder/owner barriers.
+fn refreshSchemaReaderRequirements(alloc: std.mem.Allocator, table: *metadata_table_manager.TableRecord, active: runtime_schema_mod.ReaderRequirements, prepared_read: ?runtime_schema_mod.ReaderRequirements) !void {
+    if (table.schema_reader_requirements == null) return;
+    var floor = try (runtime_schema_mod.ReaderFloor{}).include(active);
+    if (table.read_schema_json.len != 0) {
+        const read = prepared_read orelse try schema_mod.readerRequirementsForDefinitions(alloc, table.read_schema_json, "");
+        floor = try floor.include(read);
+    }
+    table.schema_reader_requirements = .{ .semantic_version = floor.semantic_version, .encoding_version = floor.encoding_version };
+}
+
+test "system catalog schema reader table updates derive active and retained requirements" {
+    const a = std.testing.allocator;
+    const baseline =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const arrays =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"id":{"type":"integer"},"values":{"type":"sql_array","x-antfly-sql-type":"jsonb","nullable":true}},"additionalProperties":false}}}}
+    ;
+    const table: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "rows",
+        .schema_json = baseline,
+        .schema_reader_requirements = .{ .semantic_version = 14, .encoding_version = 31 },
+    };
+    const next = try applySchemaUpdateRecord(a, &table, arrays);
+    defer metadata_table_manager.freeTable(a, next);
+    try std.testing.expectEqual(@as(u32, 31), next.schema_reader_requirements.?.semantic_version);
+    try std.testing.expectEqual(@import("antfly_local_sources").common_schema_readers.current_encoding_version, next.schema_reader_requirements.?.encoding_version);
+    try std.testing.expectEqual(@as(u32, 2), try schemaVersion(next.schema_json));
+    try std.testing.expectEqual(@as(u32, 1), try schemaVersion(next.read_schema_json));
+    // Even a semantically unchanged active definition must retain the older
+    // read layout's requirements; its active columns alone are insufficient.
+    var retained = table;
+    retained.read_schema_json = arrays;
+    const unchanged = try applySchemaUpdateRecord(a, &retained, baseline);
+    defer metadata_table_manager.freeTable(a, unchanged);
+    try std.testing.expectEqual(@as(u32, 31), unchanged.schema_reader_requirements.?.semantic_version);
+    var unmarked = table;
+    unmarked.schema_reader_requirements = null;
+    const legacy = try applySchemaUpdateRecord(a, &unmarked, arrays);
+    defer metadata_table_manager.freeTable(a, legacy);
+    try std.testing.expect(legacy.schema_reader_requirements == null);
+}
+
+test "system catalog schema reader table finalization derives only the acknowledged active layout" {
+    const a = std.testing.allocator;
+    const source: metadata_table_manager.TableRecord = .{
+        .table_id = 7,
+        .name = "rows",
+        .schema_json = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"}},\"additionalProperties\":false}}}}",
+        .read_schema_json = "{\"version\":1,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\"},\"values\":{\"type\":\"sql_array\",\"x-antfly-sql-type\":\"jsonb\",\"nullable\":true}},\"additionalProperties\":false}}}}",
+        .indexes_json = "{\"full_text_index_v1\":{\"type\":\"full_text\"},\"full_text_index_v2\":{\"type\":\"full_text\"}}",
+        .schema_reader_requirements = .{ .semantic_version = 31, .encoding_version = 31 },
+    };
+    var table = try metadata_table_manager.cloneTable(a, source);
+    defer metadata_table_manager.freeTable(a, table);
+    try @import("../metadata/schema_migration_finalization.zig").apply(a, &table);
+    try std.testing.expectEqualStrings("", table.read_schema_json);
+    // The active full-text layout retains declared paths (reader v14), even
+    // though the relational columns alone would only require reader v13.
+    try std.testing.expectEqual(@as(u32, 14), table.schema_reader_requirements.?.semantic_version);
+    try std.testing.expectEqual(@import("antfly_local_sources").common_schema_readers.current_encoding_version, table.schema_reader_requirements.?.encoding_version);
+    var indexes = try std.json.parseFromSlice(std.json.Value, a, table.indexes_json, .{});
+    defer indexes.deinit();
+    try std.testing.expect(indexes.value.object.get("full_text_index_v1") == null);
+    try std.testing.expect(indexes.value.object.get("full_text_index_v2") != null);
 }
 
 /// A regular schema update cannot publish a new child FK identity before its
@@ -1824,6 +2204,34 @@ pub fn foreignKeyDefinitionsUnchanged(alloc: std.mem.Allocator, previous_json: [
     return prior_count == next_count;
 }
 
+test "relational declarations metadata CHECK validity admission precedes catalog publication" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"version":1,"storage_mode":"relational","default_type":"row","checks":[{"name":"positive","column":"n","op":"gte","value":0,"not_valid":true}],"document_schemas":{"row":{"schema":{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}}}}
+    ;
+    const table: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = json, .indexes_json = "{}" };
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const a = parsed.arena.allocator();
+    const check = &parsed.value.object.getPtr("checks").?.array.items[0];
+    try check.object.put(a, "not_valid", .{ .bool = false });
+    const validated = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    try std.testing.expectError(error.CheckConstraintValidationRequired, applySchemaUpdateRecord(alloc, &table, validated));
+    const candidate = try prepareSchemaRewriteRecord(alloc, &table, validated);
+    defer metadata_table_manager.freeTable(alloc, candidate);
+    try std.testing.expectEqual(@as(u32, 2), try schemaVersion(candidate.schema_json));
+    // Names and omitted default spelling are not historical authority either.
+    try check.object.put(a, "name", .{ .string = "renamed" });
+    _ = check.object.orderedRemove("not_valid");
+    const renamed = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    try std.testing.expectError(error.CheckConstraintValidationRequired, applySchemaUpdateRecord(alloc, &table, renamed));
+    try check.object.put(a, "not_valid", .{ .bool = true });
+    const still_deferred = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    const updated = try applySchemaUpdateRecord(alloc, &table, still_deferred);
+    defer metadata_table_manager.freeTable(alloc, updated);
+    try std.testing.expectEqual(@as(u32, 2), try schemaVersion(updated.schema_json));
+}
+
 test "ordinary schema update rejects unacknowledged FK generation but permits unrelated columns" {
     const alloc = std.testing.allocator;
     const previous =
@@ -1859,10 +2267,14 @@ pub fn routeQueryRequestToActiveReadIndex(
     table: *const metadata_table_manager.TableRecord,
     req: *db_mod.types.SearchRequest,
 ) !void {
+    try fillDefaultNamedTextIndexes(alloc, table, req);
     try validateNamedFullTextQueryIndexes(alloc, table.indexes_json, req.full_text_queries);
     if (!queryNeedsPrimaryTextIndex(req.*)) return;
 
-    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse return;
+    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse {
+        if (req.full_text != null and req.primary_text_index_name == null) try checkAmbiguousTextIndex(alloc, table);
+        return;
+    };
     errdefer alloc.free(active_name);
 
     if (req.primary_text_index_name == null) {
@@ -1872,6 +2284,127 @@ pub fn routeQueryRequestToActiveReadIndex(
         req.index_name = active_name;
     } else {
         alloc.free(active_name);
+    }
+}
+
+test "schema validation publication preparation preserves every index across consecutive logical epochs" {
+    const a = std.testing.allocator;
+    const schema = "{\"version\":7,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"integer\",\"nullable\":true},\"n\":{\"type\":\"integer\",\"nullable\":true}},\"additionalProperties\":false}}}}";
+    const variants = [_][]const u8{
+        "{}",
+        "{\"named\":{\"type\":\"full_text\",\"field\":\"body\"}}",
+        "{\"full_text_index_v7\":{\"type\":\"full_text\",\"field\":\"body\"},\"title\":{\"type\":\"full_text\",\"field\":\"title\"}}",
+    };
+    for (variants) |indexes| {
+        const before: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = schema, .indexes_json = indexes };
+        const first = try prepareNullabilityPublicationRecord(a, &before, &.{"id"});
+        defer metadata_table_manager.freeTable(a, first);
+        try std.testing.expectError(error.SchemaValidationPublicationRequired, applySchemaUpdateRecord(a, &before, first.schema_json));
+        try std.testing.expectError(error.SchemaValidationPublicationRequired, prepareForeignKeyPublicationRecord(a, &before, first.schema_json));
+        const rewritten = try prepareSchemaRewriteRecord(a, &before, first.schema_json);
+        defer metadata_table_manager.freeTable(a, rewritten);
+        try std.testing.expect(rewritten.read_schema_json.len != 0);
+        try std.testing.expectEqual(@as(u32, 8), try schemaVersion(first.schema_json));
+        try std.testing.expectEqualStrings(indexes, first.indexes_json);
+        try std.testing.expectEqualStrings("", first.read_schema_json);
+        try std.testing.expect(first.schema_reader_requirements.?.valid());
+        const next = try prepareNullabilityPublicationRecord(a, &first, &.{"n"});
+        defer metadata_table_manager.freeTable(a, next);
+        try std.testing.expectEqual(@as(u32, 9), try schemaVersion(next.schema_json));
+        try std.testing.expectEqualStrings(indexes, next.indexes_json);
+        try std.testing.expectEqualStrings("", next.read_schema_json);
+        const old_selection = try selectActiveFullTextIndexName(a, &before);
+        defer if (old_selection) |name| a.free(name);
+        const selected = try selectActiveFullTextIndexName(a, &next);
+        defer if (selected) |name| a.free(name);
+        if (old_selection) |name| {
+            try std.testing.expectEqualStrings(name, first.full_text_read_index.?);
+            try std.testing.expectEqualStrings(name, next.full_text_read_index.?);
+            try std.testing.expectEqualStrings(name, selected.?);
+        } else try std.testing.expect(selected == null and next.full_text_read_index == null);
+        try std.testing.expectError(error.InvalidSchemaValidationJob, prepareNullabilityPublicationRecord(a, &first, &.{"id"}));
+        const Faults = struct {
+            fn run(backing: std.mem.Allocator, table: metadata_table_manager.TableRecord) !void {
+                var vtable = backing.vtable.*;
+                vtable.resize = std.mem.Allocator.noResize;
+                vtable.remap = std.mem.Allocator.noRemap;
+                const stable: std.mem.Allocator = .{ .ptr = backing.ptr, .vtable = &vtable };
+                const value = try prepareNullabilityPublicationRecord(stable, &table, &.{"id"});
+                defer metadata_table_manager.freeTable(stable, value);
+            }
+        };
+        try std.testing.checkAllAllocationFailures(a, Faults.run, .{before});
+    }
+    var blocked: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = schema, .read_schema_json = schema };
+    try std.testing.expectError(error.InvalidSchemaValidationJob, prepareNullabilityPublicationRecord(a, &blocked, &.{"id"}));
+    blocked.read_schema_json = "";
+    blocked.storage.engine = .object;
+    try std.testing.expectError(error.InvalidSchemaValidationJob, prepareNullabilityPublicationRecord(a, &blocked, &.{"id"}));
+}
+
+test "schema validation publication routes exact retained text generation with named indexes" {
+    const a = std.testing.allocator;
+    const configs = "{\"full_text_index_v1\":{\"type\":\"full_text\",\"field\":\"body\"},\"title\":{\"type\":\"full_text\",\"field\":\"title\"}}";
+    const table: metadata_table_manager.TableRecord = .{ .table_id = 7, .name = "rows", .schema_json = "{\"version\":3}", .indexes_json = configs, .full_text_read_index = "full_text_index_v1" };
+    const selected = (try selectActiveFullTextIndexName(a, &table)).?;
+    defer a.free(selected);
+    try std.testing.expectEqualStrings("full_text_index_v1", selected);
+    const seeded = try upsertVersionedFullTextIndexFromReadIndex(a, configs, 3, 4, 37, table.full_text_read_index);
+    defer a.free(seeded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, seeded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("body", parsed.value.object.get("full_text_index_v4").?.object.get("field").?.string);
+    try std.testing.expect(try foreignKeyPublicationIndexesValid(a, table.name, configs, seeded, "{}", 4, table.full_text_read_index));
+    try std.testing.expect(!try foreignKeyPublicationIndexesValid(a, table.name, configs, seeded, "{}", 4, null));
+    var missing = table;
+    missing.full_text_read_index = "full_text_index_v2";
+    try std.testing.expectError(error.InvalidTableIndexMetadata, selectActiveFullTextIndexName(a, &missing));
+    missing.indexes_json = "{\"title\":{\"type\":\"full_text\"}}";
+    try std.testing.expectError(error.InvalidTableIndexMetadata, selectActiveFullTextIndexName(a, &missing));
+    missing.full_text_read_index = "title";
+    const named = (try selectActiveFullTextIndexName(a, &missing)).?;
+    defer a.free(named);
+    try std.testing.expectEqualStrings("title", named);
+}
+
+fn checkAmbiguousTextIndex(alloc: std.mem.Allocator, table: *const metadata_table_manager.TableRecord) !void {
+    if (table.indexes_json.len == 0) return;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, table.indexes_json, .{});
+    defer parsed.deinit();
+    var names = std.ArrayListUnmanaged([]const u8).empty;
+    defer names.deinit(alloc);
+    if (parsed.value != .object) return;
+    const protected = parsed.value.object.contains("_privacy");
+    for (parsed.value.object.keys(), parsed.value.object.values()) |name, config| {
+        if (!@import("antfly_local_sources").api_index_selection.isCandidateName(name, protected)) continue;
+        if (inferIndexType(name, config) == .full_text) try names.append(alloc, name);
+    }
+    if (names.items.len < 2) return;
+    try @import("query_request_diagnostics.zig").recordIndexCandidates(names.items);
+    return error.AmbiguousTextIndex;
+}
+
+/// Text lists from `retrievers` without their own index use the table's
+/// active full-text index, as a lone `full_text_search` does.
+fn fillDefaultNamedTextIndexes(
+    alloc: std.mem.Allocator,
+    table: *const metadata_table_manager.TableRecord,
+    req: *db_mod.types.SearchRequest,
+) !void {
+    const needs_default = for (req.full_text_queries) |query| {
+        if (query.index_name.len == 0) break true;
+    } else false;
+    if (!needs_default) return;
+    const active_name = (try selectActiveFullTextIndexName(alloc, table)) orelse {
+        try checkAmbiguousTextIndex(alloc, table);
+        return error.InvalidQueryRequest;
+    };
+    defer alloc.free(active_name);
+    for (@constCast(req.full_text_queries)) |*query| {
+        if (query.index_name.len != 0) continue;
+        const owned = try alloc.dupe(u8, active_name);
+        alloc.free(query.index_name);
+        query.index_name = owned;
     }
 }
 
@@ -1889,7 +2422,12 @@ fn validateNamedFullTextQueryIndexes(
     };
     for (queries) |query| {
         if (query.index_name.len == 0) return error.InvalidQueryRequest;
-        const config = indexes.get(query.index_name) orelse return error.InvalidQueryRequest;
+        // An absent name is the request's missing index, which callers
+        // report by name; a present index of another type is malformed.
+        const config = indexes.get(query.index_name) orelse {
+            try @import("query_request_diagnostics.zig").recordMissingIndex(alloc, query.index_name);
+            return error.IndexNotFound;
+        };
         const index_type = inferIndexType(query.index_name, config) orelse return error.InvalidQueryRequest;
         if (index_type != .full_text) return error.InvalidQueryRequest;
     }
@@ -1897,7 +2435,9 @@ fn validateNamedFullTextQueryIndexes(
 
 fn generatedSourceVectorStats(stats: @import("antfly_local_sources").storage_artifact_payload.Stats) metadata_openapi.VectorSourceStorageStatus {
     var out: metadata_openapi.VectorSourceStorageStatus = .{};
-    inline for (comptime std.meta.fieldNames(@TypeOf(stats))) |reflected_name| {
+    // The storage layer also tracks internal sharing diagnostics. Only the
+    // fields in this release's API schema belong in the public response.
+    inline for (comptime std.meta.fieldNames(@TypeOf(out))) |reflected_name| {
         @field(out, reflected_name) = @intCast(@min(@field(stats, reflected_name), std.math.maxInt(i64)));
     }
     return out;
@@ -2617,7 +3157,16 @@ fn parseOptionalTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !
 }
 
 fn parseTableSchema(alloc: std.mem.Allocator, schema_json: []const u8) !schema_openapi.TableSchema {
-    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, schema_json, .{
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const temporary = scratch.allocator();
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, temporary, schema_json, .{ .parse_numbers = false });
+    const schema_impl = @import("antfly_local_sources").schema_table_schema_impl;
+    const canonical = if (schema_impl.hasFlatTtlFields(value)) blk: {
+        try schema_impl.normalizeStoredTtl(temporary, &value);
+        break :blk try std.json.Stringify.valueAlloc(temporary, value, .{});
+    } else schema_json;
+    var schema = try std.json.parseFromSliceLeaky(schema_openapi.TableSchema, alloc, canonical, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .parse_numbers = false,
@@ -3353,11 +3902,12 @@ fn fullTextSchemaVersionForIndex(
         return std.fmt.parseInt(u32, index_name[prefix.len..], 10) catch null;
     }
 
-    const active_name = full_text_indexes.selectActiveFullTextIndexNameAlloc(
+    const active_name = full_text_indexes.selectPublishedFullTextIndexNameAlloc(
         alloc,
         table.schema_json,
         table.read_schema_json,
         table.indexes_json,
+        table.full_text_read_index,
     ) catch return null;
     defer if (active_name) |value| alloc.free(value);
     if (active_name == null or !std.mem.eql(u8, active_name.?, index_name)) return null;
@@ -3395,12 +3945,18 @@ fn compileRuntimeSchemaJsonForVersion(
 }
 
 fn compileRuntimeSchemaJson(alloc: std.mem.Allocator, schema_json: []const u8) ![]u8 {
-    var parsed_schema = try schema_mod.parseValidatedTableSchema(alloc, schema_json);
-    defer parsed_schema.deinit(alloc);
-    const runtime_schema = try schema_mod.deriveRuntimeTableSchema(alloc, parsed_schema);
-    defer runtime_schema_mod.freeSchema(alloc, runtime_schema);
+    return (try compileRuntimeSchemaJsonWithRequirements(alloc, schema_json)).json;
+}
 
-    return try runtimeSchemaJsonAlloc(alloc, runtime_schema);
+const CompiledRuntimeDefinition = struct {
+    json: []u8,
+    requirements: runtime_schema_mod.ReaderRequirements,
+};
+
+fn compileRuntimeSchemaJsonWithRequirements(alloc: std.mem.Allocator, schema_json: []const u8) !CompiledRuntimeDefinition {
+    var prepared = try schema_mod.PreparedSchemaDefinition.init(alloc, schema_json);
+    defer prepared.deinit(alloc);
+    return .{ .json = try runtimeSchemaJsonAlloc(alloc, prepared.runtime_schema), .requirements = prepared.readerRequirements() };
 }
 
 fn runtimeSchemaJsonAlloc(
@@ -3772,22 +4328,35 @@ fn queryNeedsPrimaryTextIndex(req: db_mod.types.SearchRequest) bool {
 }
 
 pub fn schemaVersion(schema_json: []const u8) !u32 {
-    if (schema_json.len == 0) return 0;
-    var parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, schema_json, .{});
-    defer parsed.deinit();
+    return schemaVersionAlloc(std.heap.page_allocator, schema_json);
+}
 
-    const root = switch (parsed.value) {
-        .object => |object| object,
-        else => return error.InvalidSchemaUpdateRequest,
+pub fn schemaVersionAlloc(alloc: std.mem.Allocator, schema_json: []const u8) !u32 {
+    if (schema_json.len == 0) return 0;
+    // Skip schema bodies and index definitions when only the version is needed.
+    const Header = struct { version: std.json.Value = .{ .integer = 0 } };
+    var parsed = std.json.parseFromSlice(Header, alloc, schema_json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.UnexpectedToken => return error.InvalidSchemaUpdateRequest,
+        else => return err,
     };
-    const version_value = root.get("version") orelse return 0;
-    return switch (version_value) {
+    defer parsed.deinit();
+    return switch (parsed.value.version) {
         .integer => |value| std.math.cast(u32, value) orelse error.InvalidSchemaUpdateRequest,
         else => error.InvalidSchemaUpdateRequest,
     };
 }
 
 pub fn schemasSemanticallyEqual(alloc: std.mem.Allocator, current_schema_json: []const u8, next_schema_json: []const u8) !bool {
+    return (try compareSchemaDefinitions(alloc, current_schema_json, next_schema_json)).equal;
+}
+
+const SchemaComparison = struct {
+    equal: bool,
+    next_requirements: runtime_schema_mod.ReaderRequirements,
+    previous_requirements: ?runtime_schema_mod.ReaderRequirements = null,
+};
+
+fn compareSchemaDefinitions(alloc: std.mem.Allocator, current_schema_json: []const u8, next_schema_json: []const u8) !SchemaComparison {
     // Version is backend-owned, so derive both schemas at the same synthetic
     // generation and compare their canonical runtime behavior. This treats
     // omitted fields and their explicit defaults as equal, ignores object key
@@ -3797,29 +4366,32 @@ pub fn schemasSemanticallyEqual(alloc: std.mem.Allocator, current_schema_json: [
     const next_normalized = try normalizeSchemaVersion(alloc, next_schema_json, 0);
     defer alloc.free(next_normalized);
 
-    const next_runtime_json = try compileRuntimeSchemaJson(alloc, next_normalized);
-    defer alloc.free(next_runtime_json);
-    const current_runtime_json = compileRuntimeSchemaJson(alloc, current_normalized) catch |err| switch (err) {
+    const next_definition = try compileRuntimeSchemaJsonWithRequirements(alloc, next_normalized);
+    defer alloc.free(next_definition.json);
+    var result: SchemaComparison = .{ .equal = false, .next_requirements = next_definition.requirements };
+    const current_definition = compileRuntimeSchemaJsonWithRequirements(alloc, current_normalized) catch |err| switch (err) {
         // Let a valid update repair catalog state written by an older schema
         // implementation. Allocation failure remains operational and must not
         // be mistaken for a semantic difference.
         error.OutOfMemory => return err,
-        else => return false,
+        else => return result,
     };
-    defer alloc.free(current_runtime_json);
+    defer alloc.free(current_definition.json);
+    result.previous_requirements = current_definition.requirements;
 
-    if (!try sourceSchemasSemanticallyEqual(alloc, current_normalized, next_normalized)) return false;
+    if (!try sourceSchemasSemanticallyEqual(alloc, current_normalized, next_normalized)) return result;
 
-    var current = try json_helpers.parseJsonValueAlloc(alloc, current_runtime_json);
+    var current = try json_helpers.parseJsonValueAlloc(alloc, current_definition.json);
     defer current.deinit();
-    var next = try json_helpers.parseJsonValueAlloc(alloc, next_runtime_json);
+    var next = try json_helpers.parseJsonValueAlloc(alloc, next_definition.json);
     defer next.deinit();
 
     const current_canonical = try canonicalSchemaJsonAlloc(alloc, current.value, null, .runtime);
     defer alloc.free(current_canonical);
     const next_canonical = try canonicalSchemaJsonAlloc(alloc, next.value, null, .runtime);
     defer alloc.free(next_canonical);
-    return std.mem.eql(u8, current_canonical, next_canonical);
+    result.equal = std.mem.eql(u8, current_canonical, next_canonical);
+    return result;
 }
 
 const CanonicalSchemaKind = enum {
@@ -3984,15 +4556,68 @@ fn appendCanonicalSchemaJson(
 }
 
 pub fn normalizeSchemaVersion(alloc: std.mem.Allocator, schema_json: []const u8, version: u32) ![]u8 {
+    return normalizeSchemaWithPredecessor(alloc, schema_json, version, null);
+}
+
+// Birth versions are metadata-owned. Legacy writers can copy unknown schema
+// fields, so accept the map only at the exact version at which it was stamped.
+const IndexLifetimesProjection = schema_mod.binding_history.IndexLifetimesProjection;
+pub const removeBindingHistory = schema_mod.binding_history.removeBindingHistory;
+const stampSchemaLifetimes = schema_mod.binding_history.stampSchemaLifetimes;
+
+pub fn indexBirthVersion(alloc: std.mem.Allocator, schema: []const u8, name: []const u8) !u32 {
+    var projection = std.json.parseFromSlice(IndexLifetimesProjection, alloc, schema, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return schemaVersion(schema),
+    };
+    defer projection.deinit();
+    return projection.value.birth(name);
+}
+
+test "SQL index DDL birth survives compatible updates and resets after removal or replacement" {
+    const a = std.testing.allocator;
+    const legacy =
+        \\{"version":4,"relational_indexes":[{"name":"ix","keys":[{"column":"x"}]}]}
+    ;
+    const forged =
+        \\{"relational_indexes":[{"keys":[{"column":"x"}],"name":"ix"}],"x-antfly-index-lifetimes":{"version":5,"births":{"ix":1}}}
+    ;
+    const compatible = try normalizeSchemaWithPredecessor(a, forged, 5, legacy);
+    defer a.free(compatible);
+    try std.testing.expectEqual(@as(u32, 4), try indexBirthVersion(a, compatible, "ix"));
+    const replaced = try normalizeSchemaWithPredecessor(a,
+        \\{"relational_indexes":[{"name":"ix","keys":[{"column":"y"}]}]}
+    , 6, compatible);
+    defer a.free(replaced);
+    try std.testing.expectEqual(@as(u32, 6), try indexBirthVersion(a, replaced, "ix"));
+    const recreated = try normalizeSchemaWithPredecessor(a, forged, 7, "{}");
+    defer a.free(recreated);
+    try std.testing.expectEqual(@as(u32, 7), try indexBirthVersion(a, recreated, "ix"));
+}
+
+pub fn normalizeSchemaWithPredecessor(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8) ![]u8 {
+    return normalizeSchemaRecord(alloc, schema_json, version, predecessor, .lineage_v1);
+}
+
+/// The read layout pins the predecessor schema exactly, binding history
+/// included. Lineage normalization would strip column lineage and index
+/// lifetimes with no predecessor to restamp them from.
+fn pinnedReadSchema(alloc: std.mem.Allocator, schema_json: []const u8, version: u32) ![]u8 {
+    return normalizeSchemaRecord(alloc, schema_json, version, null, .legacy);
+}
+
+fn normalizeSchemaRecord(alloc: std.mem.Allocator, schema_json: []const u8, version: u32, predecessor: ?[]const u8, format: SchemaRecordFormat) ![]u8 {
     const source = if (schema_json.len > 0) schema_json else "{}";
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, source, .{ .parse_numbers = false });
     defer parsed.deinit();
     try @import("relational_expression_contract.zig").canonicalizeSchemaValue(parsed.arena.allocator(), &parsed.value);
 
-    const root = switch (parsed.value) {
-        .object => |object| object,
-        else => return error.InvalidSchemaUpdateRequest,
-    };
+    if (parsed.value != .object) return error.InvalidSchemaUpdateRequest;
+    const root = &parsed.value.object;
+    if (format == .lineage_v1) {
+        removeBindingHistory(root);
+        if (predecessor) |old| try stampSchemaLifetimes(parsed.arena.allocator(), root, old, version);
+    }
 
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
@@ -4025,6 +4650,17 @@ fn upsertVersionedFullTextIndex(
     next_version: u32,
     pinned_incarnation: ?u64,
 ) ![]u8 {
+    return upsertVersionedFullTextIndexFromReadIndex(alloc, current_indexes_json, current_version, next_version, pinned_incarnation, null);
+}
+
+fn upsertVersionedFullTextIndexFromReadIndex(
+    alloc: std.mem.Allocator,
+    current_indexes_json: []const u8,
+    current_version: u32,
+    next_version: u32,
+    pinned_incarnation: ?u64,
+    read_index: ?[]const u8,
+) ![]u8 {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, current_indexes_json, .{});
     defer parsed.deinit();
 
@@ -4041,7 +4677,10 @@ fn upsertVersionedFullTextIndex(
     // schema is the primary document index and may seed the next schema
     // version. Picking the first full-text config silently promotes an
     // unrelated named index when catalog insertion order changes.
-    const active_name = try selectFullTextIndexNameForVersion(alloc, current_indexes_json, current_version);
+    const active_name = if (read_index != null)
+        try full_text_indexes.selectPublishedFullTextIndexNameAlloc(alloc, "{}", "", current_indexes_json, read_index)
+    else
+        try selectFullTextIndexNameForVersion(alloc, current_indexes_json, current_version);
     defer if (active_name) |name| alloc.free(name);
     const active_config = if (active_name) |name| root.get(name) else null;
 
@@ -4103,11 +4742,12 @@ fn selectActiveFullTextIndexName(
     alloc: std.mem.Allocator,
     table: *const metadata_table_manager.TableRecord,
 ) !?[]u8 {
-    return try full_text_indexes.selectActiveFullTextIndexNameAlloc(
+    return try full_text_indexes.selectPublishedFullTextIndexNameAlloc(
         alloc,
         table.schema_json,
         table.read_schema_json,
         table.indexes_json,
+        table.full_text_read_index,
     );
 }
 
@@ -4384,11 +5024,11 @@ test "relational declarations bound predicate responses preserve integer datetim
     var columns: @import("relational_expression_contract.zig").ColumnTypes = .{ .alloc = alloc, .source = .{ .parsed = &parsed } };
     defer columns.deinit();
     const definition = parsed.relational_indexes.?.value[0];
-    const config = try @import("relational_index_mutation.zig").configForDefinition(alloc, definition, &columns);
+    const config = try @import("relational_index/mutation.zig").configForDefinition(alloc, definition, &columns);
     defer alloc.free(config);
     try std.testing.expectEqual(@as(u32, 3), columns.cache.count());
     try std.testing.expectEqualStrings("9007199254740993", definition.where.?[0].value.value.number_string);
-    const updated = try @import("relational_index_mutation.zig").create(alloc, table, "partial", config);
+    const updated = try @import("relational_index/mutation.zig").create(alloc, table, "partial", config);
     defer metadata_table_manager.freeTable(alloc, updated);
     try std.testing.expectEqual(@as(u32, 1), try schemaVersion(updated.schema_json));
 }
@@ -5914,10 +6554,10 @@ test "metadata.schema update preserves read schema and adds versioned full-text 
     );
     defer metadata_table_manager.freeTable(std.testing.allocator, updated);
 
-    try std.testing.expect(try foreignKeyPublicationIndexesValid(std.testing.allocator, table.name, table.indexes_json, updated.indexes_json, updated.schema_json, 1));
+    try std.testing.expect(try foreignKeyPublicationIndexesValid(std.testing.allocator, table.name, table.indexes_json, updated.indexes_json, updated.schema_json, 1, table.full_text_read_index));
     const forged = try std.fmt.allocPrint(std.testing.allocator, "{s},\"rogue\":{{\"type\":\"full_text\"}}}}", .{updated.indexes_json[0 .. updated.indexes_json.len - 1]});
     defer std.testing.allocator.free(forged);
-    try std.testing.expect(!try foreignKeyPublicationIndexesValid(std.testing.allocator, table.name, table.indexes_json, forged, updated.schema_json, 1));
+    try std.testing.expect(!try foreignKeyPublicationIndexesValid(std.testing.allocator, table.name, table.indexes_json, forged, updated.schema_json, 1, table.full_text_read_index));
 
     try std.testing.expect(std.mem.indexOf(u8, updated.schema_json, "\"version\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, updated.read_schema_json, "\"version\":0") != null);
@@ -6424,7 +7064,7 @@ test "metadata.query routing validates named full text retrieval and keeps schem
     );
     queries[0].index_name = "missing_text";
     try std.testing.expectError(
-        error.InvalidQueryRequest,
+        error.IndexNotFound,
         routeQueryRequestToActiveReadIndex(std.testing.allocator, &table, &req),
     );
 }
@@ -6606,6 +7246,7 @@ test "system catalog wide schema cache retained budget" {
     defer entry.release();
     // Leave room for at least 100 independently evolved 200-field schemas
     // within the retained budget; parser scratch must not count as cache data.
+    if (entry.size() > 512 * 1024) std.debug.print("schema cache retained bytes={d}\n", .{entry.size()});
     try std.testing.expect(entry.size() <= 512 * 1024);
 }
 
@@ -6881,4 +7522,37 @@ test "system catalog cached capabilities retain shorthand scalar source names" {
         }
         try std.testing.expect(found);
     }
+}
+
+test "schema patch preserves and clears stored v0.3 TTL" {
+    const alloc = std.testing.allocator;
+    const old = "{\"ttl_duration_ns\":2000000000,\"ttl_field\":\"expires\"}";
+    const merged = try mergeSchemaPatchRequest(alloc, old, "{}");
+    defer alloc.free(merged);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, merged, .{});
+    defer parsed.deinit();
+    const ttl = parsed.value.object.get("ttl").?.object;
+    try std.testing.expectEqualStrings("expires", ttl.get("field").?.string);
+    try std.testing.expectEqualStrings("2000000000ns", ttl.get("duration").?.string);
+    const cleared = try mergeSchemaPatchRequest(alloc, old, "{\"ttl\":null}");
+    defer alloc.free(cleared);
+    var result = try std.json.parseFromSlice(std.json.Value, alloc, cleared, .{});
+    defer result.deinit();
+    try std.testing.expect(!result.value.object.contains("ttl_duration_ns"));
+    try std.testing.expect((result.value.object.get("ttl") orelse .null) == .null);
+    try std.testing.expectError(error.InvalidSchemaUpdateRequest, mergeSchemaPatchRequest(alloc, old, "{\"ttl_field\":\"other\"}"));
+}
+
+test "pinned read schema keeps binding history that lineage normalization would strip" {
+    const a = std.testing.allocator;
+    const schema =
+        \\{"version":3,"x-antfly-column-lineage":{"version":2,"start":0},"x-antfly-index-lifetimes":{"version":2,"births":{"shared_check_name":1}}}
+    ;
+    const pinned = try pinnedReadSchema(a, schema, 3);
+    defer a.free(pinned);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-column-lineage") != null);
+    try std.testing.expect(std.mem.indexOf(u8, pinned, "x-antfly-index-lifetimes") != null);
+    const stripped = try normalizeSchemaRecord(a, schema, 3, null, .lineage_v1);
+    defer a.free(stripped);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "x-antfly-index-lifetimes") == null);
 }

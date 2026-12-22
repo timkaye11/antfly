@@ -43,6 +43,26 @@ def generation_request() -> InferenceGenerateRequest:
     )
 
 
+@pytest.mark.parametrize("effort", ["high", 0.25])
+def test_reasoning_fields_preserve_positional_arguments(effort: str | float) -> None:
+    from antfly.client_generated.types import UNSET
+
+    message = InferenceChatMessage(InferenceRole.ASSISTANT, UNSET, "reply", [], "call")
+    request = InferenceGenerateRequest("model", [message], False, 64, 2, 0.75)
+    message.reasoning_content = "previous"
+    request.reasoning_effort = effort
+    body = request.to_dict()
+    assert body["temperature"] == 0.75
+    assert body["messages"][0] == {
+        "role": "assistant",
+        "content": "reply",
+        "tool_calls": [],
+        "tool_call_id": "call",
+        "reasoning_content": "previous",
+    }
+    assert InferenceGenerateRequest.from_dict(body).reasoning_effort == effort
+
+
 def test_generate_request_preserves_explicit_thinking_false() -> None:
     omitted = generation_request().to_dict()
     assert "chat_template_kwargs" not in omitted
@@ -702,7 +722,14 @@ def test_direct_document_read_preserves_page_identity_and_artifact():
                         "text_end": 11,
                         "origin": "transcription",
                         "children": [{"id": 1, "text": "12.50", "text_start": 6, "text_end": 11}],
-                        "tables": [{"id": 1, "cells": [{"text": "12.50"}]}],
+                        "tables": [
+                            {
+                                "id": 1,
+                                "rows": 1,
+                                "columns": 1,
+                                "cells": [{"row": 0, "column": 0, "row_span": 1, "column_span": 1, "text": "12.50"}],
+                            }
+                        ],
                         "fields": {"total": "12.50"},
                     }
                 ],
@@ -761,16 +788,22 @@ def test_anthropic_config_and_signed_assistant_history_roundtrip() -> None:
 
 @pytest.mark.parametrize("duration_ms", [90000, None])
 def test_audio_read_preserves_options_and_temporal_evidence(duration_ms):
-    from antfly.client_generated.models import InferenceAudioReadOptions, InferenceReadRequest
+    from antfly.client_generated.models import (
+        AudioDiarizationOptions,
+        InferenceAudioReadOptions,
+        InferenceReadRequest,
+    )
 
     request = InferenceReadRequest(
         model="transcribers/meeting",
         audio="AAAA",
-        audio_options=InferenceAudioReadOptions(language="en", timestamps=True, diarization=False),
+        audio_options=InferenceAudioReadOptions(
+            language="en", timestamps=True, diarization=AudioDiarizationOptions(max_speakers=4)
+        ),
     )
     wire = request.to_dict()
     assert "max_tokens" not in wire
-    assert wire["audio_options"]["diarization"] is False
+    assert wire["audio_options"]["diarization"] == {"max_speakers": 4}
     payload = {
         "object": "list",
         "model": "transcribers/meeting",
@@ -875,3 +908,86 @@ def test_generated_dictation_binary_body_preserves_wire_content_type() -> None:
     assert request["headers"]["Content-Type"] == "application/vnd.antfly.attachments.v1"
     assert request["content"] is payload
     assert "json" not in request
+
+
+def test_generate_stream_preserves_permanent_budget_details_and_closes() -> None:
+    payload = {
+        "error": "MODEL_RESOURCE_LIMIT",
+        "message": "working set exceeds host budget",
+        "retryable": False,
+        "budget": "host",
+        "required_bytes": 110,
+        "limit_bytes": 100,
+    }
+    stream = ChunkStream([f"event: error\ndata: {json.dumps(payload)}\n\n".encode()])
+    client = AntflyClient("http://test")
+    install_transport(
+        client,
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                stream=stream,
+            )
+        ),
+    )
+    with pytest.raises(InferenceAPIError) as caught:
+        with client.generate_stream(generation_request()) as chunks:
+            list(chunks)
+    assert caught.value.status_code == 200
+    assert caught.value.code == "MODEL_RESOURCE_LIMIT"
+    assert caught.value.retryable is False
+    assert caught.value.budget == "host"
+    assert caught.value.required_bytes == 110
+    assert caught.value.limit_bytes == 100
+    assert stream.closed
+
+
+def test_generate_stream_accepts_legacy_plain_text_failure() -> None:
+    client = AntflyClient("http://test")
+    install_transport(
+        client,
+        httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                headers={"Content-Type": "text/event-stream"},
+                content=b"event: error\ndata: legacy failure\n\n",
+            )
+        ),
+    )
+    with pytest.raises(AntflyException, match="generation stream failed: legacy failure"):
+        with client.generate_stream(generation_request()) as chunks:
+            list(chunks)
+
+
+def test_inference_error_preserves_positional_constructor():
+    from antfly.client_generated.models.inference_error import InferenceError
+    from antfly.client_generated.types import UNSET
+
+    error = InferenceError("ERROR", "message", UNSET, False, UNSET, 3, "decode")
+    assert error.input_index == 3
+    assert error.stage == "decode"
+    assert error.budget is UNSET
+    assert error.required_bytes is UNSET
+    assert error.limit_bytes is UNSET
+
+
+def test_ocr_optional_fields_preserve_existing_positional_calls():
+    from antfly.client_generated.models import (
+        DocumentExtractionOcrConfig,
+        DocumentExtractionOcrConfigMode,
+        InferenceTextRegion,
+        InferenceTextRegionCoordinateSpace,
+    )
+    from antfly.client_generated.types import UNSET
+
+    config = DocumentExtractionOcrConfig(UNSET, UNSET, DocumentExtractionOcrConfigMode.ALWAYS, "Read labels")
+    assert config.to_dict() == {"mode": "always", "prompt": "Read labels"}
+    config.recovery_model = "acme/reader@" + "b" * 40
+    assert DocumentExtractionOcrConfig.from_dict(config.to_dict()).recovery_model == config.recovery_model
+
+    region = InferenceTextRegion("label", [1, 2, 3, 4], UNSET, UNSET, 0, 5, UNSET, UNSET, UNSET, 0.9, "title")
+    assert region.to_dict()["confidence"] == 0.9
+    assert region.to_dict()["label"] == "title"
+    region.coordinate_space = InferenceTextRegionCoordinateSpace.IMAGE_PIXELS_TOP_LEFT
+    assert InferenceTextRegion.from_dict(region.to_dict()).coordinate_space == region.coordinate_space

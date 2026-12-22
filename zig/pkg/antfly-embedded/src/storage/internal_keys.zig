@@ -18,6 +18,7 @@ const Sha256 = @import("antfly_hash").Sha256;
 const coverage_identity = @import("coverage_identity.zig");
 const Allocator = std.mem.Allocator;
 
+pub const owner_catalog_initialized_key = "\x00\x00__metadata__:owner_catalog_initialized";
 pub const public_schema_json_key = "\x00\x00__metadata__:schema_json";
 
 pub const user_namespace: u8 = 0x01;
@@ -82,6 +83,7 @@ pub const graph_retirement_kind: u8 = 0x50;
 pub const asset_state_kind: u8 = 0x33;
 /// Durable document-owned target for an explicitly requested producer rerun.
 pub const asset_reprocess_intent_kind: u8 = 0x52;
+pub const asset_reprocess_receipt_kind: u8 = 0x55;
 pub const embedding_reprocess_intent_kind: u8 = 0x53;
 pub const graph_asset_state_kind: u8 = 0x34;
 pub const document_unit_record_kind: u8 = 0x35;
@@ -132,7 +134,20 @@ pub const extraction_generation_directory_kind: u8 = 0x51;
 /// reservation. Zig rejects duplicate enum values at compile time.
 pub const GlobalReplayKind = enum(u8) {
     replay_init = 0x01,
-    next_sequence = 0x02,
+    // Journal sharing: moved from 0x02 to sit immediately next to
+    // `outcome_receipt`/`journal_format_version`/`journal_credit_ledger`
+    // below (0x55, 0x57-0x58) rather than at the head of the family. Those four
+    // keys are now written in the same append transaction on every single
+    // commit (head sequence, receipt, ledger); consecutive ordinals put
+    // them on the same B-tree leaf regardless of which other, far less
+    // frequently written, replay-metadata families this store happens to
+    // have populated in between.
+    next_sequence = 0x59,
+    /// The first sequence the per-hint index covers (see
+    /// `replay_hint_index_floor_key`).
+    hint_index_floor = 0x5a,
+    journal_credit_lane_heads = 0x5b,
+    journal_credit_totals_witness = 0x5c,
     latest_sequence = 0x03,
     replication_applied = 0x04,
     ordered_document_applied = 0x05,
@@ -165,6 +180,15 @@ pub const GlobalReplayKind = enum(u8) {
     promoted_keys_state = 0x44,
     graph_expiration = 0x54,
     outcome_receipt = 0x55,
+    primary_source_revision = 0x56,
+    /// WS5: durable replay-journal format version. Absent (on a store that
+    /// already has replay entries) means the pre-ledger v1 layout, which this
+    /// build refuses rather than silently reinterpreting.
+    journal_format_version = 0x57,
+    /// WS5: journal credit ledger, {bytes, records} charged by every replay
+    /// append and released only once the matching retirement transaction
+    /// durably deletes the entries. See `JournalCreditLedger`.
+    journal_credit_ledger = 0x58,
 };
 
 pub fn globalReplayPrefix(comptime kind: GlobalReplayKind) [3]u8 {
@@ -186,6 +210,97 @@ pub const derived_coverage_outcome_count_kind: u8 = 0xff;
 pub const replay_key_len: usize = 1 + 1 + @sizeOf(u64);
 pub const replay_meta_init_key = globalReplayPrefix(.replay_init);
 pub const replay_meta_next_sequence_key = globalReplayPrefix(.next_sequence);
+
+/// WS5 replay-journal format. v1 (unversioned) stores have no credit ledger
+/// and no format-version key. Antfly is unreleased: this build never writes
+/// or reads v1 layouts. `requireCurrentReplayJournalFormat` refuses them.
+pub const replay_journal_format_v2: u32 = 2;
+/// v3: every append puts an entry in each hint lane its record carries,
+/// whatever consumers are active (an empty index entry on a shared-lane
+/// store), so "a record for this hint in (a, b]" is one seek. A v2 or base
+/// journal is upgraded with the index floor at its head.
+pub const replay_journal_format_v3: u32 = 3;
+pub const replay_journal_format_current: u32 = replay_journal_format_v3;
+pub const replay_journal_format_protected_credit: u32 = 4;
+pub const replay_journal_format_version_key = globalReplayPrefix(.journal_format_version);
+pub const journal_credit_ledger_key = globalReplayPrefix(.journal_credit_ledger);
+pub const journal_credit_lane_heads_key = globalReplayPrefix(.journal_credit_lane_heads);
+pub const journal_credit_totals_witness_key = globalReplayPrefix(.journal_credit_totals_witness);
+/// Sequences from this one on have an entry in each hint lane their record
+/// carries (a payload copy where readers use hint lanes, an empty index
+/// entry on a shared-lane store). An upgraded journal starts it at its head.
+pub const replay_hint_index_floor_key = globalReplayPrefix(.hint_index_floor);
+
+pub fn encodeReplayJournalFormatVersion(version: u32) [4]u8 {
+    var raw: [4]u8 = undefined;
+    std.mem.writeInt(u32, &raw, version, .little);
+    return raw;
+}
+
+pub fn decodeReplayJournalFormatVersion(raw: []const u8) ?u32 {
+    if (raw.len != 4) return null;
+    return std.mem.readInt(u32, raw[0..4], .little);
+}
+
+/// Journal credit ledger: the durable count of bytes and records currently
+/// held across every replay lane. Charged in the same transaction as the
+/// append that grows the journal; released in the same transaction as the
+/// retirement that physically deletes the entries. A scan over every replay
+/// lane must always reproduce this value exactly -- there is no other
+/// bookkeeping path.
+pub const JournalCreditLedger = struct {
+    bytes: u64 = 0,
+    records: u64 = 0,
+
+    pub const encoded_len: usize = 16;
+
+    pub fn encode(self: JournalCreditLedger) [encoded_len]u8 {
+        var raw: [encoded_len]u8 = undefined;
+        std.mem.writeInt(u64, raw[0..8], self.bytes, .little);
+        std.mem.writeInt(u64, raw[8..16], self.records, .little);
+        return raw;
+    }
+
+    pub const protected_len = encoded_len + 8 + 4;
+
+    pub fn encodeProtected(self: JournalCreditLedger, binding: u64) [protected_len]u8 {
+        var raw: [protected_len]u8 = undefined;
+        raw[0..encoded_len].* = self.encode();
+        std.mem.writeInt(u64, raw[encoded_len..][0..8], binding, .little);
+        std.mem.writeInt(u32, raw[protected_len - 4 ..], @import("antfly_hash").Crc32.hash(raw[0 .. protected_len - 4]), .little);
+        return raw;
+    }
+
+    pub fn decodeProtected(raw: []const u8) ?JournalCreditLedger {
+        if (raw.len != protected_len) return null;
+        if (std.mem.readInt(u32, raw[protected_len - 4 ..][0..4], .little) != @import("antfly_hash").Crc32.hash(raw[0 .. protected_len - 4])) return null;
+        return decode(raw[0..encoded_len]);
+    }
+
+    pub fn protectedBinding(raw: []const u8) ?u64 {
+        _ = decodeProtected(raw) orelse return null;
+        return std.mem.readInt(u64, raw[encoded_len..][0..8], .little);
+    }
+
+    pub fn decode(raw: []const u8) ?JournalCreditLedger {
+        if (raw.len == protected_len) return decodeProtected(raw);
+        if (raw.len != encoded_len) return null;
+        return .{
+            .bytes = std.mem.readInt(u64, raw[0..8], .little),
+            .records = std.mem.readInt(u64, raw[8..16], .little),
+        };
+    }
+
+    pub fn charged(self: JournalCreditLedger, bytes: u64, records: u64) JournalCreditLedger {
+        return .{ .bytes = self.bytes + bytes, .records = self.records + records };
+    }
+
+    /// Saturating: a retirement chunk must never be refused merely because
+    /// rounding or a concurrently-corrected ledger would otherwise underflow.
+    pub fn released(self: JournalCreditLedger, bytes: u64, records: u64) JournalCreditLedger {
+        return .{ .bytes = self.bytes -| bytes, .records = self.records -| records };
+    }
+};
 pub const replay_meta_latest_sequence_kind: u8 = @backingInt(GlobalReplayKind.latest_sequence);
 pub const replication_applied_lsn_key = globalReplayPrefix(.replication_applied);
 /// Latest document-store mutation applied from the local data Raft log. The
@@ -196,6 +311,9 @@ pub const ordered_document_applied_entry_key = globalReplayPrefix(.ordered_docum
 /// that writer's last applied call. See `db/apply_receipts.zig`.
 pub const outcome_receipt_prefix = globalReplayPrefix(.outcome_receipt);
 pub const artifact_presence_key = globalReplayPrefix(.artifact_presence);
+/// Last replay sequence carrying primary upserts, deletes or replacements.
+/// Committed with that record; artifact-only sibling work never advances it.
+pub const primary_source_revision_key = globalReplayPrefix(.primary_source_revision);
 pub const asset_artifact_source_index_kind: u8 = @backingInt(GlobalReplayKind.asset_source_index);
 pub const document_child_range_outbox_kind: u8 = @backingInt(GlobalReplayKind.child_range_outbox);
 pub const artifact_repair_issue_kind: u8 = @backingInt(GlobalReplayKind.artifact_repair_issue);
@@ -362,6 +480,109 @@ pub fn findComponentTerminator(key: []const u8, start: usize) ?usize {
     return null;
 }
 
+/// Versioned publication witnesses hash only an oversized document prefix.
+/// Keeping the artifact suffix preserves per-document prefix retirement. This
+/// threshold is part of the v2 key format; small existing keys stay unchanged.
+pub const inline_document_metadata_prefix_bytes: usize = 64 * 1024;
+pub fn documentMetadataDigestPrefixLen(key: []const u8) ?usize {
+    if (key.len <= inline_document_metadata_prefix_bytes or key[0] != user_namespace) return null;
+    const end = (findComponentTerminator(key, 1) orelse return null) + 2;
+    return if (end > inline_document_metadata_prefix_bytes) end else null;
+}
+pub fn documentMetadataKeyAlloc(a: Allocator, legacy: []const u8, compact: []const u8, artifact: []const u8) ![]u8 {
+    const end = documentMetadataDigestPrefixLen(artifact) orelse return std.mem.concat(a, u8, &.{ legacy, artifact });
+    var digest: [32]u8 = undefined;
+    Sha256.hash(artifact[0..end], &digest, .{});
+    return std.mem.concat(a, u8, &.{ compact, &digest, artifact[end..] });
+}
+/// New witnesses are authoritative when present. Only absence permits the
+/// legacy lookup; cancellation, read failures and stale proofs never do.
+pub fn readDocumentMetadata(a: Allocator, read: anytype, legacy: []const u8, compact: []const u8, artifact: []const u8) ![]const u8 {
+    const selected = try documentMetadataKeyAlloc(a, legacy, compact, artifact);
+    defer a.free(selected);
+    return read.get(selected) catch |err| {
+        if (err != error.NotFound or documentMetadataDigestPrefixLen(artifact) == null) return err;
+        const old = try std.mem.concat(a, u8, &.{ legacy, artifact });
+        defer a.free(old);
+        return read.get(old);
+    };
+}
+
+test "document publication metadata bounds opaque IDs and preserves prefix retirement" {
+    const a = std.testing.allocator;
+    const document = try a.alloc(u8, inline_document_metadata_prefix_bytes);
+    defer a.free(document);
+    @memset(document, 'z');
+    document[17] = 0;
+    document[18] = 0xff;
+    const prefix = try documentExactPrefixAlloc(a, document);
+    defer a.free(prefix);
+    const first = try artifactNamedPrefixAlloc(a, document, "asset", "first");
+    defer a.free(first);
+    const second = try artifactNamedPrefixAlloc(a, document, "asset", "second");
+    defer a.free(second);
+    const root = try documentMetadataKeyAlloc(a, "old:", "v2:", prefix);
+    defer a.free(root);
+    const left = try documentMetadataKeyAlloc(a, "old:", "v2:", first);
+    defer a.free(left);
+    const right = try documentMetadataKeyAlloc(a, "old:", "v2:", second);
+    defer a.free(right);
+    try std.testing.expectEqual(@as(usize, 3 + 32), root.len);
+    try std.testing.expect(left.len < 128 and right.len < 128);
+    try std.testing.expect(std.mem.startsWith(u8, left, root));
+    try std.testing.expect(std.mem.startsWith(u8, right, root));
+    try std.testing.expect(!std.mem.eql(u8, left, right));
+    document[document.len - 1] = 'x';
+    const neighbor = try artifactNamedPrefixAlloc(a, document, "asset", "first");
+    defer a.free(neighbor);
+    const neighbor_key = try documentMetadataKeyAlloc(a, "old:", "v2:", neighbor);
+    defer a.free(neighbor_key);
+    try std.testing.expect(!std.mem.startsWith(u8, neighbor_key, root));
+    const small = try documentMetadataKeyAlloc(a, "old:", "v2:", "small");
+    defer a.free(small);
+    try std.testing.expectEqualStrings("old:small", small);
+}
+
+test "document publication metadata reads prefer compact proofs and preserve legacy failures" {
+    const a = std.testing.allocator;
+    const document = try a.alloc(u8, inline_document_metadata_prefix_bytes);
+    defer a.free(document);
+    @memset(document, 'x');
+    const artifact = try artifactNamedPrefixAlloc(a, document, "asset", "proof");
+    defer a.free(artifact);
+    const compact = try documentMetadataKeyAlloc(a, "legacy:", "v2:", artifact);
+    defer a.free(compact);
+    const legacy = try std.mem.concat(a, u8, &.{ "legacy:", artifact });
+    defer a.free(legacy);
+    const Fake = struct {
+        compact: []const u8,
+        legacy: []const u8,
+        value: ?[]const u8 = null,
+        failure: ?anyerror = null,
+        legacy_reads: usize = 0,
+        pub fn get(self: *@This(), selected: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, selected, self.compact)) {
+                if (self.failure) |err| return err;
+                return self.value orelse error.NotFound;
+            }
+            if (!std.mem.eql(u8, selected, self.legacy)) return error.TestUnexpectedResult;
+            self.legacy_reads += 1;
+            return "legacy proof";
+        }
+    };
+    var fake = Fake{ .compact = compact, .legacy = legacy };
+    try std.testing.expectEqualStrings("legacy proof", try readDocumentMetadata(a, &fake, "legacy:", "v2:", artifact));
+    try std.testing.expectEqual(@as(usize, 1), fake.legacy_reads);
+    fake.value = "stale compact proof";
+    try std.testing.expectEqualStrings("stale compact proof", try readDocumentMetadata(a, &fake, "legacy:", "v2:", artifact));
+    try std.testing.expectEqual(@as(usize, 1), fake.legacy_reads);
+    inline for (.{ error.Canceled, error.ReadTransientFailure }) |failure| {
+        fake.failure = failure;
+        try std.testing.expectError(failure, readDocumentMetadata(a, &fake, "legacy:", "v2:", artifact));
+        try std.testing.expectEqual(@as(usize, 1), fake.legacy_reads);
+    }
+}
+
 /// Exclusive cut after one document's complete physical key family. The
 /// terminator ends in zero, so incrementing its final byte cannot overflow or
 /// skip a logical key extending this one (including embedded NUL/0xff bytes).
@@ -490,6 +711,30 @@ pub fn documentRangeLowerAlloc(alloc: Allocator, prefix: []const u8) ![]u8 {
     return try list.toOwnedSlice(alloc);
 }
 
+/// Exclusive physical bound for a half-open document range ending at `end`:
+/// every key of a document at or after `end` sorts at or above it. Null when
+/// the range is unbounded.
+pub fn documentRangeEndAlloc(alloc: Allocator, end: []const u8) !?[]u8 {
+    if (end.len == 0) return null;
+    return try documentRangeLowerAlloc(alloc, end);
+}
+
+test "document range end excludes the end document and its prefix" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(try documentRangeEndAlloc(alloc, "") == null);
+    for ([_][]const u8{ "m", "m\x00" }) |end| {
+        const bound = (try documentRangeEndAlloc(alloc, end)).?;
+        defer alloc.free(bound);
+        for ([_][]const u8{ "", "a", "l\xff", "m", "m\x00", "m\x00\x00", "m0", "mm", "n" }) |doc| {
+            const key = try documentKeyAlloc(alloc, doc);
+            defer alloc.free(key);
+            try std.testing.expectEqual(std.mem.order(u8, doc, end) == .lt, std.mem.order(u8, key, bound) == .lt);
+        }
+    }
+}
+
+/// Exclusive upper bound of every document whose key begins with `prefix`.
+/// A range end is not a prefix: use `documentRangeEndAlloc` for one.
 pub fn documentRangeUpperAlloc(alloc: Allocator, prefix: []const u8) !?[]u8 {
     const lower = try documentRangeLowerAlloc(alloc, prefix);
     errdefer alloc.free(lower);
@@ -1763,6 +2008,10 @@ pub fn graphEdgeArtifactKeyWithSourceAlloc(
 }
 
 pub fn derivedEmbeddingBaseKeyAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
+    return try alloc.dupe(u8, derivedEmbeddingBaseKey(key) orelse return null);
+}
+
+pub fn derivedEmbeddingBaseKey(key: []const u8) ?[]const u8 {
     if (!isDerivedEmbeddingArtifactKey(key)) return null;
 
     const doc_term = findComponentTerminator(key, 1).?;
@@ -1776,11 +2025,20 @@ pub fn derivedEmbeddingBaseKeyAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
         const name_term = findComponentTerminator(key, pos).?;
         pos = name_term + 2;
 
-        pos = skipDerivedEmbeddingBaseRecordSuffix(key, pos) orelse return error.InvalidInternalUserKey;
+        pos = skipDerivedEmbeddingBaseRecordSuffix(key, pos) orelse return null;
     }
 
-    if (key[pos] != derived_embedding_kind) return error.InvalidInternalUserKey;
-    return try alloc.dupe(u8, key[0..pos]);
+    if (key[pos] != derived_embedding_kind) return null;
+    return key[0..pos];
+}
+
+/// Preserve the exact binary embedding name while removing a media child
+/// suffix. The resulting parent revision is the CAS for this member's set.
+pub fn mediaWindowVectorParentAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
+    const base = derivedEmbeddingBaseKey(key) orelse return null;
+    const parent = mediaWindowParent(base);
+    if (parent.len == base.len) return null;
+    return try std.mem.concat(alloc, u8, &.{ parent, key[base.len..] });
 }
 
 pub fn isPrimaryDocumentKey(key: []const u8) bool {
@@ -2353,6 +2611,15 @@ pub fn isDocumentUnitArtifactRecordKey(key: []const u8) bool {
 /// namespace unchanged. Projection ownership, coverage counters, temporary
 /// producer attempts, and store/identity metadata must be rebuilt, not copied.
 /// Match complete encodings so a valid prefix never authorizes arbitrary state.
+pub fn isAssetReprocessReceiptKey(key: []const u8) bool {
+    if (!isInternalUserKey(key)) return false;
+    const doc_term = findComponentTerminator(key, 1) orelse return false;
+    const kind_pos = doc_term + 2;
+    if (kind_pos >= key.len or key[kind_pos] != asset_reprocess_receipt_kind) return false;
+    const name_term = findComponentTerminator(key, kind_pos + 1) orelse return false;
+    return name_term + 2 == key.len;
+}
+
 pub fn isRestoreArtifactKey(key: []const u8) bool {
     if (!isInternalUserKey(key)) return false;
     const doc_term = findComponentTerminator(key, 1) orelse return false;
@@ -2360,7 +2627,7 @@ pub fn isRestoreArtifactKey(key: []const u8) bool {
     if (kind_pos >= key.len) return false;
     const name_pos = kind_pos + 1;
     switch (key[kind_pos]) {
-        asset_state_kind, asset_reprocess_intent_kind, embedding_reprocess_intent_kind, document_unit_navigation_summary_kind => {
+        asset_state_kind, asset_reprocess_intent_kind, asset_reprocess_receipt_kind, embedding_reprocess_intent_kind, document_unit_navigation_summary_kind => {
             const name_term = findComponentTerminator(key, name_pos) orelse return false;
             return name_term + 2 == key.len;
         },
@@ -2587,6 +2854,17 @@ pub fn parseEmbeddingArtifactKeyView(key: []const u8) !?struct { doc_key: []cons
 /// chunk/asset source name. Callers that accept arbitrary binary components
 /// must fall back to the allocating decoder when this returns null.
 pub fn artifactNameView(key: []const u8) !?[]const u8 {
+    const encoded = (try artifactNameEncodedView(key)) orelse return null;
+    return try decodeBodyView(encoded);
+}
+
+/// Decode only the terminal stream name, including escaped binary names.
+pub fn artifactNameAlloc(alloc: Allocator, key: []const u8) !?[]u8 {
+    const encoded = (try artifactNameEncodedView(key)) orelse return null;
+    return try decodeBodyAlloc(alloc, encoded);
+}
+
+fn artifactNameEncodedView(key: []const u8) !?[]const u8 {
     if (!isInternalUserKey(key)) return null;
     const doc_term = findComponentTerminator(key, 1) orelse return null;
     var pos = doc_term + 2;
@@ -2594,14 +2872,14 @@ pub fn artifactNameView(key: []const u8) !?[]const u8 {
     pos += 1;
 
     const type_term = findComponentTerminator(key, pos) orelse return null;
-    const artifact_type = (try decodeBodyView(key[pos..type_term])) orelse return null;
+    const is_graph = componentEquals(key, pos, "graph") or componentEquals(key, pos, "resolution");
     pos = type_term + 2;
     const name_term = findComponentTerminator(key, pos) orelse return null;
-    const base_name = (try decodeBodyView(key[pos..name_term])) orelse return null;
+    const base_name = key[pos..name_term];
     pos = name_term + 2;
     if (pos == key.len) return base_name;
 
-    if (std.mem.eql(u8, artifact_type, "graph") or std.mem.eql(u8, artifact_type, "resolution")) return base_name;
+    if (is_graph) return base_name;
     if (pos < key.len and key[pos] == document_unit_record_kind) {
         pos += 1;
         const unit_term = findComponentTerminator(key, pos) orelse return null;
@@ -2616,7 +2894,7 @@ pub fn artifactNameView(key: []const u8) !?[]const u8 {
     pos += 1;
     const derived_term = findComponentTerminator(key, pos) orelse return null;
     if (derived_term + 2 != key.len) return null;
-    return (try decodeBodyView(key[pos..derived_term])) orelse null;
+    return key[pos..derived_term];
 }
 
 pub fn parseGraphEdgeArtifactKeyAlloc(
@@ -3157,6 +3435,12 @@ test "artifact name view resolves direct and derived streams without allocation"
     const derived = try derivedEmbeddingArtifactKeyAlloc(alloc, chunk, "chunk_vectors");
     defer alloc.free(derived);
     try std.testing.expectEqualStrings("chunk_vectors", (try artifactNameView(derived)).?);
+    const binary = try derivedEmbeddingArtifactKeyAlloc(alloc, chunk, "vectors\x00binary");
+    defer alloc.free(binary);
+    try std.testing.expectEqual(null, try artifactNameView(binary));
+    const decoded = (try artifactNameAlloc(alloc, binary)).?;
+    defer alloc.free(decoded);
+    try std.testing.expectEqualStrings("vectors\x00binary", decoded);
 }
 
 test "graph edge artifact key round trip" {
@@ -3687,4 +3971,45 @@ pub fn isGraphOwnerReplayJobKey(key: []const u8) bool {
     if (!std.mem.startsWith(u8, key, graph_owner_replay_prefix) or key.len != graph_owner_replay_prefix.len + 64) return false;
     for (key[graph_owner_replay_prefix.len..]) |byte| if (!std.ascii.isHex(byte)) return false;
     return true;
+}
+
+test "journal credit ledger round trips and charges/releases saturate" {
+    const empty = JournalCreditLedger{};
+    try std.testing.expectEqual(@as(u64, 0), empty.bytes);
+    try std.testing.expectEqual(@as(u64, 0), empty.records);
+
+    const charged = empty.charged(128, 2);
+    try std.testing.expectEqual(@as(u64, 128), charged.bytes);
+    try std.testing.expectEqual(@as(u64, 2), charged.records);
+
+    const raw = charged.encode();
+    const decoded = JournalCreditLedger.decode(&raw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(charged.bytes, decoded.bytes);
+    try std.testing.expectEqual(charged.records, decoded.records);
+
+    try std.testing.expectEqual(@as(?JournalCreditLedger, null), JournalCreditLedger.decode(raw[0..8]));
+
+    var protected = charged.encodeProtected(17);
+    const payload_end = protected.len - @sizeOf(u32);
+    try std.testing.expectEqual(std.hash.Crc32.hash(protected[0..payload_end]), std.mem.readInt(u32, protected[payload_end..][0..4], .little));
+    try std.testing.expectEqual(@as(?u64, 17), JournalCreditLedger.protectedBinding(&protected));
+    protected[0] ^= 1;
+    try std.testing.expectEqual(@as(?JournalCreditLedger, null), JournalCreditLedger.decodeProtected(&protected));
+
+    // Releasing more than charged saturates at zero rather than underflowing:
+    // a retirement chunk racing a concurrently-corrected ledger must never
+    // wrap around to a huge outstanding balance.
+    const over_released = decoded.released(1_000, 1_000);
+    try std.testing.expectEqual(@as(u64, 0), over_released.bytes);
+    try std.testing.expectEqual(@as(u64, 0), over_released.records);
+
+    const partially_released = decoded.released(28, 1);
+    try std.testing.expectEqual(@as(u64, 100), partially_released.bytes);
+    try std.testing.expectEqual(@as(u64, 1), partially_released.records);
+}
+
+test "replay journal format version round trips" {
+    const raw = encodeReplayJournalFormatVersion(replay_journal_format_v2);
+    try std.testing.expectEqual(@as(?u32, replay_journal_format_v2), decodeReplayJournalFormatVersion(&raw));
+    try std.testing.expectEqual(@as(?u32, null), decodeReplayJournalFormatVersion(raw[0..2]));
 }

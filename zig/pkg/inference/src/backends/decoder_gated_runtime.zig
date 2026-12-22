@@ -19,7 +19,8 @@ const platform = @import("antfly_platform");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const contracts = @import("../graph/backend_contracts.zig");
-const model_runtime = @import("../graph/model_runtime.zig");
+const model_runtime = @import("../execution/model_runtime.zig");
+const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const decoder_rms_runtime = @import("decoder_rms_runtime.zig");
 const decoder_tail_runtime = @import("decoder_tail_runtime.zig");
@@ -295,13 +296,13 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
 }
 
 fn gemma4MtpVerifyTailFrameEnabled() bool {
-    return getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME");
+    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_TAIL_FRAME");
 }
 
 fn gemma4MtpVerifyInputFrameEnabled() bool {
-    return getenvBool("TERMITE_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME") and
-        !getenvBool("TERMITE_METAL_DISABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME");
+    return getenvBool("ANTFLY_METAL_ENABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME") and
+        !getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_MTP_VERIFY_INPUT_FRAME");
 }
 
 fn supportsMtpVerifyInputFrame(config: gpt_mod.Config, rows: usize, seq_len: usize) bool {
@@ -331,35 +332,35 @@ const MtpVerifyInputFrame = struct {
 };
 
 fn gatedFamilyCompareRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GATED_FAMILY") or gemmaPrefillCompareRequested();
+    return getenvBool("ANTFLY_METAL_COMPARE_GATED_FAMILY") or gemmaPrefillCompareRequested();
 }
 
 fn gemmaPrefillCompareRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GEMMA_PREFILL_BLOCK");
+    return getenvBool("ANTFLY_METAL_COMPARE_GEMMA_PREFILL_BLOCK");
 }
 
 fn gatedFamilyCompareAllowFrameRequested() bool {
-    return getenvBool("TERMITE_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME");
+    return getenvBool("ANTFLY_METAL_COMPARE_GATED_FAMILY_ALLOW_FRAME");
 }
 
 fn disableReservedHiddenCarrierRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
+    return getenvBool("ANTFLY_METAL_DISABLE_RESERVED_HIDDEN_CARRIER");
 }
 
 fn disableDirectPrefillSeedRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DIRECT_PREFILL_SEED");
+    return getenvBool("ANTFLY_METAL_DISABLE_DIRECT_PREFILL_SEED");
 }
 
 fn tracePrefillSeedRequested() bool {
-    return c_std.getenv("TERMITE_METAL_DUMP_DECODE_KV_LAYER") != null;
+    return c_std.getenv("ANTFLY_METAL_DUMP_DECODE_KV_LAYER") != null;
 }
 
 fn disableDirectGatedFamilyRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_DIRECT");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_DIRECT");
 }
 
 fn disableGemma4DirectDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GEMMA4_DIRECT_DECODE");
+    return getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_DIRECT_DECODE");
 }
 
 fn disableGemmaFusedQkvRequested() bool {
@@ -380,14 +381,14 @@ fn preferSplitGemmaDecodeQkv(gpt_config: gpt_mod.Config, phase: BlockTimingPhase
 }
 
 fn disableGemma4E4bFastResidencyRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY");
+    return getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_E4B_FAST_RESIDENCY");
 }
 
 /// Q8_0 staging of the PLE per-layer model projection (default on): halves
 /// the 55 MB/token dense-BF16 read and moves the dispatch onto the planned
 /// quant-MMV route instead of a dense encoder break every frame.
 fn pleModelProjQ8StagingEnabled() bool {
-    return !getenvBool("TERMITE_METAL_DISABLE_PLE_MODEL_PROJ_Q8");
+    return !getenvBool("ANTFLY_METAL_DISABLE_PLE_MODEL_PROJ_Q8");
 }
 
 fn shouldDisableMappedGemmaSharedKvQ(gpt_config: gpt_mod.Config, layer: usize) bool {
@@ -397,50 +398,50 @@ fn shouldDisableMappedGemmaSharedKvQ(gpt_config: gpt_mod.Config, layer: usize) b
 }
 
 fn disableDirectPleRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_DIRECT_PLE");
+    return getenvBool("ANTFLY_METAL_DISABLE_DIRECT_PLE");
 }
 
 fn materializeDirectPleSliceRequested() bool {
-    return getenvBool("TERMITE_METAL_MATERIALIZE_DIRECT_PLE_SLICE");
+    return getenvBool("ANTFLY_METAL_MATERIALIZE_DIRECT_PLE_SLICE");
 }
 
 fn syncGatedFamilyFinalHiddenRequested() bool {
-    return getenvBool("TERMITE_METAL_SYNC_GATED_FAMILY_FINAL_HIDDEN");
+    return getenvBool("ANTFLY_METAL_SYNC_GATED_FAMILY_FINAL_HIDDEN");
 }
 
 fn materializeGatedFamilyHiddenRequested() bool {
-    return getenvBool("TERMITE_METAL_MATERIALIZE_GATED_FAMILY_HIDDEN");
+    return getenvBool("ANTFLY_METAL_MATERIALIZE_GATED_FAMILY_HIDDEN");
 }
 
 fn syncGatedFamilyStagesRequested() bool {
-    return getenvBool("TERMITE_METAL_SYNC_GATED_FAMILY_STAGES");
+    return getenvBool("ANTFLY_METAL_SYNC_GATED_FAMILY_STAGES");
 }
 
 fn disableGatedFamilyPrefillFrameBarriersRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_PREFILL_FRAME_BARRIERS");
+    return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_PREFILL_FRAME_BARRIERS");
 }
 
 fn disableActivePagedGatedBlockForDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK") or
-        getenvBool("TERMITE_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK_DECODE");
+    return getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK") or
+        getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK_DECODE");
 }
 
 fn referenceGatedFamilyDecodeFfnRequested() bool {
-    return getenvBool("TERMITE_METAL_REFERENCE_GATED_FAMILY_DECODE_FFN");
+    return getenvBool("ANTFLY_METAL_REFERENCE_GATED_FAMILY_DECODE_FFN");
 }
 
 fn referenceGatedFamilyDecodeRequested() bool {
-    return getenvBool("TERMITE_METAL_REFERENCE_GATED_FAMILY_DECODE");
+    return getenvBool("ANTFLY_METAL_REFERENCE_GATED_FAMILY_DECODE");
 }
 
 fn prefillTraceRequested() bool {
-    return getenvBool("TERMITE_METAL_PREFILL_TRACE");
+    return getenvBool("ANTFLY_METAL_PREFILL_TRACE");
 }
 
 fn disableGatedFamilyRuntimePrefillBlockRequested(gpt_config: gpt_mod.Config, configured_layer_count: usize) bool {
-    if (getenvBool("TERMITE_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return true;
+    if (getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return true;
     if (gemmaPrefillCompareRequested()) return false;
-    if (getenvBool("TERMITE_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return false;
+    if (getenvBool("ANTFLY_METAL_ENABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK")) return false;
     return !gemma4_runtime.supportsWholeFramePrefill(gpt_config, configured_layer_count);
 }
 
@@ -449,7 +450,7 @@ fn decoderActivationKind(gpt_config: gpt_mod.Config) contracts.DecoderRuntimeAct
 }
 
 fn traceGatedFamilyDeviceRequested() bool {
-    return getenvBool("TERMITE_METAL_TRACE_GATED_DEVICE");
+    return getenvBool("ANTFLY_METAL_TRACE_GATED_DEVICE");
 }
 
 fn traceGatedFamilyDevice(
@@ -467,18 +468,18 @@ fn traceGatedFamilyDevice(
 }
 
 fn gatedFamilyCompareLayer() ?usize {
-    const value = c_std.getenv("TERMITE_METAL_COMPARE_LAYER") orelse
-        c_std.getenv("TERMITE_METAL_COMPARE_GATED_LAYER") orelse return null;
+    const value = c_std.getenv("ANTFLY_METAL_COMPARE_LAYER") orelse
+        c_std.getenv("ANTFLY_METAL_COMPARE_GATED_LAYER") orelse return null;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch null;
 }
 
 fn gatedFamilyCompareTolerance() f32 {
-    const value = c_std.getenv("TERMITE_METAL_COMPARE_TOLERANCE") orelse return 0.0001;
+    const value = c_std.getenv("ANTFLY_METAL_COMPARE_TOLERANCE") orelse return 0.0001;
     return std.fmt.parseFloat(f32, std.mem.span(value)) catch 0.0001;
 }
 
 fn compareStageRequested(label: []const u8) bool {
-    const raw = c_std.getenv("TERMITE_METAL_COMPARE_STAGE") orelse return true;
+    const raw = c_std.getenv("ANTFLY_METAL_COMPARE_STAGE") orelse return true;
     const stage = std.mem.span(raw);
     if (stage.len == 0) return true;
     if (std.mem.indexOf(u8, label, stage) != null) return true;
@@ -495,7 +496,7 @@ fn compareStageRequested(label: []const u8) bool {
 }
 
 fn gatedFamilyDumpLayer() ?usize {
-    const value = c_std.getenv("TERMITE_METAL_DUMP_GATED_LAYER") orelse return null;
+    const value = c_std.getenv("ANTFLY_METAL_DUMP_GATED_LAYER") orelse return null;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch null;
 }
 
@@ -1040,6 +1041,8 @@ pub fn fillDenseQwen3LayerSpecs(
     return out[0..layer_count];
 }
 
+pub const PrefillRowsOutput = enum { all, last_tile, kv_only, shared_last, shared_donor_only };
+
 const DirectHiddenResult = struct {
     hidden: ops.CT,
     total_rows: usize,
@@ -1059,6 +1062,8 @@ const ReservedHiddenCarrier = struct {
     ) !?ReservedHiddenCarrier {
         if (comptime !build_options.enable_metal) return null;
         const pair = (try metal_compute_mod.MetalCompute.reserveHiddenStatePair(cb, rows, hidden_size)) orelse return null;
+        errdefer cb.free(pair.front);
+        errdefer cb.free(pair.back);
         if (!(try metal_compute_mod.MetalCompute.copyTensorInto(cb, hidden_input, pair.front))) {
             cb.free(pair.front);
             cb.free(pair.back);
@@ -1083,10 +1088,10 @@ const ReservedHiddenCarrier = struct {
     }
 
     fn replaceActive(self: *ReservedHiddenCarrier, cb: *const ops.ComputeBackend, next_hidden: ops.CT) !void {
+        defer if (!self.ownsSlot(next_hidden)) cb.free(next_hidden);
         if (!(try metal_compute_mod.MetalCompute.copyTensorInto(cb, next_hidden, self.inactive()))) {
             return error.UnsupportedTensorType;
         }
-        if (!self.ownsSlot(next_hidden)) cb.free(next_hidden);
         self.active_front = !self.active_front;
     }
 
@@ -1258,40 +1263,64 @@ fn applyPleDirect(
     })) orelse cb.add(hidden, normed);
 }
 
+const PleTokenSource = union(enum) { host: []const i64, device: ops.CT };
+
 fn computePleVectorsDirect(
     cb: *const ops.ComputeBackend,
     gpt_config: gpt_mod.Config,
     configured_layer_count: usize,
-    input_ids: []const i64,
+    tokens: PleTokenSource,
     hidden: ops.CT,
     total: usize,
 ) !?ops.CT {
     if (gpt_config.family != .gemma or !gpt_config.hasPle()) return null;
     if (total == 0) return null;
 
+    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ple);
+    var finished = false;
+    defer if (!finished) metal_compute_mod.MetalCompute.abortPlannedGraphScope(cb, planned_scope);
+    const output = (try encodePleVectors(cb, gpt_config, configured_layer_count, tokens, hidden, total)) orelse return null;
+    errdefer cb.free(output);
+    finished = true;
+    try metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope);
+    return output;
+}
+
+fn encodePleVectors(
+    cb: *const ops.ComputeBackend,
+    gpt_config: gpt_mod.Config,
+    configured_layer_count: usize,
+    tokens: PleTokenSource,
+    hidden: ops.CT,
+    total: usize,
+) !?ops.CT {
     const ple_dim: usize = gpt_config.ple_hidden_size;
     const num_layers: usize = gpt_config.num_hidden_layers;
     const ple_total_dim = ple_dim * num_layers;
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ple);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-
-    var started_at = monotonicNowNs();
-    const token_w = gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.embed_tokens_per_layer.weight"),
-        else => return err,
+    var stage: []const u8 = "embedding_weight";
+    errdefer if (prefillTraceRequested()) {
+        std.debug.print("prefill-trace: per-layer input failed stage={s} rows={d}\n", .{ stage, total });
     };
+    var started_at = monotonicNowNs();
+    const token_w = try gpt_arch.getPerLayerEmbeddingWeight(cb, gpt_config);
     var finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_ple_lookup_nanos += finished_at - started_at;
     defer cb.free(token_w);
 
     started_at = monotonicNowNs();
-    const token_embd_raw = try cb.embeddingLookup(token_w, input_ids, total, ple_total_dim);
+    stage = "embedding_lookup";
+    const token_embd_raw = switch (tokens) {
+        .host => |ids| try cb.embeddingLookup(token_w, ids, total, ple_total_dim),
+        .device => |tensor| (try cb.embeddingLookupTensor(token_w, tensor, total, ple_total_dim)) orelse return null,
+    };
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_ple_embedding_nanos += finished_at - started_at;
     defer cb.free(token_embd_raw);
 
     started_at = monotonicNowNs();
+    stage = "model_projection";
+    const projection_epsilon = try gpt_arch.gemmaPleProjectionEpsilon(cb, hidden, total, gpt_config);
     const model_proj_raw = (try cb.decoderRuntimeApplyLinear(&.{
         .slot = pleModelProjSlot(configured_layer_count),
         .input = hidden,
@@ -1303,6 +1332,7 @@ fn computePleVectorsDirect(
     defer cb.free(model_proj_raw);
 
     started_at = monotonicNowNs();
+    stage = "projection_normalization";
     const reshaped = (try cb.reshape2d(model_proj_raw, total * num_layers, ple_dim)) orelse return null;
     defer cb.free(reshaped);
 
@@ -1310,7 +1340,7 @@ fn computePleVectorsDirect(
         .slot = pleProjNormSlot(configured_layer_count),
         .input = reshaped,
         .hidden_size = ple_dim,
-        .eps = gpt_config.norm_eps,
+        .eps = projection_epsilon,
     })) orelse return null;
     defer cb.free(normed_flat);
 
@@ -1320,6 +1350,7 @@ fn computePleVectorsDirect(
     defer cb.free(normed_proj);
 
     started_at = monotonicNowNs();
+    stage = "combine";
     const embed_scale_val = @sqrt(@as(f32, @floatFromInt(ple_dim)));
     const combine_scale_val: f32 = 1.0 / @sqrt(2.0);
     if (try cb.decoderRuntimeApplyScaledAddScale(&.{
@@ -1333,6 +1364,8 @@ fn computePleVectorsDirect(
         if (finished_at > started_at) timing_stats.prefill_ple_combine_nanos += finished_at - started_at;
         return combined_scaled;
     }
+
+    if (tokens == .device) return null;
 
     const scale_shape = [_]i32{1};
     const embed_scale_ct = try cb.fromFloat32Shape(&[_]f32{embed_scale_val}, &scale_shape);
@@ -1353,91 +1386,12 @@ fn computePleVectorsDirect(
     return combined_scaled;
 }
 
-fn computePleVectorsDirectFromTokenTensor(
-    cb: *const ops.ComputeBackend,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    input_token: ops.CT,
-    hidden: ops.CT,
-    total: usize,
-) !?ops.CT {
-    if (gpt_config.family != .gemma or !gpt_config.hasPle()) return null;
-    if (total == 0) return null;
-
-    const ple_dim: usize = gpt_config.ple_hidden_size;
-    const num_layers: usize = gpt_config.num_hidden_layers;
-    const ple_total_dim = ple_dim * num_layers;
-
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ple);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-
-    var started_at = monotonicNowNs();
-    const token_w = gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.embed_tokens_per_layer.weight"),
-        else => return err,
-    };
-    var finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.prefill_ple_lookup_nanos += finished_at - started_at;
-    defer cb.free(token_w);
-
-    started_at = monotonicNowNs();
-    const token_embd_raw = (try cb.embeddingLookupTensor(token_w, input_token, total, ple_total_dim)) orelse return null;
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.prefill_ple_embedding_nanos += finished_at - started_at;
-    defer cb.free(token_embd_raw);
-
-    started_at = monotonicNowNs();
-    const model_proj_raw = (try cb.decoderRuntimeApplyLinear(&.{
-        .slot = pleModelProjSlot(configured_layer_count),
-        .input = hidden,
-        .in_dim = gpt_config.hidden_size,
-        .out_dim = ple_total_dim,
-    })) orelse return null;
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.prefill_ple_model_proj_nanos += finished_at - started_at;
-    defer cb.free(model_proj_raw);
-
-    started_at = monotonicNowNs();
-    const reshaped = (try cb.reshape2d(model_proj_raw, total * num_layers, ple_dim)) orelse return null;
-    defer cb.free(reshaped);
-
-    const normed_flat = (try cb.decoderRuntimeApplyRmsNorm(&.{
-        .slot = pleProjNormSlot(configured_layer_count),
-        .input = reshaped,
-        .hidden_size = ple_dim,
-        .eps = gpt_config.norm_eps,
-    })) orelse return null;
-    defer cb.free(normed_flat);
-
-    const normed_proj = (try cb.reshape2d(normed_flat, total, ple_total_dim)) orelse return null;
-    finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.prefill_ple_norm_nanos += finished_at - started_at;
-    defer cb.free(normed_proj);
-
-    started_at = monotonicNowNs();
-    const embed_scale_val = @sqrt(@as(f32, @floatFromInt(ple_dim)));
-    const combine_scale_val: f32 = 1.0 / @sqrt(2.0);
-    if (try cb.decoderRuntimeApplyScaledAddScale(&.{
-        .lhs = token_embd_raw,
-        .rhs = normed_proj,
-        .dim = total * ple_total_dim,
-        .lhs_scale = embed_scale_val,
-        .output_scale = combine_scale_val,
-    })) |combined_scaled| {
-        finished_at = monotonicNowNs();
-        if (finished_at > started_at) timing_stats.prefill_ple_combine_nanos += finished_at - started_at;
-        return combined_scaled;
-    }
-
-    return null;
-}
-
 pub fn preparedLayers(configured_layers: usize) usize {
     return gemma4_runtime.preparedLayers(configured_layers);
 }
 
 fn prepareTraceRequested() bool {
-    return c_std.getenv("TERMITE_METAL_PREPARE_TRACE") != null;
+    return c_std.getenv("ANTFLY_METAL_PREPARE_TRACE") != null;
 }
 
 fn tracePrepareLayerFailure(layer: usize, kind: []const u8, slot: usize, in_dim: usize, out_dim: usize) void {
@@ -1449,7 +1403,7 @@ fn tracePrepareLayerFailure(layer: usize, kind: []const u8, slot: usize, in_dim:
 }
 
 pub fn overrideLevel() usize {
-    const value = c_std.getenv("TERMITE_METAL_WHOLE_TOKEN_GATED_OVERRIDE_LEVEL") orelse return 4;
+    const value = c_std.getenv("ANTFLY_METAL_WHOLE_TOKEN_GATED_OVERRIDE_LEVEL") orelse return 4;
     return std.fmt.parseUnsigned(usize, std.mem.span(value), 10) catch 4;
 }
 
@@ -1464,9 +1418,9 @@ pub fn supportsConfig(gpt_config: gpt_mod.Config) bool {
         // slots unavailable unless the paired per-layer frame is explicitly
         // enabled: using the slots through the generic synchronous path has
         // not passed the model-token gate independently.
-        .qwen3_vl => platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-            platform.env.getenvBoolDefault("TERMITE_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-            !platform.env.getenvBoolDefault("TERMITE_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
+        .qwen3_vl => platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
+            platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
+            !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
             !gpt_config.usesMoe() and !gpt_config.hasPle(),
         .gemma => gemma4_runtime.supportsPreparedDenseRuntimeConfig(gpt_config),
         else => false,
@@ -1637,7 +1591,7 @@ fn tryBackendOwnedTokenResultPhaseHidden(
     mode: contracts.DecoderRuntimeDecodeMode,
     sampling: ?contracts.DecoderRuntimeSamplingRequest,
 ) !?BackendOwnedGreedyTokenResult {
-    const trace = getenvBool("TERMITE_METAL_TRACE_DECODER_RUNTIME_DECODE");
+    const trace = getenvBool("ANTFLY_METAL_TRACE_DECODER_RUNTIME_DECODE");
     if (gatedFamilyCompareRequested()) {
         if (trace) std.debug.print("decoder-runtime-admission: miss reason=compare\n", .{});
         return null;
@@ -1714,10 +1668,7 @@ fn tryBackendOwnedTokenResultPhaseHidden(
     const token_embedding_weight = try gpt_arch.getEmbeddingWeight(cb, gpt_config);
     defer cb.free(token_embedding_weight);
     const ple_token_embedding_weight: ?ops.CT = if (gpt_config.hasPle())
-        gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-            error.MissingWeight => try gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.embed_tokens_per_layer.weight"),
-            else => return err,
-        }
+        try gpt_arch.getPerLayerEmbeddingWeight(cb, gpt_config)
     else
         null;
     defer if (ple_token_embedding_weight) |weight| cb.free(weight);
@@ -1813,10 +1764,7 @@ pub fn forwardGreedyTokensBatch(
     }
     const embedding = try gpt_arch.getEmbeddingWeight(cb, cfg);
     defer cb.free(embedding);
-    const ple_embedding = gpt_arch.getModelEmbeddingWeight(cb, cfg, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try gpt_arch.getModelEmbeddingWeight(cb, cfg, "model.embed_tokens_per_layer.weight"),
-        else => return err,
-    };
+    const ple_embedding = try gpt_arch.getPerLayerEmbeddingWeight(cb, cfg);
     defer cb.free(ple_embedding);
     const request = contracts.DecoderRuntimeDecodeRequest{
         .contract = .gemma4_gated_ple_shared_kv,
@@ -1869,7 +1817,7 @@ pub fn forwardGreedyTokensBatch(
             // canonical singleton checks termination before a page is retired.
             selected = (try forwardGreedyTokenPreparedOnly(cb, allocator, cfg, configured_layers, item.token_id, item.seq_len, item.decode_context)) orelse return error.UnsupportedBackend;
             if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
-            if (getenvBool("TERMITE_METAL_TRACE_GEMMA4_OCR_STOP")) std.debug.print("metal-ocr-stop-check: seq={d} batched={d} canonical={d} replaced={}\n", .{ item.seq_len, token, selected, selected != token });
+            if (getenvBool("ANTFLY_METAL_TRACE_GEMMA4_OCR_STOP")) std.debug.print("metal-ocr-stop-check: seq={d} batched={d} canonical={d} replaced={}\n", .{ item.seq_len, token, selected, selected != token });
         }
         if (selected < 0 or selected >= cfg.vocab_size) return error.InvalidModelOutput;
         choice.* = @intCast(selected);
@@ -2019,7 +1967,7 @@ fn residentSampledFramePolicySupported(
     configured_layer_count: usize,
 ) bool {
     if (!residentSampledFramePolicyAllows(.{
-        .active_frame_enabled = !getenvBool("TERMITE_METAL_DISABLE_ACTIVE_DECODE_FRAME"),
+        .active_frame_enabled = !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_DECODE_FRAME"),
         .direct_family_enabled = !disableDirectGatedFamilyRequested(),
         .direct_model_decode_enabled = !gpt_config.hasPle() or !disableGemma4DirectDecodeRequested(),
         .active_paged_block_enabled = !disableActivePagedGatedBlockForDecodeRequested(),
@@ -2185,7 +2133,7 @@ fn shouldUseDecoderRuntimeFrame(
     // Debug/compare paths may materialize tensors on the host between layer
     // submissions. Keep those on the conservative per-call path.
     if (gatedFamilyCompareRequested() and !gatedFamilyCompareAllowFrameRequested()) return false;
-    if (c_std.getenv("TERMITE_DEBUG_GPT_STATS") != null) return false;
+    if (c_std.getenv("ANTFLY_DEBUG_GPT_STATS") != null) return false;
     if (disableGatedFamilyRuntimePrefillBlockRequested(gpt_config, configured_layer_count)) return false;
     return true;
 }
@@ -2249,15 +2197,18 @@ pub fn prewarmPleTokenEmbedding(
     if (gpt_config.family != .gemma or !gpt_config.hasPle()) return false;
     if (gpt_config.ple_hidden_size == 0 or gpt_config.num_hidden_layers == 0) return false;
     const ple_total_dim = try std.math.mul(usize, gpt_config.ple_hidden_size, gpt_config.num_hidden_layers);
-    const token_w = gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.per_layer_input.per_layer_token_embd.weight") catch |err| switch (err) {
-        error.MissingWeight => try gpt_arch.getModelEmbeddingWeight(cb, gpt_config, "model.embed_tokens_per_layer.weight"),
-        else => return err,
-    };
+    const token_w = try gpt_arch.getPerLayerEmbeddingWeight(cb, gpt_config);
     defer cb.free(token_w);
     const ids = [_]i64{0};
     const embedding = try cb.embeddingLookup(token_w, ids[0..], ids.len, ple_total_dim);
     defer cb.free(embedding);
     return true;
+}
+
+fn completeDecoderRuntimeFrame(cb: *const ops.ComputeBackend, active: *bool) !void {
+    if (!active.*) return;
+    try cb.decoderRuntimeSubmitAndWaitFrame();
+    active.* = false;
 }
 
 fn finishDecoderRuntimeFrame(cb: *const ops.ComputeBackend, active: *bool) void {
@@ -2319,6 +2270,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
     decode_context: *const gpt_arch.DecodeContext,
     phase: BlockTimingPhase,
     ple_vectors: ?ops.CT,
+    row_output: PrefillRowsOutput,
 ) !?DirectHiddenResult {
     if (!supportsDirectGemmaRuntime(gpt_config, configured_layer_count, decode_context)) {
         if (prefillTraceRequested()) std.debug.print(
@@ -2333,6 +2285,26 @@ fn forwardFinalHiddenTensorGemmaDirect(
         return null;
     }
 
+    const full_stack = row_output == .all or row_output == .last_tile or row_output == .shared_last;
+    // Keep at least 64 query rows on the ordinary matrix path. Keeping the
+    // original 32-row tile boundary also preserves the last partial tile.
+    const skip_rows = switch (row_output) {
+        .shared_last => decode_context.query_sequence_len - 1,
+        .last_tile => (decode_context.query_sequence_len -| 64) / 32 * 32,
+        else => 0,
+    };
+    const layer_limit: usize = switch (row_output) {
+        .all, .last_tile => gpt_config.num_hidden_layers,
+        .shared_last => if (cb.kind() == .metal and phase == .prefill and gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) gpt_config.num_hidden_layers else return null,
+        .kv_only => limit: {
+            if (cb.kind() != .metal or phase != .prefill or decode_context.query_sequence_len <= 1) return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
+        },
+        .shared_donor_only => limit: {
+            if (cb.kind() != .metal or phase != .prefill or !gpt_arch.metalSharedKvTextPrefillContextEligible(decode_context.*)) return null;
+            break :limit decoder_routes.metalKvOnlyDonorLayers(gpt_config) orelse return null;
+        },
+    };
     const should_use_decoder_frame = shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context);
     const frame_begin_started_at = monotonicNowNs();
     var decoder_frame_active = if (should_use_decoder_frame)
@@ -2380,6 +2352,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             &frame_layers_buf,
             true,
         );
+        planned_frame_layers = planned_frame_layers[0..layer_limit];
         const layer_spec_finished_at = monotonicNowNs();
         if (layer_spec_finished_at > layer_spec_started_at) {
             timing_stats.prefill_frame_layer_spec_nanos += layer_spec_finished_at - layer_spec_started_at;
@@ -2389,6 +2362,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             .contract = .gemma4_gated_ple_shared_kv,
             .layer_count = planned_frame_layers.len,
             .rows = decode_context.query_sequence_len,
+            .seq_len = seq_len,
             .hidden_size = gpt_config.hidden_size,
             .vocab_size = gpt_config.vocab_size,
             .num_attention_heads = gpt_config.num_attention_heads,
@@ -2397,6 +2371,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             .final_norm_slot = finalNormSlot(configured_layer_count),
             .final_lm_head_slot = finalLmHeadSlot(configured_layer_count),
             .layers = planned_frame_layers,
+            .include_tail = full_stack,
         });
         const frame_plan_finished_at = monotonicNowNs();
         if (frame_plan_finished_at > frame_plan_started_at) {
@@ -2419,6 +2394,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         gatedFamilyDumpLayer() == null)
     {
         var frame_hidden: ?ops.CT = null;
+        const frame_skip_rows = if (row_output == .shared_donor_only) decode_context.query_sequence_len - 1 else skip_rows;
         const frame_attention = gpt_arch.attentionContextFromDecode(decode_context);
         const frame_execute_started_at = monotonicNowNs();
         if (try cb.decoderRuntimeExecuteGraphCommandPlanFrame(&.{
@@ -2439,19 +2415,29 @@ fn forwardFinalHiddenTensorGemmaDirect(
             .hidden = hidden_input,
             .ple_vectors = ple_vectors,
             .layers = planned_frame_layers,
+            .include_tail = full_stack,
+            .shared_suffix = if (frame_skip_rows != 0) .{ .first_layer = gpt_config.num_hidden_layers - gpt_config.num_kv_shared_layers, .skip_rows = frame_skip_rows } else null,
             .output_hidden = &frame_hidden,
+            .execution_control = cb.execution_control,
         })) {
             const frame_execute_finished_at = monotonicNowNs();
             if (frame_execute_finished_at > frame_execute_started_at) {
                 timing_stats.prefill_frame_execute_nanos += frame_execute_finished_at - frame_execute_started_at;
             }
+            const completed_hidden = frame_hidden orelse return error.UnexpectedNull;
+            if (row_output == .shared_last or row_output == .shared_donor_only) {
+                std.log.info("metal_shared_kv_prefill query_rows={d} donor_layers={d} shared_layers={d} output={s}", .{
+                    decode_context.query_sequence_len,                                            gpt_config.num_hidden_layers - gpt_config.num_kv_shared_layers, gpt_config.num_kv_shared_layers,
+                    if (row_output == .shared_donor_only) @as([]const u8, "kv_only") else "last",
+                });
+            }
             return_decoder_frame = decoder_frame_active;
             return .{
-                .hidden = frame_hidden orelse return error.UnexpectedNull,
-                .total_rows = decode_context.query_sequence_len,
+                .hidden = completed_hidden,
+                .total_rows = decode_context.query_sequence_len - frame_skip_rows,
                 .decoder_frame_active = return_decoder_frame,
             };
-        } else if (prefillTraceRequested()) {
+        } else if (!full_stack) return error.PreparedKvPrefixExecutionFailed else if (prefillTraceRequested()) {
             std.debug.print(
                 "prefill-trace: gemma-direct frame_execute=false layers={d} rows={d}\n",
                 .{ planned_frame_layers.len, decode_context.query_sequence_len },
@@ -2473,6 +2459,8 @@ fn forwardFinalHiddenTensorGemmaDirect(
         );
     }
 
+    if (!full_stack) return null; // no frame means no KV writes occurred
+
     const use_copy_based_reserved_hidden = !decoder_frame_active or phase != .prefill or decode_context.query_sequence_len <= 1;
     var reserved_hidden: ?ReservedHiddenCarrier = if (disableReservedHiddenCarrierRequested() or !use_copy_based_reserved_hidden)
         null
@@ -2483,7 +2471,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             decode_context.query_sequence_len,
             gpt_config.hidden_size,
         );
-    errdefer if (reserved_hidden) |*carrier| carrier.deinit(cb, false);
+    defer if (reserved_hidden) |*carrier| carrier.deinit(cb, false);
 
     var hidden = if (reserved_hidden) |*carrier| carrier.active() else hidden_input;
     var owns_hidden = false;
@@ -2495,6 +2483,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
     }
 
     const layer_count: usize = gpt_config.num_hidden_layers;
+    const use_sliding_attention = !platform.env.getenvBoolDefault("ANTFLY_DISABLE_SLIDING_ATTENTION", false);
     for (0..layer_count) |layer| {
         if (phase == .prefill) timing_stats.prefill_layers += 1;
         var layer_input_snapshot: ?ops.CT = null;
@@ -2519,6 +2508,10 @@ fn forwardFinalHiddenTensorGemmaDirect(
         const attention_started_at = monotonicNowNs();
         const shares_kv = gpt_config.layerSharesKv(layer);
         const kv_layer_index = if (shares_kv) gpt_config.kvDonorLayerIndex(layer).? else layer;
+        var layer_attention = gpt_arch.attentionContextFromDecode(decode_context);
+        layer_attention.layer_index = kv_layer_index;
+        layer_attention.skip_kv_write = shares_kv;
+        layer_attention.sliding_window = if (gpt_config.layerUsesSlidingAttention(layer) and use_sliding_attention) gpt_config.sliding_window else 0;
         const head_dim = gpt_config.effectiveHeadDimForLayer(layer);
         const num_kv_heads = gpt_config.effectiveKVHeadsForLayer(layer);
         const attention_input_size = gpt_config.num_attention_heads * head_dim;
@@ -2572,9 +2565,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
                 block_output_scale = getLayerOutputScaleWeight(cb, gpt_config, layer);
             }
 
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const rope_dim: usize = gpt_config.layerRopeActiveDim(layer);
             const rope_theta = gpt_config.layerRopeEffectiveTheta(layer);
 
@@ -3091,9 +3082,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
             );
         }
         if (decode_context.attention_mode == .paged_prefill and !shares_kv and !disableDirectPrefillSeedRequested()) {
-            var attention_seed = gpt_arch.attentionContextFromDecode(decode_context);
-            attention_seed.layer_index = kv_layer_index;
-            attention_seed.skip_kv_write = shares_kv;
+            const attention_seed = layer_attention;
             const seed_k = try prepareKeyForPagedPrefillSeed(
                 cb,
                 gpt_config,
@@ -3182,8 +3171,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_prefill and !disableGatedFamilyRuntimePrefillBlockRequested(gpt_config, configured_layer_count) and (shares_kv or prefill_span_seeded)) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
+            var attention = layer_attention;
             attention.skip_kv_write = true;
 
             const q_block = blk: {
@@ -3377,9 +3365,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_decode and decode_context.query_sequence_len == 1 and !disableActivePagedGatedBlockForDecodeRequested() and (gpt_config.position_encoding != .rope or qk_already_roped)) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const block_started_at = monotonicNowNs();
             if (try cb.runGatedDecoderBlock(&.{
                 .q = q_for_attn,
@@ -3515,9 +3501,7 @@ fn forwardFinalHiddenTensorGemmaDirect(
         }
 
         if (decode_context.attention_mode == .paged_decode and decode_context.query_sequence_len == 1 and !disableActivePagedGatedBlockForDecodeRequested()) {
-            var attention = gpt_arch.attentionContextFromDecode(decode_context);
-            attention.layer_index = kv_layer_index;
-            attention.skip_kv_write = shares_kv;
+            const attention = layer_attention;
             const q_block = blk: {
                 if (gpt_config.global_head_dim != 0 and gpt_config.position_encoding == .rope) {
                     const scale: f32 = @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -5029,7 +5013,16 @@ fn forwardFinalHiddenTensorDirect(
     decode_context: *const gpt_arch.DecodeContext,
     phase: BlockTimingPhase,
     ple_vectors: ?ops.CT,
+    row_output: PrefillRowsOutput,
 ) !?DirectHiddenResult {
+    if (comptime build_options.enable_cuda) {
+        @import("../ops/cuda/cuda_compute.zig").CudaCompute.tracePrefillProgram(cb, "prepared", decode_context, configured_layer_count, seq_len);
+        if (cb.kind() == .cuda and phase == .prefill and configured_layer_count == gpt_config.num_hidden_layers and seq_len == decode_context.query_sequence_len and !gatedFamilyCompareRequested()) {
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.tryCapturedPrefillBeforeFinalNorm(cb, allocator, gpt_config, hidden_input, ple_vectors, decode_context)) |captured| {
+                return .{ .hidden = captured, .total_rows = 1 };
+            }
+        }
+    }
     if (try forwardFinalHiddenTensorGemmaDirect(
         cb,
         allocator,
@@ -5040,7 +5033,9 @@ fn forwardFinalHiddenTensorDirect(
         decode_context,
         phase,
         ple_vectors,
+        row_output,
     )) |gemma_hidden| return gemma_hidden;
+    if (row_output != .all and row_output != .last_tile) return null;
     if (!supportsDirectGatedRuntime(gpt_config, configured_layer_count, decode_context)) return null;
 
     var decoder_frame_active = if (shouldUseDecoderRuntimeFrame(phase, gpt_config, configured_layer_count, decode_context))
@@ -5059,7 +5054,7 @@ fn forwardFinalHiddenTensorDirect(
         )
     else
         null;
-    errdefer if (reserved_hidden) |*carrier| carrier.deinit(cb, false);
+    defer if (reserved_hidden) |*carrier| carrier.deinit(cb, false);
 
     var hidden = if (reserved_hidden) |*carrier| carrier.active() else hidden_input;
     var owns_hidden = false;
@@ -5152,6 +5147,7 @@ fn forwardFinalHiddenLastRowDirect(
         decode_context,
         phase,
         ple_vectors,
+        .all,
     )) orelse return null;
     errdefer cb.free(hidden_result.hidden);
     if (hidden_result.total_rows == 1) return hidden_result.hidden;
@@ -5930,7 +5926,7 @@ pub fn forwardGreedyToken(
         cb,
         gpt_config,
         configured_layer_count,
-        &ple_input_ids,
+        .{ .host = &ple_input_ids },
         hidden,
         1,
     )) |direct_ple|
@@ -6219,12 +6215,8 @@ pub fn pipelinedAwaitToken(cb: *const ops.ComputeBackend) !?i64 {
     return decoderRuntimePipelinedControl(cb, .await_only);
 }
 
-pub fn pipelinedSubmitPending(cb: *const ops.ComputeBackend) bool {
-    return ((decoderRuntimePipelinedControl(cb, .submit_pending) catch null) != null);
-}
-
-pub fn pipelinedCancelPending(cb: *const ops.ComputeBackend) void {
-    _ = decoderRuntimePipelinedControl(cb, .cancel_pending) catch {};
+pub fn pipelinedCancelPending(cb: *const ops.ComputeBackend) !void {
+    _ = (try decoderRuntimePipelinedControl(cb, .cancel_pending)) orelse return error.PendingDecodeCancelDeclined;
 }
 
 /// Canonical backend-owned singleton, without the unused normalized-hidden
@@ -6299,11 +6291,11 @@ pub fn forwardGreedyTokenFromTokenTensor(
     if (finished_at > started_at) timing_stats.greedy_embed_nanos += finished_at - started_at;
 
     started_at = monotonicNowNs();
-    const ple_vectors = if (try computePleVectorsDirectFromTokenTensor(
+    const ple_vectors = if (try computePleVectorsDirect(
         cb,
         gpt_config,
         configured_layer_count,
-        token_tensor,
+        .{ .device = token_tensor },
         hidden,
         1,
     )) |direct_ple|
@@ -6379,14 +6371,14 @@ pub fn forwardGreedyTokenFromTokenTensor(
     }
 
     started_at = monotonicNowNs();
-    const result = (try decoder_tail_runtime.forwardGreedyTokenTensorFromFinalHidden(
+    const result = try decoder_tail_runtime.forwardGreedyTokenTensorFromFinalHidden(
         cb,
         allocator,
         gpt_config,
         final_hidden,
         .rms,
         finalNormSlot(configured_layer_count),
-    )) orelse return null;
+    );
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.greedy_tail_nanos += finished_at - started_at;
     if (compare_fallback_hidden) |fallback_hidden| {
@@ -6429,11 +6421,11 @@ pub fn forwardGreedyTokenTensorOnlyFromTokenTensor(
     if (finished_at > started_at) timing_stats.greedy_embed_nanos += finished_at - started_at;
 
     started_at = monotonicNowNs();
-    const ple_vectors = if (try computePleVectorsDirectFromTokenTensor(
+    const ple_vectors = if (try computePleVectorsDirect(
         cb,
         gpt_config,
         configured_layer_count,
-        token_tensor,
+        .{ .device = token_tensor },
         hidden,
         1,
     )) |direct_ple|
@@ -6521,6 +6513,16 @@ pub const PrefillPreparedTail = struct {
     greedy_token_id: ?i64 = null,
 };
 
+pub const PrefillTailOptions = struct {
+    prefer_shared_kv_last_row: bool = false,
+    prefer_greedy_token: bool = false,
+    /// Borrowed scaled rows from the same prepared provider. Token IDs retain
+    /// their PLE semantics; every later transformer/tail stage is shared.
+    input_embeddings: ?ops.CT = null,
+    /// A native-program miss must decline before any decoder/KV execution.
+    execution: enum { compatible, captured_native } = .compatible,
+};
+
 pub fn forwardPrefillLastPreparedTail(
     cb: *const ops.ComputeBackend,
     allocator: std.mem.Allocator,
@@ -6529,16 +6531,49 @@ pub fn forwardPrefillLastPreparedTail(
     input_ids: []const i64,
     seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
-    prefer_greedy_token: bool,
+    options: PrefillTailOptions,
+) !?PrefillPreparedTail {
+    const shared_last_eligible = if (options.input_embeddings == null)
+        metalSharedKvLastRowEligible(cb, gpt_config, input_ids, seq_len, decode_context)
+    else
+        decode_context.query_sequence_len == input_ids.len and metalSharedKvEmbeddingLastRowEligible(cb, gpt_config, seq_len, decode_context);
+    if (options.prefer_shared_kv_last_row and options.execution == .compatible and shared_last_eligible) {
+        if (try forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, .shared_last)) |tail| return tail;
+    }
+    const keep_final_tile = options.prefer_shared_kv_last_row and options.execution == .compatible and options.input_embeddings == null and
+        configured_layer_count == gpt_config.num_hidden_layers and decode_context.query_sequence_len >= 128 and
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_FINAL_TILE", true) and
+        metalSharedKvTextRowsEligible(cb, gpt_config, input_ids, seq_len, decode_context);
+    return forwardPrefillPreparedTail(cb, allocator, gpt_config, configured_layer_count, input_ids, seq_len, decode_context, options, if (keep_final_tile) .last_tile else .all);
+}
+
+fn forwardPrefillPreparedTail(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    gpt_config: gpt_mod.Config,
+    configured_layer_count: usize,
+    input_ids: []const i64,
+    seq_len: usize,
+    decode_context: *const gpt_arch.DecodeContext,
+    options: PrefillTailOptions,
+    row_output: PrefillRowsOutput,
 ) !?PrefillPreparedTail {
     if (!supportsConfig(gpt_config)) return null;
     if (input_ids.len == 0 or decode_context.query_sequence_len != input_ids.len) return null;
     if (decode_context.attention_mode != .paged_prefill) return null;
+    if (options.execution == .captured_native) {
+        if (options.input_embeddings != null) return null;
+        if (comptime !build_options.enable_cuda) return null;
+        if (configured_layer_count != gpt_config.num_hidden_layers or seq_len != decode_context.query_sequence_len or gatedFamilyCompareRequested()) return null;
+        if (!@import("../ops/cuda/cuda_compute.zig").CudaCompute.capturedPrefillRequested(cb)) return null;
+    }
     timing_stats.prefill_calls += 1;
     timing_stats.prefill_query_tokens += input_ids.len;
 
     var started_at = monotonicNowNs();
-    const hidden = try decoder_rms_runtime.embedTokens(cb, allocator, gpt_config, input_ids);
+    const hidden = options.input_embeddings orelse try decoder_rms_runtime.embedTokens(cb, allocator, gpt_config, input_ids);
+    var owns_input_hidden = options.input_embeddings == null;
+    defer if (owns_input_hidden) cb.free(hidden);
     var finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_embed_nanos += finished_at - started_at;
 
@@ -6566,7 +6601,7 @@ pub fn forwardPrefillLastPreparedTail(
         cb,
         gpt_config,
         configured_layer_count,
-        input_ids,
+        .{ .host = input_ids },
         hidden,
         input_ids.len,
     );
@@ -6601,7 +6636,11 @@ pub fn forwardPrefillLastPreparedTail(
     }
 
     started_at = monotonicNowNs();
-    const direct_hidden_result = try forwardFinalHiddenTensorDirect(
+    const direct_hidden_result: ?DirectHiddenResult = if (options.execution == .captured_native) native: {
+        if (comptime !build_options.enable_cuda) break :native null;
+        const captured = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.tryCapturedPrefillBeforeFinalNorm(cb, allocator, gpt_config, hidden, ple_vectors, decode_context)) orelse break :native null;
+        break :native .{ .hidden = captured, .total_rows = 1 };
+    } else try forwardFinalHiddenTensorDirect(
         cb,
         allocator,
         gpt_config,
@@ -6611,10 +6650,10 @@ pub fn forwardPrefillLastPreparedTail(
         decode_context,
         .prefill,
         ple_vectors,
+        row_output,
     );
     if (direct_hidden_result == null) {
         cancelDecoderRuntimeFrame(cb, &ple_frame_active);
-        cb.free(hidden);
         return null;
     }
     var decoder_frame_active = if (direct_hidden_result) |direct_hidden|
@@ -6622,7 +6661,7 @@ pub fn forwardPrefillLastPreparedTail(
     else
         false;
     if (decoder_frame_active) ple_frame_active = false;
-    defer finishDecoderRuntimeFrame(cb, &decoder_frame_active);
+    errdefer cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
     var final_hidden, var total_rows = if (direct_hidden_result) |direct_hidden|
         .{ direct_hidden.hidden, direct_hidden.total_rows }
     else blk: {
@@ -6644,9 +6683,32 @@ pub fn forwardPrefillLastPreparedTail(
     if (finished_at > started_at) timing_stats.prefill_block_nanos += finished_at - started_at;
     // The embedded rows were borrowed by the block stack (the direct paths
     // copy them into their own hidden buffers); release them here.
-    if (final_hidden != hidden) cb.free(hidden);
+    if (final_hidden == hidden) {
+        if (!owns_input_hidden) return error.PreparedPrefillAliasedBorrow;
+        owns_input_hidden = false;
+    } else if (owns_input_hidden) {
+        cb.free(hidden);
+        owns_input_hidden = false;
+    }
     var owns_final_hidden = true;
     errdefer if (owns_final_hidden) cb.free(final_hidden);
+    if (row_output == .shared_donor_only) {
+        if (decoder_frame_active) {
+            cb.decoderRuntimeSubmitAndWaitFrame() catch |err| {
+                cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
+                return err;
+            };
+            decoder_frame_active = false;
+        }
+        return .{
+            .final_hidden = final_hidden,
+            .final_norm_slot = finalNormSlot(configured_layer_count),
+            .final_lm_head_slot = finalLmHeadSlot(configured_layer_count),
+            .hidden_size = gpt_config.hidden_size,
+            .vocab_size = gpt_config.vocab_size,
+            .norm_eps = gpt_config.norm_eps,
+        };
+    }
     if (direct_hidden_result != null and compare_hidden_input != null) {
         const compare_started_at = monotonicNowNs();
         const overrides = buildOverrides(gpt_config, configured_layer_count);
@@ -6689,34 +6751,30 @@ pub fn forwardPrefillLastPreparedTail(
     }
     if (syncGatedFamilyFinalHiddenRequested()) {
         const sync_started_at = monotonicNowNs();
-        finishDecoderRuntimeFrame(cb, &decoder_frame_active);
+        try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
         const synced_hidden = try cb.toFloat32(final_hidden, allocator);
         allocator.free(synced_hidden);
         const sync_finished_at = monotonicNowNs();
         if (sync_finished_at > sync_started_at) timing_stats.prefill_sync_nanos += sync_finished_at - sync_started_at;
     }
     const slice_started_at = monotonicNowNs();
-    const last_hidden = if (total_rows == 1)
-        final_hidden
-    else
-        try cb.sliceRows2D(allocator, final_hidden, total_rows - 1, 1, gpt_config.hidden_size);
+    // The final row can alias reserved/planned decoder scratch. A deferred
+    // public tail must preserve its value when another prompt reuses that arena.
+    const last_hidden = try cb.snapshotRows2D(allocator, final_hidden, total_rows - 1, 1, gpt_config.hidden_size);
     const slice_finished_at = monotonicNowNs();
     if (slice_finished_at > slice_started_at) timing_stats.prefill_last_hidden_slice_nanos += slice_finished_at - slice_started_at;
-    errdefer if (last_hidden != final_hidden) cb.free(last_hidden);
-    if (last_hidden != final_hidden) {
-        cb.free(final_hidden);
-        owns_final_hidden = false;
-    } else {
-        owns_final_hidden = false;
-    }
+    errdefer cb.free(last_hidden);
+    cb.free(final_hidden);
+    owns_final_hidden = false;
     const frame_finish_started_at = monotonicNowNs();
-    finishDecoderRuntimeFrame(cb, &decoder_frame_active);
+    try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
     const frame_finish_finished_at = monotonicNowNs();
     if (frame_finish_finished_at > frame_finish_started_at) {
         timing_stats.prefill_frame_finish_nanos += frame_finish_finished_at - frame_finish_started_at;
     }
     var greedy_token_id: ?i64 = null;
-    if (prefer_greedy_token) {
+    const suppressed = gpt_config.suppressTokenIds();
+    if (options.prefer_greedy_token and (gpt_config.final_logit_softcapping <= 0 or suppressed.len == 0)) {
         if (try cb.decoderRuntimeApplyRmsNormLinearArgmax(&.{
             .input = last_hidden,
             .norm_slot = finalNormSlot(configured_layer_count),
@@ -6724,7 +6782,7 @@ pub fn forwardPrefillLastPreparedTail(
             .hidden_size = gpt_config.hidden_size,
             .eps = gpt_config.norm_eps,
             .out_dim = gpt_config.vocab_size,
-            .suppress_token_ids = gpt_config.suppressTokenIds(),
+            .suppress_token_ids = suppressed,
         })) |token_id| {
             greedy_token_id = @intCast(token_id);
         }
@@ -6749,11 +6807,16 @@ fn forwardFinalHiddenRowsInternal(
     seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
     prepared_tail_suppress_token_ids: ?[]const i32,
+    row_output: PrefillRowsOutput,
 ) !?FinalHiddenRows {
     if (!supportsConfig(gpt_config)) return null;
     if (input_ids.len == 0 or decode_context.query_sequence_len != input_ids.len) return null;
     if (decode_context.attention_mode != .paged_prefill and decode_context.attention_mode != .paged_decode) return null;
 
+    if (decode_context.attention_mode == .paged_prefill) {
+        timing_stats.prefill_calls += 1;
+        timing_stats.prefill_query_tokens += input_ids.len;
+    }
     const phase: BlockTimingPhase = if (decode_context.attention_mode == .paged_decode) .greedy else .prefill;
     var input_frame: ?MtpVerifyInputFrame = if (cb.kind() == .metal and
         gemma4MtpVerifyInputFrameEnabled() and supportsMtpVerifyInputFrame(gpt_config, input_ids.len, seq_len) and
@@ -6785,6 +6848,7 @@ fn forwardFinalHiddenRowsInternal(
         decode_context,
         prepared_tail_suppress_token_ids,
         phase,
+        row_output,
     );
 }
 
@@ -6803,10 +6867,13 @@ pub fn forwardFinalHiddenRowsFromEmbeddings(
     ple_ids: []const i64,
     seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
+    row_output: PrefillRowsOutput,
 ) !?FinalHiddenRows {
     if (!supportsConfig(gpt_config)) return null;
     if (ple_ids.len == 0 or decode_context.query_sequence_len != ple_ids.len) return null;
     if (decode_context.attention_mode != .paged_prefill) return null;
+    timing_stats.prefill_calls += 1;
+    timing_stats.prefill_query_tokens += ple_ids.len;
     return forwardFinalHiddenRowsFromHidden(
         cb,
         allocator,
@@ -6819,6 +6886,7 @@ pub fn forwardFinalHiddenRowsFromEmbeddings(
         decode_context,
         null,
         .prefill,
+        row_output,
     );
 }
 
@@ -6834,14 +6902,17 @@ fn forwardFinalHiddenRowsFromHidden(
     decode_context: *const gpt_arch.DecodeContext,
     prepared_tail_suppress_token_ids: ?[]const i32,
     phase: BlockTimingPhase,
+    row_output: PrefillRowsOutput,
 ) !?FinalHiddenRows {
+    var owns_input = owns_hidden;
+    defer if (owns_input) cb.free(hidden);
     var started_at = monotonicNowNs();
     var finished_at = started_at;
     const direct_ple_vectors = try computePleVectorsDirect(
         cb,
         gpt_config,
         configured_layer_count,
-        ple_ids,
+        .{ .host = ple_ids },
         hidden,
         ple_ids.len,
     );
@@ -6871,17 +6942,15 @@ fn forwardFinalHiddenRowsFromHidden(
         decode_context,
         phase,
         ple_vectors,
+        row_output,
     );
-    if (direct_hidden_result == null) {
-        if (owns_hidden) cb.free(hidden);
-        return null;
-    }
-    const hidden_result = direct_hidden_result.?;
+    const hidden_result = direct_hidden_result orelse return null;
     // The direct paths copy the input rows into their own hidden buffers, so
     // an owned input is done once they return.
-    if (owns_hidden and hidden_result.hidden != hidden) cb.free(hidden);
+    if (owns_input and hidden_result.hidden != hidden) cb.free(hidden);
+    owns_input = false;
     var decoder_frame_active = hidden_result.decoder_frame_active;
-    defer finishDecoderRuntimeFrame(cb, &decoder_frame_active);
+    errdefer cancelDecoderRuntimeFrame(cb, &decoder_frame_active);
     finished_at = monotonicNowNs();
     if (finished_at > started_at) {
         if (phase == .greedy) {
@@ -6890,16 +6959,17 @@ fn forwardFinalHiddenRowsFromHidden(
             timing_stats.prefill_block_nanos += finished_at - started_at;
         }
     }
-    const final_hidden = (try cb.decoderRuntimeApplyRmsNorm(&.{
-        .slot = finalNormSlot(configured_layer_count),
-        .input = hidden_result.hidden,
-        .hidden_size = gpt_config.hidden_size,
-        .eps = gpt_config.norm_eps,
-    })) orelse {
-        cb.free(hidden_result.hidden);
-        return null;
+    const final_hidden = if (row_output == .kv_only) hidden_result.hidden else norm: {
+        errdefer cb.free(hidden_result.hidden);
+        const normalized = (try cb.decoderRuntimeApplyRmsNorm(&.{
+            .slot = finalNormSlot(configured_layer_count),
+            .input = hidden_result.hidden,
+            .hidden_size = gpt_config.hidden_size,
+            .eps = gpt_config.norm_eps,
+        })) orelse try gpt_arch.applyFinalNorm(cb, allocator, gpt_config, hidden_result.hidden);
+        if (normalized != hidden_result.hidden) cb.free(hidden_result.hidden);
+        break :norm normalized;
     };
-    if (final_hidden != hidden_result.hidden) cb.free(hidden_result.hidden);
     errdefer cb.free(final_hidden);
     var prepared_tail_choices: ?[]u32 = null;
     errdefer if (prepared_tail_choices) |choices| allocator.free(choices);
@@ -6920,6 +6990,7 @@ fn forwardFinalHiddenRowsFromHidden(
             if (!cb.decoderRuntimeHasActiveFrame()) decoder_frame_active = false;
         }
     }
+    try completeDecoderRuntimeFrame(cb, &decoder_frame_active);
     return .{
         .final_hidden = final_hidden,
         .rows = hidden_result.total_rows,
@@ -6946,7 +7017,14 @@ pub fn forwardFinalHiddenRows(
         seq_len,
         decode_context,
         null,
+        .all,
     );
+}
+
+/// KV-only chunks retain the same planned native kernels and omit the
+/// suffix only after the adapter proves it has no independent KV state.
+pub fn forwardFinalHiddenRowsKvOnly(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, config: gpt_mod.Config, configured_layers: usize, ids: []const i64, total: usize, context: *const gpt_arch.DecodeContext) !?FinalHiddenRows {
+    return forwardFinalHiddenRowsInternal(cb, allocator, config, configured_layers, ids, total, context, null, .kv_only);
 }
 
 pub fn forwardFinalHiddenRowsPreparedArgmax(
@@ -6968,6 +7046,7 @@ pub fn forwardFinalHiddenRowsPreparedArgmax(
         seq_len,
         decode_context,
         suppress_token_ids,
+        .all,
     );
 }
 
@@ -6995,7 +7074,7 @@ pub fn forwardPreparedLmHeadArgmaxRows(
     const choices = try allocator.alloc(u32, rows);
     errdefer allocator.free(choices);
     // Prefer ONE multi-row apply. Eligible Q6_K heads at rows 2-8 can use
-    // r2-reduce when TERMITE_METAL_ENABLE_Q6_K_R2_REDUCE is enabled; pairs
+    // r2-reduce when ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE is enabled; pairs
     // then share a pass over the weight stream. This helper alone does not
     // guarantee that kernel selection. Fall back to per-row applies below
     // when the backend does not support this route.
@@ -7076,29 +7155,20 @@ pub fn forwardPrefillLastLogits(
         input_ids,
         seq_len,
         decode_context,
-        false,
+        .{},
     )) orelse return null;
     defer cb.free(tail.final_hidden);
 
     const started_at = monotonicNowNs();
-    const logits = if (try decoder_tail_runtime.forwardPreparedLogitsTensorFromFinalHidden(
+    const logits = try decoder_tail_runtime.completePreparedLogits(
         cb,
+        allocator,
         gpt_config,
         tail.final_hidden,
         .rms,
         tail.final_norm_slot,
         tail.final_lm_head_slot,
-    )) |prepared_logits|
-        prepared_logits
-    else blk: {
-        break :blk (try decoder_tail_runtime.forwardLogitsTensorFromFinalHidden(
-            cb,
-            gpt_config,
-            tail.final_hidden,
-            .rms,
-            tail.final_norm_slot,
-        )) orelse return null;
-    };
+    );
     timing_stats.prefill_tail_logits_ops += 1;
     defer cb.free(logits);
     const result = try cb.toFloat32(logits, allocator);
@@ -7106,6 +7176,96 @@ pub fn forwardPrefillLastLogits(
     const finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.prefill_tail_nanos += finished_at - started_at;
     return result;
+}
+
+pub fn metalSharedKvLastRowEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    input_ids: []const i64,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    const enabled = if (config.isGemma4E2bDenseLayout())
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", true)
+    else
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E4B_SHARED_KV_LAST_ROW", true);
+    return enabled and metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context);
+}
+
+/// Media prompts arrive as prepared embeddings. E2B and E4B attend causally
+/// over media rows, so the shared-KV suffix needs only the last row, as for
+/// text.
+pub fn metalSharedKvEmbeddingLastRowEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    const enabled = if (config.isGemma4E2bDenseLayout())
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E2B_SHARED_KV_LAST_ROW", true)
+    else
+        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_E4B_SHARED_KV_LAST_ROW", true);
+    return enabled and metalSharedKvRowsEligible(cb, config, context.query_sequence_len, seq_len, context);
+}
+
+fn metalSharedKvRowsEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    query_len: usize,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    if (cb.kind() != .metal or !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true) or
+        !gpt_arch.metalSharedKvTextPrefillContextEligible(context.*)) return false;
+    if (config.metalE2bSharedKvPrefillDonorLayers() == null and config.sharedKvPrefillDonorLayers() == null) return false;
+    if (context.query_sequence_len != query_len or context.total_sequence_len != seq_len or
+        gatedFamilyCompareRequested() or gatedFamilyDumpLayer() != null)
+        return false;
+    const storage = context.kv_storage orelse return false;
+    const view = context.kv_cache orelse return false;
+    const pool = storage.getPool(view.pool_id) orelse return false;
+    return pool.config.dtype == .f16;
+}
+
+fn metalSharedKvTextRowsEligible(
+    cb: *const ops.ComputeBackend,
+    config: gpt_mod.Config,
+    input_ids: []const i64,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+) bool {
+    if (!metalSharedKvRowsEligible(cb, config, input_ids.len, seq_len, context)) return false;
+    for (input_ids) |id| {
+        if (id == config.image_token_index or id == config.video_token_index or id == config.boi_token_index or id == config.eoi_token_index)
+            return false;
+    }
+    return true;
+}
+
+/// Null declines before publishing any donor KV. Execution errors belong to
+/// the owning prefill attempt and must propagate to its rollback boundary.
+pub fn tryMetalSharedKvPrefill(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: gpt_mod.Config,
+    configured_layers: usize,
+    input_ids: []const i64,
+    seq_len: usize,
+    context: *const gpt_arch.DecodeContext,
+    intent: contracts.PrefillOutputIntent,
+) !?gpt_arch.PrefillHeadResult {
+    if (intent.capturesHidden() or configured_layers != config.num_hidden_layers or
+        !metalSharedKvTextRowsEligible(cb, config, input_ids, seq_len, context)) return null;
+    // Intermediate chunks publish only donor KV. They never use the numerical
+    // path for running a singleton final query through the shared suffix.
+    if (intent != .kv_only and !metalSharedKvLastRowEligible(cb, config, input_ids, seq_len, context)) return null;
+    const mode: PrefillRowsOutput = if (intent == .kv_only) .shared_donor_only else .shared_last;
+    const tail = (try forwardPrefillPreparedTail(cb, allocator, config, configured_layers, input_ids, seq_len, context, .{}, mode)) orelse return null;
+    defer cb.free(tail.final_hidden);
+    if (intent == .kv_only) return .{};
+    const hidden = try gpt_arch.applyFinalNorm(cb, allocator, config, tail.final_hidden);
+    defer if (hidden != tail.final_hidden) cb.free(hidden);
+    return try gpt_arch.projectPrefillHead(cb, allocator, config, .{ .hidden = hidden, .total_rows = 1 }, intent);
 }
 
 pub fn forwardLastLogitsTensor(
@@ -7198,22 +7358,14 @@ pub fn forwardLastLogitsTensor(
         allocator.free(synced_hidden);
     }
 
-    if (try decoder_tail_runtime.forwardPreparedLogitsTensorFromFinalHidden(
+    return try decoder_tail_runtime.completePreparedLogits(
         cb,
+        allocator,
         gpt_config,
         final_hidden,
         .rms,
         finalNormSlot(configured_layer_count),
         finalLmHeadSlot(configured_layer_count),
-    )) |logits| {
-        return logits;
-    }
-    return decoder_tail_runtime.forwardLogitsTensorFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        .rms,
-        finalNormSlot(configured_layer_count),
     );
 }
 
@@ -7419,6 +7571,41 @@ test "Gemma4 MTP input frame excludes full prompts and unsupported models" {
     try std.testing.expect(!supportsMtpVerifyInputFrame(other, 3, 1024));
 }
 
+test "gated decoder frame completion propagates a failed submission once" {
+    const Probe = struct {
+        attempts: usize = 0,
+        cancellations: usize = 0,
+
+        fn submit(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.attempts += 1;
+            if (self.attempts == 1) return error.DeviceLost;
+        }
+        fn cancel(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cancellations += 1;
+        }
+    };
+    var table = @import("../ops/native_compute.zig").vtable_impl;
+    table.regions.commands.submitAndWaitFrame = Probe.submit;
+    table.regions.commands.cancelFrame = Probe.cancel;
+    var probe: Probe = .{};
+    const cb: ops.ComputeBackend = .{ .ptr = &probe, .vtable = &table };
+    var owned = true;
+    try std.testing.expectError(error.DeviceLost, completeDecoderRuntimeFrame(&cb, &owned));
+    try std.testing.expect(owned);
+    try std.testing.expectEqual(@as(usize, 1), probe.attempts);
+    cancelDecoderRuntimeFrame(&cb, &owned);
+    try std.testing.expect(!owned);
+    try std.testing.expectEqual(@as(usize, 1), probe.cancellations);
+
+    owned = true;
+    try completeDecoderRuntimeFrame(&cb, &owned);
+    try std.testing.expect(!owned);
+    try completeDecoderRuntimeFrame(&cb, &owned);
+    try std.testing.expectEqual(@as(usize, 2), probe.attempts);
+}
+
 test "Gemma4 MTP input frame transfers and cancels only owned frames" {
     const Probe = struct {
         active: bool = false,
@@ -7451,10 +7638,10 @@ test "Gemma4 MTP input frame transfers and cancels only owned frames" {
         }
     };
     var table = @import("../ops/native_compute.zig").vtable_impl;
-    table.decoderRuntimeBeginFrame = Probe.begin;
-    table.decoderRuntimeHasActiveFrame = Probe.hasActive;
-    table.decoderRuntimeSetActiveFrameRegime = Probe.regime;
-    table.decoderRuntimeCancelFrame = Probe.cancel;
+    table.regions.commands.beginFrame = Probe.begin;
+    table.regions.commands.hasActiveFrame = Probe.hasActive;
+    table.regions.decoder.setActiveFrameRegime = Probe.regime;
+    table.regions.commands.cancelFrame = Probe.cancel;
     var probe = Probe{};
     const cb: ops.ComputeBackend = .{ .ptr = &probe, .vtable = &table };
     var frame = try MtpVerifyInputFrame.begin(&cb);

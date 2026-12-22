@@ -49,11 +49,66 @@ peak: usize = 0,
 monotonic: bool = false,
 spent: usize = 0,
 exhausted: bool = false,
+/// Backing allocation failures are distinct from policy denials. A recovered
+/// optional denial must never conceal a later physical allocation failure.
+backing_allocation_failed: bool = false,
 mutex: std.atomic.Mutex = .unlocked,
 /// Optional shared admission for the live allocations of an active operation.
 /// Reservations grow with actual allocator capacity, never a size estimate.
 admission: ?struct { ptr: *anyopaque, reserve: *const fn (*anyopaque, usize) bool, release: *const fn (*anyopaque, usize) void } = null,
 admission_exhausted: bool = false,
+
+/// Full replacement capacity, including coexistence with the old buffer.
+/// Use the collection's public growth rule instead of guessing per-row bytes.
+pub fn arrayListGrowthBytes(values: anytype, additional: usize) usize {
+    const required = values.items.len +| additional;
+    if (required <= values.capacity) return 0;
+    return @TypeOf(values).growCapacity(required) *| @sizeOf(@TypeOf(values.items[0]));
+}
+
+/// Conservative replacement bound for the standard 80%-load ordinal maps.
+/// KV size/alignment covers both arrays, metadata and alignment padding; old
+/// capacity is already charged to live memory and must not be subtracted.
+pub fn hashTableGrowthBytes(table: anytype, additional: usize) usize {
+    if (additional <= table.available) return 0;
+    const required = (table.count() +| additional) *| 100 / std.hash_map.default_max_load_percentage +| 1;
+    const capacity = std.math.ceilPowerOfTwo(usize, @max(8, required)) catch return std.math.maxInt(usize);
+    const Entry = @TypeOf(table).KV;
+    return capacity *| (@sizeOf(Entry) + @alignOf(Entry) + 1) +| 64;
+}
+
+/// Sequential row/program admission across independently retained regions.
+/// Unlike live-allocation callbacks, retirement never refunds parent-arena
+/// capacity. begin/finish bracket every operation that can grow the region.
+/// Both the memory owner and remaining counter must outlive this binding.
+pub const RegionAdmission = struct {
+    memory: *Budget,
+    remaining: *usize,
+    ceiling: usize,
+    admitted: usize,
+
+    pub fn init(memory: *Budget, remaining: *usize) !RegionAdmission {
+        const used = memory.footprint();
+        if (used > remaining.*) return error.SqlProgramLimitExceeded;
+        remaining.* -= used;
+        return .{ .memory = memory, .remaining = remaining, .ceiling = memory.limit, .admitted = used };
+    }
+
+    pub fn begin(self: *RegionAdmission) void {
+        self.finish();
+        self.memory.lock();
+        defer self.memory.mutex.unlock();
+        // Previously admitted peak/spent capacity remains available for reuse;
+        // only growth beyond it competes with other row/program regions.
+        self.memory.limit = @min(self.ceiling, self.admitted +| self.remaining.*);
+    }
+
+    pub fn finish(self: *RegionAdmission) void {
+        const used = self.memory.footprint();
+        self.remaining.* -|= used -| self.admitted;
+        self.admitted = @max(self.admitted, used);
+    }
+};
 
 pub fn registerReclaimer(self: *Budget, owner: *Reclaimer) void {
     self.residency.register(owner);
@@ -91,6 +146,13 @@ pub fn isLocallyExhausted(self: *Budget) bool {
     const pressure = self.pressure;
     self.mutex.unlock();
     return exhausted or if (pressure) |owner| owner.exhausted(owner.ptr) else false;
+}
+/// Conservative operation-level attribution: mixed recovered failures cannot
+/// establish that the escaping OOM was caused by this owner's admission.
+pub fn allocationFailureIsLocal(self: *Budget) bool {
+    self.lock();
+    defer self.mutex.unlock();
+    return (self.exhausted or self.admission_exhausted) and !self.backing_allocation_failed;
 }
 /// Temporary owners may bypass standard arenas without bypassing this budget
 /// or any enclosing budget/failure allocator. Returned objects must be freed
@@ -296,6 +358,29 @@ fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?
     return allocate(false, ptr, len, alignment, ra);
 }
 fn allocate(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    return allocateMode(scratch, false, ptr, len, alignment, ra) catch null;
+}
+
+pub fn createChecked(self: *Budget, comptime T: type) error{ OutOfMemory, MemoryBudgetExceeded }!*T {
+    if (@sizeOf(T) == 0) return self.allocator().create(T);
+    return @ptrCast(@alignCast(try allocateMode(false, true, self, @sizeOf(T), .of(T), @returnAddress())));
+}
+
+pub const AllocationError = error{ OutOfMemory, MemoryBudgetExceeded };
+
+/// Carry the current admission result through the SQL allocator chain. Keep
+/// synchronizing wrappers in the path so their locks and reclamation still run.
+pub fn rawAllocChecked(a: std.mem.Allocator, len: usize, alignment: std.mem.Alignment, ra: usize) AllocationError![*]u8 {
+    if (a.vtable.alloc == alloc) return allocateMode(false, true, a.ptr, len, alignment, ra);
+    if (a.vtable.alloc == scratchAlloc) return allocateMode(true, true, a.ptr, len, alignment, ra);
+    if (@import("parallel_scheduler.zig").LockedAllocator.parentAllocator(a) != null)
+        return @import("parallel_scheduler.zig").LockedAllocator.allocateMode(true, a.ptr, len, alignment, ra);
+    if (@import("spill.zig").Manager.parentAllocator(a) != null)
+        return @import("spill.zig").Manager.allocateMode(true, a.ptr, len, alignment, ra);
+    return a.rawAlloc(len, alignment, ra) orelse error.OutOfMemory;
+}
+
+fn allocateMode(comptime scratch: bool, comptime checked: bool, ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) AllocationError![*]u8 {
     const self: *Budget = @ptrCast(@alignCast(ptr));
     @import("spill.zig").Manager.prepareAllocator(if (scratch) reclaimingAllocator(self.allocator()) else self.allocator(), len);
     AllocationGuard.enter(&self.mutex);
@@ -303,10 +388,19 @@ fn allocate(comptime scratch: bool, ptr: *anyopaque, len: usize, alignment: std.
     self.lock();
     defer self.mutex.unlock();
     const backing = if (scratch) reclaimingAllocator(self.backing) else self.backing;
-    if (!self.admit(len)) return null;
-    const result = backing.rawAlloc(len, alignment, ra) orelse {
-        self.releaseAdmission(len);
-        return null;
+    if (!self.admit(len)) {
+        if (comptime @hasDecl(@import("root"), "lakeExecutionProbeAllocationDenied")) {
+            @import("root").lakeExecutionProbeAllocationDenied(len, self.live, self.peak, self.limit, ra);
+        }
+        return error.MemoryBudgetExceeded;
+    }
+    errdefer self.releaseAdmission(len);
+    const result = if (checked) rawAllocChecked(backing, len, alignment, ra) catch |err| {
+        self.backing_allocation_failed = true;
+        return err;
+    } else backing.rawAlloc(len, alignment, ra) orelse {
+        self.backing_allocation_failed = true;
+        return error.OutOfMemory;
     };
     self.account(0, len);
     return result;
@@ -554,4 +648,56 @@ test "SQL shared backing pressure propagates through nested execution budgets wi
     var backing: Budget = .{ .backing = failures.allocator(), .limit = 1024 };
     try std.testing.expectError(error.OutOfMemory, backing.allocator().alloc(u8, 16));
     try std.testing.expect(!backing.isExhausted());
+}
+
+test "SQL checked budget creation carries only the current allocation cause" {
+    const Credit = struct {
+        available: usize = 64,
+        fn reserve(raw: *anyopaque, bytes: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (bytes > self.available) return false;
+            self.available -= bytes;
+            return true;
+        }
+        fn release(raw: *anyopaque, bytes: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.available += bytes;
+        }
+    };
+    var credit: Credit = .{};
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var parent: Budget = .{ .backing = failing.allocator(), .limit = 32 };
+    var locked: @import("parallel_scheduler.zig").LockedAllocator = .{ .backing = parent.allocator() };
+    var spill: @import("spill.zig").Manager = .{
+        .alloc = locked.allocator(),
+        .io = std.testing.io,
+        .context = &credit,
+        .checkpoint = struct {
+            fn check(_: *anyopaque) !void {}
+        }.check,
+    };
+    var child: Budget = .{ .backing = spill.allocator(), .limit = 64, .admission = .{ .ptr = &credit, .reserve = Credit.reserve, .release = Credit.release } };
+    // An optional oversized allocation was refused and recovered earlier.
+    try std.testing.expectError(error.OutOfMemory, parent.allocator().alloc(u8, 33));
+    try std.testing.expect(parent.isExhausted());
+    // The current required allocation fits both quotas; its physical OOM must
+    // not be inferred from that historical refusal in the shared parent.
+    try std.testing.expectError(error.OutOfMemory, child.createChecked(u64));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectEqual(@as(usize, 0), parent.live);
+    try std.testing.expectEqual(@as(usize, 0), child.live);
+    try std.testing.expectError(error.MemoryBudgetExceeded, child.createChecked([33]u8));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectError(error.MemoryBudgetExceeded, child.createChecked([65]u8));
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    failing.fail_index = std.math.maxInt(usize);
+    const object = try child.createChecked(u64);
+    try std.testing.expectEqual(@as(usize, 56), credit.available);
+    object.* = 42;
+    try std.testing.expectEqual(@as(usize, 8), parent.live);
+    try std.testing.expectEqual(@as(usize, 8), child.live);
+    child.allocator().destroy(object);
+    try std.testing.expectEqual(@as(usize, 64), credit.available);
+    try std.testing.expectEqual(@as(usize, 0), parent.live);
+    try std.testing.expectEqual(@as(usize, 0), child.live);
 }

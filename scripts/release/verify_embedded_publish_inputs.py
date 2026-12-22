@@ -25,7 +25,7 @@ import subprocess
 from pathlib import Path
 
 from build_release_payload import verify_release_spec
-from release_channels import load_policy
+from release_channels import embedded_publication_enabled, load_policy
 from release_lines import resolve_tag
 
 CONTROLLER_PATH = ".github/workflows/antfly-release-build-controller.yml"
@@ -76,14 +76,14 @@ def verify_identity(
     line = resolve_tag(tag, allow_closed=True)
     git(root, "fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
     commit = git(root, "rev-parse", f"{tag}^{{commit}}")
-    document = verify_release_spec(request, tag, commit)
+    document = verify_release_spec(request, tag, commit, repo_root=root)
     if (
         document.get("schema_version") != 5
         or document.get("build_contract_schema") not in {2, 3, 4, 5, 6, 7}
         or document.get("build_controller_commit") != controller
         or document.get("release_line") != line.name
-        or document.get("source_ref") != line.source_ref
-        or document.get("channel") not in {"stable", "next"}
+        or document.get("source_ref") not in line.trusted_source_refs
+        or document.get("channel") not in load_policy()["channels"]
     ):
         raise ValueError(
             "embedded release request differs from its controller or release line"
@@ -96,7 +96,7 @@ def verify_identity(
         controller,
         git(root, "rev-parse", "FETCH_HEAD"),
     )
-    git(root, "fetch", "--no-tags", "origin", line.source_ref)
+    git(root, "fetch", "--no-tags", "origin", document["source_ref"])
     source_head = git(root, "rev-parse", "FETCH_HEAD")
     git(root, "merge-base", "--is-ancestor", document["source_ref_head"], source_head)
     git(root, "merge-base", "--is-ancestor", commit, document["source_ref_head"])
@@ -110,7 +110,7 @@ def verify_identity(
         "tag": tag,
         # Authenticate prerelease inputs too, but never admit them to registry
         # preparation, dispatch, or credential-bearing publication jobs.
-        "publish": str(document["channel"] == "stable").lower(),
+        "publish": str(embedded_publication_enabled(channel)).lower(),
     }
 
 

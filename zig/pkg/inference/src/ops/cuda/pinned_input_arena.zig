@@ -20,29 +20,56 @@ const context = @import("context.zig");
 const buffer = @import("buffer.zig");
 const driver = @import("driver.zig");
 const memory = @import("../../runtime/tier/memory.zig");
+const Quota = @import("cache_quota.zig").Quota;
+const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 
 pub const capacity: usize = 32 * 1024 * 1024;
 pub const Arena = struct {
     host: buffer.HostBuffer = .{},
     event: driver.CUevent = null,
-    lease: ?memory.AdmissionLease = null,
+    quota: Quota = .none,
     offset: usize = 0,
     pending: bool = false,
     failed: bool = false,
     wraps: usize = 0,
 
+    /// Explicit legacy raw/outside entry. Managed callers supply current B.
     pub fn clear(self: *Arena, ctx: *context.CudaContext) !void {
+        try self.quota.validateLegacyRaw();
+        return self.clearWithCleanup(ctx, .{ .outside_execution = true });
+    }
+    pub fn clearWithCleanup(self: *Arena, ctx: *context.CudaContext, current: Cleanup) !void {
+        try self.quota.validateCleanup(current); // before any SDK mutation
+        try self.clearPayloadChecked(ctx);
+        var retired = self.quota;
+        self.* = .{}; // consume old handles before any external refund callback
+        retired.releaseAfterSdkDeath(current) catch |err| {
+            // Validation/registration failures precede all callbacks. Retain
+            // the pure old charge for exact retry; actual SDK payload is dead.
+            self.quota = retired;
+            return err;
+        };
+    }
+    /// Actual payload death only. A containing metadata owner moves/releases
+    /// the SAME quota after its own mutex unlock; no quota callback here.
+    pub fn clearPayloadChecked(self: *Arena, ctx: *context.CudaContext) !void {
         errdefer self.failed = true;
         if (self.failed) {
             try ctx.synchronize();
         } else if (self.pending) {
             try ctx.makeCurrent();
-            try ctx.driver.check(ctx.driver.fns.cuEventSynchronize(self.event));
+            try ctx.driver.check(ctx.synchronizeEventResult(self.event));
         }
         try self.host.freeChecked(ctx);
-        ctx.destroyEvent(self.event);
-        if (self.lease) |*lease| lease.release();
-        self.* = .{};
+        if (self.event != null) {
+            try ctx.makeCurrent();
+            if (ctx.driver.fns.cuEventDestroy(self.event) != driver.CUDA_SUCCESS) return error.CudaDriverError;
+            self.event = null;
+        }
+        self.offset = 0;
+        self.pending = false;
+        self.failed = false;
+        self.wraps = 0;
     }
 
     pub fn deinit(self: *Arena, ctx: *context.CudaContext) void {
@@ -53,38 +80,96 @@ pub const Arena = struct {
         };
     }
 
-    pub fn upload(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, bytes: []const u8) !bool {
-        if (self.failed or bytes.len == 0 or bytes.len > capacity or ctx.debug_graph_capture_active) return false;
+    /// Caller owns a cold-funded token and the actual current execution B.
+    /// Optional host/event allocation failure declines only before any copy.
+    pub fn prepareAdmitted(self: *Arena, ctx: *context.CudaContext, lease: *@import("prepared_cache.zig").Lease, current: Cleanup) !bool {
+        return self.prepareAdmittedForKind(ctx, lease, current, .pinned_metadata_host);
+    }
+    pub fn prepareAdmittedForKind(self: *Arena, ctx: *context.CudaContext, lease: *@import("prepared_cache.zig").Lease, current: Cleanup, kind: @import("prepared_cache.zig").Auxiliary.Kind) !bool {
+        if (kind != .pinned_metadata_host and kind != .pinned_input_host) return error.InvalidPreparedCacheAmount;
+        if (self.host.ptr != null or self.event != null or self.quota.hasLease() or self.failed) return error.InvalidCacheRetirementState;
+        // A typed ready-token borrow is synchronous: validate its actual bound
+        // phase, exact host-only role/amounts and NOW B before any SDK allocation.
+        try lease.validatePinnedHost(kind, capacity, current);
+        self.host = buffer.HostBuffer.alloc(ctx, capacity) catch return false;
+        self.quota = lease.publishQuota();
+        self.event = ctx.createStreamEvent() catch {
+            try self.clearWithCleanup(ctx, current);
+            return false;
+        };
+        return true;
+    }
+    /// Upload an immutable checkpoint tensor with a bounded pinned working
+    /// set. The arena tracks the asynchronous source bytes across wraparound.
+    pub fn uploadWeight(self: *Arena, ctx: *context.CudaContext, bytes: []const u8) !buffer.DeviceBuffer {
+        var result = try buffer.DeviceBuffer.allocWithPurpose(ctx, bytes.len, .model_cache);
+        errdefer {
+            ctx.synchronize() catch {};
+            result.free(ctx);
+        }
+        try self.copyWeight(ctx, result, bytes);
+        return result;
+    }
+
+    /// Fill a preallocated region of a resident checkpoint tensor.
+    pub fn copyWeight(self: *Arena, ctx: *context.CudaContext, destination: buffer.DeviceBuffer, bytes: []const u8) !void {
+        if (bytes.len == 0) return;
+        if (destination.ptr == 0 or bytes.len > destination.len) return error.InvalidShape;
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const len = @min(capacity, bytes.len - offset);
+            const dst: buffer.DeviceBuffer = .{ .ptr = destination.ptr + offset, .len = len, .borrowed = true };
+            if (!try self.uploadUnadmitted(ctx, dst, bytes[offset..][0..len])) return error.PinnedWeightStagingUnavailable;
+            offset += len;
+        }
+    }
+    pub fn uploadUnadmitted(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, bytes: []const u8) !bool {
+        if (ctx.video_cache_budget.admission != null or self.quota.hasLease()) return false;
+        if (!self.canUpload(ctx, bytes)) return false;
         if (device.ptr == 0 or device.len < bytes.len) return error.InvalidShape;
         if (self.host.ptr == null) {
-            var lease: ?memory.AdmissionLease = null;
-            if (ctx.video_cache_budget.admission) |policy|
-                lease = policy.controller.tryAcquire(.gpu, policy.limits, .{ .host_scratch_bytes = capacity }, policy.check_live_memory) catch return false;
-            const host = buffer.HostBuffer.alloc(ctx, capacity) catch {
-                if (lease) |*owned| owned.release();
-                return false;
-            };
-            self.host = host;
-            self.lease = lease;
+            self.host = buffer.HostBuffer.alloc(ctx, capacity) catch return false;
             self.event = ctx.createStreamEvent() catch {
                 self.clear(ctx) catch {};
                 return false;
             };
         }
+        return self.uploadPrepared(ctx, device, bytes);
+    }
+    fn canUpload(self: *const Arena, ctx: *const context.CudaContext, bytes: []const u8) bool {
+        return !self.failed and bytes.len != 0 and bytes.len <= capacity and !ctx.debug_graph_capture_active;
+    }
+    /// No allocation or supplier on a managed numerical upload.
+    pub fn uploadPrepared(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, bytes: []const u8) !bool {
+        const Copy = struct {
+            data: []const u8,
+            fn fill(input: @This(), slot: []u8) !bool {
+                @memcpy(slot, input.data);
+                return true;
+            }
+        };
+        return self.fillAndUpload(ctx, device, bytes.len, Copy{ .data = bytes });
+    }
+
+    /// Fill this slot only after its preceding DMA has retired. All source
+    /// writes, including a strided gather, go directly into pinned memory.
+    pub fn fillAndUpload(self: *Arena, ctx: *context.CudaContext, device: buffer.DeviceBuffer, len: usize, source: anytype) !bool {
+        if (self.failed or ctx.debug_graph_capture_active or self.host.ptr == null or self.event == null or len == 0 or len > self.host.len) return false;
+        if (device.ptr == 0 or device.len < len) return error.InvalidShape;
         var start = std.mem.alignForward(usize, self.offset, 256);
-        if (start > capacity - bytes.len) {
+        if (start > self.host.len - len) {
             // The event follows every copy in this arena, but precedes any
             // subsequent encoder/decoder work. Only those copies own bytes.
             if (self.pending) {
                 try ctx.makeCurrent();
-                try ctx.driver.check(ctx.driver.fns.cuEventSynchronize(self.event));
+                try ctx.driver.check(ctx.synchronizeEventResult(self.event));
                 self.pending = false;
             }
             self.wraps += 1;
             start = 0;
         }
-        const slot = self.host.bytes()[start..][0..bytes.len];
-        @memcpy(slot, bytes);
+        const slot = self.host.bytes()[start..][0..len];
+        if (!try source.fill(slot)) return false;
         self.pending = true;
         errdefer {
             if (ctx.synchronize()) |_| {
@@ -93,7 +178,7 @@ pub const Arena = struct {
         }
         try device.copyFromHost(ctx, slot);
         try ctx.recordEvent(self.event);
-        self.offset = start + bytes.len;
+        self.offset = start + len;
         return true;
     }
 };
@@ -108,6 +193,7 @@ test "LightOnOCR3 CUDA pinned input wrap preserves queued bytes without draining
         var producer_ran: bool = false;
         var stream_waits: usize = 0;
         var reject_free: bool = false;
+        var reject_event: bool = false;
         fn setCurrent(_: driver.CUcontext) callconv(.c) driver.CUresult {
             return driver.CUDA_SUCCESS;
         }
@@ -136,7 +222,7 @@ test "LightOnOCR3 CUDA pinned input wrap preserves queued bytes without draining
             return driver.CUDA_SUCCESS;
         }
         fn destroy(_: driver.CUevent) callconv(.c) driver.CUresult {
-            return driver.CUDA_SUCCESS;
+            return if (reject_event) 1 else driver.CUDA_SUCCESS;
         }
         fn freeHost(_: ?*anyopaque) callconv(.c) driver.CUresult {
             return if (reject_free) 1 else driver.CUDA_SUCCESS;
@@ -145,8 +231,10 @@ test "LightOnOCR3 CUDA pinned input wrap preserves queued bytes without draining
     const storage = try std.testing.allocator.alloc(u8, capacity);
     defer std.testing.allocator.free(storage);
     var controller = memory.AdmissionController{};
-    var arena = Arena{ .lease = try controller.tryAcquire(.gpu, .{ .host_limit_bytes = capacity }, .{ .host_scratch_bytes = capacity }, false), .host = .{ .ptr = storage.ptr, .len = storage.len }, .event = @ptrFromInt(1), .offset = capacity - 256 };
+    var arena = Arena{ .quota = Quota.fromRawAdmission(try controller.tryAcquire(.gpu, .{ .host_limit_bytes = capacity }, .{ .host_scratch_bytes = capacity }, false)), .host = .{ .ptr = storage.ptr, .len = storage.len }, .event = @ptrFromInt(1), .offset = capacity - 256 };
     var ctx: context.CudaContext = undefined;
+    ctx.observation.store(null, .release);
+    ctx.observation_enable_failed.store(false, .release);
     ctx.ctx = @ptrFromInt(1);
     ctx.stream = null;
     ctx.stats = .{};
@@ -164,15 +252,16 @@ test "LightOnOCR3 CUDA pinned input wrap preserves queued bytes without draining
     Fake.producer_ran = false;
     Fake.stream_waits = 0;
     Fake.reject_free = false;
+    Fake.reject_event = false;
     var source: [256]u8 = @splat(17);
     var first: [256]u8 = @splat(0);
     var second: [256]u8 = @splat(0);
-    try std.testing.expect(try arena.upload(&ctx, .{ .ptr = @intFromPtr(&first), .len = first.len }, &source));
+    try std.testing.expect(try arena.uploadPrepared(&ctx, .{ .ptr = @intFromPtr(&first), .len = first.len }, &source));
     @memset(&source, 29);
     // A producer queued after the upload is independent of its host bytes.
     Fake.commands[Fake.queued] = .{};
     Fake.queued += 1;
-    try std.testing.expect(try arena.upload(&ctx, .{ .ptr = @intFromPtr(&second), .len = second.len }, &source));
+    try std.testing.expect(try arena.uploadPrepared(&ctx, .{ .ptr = @intFromPtr(&second), .len = second.len }, &source));
     @memset(&source, 91);
     try std.testing.expectEqualSlices(u8, &@as([256]u8, @splat(17)), &first);
     try std.testing.expect(!Fake.producer_ran);
@@ -180,10 +269,15 @@ test "LightOnOCR3 CUDA pinned input wrap preserves queued bytes without draining
     try std.testing.expectEqual(@as(usize, 1), arena.wraps);
     Fake.reject_free = true;
     try std.testing.expectError(error.CudaDriverError, arena.clear(&ctx));
-    try std.testing.expect(arena.failed and arena.host.ptr != null and arena.lease != null);
+    try std.testing.expect(arena.failed and arena.host.ptr != null and arena.quota.hasLease());
     try std.testing.expectEqual(@as(usize, capacity), controller.snapshot().host_scratch_bytes);
-    try std.testing.expect(!try arena.upload(&ctx, .{ .ptr = @intFromPtr(&second), .len = second.len }, &source));
+    try std.testing.expect(!try arena.uploadPrepared(&ctx, .{ .ptr = @intFromPtr(&second), .len = second.len }, &source));
     Fake.reject_free = false;
+    Fake.reject_event = true;
+    try std.testing.expectError(error.CudaDriverError, arena.clear(&ctx));
+    try std.testing.expect(arena.failed and arena.host.ptr == null and arena.event != null and arena.quota.hasLease());
+    try std.testing.expectEqual(@as(usize, capacity), controller.snapshot().host_scratch_bytes);
+    Fake.reject_event = false;
     try arena.clear(&ctx);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
     try std.testing.expect(Fake.producer_ran);

@@ -22,6 +22,10 @@ const inference_process_supervisor = @import("antfly_platform").inference_proces
 
 const antfly_cloud_binary = "antfly-cloud";
 
+comptime {
+    build_info.embedMacosBundleIdentity("com.antflydb.antfly");
+}
+
 pub const std_options: std.Options = .{
     .logFn = structlog.logFn,
 };
@@ -69,7 +73,7 @@ fn mainImpl(init: std.process.Init) !void {
 
     const command = completion.findCommand(subcommand) orelse
         return runRuntimeUnit(.cli, subcommand, init, &args);
-    if (invocation.has_global_prefix and command.route != .cli)
+    if (invocation.has_global_prefix and command.route != .cli and command.route != .inference)
         return runRuntimeUnit(.cli, subcommand, init, &args);
 
     // Server-side subcommands dispatch into independently generated runtime
@@ -86,7 +90,7 @@ fn mainImpl(init: std.process.Init) !void {
         .inference => {
             var worker_lifetime = inference_process_supervisor.WorkerLifetime{};
             defer worker_lifetime.deinit(init.io);
-            if (try inference_process_supervisor.runIfNeeded(init, 2, &worker_lifetime)) return;
+            if (!invocation.has_global_prefix and try inference_process_supervisor.runIfNeeded(init, 2, &worker_lifetime)) return;
             return runRuntimeUnit(.inference, subcommand, init, &args);
         },
         .metadata => return runRuntimeUnit(.metadata, subcommand, init, &args),
@@ -172,9 +176,9 @@ fn isStandaloneSubcommand(subcommand: []const u8) bool {
     return command.route == .standalone;
 }
 
-test "legacy swarm subcommand selects the standalone runtime" {
+test "standalone selects the single-node runtime" {
     try std.testing.expect(isStandaloneSubcommand("standalone"));
-    try std.testing.expect(isStandaloneSubcommand("swarm"));
+    try std.testing.expect(!isStandaloneSubcommand("swarm"));
     try std.testing.expect(!isStandaloneSubcommand("data"));
 }
 
@@ -274,7 +278,12 @@ fn printUsage(argv0: []const u8) void {
         \\  agents         Run AI agents (retrieval, query-builder)
         \\  backup         Back up tables; inspect local backup files
         \\  restore        Restore tables from backup, including Lite *.aflite input
-        \\  storage        Manage table storage (migrate)
+        \\  sync           Stage a complete one-way Lite replacement
+        \\  storage        Manage table storage and recover vector blocks
+        \\  sources        Configure source inference
+        \\  secrets        Set an inference secret from stdin
+        \\  generators     Manage named source generators
+        \\  deciders       Manage named source deciders
         \\  connections    Manage provider connections (login, list, models, logout)
         \\  auth           Manage data-plane users, roles, permissions, row filters, and API keys
         \\  internal       Internal cluster management
@@ -282,6 +291,7 @@ fn printUsage(argv0: []const u8) void {
         \\  completion     Generate shell completions (bash, zsh, fish)
         \\
         \\client global options (before command or before its local options):
+        \\  --url <url>                  Server URL for client commands (overrides ANTFLY_URL)
         \\  --agent / --no-agent          Compact bounded JSON with completeness metadata
         \\  --fingerprint ordered|multiset     Compare complete received results (response-local)
         \\  --output auto|json|compact|table   Default: human tables; agent: compact envelope

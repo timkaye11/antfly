@@ -13,9 +13,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Termite-specific graph IR bridge.
+// Antfly Inference graph IR bridge.
 //
-// Connects the reusable `ml` graph library to termite's ComputeBackend
+// Connects the reusable `ml` graph library to the inference ComputeBackend
 // VTable. The tracing backend records ops into a Graph; the interpreter
 // replays a Graph through a real backend.
 
@@ -27,13 +27,15 @@ pub const seeded_training = @import("seeded_training.zig");
 pub const staged_training = @import("staged_training.zig");
 pub const multi_stage_training = @import("multi_stage_training.zig");
 pub const resident_training_program = @import("resident_training_program.zig");
-pub const runtime = @import("runtime.zig");
+pub const program = @import("../execution/program.zig");
+pub const executable = @import("../execution/executable.zig");
+pub const runtime = @import("../execution/graph_runtime.zig");
 pub const cache = @import("cache.zig");
 pub const executor_stats = @import("executor_stats.zig");
 pub const resident_ops = @import("resident_ops.zig");
 pub const partition = @import("partition.zig");
 pub const partition_export = @import("partition_export.zig");
-pub const buffer_plan = @import("buffer_plan.zig");
+pub const buffer_plan = @import("../execution/buffer_plan.zig");
 pub const device_mesh = @import("device_mesh.zig");
 pub const multi_executor = @import("multi_executor.zig");
 pub const native_partition_executor = @import("native_partition_executor.zig");
@@ -46,17 +48,23 @@ pub const quant_kernel_compiler = @import("quant_kernel_compiler.zig");
 pub const kernel_jit = @import("kernel_jit.zig");
 pub const quant_kernel_catalog = @import("quant_kernel_catalog.zig");
 pub const quant_kernel_model_catalog = @import("quant_kernel_model_catalog.zig");
+pub const quant_recipe = @import("quant_recipe.zig");
 pub const quant_kernel_metal_renderer = @import("quant_kernel_metal_renderer.zig");
-pub const model_runtime = @import("model_runtime.zig");
-pub const decode_state_runtime = @import("decode_state_runtime.zig");
-pub const live_model_executor = @import("live_model_executor.zig");
+pub const quant_kernel_wgsl_renderer = @import("quant_kernel_wgsl_renderer.zig");
+pub const model_runtime = @import("../execution/model_runtime.zig");
+pub const session_decoder = @import("../execution/session_decoder.zig");
+pub const decode_state_runtime = @import("../execution/decode_state_runtime.zig");
+pub const decode_batch = @import("../execution/decode_batch.zig");
+pub const decoder_work = @import("../execution/decoder_work.zig");
+pub const decoder_step_executor = @import("../execution/decoder_step_executor.zig");
+pub const live_model_executor = @import("../execution/live_model_executor.zig");
 pub const metal_command_planner = if (build_options.enable_metal) @import("metal_command_planner.zig") else struct {};
 pub const metal_executor = if (build_options.enable_metal) @import("metal_executor.zig") else struct {
     const std = @import("std");
     const backends = @import("../backends/backends.zig");
     const gpt_mod = @import("../models/gpt.zig");
     const runtime_root = @import("../runtime/root.zig");
-    const model_runtime_mod = @import("model_runtime.zig");
+    const model_runtime_mod = @import("../execution/model_runtime.zig");
 
     pub const TimingStats = struct {
         prefill_calls: u64 = 0,
@@ -94,6 +102,14 @@ pub const metal_executor = if (build_options.enable_metal) @import("metal_execut
     pub fn supportsSession(_: backends.Session) bool {
         return false;
     }
+
+    pub fn servesFamily(_: gpt_mod.ModelFamily) bool {
+        return false;
+    }
+
+    pub fn liveExecutorServes(_: backends.Session) bool {
+        return false;
+    }
     pub fn prewarmSharedDecoderRuntime(
         _: std.mem.Allocator,
         _: backends.Session,
@@ -112,7 +128,7 @@ pub const metal_executor = if (build_options.enable_metal) @import("metal_execut
     }
 };
 pub const execution = @import("execution.zig");
-pub const onnx_kv_cache = @import("onnx_kv_cache.zig");
+pub const onnx_kv_cache = @import("../execution/onnx_kv_cache.zig");
 pub const compiled_pjrt = if (build_options.enable_pjrt) @import("compiled_pjrt.zig") else struct {};
 pub const pjrt_compiler = if (build_options.enable_pjrt) @import("pjrt_compiler.zig") else struct {};
 pub const pjrt_executor = if (build_options.enable_pjrt) @import("pjrt_executor.zig") else struct {};
@@ -128,6 +144,7 @@ pub const distributed_training = @import("distributed_training.zig");
 pub const passes = @import("ml").graph.passes;
 
 test {
+    _ = @import("../ops/physical_storage.zig");
     _ = resident_training_program;
     _ = @import("resident_training_program_test.zig");
     _ = @import("resident_training_session_test.zig");
@@ -135,6 +152,8 @@ test {
     _ = @import("resident_training_session_failure_test.zig");
     _ = tracing_compute;
     _ = interpreter;
+    _ = program;
+    _ = executable;
     _ = runtime;
     _ = cache;
     _ = executor_stats;
@@ -156,8 +175,14 @@ test {
     _ = quant_kernel_catalog;
     _ = quant_kernel_model_catalog;
     _ = quant_kernel_metal_renderer;
+    _ = quant_kernel_wgsl_renderer;
+    _ = quant_recipe;
     _ = model_runtime;
+    _ = session_decoder;
     _ = decode_state_runtime;
+    _ = decode_batch;
+    _ = decoder_work;
+    _ = decoder_step_executor;
     _ = live_model_executor;
     if (build_options.enable_metal) {
         _ = metal_command_planner;

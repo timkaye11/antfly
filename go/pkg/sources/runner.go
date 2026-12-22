@@ -16,6 +16,7 @@
 package sources
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -55,6 +56,10 @@ type Identity struct {
 	Namespace string `json:"namespace,omitempty"`
 }
 type Source struct {
+	// URL selects a Microsoft browser path. Runner durably pins its IDs before
+	// publishing and rejects later URL/account/selection changes for this source.
+	URL           string                 `json:"url,omitempty"`
+	Knowledge     *KnowledgeDeclaration  `json:"knowledge,omitempty"`
 	Processing    *ProcessingDeclaration `json:"processing,omitempty"`
 	SearchVersion int                    `json:"search_version,omitempty"`
 	Artifacts     []ArtifactBinding      `json:"artifacts,omitempty"`
@@ -72,6 +77,10 @@ type Source struct {
 	Identity             Identity        `json:"identity,omitzero"`
 }
 type Runner struct {
+	// MicrosoftGraphKey opts into durable incremental topology with a private 32-byte key.
+	MicrosoftGraphKey func(context.Context, Source) ([]byte, error)
+	RetryQuarantined  bool
+	KnowledgeAudience string // Trusted deployment boundary, never source configuration.
 	// SourceID selects one source while retaining the complete profile/catalog.
 	// Filtering Profile.Sources would incorrectly retire unrelated bindings.
 	SourceID string
@@ -88,12 +97,22 @@ type Runner struct {
 	Publisher             *Publisher
 	Restart               bool
 }
+
+const projectedPageBatchCount = 64
+const projectedPageBatchBytes = 2 << 20
+
 type runState struct {
+	MicrosoftRowNamespace string `json:",omitempty"`
+	MicrosoftRekeyPending bool   `json:",omitempty"`
+	// Set when an owned plaintext row becomes protected. A later partial scan
+	// can omit that file, so only complete reconciliation may clear this fence.
+	MicrosoftRequiresFull                 bool `json:",omitempty"`
 	RecordFormat                          int
 	Version                               int
 	Endpoint, Table, SourceID, ConfigHash string
 	Owned                                 map[string]string
 	Pending                               *Inventory
+	PublicationProofs                     map[string]string `json:",omitempty"`
 	Published                             *Inventory
 	AcquisitionID                         string
 	StartedAt                             int64
@@ -162,6 +181,9 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 	if strings.TrimRight(r.Publisher.Endpoint, "/") != strings.TrimRight(r.Profile.Endpoint, "/") {
 		return fmt.Errorf("publisher endpoint does not match profile")
 	}
+	if err := r.resolveMicrosoftURLs(ctx); err != nil {
+		return err
+	}
 	catalog := Catalog{Version: 2, Endpoint: r.Profile.Endpoint, Principals: append([]string{}, r.Profile.Principals...)}
 	var existing Catalog
 	if err := loadJSON(r.CatalogPath, &existing, 32<<20); err == nil {
@@ -186,18 +208,35 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if alias == "" {
 			alias = source.ID
 		}
-		binding := Binding{SearchVersion: source.SearchVersion, Artifacts: source.Artifacts, ID: source.ID, Alias: alias, Table: source.Table, DocumentVersion: SourceRecordVersion, Fields: CanonicalDocumentFields(), Streams: source.Streams, Filter: SourceFilter(source.ID), Status: "pending"}
+		binding := Binding{Knowledge: source.Knowledge, SearchVersion: source.SearchVersion, Artifacts: source.Artifacts, ID: source.ID, Alias: alias, Table: source.Table, DocumentVersion: SourceRecordVersion, Fields: CanonicalDocumentFields(), Streams: source.Streams, Filter: SourceFilter(source.ID), Status: "pending"}
 		if len(binding.Streams) == 0 && source.Publication != "media" {
 			binding.Streams = DefaultSearchStreams(source.SearchVersion)
+		}
+		binding.Provider = r.Profile.Connections[source.Connection].Provider
+		if binding.Provider == ProviderGoogleWorkspace {
+			var cfg CollaborationConfig
+			if json.Unmarshal(source.Config, &cfg) == nil {
+				switch cfg.Resource {
+				case "drive":
+					binding.Provider = "google-drive"
+				case "gmail":
+					binding.Provider = "gmail"
+				case "calendar":
+					binding.Provider = "google-calendar"
+				}
+			}
 		}
 		binding.Publication = source.Publication
 		if binding.Publication == "" {
 			binding.Publication = "native"
 		}
 		if prior, ok := old[source.ID]; ok && prior.Table == source.Table && binding.SameRecordLayout(prior) {
+			binding.AcquisitionID = prior.AcquisitionID
 			binding.Status = prior.Status
+			binding.LastSync = prior.LastSync
 			binding.ValidUntil = prior.ValidUntil
 			binding.PublishedRevision = prior.PublishedRevision
+			binding.SyncErrorCode = prior.SyncErrorCode
 		}
 		catalog.Sources = append(catalog.Sources, binding)
 	}
@@ -223,36 +262,64 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 			continue
 		}
 		if source.Processing != nil {
-			if err := r.Publisher.EnsureTable(ctx, source.Table); err != nil {
+			if err := r.Publisher.EnsureProfileTable(ctx, source.Table, r.Profile.Sources); err != nil {
 				return err
 			}
-			if err := ReconcileProcessing(ctx, r.Publisher, source.Table, source.Processing); err != nil {
+			if err := ReconcileSourceSearch(ctx, r.Publisher, source, r.KnowledgeAudience); err != nil {
+				return err
+			}
+		} else if source.Knowledge != nil {
+			if err := ValidateInstalledKnowledge(ctx, r.Publisher, Binding{Table: source.Table, Knowledge: source.Knowledge}, r.KnowledgeAudience); err != nil {
 				return err
 			}
 		}
-		catalog.Sources[i].Status = "syncing"
-		catalog.Sources[i].PublishedRevision = ""
-		catalog.Sources[i].ValidUntil = nil
+
+		connection := r.Profile.Connections[source.Connection]
+		retained, canRetain := r.retainedMicrosoftBinding(source, connection, catalog.Sources[i])
+		if canRetain {
+			catalog.Sources[i] = retained
+		} else {
+			catalog.Sources[i].AcquisitionID = ""
+			catalog.Sources[i].Status = "syncing"
+			catalog.Sources[i].PublishedRevision = ""
+			catalog.Sources[i].ValidUntil = nil
+			catalog.Sources[i].SyncErrorCode = ""
+		}
 		if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
 			return err
 		}
-		connection := r.Profile.Connections[source.Connection]
-		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, "", *source.Permissions)); err != nil {
+		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, catalog.Sources[i].PublishedRevision, *source.Permissions)); err != nil {
 			return err
 		}
 		started, revision, err := r.syncSource(ctx, source, connection)
 		if err != nil {
-			catalog.Sources[i].Status = "stale"
-			return errors.Join(err, store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, "", *source.Permissions)), writeJSON(r.CatalogPath, catalog, 32<<20))
+			if canRetain && !microsoftConfirmedDenial(err) && *retained.ValidUntil > time.Now().Unix() {
+				catalog.Sources[i] = retained
+				catalog.Sources[i].SyncErrorCode = microsoftSyncErrorCode(err)
+			} else {
+				catalog.Sources[i].AcquisitionID = ""
+				catalog.Sources[i].Status = "stale"
+				catalog.Sources[i].PublishedRevision = ""
+				catalog.Sources[i].ValidUntil = nil
+			}
+			if connection.Provider == ProviderMicrosoft365 {
+				catalog.Sources[i].SyncErrorCode = microsoftSyncErrorCode(err)
+			}
+			return errors.Join(err, store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, catalog.Sources[i].PublishedRevision, *source.Permissions)), writeJSON(r.CatalogPath, catalog, 32<<20))
 		}
-		ttl := source.PermissionTTLSeconds
-		if ttl == 0 {
-			ttl = 900
-		}
+		catalog.Sources[i].SyncErrorCode = ""
+		ttl := sourcePermissionTTL(source, connection.Provider)
 		until := started + int64(ttl)
 		// Each successful publication gets a new fence even for an unchanged inventory.
 		revision += ":" + rand.Text()
+		if source.Knowledge != nil {
+			catalog.Sources[i].AcquisitionID, err = sourceAcquisitionIdentity(source, connection)
+			if err != nil {
+				return err
+			}
+		}
 		catalog.Sources[i].PublishedRevision = revision
+		catalog.Sources[i].LastSync = time.Now().Unix()
 		catalog.Sources[i].Status = "searchable"
 		catalog.Sources[i].ValidUntil = &until
 		if err := store.Publish(ctx, NewCatalogRecord(catalog.Sources[i], connection.Provider, revision, *source.Permissions)); err != nil {
@@ -261,6 +328,36 @@ func (r *Runner) syncLocked(ctx context.Context) error {
 		if err := writeJSON(r.CatalogPath, catalog, 32<<20); err != nil {
 			return err
 		}
+		// Tie the completed acquisition to the catalog fence only after both
+		// publications succeed. A crash before this checkpoint fails closed.
+		identity, err := sourceAcquisitionIdentity(source, connection)
+		if err != nil {
+			return err
+		}
+		receipt := completedPublication{Identity: identity, Revision: revision, Endpoint: r.Profile.Endpoint, Table: source.Table, SourceID: source.ID}
+		if connection.Provider == ProviderMicrosoft365 {
+			receipt.MicrosoftAuditedAt = started
+		}
+		if connection.Provider == ProviderMicrosoft365 && r.MicrosoftGraphKey != nil {
+			receipt.MicrosoftGraph, err = r.microsoftGraphPublicationReference(source, connection)
+			if err != nil {
+				return err
+			}
+		}
+		if err := writeJSON(filepath.Join(r.StateDir, source.ID+".publication.json"), receipt, 1<<20); err != nil {
+			return err
+		}
+		if connection.Provider == ProviderMicrosoft365 {
+			if receipt.MicrosoftGraph != nil {
+				if err := r.finishMicrosoftDelta(ctx, source, connection, receipt); err != nil {
+					return err
+				}
+			}
+			if err := r.markMicrosoftCoveragePublished(source); err != nil {
+				return err
+			}
+		}
+
 	}
 	return nil
 }
@@ -286,6 +383,9 @@ func (r *Runner) validate() error {
 		}
 		if !canonicalID(s.ID) || seen[s.ID] || s.Table == "" || strings.ContainsAny(s.Table, "\x00\r\n") || s.Table == "." || s.Table == ".." || s.Permissions == nil {
 			return fmt.Errorf("source needs a unique UUID, destination and explicit permissions")
+		}
+		if err := ValidateKnowledgeProcessing(s.Knowledge, s.Processing, r.KnowledgeAudience); err != nil {
+			return err
 		}
 		if err := ValidateProcessing(s.Processing); err != nil {
 			return err
@@ -337,6 +437,7 @@ func canonicalID(id string) bool {
 func sourceConfigurationHash(source Source, connection Connection) (string, error) {
 	source.Alias = ""
 	source.Streams = nil // Search/producer bindings do not change acquired bytes.
+	source.Knowledge = nil
 	source.Artifacts = nil
 	source.SearchVersion = 0
 	source.Processing = nil
@@ -355,8 +456,12 @@ func sourceConfigurationHash(source Source, connection Connection) (string, erro
 
 func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection) (started int64, resultRevision string, failure error) {
 	phase := "load_state"
+	forceWithdrawal := false
 	defer func() {
 		if failure != nil {
+			if forceWithdrawal {
+				failure = errors.Join(errMicrosoftProtectedRetained, failure)
+			}
 			failure = &sourceSyncError{sourceID: s.ID, phase: phase, cause: failure}
 		}
 	}()
@@ -371,7 +476,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	}
 	state := runState{Version: 1, Endpoint: r.Profile.Endpoint, Table: s.Table, SourceID: s.ID, ConfigHash: hash, Owned: map[string]string{}}
 	var persisted runState
-	if err := loadJSON(statePath, &persisted, 256<<20); err == nil {
+	if err := loadRootJSON(r.StateDir, s.ID+".json", &persisted, 256<<20); err == nil {
 		if persisted.Version != 1 || persisted.Endpoint != state.Endpoint || persisted.Table != s.Table || persisted.SourceID != s.ID {
 			return 0, "", fmt.Errorf("source state belongs to another destination")
 		}
@@ -379,6 +484,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			return 0, "", fmt.Errorf("unsupported source record format")
 		}
 		state = persisted
+		forceWithdrawal = state.MicrosoftRequiresFull
 		if connection.Provider == ProviderGoogleWorkspace && state.ConfigHash != hash {
 			legacyHash, err := sourceConfigurationHash(s, connection)
 			if err != nil {
@@ -395,6 +501,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 				return 0, "", fmt.Errorf("source configuration changed during a pinned run; use --restart")
 			}
 			state.Pending = nil
+			state.PublicationProofs = nil
 			state.ConfigHash = hash
 			state.Published = nil
 			state.AcquisitionID = ""
@@ -411,14 +518,21 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if len(state.Owned) > maxOwnedSourceObjects {
 		return 0, "", fmt.Errorf("source ownership exceeds budget")
 	}
-	request := Request{SourceNamespace: "job/" + s.ID, Config: s.Config, Mode: ImportModeSource}
+	request := Request{SourceNamespace: "job/" + s.ID, Config: s.Config, Mode: ImportModeSource, RetryQuarantined: r.RetryQuarantined}
 	for id := range state.Owned {
 		if !ownedID(id, request.SourceNamespace) {
 			return 0, "", fmt.Errorf("invalid persisted ownership identity")
 		}
 	}
 	journalPath := statePath + ".owned"
-	if err := replayOwnership(journalPath, request.SourceNamespace, state.Owned); err != nil {
+	// A committed or restarted run has no proofs to recover. Ownership
+	// events still apply, even when their publication never completed.
+	if state.Pending == nil || r.Restart {
+		state.PublicationProofs = nil
+	} else if state.PublicationProofs == nil {
+		state.PublicationProofs = map[string]string{}
+	}
+	if err := replaySourceJournal(journalPath, request.SourceNamespace, state.Owned, state.PublicationProofs); err != nil {
 		return 0, "", err
 	}
 	phase = "connect"
@@ -447,18 +561,63 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		}
 		c.Cache = &FileAcquisitionCache{Directory: filepath.Join(r.StateDir, "acquisition", s.ID, acquisitionKey(state.AcquisitionID))}
 		c.ContentStore = &FileAcquisitionContentStore{Directory: filepath.Join(r.StateDir, "content", s.ID)}
+
+		if connection.Provider == ProviderMicrosoft365 {
+			c.microsoftDelta, err = r.prepareMicrosoftDelta(ctx, s, connection, c)
+			if err != nil {
+				return 0, "", err
+			}
+			previousHook := c.OnQuarantine
+			c.OnQuarantine = func(ctx context.Context, entry CoverageEntry) error {
+				if _, owned := state.Owned[entry.Item.ID]; owned && entry.Reason == string(microsoftProtected) && !state.MicrosoftRequiresFull {
+					forceWithdrawal = true
+					state.MicrosoftRequiresFull = true
+					// --restart may have discarded an older pending manifest in memory.
+					// Persist that decision along with the requirement to reconcile.
+					if err := errors.Join(writeJSON(statePath, state, 256<<20), r.withdrawMicrosoftProtected(ctx, s, entry)); err != nil {
+						return err
+					}
+				}
+				if previousHook != nil {
+					return previousHook(ctx, entry)
+				}
+				return nil
+			}
+		}
 	}
 	if r.Restart {
 		state.Pending = nil
+		state.PublicationProofs = nil
+	}
+	if connection.Provider == ProviderMicrosoft365 && state.MicrosoftRowNamespace != s.Identity.Namespace {
+		// An interrupted rekey may leave rows in both namespaces. Only a full
+		// scoped reconciliation can retire the old keys, even after --restart.
+		state.MicrosoftRekeyPending = state.MicrosoftRekeyPending || len(state.Owned) > 0
+		state.MicrosoftRowNamespace = s.Identity.Namespace
 	}
 	phase = "enumerate"
 	if state.Pending == nil {
 		enumerationStarted := time.Now().Unix()
 		inventory, err := connector.Enumerate(ctx, request)
+
+		if connection.Provider == ProviderMicrosoft365 && inventory.Coverage != nil {
+			if reportErr := r.recordMicrosoftCoverage(s, inventory.Coverage, false); reportErr != nil {
+				return 0, "", reportErr
+			}
+			if (err != nil || !inventory.Authoritative) && microsoftProtectedOwned(inventory, state.Owned) {
+				err = errors.Join(errMicrosoftProtectedRetained, err)
+			}
+		}
 		if err != nil {
 			return 0, "", err
 		}
-		if !inventory.Authoritative || len(inventory.Objects) > sourceInventoryLimit(connection.Provider) {
+		if state.MicrosoftRekeyPending && !inventory.Authoritative {
+			return 0, "", ErrInventoryIncomplete
+		}
+		if state.MicrosoftRequiresFull && !inventory.Authoritative {
+			return 0, "", errMicrosoftProtectedRetained
+		}
+		if !publishableInventory(connection.Provider, s.Config, inventory) || len(inventory.Objects) > sourceInventoryLimit(connection.Provider) {
 			return 0, "", fmt.Errorf("complete authoritative inventory required")
 		}
 		seen := map[string]bool{}
@@ -482,7 +641,7 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := restoreInventoryRelativeKeys(s, connection.Provider, state.Pending); err != nil {
 		return 0, "", err
 	}
-	if !state.Pending.Authoritative || len(state.Pending.Objects) > sourceInventoryLimit(connection.Provider) {
+	if !publishableInventory(connection.Provider, s.Config, *state.Pending) || len(state.Pending.Objects) > sourceInventoryLimit(connection.Provider) {
 		return 0, "", fmt.Errorf("invalid persisted inventory authority")
 	}
 	seenPending := map[string]bool{}
@@ -491,6 +650,54 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 			return 0, "", fmt.Errorf("invalid persisted inventory identity")
 		}
 		seenPending[item.ID] = true
+	}
+
+	var additivePublication *Inventory
+	if state.Pending.AdditiveOnly {
+		if state.MicrosoftRekeyPending {
+			return 0, "", ErrInventoryIncomplete
+		}
+		merged, err := mergeAdditiveInventory(state.Published, *state.Pending, sourceInventoryLimit(connection.Provider))
+		if err != nil {
+			return 0, "", err
+		}
+		// A restarted/lost-ack run can own rows absent from the last committed
+		// manifest. Never renew a lease while such rows evade the union's audit;
+		// a complete delta must first reconcile or re-adopt them.
+		audited := map[string]bool{}
+		for _, item := range merged.Objects {
+			audited[item.ID] = true
+			if !seenPending[item.ID] && state.Owned[item.ID] != item.Revision {
+				return 0, "", ErrInventoryIncomplete
+			}
+		}
+		for id := range state.Owned {
+			if !audited[id] {
+				return 0, "", ErrInventoryIncomplete
+			}
+		}
+		additivePublication = &merged
+	}
+
+	if connection.Provider == ProviderMicrosoft365 && state.Pending.Coverage != nil {
+		if err := r.recordMicrosoftCoverage(s, state.Pending.Coverage, false); err != nil {
+			return 0, "", err
+		}
+
+		if microsoftProtectedOwned(*state.Pending, state.Owned) {
+			forceWithdrawal = true
+			for _, entry := range state.Pending.Coverage.Entries {
+				if _, owned := state.Owned[entry.Item.ID]; owned && entry.Reason == string(microsoftProtected) {
+					if err := r.withdrawMicrosoftProtected(ctx, s, entry); err != nil {
+						return 0, "", err
+					}
+					break
+				}
+			}
+		}
+		if !state.Pending.Authoritative && microsoftProtectedOwned(*state.Pending, state.Owned) {
+			return 0, "", errMicrosoftProtectedRetained
+		}
 	}
 	phase = "validate_inventory"
 	if err := connector.ValidateInventory(ctx, request, *state.Pending); err != nil {
@@ -507,12 +714,59 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	if err := resetOwnershipJournal(journalPath); err != nil {
 		return 0, "", err
 	}
-	if err := r.Publisher.EnsureTable(ctx, s.Table); err != nil {
+	if err := r.Publisher.EnsureProfileTable(ctx, s.Table, r.Profile.Sources); err != nil {
 		return 0, "", err
 	}
 	writer, err := NewSyncWriterWithIdentity(r.Publisher, s.Table, s.ID, s.Identity.Namespace, state.Pending.Objects, state.Pending.Authoritative)
 	if err != nil {
 		return 0, "", err
+	}
+	// Projected pages can resume from verified rows because both their bytes
+	// and citation metadata have provider revisions. Recheck access before
+	// reusing any published rows.
+	var projectedPages bool
+	itemsToPublish := state.Pending.Objects
+	if google, ok := connector.(*GoogleConnector); ok && google.ProviderName == ProviderGCS {
+		config, err := decodeSourceConfig[GoogleConfig](request.Config)
+		if err != nil {
+			return 0, "", err
+		}
+		projectedPages = config.PageProvenance
+		if projectedPages {
+			if len(state.PublicationProofs) > 0 {
+				phase = "restore_publication"
+				restored, err := writer.matchPublicationProofs(ctx, state.PublicationProofs)
+				if err != nil {
+					return 0, "", err
+				}
+				if len(restored) > 0 {
+					restoredItems := make([]Item, 0, len(restored))
+					itemsToPublish = make([]Item, 0, len(state.Pending.Objects)-len(restored))
+					for _, item := range state.Pending.Objects {
+						key, err := IdentityKey(s.ID, s.Identity.Namespace, relativeKeyFor(s.ID, item), item.ID)
+						if err != nil {
+							return 0, "", err
+						}
+						if _, ok := restored[key]; ok {
+							restoredItems = append(restoredItems, item)
+						} else {
+							itemsToPublish = append(itemsToPublish, item)
+						}
+					}
+					if err := google.validateGCSObjectAccess(ctx, request, restoredItems); err != nil {
+						return 0, "", err
+					}
+					writer.markPublicationVerified(restored)
+				}
+				if len(restored) != len(state.PublicationProofs) {
+					state.PublicationProofs = restored
+					if err := writeJSON(statePath, state, 256<<20); err != nil {
+						return 0, "", err
+					}
+				}
+			}
+			writer.TrackPublicationProofs()
+		}
 	}
 	legacy := []string{}
 	if state.RecordFormat == 0 {
@@ -523,12 +777,49 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	}
 	phase = "publish"
 	selected := map[string]bool{}
-	var total int64
 	for _, item := range state.Pending.Objects {
+		selected[item.ID] = true
+	}
+	var total int64
+	var pageBytes int
+	page := map[string]Document{}
+	pageOwners := map[string]string{}
+	flush := func() error {
+		if len(page) == 0 {
+			return nil
+		}
+		if err := journalOwnership(journalPath, ownershipEvent{Add: pageOwners}); err != nil {
+			return err
+		}
+		if _, err := writer.Upsert(ctx, page); err != nil {
+			return err
+		}
+		proofs := make(map[string]string, len(page))
+		for key := range page {
+			proofs[key] = writer.PublicationProofs()[key]
+		}
+		if err := journalOwnership(journalPath, ownershipEvent{Proofs: proofs}); err != nil {
+			return err
+		}
+		clear(page)
+		clear(pageOwners)
+		pageBytes = 0
+		return nil
+	}
+	// Keep the aggregate read budget across retries as well as fresh reads.
+	if projectedPages {
+		for _, item := range state.Pending.Objects {
+			if item.Size < 0 || item.Size > 10<<30-total {
+				return 0, "", fmt.Errorf("invalid projected page size or source run exceeds 10 GiB")
+			}
+			total += item.Size
+		}
+		total = 0
+	}
+	for _, item := range itemsToPublish {
 		if err := ctx.Err(); err != nil {
 			return 0, "", err
 		}
-		selected[item.ID] = true
 		item.Metadata = cloneSourceMetadata(item.Metadata)
 		item.Metadata["connection_id"] = s.Connection
 		var doc Document
@@ -570,50 +861,71 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 		if _, exists := state.Owned[item.ID]; !exists && len(state.Owned) >= maxOwnedSourceObjects {
 			return 0, "", fmt.Errorf("source ownership exceeds budget; complete reconciliation before selecting more items")
 		}
-		if err := journalOwnership(journalPath, ownershipEvent{ID: item.ID, Revision: item.Revision}); err != nil {
-			return 0, "", err
-		}
-		state.Owned[item.ID] = item.Revision
-		if len(state.Owned) > maxOwnedSourceObjects {
-			return 0, "", fmt.Errorf("source ownership exceeds budget")
-		}
 		key, err := IdentityKey(s.ID, s.Identity.Namespace, relativeKeyFor(s.ID, item), item.ID)
 		if err != nil {
 			return 0, "", err
 		}
+		if projectedPages {
+			if len(page) > 0 && pageBytes+len(doc.Content) > projectedPageBatchBytes {
+				if err := flush(); err != nil {
+					return 0, "", err
+				}
+			}
+			page[key], pageOwners[item.ID] = doc, item.Revision
+			state.Owned[item.ID] = item.Revision
+			pageBytes += len(doc.Content)
+			if len(page) == projectedPageBatchCount || pageBytes >= projectedPageBatchBytes {
+				if err := flush(); err != nil {
+					return 0, "", err
+				}
+			}
+			continue
+		}
+		if err := journalOwnership(journalPath, ownershipEvent{ID: item.ID, Revision: item.Revision}); err != nil {
+			return 0, "", err
+		}
+		state.Owned[item.ID] = item.Revision
 		if _, err := writer.Upsert(ctx, map[string]Document{key: doc}); err != nil {
 			return 0, "", err
 		}
 	}
-	absent := []string{}
-	for id := range state.Owned {
-		if !selected[id] {
-			absent = append(absent, id)
-		}
-	}
-	sort.Strings(absent)
-	phase = "validate_absence"
-	if err := connector.ValidateAbsentSources(ctx, request, absent); err != nil {
+	phase = "publish"
+	if err := flush(); err != nil {
 		return 0, "", err
 	}
-	phase = "reconcile_deletions"
-	if _, err := writer.Finish(ctx); err != nil {
-		return 0, "", err
-	}
-	if len(legacy) > 0 {
-		if err := writer.RetireLegacy(ctx, legacy); err != nil {
+
+	if state.Pending.Authoritative {
+		absent := []string{}
+		for id := range state.Owned {
+			if !selected[id] {
+				absent = append(absent, id)
+			}
+		}
+		sort.Strings(absent)
+		phase = "validate_absence"
+		if err := connector.ValidateAbsentSources(ctx, request, absent); err != nil {
 			return 0, "", err
 		}
-	}
-	for start := 0; start < len(absent); start += 100 {
-		batch := absent[start:min(start+100, len(absent))]
-		if err := journalOwnership(journalPath, ownershipEvent{Delete: batch}); err != nil {
+		phase = "reconcile_deletions"
+		if _, err := writer.Finish(ctx); err != nil {
 			return 0, "", err
 		}
-		for _, id := range batch {
-			delete(state.Owned, id)
+		if len(legacy) > 0 {
+			if err := writer.RetireLegacy(ctx, legacy); err != nil {
+				return 0, "", err
+			}
+		}
+		for start := 0; start < len(absent); start += 100 {
+			batch := absent[start:min(start+100, len(absent))]
+			if err := journalOwnership(journalPath, ownershipEvent{Delete: batch}); err != nil {
+				return 0, "", err
+			}
+			for _, id := range batch {
+				delete(state.Owned, id)
+			}
 		}
 	}
+
 	revision := state.Pending.SourceRevision
 	if revision == "" {
 		raw, _ := json.Marshal(state.Pending)
@@ -622,18 +934,26 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	}
 	_, isCollaboration := connector.(*CollaborationConnector)
 	_, isDriveMedia := connector.(*driveMediaConnector)
-	if isCollaboration || isDriveMedia {
+	google, isGoogle := connector.(*GoogleConnector)
+	isGCS := isGoogle && google.ProviderName == ProviderGCS
+	if isCollaboration || isDriveMedia || isGCS {
 		phase = "audit_permissions"
-		ttl := s.PermissionTTLSeconds
-		if ttl == 0 {
-			ttl = 900
-		}
+		ttl := sourcePermissionTTL(s, connection.Provider)
 		checkedAt := time.Now()
 		auditCtx, cancel := context.WithTimeout(ctx, time.Duration(ttl)*time.Second)
-		err := connector.ValidateInventory(auditCtx, request, *state.Pending)
+		var auditErr error
+		if isGCS {
+			auditErr = google.validateGCSObjectAccess(auditCtx, request, state.Pending.Objects)
+		} else {
+			auditInventory := state.Pending
+			if additivePublication != nil {
+				auditInventory = additivePublication
+			}
+			auditErr = connector.ValidateInventory(auditCtx, request, *auditInventory)
+		}
 		cancel()
-		if err != nil {
-			return 0, "", err
+		if auditErr != nil {
+			return 0, "", auditErr
 		}
 		if time.Since(checkedAt) >= time.Duration(ttl)*time.Second {
 			return 0, "", fmt.Errorf("%w: source permission audit exceeded lease duration", context.DeadlineExceeded)
@@ -644,8 +964,21 @@ func (r *Runner) syncSource(ctx context.Context, s Source, connection Connection
 	}
 	phase = "commit_state"
 	state.Published = state.Pending
+	if additivePublication != nil {
+		state.Published = additivePublication
+		revision = additivePublication.SourceRevision
+	}
+
+	if connection.Provider == ProviderMicrosoft365 && state.Published.Coverage != nil {
+		if err := r.recordMicrosoftCoverage(s, state.Published.Coverage, false); err != nil {
+			return 0, "", err
+		}
+	}
 	state.Pending = nil
+	state.PublicationProofs = nil
 	state.AcquisitionID = ""
+	state.MicrosoftRekeyPending = false
+	state.MicrosoftRequiresFull = false
 	state.RecordFormat = 2
 	if err := writeJSON(statePath, state, 256<<20); err != nil {
 		return 0, "", err
@@ -679,7 +1012,14 @@ func ownedID(id, namespace string) bool {
 	return ok && scheme != "" && rest != "" && !strings.ContainsAny(id, "\x00\r\n")
 }
 func loadJSON(path string, out any, limit int64) error {
-	file, err := os.Open(path)
+	return loadRootJSON(filepath.Dir(path), filepath.Base(path), out, limit)
+}
+
+func loadRootJSON(dir, name string, out any, limit int64) error {
+	if !filepath.IsLocal(name) || filepath.Base(name) != name {
+		return fmt.Errorf("invalid state filename")
+	}
+	file, err := os.OpenInRoot(dir, name)
 	if err != nil {
 		return err
 	}
@@ -691,7 +1031,7 @@ func loadJSON(path string, out any, limit int64) error {
 	if int64(len(raw)) > limit {
 		return fmt.Errorf("JSON state exceeds budget")
 	}
-	return json.Unmarshal(raw, out)
+	return decodeJSONExact(raw, out)
 }
 func writeJSON(path string, value any, limit int64) error {
 	raw, err := json.Marshal(value)
@@ -738,6 +1078,22 @@ func writeJSON(path string, value any, limit int64) error {
 // Drive media uses the same inventory, access checks and revision-checked binary
 // reads as GoogleConnector, bypassing collaboration's text/OCR extraction.
 func publicationConnector(connector Connector, source Source) (Connector, error) {
+	if c, ok := connector.(*CollaborationConnector); ok && c.ProviderName == ProviderMicrosoft365 {
+		if source.Publication != "" && source.Publication != "text" {
+			return nil, errMicrosoftMedia
+		}
+		return connector, nil
+	}
+
+	if google, ok := connector.(*GoogleConnector); ok && google.ProviderName == ProviderGCS {
+		config, err := decodeSourceConfig[GoogleConfig](source.Config)
+		if err != nil {
+			return nil, err
+		}
+		if err := ValidatePageProvenancePublication(google.ProviderName, config, source.Publication); err != nil {
+			return nil, err
+		}
+	}
 	if source.Publication == "text" {
 		return connector, nil
 	}
@@ -823,6 +1179,9 @@ func (c *driveMediaConnector) Enumerate(ctx context.Context, request Request) (I
 }
 
 func UsesNativeResource(source Source, item Item) bool {
+	if item.SourceKind == ProviderMicrosoft365 {
+		return false
+	}
 	if source.Publication == "media" {
 		return true
 	}
@@ -843,4 +1202,49 @@ func UsesNativeResource(source Source, item Item) bool {
 // Provider authentication and resource allowlists remain the runtime's job.
 func PublicationConnector(connector Connector, source Source) (Connector, error) {
 	return publicationConnector(connector, source)
+}
+
+// Preserve opaque native configuration integers throughout profile persistence
+// and copying. Typed integer fields continue to use their ordinary decoders.
+func decodeJSONExact(raw []byte, out any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	if err := d.Decode(out); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("expected exactly one JSON value")
+	}
+	return nil
+}
+
+// Publication identity includes row keying as well as acquired content/access.
+// Processing-only edits are deliberately excluded; key migrations and provider
+// selection edits cannot reuse a previous publication's authority.
+func sourceAcquisitionIdentity(source Source, connection Connection) (string, error) {
+	// A management client may reorder JSON object keys without changing the
+	// selected acquisition. Preserve numbers while canonicalizing that witness.
+	if len(source.Config) > 0 {
+		var config any
+		if err := decodeJSONExact(source.Config, &config); err != nil {
+			return "", err
+		}
+		canonical, err := json.Marshal(config)
+		if err != nil {
+			return "", err
+		}
+		source.Config = canonical
+	}
+	if connection.Provider == ProviderGoogleWorkspace {
+		connection.Services = nil
+	}
+	hash, err := sourceConfigurationHash(source, connection)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal([]string{hash, source.Identity.Namespace})
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }

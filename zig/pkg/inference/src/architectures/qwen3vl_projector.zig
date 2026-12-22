@@ -26,6 +26,7 @@ const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const image = @import("../pipelines/image.zig");
 const image_work_control = @import("antfly_image").work_control;
+const temporal_patch = @import("../ops/temporal_patch_projection.zig");
 const ops = @import("../ops/ops.zig");
 const metal_compute_mod = @import("../ops/metal_compute.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
@@ -33,6 +34,7 @@ const gguf_format = @import("../gguf/format.zig");
 const tensor_store_mod = @import("../models/tensor_store.zig");
 const projector_format = @import("projector_format.zig");
 const projector_common = @import("gemma4_projector.zig");
+const qwen2vl_types = @import("qwen2vl_types.zig");
 const qwen3vl_plan = @import("qwen3vl_plan.zig");
 const gpt_arch = @import("gpt.zig");
 const gpt_config = @import("../models/gpt.zig");
@@ -46,26 +48,32 @@ const VisionFrameGroup = struct {
     cb: *const ComputeBackend,
     blocks: usize,
     streamed: bool = false,
-    owns_frame: bool = false,
+    frame: submission.Scope,
+    completion: submission.Pending,
     held: [4]?CT = @splat(null),
     count: usize = 0,
     pending: [4]?CT = @splat(null),
     pending_count: usize = 0,
-    submitted: bool = false,
     submits: usize = 0,
     waits: usize = 0,
     overlaps: usize = 0,
 
+    const submission = @import("../execution/submission.zig");
+
+    fn init(cb: *const ComputeBackend, blocks: usize, streamed: bool) VisionFrameGroup {
+        return .{ .cb = cb, .blocks = blocks, .streamed = streamed, .frame = .{ .backend = cb }, .completion = .{ .backend = cb } };
+    }
+
     fn begin(self: *@This(), enabled: bool) !void {
-        if (self.owns_frame) return;
-        if (self.streamed and !self.submitted and self.cb.decoderRuntimeHasSubmittedFrame()) return error.PreparedVisionUnavailable;
-        if (!enabled or self.cb.decoderRuntimeHasActiveFrame()) {
-            if (self.streamed) return error.PreparedVisionUnavailable;
-            return;
-        }
-        self.owns_frame = try self.cb.decoderRuntimeBeginFrame();
-        if (self.streamed and !self.owns_frame) return error.PreparedVisionUnavailable;
-        if (self.owns_frame and self.submitted) self.overlaps += 1;
+        if (self.frame.owns) return;
+        if (self.streamed and !self.completion.active and self.cb.decoderRuntimeHasSubmittedFrame())
+            return error.PreparedVisionUnavailable;
+        self.frame = if (enabled and self.streamed)
+            try submission.Scope.beginPipelined(self.cb)
+        else
+            try submission.Scope.beginIfNeeded(self.cb, enabled);
+        if (self.streamed and !self.frame.owns) return error.PreparedVisionUnavailable;
+        if (self.frame.owns and self.completion.active) self.overlaps += 1;
     }
 
     fn release(self: *@This()) void {
@@ -79,15 +87,14 @@ const VisionFrameGroup = struct {
     }
 
     fn wait(self: *@This()) !void {
-        if (!self.submitted) return;
-        try self.cb.decoderRuntimeWaitSubmittedFrame();
-        self.submitted = false;
+        if (!self.completion.active) return;
+        try self.completion.wait();
         self.waits += 1;
         self.releasePending();
     }
 
     fn finishBlock(self: *@This(), previous: CT, last: bool) !void {
-        if (!self.owns_frame) {
+        if (!self.frame.owns) {
             self.cb.free(previous);
             return;
         }
@@ -98,17 +105,14 @@ const VisionFrameGroup = struct {
                 // The active group's commands are encoded while its producer
                 // executes. Drain that producer before rotating either bank.
                 try self.wait();
-                try self.cb.decoderRuntimeSubmitFrame();
-                self.owns_frame = false;
-                self.submitted = true;
+                try self.frame.submitInto(&self.completion);
                 @memcpy(self.pending[0..self.count], self.held[0..self.count]);
                 self.pending_count = self.count;
                 self.count = 0;
                 self.submits += 1;
                 if (last) try self.wait();
             } else {
-                try self.cb.decoderRuntimeSubmitAndWaitFrame();
-                self.owns_frame = false;
+                try self.frame.finish();
                 self.submits += 1;
                 self.release();
             }
@@ -116,19 +120,19 @@ const VisionFrameGroup = struct {
     }
 
     fn deinit(self: *@This()) void {
-        if (self.owns_frame) self.cb.decoderRuntimeCancelFrame() catch {};
-        self.owns_frame = false;
+        self.frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
         // The active group's input can be an output of the submitted group.
         // Neither set may retire before that producer completes, even on error.
-        if (self.submitted) self.cb.decoderRuntimeWaitSubmittedFrame() catch {};
-        self.submitted = false;
+        self.completion.wait() catch {
+            if (self.completion.active) platform.inference_process_supervisor.restartWorker();
+        };
         self.releasePending();
         self.release();
     }
 };
 
 fn qwen3VlProfileEnabled() bool {
-    return platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE");
+    return platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE");
 }
 
 fn monotonicNowNs() u64 {
@@ -148,7 +152,30 @@ fn profileLap(enabled: bool, started_at: *u64) u64 {
     return elapsed;
 }
 
+/// One source of truth for multimodal scheduler and process-wide admission.
+/// Qwen3-VL probes encoded image headers and applies the exact smart-resize
+/// geometry used by its projector; no image is decoded or projected here.
+pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config) !Limits {
+    if (config.family != .qwen3_5) return .{};
+    const prep = try qwen2vl_types.loadPreprocessorConfig(allocator, model_dir);
+    if (prep.patch_size != config.vision_patch_size or prep.merge_size != config.vision_spatial_merge_size or
+        prep.temporal_patch_size != config.vision_temporal_patch_size or
+        prep.resample != .bicubic or
+        !prep.do_resize or !prep.do_normalize or !prep.do_rescale or !prep.do_convert_rgb or
+        !std.math.approxEqAbs(f32, prep.rescale_factor, 1.0 / 255.0, 1e-9) or
+        !std.mem.eql(f32, &prep.image_mean, &.{ 0.5, 0.5, 0.5 }) or
+        !std.mem.eql(f32, &prep.image_std, &.{ 0.5, 0.5, 0.5 })) return error.UnsupportedQwen2VlPreprocessorConfig;
+    // Preserve the shared projector safety cap for high-resolution pages.
+    const max_tokens = @min(try qwen2vl_types.maxImageTokenCount(prep), 4096);
+    const factor = @as(usize, prep.patch_size) * prep.merge_size;
+    const min_tokens = @max(@as(usize, 4), @as(usize, prep.min_pixels) / (factor * factor));
+    return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
+}
+
 pub const Limits = struct {
+    /// Qwen rejects undersized/extreme-aspect inputs. GLiDE smart-resizes any
+    /// positive dimensions within the encoded, pixel and visual token caps.
+    resize_policy: enum { qwen, glide } = .qwen,
     max_encoded_image_bytes: usize = 64 * 1024 * 1024,
     max_decoded_pixels: usize = 100_000_000,
     max_images: usize = 8,
@@ -159,11 +186,20 @@ pub const Limits = struct {
     max_merged_tokens: usize = 576,
     hard_max_merged_tokens: usize = 1024,
     /// Consecutive vision blocks retained by one Metal submission. Admission
-    /// charges this many complete block envelopes before execution.
+    /// charges the per-block live set for each retained block.
     metal_frame_blocks: u8 = 1,
-    /// One submitted plus one active group. Charge both complete envelopes.
+    /// One submitted plus one active group. Charge both sets of block intermediates.
     /// Restricted to one/two blocks per group; total retained blocks <= four.
     metal_frame_pipeline: bool = false,
+
+    pub fn forPrompt(self: Limits, expanded_limit: usize, image_count: usize) !Limits {
+        if (image_count == 0 or image_count > self.max_images) return error.ImageLimitExceeded;
+        const per_image_budget = expanded_limit / image_count;
+        if (per_image_budget < self.min_merged_tokens) return error.InputTokenLimitExceeded;
+        var limited = self;
+        limited.max_merged_tokens = @min(limited.max_merged_tokens, per_image_budget);
+        return limited;
+    }
 
     pub fn retainedFrameBlocks(self: Limits) usize {
         return @as(usize, self.metal_frame_blocks) * (if (self.metal_frame_pipeline) @as(usize, 2) else 1);
@@ -191,6 +227,29 @@ pub const AdmissionEstimate = struct {
     visual_tokens: usize,
     host_scratch_bytes: usize,
     backend_scratch_bytes: usize,
+    frame_workspace: FrameWorkspace = .{},
+};
+
+/// The CPU decodes and packs patches once before the first resident block.
+/// The Metal runtime owns at most one pair of packed QKV banks across all
+/// active and submitted blocks. Each bound is still included in the full
+/// image reservation, including while a completed bank is cached.
+pub const FrameWorkspace = struct {
+    host_preprocessing_bytes: usize = 0,
+    packed_qkv_bytes: usize = 0,
+
+    pub fn hostBlockBytes(self: FrameWorkspace, host_bytes: usize) !usize {
+        return std.math.sub(usize, host_bytes, self.host_preprocessing_bytes) catch error.VisionAdmissionExceeded;
+    }
+
+    pub fn hostPeak(self: FrameWorkspace, host_bytes: usize, blocks: usize) !usize {
+        return admissionAdd(self.host_preprocessing_bytes, try admissionMul(try self.hostBlockBytes(host_bytes), blocks));
+    }
+
+    pub fn backendPeak(self: FrameWorkspace, backend_bytes: usize, blocks: usize) !usize {
+        const block_bytes = std.math.sub(usize, backend_bytes, self.packed_qkv_bytes) catch return error.VisionAdmissionExceeded;
+        return admissionAdd(self.packed_qkv_bytes, try admissionMul(block_bytes, blocks));
+    }
 };
 
 fn admissionMul(a: usize, b: usize) !usize {
@@ -207,7 +266,19 @@ fn admissionF32Bytes(rows: usize, columns: usize) !usize {
 
 /// Probe untrusted image headers and derive the exact geometry used by the
 /// projector before scheduler or process-wide memory admission occurs.
-pub const AdmissionBackend = enum { generic, cuda };
+pub const AdmissionBackend = enum {
+    generic,
+    cuda,
+    metal,
+
+    pub fn forBackend(backend: @import("../backends/backends.zig").BackendType) AdmissionBackend {
+        return switch (backend) {
+            .cuda => .cuda,
+            .metal => .metal,
+            else => .generic,
+        };
+    }
+};
 
 pub fn estimateAdmission(
     images: []const []const u8,
@@ -218,15 +289,48 @@ pub fn estimateAdmission(
 }
 
 pub fn estimateAdmissionForBackend(images: []const []const u8, config: gpt_config.Config, limits: Limits, backend: AdmissionBackend) !AdmissionEstimate {
-    try limits.validate();
-    if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
     var dimensions: [64]image.EncodedImageInfo = undefined;
-    for (images, 0..) |bytes, index| {
-        if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-        dimensions[index] = try image.inspectEncodedForInference(bytes, null);
-    }
-    return estimateAdmissionForImageDimensionsWithBackend(dimensions[0..images.len], config, limits, backend);
+    return estimateAdmissionForImageDimensionsWithBackend(try inspectDimensions(images, limits, &dimensions), config, limits, backend);
 }
+
+fn inspectDimensions(images: []const []const u8, limits: Limits, storage: []image.EncodedImageInfo) ![]const image.EncodedImageInfo {
+    try limits.validate();
+    if (images.len == 0 or images.len > limits.max_images or images.len > storage.len) return error.ImageLimitExceeded;
+    for (images, storage[0..images.len]) |bytes, *info| {
+        if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
+        info.* = try image.inspectEncodedForInference(bytes, null);
+    }
+    return storage[0..images.len];
+}
+
+/// Request-owned header and processor snapshot used for admission and GPU workspace sizing.
+pub const PromptImages = struct {
+    limits: Limits,
+    dimensions: [(Limits{}).max_images]image.EncodedImageInfo = undefined,
+    count: usize,
+
+    pub fn inspect(images: []const []const u8, limits: Limits) !PromptImages {
+        var plan = PromptImages{ .limits = limits, .count = images.len };
+        _ = try inspectDimensions(images, limits, &plan.dimensions);
+        return plan;
+    }
+
+    pub fn estimate(self: *const PromptImages, config: gpt_config.Config, backend: AdmissionBackend) !AdmissionEstimate {
+        return estimateAdmissionForImageDimensionsWithBackend(self.dimensions[0..self.count], config, self.limits, backend);
+    }
+
+    /// Single-page broker key under the exact same prompt budget as projection.
+    pub fn batchGeometry(self: *const PromptImages, backend: ops.BackendKind, config: gpt_config.Config, expanded_limit: usize) !ResidentBatchGeometry {
+        if (self.count != 1) return error.UnsupportedBatchedVision;
+        return residentBatchGeometryForImage(backend, try configFromResidentModel(config), self.dimensions[0], try self.limits.forPrompt(expanded_limit, 1));
+    }
+
+    pub fn workspace(self: *const PromptImages, config: gpt_config.Config, expanded_limit: usize, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+        if (upload_limit == null and (!want_publication or self.count != 1)) return .{};
+        const limits = try self.limits.forPrompt(expanded_limit, self.count);
+        return planImageWorkspace(try configFromResidentModel(config), self.dimensions[0..self.count], limits, want_publication, upload_limit);
+    }
+};
 
 /// A closed Metal graph with these two qualified vision geometries can use
 /// the linear working bound below. Callers must enforce resident execution.
@@ -239,6 +343,19 @@ pub fn supportsResidentVisionBudget(config: gpt_config.Config) bool {
         config.vision_deepstack_visual_indexes_len == 0;
 }
 
+/// Ordinary still-image serving may require the bounded resident graph on
+/// these two released tower layouts. Other architectures keep their existing
+/// explicit tuning and conservative host-fallback admission.
+pub fn defaultResidentVisionBudget(config: gpt_config.Config) bool {
+    return config.hasQwen35VisionArchitectureContract() and supportsResidentVisionBudget(config) and
+        config.vision_patch_size == 16 and config.vision_temporal_patch_size == 2 and
+        config.vision_embed_dim == config.vision_hidden_size and config.vision_num_position_embeddings == 2304 and config.vision_use_gelu_tanh and
+        ((config.vision_hidden_size == 768 and config.vision_num_hidden_layers == 12 and config.hidden_size == 1024) or
+            (config.vision_hidden_size == 1024 and config.vision_num_hidden_layers == 24 and config.hidden_size == 2560));
+}
+
+const PackedVisionQkv = @import("antfly_tile").native_attention.PackedVisionQkv;
+
 fn estimateAdmissionForImageDimensions(
     dimensions: []const image.EncodedImageInfo,
     config: gpt_config.Config,
@@ -249,7 +366,8 @@ fn estimateAdmissionForImageDimensions(
 
 fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.EncodedImageInfo, config: gpt_config.Config, limits: Limits, backend: AdmissionBackend) !AdmissionEstimate {
     try limits.validate();
-    if (config.qwen35_metal_resident_vision and !supportsResidentVisionBudget(config)) return error.UnsupportedResidentVisionBudget;
+    const resident_metal = backend == .metal and config.qwen35_metal_resident_vision;
+    if (resident_metal and !supportsResidentVisionBudget(config)) return error.UnsupportedResidentVisionBudget;
     if (dimensions.len == 0 or dimensions.len > limits.max_images) return error.ImageLimitExceeded;
     if ((config.family != .qwen3_vl and config.family != .qwen3_5) or config.vision_patch_size == 0 or
         config.vision_spatial_merge_size == 0 or config.vision_hidden_size == 0 or
@@ -287,19 +405,20 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     const head_count: usize = config.vision_num_attention_heads;
     const deepstack_count: usize = config.vision_deepstack_visual_indexes_len;
 
-    // Host peak: decoded RGB, normalized and merge-major patch copies, the
-    // positioned embedding mirror, and two generations of accumulated final
-    // and DeepStack outputs during repack/prompt ownership transfer.
-    const decoded_rgb = try admissionMul(max_source_pixels, 3);
-    const normalized_and_patches = try admissionMul(try admissionF32Bytes(max_resized_pixels, 3), 2);
+    // The codec's RGBA frame stays live through patch packing. Retain the
+    // conservative preprocessing reserve for the patch tensor and resampler,
+    // and the positioned embedding and accumulated projection output mirrors.
+    const decoded_rgba = try admissionMul(max_source_pixels, 4);
+    const spatial_patch_bytes = try admissionF32Bytes(max_resized_pixels, 3);
+    const preprocessing = try admissionMul(spatial_patch_bytes, 2);
     const positioned_embedding = try admissionF32Bytes(max_patch_tokens, vision_hidden);
     const projected_outputs = try admissionMul(try admissionF32Bytes(total_visual_tokens, text_hidden), 2);
     const deepstack_outputs = try admissionMul(
         try admissionF32Bytes(try admissionMul(total_visual_tokens, deepstack_count), text_hidden),
         2,
     );
-    var host_scratch = try admissionAdd(decoded_rgb, normalized_and_patches);
-    host_scratch = try admissionAdd(host_scratch, positioned_embedding);
+    const host_preprocessing = try admissionAdd(decoded_rgba, preprocessing);
+    var host_scratch = try admissionAdd(host_preprocessing, positioned_embedding);
     host_scratch = try admissionAdd(host_scratch, projected_outputs);
     host_scratch = try admissionAdd(host_scratch, deepstack_outputs);
 
@@ -316,40 +435,85 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
         try admissionF32Bytes(max_visual_tokens, text_hidden),
     );
     var backend_scratch = try admissionAdd(qkv_rows, rope_and_outputs);
+    if (backend == .cuda) {
+        // The upload and its two temporal copies can overlap a deferred
+        // release. Projection can also stage the expanded input in BF16 and
+        // produce one hidden row. The flattened reshape retains its owner.
+        const patch_projection = try admissionAdd(try admissionMul(spatial_patch_bytes, 4), hidden_rows);
+        backend_scratch = @max(backend_scratch, patch_projection);
+    }
     // Resident blocks reject every host fallback for norm, copies, linear,
     // activation, residual and SDPA. No S-by-S score tensor can be allocated.
     // Keep a deliberately loose linear bound even without pool reuse: all
     // block intermediates <=24H, BF16 projection packs <=3.5H, initial upload
     // <=H. Existing 7H + this 20H + merge (>=3H) covers >=30H before the
-    // separately charged two SDPA packing banks. Frame grouping still scales
-    // the complete bound, including weights/output ownership as before.
+    // separately charged two SDPA packing banks. Each retained block keeps
+    // the complete intermediate and output allowance.
     const attention_working = if (backend == .cuda and vision_hidden / head_count == 64 and vision_hidden % head_count == 0 and intermediate <= vision_hidden * 4)
         try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(max_patch_tokens, vision_hidden)
-    else if (config.qwen35_metal_resident_vision)
+    else if (resident_metal)
         try admissionMul(hidden_rows, 20)
     else
         try admissionF32Bytes(try admissionMul(try admissionMul(max_patch_tokens, max_patch_tokens), head_count), 1);
     backend_scratch = try admissionAdd(backend_scratch, @max(attention_working, ffn_intermediates));
     backend_scratch = try admissionAdd(backend_scratch, merge_intermediates);
-    // Packed vision SDPA keeps two half Q/K/V workspaces for overlapping
-    // command buffers. They remain live through FFN and epoch reuse, so charge
-    // them in addition to the earlier score/FFN maximum, even on older devices.
-    // Larger fallback geometries may follow a supported image in the same
-    // epoch, so retain the bounded 4096-row packing charge for those too.
-    if (((vision_hidden == 768 and head_count == 12) or (vision_hidden == 1024 and head_count == 16)) and
-        max_patch_tokens > 256)
-    {
-        const padded_rows = try admissionMul(try admissionAdd(@min(max_patch_tokens, 4096), 127) / 128, 128);
-        const packed_vision_pair = try admissionMul(try admissionF32Bytes(padded_rows, vision_hidden), 3);
-        backend_scratch = try admissionAdd(backend_scratch, packed_vision_pair);
+    // The Metal producer can retain one packed bank for each of two command
+    // buffers through the FFN. Larger fallback pages can follow a supported
+    // page in the same epoch; cap their retained prior bank at the true maximum.
+    // Other backends retain the existing bounded compatibility allowance.
+    var frame = FrameWorkspace{ .host_preprocessing_bytes = if (resident_metal) host_preprocessing else 0 };
+    if (backend == .metal) {
+        const pack_rows = @min(max_patch_tokens, PackedVisionQkv.max_rows);
+        const bank_bytes = @import("../backends/metal_workspace_geometry.zig").visionQkvBankBytes(1, pack_rows, head_count, vision_hidden / head_count);
+        frame.packed_qkv_bytes = try admissionMul(bank_bytes, PackedVisionQkv.banks);
+        backend_scratch = try admissionAdd(backend_scratch, frame.packed_qkv_bytes);
+    } else if (((vision_hidden == 768 and head_count == 12) or (vision_hidden == 1024 and head_count == 16)) and max_patch_tokens > 256) {
+        const rows = std.mem.alignForward(usize, @min(max_patch_tokens, 4096), 128);
+        backend_scratch = try admissionAdd(backend_scratch, try admissionMul(try admissionF32Bytes(rows, vision_hidden), 3));
     }
 
     return .{
         .visual_tokens = total_visual_tokens,
-        .host_scratch_bytes = try admissionMul(host_scratch, limits.retainedFrameBlocks()),
-        .backend_scratch_bytes = try admissionMul(backend_scratch, limits.retainedFrameBlocks()),
+        .host_scratch_bytes = try frame.hostPeak(host_scratch, limits.retainedFrameBlocks()),
+        .backend_scratch_bytes = try frame.backendPeak(backend_scratch, limits.retainedFrameBlocks()),
+        .frame_workspace = frame,
     };
 }
+
+const Cleanup = @import("../execution/cleanup_context.zig").Context;
+pub const FeaturePublicationAdmission = struct {
+    capability: @import("../execution/storage_admission.zig").Capability,
+    expected_target: @import("../backends/cold_compute_target.zig").Target,
+    cleanup: Cleanup,
+
+    fn validate(self: @This(), cb: *const ComputeBackend) !void {
+        if (self.capability.services.takeBacking == null) return error.UnsupportedResidentQwenVision;
+        try @import("../execution/architecture_session.zig").VisionPublicationStorage.validateTarget(cb, self.expected_target);
+        const actual = self.cleanup.boundary orelse return error.MissingCurrentCleanupEpoch;
+        const construction = self.capability.constructionEpoch() orelse return error.MissingCurrentCleanupEpoch;
+        if (actual.record != construction.record or actual.nonce != construction.nonce) return error.BackendOperationCleanupChanged;
+        if (try actual.isSealed()) return error.RetirementEpochSealed;
+        const services = cb.vtable.cold_cleanup_services orelse return error.UnsupportedResidentQwenVision;
+        if (!services.accepts(cb.vtable)) return error.UnsupportedResidentQwenVision;
+    }
+};
+const FeaturePublication = union(enum) { host, device: FeaturePublicationAdmission };
+const DeviceFeatureOwner = struct {
+    ptr: *anyopaque,
+    release_fn: *const fn (*anyopaque, CT) void,
+    release_with_cleanup: ?*const fn (*anyopaque, CT, Cleanup) void = null,
+
+    fn init(cb: *const ComputeBackend) @This() {
+        const typed = if (cb.vtable.cold_cleanup_services) |services|
+            (if (services.accepts(cb.vtable)) services.free else null)
+        else
+            null;
+        return .{ .ptr = cb.ptr, .release_fn = cb.vtable.freeTensor, .release_with_cleanup = typed };
+    }
+    fn release(self: @This(), tensor: CT, current: Cleanup) void {
+        if (self.release_with_cleanup) |free| free(self.ptr, tensor, current) else self.release_fn(self.ptr, tensor);
+    }
+};
 
 pub const ProjectedImages = struct {
     allocator: std.mem.Allocator,
@@ -359,7 +523,7 @@ pub const ProjectedImages = struct {
     device_embeddings: ?CT = null,
     // Store only the model-owned release callback; no request-local execution
     // control is retained when the encoder publishes its result.
-    device_backend: ?struct { ptr: *anyopaque, release_fn: *const fn (*anyopaque, CT) void } = null,
+    device_backend: ?DeviceFeatureOwner = null,
     deepstack_embeddings: []f32,
     tokens_per_image: []usize,
     grids: []qwen3vl_plan.VisionGrid,
@@ -369,11 +533,14 @@ pub const ProjectedImages = struct {
     deepstack_layer_count: usize,
 
     pub fn deinit(self: *ProjectedImages) void {
+        self.deinitWithCleanup(.{});
+    }
+    pub fn deinitWithCleanup(self: *ProjectedImages, current: Cleanup) void {
         if (self.device_embeddings) |tensor| {
             const owner = self.device_backend orelse unreachable;
             self.device_embeddings = null;
             self.device_backend = null;
-            owner.release_fn(owner.ptr, tensor);
+            owner.release(tensor, current);
         }
         self.allocator.free(self.embeddings);
         self.allocator.free(self.deepstack_embeddings);
@@ -464,9 +631,381 @@ const Config = struct {
 /// tensor for the whole multi-image request makes those identities unique,
 /// then retires transient slots before their wrappers die. Integrated Metal
 /// slots may instead retain their provider-cache-owned backing for the epoch.
+/// Immutable CPU weights owned by the loaded decoder session. Request
+/// tensors borrow these buffers for the lifetime of their session lease.
+pub const SharedGgufWeights = struct {
+    const Native = @import("../ops/native_compute.zig");
+    const QuantizedStorage = @import("../models/weight_source.zig").QuantizedStorage;
+    const Metal = metal_compute_mod.MetalCompute;
+    const MetalValue = if (build_options.enable_metal) union(enum) {
+        dense: @import("../backends/metal_tensor.zig").MetalTensor,
+        quantized: QuantizedStorage,
+    } else void;
+    const Entry = struct {
+        allocator: std.mem.Allocator,
+        storage: Native.RetainedHostF32 = undefined,
+        metal: ?MetalValue = null,
+        values: []f32 = &.{},
+        identity: u64,
+        shape: [2]i64,
+        rank: usize,
+
+        fn destroy(storage: *Native.RetainedHostF32, _: Cleanup) void {
+            const entry: *Entry = @fieldParentPtr("storage", storage);
+            entry.allocator.free(entry.values);
+            entry.allocator.destroy(entry);
+        }
+
+        fn deinit(self: *Entry, current: Cleanup) void {
+            if (comptime build_options.enable_metal) {
+                if (self.metal) |*metal| {
+                    switch (metal.*) {
+                        .dense => |*tensor| tensor.deinitWithCleanup(current),
+                        .quantized => |*quant| quant.deinit(),
+                    }
+                    self.allocator.destroy(self);
+                    return;
+                }
+            }
+            self.storage.release(current);
+        }
+
+        fn load(allocator: std.mem.Allocator, store: *tensor_store_mod.GgufStore, tensor: gguf_format.TensorInfo, shape: Shape, metal: ?*const ComputeBackend) !*Entry {
+            const entry = try allocator.create(Entry);
+            errdefer allocator.destroy(entry);
+            entry.* = .{
+                .allocator = allocator,
+                .identity = @import("../execution/source_identity.zig").next(),
+                .shape = .{ shape.rows, shape.columns },
+                .rank = if (shape.columns == 0) 1 else 2,
+            };
+            if (comptime build_options.enable_metal) if (metal != null and useMetalQuantized(tensor, shape)) {
+                var info = try store.tensorStore().describeTensor(allocator, tensor.name);
+                defer info.deinit(allocator);
+                var storage = (try store.tensorStore().loadQuantizedStorageRef(&info)) orelse return error.InvalidGgufProjector;
+                errdefer storage.deinit();
+                storage.raw_bytes = try allocator.dupe(u8, storage.raw_bytes);
+                storage.raw_owned = true;
+                storage.raw_mmap_backed = false;
+                storage.raw_mmap_source_bytes = null;
+                entry.metal = .{ .quantized = storage };
+                return entry;
+            };
+            var loaded = try projector_common.loadTensorF32(store, tensor.name);
+            defer loaded.deinit();
+            const transpose = shape.linear and loaded.shape[0] != shape.rows;
+            var prepared: ?[]f32 = null;
+            errdefer if (prepared) |values| allocator.free(values);
+            if (transpose) {
+                const rows: usize = @intCast(shape.rows);
+                const columns: usize = @intCast(shape.columns);
+                const values = try allocator.alloc(f32, loaded.data.len);
+                prepared = values;
+                for (0..rows) |row| for (0..columns) |column| {
+                    values[row * columns + column] = loaded.data[column * rows + row];
+                };
+            }
+            const source = prepared orelse loaded.data;
+            if (comptime build_options.enable_metal) if (metal) |cb| {
+                if (usesDeviceMatrix(tensor.name, shape)) {
+                    entry.metal = .{ .dense = try Metal.uploadSessionProjectorMatrix(cb, source, entry.shape) };
+                    if (prepared) |values| allocator.free(values);
+                    return entry;
+                }
+            };
+            if (prepared == null) prepared = try allocator.dupe(f32, source);
+            entry.values = prepared.?;
+            try entry.storage.init(allocator, entry.values, entry.shape[0..entry.rank], Entry.destroy);
+            return entry;
+        }
+
+        fn bind(self: *Entry, cb: *const ComputeBackend) !CT {
+            const shape = self.shape[0..self.rank];
+            if (comptime build_options.enable_metal) {
+                if (cb.kind() == .metal) {
+                    if (self.metal) |*metal| return switch (metal.*) {
+                        .dense => |*tensor| Metal.bindSessionProjectorDense(cb, tensor, self.identity),
+                        .quantized => |*quant| Metal.bindSessionProjectorHost(cb, &.{}, shape, quant, self.identity),
+                    };
+                    return Metal.bindSessionProjectorHost(cb, self.values, shape, null, self.identity);
+                }
+                if (self.metal != null) return error.UnsupportedBackend;
+            }
+            return self.storage.bind(cb, shape);
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    config: Config,
+    weights: std.StringHashMapUnmanaged(*Entry) = .empty,
+    request_host_scratch: usize = 0,
+
+    pub fn load(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config) !SharedGgufWeights {
+        return loadForBackend(allocator, path, decoder, null);
+    }
+
+    pub fn loadForBackend(allocator: std.mem.Allocator, path: []const u8, decoder: *const gpt_config.Config, metal: ?*const ComputeBackend) !SharedGgufWeights {
+        const store = try tensor_store_mod.GgufStore.initAbsolute(allocator, path);
+        defer store.tensorStore().deinit();
+        const config = try parseClipConfig(&store.parsed, if (decoder.isQwen35()) decoder else null);
+        if (config.text_hidden != decoder.hidden_size) return error.InvalidGgufProjector;
+        var result = SharedGgufWeights{
+            .allocator = allocator,
+            .config = config,
+            .request_host_scratch = if (metal != null) (try footprint(allocator, &store.parsed, true)).slot_staging else 0,
+        };
+        errdefer result.deinit(.{ .outside_execution = true });
+        for (store.parsed.tensors) |tensor| {
+            const shape = result.shapeFor(tensor.name) orelse continue;
+            if (metal) |cb| try cb.checkExecutionControl();
+            if (result.weights.contains(tensor.name)) return error.InvalidProjectorContract;
+            const key = try allocator.dupe(u8, tensor.name);
+            errdefer allocator.free(key);
+            const entry = try Entry.load(allocator, store, tensor, shape, metal);
+            errdefer entry.deinit(.{ .outside_execution = true });
+            try result.weights.putNoClobber(allocator, key, entry);
+        }
+        return result;
+    }
+
+    fn useMetalQuantized(tensor: gguf_format.TensorInfo, shape: Shape) bool {
+        if (comptime !build_options.enable_metal) return false;
+        return shape.linear and tensor.tensor_type.isQuantized() and tensor.dimensions.len == 2 and
+            tensor.dimensions[0] == @as(u64, @intCast(shape.columns)) and tensor.dimensions[1] == @as(u64, @intCast(shape.rows)) and
+            @import("../backends/metal_runtime.zig").isMetalNativeSupported(tensor.tensor_type);
+    }
+
+    fn usesDeviceMatrix(name: []const u8, shape: Shape) bool {
+        return shape.columns != 0 and !std.mem.eql(u8, name, "v.position_embd.weight");
+    }
+
+    pub const Footprint = struct {
+        host_resident: usize = 0,
+        backend_resident: usize = 0,
+        host_staging: usize = 0,
+        slot_staging: usize = 0,
+    };
+
+    /// The load planner calls this on metadata before the model lease exists.
+    /// Metal charges its packed source and its eventual prepared device weight.
+    pub fn footprint(allocator: std.mem.Allocator, file: *const gguf_format.File, metal: bool) !Footprint {
+        const add = std.math.add;
+        const mul = std.math.mul;
+        const classifier: ?SharedGgufWeights = if (metal) .{ .allocator = allocator, .config = try parseConfig(file) } else null;
+        var report: Footprint = .{};
+        for (file.tensors) |tensor| {
+            const elements = @import("../gguf/tensor_types.zig").elementCount(tensor.dimensions) orelse return error.ResourceLimitExceeded;
+            const count = std.math.cast(usize, elements) orelse return error.ResourceLimitExceeded;
+            const expanded = mul(usize, count, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+            if (classifier) |adapter| {
+                const shape = adapter.shapeFor(tensor.name) orelse continue;
+                const bias_bytes = mul(usize, @intCast(shape.rows), @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+                if (useMetalQuantized(tensor, shape)) {
+                    const raw_size = @import("../gguf/tensor_types.zig").byteLen(tensor.tensor_type, tensor.dimensions) orelse return error.ResourceLimitExceeded;
+                    const raw = std.math.cast(usize, raw_size) orelse return error.ResourceLimitExceeded;
+                    // A prepared slot may own a packed copy, a dense
+                    // fallback, and its own host and device bias.
+                    const host = add(usize, mul(usize, raw, 2) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    const device = add(usize, add(usize, raw, expanded) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.host_resident = add(usize, report.host_resident, host) catch return error.ResourceLimitExceeded;
+                    report.backend_resident = add(usize, report.backend_resident, device) catch return error.ResourceLimitExceeded;
+                    report.slot_staging = @max(report.slot_staging, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded);
+                    continue;
+                }
+                if (usesDeviceMatrix(tensor.name, shape)) {
+                    const device = add(usize, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.backend_resident = add(usize, report.backend_resident, device) catch return error.ResourceLimitExceeded;
+                    report.host_resident = add(usize, report.host_resident, bias_bytes) catch return error.ResourceLimitExceeded;
+                    report.host_staging = @max(report.host_staging, mul(usize, expanded, 2) catch return error.ResourceLimitExceeded);
+                    continue;
+                }
+            }
+            report.host_resident = add(usize, report.host_resident, expanded) catch return error.ResourceLimitExceeded;
+            report.host_staging = @max(report.host_staging, expanded);
+        }
+        return report;
+    }
+
+    const Shape = struct { rows: i32, columns: i32 = 0, linear: bool = false };
+
+    fn shapeFor(self: *const SharedGgufWeights, name: []const u8) ?Shape {
+        const cfg = self.config;
+        const hidden: i32 = @intCast(cfg.vision_hidden);
+        const intermediate: i32 = @intCast(cfg.intermediate);
+        const merged: i32 = @intCast(cfg.mergedHidden());
+        const text: i32 = @intCast(cfg.text_hidden);
+        if (std.mem.eql(u8, name, "v.patch_embd.weight") or std.mem.eql(u8, name, "v.patch_embd.weight.1"))
+            return .{ .rows = hidden, .columns = @intCast(3 * cfg.patch_size * cfg.patch_size) };
+        if (std.mem.eql(u8, name, "v.position_embd.weight"))
+            return .{ .rows = @intCast((cfg.image_size / cfg.patch_size) * (cfg.image_size / cfg.patch_size)), .columns = hidden };
+        if (std.mem.eql(u8, name, "v.patch_embd.bias") or std.mem.eql(u8, name, "v.post_ln.weight") or std.mem.eql(u8, name, "v.post_ln.bias"))
+            return .{ .rows = hidden };
+        if (std.mem.eql(u8, name, "mm.0.weight")) return .{ .rows = merged, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.2.weight")) return .{ .rows = text, .columns = merged, .linear = true };
+        if (std.mem.eql(u8, name, "mm.0.bias")) return .{ .rows = merged };
+        if (std.mem.eql(u8, name, "mm.2.bias")) return .{ .rows = text };
+        const deepstack = std.mem.startsWith(u8, name, "v.deepstack.");
+        const prefix: []const u8 = if (deepstack) "v.deepstack." else "v.blk.";
+        if (!std.mem.startsWith(u8, name, prefix)) return null;
+        const layer_name = name[prefix.len..];
+        const dot = std.mem.indexOfScalar(u8, layer_name, '.') orelse return null;
+        const layer = std.fmt.parseInt(usize, layer_name[0..dot], 10) catch return null;
+        if (layer >= cfg.block_count) return null;
+        const component = layer_name[dot + 1 ..];
+        if (deepstack) {
+            if (std.mem.indexOfScalar(usize, cfg.deepstack_layers[0..cfg.deepstack_len], layer) == null) return null;
+            if (std.mem.eql(u8, component, "fc1.weight")) return .{ .rows = merged, .columns = merged, .linear = true };
+            if (std.mem.eql(u8, component, "fc2.weight")) return .{ .rows = text, .columns = merged, .linear = true };
+            if (std.mem.eql(u8, component, "fc2.bias")) return .{ .rows = text };
+            if (std.mem.eql(u8, component, "norm.weight") or std.mem.eql(u8, component, "norm.bias") or std.mem.eql(u8, component, "fc1.bias"))
+                return .{ .rows = merged };
+            return null;
+        }
+        const specs = .{
+            .{ "ln1.weight", Shape{ .rows = hidden } },
+            .{ "ln1.bias", Shape{ .rows = hidden } },
+            .{ "ln2.weight", Shape{ .rows = hidden } },
+            .{ "ln2.bias", Shape{ .rows = hidden } },
+            .{ "attn_qkv.weight", Shape{ .rows = 3 * hidden, .columns = hidden, .linear = true } },
+            .{ "attn_qkv.bias", Shape{ .rows = 3 * hidden } },
+            .{ "attn_out.weight", Shape{ .rows = hidden, .columns = hidden, .linear = true } },
+            .{ "attn_out.bias", Shape{ .rows = hidden } },
+            .{ "ffn_up.weight", Shape{ .rows = intermediate, .columns = hidden, .linear = true } },
+            .{ "ffn_up.bias", Shape{ .rows = intermediate } },
+            .{ "ffn_down.weight", Shape{ .rows = hidden, .columns = intermediate, .linear = true } },
+            .{ "ffn_down.bias", Shape{ .rows = hidden } },
+        };
+        inline for (specs) |spec| if (std.mem.eql(u8, component, spec[0])) return spec[1];
+        return null;
+    }
+
+    pub fn deinit(self: *SharedGgufWeights, current: Cleanup) void {
+        var entries = self.weights.iterator();
+        while (entries.next()) |entry| {
+            self.allocator.free(entry.key_ptr.*);
+            entry.value_ptr.*.deinit(current);
+        }
+        self.weights.deinit(self.allocator);
+        self.* = undefined;
+    }
+
+    fn bind(self: *const SharedGgufWeights, cb: *const ComputeBackend, name: []const u8) !CT {
+        const entry = self.weights.get(name) orelse return error.MissingWeight;
+        return entry.bind(cb);
+    }
+
+    pub fn encode(self: *const SharedGgufWeights, cb: *const ComputeBackend, allocator: std.mem.Allocator, images: []const []const u8, limits: Limits, collect_preprocess_evidence: bool) !ProjectedImages {
+        var weights = WeightCache{ .allocator = allocator, .cb = cb, .source = .{ .shared_gguf = self } };
+        defer weights.deinit();
+        return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, self.config, images, limits, collect_preprocess_evidence);
+    }
+};
+
+test "LightOnOCR3 shared GGUF projector reuses immutable weights and preserves vision output" {
+    const dir = platform.env.getenv("ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Native = @import("../ops/native_compute.zig");
+    const config = try gpt_config.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
+    const path = try std.fs.path.join(a, &.{ dir, "mmproj.gguf" });
+    defer a.free(path);
+    var shared = try SharedGgufWeights.load(a, path, &config);
+    defer shared.deinit(.{ .outside_execution = true });
+    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    var first_compute = Native.NativeCompute.init(a, &store, null);
+    defer first_compute.deinit();
+    var second_compute = Native.NativeCompute.init(a, &store, null);
+    defer second_compute.deinit();
+    const first = first_compute.computeBackend();
+    const second = second_compute.computeBackend();
+    {
+        const left = try shared.bind(&first, "v.blk.0.attn_qkv.weight");
+        defer first.free(left);
+        const right = try shared.bind(&second, "v.blk.0.attn_qkv.weight");
+        defer second.free(right);
+        try std.testing.expectEqual(left, right);
+        try std.testing.expect((try second.hostFloat32Write(right)) == null);
+    }
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy = try encodeProjectedImagesQualified(&first, a, path, images, limits, false, &config);
+    defer legacy.deinit();
+    var projected = try shared.encode(&second, a, images, limits, false);
+    defer projected.deinit();
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
+}
+
+test "Qwen3-VL external CPU projector publishes DeepStack without reopening the artifact" {
+    const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Native = @import("../ops/native_compute.zig");
+    var store = Native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
+    var compute = Native.NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy = try encodeProjectedImages(&cb, a, path, images, limits);
+    defer legacy.deinit();
+    var shared = try SharedGgufWeights.load(a, path, &.{ .family = .qwen3_vl, .hidden_size = @intCast(legacy.hidden_size) });
+    defer shared.deinit(.{ .outside_execution = true });
+    cb.session_projector = &shared;
+    var projected = try encodeProjectedImages(&cb, a, "/unavailable-projector.gguf", images, limits);
+    defer projected.deinit();
+    try std.testing.expect(projected.deepstack_layer_count > 0);
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqualSlices(f32, legacy.embeddings, projected.embeddings);
+    try std.testing.expectEqualSlices(f32, legacy.deepstack_embeddings, projected.deepstack_embeddings);
+}
+
+test "Qwen3-VL external Metal projector reuses packed weights and dense device buffers" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const path = platform.env.getenv("ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF") orelse return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const factory = @import("../backends/compute_factory.zig");
+    var store: @import("../ops/gpu_hosted_store.zig").WeightStore = .{ .allocator = a, .prefix = "", .lazy_weights = .empty };
+    defer factory.closeMetalWeights(a, &store);
+    const images: []const []const u8 = &.{@embedFile("../models/testdata/lightonocr3/invoice.png")};
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 16 };
+    var legacy: ProjectedImages = undefined;
+    var shared: SharedGgufWeights = undefined;
+    {
+        var first = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+        defer first.deinitWithCleanup(.{ .outside_execution = true });
+        legacy = try encodeProjectedImages(&first, a, path, images, limits);
+        errdefer legacy.deinit();
+        shared = try SharedGgufWeights.loadForBackend(a, path, &.{ .family = .qwen3_vl, .hidden_size = @intCast(legacy.hidden_size) }, &first);
+    }
+    defer legacy.deinit();
+    defer shared.deinit(.{ .outside_execution = true });
+    var request = try factory.createMetal(a, &store, null, std.testing.io, .{}, .{});
+    defer request.deinitWithCleanup(.{ .outside_execution = true });
+    request.session_projector = &shared;
+    var quantized: usize = 0;
+    var device: usize = 0;
+    var entries = shared.weights.valueIterator();
+    while (entries.next()) |entry| {
+        if (entry.*.metal) |storage| switch (storage) {
+            .quantized => quantized += 1,
+            .dense => device += 1,
+        };
+    }
+    try std.testing.expect(quantized > 0 and device > 0);
+    var projected = try encodeProjectedImages(&request, a, "/unavailable-projector.gguf", images, limits);
+    defer projected.deinit();
+    try std.testing.expectEqualSlices(usize, legacy.tokens_per_image, projected.tokens_per_image);
+    try std.testing.expectEqual(legacy.deepstack_layer_count, projected.deepstack_layer_count);
+    for ([_][2][]const f32{ .{ legacy.embeddings, projected.embeddings }, .{ legacy.deepstack_embeddings, projected.deepstack_embeddings } }) |pair| {
+        try std.testing.expectEqual(pair[0].len, pair[1].len);
+        for (pair[0], pair[1]) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 0.005);
+    }
+}
+
 const WeightCache = struct {
     const Source = union(enum) {
         gguf: *tensor_store_mod.GgufStore,
+        shared_gguf: *const SharedGgufWeights,
         resident: Config,
     };
 
@@ -496,10 +1035,7 @@ const WeightCache = struct {
     pub fn deinit(self: *WeightCache) void {
         var value_it = self.tensors.valueIterator();
         while (value_it.next()) |tensor| {
-            if (self.cb.kind() == .metal) {
-                metal_compute_mod.MetalCompute.releaseProjectorSlotsForTensor(self.cb, tensor.*);
-            }
-            self.cb.free(tensor.*);
+            self.cb.freeProjectionInput(tensor.*, .provider_backing);
         }
         var key_it = self.tensors.keyIterator();
         while (key_it.next()) |key| self.allocator.free(key.*);
@@ -522,6 +1058,7 @@ const WeightCache = struct {
         if (self.tensors.get(key)) |tensor| return tensor;
         const tensor = switch (self.source) {
             .gguf => |store| try projector_common.loadWeightCt(self.cb, self.allocator, store, name),
+            .shared_gguf => |shared| try shared.bind(self.cb, name),
             .resident => |cfg| blk: {
                 const resident_name = try residentWeightNameAlloc(self.allocator, cfg, name);
                 defer self.allocator.free(resident_name);
@@ -533,6 +1070,7 @@ const WeightCache = struct {
     }
 
     fn linear(self: *WeightCache, name: []const u8, in_dim: usize, out_dim: usize) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         try self.cb.checkExecutionControl();
         const key = try std.fmt.allocPrint(self.allocator, "linear:{d}:{d}:{s}", .{ in_dim, out_dim, name });
         defer self.allocator.free(key);
@@ -546,10 +1084,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         if (self.cb.kind() == .metal) {
             var tensor_ref = try store.tensorStore().describeTensor(self.allocator, name);
@@ -591,6 +1130,7 @@ const WeightCache = struct {
     }
 
     fn patch(self: *WeightCache, name: []const u8, cfg: Config) !CT {
+        if (self.source == .shared_gguf) return self.weight(name);
         const key = try std.fmt.allocPrint(self.allocator, "patch:{s}", .{name});
         defer self.allocator.free(key);
         if (self.tensors.get(key)) |tensor| return tensor;
@@ -627,10 +1167,11 @@ const WeightCache = struct {
                 return self.insert(key, tensor);
             },
             .gguf => {},
+            .shared_gguf => unreachable,
         }
         const store = switch (self.source) {
             .gguf => |value| value,
-            .resident => unreachable,
+            .resident, .shared_gguf => unreachable,
         };
         const tensor = try loadPatchWeight(self.cb, store, name, cfg);
         errdefer self.cb.free(tensor);
@@ -645,7 +1186,7 @@ const WeightCache = struct {
     /// dense projections.
     fn fullResidentPatch(self: *WeightCache) !?CT {
         switch (self.source) {
-            .gguf => return null,
+            .gguf, .shared_gguf => return null,
             .resident => {},
         }
         const key = "patch:resident-full-bf16";
@@ -656,6 +1197,10 @@ const WeightCache = struct {
     }
 
     fn positionValues(self: *WeightCache, cfg: Config) ![]const f32 {
+        if (self.source == .shared_gguf) {
+            const entry = self.source.shared_gguf.weights.get("v.position_embd.weight") orelse return error.MissingWeight;
+            return entry.values;
+        }
         if (self.position_f32) |values| return values;
         const values = switch (self.source) {
             .gguf => |store| blk: {
@@ -667,6 +1212,7 @@ const WeightCache = struct {
                 const tensor = try self.weight("v.position_embd.weight");
                 break :blk try self.cb.toFloat32(tensor, self.allocator);
             },
+            .shared_gguf => unreachable,
         };
         const side = cfg.image_size / cfg.patch_size;
         const expected = try std.math.mul(usize, try std.math.mul(usize, side, side), cfg.vision_hidden);
@@ -774,7 +1320,7 @@ pub fn encodeProjectedImages(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, false, null);
 }
 
 pub fn encodeProjectedImagesForQualification(
@@ -784,21 +1330,24 @@ pub fn encodeProjectedImagesForQualification(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true);
+    return encodeProjectedImagesQualified(cb, allocator, projector_path, images, limits, true, null);
 }
 
-fn encodeProjectedImagesQualified(
+pub fn encodeProjectedImagesQualified(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     projector_path: []const u8,
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
     try cb.checkExecutionControl();
+    if (cb.session_projector) |shared|
+        return shared.encode(cb, allocator, images, limits, collect_preprocess_evidence);
     var store = try tensor_store_mod.GgufStore.initAbsolute(allocator, projector_path);
     defer store.tensorStore().deinit();
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, collect_preprocess_evidence, qwen35_config);
 }
 
 pub fn encodeProjectedImagesFromStore(
@@ -808,7 +1357,7 @@ pub fn encodeProjectedImagesFromStore(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false);
+    return encodeProjectedImagesFromStoreQualified(cb, allocator, store, images, limits, false, null);
 }
 
 fn encodeProjectedImagesFromStoreQualified(
@@ -818,8 +1367,9 @@ fn encodeProjectedImagesFromStoreQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    qwen35_config: ?*const gpt_config.Config,
 ) !ProjectedImages {
-    const cfg = try parseConfig(&store.parsed);
+    const cfg = try parseClipConfig(&store.parsed, qwen35_config);
     var weights = WeightCache.initGguf(allocator, cb, store);
     defer weights.deinit();
     return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, cfg, images, limits, collect_preprocess_evidence);
@@ -829,7 +1379,31 @@ fn encodeProjectedImagesFromStoreQualified(
 /// reside on the model compute backend. This is the BF16 counterpart of the
 /// split GGUF projector path and deliberately shares the exact preprocessing,
 /// M-RoPE, DeepStack, and decoder-injection graph.
-fn embedSpatialPatchRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: []const f32, geometry: Geometry) !CT {
+fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
+    const geometry = prepared.geometry;
+    if (comptime build_options.enable_metal) if (weights.source == .resident and metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) {
+        const metal: *metal_compute_mod.MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        if (metal.data.prepared_temporal_patch) |owner| {
+            const weight = owner.weights;
+            const rows = geometry.patchCount();
+            if (weight.output_dim != cfg.vision_hidden or weight.input_dim != cfg.patch_size * cfg.patch_size * 3) return error.InvalidPreparedImage;
+            var on_gate: ?[]f32 = null;
+            defer if (on_gate) |values| prepared.allocator.free(values);
+            const projected: []const f32 = if (prepared.projected) |result| prepared_rows: {
+                if (result.owner != weight.first.ptr or result.values.len != try admissionMul(rows, weight.output_dim)) return error.InvalidPreparedImage;
+                break :prepared_rows result.values;
+            } else prepared_rows: {
+                // Direct projector and diagnostic callers still retain their spatial
+                // rows. They consume the same weights and unchanged CPU arithmetic.
+                on_gate = try prepared.projectRows(weight, cb);
+                break :prepared_rows on_gate.?;
+            };
+            if (try metal_compute_mod.MetalCompute.importProjectedPatchRows(cb, projected, rows, weight.output_dim)) |imported| return imported;
+            return cb.fromFloat32Shape(projected, &.{ @intCast(rows), @intCast(weight.output_dim) });
+        }
+    };
+    if (prepared.projected != null) return error.InvalidPreparedImage;
+    const patches = prepared.patch_rows;
     const bias = try weights.weight("v.patch_embd.bias");
     const patch_dim = cfg.patch_size * cfg.patch_size * 3;
     const full = if (comptime build_options.enable_cuda)
@@ -837,13 +1411,11 @@ fn embedSpatialPatchRows(cb: *const ComputeBackend, allocator: std.mem.Allocator
     else
         null;
     if (full) |weight| {
-        const temporal = try duplicateStillImageTemporalPatches(allocator, patches, geometry.patchCount(), cfg.patch_size);
-        defer allocator.free(temporal);
-        const input = try cb.fromFloat32Shape(temporal, &.{ @intCast(geometry.patchCount()), @intCast(patch_dim * 2) });
+        const input = try prepared.uploadCudaPatchRows(cb);
         defer cb.free(input);
         return cb.linear(input, weight, bias, geometry.patchCount(), patch_dim * 2, cfg.vision_hidden);
     }
-    const input = try cb.fromFloat32Shape(patches, &.{ @intCast(geometry.patchCount()), @intCast(patch_dim) });
+    const input = try cb.fromBorrowedFloat32Shape(patches, &.{ @intCast(geometry.patchCount()), @intCast(patch_dim) });
     defer cb.free(input);
     const w0 = try weights.patch("v.patch_embd.weight", cfg);
     const w1 = try weights.patch("v.patch_embd.weight.1", cfg);
@@ -887,11 +1459,12 @@ pub fn residentBatchGeometryForShape(backend: ops.BackendKind, geometry: Geometr
 pub fn residentBatchGeometry(backend: ops.BackendKind, config: gpt_config.Config, bytes: []const u8, limits: Limits) !ResidentBatchGeometry {
     try limits.validate();
     if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-    const cfg = try configFromResidentModel(config);
-    const info = try image.inspectEncodedForInference(bytes, null);
+    return residentBatchGeometryForImage(backend, try configFromResidentModel(config), try image.inspectEncodedForInference(bytes, null), limits);
+}
+
+fn residentBatchGeometryForImage(backend: ops.BackendKind, cfg: Config, info: image.EncodedImageInfo, limits: Limits) !ResidentBatchGeometry {
     if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
-    const geometry = try targetGeometry(cfg, info.width, info.height, limits);
-    return residentBatchGeometryForShape(backend, geometry);
+    return residentBatchGeometryForShape(backend, try targetGeometry(cfg, info.width, info.height, limits));
 }
 
 /// Caller admits the sum of the per-image working sets before invoking this
@@ -906,6 +1479,18 @@ pub fn encodeProjectedImagesResidentBatched(
     images: []const []const u8,
     limits: Limits,
 ) ![]ProjectedImages {
+    return encodeProjectedImagesResidentBatchedWithPublication(cb, allocator, config, images, limits, null);
+}
+
+pub fn encodeProjectedImagesResidentBatchedWithPublication(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: gpt_config.Config,
+    images: []const []const u8,
+    limits: Limits,
+    admissions: ?[]const ?FeaturePublicationAdmission,
+) ![]ProjectedImages {
+    if (admissions) |pages| if (pages.len != images.len) return error.InvalidTensorShape;
     try limits.validate();
     if (images.len == 0 or images.len > maxResidentVisionBatchItems(cb.kind()) or images.len > limits.max_images) return error.ImageLimitExceeded;
     const cfg = try configFromResidentModel(config);
@@ -928,6 +1513,7 @@ pub fn encodeProjectedImagesResidentBatched(
         initialized += 1;
         views[index] = &prepared[index];
     }
+    if (admissions) |pages| return encodePreparedProjectedImagesDeviceBatchedWithPublication(cb, allocator, config, views[0..images.len], limits, pages);
     return encodePreparedProjectedImagesResidentBatched(cb, allocator, config, views[0..images.len], limits);
 }
 
@@ -939,11 +1525,11 @@ pub fn encodePreparedProjectedImagesResidentBatched(
     prepared_images: []const *const PreparedImage,
     limits: Limits,
 ) ![]ProjectedImages {
-    return encodePreparedProjectedImagesResidentBatchedPolicy(false, cb, allocator, config, prepared_images, limits);
+    return encodePreparedProjectedImagesResidentBatchedPolicy(false, cb, allocator, config, prepared_images, limits, null);
 }
 
-/// Keep projected features on the encoder stream. Each image receives its own
-/// owned allocation, so a delayed/cancelled page cannot pin a peer's features.
+/// Compatibility entry for the real-checkpoint device qualification. Serving
+/// uses WithPublication below so each page also owns its admitted storage.
 /// The caller owns the model execution lane through publication and cleanup.
 pub fn encodePreparedProjectedImagesDeviceBatched(
     cb: *const ComputeBackend,
@@ -954,7 +1540,30 @@ pub fn encodePreparedProjectedImagesDeviceBatched(
 ) ![]ProjectedImages {
     if (cb.kind() != .cuda or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or
         cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null) return error.UnsupportedBatchedVision;
-    return encodePreparedProjectedImagesResidentBatchedPolicy(true, cb, allocator, config, prepared_images, limits);
+    return encodePreparedProjectedImagesResidentBatchedPolicy(true, cb, allocator, config, prepared_images, limits, null);
+}
+
+/// Publish each page through its independently funded storage owner. Bind the
+/// admissions only after the batch owns its current backend operation; queued
+/// work must not retain a construction-time operation or retirement epoch.
+pub fn encodePreparedProjectedImagesDeviceBatchedWithPublication(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: gpt_config.Config,
+    prepared_images: []const *const PreparedImage,
+    limits: Limits,
+    admissions: []const ?FeaturePublicationAdmission,
+) ![]ProjectedImages {
+    if (admissions.len != prepared_images.len) return error.InvalidTensorShape;
+    var any_device = false;
+    for (admissions) |page| if (page) |admission| {
+        try admission.validate(cb);
+        any_device = true;
+    };
+    if (!any_device) return encodePreparedProjectedImagesResidentBatched(cb, allocator, config, prepared_images, limits);
+    if ((cb.kind() != .cuda and cb.kind() != .metal) or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or
+        cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null) return error.UnsupportedBatchedVision;
+    return encodePreparedProjectedImagesResidentBatchedPolicy(true, cb, allocator, config, prepared_images, limits, admissions);
 }
 
 fn encodePreparedProjectedImagesResidentBatchedPolicy(
@@ -964,6 +1573,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     config: gpt_config.Config,
     prepared_images: []const *const PreparedImage,
     limits: Limits,
+    admissions: ?[]const ?FeaturePublicationAdmission,
 ) ![]ProjectedImages {
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
@@ -979,8 +1589,15 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     const output = try allocator.alloc(ProjectedImages, prepared_images.len);
     var completed: usize = 0;
     errdefer {
-        for (output[0..completed]) |*item| item.deinit();
+        for (output[0..completed], 0..) |*item, index| {
+            const page = if (admissions) |funded| funded[index] else null;
+            item.deinitWithCleanup(if (page) |admitted| admitted.cleanup else .{});
+        }
         allocator.free(output);
+    }
+    if (prepared_images.len == 1 and cb.kind() == .metal and admissions != null and admissions.?[0] != null) {
+        output[0] = try encodePreparedProjectedImageResidentWithPublication(cb, allocator, config, prepared_images[0], limits, admissions.?[0].?);
+        return output;
     }
     if (!device_features and prepared_images.len == 1) {
         output[0] = try encodePreparedProjectedImageResident(cb, allocator, config, prepared_images[0], limits);
@@ -988,29 +1605,46 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     }
     var weights = WeightCache.initResident(allocator, cb, cfg);
     defer weights.deinit();
-    var hidden: ?CT = null;
-    defer if (hidden) |value| cb.free(value);
-    var geometry: Geometry = undefined;
-    for (prepared_images, 0..) |prepared, index| {
-        try cb.checkExecutionControl();
-        const current = prepared.geometry;
-        if (index != 0 and (current.width != geometry.width or current.height != geometry.height)) return error.VisionBatchGeometryMismatch;
-        if (index == 0) geometry = current;
-        const embedded = try embedSpatialPatchRows(cb, allocator, &weights, cfg, prepared.patch_rows, current);
-        defer cb.free(embedded);
-        const positioned = try addInterpolatedPositionsTensor(cb, allocator, &weights, embedded, cfg, current);
-        defer cb.free(positioned);
-        const converted = try cb.ensureDeviceResident(positioned);
-        defer if (converted) |value| cb.free(value);
-        const resident = converted orelse positioned;
-        if (hidden) |old| {
-            const joined = try cb.concatRows2D(allocator, old, resident, index * current.patchCount(), current.patchCount(), cfg.vision_hidden);
-            cb.free(old);
-            hidden = joined;
-        } else hidden = try cb.sliceRows2D(allocator, resident, 0, current.patchCount(), cfg.vision_hidden);
-    }
+    const geometry = prepared_images[0].geometry;
     const per_image = geometry.patchCount();
     const rows = try admissionMul(per_image, prepared_images.len);
+    var hidden: ?CT = null;
+    defer if (hidden) |value| cb.free(value);
+    // Append positioned pages directly into their final row ranges. Each
+    // page stays live only until its copy is submitted on the provider.
+    var destination = if (prepared_images.len > 1 and cb.supportsCopyRows2D())
+        try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(cfg.vision_hidden) })
+    else
+        null;
+    defer if (destination) |value| cb.free(value);
+    for (prepared_images, 0..) |prepared, index| {
+        try cb.checkExecutionControl();
+        const embedded = try embedSpatialPatchRows(cb, &weights, cfg, prepared);
+        defer cb.free(embedded);
+        const positioned = try addInterpolatedPositionsTensor(cb, allocator, &weights, embedded, cfg, geometry);
+        const resident = try cb.ensureDeviceResidentOwned(positioned);
+        var owns_page = true;
+        defer if (owns_page) cb.free(resident);
+        if (destination) |dst| {
+            if (try cb.copyRows2D(allocator, dst, index * per_image, resident, 0, per_image, cfg.vision_hidden)) continue;
+            // A provider can decline a particular row representation. Keep
+            // any earlier pages and finish through its ordinary concat path.
+            if (index > 0) hidden = try cb.sliceRows2D(allocator, dst, 0, index * per_image, cfg.vision_hidden);
+            cb.free(dst);
+            destination = null;
+        }
+        if (hidden) |old| {
+            hidden = try cb.concatRows2D(allocator, old, resident, index * per_image, per_image, cfg.vision_hidden);
+            cb.free(old);
+        } else {
+            hidden = resident;
+            owns_page = false;
+        }
+    }
+    if (destination) |dst| {
+        hidden = dst;
+        destination = null;
+    }
     const positions_one = try visionPositions(allocator, geometry, cfg.spatial_merge);
     defer allocator.free(positions_one);
     const positions = try allocator.alloc(u32, rows * 2);
@@ -1019,7 +1653,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
         @memcpy(positions[axis * rows + index * per_image ..][0..per_image], positions_one[axis * per_image ..][0..per_image]);
     };
     const stream_frames = limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup{ .cb = cb, .blocks = limits.metal_frame_blocks, .streamed = stream_frames };
+    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
     for (0..cfg.block_count) |layer| {
         try cb.checkExecutionControl();
@@ -1035,36 +1669,62 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     const normalized = try layerNormNamed(cb, allocator, &weights, hidden.?, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
     defer cb.free(normalized);
     const visual_rows = geometry.tokenCount();
-    const grouped: ?CT = if (device_features)
+    // Metal's qualified merger projects one page at a time. CUDA's device
+    // schedule merges the packed rows once; both can publish to mixed owners.
+    const grouped: ?CT = if (device_features and cb.kind() == .cuda)
         try mergeProjectedRows(cb, allocator, &weights, cfg, normalized, rows, try admissionMul(visual_rows, prepared_images.len), "mm.0", "mm.2")
     else
         null;
     defer if (grouped) |tensor| cb.free(tensor);
+    var device_count: usize = 0;
     for (output, 0..) |*value, index| {
-        const projected = if (device_features) owned: {
-            const tensor = (try cb.allocUninitF32Shape(&.{ @intCast(visual_rows), @intCast(cfg.text_hidden) })) orelse return error.UnsupportedResidentQwenVision;
-            errdefer cb.free(tensor);
-            if (!try cb.copyRows2D(allocator, tensor, 0, grouped.?, index * visual_rows, visual_rows, cfg.text_hidden)) return error.UnsupportedResidentQwenVision;
-            break :owned tensor;
-        } else host: {
+        try cb.checkExecutionControl();
+        const local: ?CT = if (grouped == null) merged: {
             const slice = try cb.sliceRows2D(allocator, normalized, index * per_image, per_image, cfg.vision_hidden);
             defer cb.free(slice);
-            break :host try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
+            break :merged try mergeProjectedNamed(cb, allocator, &weights, cfg, slice, geometry, "mm.0", "mm.2");
+        } else null;
+        defer if (local) |tensor| cb.free(tensor);
+        const source = grouped orelse local.?;
+        const start_row = if (grouped != null) index * visual_rows else 0;
+        const page = if (admissions) |funded| funded[index] else null;
+        const device: ?CT = if (page) |admitted|
+            try cb.snapshotRows2DWithAdmission(allocator, source, start_row, visual_rows, cfg.text_hidden, admitted.capability, admitted.cleanup)
+        else if (device_features and admissions == null) owned: {
+            // Qualification compatibility for a caller holding the entire lane.
+            const tensor = (try cb.allocUninitF32Shape(&.{ @intCast(visual_rows), @intCast(cfg.text_hidden) })) orelse return error.UnsupportedResidentQwenVision;
+            errdefer cb.free(tensor);
+            if (!try cb.copyRows2D(allocator, tensor, 0, source, start_row, visual_rows, cfg.text_hidden)) return error.UnsupportedResidentQwenVision;
+            break :owned tensor;
+        } else null;
+        errdefer if (device) |tensor| cb.freeWithCleanup(tensor, if (page) |admitted| admitted.cleanup else .{});
+        const embeddings: []f32 = if (device != null) &.{} else if (local != null) try cb.toFloat32(source, allocator) else host: {
+            const slice = try cb.sliceRows2D(allocator, source, start_row, visual_rows, cfg.text_hidden);
+            defer cb.free(slice);
+            break :host try cb.toFloat32(slice, allocator);
         };
-        var projected_owned = true;
-        defer if (projected_owned) cb.free(projected);
-        const embeddings: []f32 = if (device_features) &.{} else try cb.toFloat32(projected, allocator);
         errdefer allocator.free(embeddings);
         const counts = try allocator.dupe(usize, &.{geometry.tokenCount()});
         errdefer allocator.free(counts);
         const grids = try allocator.dupe(qwen3vl_plan.VisionGrid, &.{.{ .temporal = 1, .height = @intCast(geometry.grid_y), .width = @intCast(geometry.grid_x) }});
         errdefer allocator.free(grids);
-        value.* = .{ .allocator = allocator, .embeddings = embeddings, .device_embeddings = if (device_features) projected else null, .device_backend = if (device_features) .{ .ptr = cb.ptr, .release_fn = cb.vtable.freeTensor } else null, .tokens_per_image = counts, .grids = grids, .deepstack_embeddings = &.{}, .preprocess_evidence = &.{}, .preprocess_spatial_patches = &.{}, .hidden_size = cfg.text_hidden, .deepstack_layer_count = 0 };
-        if (device_features) projected_owned = false;
+        value.* = .{ .allocator = allocator, .embeddings = embeddings, .device_embeddings = device, .device_backend = if (device != null) DeviceFeatureOwner.init(cb) else null, .tokens_per_image = counts, .grids = grids, .deepstack_embeddings = &.{}, .preprocess_evidence = &.{}, .preprocess_spatial_patches = &.{}, .hidden_size = cfg.text_hidden, .deepstack_layer_count = 0 };
+        if (device != null) device_count += 1;
         completed += 1;
+        if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 feature_publication={s} batch={d} page={d} rows={d}\n", .{ if (page != null and device != null) "device_admitted" else if (device != null) "device_unbound" else "host", prepared_images.len, index, visual_rows });
+        if (qwen3VlProfileEnabled()) {
+            const prepared = prepared_images[index];
+            std.debug.print("qwen3vl-projector-profile: producer=prepared_batch image_index={d} batch_images={d} patches={d} merged_tokens={d} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} weight_compute_dtype=unavailable\n", .{
+                index,                                                                                   prepared_images.len,   geometry.patchCount(),               visual_rows,
+                if (page != null) "device_admitted" else if (device != null) "device_owned" else "host", geometry.grid_y,       geometry.grid_x,                     cfg.patch_size,
+                cfg.spatial_merge,                                                                       geometry.patchCount(), cfg.patch_size * cfg.patch_size * 3, prepared.patch_rows.len,
+                sha256F32LeHex(prepared.patch_rows),
+            });
+        }
     }
-    if (device_features and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-        std.debug.print("LIGHTONOCR3 device_vision_images={d} device_vision_feature_rows={d}\n", .{ prepared_images.len, try admissionMul(visual_rows, prepared_images.len) });
+    if (device_count != 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 device_vision_images={d} device_vision_feature_rows={d}\n", .{ device_count, try admissionMul(visual_rows, device_count) });
     return output;
 }
 
@@ -1075,7 +1735,20 @@ pub fn encodeProjectedImagesResident(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesResidentQualified(cb, allocator, config, images, limits, false);
+    return encodeProjectedImagesResidentQualified(cb, allocator, config, images, limits, false, null);
+}
+
+/// A caller-owned preparation is bound to this SAME live numerical boundary.
+/// Its full fresh optional quota was acquired outside the Model/provider lane.
+pub fn encodeProjectedImagesResidentWithPublication(
+    cb: *const ComputeBackend,
+    allocator: std.mem.Allocator,
+    config: gpt_config.Config,
+    images: []const []const u8,
+    limits: Limits,
+    admission: FeaturePublicationAdmission,
+) !ProjectedImages {
+    return encodeProjectedImagesResidentQualified(cb, allocator, config, images, limits, false, admission);
 }
 
 pub fn encodeProjectedImagesResidentForQualification(
@@ -1085,7 +1758,7 @@ pub fn encodeProjectedImagesResidentForQualification(
     images: []const []const u8,
     limits: Limits,
 ) !ProjectedImages {
-    return encodeProjectedImagesResidentQualified(cb, allocator, config, images, limits, true);
+    return encodeProjectedImagesResidentQualified(cb, allocator, config, images, limits, true, null);
 }
 
 fn encodeProjectedImagesResidentQualified(
@@ -1095,10 +1768,27 @@ fn encodeProjectedImagesResidentQualified(
     images: []const []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    publication_admission: ?FeaturePublicationAdmission,
 ) !ProjectedImages {
     const cfg = try configFromResidentModel(config);
     var weights = WeightCache.initResident(allocator, cb, cfg);
     defer weights.deinit();
+    // The ordinary singleton uses its original serial encoder and merger.
+    // Only publication changes: the same Model/lane retains an independent
+    // device snapshot through prompt assembly. No batching or math changes.
+    if (publication_admission) |admission| {
+        try admission.validate(cb);
+        if (collect_preprocess_evidence or images.len != 1 or !cfg.is_qwen35 or cfg.deepstack_len != 0 or
+            (cb.kind() != .cuda and cb.kind() != .metal) or cb.vtable.copyRows2D == null or cb.vtable.concatRows2D == null or cb.vtable.takeRows == null or cb.vtable.multiplyScalar == null)
+            return error.UnsupportedResidentQwenVision;
+        try limits.validate();
+        if (images.len > limits.max_images) return error.ImageLimitExceeded;
+        try cb.checkExecutionControl();
+        var encoded = try encodeSingleImage(cb, allocator, &weights, cfg, images[0], limits, false, .{ .device = admission });
+        defer encoded.deinitWithCleanup(allocator, admission.cleanup);
+        try cb.checkExecutionControl();
+        return encoded.takeProjectedImage(allocator, cfg);
+    }
     return encodeProjectedImagesFromWeightsQualified(cb, allocator, &weights, cfg, images, limits, collect_preprocess_evidence);
 }
 
@@ -1131,9 +1821,11 @@ fn encodeProjectedImagesFromWeightsQualified(
 
     for (images) |bytes| {
         try cb.checkExecutionControl();
-        var encoded = try encodeSingleImage(cb, allocator, weights, cfg, bytes, limits, collect_preprocess_evidence);
+        var encoded = try encodeSingleImage(cb, allocator, weights, cfg, bytes, limits, collect_preprocess_evidence, .host);
         defer encoded.deinit(allocator);
         try cb.checkExecutionControl();
+        // A single image already has the prompt's [tap][token][H] layout.
+        if (images.len == 1) return encoded.takeProjectedImage(allocator, cfg);
         try embeddings.appendSlice(allocator, encoded.embeddings);
         // Reserve the list slot before duplicating the feature payload so a
         // failed list growth cannot orphan a large per-image allocation.
@@ -1210,7 +1902,7 @@ pub fn prepareExpandedPromptEmbeddings(
     }
     if (projected.device_embeddings != null) {
         const owner = projected.device_backend orelse return error.InvalidTensorShape;
-        if (owner.ptr != cb.ptr or cb.kind() != .cuda or projected.embeddings.len != 0 or projected.deepstack_layer_count != 0)
+        if (owner.ptr != cb.ptr or owner.release_fn != cb.vtable.freeTensor or (cb.kind() != .cuda and cb.kind() != .metal) or projected.embeddings.len != 0 or projected.deepstack_layer_count != 0)
             return error.UnsupportedResidentQwenVision;
     }
     var ids = std.ArrayListUnmanaged(i64).empty;
@@ -1252,10 +1944,23 @@ pub fn prepareExpandedPromptEmbeddings(
     const embedding_weight = try gpt_arch.getEmbeddingWeight(cb, config);
     defer cb.free(embedding_weight);
     const base = try cb.embeddingLookup(embedding_weight, ids.items, ids.items.len, config.hidden_size);
-    defer cb.free(base);
+    var owns_base = true;
+    defer if (owns_base) cb.free(base);
     const hidden_size: usize = @intCast(config.hidden_size);
     if (projected.device_embeddings == null and projected.embeddings.len != visual_tokens * hidden_size) return error.ImageTokenLengthMismatch;
-    const input_embeddings = if (projected.device_embeddings) |images|
+    // GPU embedding lookup returns a fresh F32 destination. A unit-scale prompt can
+    // receive its image spans there without staging a concatenation, uploading
+    // row indices or gathering the whole prompt again.
+    const fill_on_device = cb.kind() == .cuda or (cb.kind() == .metal and projected.device_embeddings != null);
+    const filled_base = if (fill_on_device and config.tokenEmbeddingScale() == 1.0 and cb.supportsCopyRows2D()) filled: {
+        const features = projected.device_embeddings orelse try cb.fromFloat32Shape(projected.embeddings, &.{ @intCast(visual_tokens), @intCast(hidden_size) });
+        defer if (projected.device_embeddings == null) cb.free(features);
+        break :filled try copyPromptVisualSpans(cb, allocator, base, features, plan.visual_spans, ids.items.len, visual_tokens, hidden_size);
+    } else false;
+    const input_embeddings = if (filled_base) owned: {
+        owns_base = false;
+        break :owned base;
+    } else if (projected.device_embeddings) |images|
         try assembleVisualPromptTensorDevice(cb, allocator, base, images, visual_tokens, plan.visual_token_mask, hidden_size, config.tokenEmbeddingScale())
     else if (cb.vtable.concatRows2D != null and cb.vtable.takeRows != null and cb.vtable.multiplyScalar != null)
         try assembleVisualPromptTensor(cb, allocator, base, projected.embeddings, plan.visual_token_mask, hidden_size, config.tokenEmbeddingScale())
@@ -1297,13 +2002,56 @@ pub fn prepareExpandedPromptEmbeddings(
 
 const EncodedImage = struct {
     embeddings: []f32,
+    device_embeddings: ?CT = null,
+    device_backend: ?DeviceFeatureOwner = null,
     deepstack: []f32,
     tokens: usize,
     grid: qwen3vl_plan.VisionGrid,
     preprocess_evidence: ?PreprocessEvidence,
     preprocess_spatial_patches: ?[]f32,
 
+    /// Move all feature ownership only after the result metadata is ready.
+    /// Failure leaves this producer intact for its ordinary unwind.
+    fn takeProjectedImage(self: *EncodedImage, allocator: std.mem.Allocator, cfg: Config) !ProjectedImages {
+        const stride = try admissionMul(self.tokens, cfg.text_hidden);
+        if (self.deepstack.len != try admissionMul(stride, cfg.deepstack_len)) return error.InvalidTensorShape;
+        const counts = try allocator.dupe(usize, &.{self.tokens});
+        errdefer allocator.free(counts);
+        const grids = try allocator.dupe(qwen3vl_plan.VisionGrid, &.{self.grid});
+        errdefer allocator.free(grids);
+        const evidence: []PreprocessEvidence = if (self.preprocess_evidence) |item| try allocator.dupe(PreprocessEvidence, &.{item}) else &.{};
+        const result = ProjectedImages{
+            .allocator = allocator,
+            .embeddings = self.embeddings,
+            .device_embeddings = self.device_embeddings,
+            .device_backend = self.device_backend,
+            .deepstack_embeddings = self.deepstack,
+            .tokens_per_image = counts,
+            .grids = grids,
+            .preprocess_evidence = evidence,
+            .preprocess_spatial_patches = self.preprocess_spatial_patches orelse &.{},
+            .hidden_size = cfg.text_hidden,
+            .deepstack_layer_count = cfg.deepstack_len,
+        };
+        self.embeddings = &.{};
+        self.deepstack = &.{};
+        self.device_embeddings = null;
+        self.device_backend = null;
+        self.preprocess_evidence = null;
+        self.preprocess_spatial_patches = null;
+        return result;
+    }
+
     pub fn deinit(self: *EncodedImage, allocator: std.mem.Allocator) void {
+        self.deinitWithCleanup(allocator, .{});
+    }
+    fn deinitWithCleanup(self: *EncodedImage, allocator: std.mem.Allocator, current: Cleanup) void {
+        if (self.device_embeddings) |tensor| {
+            const owner = self.device_backend orelse unreachable;
+            self.device_embeddings = null;
+            self.device_backend = null;
+            owner.release(tensor, current);
+        }
         allocator.free(self.embeddings);
         allocator.free(self.deepstack);
         if (self.preprocess_spatial_patches) |patches| allocator.free(patches);
@@ -1318,11 +2066,72 @@ pub const PreparedImage = struct {
     source_height: usize,
     encoded_bytes: usize,
     patch_rows: []f32,
+    projected: ?struct { values: []f32, owner: [*]const f32 } = null,
     decode_ns: u64,
     preprocess_ns: u64,
     patchify_ns: u64,
 
+    /// Move the existing two F32 SGEMMs outside the shared backend gate. The
+    /// caller reserves overlapping input and products against this page, and
+    /// keeps the model lease alive through consumption of its immutable result.
+    pub fn projectTemporalPatch(self: *PreparedImage, weights: temporal_patch.Weights, allowance: usize, control: image_work_control.Control) !bool {
+        if (qwen3VlProfileEnabled() or platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null) return false;
+        if (self.projected) |ready| {
+            if (ready.owner != weights.first.ptr) return error.InvalidPreparedImage;
+            try control.check();
+            return true;
+        }
+        const elements = try admissionMul(self.geometry.patchCount(), weights.output_dim);
+        if (weights.output_dim != self.cfg.vision_hidden or weights.input_dim != try admissionMul(try admissionMul(self.cfg.patch_size, self.cfg.patch_size), 3)) return error.InvalidPreparedImage;
+        const required = try admissionMul(try admissionAdd(self.patch_rows.len, try admissionMul(elements, 2)), @sizeOf(f32));
+        if (required > allowance) return false;
+        const values = try self.projectRows(weights, control);
+        self.allocator.free(self.patch_rows);
+        self.patch_rows = &.{};
+        self.projected = .{ .values = values, .owner = weights.first.ptr };
+        return true;
+    }
+
+    fn projectRows(self: *const PreparedImage, weights: temporal_patch.Weights, control: anytype) ![]f32 {
+        const rows = self.geometry.patchCount();
+        const count = try admissionMul(rows, weights.output_dim);
+        const values = try self.allocator.alloc(f32, count);
+        errdefer self.allocator.free(values);
+        const second = try self.allocator.alloc(f32, count);
+        defer self.allocator.free(second);
+        const Check = struct {
+            parent: @TypeOf(control),
+            pub fn check(context: @This()) !void {
+                if (comptime @TypeOf(control) == *const ComputeBackend) return context.parent.checkExecutionControl();
+                return context.parent.check();
+            }
+        };
+        const check = Check{ .parent = control };
+        try temporal_patch.project(weights, self.patch_rows, rows, values, second, check);
+        try check.check();
+        return values;
+    }
+
+    /// Only spatial rows cross the host boundary. The device expands the
+    /// temporal dimension for the original full Conv3D weights.
+    pub fn cudaPatchUploadBytes(self: *const PreparedImage, config: gpt_config.Config, limits: Limits) !usize {
+        if (self.projected != null) return error.InvalidPreparedImage;
+        const cfg = try configFromResidentModel(config);
+        try self.validateFor(cfg, limits);
+        return cudaPatchUploadBytesForGeometry(cfg, self.geometry);
+    }
+
+    pub fn uploadCudaPatchRows(self: *const PreparedImage, cb: *const ComputeBackend) !CT {
+        if (self.projected != null) return error.InvalidPreparedImage;
+        const count = self.geometry.patchCount();
+        const area = self.cfg.patch_size * self.cfg.patch_size;
+        const spatial = try cb.fromFloat32Shape(self.patch_rows, &.{ @intCast(count), 3, 1, @intCast(area) });
+        defer cb.free(spatial);
+        return expandStillImageTemporalPatches(cb, spatial, count, area);
+    }
+
     pub fn deinit(self: *PreparedImage) void {
+        if (self.projected) |result| self.allocator.free(result.values);
         self.allocator.free(self.patch_rows);
     }
 
@@ -1334,9 +2143,95 @@ pub const PreparedImage = struct {
         if (source_pixels == 0 or source_pixels > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
         const expected = try targetGeometry(cfg, self.source_width, self.source_height, limits);
         const patch_dim = try admissionMul(try admissionMul(cfg.patch_size, cfg.patch_size), 3);
-        if (!std.meta.eql(expected, self.geometry) or self.patch_rows.len != try admissionMul(expected.patchCount(), patch_dim)) return error.InvalidPreparedImage;
+        if (!std.meta.eql(expected, self.geometry)) return error.InvalidPreparedImage;
+        if (self.projected) |result| {
+            if (self.patch_rows.len != 0 or result.values.len != try admissionMul(expected.patchCount(), cfg.vision_hidden)) return error.InvalidPreparedImage;
+        } else if (self.patch_rows.len != try admissionMul(expected.patchCount(), patch_dim)) return error.InvalidPreparedImage;
     }
 };
+
+test "LightOnOCR3 CPU temporal patch releases spatial input only after exact funded projection" {
+    const a = std.testing.allocator;
+    var config = std.mem.zeroes(Config);
+    config.vision_hidden = 1;
+    config.patch_size = 1;
+    var page = PreparedImage{ .allocator = a, .cfg = config, .geometry = .{ .width = 1, .height = 1, .grid_x = 1, .grid_y = 1, .merged_x = 1, .merged_y = 1 }, .source_width = 1, .source_height = 1, .encoded_bytes = 3, .patch_rows = try a.dupe(f32, &.{ 2, 3, 4 }), .decode_ns = 0, .preprocess_ns = 0, .patchify_ns = 0 };
+    defer page.deinit();
+    const weights = temporal_patch.Weights{ .first = &.{ 1, 1, 0 }, .second = &.{ 0, 0, -1 }, .bias = &.{0x4000}, .input_dim = 3, .output_dim = 1 };
+    try std.testing.expect(!try page.projectTemporalPatch(weights, 19, .{}));
+    const Reject = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Cancelled;
+        }
+    };
+    try std.testing.expectError(error.Cancelled, page.projectTemporalPatch(weights, 20, .{ .check_fn = Reject.check }));
+    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 4 }, page.patch_rows);
+    try std.testing.expect(page.projected == null);
+    try std.testing.expect(try page.projectTemporalPatch(weights, 20, .{}));
+    try std.testing.expectEqual(@as(usize, 0), page.patch_rows.len);
+    try std.testing.expectEqualSlices(f32, &.{3}, page.projected.?.values);
+    try std.testing.expect(try page.projectTemporalPatch(weights, 0, .{}));
+    var other = weights;
+    other.first = &.{ 1, 0, 1 };
+    try std.testing.expectError(error.InvalidPreparedImage, page.projectTemporalPatch(other, 0, .{}));
+}
+
+fn cudaPatchUploadBytesForGeometry(cfg: Config, geometry: Geometry) !usize {
+    const patch_dim = try admissionMul(try admissionMul(cfg.patch_size, cfg.patch_size), 3);
+    return admissionF32Bytes(geometry.patchCount(), patch_dim);
+}
+
+/// Exact maximum SINGLE upload selected by embedSpatialPatchRows for resident
+/// CUDA. Reuses the real decoder header and resize/merge geometry; no pixel
+/// payload is allocated or retained and serial multi-image host peaks stay max.
+pub fn planResidentCudaPatchUploadBytes(config: gpt_config.Config, images: []const []const u8, limits: Limits) !usize {
+    return planResidentCudaPatchUploadBytesAtMost(config, images, limits, std.math.maxInt(usize));
+}
+/// Value-only maximum bounded by the actual receiving runtime's capacity.
+/// Larger actual uploads are excluded, never clamped into fabricated credit.
+/// Pure singleton output span from the original encoder's exact header,
+/// resize and merge geometry. No SDK allocation or model gate is entered.
+pub const ImageWorkspace = struct {
+    publication_bytes: usize = 0,
+    upload_bytes: usize = 0,
+};
+
+pub fn planResidentFeaturePublicationBytes(config: gpt_config.Config, images: []const []const u8, limits: Limits) !usize {
+    return (try planResidentImageWorkspace(config, images, limits, true, null)).publication_bytes;
+}
+
+pub fn planResidentCudaPatchUploadBytesAtMost(config: gpt_config.Config, images: []const []const u8, limits: Limits, maximum_upload_bytes: usize) !usize {
+    return (try planResidentImageWorkspace(config, images, limits, false, maximum_upload_bytes)).upload_bytes;
+}
+
+/// Both optional banks use the same validated header and resized geometry.
+/// Publication is singleton-only. Serial patch uploads share one peak span.
+pub fn planResidentImageWorkspace(config: gpt_config.Config, images: []const []const u8, limits: Limits, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+    if (upload_limit != null) {
+        try limits.validate();
+        if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
+    } else if (!want_publication or images.len != 1) return .{};
+    const cfg = try configFromResidentModel(config);
+    if (upload_limit == null and (!cfg.is_qwen35 or cfg.deepstack_len != 0)) return .{};
+    var dimensions: [64]image.EncodedImageInfo = undefined;
+    return planImageWorkspace(cfg, try inspectDimensions(images, limits, &dimensions), limits, want_publication, upload_limit);
+}
+
+fn planImageWorkspace(cfg: Config, dimensions: []const image.EncodedImageInfo, limits: Limits, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+    const publish = want_publication and dimensions.len == 1 and cfg.is_qwen35 and cfg.deepstack_len == 0;
+    if (upload_limit == null and !publish) return .{};
+    var plan: ImageWorkspace = .{};
+    for (dimensions) |info| {
+        if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
+        const geometry = try targetGeometry(cfg, info.width, info.height, limits);
+        if (publish) plan.publication_bytes = try admissionMul(try admissionMul(geometry.tokenCount(), cfg.text_hidden), @sizeOf(f32));
+        if (upload_limit) |maximum| {
+            const size = try cudaPatchUploadBytesForGeometry(cfg, geometry);
+            if (size <= maximum) plan.upload_bytes = @max(plan.upload_bytes, size);
+        }
+    }
+    return plan;
+}
 
 /// Decode, resize and patchify without accessing a shared ComputeBackend.
 /// The caller must acquire its page's full host admission before calling.
@@ -1381,7 +2276,7 @@ fn prepareImageCpu(
         break :zig017_failure error.VisionAdmissionExceeded;
     };
     failed_stage = "decode";
-    const decoded = (image.decode(allocator, bytes) catch |zig017_err| {
+    const decoded = (image.decodeRgba(allocator, bytes) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -1404,29 +2299,21 @@ fn prepareImageCpu(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const pixels = (image.preprocessDecodedRectScaledWithResample(
-        allocator,
-        decoded,
-        @intCast(geometry.width),
-        @intCast(geometry.height),
-        cfg.image_mean,
-        cfg.image_std,
-        1.0 / 255.0,
-        .pillow_bicubic,
-    ) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer allocator.free(pixels);
-    const preprocess_ns = profileLap(profile, &stage_started_at);
-
-    failed_stage = "patchify";
-    const patch_rows = (extractPatchesMergeMajor(allocator, pixels, cfg, geometry) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const patch_rows = try allocator.alloc(f32, try admissionMul(try admissionMul(geometry.width, geometry.height), 3));
     errdefer allocator.free(patch_rows);
-    const patchify_ns = profileLap(profile, &stage_started_at);
+    var writer = PatchRowWriter{
+        .output = patch_rows,
+        .normalization = image.normalizationTable(cfg.image_mean, cfg.image_std, 1.0 / 255.0),
+        .geometry = geometry,
+        .patch = cfg.patch_size,
+        .merge = cfg.spatial_merge,
+        .profile = profile,
+    };
+    image.resizePillowRgb8Rows(allocator, decoded, geometry.width, geometry.height, &writer) catch |zig017_err| {
+        zig017_return_error = zig017_err;
+        return zig017_err;
+    };
+    const preprocess_ns = profileLap(profile, &stage_started_at) -| writer.elapsed_ns;
     try control.check();
     return .{
         .allocator = allocator,
@@ -1438,7 +2325,7 @@ fn prepareImageCpu(
         .patch_rows = patch_rows,
         .decode_ns = decode_ns,
         .preprocess_ns = preprocess_ns,
-        .patchify_ns = patchify_ns,
+        .patchify_ns = writer.elapsed_ns,
     };
 }
 
@@ -1450,29 +2337,23 @@ pub fn encodePreparedProjectedImageResident(
     prepared: *const PreparedImage,
     limits: Limits,
 ) !ProjectedImages {
+    return encodePreparedProjectedImageResidentPolicy(cb, allocator, config, prepared, limits, .host);
+}
+
+pub fn encodePreparedProjectedImageResidentWithPublication(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_config.Config, prepared: *const PreparedImage, limits: Limits, admission: FeaturePublicationAdmission) !ProjectedImages {
+    try admission.validate(cb);
+    return encodePreparedProjectedImageResidentPolicy(cb, allocator, config, prepared, limits, .{ .device = admission });
+}
+
+fn encodePreparedProjectedImageResidentPolicy(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: gpt_config.Config, prepared: *const PreparedImage, limits: Limits, publication: FeaturePublication) !ProjectedImages {
     const cfg = try configFromResidentModel(config);
     try prepared.validateFor(cfg, limits);
     try cb.checkExecutionControl();
     var weights = WeightCache.initResident(allocator, cb, cfg);
     defer weights.deinit();
-    var encoded = try encodePreparedSingleImage(cb, allocator, &weights, cfg, prepared, limits, false);
-    errdefer encoded.deinit(allocator);
-    const counts = try allocator.alloc(usize, 1);
-    errdefer allocator.free(counts);
-    const grids = try allocator.alloc(qwen3vl_plan.VisionGrid, 1);
-    counts[0] = encoded.tokens;
-    grids[0] = encoded.grid;
-    return .{
-        .allocator = allocator,
-        .embeddings = encoded.embeddings,
-        .deepstack_embeddings = encoded.deepstack,
-        .tokens_per_image = counts,
-        .grids = grids,
-        .preprocess_evidence = &.{},
-        .preprocess_spatial_patches = &.{},
-        .hidden_size = cfg.text_hidden,
-        .deepstack_layer_count = cfg.deepstack_len,
-    };
+    var encoded = try encodePreparedSingleImage(cb, allocator, &weights, cfg, prepared, limits, false, publication);
+    defer encoded.deinitWithCleanup(allocator, if (publication == .device) publication.device.cleanup else .{});
+    return encoded.takeProjectedImage(allocator, cfg);
 }
 
 fn encodeSingleImage(
@@ -1483,6 +2364,7 @@ fn encodeSingleImage(
     bytes: []const u8,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    publication: FeaturePublication,
 ) !EncodedImage {
     const Check = struct {
         fn check(raw: ?*const anyopaque) !void {
@@ -1492,7 +2374,112 @@ fn encodeSingleImage(
     };
     var prepared = try prepareImageCpu(allocator, cfg, bytes, limits, .{ .context = cb, .check_fn = Check.check }, false);
     defer prepared.deinit();
-    return encodePreparedSingleImage(cb, allocator, weights, cfg, &prepared, limits, collect_preprocess_evidence);
+    return encodePreparedSingleImage(cb, allocator, weights, cfg, &prepared, limits, collect_preprocess_evidence, publication);
+}
+
+/// Validate the already selected spatial grid without resizing it again.
+pub fn patchTensorGeometry(config: gpt_config.Config, grid: []const i64) !Geometry {
+    return patchTensorGeometryWithLimit(config, grid, 576);
+}
+
+pub fn patchTensorGeometryWithLimit(config: gpt_config.Config, grid: []const i64, max_tokens: usize) !Geometry {
+    const cfg = try configFromResidentModel(config);
+    if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
+    if (grid.len != 2 or grid[0] <= 0 or grid[1] <= 0) return error.InvalidInputShape;
+    const y = std.math.cast(usize, grid[0]) orelse return error.InvalidInputShape;
+    const x = std.math.cast(usize, grid[1]) orelse return error.InvalidInputShape;
+    if (y % cfg.spatial_merge != 0 or x % cfg.spatial_merge != 0) return error.InvalidInputShape;
+    const count = std.math.mul(usize, x, y) catch return error.VisionAdmissionExceeded;
+    if (count / (cfg.spatial_merge * cfg.spatial_merge) > max_tokens) return error.VisionAdmissionExceeded;
+    return .{ .width = try std.math.mul(usize, x, cfg.patch_size), .height = try std.math.mul(usize, y, cfg.patch_size), .grid_x = x, .grid_y = y, .merged_x = x / cfg.spatial_merge, .merged_y = y / cfg.spatial_merge };
+}
+
+/// The same tower and merger as the native producer, with named weights and
+/// device-side positional interpolation. Still-frame temporal duplication is
+/// a layout operation, so the original Conv3D operand remains immutable.
+pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    const cfg = try configFromResidentModel(config);
+    if (cfg.deepstack_len != 0) return error.UnsupportedResidentQwenVision;
+    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    defer weights.deinit();
+    const count = geometry.patchCount();
+    var hidden = try embedPatches(cb, a, &weights, cfg, patches, geometry);
+    defer cb.free(hidden);
+    const positions = try visionPositions(a, geometry, cfg.spatial_merge);
+    defer a.free(positions);
+    for (0..cfg.block_count) |layer| {
+        const next = try encoderBlock(cb, a, &weights, cfg, hidden, positions, count, layer, 1);
+        cb.free(hidden);
+        hidden = next;
+    }
+    const normalized = try layerNormNamed(cb, a, &weights, hidden, "v.post_ln", cfg.vision_hidden, cfg.layer_norm_eps);
+    defer cb.free(normalized);
+    return mergeProjectedNamed(cb, a, &weights, cfg, normalized, geometry, "mm.0", "mm.2");
+}
+
+/// Share the frozen patch stem and interpolated offsets with vision training.
+pub fn embedTrainingPatches(cb: *const ComputeBackend, a: std.mem.Allocator, config: gpt_config.Config, patches: CT, geometry: Geometry) !CT {
+    const cfg = try configFromResidentModel(config);
+    var weights = WeightCache{ .allocator = a, .cb = cb, .source = .{ .resident = cfg } };
+    defer weights.deinit();
+    return embedPatches(cb, a, &weights, cfg, patches, geometry);
+}
+
+fn embedPatches(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, patches: CT, geometry: Geometry) !CT {
+    const count = geometry.patchCount();
+    const area = cfg.patch_size * cfg.patch_size;
+    const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
+    defer cb.free(shaped);
+    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
+    defer cb.free(temporal);
+    const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
+    const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
+    defer cb.free(matrix);
+    const bias = try weights.weight("v.patch_embd.bias");
+    const embedded = try cb.linear(temporal, matrix, bias, count, 6 * area, cfg.vision_hidden);
+    defer cb.free(embedded);
+    const offsets = try interpolatedPositionTensor(cb, a, weights, cfg, geometry);
+    defer cb.free(offsets);
+    return cb.add(embedded, offsets);
+}
+
+fn interpolatedPositionTensor(cb: *const ComputeBackend, a: std.mem.Allocator, weights: *WeightCache, cfg: Config, geometry: Geometry) !CT {
+    const side = cfg.image_size / cfg.patch_size;
+    const count = geometry.patchCount();
+    const indices = try a.alloc(i64, count);
+    defer a.free(indices);
+    const coefficients = try a.alloc(f32, count);
+    defer a.free(coefficients);
+    const table = try weights.weight("v.position_embd.weight");
+    var output: ?CT = null;
+    errdefer if (output) |value| cb.free(value);
+    for (0..4) |corner| {
+        var token: usize = 0;
+        for (0..geometry.merged_y) |gy| for (0..geometry.merged_x) |gx| for (0..cfg.spatial_merge) |iy| for (0..cfg.spatial_merge) |ix| {
+            const fy = interpolationCoordinate(gy * cfg.spatial_merge + iy, geometry.grid_y, side);
+            const fx = interpolationCoordinate(gx * cfg.spatial_merge + ix, geometry.grid_x, side);
+            const y0: usize = @intFromFloat(@floor(fy));
+            const x0: usize = @intFromFloat(@floor(fx));
+            const wy = fy - @as(f32, @floatFromInt(y0));
+            const wx = fx - @as(f32, @floatFromInt(x0));
+            const right = corner % 2 != 0;
+            const bottom = corner >= 2;
+            indices[token] = @intCast((if (bottom) @min(y0 + 1, side - 1) else y0) * side + (if (right) @min(x0 + 1, side - 1) else x0));
+            coefficients[token] = (if (right) wx else 1 - wx) * (if (bottom) wy else 1 - wy);
+            token += 1;
+        };
+        const gathered = try cb.embeddingLookup(table, indices, count, cfg.vision_hidden);
+        defer cb.free(gathered);
+        const factors = try cb.fromFloat32Shape(coefficients, &.{ @intCast(count), 1 });
+        defer cb.free(factors);
+        const weighted = try cb.multiply(gathered, factors);
+        if (output) |previous| {
+            defer cb.free(weighted);
+            output = try cb.add(previous, weighted);
+            cb.free(previous);
+        } else output = weighted;
+    }
+    return output orelse error.InvalidPositionEmbeddingShape;
 }
 
 fn encodePreparedSingleImage(
@@ -1503,7 +2490,11 @@ fn encodePreparedSingleImage(
     prepared: *const PreparedImage,
     limits: Limits,
     collect_preprocess_evidence: bool,
+    publication: FeaturePublication,
 ) !EncodedImage {
+    // This is a publication policy, not a different numerical program.
+    if (publication == .device and (collect_preprocess_evidence or cfg.deepstack_len != 0 or weights.source != .resident or (cb.kind() != .cuda and cb.kind() != .metal)))
+        return error.UnsupportedResidentQwenVision;
     const phase_timer = @import("antfly_platform").document_pipeline_metrics.start(.vision);
     defer phase_timer.finish();
     var zig017_return_error: ?anyerror = null;
@@ -1523,6 +2514,7 @@ fn encodePreparedSingleImage(
     const decode_ns = prepared.decode_ns;
     const preprocess_ns = prepared.preprocess_ns;
     const patchify_ns = prepared.patchify_ns;
+    if (collect_preprocess_evidence and prepared.projected != null) return error.InvalidPreparedImage;
     const preprocess_evidence: ?PreprocessEvidence = if (collect_preprocess_evidence) .{
         .source_width = prepared.source_width,
         .source_height = prepared.source_height,
@@ -1545,7 +2537,7 @@ fn encodePreparedSingleImage(
         null;
     errdefer if (preprocess_spatial_patches) |patches| allocator.free(patches);
     failed_stage = "patch_embedding";
-    const embedded = embedSpatialPatchRows(cb, allocator, weights, cfg, patch_rows, geometry) catch |err| {
+    const embedded = embedSpatialPatchRows(cb, weights, cfg, prepared) catch |err| {
         zig017_return_error = err;
         return err;
     };
@@ -1601,7 +2593,7 @@ fn encodePreparedSingleImage(
     var blocks_ns: u64 = 0;
     var deepstack_ns: u64 = 0;
     const stream_frames = !collect_preprocess_evidence and limits.metal_frame_pipeline and cfg.is_qwen35 and cfg.require_metal_resident_vision and cfg.deepstack_len == 0 and !qwen3VlProfileEnabled() and platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null;
-    var frame_group = VisionFrameGroup{ .cb = cb, .blocks = limits.metal_frame_blocks, .streamed = stream_frames };
+    var frame_group = VisionFrameGroup.init(cb, limits.metal_frame_blocks, stream_frames);
     defer frame_group.deinit();
     for (0..cfg.block_count) |layer| {
         // GGUF-backed projector weights bypass ComputeBackend.getWeight, so
@@ -1614,7 +2606,7 @@ fn encodePreparedSingleImage(
         failed_layer = layer;
         // Bound retained blocks by the larger admitted frame envelope.
         try frame_group.begin(cfg.is_qwen35 and cb.kind() == .metal and
-            !platform.env.getenvBool("TERMITE_METAL_DISABLE_QWEN35_VISION_FRAME"));
+            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_VISION_FRAME"));
         const block_started_at = if (profile) monotonicNowNs() else 0;
         const next = (encoderBlock(cb, allocator, weights, cfg, hidden, positions, geometry.patchCount(), layer, 1) catch |zig017_err| {
             zig017_return_error = zig017_err;
@@ -1685,8 +2677,18 @@ fn encodePreparedSingleImage(
     });
     cb.free(hidden);
     hidden = projected;
-    failed_stage = "final_download";
-    const embeddings = (cb.toFloat32(projected, allocator) catch |zig017_err| {
+    failed_stage = if (publication == .device) "feature_publication" else "final_download";
+    // A producer may be executing in an ordinal or borrowed arena. Publish
+    // through the existing independent storage policy, never that raw view.
+    // Optional quota denial has already selected host publication outside all
+    // numerical lanes. Once this producer starts, allocation/copy/SDK errors
+    // propagate through its actual cleanup owner without replaying the encoder.
+    const device_output: ?CT = if (publication == .device)
+        try cb.snapshotRows2DWithAdmission(allocator, projected, 0, geometry.tokenCount(), cfg.text_hidden, publication.device.capability, publication.device.cleanup)
+    else
+        null;
+    errdefer if (device_output) |tensor| cb.freeWithCleanup(tensor, publication.device.cleanup);
+    const embeddings: []f32 = if (device_output != null) &.{} else (cb.toFloat32(projected, allocator) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -1697,9 +2699,11 @@ fn encodePreparedSingleImage(
         return zig017_err;
     });
     errdefer allocator.free(owned_deepstack);
+    if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 feature_publication={s} batch=1 rows={d}\n", .{ if (device_output != null) "device_admitted" else "host", geometry.tokenCount() });
     if (profile) {
         std.debug.print(
-            "qwen3vl-projector-profile: patches={d} merged_tokens={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} deepstack_ms={d:.3} final_merge_ms={d:.3}\n",
+            "qwen3vl-projector-profile: patches={d} merged_tokens={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} deepstack_ms={d:.3} final_merge_ms={d:.3} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} source_temporal_slices=1 resident_model_temporal_patch={d} pixel_source_storage=f32 resize_policy=pillow_bicubic_rgb8 source_rescale_f32_bits={x} source_mean={any} source_std={any} weight_compute_dtype=unavailable\n",
             .{
                 geometry.patchCount(),
                 geometry.tokenCount(),
@@ -1711,11 +2715,26 @@ fn encodePreparedSingleImage(
                 @as(f64, @floatFromInt(blocks_ns)) / std.time.ns_per_ms,
                 @as(f64, @floatFromInt(deepstack_ns)) / std.time.ns_per_ms,
                 @as(f64, @floatFromInt(final_merge_ns)) / std.time.ns_per_ms,
+                if (device_output != null) "device_admitted" else "host",
+                geometry.grid_y,
+                geometry.grid_x,
+                cfg.patch_size,
+                cfg.spatial_merge,
+                geometry.patchCount(),
+                cfg.patch_size * cfg.patch_size * 3,
+                patch_rows.len,
+                sha256F32LeHex(patch_rows),
+                @as(usize, if (weights.source == .resident) 2 else 0),
+                @as(u32, @bitCast(@as(f32, 1.0 / 255.0))),
+                cfg.image_mean,
+                cfg.image_std,
             },
         );
     }
     return .{
         .embeddings = embeddings,
+        .device_embeddings = device_output,
+        .device_backend = if (device_output != null) DeviceFeatureOwner.init(cb) else null,
         .deepstack = owned_deepstack,
         .tokens = geometry.tokenCount(),
         .grid = .{ .temporal = 1, .height = @intCast(geometry.grid_y), .width = @intCast(geometry.grid_x) },
@@ -1774,7 +2793,7 @@ const ResidentVisionScope = struct {
 // deliberately retain their separate nn.GELU() (exact-erf) operation.
 fn tryLightOnVisionNormQkv(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, input: CT, rows: usize, layer: usize) !?CT {
     if (comptime !build_options.enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35) return null;
+    if (!cb.isDirect(.cuda) or !cfg.is_qwen35) return null;
     const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!compute.lightOnVisionQkvEnabled()) return null;
     var name: [128]u8 = undefined;
@@ -1794,7 +2813,7 @@ fn tryLightOnVisionMlp(
     layer: usize,
 ) !?CT {
     if (comptime !@import("build_options").enable_cuda) return null;
-    if (cb.kind() != .cuda or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
+    if (!cb.isDirect(.cuda) or !cfg.is_qwen35 or !cfg.block_gelu_tanh) return null;
     const compute: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!compute.lightOnVisionMlpEnabled()) return null;
     var name: [128]u8 = undefined;
@@ -1923,17 +2942,19 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc1";
-    const fc1 = (linearNamed(cb, allocator, weights, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
+    var fc1: ?CT = (linearNamed(cb, allocator, weights, cfg.is_qwen35, normed2, fc1_prefix, token_count, cfg.vision_hidden, cfg.intermediate) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    defer cb.free(fc1);
+    defer if (fc1) |source| cb.free(source);
     const fc1_ns = profileLap(profile, &stage_started_at);
     failed_stage = "gelu";
-    const activated = (visionBlockActivation(cb, cfg, fc1) catch |zig017_err| {
+    const consumed = if (cfg.block_gelu_tanh and cb.kind() == .native) try cb.unaryConsume(.gelu, fc1.?) else null;
+    const activated = consumed orelse (visionBlockActivation(cb, cfg, fc1.?) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
+    if (consumed == fc1 and consumed != null) fc1 = null;
     defer cb.free(activated);
     const activation_ns = profileLap(profile, &stage_started_at);
     const fc2_prefix = (std.fmt.bufPrint(&prefix_buf, "v.blk.{d}.ffn_down", .{layer}) catch |zig017_err| {
@@ -1941,7 +2962,7 @@ fn encoderBlock(
         return zig017_err;
     });
     failed_stage = "fc2";
-    const fc2 = (linearNamed(cb, allocator, weights, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
+    const fc2 = (linearNamed(cb, allocator, weights, cfg.is_qwen35, activated, fc2_prefix, token_count, cfg.intermediate, cfg.vision_hidden) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -1973,6 +2994,19 @@ fn encoderBlock(
     return output;
 }
 
+const VisionOutputWeights = struct {
+    weight: CT,
+    bias: CT,
+
+    fn load(cache: *WeightCache, cfg: Config, layer: usize) !VisionOutputWeights {
+        var name: [96]u8 = undefined;
+        return .{
+            .weight = try cache.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden),
+            .bias = try cache.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.bias", .{layer})),
+        };
+    }
+};
+
 fn visionAttention(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -2000,102 +3034,80 @@ fn visionAttention(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
+    const qkv = projected_qkv orelse (linearNamed(cb, allocator, weights, cfg.is_qwen35, input, qkv_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden * 3) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
     defer if (projected_qkv == null) cb.free(qkv);
     const qkv_ns = profileLap(profile, &stage_started_at);
-    if (comptime build_options.enable_cuda) {
-        if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta)) |attended| {
-            defer cb.free(attended);
-            const attention_ns = profileLap(profile, &stage_started_at);
-            if (cfg.is_qwen35) {
-                const output_weight = try weights.linear(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden);
-                const output_bias = try weights.weight(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.bias", .{layer}));
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, output_weight, output_bias, residual, token_count, cfg.vision_hidden)) |output| {
-                    residual_fused.* = true;
-                    return output;
-                }
+    var split_rope_ns: u64 = 0;
+    failed_stage = "attention";
+    const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
+    const attended = attended: {
+        if (comptime build_options.enable_cuda) {
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta, if (fused_weights) |w| .{ .weight = w.weight, .bias = w.bias, .residual = residual } else null, residual_fused)) |fused| {
+                if (residual_fused.*) return fused;
+                break :attended fused;
             }
-            const out_prefix = try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out", .{layer});
-            const output = try linearNamed(cb, allocator, weights, attended, out_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden);
-            if (profile) std.debug.print("qwen3vl-vision-fused-attention-profile: layer={d} qkv_ms={d:.3} attention_ms={d:.3} out_ms={d:.3}\n", .{ layer, @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(attention_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms });
-            return output;
         }
-    }
-
-    failed_stage = "split_q";
-    const q_unrotated = (cb.sliceLastDim(qkv, 0, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(q_unrotated);
-    failed_stage = "split_k";
-    const k_unrotated = (cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(k_unrotated);
-    failed_stage = "split_v";
-    const v = (cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer cb.free(v);
-    failed_stage = "rope_q";
-    const q = ((cb.visionRope(q_unrotated, token_count, cfg.headDim(), cfg.rope_theta, positions) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    })) orelse
-        return zig017_failure: {
-            zig017_return_error = error.UnsupportedVisionRopeBackend;
-            break :zig017_failure error.UnsupportedVisionRopeBackend;
+        const planes = prepare: {
+            if (try cb.splitRotaryQkv(qkv, token_count, cfg.vision_hidden, cfg.headDim(), cfg.rope_theta, positions)) |rotated| {
+                if (profile or (layer == 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))) std.debug.print("qwen3vl-vision-packed-rotary: layer={d} rows={d} heads={d}\n", .{ layer, token_count, cfg.head_count });
+                break :prepare rotated;
+            }
+            const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
+                try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
+            else sliced: {
+                // Preserve resident slices on providers whose generic split can
+                // use host storage. CUDA's three-plane dispatch writes them once.
+                const first = try cb.sliceLastDim(qkv, 0, cfg.vision_hidden);
+                errdefer cb.free(first);
+                const second = try cb.sliceLastDim(qkv, cfg.vision_hidden, cfg.vision_hidden * 2);
+                errdefer cb.free(second);
+                const third = try cb.sliceLastDim(qkv, cfg.vision_hidden * 2, cfg.vision_hidden * 3);
+                break :sliced ops.SplitLastDim3Result{ .first = first, .second = second, .third = third };
+            };
+            defer cb.free(split.first);
+            defer cb.free(split.second);
+            errdefer cb.free(split.third);
+            const q = (try cb.visionRope(split.first, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            errdefer cb.free(q);
+            const k = (try cb.visionRope(split.second, token_count, cfg.headDim(), cfg.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            break :prepare ops.SplitLastDim3Result{ .first = q, .second = k, .third = split.third };
         };
-    defer cb.free(q);
-    failed_stage = "rope_k";
-    const k = ((cb.visionRope(k_unrotated, token_count, cfg.headDim(), cfg.rope_theta, positions) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    })) orelse
-        return zig017_failure: {
-            zig017_return_error = error.UnsupportedVisionRopeBackend;
-            break :zig017_failure error.UnsupportedVisionRopeBackend;
-        };
-    defer cb.free(k);
-    const split_rope_ns = profileLap(profile, &stage_started_at);
-    // Every patch is active in the single-image vision tower. An explicit
-    // all-ones mask only adds a device upload and blocks specialized unmasked
-    // SDPA routes without changing the mathematical result.
-    failed_stage = "sdpa";
-    const attended = (cb.scaledDotProductAttentionQwen3VlVision(q, k, v, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim()) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+        defer cb.free(planes.first);
+        defer cb.free(planes.second);
+        defer cb.free(planes.third);
+        split_rope_ns = profileLap(profile, &stage_started_at);
+        if (cfg.is_qwen35 and cb.kind() == .native) {
+            const native = @import("../ops/native_compute.zig");
+            if (try cb.observeBackendEntry(.encoder_attention, &native.tryBf16UnmaskedAttention, .{ cb, planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim() })) |result| break :attended result;
+        }
+        break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, image_batch, token_count / image_batch, cfg.head_count, cfg.headDim());
+    };
     defer cb.free(attended);
     const sdpa_ns = profileLap(profile, &stage_started_at);
-    const out_prefix = (std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out", .{layer}) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
     failed_stage = "output_projection";
-    const output = (linearNamed(cb, allocator, weights, attended, out_prefix, token_count, cfg.vision_hidden, cfg.vision_hidden) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
+    try cb.checkExecutionControl();
+    const projection = fused_weights orelse try VisionOutputWeights.load(weights, cfg, layer);
+    const output = output: {
+        if (comptime build_options.enable_cuda) {
+            if (cfg.is_qwen35) {
+                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, projection.weight, projection.bias, residual, token_count, cfg.vision_hidden)) |fused| {
+                    residual_fused.* = true;
+                    break :output fused;
+                }
+            }
+        }
+        break :output try visionLinear(cb, cfg.is_qwen35, attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+    };
+    if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
+        layer,
+        @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
+        @as(f64, @floatFromInt(profileLap(profile, &stage_started_at))) / std.time.ns_per_ms,
     });
-    const out_ns = profileLap(profile, &stage_started_at);
-    if (profile) {
-        std.debug.print(
-            "qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n",
-            .{
-                layer,
-                @as(f64, @floatFromInt(qkv_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(split_rope_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(sdpa_ns)) / std.time.ns_per_ms,
-                @as(f64, @floatFromInt(out_ns)) / std.time.ns_per_ms,
-            },
-        );
-    }
     return output;
 }
 
@@ -2125,11 +3137,11 @@ fn mergeProjected(
     defer cb.free(merged);
     const normed = try layerNormNamed(cb, allocator, weights, merged, norm, cfg.mergedHidden(), cfg.layer_norm_eps);
     defer cb.free(normed);
-    const first = try linearNamed(cb, allocator, weights, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
+    const first = try linearNamed(cb, allocator, weights, false, normed, fc1, geometry.tokenCount(), cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(first);
     const activated = try cb.geluExact(first) orelse try cb.gelu(first);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2, geometry.tokenCount(), cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn mergeProjectedNamed(
@@ -2168,11 +3180,11 @@ fn mergeProjectedRows(
         cfg.mergedHidden(),
     );
     defer cb.free(merged);
-    const fc1 = try linearNamed(cb, allocator, weights, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
+    const fc1 = try linearNamed(cb, allocator, weights, false, merged, fc1_prefix, visual_rows, cfg.mergedHidden(), cfg.mergedHidden());
     defer cb.free(fc1);
     const activated = try cb.geluExact(fc1) orelse try cb.gelu(fc1);
     defer cb.free(activated);
-    return linearNamed(cb, allocator, weights, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
+    return linearNamed(cb, allocator, weights, false, activated, fc2_prefix, visual_rows, cfg.mergedHidden(), cfg.text_hidden);
 }
 
 fn layerNormNamed(
@@ -2197,10 +3209,18 @@ fn layerNormNamed(
     return cb.layerNorm(input, weight, bias, dim, eps);
 }
 
+fn visionLinear(cb: *const ComputeBackend, allow_reduced: bool, input: CT, weight: CT, bias: CT, rows: usize, depth: usize, columns: usize) !CT {
+    if (allow_reduced and cb.kind() == .native) {
+        if (try @import("../ops/native_compute.zig").tryBf16DenseProjection(cb, input, weight, bias, rows, depth, columns)) |result| return result;
+    }
+    return cb.linear(input, weight, bias, rows, depth, columns);
+}
+
 fn linearNamed(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     weights: *WeightCache,
+    allow_reduced: bool,
     input: CT,
     prefix: []const u8,
     rows: usize,
@@ -2234,7 +3254,7 @@ fn linearNamed(
         return zig017_err;
     });
     failed_stage = "linear";
-    return cb.linear(input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
+    return visionLinear(cb, allow_reduced, input, weight, bias, rows, in_dim, out_dim) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     };
@@ -2257,65 +3277,57 @@ fn loadPatchWeight(
     return cb.fromFloat32Shape(loaded.data, &shape);
 }
 
-fn extractPatchesMergeMajor(
-    allocator: std.mem.Allocator,
-    pixels: []const f32,
-    cfg: Config,
+/// Write one quantized RGB row straight into the model's merge-major C,H,W
+/// patches. Each sample uses the same F32 normalization table as dense RGB.
+const PatchRowWriter = struct {
+    output: []f32,
+    normalization: [3][256]f32,
     geometry: Geometry,
-) ![]f32 {
-    if (pixels.len != 3 * geometry.height * geometry.width) return error.InvalidPatchEmbeddingShape;
-    const patch_dim = cfg.patch_size * cfg.patch_size * 3;
-    const out = try allocator.alloc(f32, geometry.patchCount() * patch_dim);
-    var token: usize = 0;
-    for (0..geometry.merged_y) |group_y| {
-        for (0..geometry.merged_x) |group_x| {
-            for (0..cfg.spatial_merge) |inner_y| {
-                for (0..cfg.spatial_merge) |inner_x| {
-                    const patch_y = group_y * cfg.spatial_merge + inner_y;
-                    const patch_x = group_x * cfg.spatial_merge + inner_x;
-                    var dst = token * patch_dim;
-                    for (0..3) |channel| {
-                        for (0..cfg.patch_size) |py| {
-                            const src_y = patch_y * cfg.patch_size + py;
-                            const src = channel * geometry.height * geometry.width + src_y * geometry.width + patch_x * cfg.patch_size;
-                            @memcpy(out[dst..][0..cfg.patch_size], pixels[src..][0..cfg.patch_size]);
-                            dst += cfg.patch_size;
-                        }
-                    }
-                    token += 1;
+    patch: usize,
+    merge: usize,
+    profile: bool,
+    elapsed_ns: u64 = 0,
+
+    pub fn writeRow(self: *@This(), y: usize, pixels: []const u8, channels: usize) void {
+        const started = if (self.profile) monotonicNowNs() else 0;
+        switch (channels) {
+            3 => self.writeRgb(y, pixels, 3),
+            4 => self.writeRgb(y, pixels, 4),
+            else => unreachable,
+        }
+        if (self.profile) self.elapsed_ns += monotonicNowNs() -| started;
+    }
+
+    fn writeRgb(self: *@This(), y: usize, pixels: []const u8, comptime channels: usize) void {
+        const patch = self.patch;
+        const merge = self.merge;
+        const plane = patch * patch;
+        const patch_y = y / patch;
+        const first = (patch_y / merge * self.geometry.merged_x * merge + patch_y % merge) * merge;
+        var source: usize = 0;
+        for (0..self.geometry.merged_x) |group_x| {
+            for (0..merge) |inner_x| {
+                const token = first + group_x * merge * merge + inner_x;
+                const row = token * 3 * plane + (y % patch) * patch;
+                for (0..patch) |x| {
+                    inline for (0..3) |c| self.output[row + c * plane + x] = self.normalization[c][pixels[source + c]];
+                    source += channels;
                 }
             }
         }
     }
-    if (token != geometry.patchCount()) return error.InvalidPatchEmbeddingShape;
-    return out;
+};
+
+/// The Conv3D weight's flattened K dimension is C,T,H,W. Repeat each
+/// channel's entire spatial plane on the receiving provider before projection.
+fn expandStillImageTemporalPatches(cb: *const ComputeBackend, spatial: CT, count: usize, area: usize) !CT {
+    const shape = [_]i64{ @intCast(count), 3, 1, @intCast(area) };
+    const duplicate = try cb.primConcatPrim(spatial, spatial, 2, &shape, &shape);
+    defer cb.free(duplicate);
+    return cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
 }
 
-fn duplicateStillImageTemporalPatches(
-    allocator: std.mem.Allocator,
-    patches: []const f32,
-    patch_count: usize,
-    patch_size: usize,
-) ![]f32 {
-    const patch_area = try std.math.mul(usize, patch_size, patch_size);
-    const spatial_dim = try std.math.mul(usize, 3, patch_area);
-    if (patches.len != try std.math.mul(usize, patch_count, spatial_dim)) return error.InvalidPatchEmbeddingShape;
-    const temporal_dim = try std.math.mul(usize, spatial_dim, 2);
-    const out = try allocator.alloc(f32, try std.math.mul(usize, patch_count, temporal_dim));
-    for (0..patch_count) |token| {
-        const src_row = patches[token * spatial_dim ..][0..spatial_dim];
-        const dst_row = out[token * temporal_dim ..][0..temporal_dim];
-        for (0..3) |channel| {
-            const source = src_row[channel * patch_area ..][0..patch_area];
-            const channel_base = channel * 2 * patch_area;
-            @memcpy(dst_row[channel_base..][0..patch_area], source);
-            @memcpy(dst_row[channel_base + patch_area ..][0..patch_area], source);
-        }
-    }
-    return out;
-}
-
-fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
+pub fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
     const count = geometry.patchCount();
     const position_count = std.math.mul(usize, count, 2) catch return error.InvalidPositionEmbeddingShape;
     const positions = try allocator.alloc(u32, position_count);
@@ -2332,6 +3344,26 @@ fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usiz
         }
     }
     return positions;
+}
+
+fn copyPromptVisualSpans(cb: *const ComputeBackend, allocator: std.mem.Allocator, destination: CT, images: CT, spans: []const qwen3vl_plan.VisualSpan, prompt_rows: usize, image_rows: usize, dim: usize) !bool {
+    if (!(try cb.tensorShapeMatches(destination, &.{ @intCast(prompt_rows), @intCast(dim) }) orelse return false) or
+        !(try cb.tensorShapeMatches(images, &.{ @intCast(image_rows), @intCast(dim) }) orelse return false)) return error.InvalidTensorShape;
+    var end: usize = 0;
+    var total: usize = 0;
+    for (spans) |span| {
+        if (span.token_offset < end or span.token_offset > prompt_rows or span.token_count == 0 or
+            span.token_count > prompt_rows - span.token_offset) return error.ImageTokenLengthMismatch;
+        end = span.token_offset + span.token_count;
+        total += span.token_count;
+    }
+    if (total != image_rows) return error.ImageTokenLengthMismatch;
+    var source_row: usize = 0;
+    for (spans) |span| {
+        if (!try cb.copyRows2D(allocator, destination, span.token_offset, images, source_row, span.token_count, dim)) return false;
+        source_row += span.token_count;
+    }
+    return true;
 }
 
 fn assembleVisualPromptTensor(cb: *const ComputeBackend, allocator: std.mem.Allocator, base: CT, visual: []const f32, mask: []const bool, dim: usize, scale: f32) !CT {
@@ -2369,6 +3401,15 @@ fn addInterpolatedPositionsTensor(cb: *const ComputeBackend, allocator: std.mem.
         if (cb.kind() == .cuda and cfg.is_qwen35 and weights.source == .resident) {
             const table = try weights.weight("v.position_embd.weight");
             if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionPositions(cb, input, table, geometry.grid_x, geometry.grid_y, cfg.spatial_merge, cfg.image_size / cfg.patch_size, cfg.vision_hidden)) |positioned| return positioned;
+        }
+    }
+    if (comptime build_options.enable_metal) {
+        if (cb.kind() == .metal and cfg.is_qwen35 and weights.source == .resident) {
+            const table = try weights.weight("v.position_embd.weight");
+            if (try metal_compute_mod.MetalCompute.addInterpolatedGrid(cb, input, table, geometry.grid_x, geometry.grid_y, cfg.spatial_merge, cfg.image_size / cfg.patch_size, cfg.vision_hidden, interpolationCoordinate)) |positioned| {
+                if (qwen3VlProfileEnabled() or platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("qwen3vl-vision-position: backend=metal device_interpolation=true rows={d} dim={d}\n", .{ geometry.patchCount(), cfg.vision_hidden });
+                return positioned;
+            }
         }
     }
     const positions = try allocator.alloc(f32, geometry.patchCount() * cfg.vision_hidden);
@@ -2431,7 +3472,7 @@ pub fn targetGeometry(cfg: Config, width: usize, height: usize, limits: Limits) 
     return targetGeometryForLayout(cfg.patch_size, cfg.spatial_merge, width, height, limits);
 }
 
-fn targetGeometryForLayout(
+pub fn targetGeometryForLayout(
     patch_size: usize,
     spatial_merge: usize,
     width: usize,
@@ -2440,12 +3481,12 @@ fn targetGeometryForLayout(
 ) !Geometry {
     try limits.validate();
     if (width == 0 or height == 0) return error.InvalidImageDimensions;
-    const smaller = @min(width, height);
-    const larger = @max(width, height);
     const factor = std.math.mul(usize, patch_size, spatial_merge) catch return error.InvalidImageDimensions;
-    const max_aspect_extent = std.math.mul(usize, smaller, 200) catch return error.ImageAspectRatioExceeded;
-    if (larger > max_aspect_extent) return error.ImageAspectRatioExceeded;
-    if (width < factor or height < factor) return error.InvalidImageDimensions;
+    if (limits.resize_policy == .qwen) {
+        const max_aspect_extent = std.math.mul(usize, @min(width, height), 200) catch return error.ImageAspectRatioExceeded;
+        if (@max(width, height) > max_aspect_extent) return error.ImageAspectRatioExceeded;
+        if (width < factor or height < factor) return error.InvalidImageDimensions;
+    }
     const original_pixels = std.math.mul(usize, width, height) catch return error.InvalidImageDimensions;
     const max_tokens = @min(limits.max_merged_tokens, limits.hard_max_merged_tokens);
     const factor_area = std.math.mul(usize, factor, factor) catch return error.InvalidVisionLimits;
@@ -2513,10 +3554,17 @@ fn ceilScaledToFactor(value: f64, factor: usize) usize {
 }
 
 fn parseConfig(file: *const gguf_format.File) !Config {
-    const contract = try projector_format.inspectFileContract(file);
+    return parseClipConfig(file, null);
+}
+
+fn parseClipConfig(file: *const gguf_format.File, qwen35_config: ?*const gpt_config.Config) !Config {
+    const qwen35 = qwen35_config != null;
+    const contract = if (qwen35) try projector_format.inspectQwen35ClipContract(file, qwen35_config) else try projector_format.inspectFileContract(file);
     if (contract.kind != .clip_qwen3vl_image) return error.InvalidGgufProjector;
     const view = gguf_metadata.View.init(file);
     var cfg = Config{
+        .is_qwen35 = qwen35,
+        .block_gelu_tanh = qwen35,
         .text_hidden = @intCast(view.getU64("clip.vision.projection_dim") orelse return error.InvalidGgufProjector),
         .vision_hidden = @intCast(view.getU64("clip.vision.embedding_length") orelse return error.InvalidGgufProjector),
         .intermediate = @intCast(view.getU64("clip.vision.feed_forward_length") orelse return error.InvalidGgufProjector),
@@ -2545,7 +3593,7 @@ fn parseConfig(file: *const gguf_format.File) !Config {
             cfg.deepstack_len += 1;
         }
     }
-    if (cfg.deepstack_len == 0 or cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
+    if (cfg.deepstack_len != contract.deepstack_layer_count) return error.InvalidGgufProjector;
     return cfg;
 }
 
@@ -2744,6 +3792,20 @@ test "Qwen3-VL admission uses exact projector geometry and reserves transient pe
     try std.testing.expectEqual(first.tokenCount() + second.tokenCount(), estimate.visual_tokens);
     try std.testing.expect(estimate.host_scratch_bytes > 0);
     try std.testing.expect(estimate.backend_scratch_bytes > estimate.host_scratch_bytes / 4);
+
+    // A narrow tower with a large patch can peak in the temporal projection
+    // before its first attention block. Each byte count is a physical plane.
+    var wide_patch = config;
+    wide_patch.vision_patch_size = 32;
+    wide_patch.vision_hidden_size = 8;
+    wide_patch.vision_num_attention_heads = 1;
+    wide_patch.vision_intermediate_size = 32;
+    wide_patch.hidden_size = 8;
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 4 };
+    const cuda = try estimateAdmissionForImageDimensionsWithBackend(&.{.{ .width = 128, .height = 128 }}, wide_patch, limits, .cuda);
+    const spatial = 128 * 128 * 3 * @sizeOf(f32);
+    const projected = 16 * 8 * @sizeOf(f32);
+    try std.testing.expect(cuda.backend_scratch_bytes >= spatial + spatial * 2 + spatial + projected);
 }
 
 test "LightOnOCR3 admission charges packed vision storage beyond FFN and score peaks" {
@@ -2837,11 +3899,54 @@ test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 1, 2, 3, 2, 3 }, positions[8..16]);
 }
 
+test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-major order" {
+    const a = std.testing.allocator;
+    const geometry = Geometry{ .width = 8, .height = 8, .grid_x = 4, .grid_y = 4, .merged_x = 2, .merged_y = 2 };
+    const mean = [3]f32{ 0.1, 0.5, 0.9 };
+    const std_dev = [3]f32{ 0.2, 0.7, 0.4 };
+    for ([_][2]u32{ .{ 8, 8 }, .{ 7, 5 }, .{ 11, 9 } }) |dims| {
+        for ([_]u32{ 3, 4 }) |channels| {
+            var rgb: [11 * 9 * 3]u8 = undefined;
+            var source: [11 * 9 * 4]u8 = undefined;
+            const count = dims[0] * dims[1];
+            for (0..count) |i| {
+                for (0..3) |c| {
+                    const sample: u8 = @truncate(i * (17 + c) + c * 61);
+                    rgb[i * 3 + c] = sample;
+                    source[i * channels + c] = sample;
+                }
+                if (channels == 4) source[i * channels + 3] = @truncate(i * 13);
+            }
+            const reference = try image.preprocessDecodedRectScaledWithResample(a, .{ .data = rgb[0 .. count * 3], .width = dims[0], .height = dims[1], .channels = 3 }, 8, 8, mean, std_dev, 1.0 / 255.0, .pillow_bicubic);
+            defer a.free(reference);
+            var actual: [8 * 8 * 3]f32 = undefined;
+            var writer = PatchRowWriter{ .output = &actual, .normalization = image.normalizationTable(mean, std_dev, 1.0 / 255.0), .geometry = geometry, .patch = 2, .merge = 2, .profile = false };
+            try image.resizePillowRgb8Rows(a, .{ .data = source[0 .. count * channels], .width = dims[0], .height = dims[1], .channels = channels }, geometry.width, geometry.height, &writer);
+            for (actual, 0..) |value, i| {
+                const token = i / 12;
+                const c = i / 4 % 3;
+                const y = (token / 8 * 2 + token / 2 % 2) * 2 + i / 2 % 2;
+                const x = (token / 4 % 2 * 2 + token % 2) * 2 + i % 2;
+                try std.testing.expectEqual(reference[(c * geometry.height + y) * geometry.width + x], value);
+            }
+        }
+    }
+}
+
 test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
-    const spatial = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const actual = try duplicateStillImageTemporalPatches(std.testing.allocator, &spatial, 2, 1);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6 }, actual);
+    const native_compute = @import("../ops/native_compute.zig");
+    const a = std.testing.allocator;
+    var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_compute.deinitPrefetchQueue(&store);
+    var compute = native_compute.NativeCompute.init(a, &store, null);
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute.vtable_impl };
+    const spatial = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &.{ 2, 3, 1, 2 });
+    defer cb.free(spatial);
+    const expanded = try expandStillImageTemporalPatches(&cb, spatial, 2, 2);
+    defer cb.free(expanded);
+    const actual = try cb.toFloat32(expanded, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 7, 8, 7, 8, 9, 10, 9, 10, 11, 12, 11, 12 }, actual);
 }
 
 test "Qwen3-VL projector cancellation unwinds live vision intermediates with cached weights" {
@@ -2994,6 +4099,58 @@ test "media residency Qwen3 VL positions and prompt native parity" {
     try fixture.onNative(fixture.noWeights, checkQwen3Residency);
 }
 
+test "LightOnOCR3 Metal resident grid positions match the projector reference bitwise" {
+    const Fixture = @import("../ops/media_residency_test.zig");
+    const Case = struct {
+        fn run(cb: ComputeBackend, _: ComputeBackend) !void {
+            const allocator = std.testing.allocator;
+            for ([_]usize{ 768, 1024 }) |dim| {
+                const cfg = Config{ .is_qwen35 = true, .text_hidden = dim, .vision_hidden = dim, .intermediate = 4 * dim, .block_count = 1, .head_count = dim / 64, .image_size = 48 * 16, .patch_size = 16, .spatial_merge = 2, .layer_norm_eps = 1e-6, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 } };
+                var resident = WeightCache.initResident(allocator, &cb, cfg);
+                defer resident.deinit();
+                var oracle = WeightCache.initResident(allocator, &cb, cfg);
+                defer oracle.deinit();
+                const table = try allocator.alloc(f32, 48 * 48 * dim);
+                oracle.position_f32 = table;
+                for (table, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 127)) - 63)) * 0.061;
+                const device_table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(table, &.{ 48 * 48, @intCast(dim) }));
+                _ = resident.insert("weight:v.position_embd.weight", device_table) catch |err| {
+                    cb.free(device_table);
+                    return err;
+                };
+                const geometry = Geometry{ .width = 12 * 16, .height = 10 * 16, .grid_x = 12, .grid_y = 10, .merged_x = 6, .merged_y = 5 };
+                const values = try allocator.alloc(f32, geometry.patchCount() * dim);
+                defer allocator.free(values);
+                for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index % 33)) * -0.017;
+                const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(geometry.patchCount()), @intCast(dim) }));
+                defer cb.free(input);
+                try addInterpolatedPositions(&oracle, values, cfg, geometry);
+                const before = Fixture.Transfers.snapshot(cb);
+                const output = try addInterpolatedPositionsTensor(&cb, allocator, &resident, input, cfg, geometry);
+                defer cb.free(output);
+                try std.testing.expect(resident.position_f32 == null);
+                try before.expectUnchanged(cb);
+                const actual = try cb.toFloat32(output, allocator);
+                defer allocator.free(actual);
+                try std.testing.expectEqualSlices(f32, values, actual);
+                // A host-backed checkpoint table can arrive before the
+                // projection backend has installed a device alias.
+                var borrowed = WeightCache.initResident(allocator, &cb, cfg);
+                defer borrowed.deinit();
+                const host_table = try cb.fromBorrowedFloat32Shape(table, &.{ 48 * 48, @intCast(dim) });
+                _ = try borrowed.insert("weight:v.position_embd.weight", host_table);
+                const first = try addInterpolatedPositionsTensor(&cb, allocator, &borrowed, input, cfg, geometry);
+                defer cb.free(first);
+                try std.testing.expect(borrowed.position_f32 == null);
+                const copied = try cb.toFloat32(first, allocator);
+                defer allocator.free(copied);
+                try std.testing.expectEqualSlices(f32, actual, copied);
+            }
+        }
+    };
+    try Fixture.onMetal(Fixture.noWeights, Case.run);
+}
+
 test "media residency Qwen3 VL positions and prompt Metal parity" {
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(fixture.noWeights, checkQwen3Residency);
@@ -3011,7 +4168,38 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
     var prepared = try prepareProjectedImageResident(a, model, bytes, .{}, .{});
     defer prepared.deinit();
     try prepared.validateFor(try configFromResidentModel(model), .{});
+    // Check every stored patch element against the original normalized CHW
+    // path, including interleaved spatial merge groups on a real page.
+    const decoded = try image.decode(a, bytes);
+    defer decoded.deinit(a);
+    const cfg = prepared.cfg;
+    const g = prepared.geometry;
+    const chw = try image.preprocessDecodedRectScaledWithResample(a, decoded, @intCast(g.width), @intCast(g.height), cfg.image_mean, cfg.image_std, 1.0 / 255.0, .pillow_bicubic);
+    defer a.free(chw);
+    for (0..3) |c| for (0..g.height) |y| for (0..g.width) |x| {
+        const py = y / cfg.patch_size;
+        const px = x / cfg.patch_size;
+        const group = (py / cfg.spatial_merge) * g.merged_x + px / cfg.spatial_merge;
+        const token = (group * cfg.spatial_merge + py % cfg.spatial_merge) * cfg.spatial_merge + px % cfg.spatial_merge;
+        const element = ((token * 3 + c) * cfg.patch_size + y % cfg.patch_size) * cfg.patch_size + x % cfg.patch_size;
+        try std.testing.expectEqual(@as(u32, @bitCast(chw[(c * g.height + y) * g.width + x])), @as(u32, @bitCast(prepared.patch_rows[element])));
+    };
     try std.testing.expect(prepared.patch_rows.len > 0 and prepared.geometry.tokenCount() > 0);
+    const inspected = try PromptImages.inspect(&.{bytes}, .{});
+    const full_geometry = try inspected.batchGeometry(.cuda, model, 4096);
+    try std.testing.expectEqualDeep(try residentBatchGeometryForShape(.cuda, prepared.geometry), full_geometry);
+    const bounded = try inspected.batchGeometry(.cuda, model, 128);
+    try std.testing.expect(full_geometry.key != bounded.key);
+    try std.testing.expectEqualDeep(try residentBatchGeometry(.cuda, model, bytes, try inspected.limits.forPrompt(128, 1)), bounded);
+    const planned = try planResidentCudaPatchUploadBytes(model, &.{ bytes, bytes }, .{});
+    try std.testing.expectEqual(std.mem.sliceAsBytes(prepared.patch_rows).len, planned); // max single, never image sum
+    try std.testing.expectEqual(planned, try prepared.cudaPatchUploadBytes(model, .{}));
+    const feature_bytes = prepared.geometry.tokenCount() * prepared.cfg.text_hidden * @sizeOf(f32);
+    try std.testing.expectEqual(feature_bytes, try planResidentFeaturePublicationBytes(model, &.{bytes}, .{}));
+    try std.testing.expectEqual(ImageWorkspace{ .publication_bytes = feature_bytes, .upload_bytes = planned }, try planResidentImageWorkspace(model, &.{bytes}, .{}, true, planned));
+    try std.testing.expectEqual(ImageWorkspace{ .publication_bytes = feature_bytes }, try planResidentImageWorkspace(model, &.{bytes}, .{}, true, planned - 1));
+    try std.testing.expectEqual(@as(usize, 0), try planResidentFeaturePublicationBytes(model, &.{ bytes, bytes }, .{}));
+    try std.testing.expectError(error.VisionAdmissionExceeded, planResidentFeaturePublicationBytes(model, &.{bytes}, .{ .max_decoded_pixels = 1 }));
     var other = prepared.cfg;
     other.text_hidden += 1;
     try std.testing.expectError(error.InvalidPreparedImage, prepared.validateFor(other, .{}));
@@ -3045,29 +4233,87 @@ test "LightOnOCR3 CPU image preparation cancels in kernels and restores its call
     try std.testing.expectEqual(@as(usize, 1), outer.calls);
 }
 
+test "full-page HD64 packed vision charges both Metal producers at padded and maximum rows" {
+    if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
+    const cfg = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
+    try std.testing.expect(defaultResidentVisionBudget(cfg));
+    var other = cfg;
+    other.vision_num_position_embeddings += 1;
+    try std.testing.expect(!defaultResidentVisionBudget(other));
+
+    var large = cfg;
+    large.hidden_size = 2560;
+    large.vision_out_hidden_size = 2560;
+    large.vision_hidden_size = 1024;
+    large.vision_embed_dim = 1024;
+    large.vision_num_attention_heads = 16;
+    large.vision_intermediate_size = 4096;
+    large.vision_num_hidden_layers = 24;
+    try std.testing.expect(defaultResidentVisionBudget(large));
+    large.qwen35_metal_resident_vision = true;
+    const limits = Limits{ .max_merged_tokens = 4096, .hard_max_merged_tokens = 4096 };
+    for ([_][2]usize{ .{ 110, 146 }, .{ 126, 128 }, .{ 128, 128 } }, [_]usize{ 16_060, 16_128, 16_384 }, [_]usize{ 16_128, 16_128, 16_384 }) |grid, rows, padded| {
+        const dimensions = image.EncodedImageInfo{ .width = @intCast(grid[0] * 16), .height = @intCast(grid[1] * 16) };
+        const plan = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, limits, .metal);
+        // A nonresident Metal request shares the generic score allowance,
+        // with the actual packed bank span isolated from CPU/WASM admission.
+        const generic = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, limits, .generic);
+        var fallback = large;
+        fallback.qwen35_metal_resident_vision = false;
+        const fallback_metal = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, fallback, limits, .metal);
+        const legacy_banks = 4096 * 3 * 1024 * @sizeOf(f32);
+        const per_bank = padded * 3 * 1024 * @sizeOf(u16);
+        try std.testing.expectEqual(generic.backend_scratch_bytes - legacy_banks + 2 * per_bank, fallback_metal.backend_scratch_bytes);
+        try std.testing.expectEqual(per_bank, PackedVisionQkv.bankBytes(1, rows, 16, 64).?);
+        try std.testing.expectEqual(4 * per_bank, PackedVisionQkv.bankBytes(4, rows, 16, 64).?);
+        try std.testing.expectEqual(4 * per_bank, @import("../backends/metal_workspace_geometry.zig").visionQkvBankBytes(4, rows, 16, 64));
+        try std.testing.expectEqual(rows / 4, plan.visual_tokens);
+        const hidden = rows * 1024 * @sizeOf(f32);
+        const merge = (rows / 4) * (12 * 1024 + 2560) * @sizeOf(f32);
+        try std.testing.expectEqual(27 * hidden + merge + 2 * per_bank, plan.backend_scratch_bytes);
+        const host_preprocessing = dimensions.width * dimensions.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
+        const host_per_block = plan.host_scratch_bytes - host_preprocessing;
+        for ([_]struct { blocks: u8, pipeline: bool, retained: usize }{
+            .{ .blocks = 3, .pipeline = false, .retained = 3 },
+            .{ .blocks = 2, .pipeline = true, .retained = 4 },
+        }) |case| {
+            var grouped_limits = limits;
+            grouped_limits.metal_frame_blocks = case.blocks;
+            grouped_limits.metal_frame_pipeline = case.pipeline;
+            const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, grouped_limits, .metal);
+            try std.testing.expectEqual(case.retained * (27 * hidden + merge) + 2 * per_bank, grouped.backend_scratch_bytes);
+            try std.testing.expectEqual(case.retained * host_per_block + host_preprocessing, grouped.host_scratch_bytes);
+            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 6_241_880_064), grouped.backend_scratch_bytes);
+        }
+    }
+    try std.testing.expect(PackedVisionQkv.bankBytes(1, 16_385, 16, 64) == null);
+    try std.testing.expect(PackedVisionQkv.bankBytes(5, 16_384, 16, 64) == null);
+}
+
 test "LightOnOCR3 resident vision budget preserves host banks and complete grouped working bounds" {
     for ([_]usize{ 768, 1024 }) |h| {
         var cfg = gpt_config.Config{ .family = .qwen3_5, .hidden_size = if (h == 768) 1024 else 2560, .vision_hidden_size = @intCast(h), .vision_intermediate_size = @intCast(h * 4), .vision_num_attention_heads = @intCast(h / 64), .vision_patch_size = 16, .vision_spatial_merge_size = 2 };
         const dims = image.EncodedImageInfo{ .width = 2048, .height = 2048 };
         var limits = Limits{ .max_merged_tokens = 4096, .hard_max_merged_tokens = 4096 };
-        const old = try estimateAdmissionForImageDimensions(&.{dims}, cfg, limits);
+        const old = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
         cfg.qwen35_metal_resident_vision = true;
-        const current = try estimateAdmissionForImageDimensions(&.{dims}, cfg, limits);
+        const current = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
         const geometry = try targetGeometryForLayout(16, 2, dims.width, dims.height, limits);
         const hidden = geometry.patchCount() * h * @sizeOf(f32);
         const merge = geometry.tokenCount() * (12 * h + cfg.hidden_size) * @sizeOf(f32);
-        const packed_pair = std.mem.alignForward(usize, @min(geometry.patchCount(), 4096), 128) * h * 3 * @sizeOf(f32);
+        const packed_pair = std.mem.alignForward(usize, geometry.patchCount(), 128) * h * 3 * @sizeOf(f32);
         try std.testing.expectEqual(27 * hidden + merge + packed_pair, current.backend_scratch_bytes);
         try std.testing.expect(current.backend_scratch_bytes >= 30 * hidden + packed_pair);
         try std.testing.expect(current.backend_scratch_bytes < old.backend_scratch_bytes);
         try std.testing.expectEqual(old.host_scratch_bytes, current.host_scratch_bytes);
         try std.testing.expectEqual(old.visual_tokens, current.visual_tokens);
         limits.metal_frame_blocks = 4;
-        const grouped = try estimateAdmissionForImageDimensions(&.{dims}, cfg, limits);
-        try std.testing.expectEqual(current.backend_scratch_bytes * 4, grouped.backend_scratch_bytes);
-        try std.testing.expectEqual(current.host_scratch_bytes * 4, grouped.host_scratch_bytes);
+        const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
+        try std.testing.expectEqual((current.backend_scratch_bytes - packed_pair) * 4 + packed_pair, grouped.backend_scratch_bytes);
+        const preprocessing = dims.width * dims.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
+        try std.testing.expectEqual((current.host_scratch_bytes - preprocessing) * 4 + preprocessing, grouped.host_scratch_bytes);
         cfg.family = .qwen3_vl;
-        try std.testing.expectError(error.UnsupportedResidentVisionBudget, estimateAdmissionForImageDimensions(&.{dims}, cfg, limits));
+        try std.testing.expectError(error.UnsupportedResidentVisionBudget, estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal));
     }
 }
 
@@ -3111,6 +4357,7 @@ test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellati
             f.active = false;
             f.submitted_mask = f.active_mask;
             f.active_mask = 0;
+            if (f.mode == 6 and f.submit_calls == 2) return error.InjectedSubmitFailure;
         }
         fn wait(raw: *anyopaque) !void {
             const f = get(raw);
@@ -3142,19 +4389,19 @@ test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellati
             f.freed_mask |= bit;
         }
     };
-    for (0..6) |mode| {
+    for (0..7) |mode| {
         var fake = Fake{ .mode = mode };
         var table = native_compute.vtable_impl;
         table.freeTensor = Fake.free;
-        table.decoderRuntimeBeginFrame = Fake.begin;
-        table.decoderRuntimeHasActiveFrame = Fake.hasActive;
-        table.decoderRuntimeHasSubmittedFrame = Fake.hasSubmitted;
-        table.decoderRuntimeSubmitFrame = Fake.submit;
-        table.decoderRuntimeWaitSubmittedFrame = Fake.wait;
-        table.decoderRuntimeSubmitAndWaitFrame = Fake.submitWait;
-        table.decoderRuntimeCancelFrame = Fake.cancel;
+        table.regions.commands.beginFrame = Fake.begin;
+        table.regions.commands.hasActiveFrame = Fake.hasActive;
+        table.regions.commands.hasSubmittedFrame = Fake.hasSubmitted;
+        table.regions.commands.submitFrame = Fake.submit;
+        table.regions.commands.waitSubmittedFrame = Fake.wait;
+        table.regions.commands.submitAndWaitFrame = Fake.submitWait;
+        table.regions.commands.cancelFrame = Fake.cancel;
         const cb = ComputeBackend{ .ptr = &fake, .vtable = &table };
-        var group = VisionFrameGroup{ .cb = &cb, .blocks = 2, .streamed = mode != 5 };
+        var group = VisionFrameGroup.init(&cb, 2, mode != 5);
         var encoded: usize = 0;
         var failure: ?anyerror = null;
         for (0..6) |index| {
@@ -3191,7 +4438,7 @@ test "Qwen3-VL vision pipeline drains both tensor banks on completion cancellati
                 try std.testing.expectEqual(@as(usize, 2), group.overlaps);
             },
             1 => try std.testing.expect(failure == null),
-            2 => try std.testing.expectEqual(error.InjectedSubmitFailure, failure.?),
+            2, 6 => try std.testing.expectEqual(error.InjectedSubmitFailure, failure.?),
             3 => try std.testing.expectEqual(error.InjectedWaitFailure, failure.?),
             4 => try std.testing.expectEqual(error.PreparedVisionUnavailable, failure.?),
             5 => {
@@ -3211,7 +4458,7 @@ test "LightOnOCR3 CUDA resident vision batch width preserves other backend ceili
 }
 
 test "LightOnOCR3 full page vision batching fits the CUDA kernel contract and preserves Metal bounds" {
-    const cuda_geometry = @import("../ops/cuda/lighton_vision_bf16.zig");
+    const cuda_geometry = @import("../ops/cuda/encoder_block_bf16.zig");
     for ([_]usize{ 1, 4096, 7600, 8192, 16_384 }) |patches| {
         const count = residentVisionBatchItemLimit(.cuda, patches);
         try std.testing.expect(count >= 2);
@@ -3273,10 +4520,15 @@ test "LightOnOCR3 CUDA vision block activation follows checkpoint tanh GELU inde
     try Oracle.check(&cb, cfg);
     if (comptime build_options.enable_cuda) {
         const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        var cuda = try CudaCompute.init(a);
-        defer cuda.deinit();
-        const cuda_cb = cuda.computeBackend();
-        try Oracle.check(&cuda_cb, cfg);
+        optional_cuda: {
+            var cuda = CudaCompute.testing.init(a) catch |err| switch (err) {
+                error.SkipZigTest => break :optional_cuda,
+                else => return err,
+            };
+            defer cuda.deinit();
+            const cuda_cb = cuda.computeBackend();
+            try Oracle.check(&cuda_cb, cfg);
+        }
     }
     cfg.block_gelu_tanh = false;
     const input = try cb.fromFloat32(&.{2.5});
@@ -3298,9 +4550,12 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
     const tensor_mod = @import("../backends/tensor.zig");
     const a = std.testing.allocator;
     for ([_]usize{ 768, 1024 }) |dim| for ([_]bool{ false, true }) |bf16| {
-        var compute = try CudaCompute.init(a);
+        var compute = CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+            error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+            else => return err,
+        };
         defer compute.deinit();
-        if (!@import("../ops/cuda/lighton_attention.zig").packetSupported(compute.ctx.info.compute_major, compute.ctx.info.driver_version)) return error.SkipZigTest;
+        if (!@import("../ops/cuda/paged_attention_bf16.zig").packetSupported(compute.ctx.info.compute_major, compute.ctx.info.driver_version)) return error.SkipZigTest;
         compute.capability_profile = .lightonocr3;
         const cb = compute.computeBackend();
         const values = try a.alloc(f32, 48 * 48 * dim);
@@ -3355,7 +4610,7 @@ test "LightOnOCR3 CUDA learned positions preserve host interpolation merge order
             compute.resident_training_cache = false;
             try std.testing.expectEqual(launches, compute.ctx.stats.kernel_launches);
         }
-        try std.testing.expectEqual(@as(usize, 3), compute.lighton_vision_fused.position_calls);
+        try std.testing.expectEqual(@as(usize, 3), compute.lighton.vision_fused.position_calls);
     };
 }
 
@@ -3384,6 +4639,20 @@ test "LightOnOCR3 device feature prompt assembly preserves host bytes source ten
         defer a.free(right);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(left), std.mem.sliceAsBytes(right));
     }
+    const destination = try cb.fromFloat32Shape(&text, &.{ 4, 3 });
+    defer cb.free(destination);
+    const one = qwen3vl_plan.VisionGrid{ .temporal = 1, .height = 2, .width = 2 };
+    const spans = [_]qwen3vl_plan.VisualSpan{
+        .{ .token_offset = 0, .token_count = 1, .grid = one },
+        .{ .token_offset = 2, .token_count = 1, .grid = one },
+    };
+    try std.testing.expectError(error.InvalidTensorShape, copyPromptVisualSpans(&cb, a, destination, features, &spans, 4, 1, 3));
+    try std.testing.expectError(error.ImageTokenLengthMismatch, copyPromptVisualSpans(&cb, a, destination, features, spans[0..1], 4, 2, 3));
+    try std.testing.expect(try copyPromptVisualSpans(&cb, a, destination, features, &spans, 4, 2, 3));
+    const copied = try cb.toFloat32(destination, a);
+    defer a.free(copied);
+    const result = visual[0..3].* ++ text[3..6].* ++ visual[3..6].* ++ text[9..12].*;
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&result), std.mem.sliceAsBytes(copied));
     var counts = [_]usize{2};
     var grids = [_]qwen3vl_plan.VisionGrid{.{ .temporal = 1, .height = 2, .width = 4 }};
     // Borrowed test metadata is never consumed by the failing preflight.
@@ -3416,4 +4685,83 @@ test "CUDA Qwen vision admission preserves tokens and host bytes without quadrat
     try std.testing.expectEqual(generic.host_scratch_bytes, cuda.host_scratch_bytes);
     try std.testing.expect(cuda.backend_scratch_bytes < generic.backend_scratch_bytes);
     try std.testing.expect(cuda.backend_scratch_bytes < 4 * @as(usize, 1024 * 1024 * 1024));
+}
+
+test "batched publication rejects mismatched page funding before backend or image access" {
+    // Neither a provider callback nor the borrowed preparation is valid until
+    // every page has a matching independently funded publication owner.
+    const cb: ComputeBackend = undefined;
+    const prepared: PreparedImage = undefined;
+    try std.testing.expectError(error.InvalidTensorShape, encodePreparedProjectedImagesDeviceBatchedWithPublication(&cb, std.testing.allocator, .{}, &.{&prepared}, .{}, &.{}));
+}
+
+test "projected singleton publication transfers its actual feature owner only after metadata admission" {
+    const Runner = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const native_compute = @import("../ops/native_compute.zig");
+            var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+            var native = native_compute.NativeCompute.init(a, &store, null);
+            defer native.deinit();
+            const cb = ComputeBackend{ .ptr = &native, .vtable = &native_compute.vtable_impl };
+            const values = [_]f32{ -0.0, 1, -2, 3, 5, 8 };
+            const cfg = Config{ .text_hidden = 3, .vision_hidden = 3, .intermediate = 6, .block_count = 1, .head_count = 1, .image_size = 4, .patch_size = 1, .spatial_merge = 2, .layer_norm_eps = 1e-5, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 } };
+            for ([_]bool{ false, true }) |device| {
+                const host: []f32 = if (device) &.{} else try a.dupe(f32, &values);
+                const tensor = if (device) cb.fromFloat32Shape(&values, &.{ 2, 3 }) catch |err| {
+                    a.free(host);
+                    return err;
+                } else null;
+                var encoded = EncodedImage{
+                    .embeddings = host,
+                    .device_embeddings = tensor,
+                    .device_backend = if (device) .{ .ptr = cb.ptr, .release_fn = cb.vtable.freeTensor } else null,
+                    .deepstack = &.{},
+                    .tokens = 2,
+                    .grid = .{ .temporal = 1, .height = 2, .width = 4 },
+                    .preprocess_evidence = null,
+                    .preprocess_spatial_patches = null,
+                };
+                defer encoded.deinit(a);
+                var publication_cfg = cfg;
+                if (!device) {
+                    publication_cfg.deepstack_len = 1;
+                    encoded.deepstack = try a.dupe(f32, &values);
+                    encoded.preprocess_spatial_patches = try a.dupe(f32, &values);
+                    encoded.preprocess_evidence = std.mem.zeroes(PreprocessEvidence);
+                    encoded.preprocess_evidence.?.source_width = 17;
+                }
+                const features_ptr = encoded.deepstack.ptr;
+                const patches = encoded.preprocess_spatial_patches;
+                // Any allocation failure in publication must leave the
+                // actual producer ownership intact for its normal unwind.
+                var projected = encoded.takeProjectedImage(a, publication_cfg) catch |err| {
+                    try std.testing.expectEqual(tensor, encoded.device_embeddings);
+                    try std.testing.expectEqual(host.ptr, encoded.embeddings.ptr);
+                    try std.testing.expectEqual(features_ptr, encoded.deepstack.ptr);
+                    if (patches) |p| try std.testing.expectEqual(p.ptr, encoded.preprocess_spatial_patches.?.ptr);
+                    return err;
+                };
+                defer projected.deinit();
+                try std.testing.expect(encoded.device_embeddings == null and encoded.device_backend == null);
+                try std.testing.expectEqual(@as(usize, 0), encoded.embeddings.len);
+                try std.testing.expectEqual(tensor, projected.device_embeddings);
+                try std.testing.expectEqualSlices(usize, &.{2}, projected.tokens_per_image);
+                try std.testing.expectEqualDeep(qwen3vl_plan.VisionGrid{ .temporal = 1, .height = 2, .width = 4 }, projected.grids[0]);
+                if (patches) |p| {
+                    try std.testing.expectEqual(host.ptr, projected.embeddings.ptr);
+                    try std.testing.expectEqual(features_ptr, projected.deepstack_embeddings.ptr);
+                    try std.testing.expectEqual(p.ptr, projected.preprocess_spatial_patches.ptr);
+                    try std.testing.expectEqual(@as(usize, 17), projected.preprocess_evidence[0].source_width);
+                    try std.testing.expect(encoded.preprocess_spatial_patches == null);
+                }
+                if (tensor) |value| {
+                    const actual = try cb.toFloat32(value, a);
+                    defer a.free(actual);
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&values), std.mem.sliceAsBytes(actual));
+                } else try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&values), std.mem.sliceAsBytes(projected.embeddings));
+            }
+        }
+    };
+    try Runner.run(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }

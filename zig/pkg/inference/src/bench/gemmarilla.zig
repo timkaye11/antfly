@@ -223,7 +223,7 @@ fn decode(dec: *Backend, ids: []const i64, memory: ?[]const f32, limit: usize, t
     var manager = kv.manager.KvManager.init(a);
     defer manager.deinit();
     const kind: kv.pool.BackendKind = if (cb.kind() == .cuda) .cuda else .native;
-    const spec = gen.requestKvManagerPoolConfig(gen.kvPoolConfig(kind, factory.recommendedKvDTypeForSession(dec.session, kind), cfg, false));
+    const spec = internal.execution.decoder_storage.requestMetadataPool(internal.execution.decoder_storage.poolPlan(kind, factory.recommendedKvDTypeForSession(dec.session, kind), &cfg, .{}));
     const pool = try manager.addPool(spec);
     var storage = try kv.storage_runtime.KvStorageRuntime.init(a, spec);
     defer storage.deinit();

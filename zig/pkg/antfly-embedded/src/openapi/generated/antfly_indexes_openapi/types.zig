@@ -130,8 +130,10 @@ pub const AlgebraicIndexStatsIndexType = enum {
 pub const AlgebraicIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: AlgebraicIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -217,6 +219,11 @@ pub const AlgebraicIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Source artifact stream used to materialize graph edges.
@@ -231,7 +238,9 @@ pub const AlgebraicIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -297,6 +306,8 @@ pub const AlgebraicIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "source_artifact", "source_artifact", true },
@@ -317,8 +328,16 @@ pub const AlgebraicIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -581,6 +600,14 @@ pub const AlgebraicIndexStats = struct {
             try jw.objectField("stale_groups");
             try jw.write(value);
         }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
+            try jw.write(value);
+        }
         if (self.missing_groups) |value| {
             try jw.objectField("missing_groups");
             try jw.write(value);
@@ -742,7 +769,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
     /// Inline managed enrichment definitions required by this index.
     enrichments: ?[]const EnrichmentConfig = null,
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -750,16 +777,16 @@ pub const CreateEmbeddingsIndexRequest = struct {
     external_vector_space: ?[]const u8 = null,
     /// When true, creates a sparse (SPLADE) inverted index. When false (default), creates a dense HBC vector index.
     sparse: ?bool = null,
+    /// Optional offline clustering algorithm for fresh native Parquet lake HBC indexes. Both algorithms train on bounded samples and partition the corpus on disk. E-means requires l2_squared distance. Existing generations continue to use incremental updates.
+    lake_bulk_build: ?LakeBulkBuildAlgorithm = null,
+    /// Total vector and identity bytes admitted for a fresh offline lake build, with a server default of 512 MiB. Requires lake_bulk_build. Raise this limit for larger corpora. Live builder allocations remain capped at 256 MiB. Generation output is capped at twice this input allowance.
+    lake_bulk_build_max_input_bytes: ?i64 = null,
     /// Vector dimension for dense indexes. Required for external dense indexes. Can be omitted for managed dense indexes when an embedder is configured (auto-detected via probe). Ignored for sparse indexes.
     dimension: ?i64 = null,
     /// Field to extract embeddings from (managed indexes only; not allowed when external=true)
     field: ?[]const u8 = null,
-    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
+    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
     sources: ?[]const ArtifactIndexSource = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
@@ -768,7 +795,7 @@ pub const CreateEmbeddingsIndexRequest = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -795,11 +822,11 @@ pub const CreateEmbeddingsIndexRequest = struct {
         .{ "external", "external", true },
         .{ "external_vector_space", "external_vector_space", true },
         .{ "sparse", "sparse", true },
+        .{ "lake_bulk_build", "lake_bulk_build", true },
+        .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -858,6 +885,14 @@ pub const CreateEmbeddingsIndexRequest = struct {
             try jw.objectField("sparse");
             try jw.write(value);
         }
+        if (self.lake_bulk_build) |value| {
+            try jw.objectField("lake_bulk_build");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build_max_input_bytes) |value| {
+            try jw.objectField("lake_bulk_build_max_input_bytes");
+            try jw.write(value);
+        }
         if (self.dimension) |value| {
             try jw.objectField("dimension");
             try jw.write(value);
@@ -868,14 +903,6 @@ pub const CreateEmbeddingsIndexRequest = struct {
         }
         if (self.sources) |value| {
             try jw.objectField("sources");
-            try jw.write(value);
-        }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
             try jw.write(value);
         }
         if (self.template) |value| {
@@ -1039,8 +1066,6 @@ pub const CreateGraphIndexRequest = struct {
     enrichments: ?[]const EnrichmentConfig = null,
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Ordered chunk or JSON asset streams whose edge-like values are unioned into this graph index. Artifact names must be unique within the array because the artifact name is the source identity. Earlier sources win when multiple sources materialize the same edge identity. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
@@ -1067,7 +1092,6 @@ pub const CreateGraphIndexRequest = struct {
         .{ "version", "version", true },
         .{ "enrichments", "enrichments", true },
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "sources", "sources", true },
         .{ "summarizer", "summarizer", false },
@@ -1105,10 +1129,6 @@ pub const CreateGraphIndexRequest = struct {
         }
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -1426,6 +1446,8 @@ pub const CreatedEmbeddingsIndex = struct {
     external: ?bool = null,
     external_vector_space: ?[]const u8 = null,
     sparse: ?bool = null,
+    lake_bulk_build: ?LakeBulkBuildAlgorithm = null,
+    lake_bulk_build_max_input_bytes: ?i64 = null,
     dimension: ?i64 = null,
     field: ?[]const u8 = null,
     /// Embedding artifact streams indexed together as independent vector members.
@@ -1458,6 +1480,8 @@ pub const CreatedEmbeddingsIndex = struct {
         .{ "external", "external", true },
         .{ "external_vector_space", "external_vector_space", true },
         .{ "sparse", "sparse", true },
+        .{ "lake_bulk_build", "lake_bulk_build", true },
+        .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
@@ -1519,6 +1543,14 @@ pub const CreatedEmbeddingsIndex = struct {
         }
         if (self.sparse) |value| {
             try jw.objectField("sparse");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build) |value| {
+            try jw.objectField("lake_bulk_build");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build_max_input_bytes) |value| {
+            try jw.objectField("lake_bulk_build_max_input_bytes");
             try jw.write(value);
         }
         if (self.dimension) |value| {
@@ -1601,6 +1633,8 @@ pub const CreatedEmbeddingsIndexConfig = struct {
     external: ?bool = null,
     external_vector_space: ?[]const u8 = null,
     sparse: ?bool = null,
+    lake_bulk_build: ?LakeBulkBuildAlgorithm = null,
+    lake_bulk_build_max_input_bytes: ?i64 = null,
     dimension: ?i64 = null,
     field: ?[]const u8 = null,
     /// Embedding artifact streams indexed together as independent vector members.
@@ -1628,6 +1662,8 @@ pub const CreatedEmbeddingsIndexConfig = struct {
         .{ "external", "external", true },
         .{ "external_vector_space", "external_vector_space", true },
         .{ "sparse", "sparse", true },
+        .{ "lake_bulk_build", "lake_bulk_build", true },
+        .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
@@ -1674,6 +1710,14 @@ pub const CreatedEmbeddingsIndexConfig = struct {
         }
         if (self.sparse) |value| {
             try jw.objectField("sparse");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build) |value| {
+            try jw.objectField("lake_bulk_build");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build_max_input_bytes) |value| {
+            try jw.objectField("lake_bulk_build_max_input_bytes");
             try jw.write(value);
         }
         if (self.dimension) |value| {
@@ -1764,7 +1808,6 @@ pub const CreatedEnrichmentConfig = struct {
     chunk_size: ?i64 = null,
     chunk_overlap: ?i64 = null,
     chunker: ?antfly_chunking_openapi.ChunkerConfig = null,
-    chunker_json: ?[]const u8 = null,
     full_text_index: ?bool = null,
     content_type: ?[]const u8 = null,
     neighbor_context: ?EnrichmentNeighborContextConfig = null,
@@ -1785,7 +1828,6 @@ pub const CreatedEnrichmentConfig = struct {
         .{ "chunk_size", "chunk_size", true },
         .{ "chunk_overlap", "chunk_overlap", true },
         .{ "chunker", "chunker", false },
-        .{ "chunker_json", "chunker_json", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "content_type", "content_type", true },
         .{ "neighbor_context", "neighbor_context", true },
@@ -1852,10 +1894,6 @@ pub const CreatedEnrichmentConfig = struct {
         } else if (jw.options.emit_null_optional_fields) {
             try jw.objectField("chunker");
             try jw.write(@as(?u8, null));
-        }
-        if (self.chunker_json) |value| {
-            try jw.objectField("chunker_json");
-            try jw.write(value);
         }
         if (self.full_text_index) |value| {
             try jw.objectField("full_text_index");
@@ -2125,6 +2163,7 @@ pub const CreatedGraphIndex = struct {
     version: ?i64 = null,
     /// Normalized inline managed enrichment definitions required by this index.
     enrichments: ?[]const CreatedEnrichmentConfig = null,
+    ttl: ?GraphTtlConfig = null,
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     summarizer: ?CreatedProviderConfig = null,
     template: ?[]const u8 = null,
@@ -2143,6 +2182,7 @@ pub const CreatedGraphIndex = struct {
         .{ "description", "description", true },
         .{ "version", "version", true },
         .{ "enrichments", "enrichments", true },
+        .{ "ttl", "ttl", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", true },
         .{ "template", "template", true },
@@ -2177,6 +2217,10 @@ pub const CreatedGraphIndex = struct {
         }
         if (self.enrichments) |value| {
             try jw.objectField("enrichments");
+            try jw.write(value);
+        }
+        if (self.ttl) |value| {
+            try jw.objectField("ttl");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -2223,6 +2267,7 @@ pub const CreatedGraphIndex = struct {
 
 /// Credential-free normalized graph configuration returned after creation.
 pub const CreatedGraphIndexConfig = struct {
+    ttl: ?GraphTtlConfig = null,
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     summarizer: ?CreatedProviderConfig = null,
     template: ?[]const u8 = null,
@@ -2236,6 +2281,7 @@ pub const CreatedGraphIndexConfig = struct {
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
+        .{ "ttl", "ttl", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", true },
         .{ "template", "template", true },
@@ -2257,6 +2303,10 @@ pub const CreatedGraphIndexConfig = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        if (self.ttl) |value| {
+            try jw.objectField("ttl");
+            try jw.write(value);
+        }
         if (self.metrics) |value| {
             try jw.objectField("metrics");
             try jw.write(value);
@@ -3140,6 +3190,10 @@ pub const DocumentExtractionOcrConfig = struct {
     prompt: ?[]const u8 = null,
     render: ?DocumentExtractionRenderConfig = null,
     quality: ?DocumentExtractionTextQualityConfig = null,
+    /// Immutable Antfly reader model for bounded PDF OCR recovery after truncation. Requires a pinned Antfly primary reader and a positive execution.max_ocr_recovery_regions to run. Inherits the primary endpoint and effective request settings. Part of the extraction recipe.
+    recovery_model: ?[]const u8 = null,
+    /// Optional revision-pinned vision generator for bounded crop transcription after the primary Antfly reader truncates. Mutually exclusive with recovery_model. Candidates must corroborate the source before publication.
+    recovery_generator: ?antfly_generating_openapi.AntflyGeneratorConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -3149,6 +3203,8 @@ pub const DocumentExtractionOcrConfig = struct {
         .{ "prompt", "prompt", true },
         .{ "render", "render", true },
         .{ "quality", "quality", true },
+        .{ "recovery_model", "recovery_model", true },
+        .{ "recovery_generator", "recovery_generator", false },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -3187,6 +3243,17 @@ pub const DocumentExtractionOcrConfig = struct {
         if (self.quality) |value| {
             try jw.objectField("quality");
             try jw.write(value);
+        }
+        if (self.recovery_model) |value| {
+            try jw.objectField("recovery_model");
+            try jw.write(value);
+        }
+        if (self.recovery_generator) |value| {
+            try jw.objectField("recovery_generator");
+            try jw.write(value);
+        } else if (jw.options.emit_null_optional_fields) {
+            try jw.objectField("recovery_generator");
+            try jw.write(@as(?u8, null));
         }
         try jw.endObject();
     }
@@ -3750,9 +3817,9 @@ pub const EdgeDirection = enum {
 /// Configuration for a specific edge type
 pub const EdgeTypeConfig = struct {
     name: GraphEdgeType,
-    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). When omitted, edges must be provided explicitly via _edges.
+    /// Document field containing target node key(s) for automatic edge creation. Supports string (single target) or array of strings (multiple targets). Explicit writes and configured artifact sources can also contribute edges.
     field: ?[]const u8 = null,
-    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - graph: No constraints (default)
+    /// Topology constraint for this edge type: - tree: Single parent per node, no cycles - dag: Multiple parents allowed. Committed explicit, field-derived, and artifact-derived edges of this type must be acyclic across the index. - graph: No constraints (default)
     topology: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -3953,7 +4020,7 @@ pub const EmbeddingSourceCoverageStatus = struct {
 /// Unified configuration for embeddings indexes. When sparse is true, creates a sparse vector index (SPLADE inverted index). When sparse is false (default), creates a dense vector index; `algorithm` selects HBC (default) or LEANN. For dense indexes, dimension can be omitted if an embedder is configured — it will be auto-detected.
 pub const EmbeddingsIndexConfig = struct {
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -3961,16 +4028,16 @@ pub const EmbeddingsIndexConfig = struct {
     external_vector_space: ?[]const u8 = null,
     /// When true, creates a sparse (SPLADE) inverted index. When false (default), creates a dense HBC vector index.
     sparse: ?bool = null,
+    /// Optional offline clustering algorithm for fresh native Parquet lake HBC indexes. Both algorithms train on bounded samples and partition the corpus on disk. E-means requires l2_squared distance. Existing generations continue to use incremental updates.
+    lake_bulk_build: ?LakeBulkBuildAlgorithm = null,
+    /// Total vector and identity bytes admitted for a fresh offline lake build, with a server default of 512 MiB. Requires lake_bulk_build. Raise this limit for larger corpora. Live builder allocations remain capped at 256 MiB. Generation output is capped at twice this input allowance.
+    lake_bulk_build_max_input_bytes: ?i64 = null,
     /// Vector dimension for dense indexes. Required for external dense indexes. Can be omitted for managed dense indexes when an embedder is configured (auto-detected via probe). Ignored for sparse indexes.
     dimension: ?i64 = null,
     /// Field to extract embeddings from (managed indexes only; not allowed when external=true)
     field: ?[]const u8 = null,
-    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, chunker, embedding_name, or source_artifact_name. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
+    /// Embedding artifact streams indexed together. Each artifact record is an independent vector member identified by (artifact name, source key). All sources must use the same dense vector space or sparse token space. Not allowed with external, field, template, or chunker. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
     sources: ?[]const ArtifactIndexSource = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
@@ -3979,7 +4046,7 @@ pub const EmbeddingsIndexConfig = struct {
     leann: ?LeannIndexConfig = null,
     /// Whether to use in-memory only storage (dense only)
     mem_only: ?bool = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -4002,11 +4069,11 @@ pub const EmbeddingsIndexConfig = struct {
         .{ "external", "external", true },
         .{ "external_vector_space", "external_vector_space", true },
         .{ "sparse", "sparse", true },
+        .{ "lake_bulk_build", "lake_bulk_build", true },
+        .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
         .{ "field", "field", true },
         .{ "sources", "sources", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -4052,6 +4119,14 @@ pub const EmbeddingsIndexConfig = struct {
             try jw.objectField("sparse");
             try jw.write(value);
         }
+        if (self.lake_bulk_build) |value| {
+            try jw.objectField("lake_bulk_build");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build_max_input_bytes) |value| {
+            try jw.objectField("lake_bulk_build_max_input_bytes");
+            try jw.write(value);
+        }
         if (self.dimension) |value| {
             try jw.objectField("dimension");
             try jw.write(value);
@@ -4062,14 +4137,6 @@ pub const EmbeddingsIndexConfig = struct {
         }
         if (self.sources) |value| {
             try jw.objectField("sources");
-            try jw.write(value);
-        }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
             try jw.write(value);
         }
         if (self.template) |value| {
@@ -4161,8 +4228,10 @@ pub const EmbeddingsIndexStatsIndexType = enum {
 pub const EmbeddingsIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: EmbeddingsIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and the explicit status dimensions.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -4253,6 +4322,11 @@ pub const EmbeddingsIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -4263,7 +4337,9 @@ pub const EmbeddingsIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -4328,6 +4404,8 @@ pub const EmbeddingsIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -4346,8 +4424,16 @@ pub const EmbeddingsIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -4613,6 +4699,14 @@ pub const EmbeddingsIndexStats = struct {
             try jw.objectField("stale_groups");
             try jw.write(value);
         }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
+            try jw.write(value);
+        }
         if (self.missing_groups) |value| {
             try jw.objectField("missing_groups");
             try jw.write(value);
@@ -4633,7 +4727,7 @@ pub const EmbeddingsIndexStats = struct {
     }
 };
 
-/// Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams.
+/// Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams. An asset enrichment with no producer and no input (no field, template or source artifact) is maintained outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are accepted unconditionally, a differing value always replaces the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it. Reads report it with `origin: external`. Chunk collections and asset producers may consume it: they bind to its seeded bytes and are regenerated when a seed changes them. Full-text projection of the asset itself may not.
 pub const EnrichmentConfig = struct {
     /// Stable generated artifact name.
     name: []const u8,
@@ -4658,23 +4752,23 @@ pub const EnrichmentConfig = struct {
     chunk_size: ?i64 = null,
     /// Chunk overlap for chunk enrichments.
     chunk_overlap: ?i64 = null,
-    /// Chunker configuration for chunk enrichments. Cannot be combined with chunker_json.
+    /// Chunker configuration for chunk enrichments.
     chunker: ?antfly_chunking_openapi.ChunkerConfig = null,
-    /// Legacy serialized chunker configuration for chunk enrichments. Cannot be combined with chunker.
-    chunker_json: ?[]const u8 = null,
     /// When true on a chunk or asset enrichment, route generated text into the table's default full-text index.
     full_text_index: ?bool = null,
     /// Produced asset content type for asset enrichments.
     content_type: ?[]const u8 = null,
-    /// Write-only producer configuration. Cannot be combined with producer_json or transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle.
+    /// Write-only producer configuration. Cannot be combined with transcriber. Decision producers use type=decision and config={version, decider, questions}. A named-embedder similarity decider also requires embedders={name: frozen EmbedderConfig}; the dependency travels with the specification for deterministic replay instead of resolving mutable node configuration. Credentials use secret references or environment defaults. Outputs include answers, usage, resolved model, specification hash, version, and source fingerprint. Change version or specification to rebuild through the enrichment lifecycle.
     producer: ?std.json.Value = null,
-    /// Write-only serialized producer configuration. For managed embedding enrichments Antfly stores a canonical semantic producer identity here; credentials and execution policy are excluded.
-    producer_json: ?[]const u8 = null,
     /// Optional bounded sample of the document's graph neighbors appended to the producer input. Only valid on asset enrichments whose producer consumes rendered prompt text (generator, extractor, or decision); producers that treat the source as a media locator (copy, reader, transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph index without local state for a document yields empty neighbors at runtime while the graph index reference itself is validated at admission.
     neighbor_context: ?EnrichmentNeighborContextConfig = null,
+    /// Named cross-document context consumed by this asset producer, rendered as a canonical `{"context":{<name>:...}}` block appended to the producer input and folded into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match, deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where context sources are declared through the artifact enrichment endpoint (not inline at table creation) and admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the declaring principal: it must be able to read every source table, and its row filter on each is conjoined into query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the enrichment to re-capture changed policies.
+    context_sources: ?std.json.ArrayHashMap(EnrichmentContextSource) = null,
+    seed: ?EnrichmentSeedMapping = null,
+    refresh: ?EnrichmentRefreshConfig = null,
     /// Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity.
     execution: ?ExecutionPolicy = null,
-    /// Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json.
+    /// Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization the phrases also carry who spoke them; a chunk in which one person spoke emits _speaker, and every diarized chunk emits _speakers listing everyone who spoke in it. content_type defaults to application/json.
     transcriber: ?TranscriberEnrichmentConfig = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
@@ -4692,12 +4786,13 @@ pub const EnrichmentConfig = struct {
         .{ "chunk_size", "chunk_size", true },
         .{ "chunk_overlap", "chunk_overlap", true },
         .{ "chunker", "chunker", false },
-        .{ "chunker_json", "chunker_json", true },
         .{ "full_text_index", "full_text_index", true },
         .{ "content_type", "content_type", true },
         .{ "producer", "producer", true },
-        .{ "producer_json", "producer_json", true },
         .{ "neighbor_context", "neighbor_context", true },
+        .{ "context_sources", "context_sources", true },
+        .{ "seed", "seed", true },
+        .{ "refresh", "refresh", true },
         .{ "execution", "execution", true },
         .{ "transcriber", "transcriber", true },
     };
@@ -4763,10 +4858,6 @@ pub const EnrichmentConfig = struct {
             try jw.objectField("chunker");
             try jw.write(@as(?u8, null));
         }
-        if (self.chunker_json) |value| {
-            try jw.objectField("chunker_json");
-            try jw.write(value);
-        }
         if (self.full_text_index) |value| {
             try jw.objectField("full_text_index");
             try jw.write(value);
@@ -4779,12 +4870,20 @@ pub const EnrichmentConfig = struct {
             try jw.objectField("producer");
             try jw.write(value);
         }
-        if (self.producer_json) |value| {
-            try jw.objectField("producer_json");
-            try jw.write(value);
-        }
         if (self.neighbor_context) |value| {
             try jw.objectField("neighbor_context");
+            try jw.write(value);
+        }
+        if (self.context_sources) |value| {
+            try jw.objectField("context_sources");
+            try jw.write(value);
+        }
+        if (self.seed) |value| {
+            try jw.objectField("seed");
+            try jw.write(value);
+        }
+        if (self.refresh) |value| {
+            try jw.objectField("refresh");
             try jw.write(value);
         }
         if (self.execution) |value| {
@@ -4793,6 +4892,410 @@ pub const EnrichmentConfig = struct {
         }
         if (self.transcriber) |value| {
             try jw.objectField("transcriber");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Ranking clause: a read-only Cypher statement against a graph, run as the principal that declared the enrichment (its graph and table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the nodes of the source `table` the statement returns, anywhere in a row (bare nodes, paths, lists, maps), in result order, each once, up to `limit`, and render as those rows' `fields`. Nodes of other tables are context the statement used, not members. Only `limit` may sit beside it. A Cypher source is a snapshot: a statement's result depends on rows it does not return, so dependents rebuild on `refresh_interval` or manually. Statements that write (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) or `EXPLAIN` are rejected.
+pub const EnrichmentContextCypher = struct {
+    /// Graph name (see `/graphs/{graphName}`).
+    graph: []const u8,
+    /// Cypher statement.
+    query: []const u8,
+    /// Statement parameters; values are literals or `{"$source":"/pointer"}` bindings from the dependent row.
+    parameters: ?std.json.ArrayHashMap(std.json.Value) = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "graph", "graph", false },
+        .{ "query", "query", false },
+        .{ "parameters", "parameters", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("graph");
+        try jw.write(self.graph);
+        try jw.objectField("query");
+        try jw.write(self.query);
+        if (self.parameters) |value| {
+            try jw.objectField("parameters");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const EnrichmentContextDocument = struct {
+    /// Table holding the referenced document; omitted means the enrichment's own table. Resolved to an immutable table identity at admission, so renaming or recreating a table cannot retarget the dependency.
+    table: ?[]const u8 = null,
+    /// JSON pointer into the source document yielding the referenced key.
+    key_from: []const u8,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", true },
+        .{ "key_from", "key_from", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        try jw.objectField("key_from");
+        try jw.write(self.key_from);
+        try jw.endObject();
+    }
+};
+
+/// A filter (tracked live) or a ranked retrieval (a snapshot), in the same stage shape as `/query`: `query` decides membership, `retrievers` rank (with `fusion`, `rerank`, `post_filter`, `graph`). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse query text embedded at query time (a semantic retriever's `text`, or `semantic_search`; data servers have no query embedder); bind a precomputed vector instead. Omit `index` to select the only eligible embeddings index. `text` with `text_field` and `vector` with `vector_index` are v0.4 aliases for a single text or vector retriever.
+pub const EnrichmentContextQuery = struct {
+    /// Table queried; omitted means the enrichment's own table.
+    table: ?[]const u8 = null,
+    /// Membership, as `QueryRequest.query`. Alone it is the live filter (the same leaves as `filter_query`, its v0.4 alias; give one or the other); beside a ranking clause it filters the ranked retrieval without scoring.
+    query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Ranking clause: named retrievers (`QueryRequest.retrievers`), e.g. `{"body":{"text":{"query":{"match":{"field":"body","text":{"$source":"/q"}}}}}}` or `{"near":{"semantic":{"index":"emb","vector":{"$source":"/embedding"}}}}`.
+    retrievers: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// How several retrievers combine (`QueryRequest.fusion`).
+    fusion: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Rerank stages (`QueryRequest.rerank`).
+    rerank: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    /// Filter on ranked members (`QueryRequest.post_filter`).
+    post_filter: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Graph operations in the stage shape (`QueryRequest.graph`); always a snapshot. A live traversal uses `graph_queries`.
+    graph: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`, filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range` (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`, `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words; `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}` over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp, fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`) is lowered at admission into the storage engine's per-row filter and evaluated per changed row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter; express them as a ranking clause (`full_text_search`) instead.
+    filter_query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation tracks the current boundary.
+    order_by: ?std.json.Value = null,
+    /// Ranking clause: full-text relevance (QueryRequest shape).
+    full_text_search: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Ranking clause: query text embedded for vector search (QueryRequest shape).
+    semantic_search: OpenApiOptionalNullable(std.json.Value) = .absent,
+    /// Ranking clause: precomputed query vectors by index (QueryRequest shape).
+    embeddings: ?std.json.ArrayHashMap(std.json.Value) = null,
+    indexes: ?[]const []const u8 = null,
+    merge_config: ?std.json.ArrayHashMap(std.json.Value) = null,
+    reranker: ?std.json.ArrayHashMap(std.json.Value) = null,
+    exclusion_query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Graph operations (QueryRequest shape). Exactly one `traverse` from the dependent row (or `start: {keys: [{"$source": "/pointer"}]}`) with only `edge_types`, `direction`, `max_depth` (at most 3), and the context options `max_fanout` (edges per visited node, default 100) and `include_generated` (also follow field-derived and enrichment-generated edges) is a live traversal: dependents watch every visited node's edges and every reached row, members render with depth, edge type, and direction, and `max_documents` bounds the rows reached. A `filter_query` beside it narrows the reached rows and stays live. Anything else (`match`, shortest paths, `edge_filter`, `edge_weight`, `limit`, metrics, deeper traversals, several operations) runs in the query engine as a snapshot.
+    graph_queries: ?std.json.ArrayHashMap(std.json.Value) = null,
+    cypher: ?EnrichmentContextCypher = null,
+    sql: ?EnrichmentContextSql = null,
+    /// Ranked queries: member count.
+    limit: ?i64 = null,
+    /// v0.4 alias for one text retriever: query text literal or `{"$source":"/pointer"}`, matched on `text_field` (every text field when omitted, as `/query`'s `text`).
+    text: OpenApiOptionalNullable(std.json.Value) = .absent,
+    text_field: ?[]const u8 = null,
+    /// v0.4 alias for one semantic retriever: `{"$source":"/pointer"}` to a query vector in the dependent row, searched in `vector_index`.
+    vector: ?std.json.ArrayHashMap(std.json.Value) = null,
+    vector_index: ?[]const u8 = null,
+    k: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", true },
+        .{ "query", "query", true },
+        .{ "retrievers", "retrievers", true },
+        .{ "fusion", "fusion", true },
+        .{ "rerank", "rerank", true },
+        .{ "post_filter", "post_filter", true },
+        .{ "graph", "graph", true },
+        .{ "filter_query", "filter_query", true },
+        .{ "order_by", "order_by", true },
+        .{ "full_text_search", "full_text_search", true },
+        .{ "semantic_search", "semantic_search", false },
+        .{ "embeddings", "embeddings", true },
+        .{ "indexes", "indexes", true },
+        .{ "merge_config", "merge_config", true },
+        .{ "reranker", "reranker", true },
+        .{ "exclusion_query", "exclusion_query", true },
+        .{ "graph_queries", "graph_queries", true },
+        .{ "cypher", "cypher", true },
+        .{ "sql", "sql", true },
+        .{ "limit", "limit", true },
+        .{ "text", "text", false },
+        .{ "text_field", "text_field", true },
+        .{ "vector", "vector", true },
+        .{ "vector_index", "vector_index", true },
+        .{ "k", "k", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        if (self.query) |value| {
+            try jw.objectField("query");
+            try jw.write(value);
+        }
+        if (self.retrievers) |value| {
+            try jw.objectField("retrievers");
+            try jw.write(value);
+        }
+        if (self.fusion) |value| {
+            try jw.objectField("fusion");
+            try jw.write(value);
+        }
+        if (self.rerank) |value| {
+            try jw.objectField("rerank");
+            try jw.write(value);
+        }
+        if (self.post_filter) |value| {
+            try jw.objectField("post_filter");
+            try jw.write(value);
+        }
+        if (self.graph) |value| {
+            try jw.objectField("graph");
+            try jw.write(value);
+        }
+        if (self.filter_query) |value| {
+            try jw.objectField("filter_query");
+            try jw.write(value);
+        }
+        if (self.order_by) |value| {
+            try jw.objectField("order_by");
+            try jw.write(value);
+        }
+        if (self.full_text_search) |value| {
+            try jw.objectField("full_text_search");
+            try jw.write(value);
+        }
+        switch (self.semantic_search) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("semantic_search");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("semantic_search");
+                try jw.write(value);
+            },
+        }
+        if (self.embeddings) |value| {
+            try jw.objectField("embeddings");
+            try jw.write(value);
+        }
+        if (self.indexes) |value| {
+            try jw.objectField("indexes");
+            try jw.write(value);
+        }
+        if (self.merge_config) |value| {
+            try jw.objectField("merge_config");
+            try jw.write(value);
+        }
+        if (self.reranker) |value| {
+            try jw.objectField("reranker");
+            try jw.write(value);
+        }
+        if (self.exclusion_query) |value| {
+            try jw.objectField("exclusion_query");
+            try jw.write(value);
+        }
+        if (self.graph_queries) |value| {
+            try jw.objectField("graph_queries");
+            try jw.write(value);
+        }
+        if (self.cypher) |value| {
+            try jw.objectField("cypher");
+            try jw.write(value);
+        }
+        if (self.sql) |value| {
+            try jw.objectField("sql");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        switch (self.text) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("text");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("text");
+                try jw.write(value);
+            },
+        }
+        if (self.text_field) |value| {
+            try jw.objectField("text_field");
+            try jw.write(value);
+        }
+        if (self.vector) |value| {
+            try jw.objectField("vector");
+            try jw.write(value);
+        }
+        if (self.vector_index) |value| {
+            try jw.objectField("vector_index");
+            try jw.write(value);
+        }
+        if (self.k) |value| {
+            try jw.objectField("k");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// One named context source: exactly one of `document` (a referenced row) or `query` (a filter, a graph traversal, or a ranked retrieval). `tracking` decides the freshness guarantee. A query whose membership is decided row by row is tracked live: subscriptions invalidate dependents exactly and they can be `current`. That covers a `filter_query` (optionally with a top-N `order_by`) and one plain bounded `graph_queries` traverse (optionally with a `filter_query` narrowing the rows it reaches). A query with any ranking clause (`full_text_search`, `semantic_search`, `embeddings`, `indexes`, `merge_config`, `reranker`, `exclusion_query`, `limit`, `cypher`, `sql`, the `text`/`vector` shorthands, or `graph_queries` beyond one plain bounded traverse) depends on the whole corpus and is a snapshot: its dependents are `unverified` and rebuild on `refresh_interval` or manually. Registration reports each source's effective tracking and, for a snapshot, the clause that made it one.
+pub const EnrichmentContextSource = struct {
+    document: ?EnrichmentContextDocument = null,
+    query: ?EnrichmentContextQuery = null,
+    /// Projected fields consumed by the producer (dotted paths). Only these fields, predicate fields, and the order field participate in fingerprints and invalidation. `_artifacts.<artifact>[.<path>]` reads a row's generated output (asset: parsed JSON or text; chunk: array of chunk payloads; embedding: document vector) and may be used in projections and predicates; when the artifact is regenerated, dependents are invalidated like for a field change. Admission rejects artifacts that depend on the consuming enrichment (directly, through artifact streams, through other context sources, or across tables). Other fields starting with `_` are reserved and rejected.
+    fields: []const []const u8,
+    /// Document sources only: a missing referenced document fails the rebuild explicitly instead of rendering null.
+    required: ?bool = null,
+    /// Query sources: maximum members (for a traversal, rows reached). Exceeding it fails explicitly; with `order_by` it is the declared top-N.
+    max_documents: ?u32 = null,
+    /// Query sources with residual predicates (range, prefix, match, similar) or `order_by`: maximum candidate rows examined after equality filtering. Exceeding it fails explicitly.
+    max_candidates: ?u32 = null,
+    /// Maximum rendered bytes for this source.
+    max_bytes: ?u64 = null,
+    overflow: ?[]const u8 = null,
+    /// Defaults to the strongest guarantee the source supports: `live` for filters, `snapshot` for ranked queries. `live` registers subscriptions and keeps dependents current. `snapshot` registers nothing: dependents publish with freshness `unverified` (never `current`), rebuild on `refresh_interval` or manually, and `freshness=require_current` dependency reads refuse them. Declaring `live` asserts the guarantee: a query with a ranking clause is then rejected (400 `context_source_requires_snapshot`) instead of silently becoming a snapshot. Declaring `snapshot` opts a filter out of live tracking.
+    tracking: ?[]const u8 = null,
+    /// Snapshot sources only: rebuild interval (at least 1s).
+    refresh_interval: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "document", "document", true },
+        .{ "query", "query", true },
+        .{ "fields", "fields", false },
+        .{ "required", "required", true },
+        .{ "max_documents", "max_documents", true },
+        .{ "max_candidates", "max_candidates", true },
+        .{ "max_bytes", "max_bytes", true },
+        .{ "overflow", "overflow", true },
+        .{ "tracking", "tracking", true },
+        .{ "refresh_interval", "refresh_interval", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.document) |value| {
+            try jw.objectField("document");
+            try jw.write(value);
+        }
+        if (self.query) |value| {
+            try jw.objectField("query");
+            try jw.write(value);
+        }
+        try jw.objectField("fields");
+        try jw.write(self.fields);
+        if (self.required) |value| {
+            try jw.objectField("required");
+            try jw.write(value);
+        }
+        if (self.max_documents) |value| {
+            try jw.objectField("max_documents");
+            try jw.write(value);
+        }
+        if (self.max_candidates) |value| {
+            try jw.objectField("max_candidates");
+            try jw.write(value);
+        }
+        if (self.max_bytes) |value| {
+            try jw.objectField("max_bytes");
+            try jw.write(value);
+        }
+        if (self.overflow) |value| {
+            try jw.objectField("overflow");
+            try jw.write(value);
+        }
+        if (self.tracking) |value| {
+            try jw.objectField("tracking");
+            try jw.write(value);
+        }
+        if (self.refresh_interval) |value| {
+            try jw.objectField("refresh_interval");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Ranking clause: a read-only SQL `SELECT` (see `POST /sql`), run as the principal that declared the enrichment (its table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the rows of the source `table` named by the result's `_id` column (every table exposes its document key as `_id`; alias another key column `AS _id`), in result order, each once, up to `limit`, and render as those rows' `fields`. A result without an `_id` column fails. Results are admitted up to 4096 rows; a larger result fails rather than truncating, so bound it with `LIMIT`. Only `limit` may sit beside it. A SQL source is a snapshot: dependents rebuild on `refresh_interval` or manually. Any statement but a `SELECT` is rejected. Embedded Lite resolves names in its single catalog and rejects `database` and `namespace`.
+pub const EnrichmentContextSql = struct {
+    /// One SQL SELECT statement.
+    statement: []const u8,
+    /// Positional parameters (`$1`, `$2`, ...); values are literals or `{"$source":"/pointer"}` bindings from the dependent row.
+    parameters: ?[]const std.json.Value = null,
+    /// Database used to resolve unqualified names (default `default`).
+    database: ?[]const u8 = null,
+    /// Namespace used to resolve unqualified table names (default `public`).
+    namespace: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "statement", "statement", false },
+        .{ "parameters", "parameters", true },
+        .{ "database", "database", true },
+        .{ "namespace", "namespace", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("statement");
+        try jw.write(self.statement);
+        if (self.parameters) |value| {
+            try jw.objectField("parameters");
+            try jw.write(value);
+        }
+        if (self.database) |value| {
+            try jw.objectField("database");
+            try jw.write(value);
+        }
+        if (self.namespace) |value| {
+            try jw.objectField("namespace");
             try jw.write(value);
         }
         try jw.endObject();
@@ -4903,6 +5406,41 @@ pub const EnrichmentProducerConfig = struct {
         try jw.write(self.type);
         if (self.config) |value| {
             try jw.objectField("config");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Rebuild policy for context-source invalidation. Invalidation (stale freshness) is always reported immediately; debounce only coalesces rebuild work.
+pub const EnrichmentRefreshConfig = struct {
+    /// `background` journals rebuilds automatically; `manual` only marks dependents stale (rebuild with the reprocess endpoints).
+    mode: ?[]const u8 = null,
+    /// Coalescing delay before a background rebuild (for example `2s`).
+    debounce: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "mode", "mode", true },
+        .{ "debounce", "debounce", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.mode) |value| {
+            try jw.objectField("mode");
+            try jw.write(value);
+        }
+        if (self.debounce) |value| {
+            try jw.objectField("debounce");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5133,20 +5671,20 @@ pub const EnrichmentRuntimeStatus = struct {
     }
 };
 
-/// Non-semantic execution policy for one producer or index maintenance operation. These fields tune how work is batched and do not change generated artifact identity.
-pub const ExecutionPolicy = struct {
-    /// Maximum items to process in one batch for this operation.
-    batch_items: ?i64 = null,
-    /// Approximate maximum source bytes to process in one batch for this operation.
-    batch_bytes: ?u64 = null,
-    /// Maximum PDF pages admitted for one request-atomic document operation.
-    max_document_pages: ?u32 = null,
+/// Accepts an existing result for this enrichment from an ordinary field of the written record instead of invoking its producer (artifact seeding). The mapped field stays an ordinary document field; its value is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>` seed and bound to the same source version. An explicit seed in the write wins over the mapping. The mapping is not part of the enrichment's artifact identity: adding or changing it never rebuilds existing output.
+pub const EnrichmentSeedMapping = struct {
+    /// Dotted path of the record field holding the existing result.
+    field: []const u8,
+    /// How the field value is read. `text` and `json` are asset values, `vector` is a dense document embedding, `chunk_vectors` is an array of per-chunk vectors in chunk order, and `chunks` is an array of `ChunkSeed`. `auto` infers the format from the enrichment kind.
+    format: ?[]const u8 = null,
+    /// When the field is absent: `generate` runs the producer as usual; `fail` rejects the write (`ArtifactSeedMissing`); `pending` runs no producer, now or on later edits and replays, and the output stays absent (reported `pending`) until a write supplies a seed, explicitly or through this field.
+    on_missing: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
-        .{ "batch_items", "batch_items", true },
-        .{ "batch_bytes", "batch_bytes", true },
-        .{ "max_document_pages", "max_document_pages", true },
+        .{ "field", "field", false },
+        .{ "format", "format", true },
+        .{ "on_missing", "on_missing", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5159,6 +5697,59 @@ pub const ExecutionPolicy = struct {
 
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
+        try jw.objectField("field");
+        try jw.write(self.field);
+        if (self.format) |value| {
+            try jw.objectField("format");
+            try jw.write(value);
+        }
+        if (self.on_missing) |value| {
+            try jw.objectField("on_missing");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply.
+pub const ExecutionPolicy = struct {
+    /// Invocation output-token budget for reader/generator assets and document-extraction OCR pages. Overrides producer max_tokens at execution only; it does not change the stored recipe, source fingerprint, or completed outputs. A lower value does not retroactively reject accepted output. Omit to use the producer budget.
+    max_output_tokens_per_item: ?u32 = null,
+    /// Maximum items to process in one batch for this operation.
+    batch_items: ?i64 = null,
+    /// Approximate maximum source bytes to process in one batch for this operation.
+    batch_bytes: ?u64 = null,
+    /// Maximum PDF pages admitted for one request-atomic document operation.
+    max_document_pages: ?u32 = null,
+    /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
+    max_encoded_bytes_per_attachment: ?u64 = null,
+    /// Opt in to bounded region reads after a pinned PDF reader truncates a page. Limits additional reader calls per affected page. Requires visible marks separable by whitespace and corroborating embedded text. Inconclusive recovery keeps the original page failure. Omit to disable. Changing this execution limit preserves published generations.
+    max_ocr_recovery_regions: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "max_output_tokens_per_item", "max_output_tokens_per_item", true },
+        .{ "batch_items", "batch_items", true },
+        .{ "batch_bytes", "batch_bytes", true },
+        .{ "max_document_pages", "max_document_pages", true },
+        .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
+        .{ "max_ocr_recovery_regions", "max_ocr_recovery_regions", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.max_output_tokens_per_item) |value| {
+            try jw.objectField("max_output_tokens_per_item");
+            try jw.write(value);
+        }
         if (self.batch_items) |value| {
             try jw.objectField("batch_items");
             try jw.write(value);
@@ -5169,6 +5760,14 @@ pub const ExecutionPolicy = struct {
         }
         if (self.max_document_pages) |value| {
             try jw.objectField("max_document_pages");
+            try jw.write(value);
+        }
+        if (self.max_encoded_bytes_per_attachment) |value| {
+            try jw.objectField("max_encoded_bytes_per_attachment");
+            try jw.write(value);
+        }
+        if (self.max_ocr_recovery_regions) |value| {
+            try jw.objectField("max_ocr_recovery_regions");
             try jw.write(value);
         }
         try jw.endObject();
@@ -5295,8 +5894,10 @@ pub const FullTextIndexStatsIndexType = enum {
 pub const FullTextIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: FullTextIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -5363,6 +5964,11 @@ pub const FullTextIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -5373,7 +5979,9 @@ pub const FullTextIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
@@ -5418,6 +6026,8 @@ pub const FullTextIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -5436,8 +6046,16 @@ pub const FullTextIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -5614,6 +6232,14 @@ pub const FullTextIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -5861,10 +6487,8 @@ pub const GraphArtifactProducerConfig = struct {
     source: GraphArtifactProducerSourceConfig,
     content_type: ?[]const u8 = null,
     execution: ?ExecutionPolicy = null,
-    /// Write-only producer configuration. Cannot be combined with producer_json.
+    /// Write-only producer configuration.
     producer: ?std.json.Value = null,
-    /// Write-only producer configuration; it may contain credentials and is never returned.
-    producer_json: ?std.json.ArrayHashMap(std.json.Value) = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -5874,7 +6498,6 @@ pub const GraphArtifactProducerConfig = struct {
         .{ "content_type", "content_type", true },
         .{ "execution", "execution", true },
         .{ "producer", "producer", true },
-        .{ "producer_json", "producer_json", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5903,10 +6526,6 @@ pub const GraphArtifactProducerConfig = struct {
         }
         if (self.producer) |value| {
             try jw.objectField("producer");
-            try jw.write(value);
-        }
-        if (self.producer_json) |value| {
-            try jw.objectField("producer_json");
             try jw.write(value);
         }
         try jw.endObject();
@@ -6700,8 +7319,6 @@ pub const GraphIdentityNodeSelector = struct {
 pub const GraphIndexConfig = struct {
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Ordered chunk or JSON asset streams whose edge-like values are unioned into this graph index. Artifact names must be unique within the array because the artifact name is the source identity. Earlier sources win when multiple sources materialize the same edge identity. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
@@ -6724,7 +7341,6 @@ pub const GraphIndexConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "sources", "sources", true },
         .{ "summarizer", "summarizer", false },
@@ -6749,10 +7365,6 @@ pub const GraphIndexConfig = struct {
         try jw.beginObject();
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -6829,8 +7441,10 @@ pub const GraphIndexStatsIndexType = enum {
 pub const GraphIndexStats = struct {
     /// Discriminator for the index stats variant.
     index_type: GraphIndexStatsIndexType,
-    /// Deprecated compatibility projection. Use milestones and revision fields.
-    readiness: ?IndexReadinessStatus = null,
+    readiness_state: ?IndexReadinessState = null,
+    pending_reasons: ?[]const IndexReadinessReason = null,
+    /// Per-artifact readiness observations in configuration order.
+    sources: ?[]const IndexSourceReadinessStatus = null,
     /// Opaque identity of the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
     target_revision: ?u64 = null,
@@ -6840,6 +7454,8 @@ pub const GraphIndexStats = struct {
     @"error": ?[]const u8 = null,
     /// Total number of edges in the graph
     total_edges: ?u64 = null,
+    /// Cumulative relation skips during materialization since each shard opened its graph index. Replays may repeat a skip or later resolve it. Each skipped relation counts once at its first failing endpoint.
+    dropped_relations: ?std.json.Value = null,
     /// True while ownership cleanup is pending on any observed shard. Counts are physical upper bounds until cleanup completes; serving adjacency already enforces ownership.
     counts_pending: ?bool = null,
     /// Count of edges per edge type
@@ -6898,6 +7514,11 @@ pub const GraphIndexStats = struct {
     reported_groups: ?u64 = null,
     fresh_groups: ?u64 = null,
     stale_groups: ?u64 = null,
+    /// Expected local groups opening storage without an index report. Check milestones.queryable.reached for index serving.
+    recovering_groups: ?u64 = null,
+    /// Subset of recovering groups offering primary document lookup subject to normal authorization and consistency checks.
+    primary_readable_recovering_groups: ?u64 = null,
+    /// Expected groups with neither an index report nor an observed local recovery.
     missing_groups: ?u64 = null,
     unknown_remote_groups: ?u64 = null,
     /// Artifact resolution replay diagnostics.
@@ -6911,13 +7532,16 @@ pub const GraphIndexStats = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "index_type", "index_type", false },
-        .{ "readiness", "readiness", true },
+        .{ "readiness_state", "readiness_state", true },
+        .{ "pending_reasons", "pending_reasons", true },
+        .{ "sources", "sources", true },
         .{ "incarnation", "incarnation", true },
         .{ "target_revision", "target_revision", true },
         .{ "published_revision", "published_revision", true },
         .{ "milestones", "milestones", true },
         .{ "error", "error", true },
         .{ "total_edges", "total_edges", true },
+        .{ "dropped_relations", "dropped_relations", true },
         .{ "counts_pending", "counts_pending", true },
         .{ "edge_types", "edge_types", true },
         .{ "rebuilding", "rebuilding", true },
@@ -6958,6 +7582,8 @@ pub const GraphIndexStats = struct {
         .{ "reported_groups", "reported_groups", true },
         .{ "fresh_groups", "fresh_groups", true },
         .{ "stale_groups", "stale_groups", true },
+        .{ "recovering_groups", "recovering_groups", true },
+        .{ "primary_readable_recovering_groups", "primary_readable_recovering_groups", true },
         .{ "missing_groups", "missing_groups", true },
         .{ "unknown_remote_groups", "unknown_remote_groups", true },
         .{ "resolution", "resolution", true },
@@ -6978,8 +7604,16 @@ pub const GraphIndexStats = struct {
         try jw.beginObject();
         try jw.objectField("index_type");
         try jw.write(self.index_type);
-        if (self.readiness) |value| {
-            try jw.objectField("readiness");
+        if (self.readiness_state) |value| {
+            try jw.objectField("readiness_state");
+            try jw.write(value);
+        }
+        if (self.pending_reasons) |value| {
+            try jw.objectField("pending_reasons");
+            try jw.write(value);
+        }
+        if (self.sources) |value| {
+            try jw.objectField("sources");
             try jw.write(value);
         }
         if (self.incarnation) |value| {
@@ -7004,6 +7638,10 @@ pub const GraphIndexStats = struct {
         }
         if (self.total_edges) |value| {
             try jw.objectField("total_edges");
+            try jw.write(value);
+        }
+        if (self.dropped_relations) |value| {
+            try jw.objectField("dropped_relations");
             try jw.write(value);
         }
         if (self.counts_pending) |value| {
@@ -7164,6 +7802,14 @@ pub const GraphIndexStats = struct {
         }
         if (self.stale_groups) |value| {
             try jw.objectField("stale_groups");
+            try jw.write(value);
+        }
+        if (self.recovering_groups) |value| {
+            try jw.objectField("recovering_groups");
+            try jw.write(value);
+        }
+        if (self.primary_readable_recovering_groups) |value| {
+            try jw.objectField("primary_readable_recovering_groups");
             try jw.write(value);
         }
         if (self.missing_groups) |value| {
@@ -8844,152 +9490,8 @@ pub const GraphQuery = union(enum) {
     }
 };
 
-/// Deprecated graph_searches traversal and path parameters.
-pub const GraphQueryParams = struct {
-    edge_filter: ?GraphRelationshipFilter = null,
-    /// At most 64 unique edge types totaling at most 64 KiB.
-    edge_types: ?[]const GraphEdgeType = null,
-    direction: ?EdgeDirection = null,
-    max_depth: ?i64 = null,
-    min_weight: ?f64 = null,
-    max_weight: ?f64 = null,
-    /// Global result-entry limit shared by all starts; root-specific path entries each consume one slot.
-    max_results: ?i64 = null,
-    /// Deduplicate nodes per root when include_paths is true, otherwise across all starts.
-    deduplicate_nodes: ?bool = null,
-    /// Preserve independent paths per start; the first path node identifies the root. max_depth is measured from each root.
-    include_paths: ?bool = null,
-    weight_mode: ?PathWeightMode = null,
-    k: ?i64 = null,
-    node_filter: ?NodeFilter = null,
-    algorithm: ?[]const u8 = null,
-    algorithm_params: ?std.json.ArrayHashMap(std.json.Value) = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "edge_filter", "edge_filter", true },
-        .{ "edge_types", "edge_types", true },
-        .{ "direction", "direction", true },
-        .{ "max_depth", "max_depth", true },
-        .{ "min_weight", "min_weight", true },
-        .{ "max_weight", "max_weight", true },
-        .{ "max_results", "max_results", true },
-        .{ "deduplicate_nodes", "deduplicate_nodes", true },
-        .{ "include_paths", "include_paths", true },
-        .{ "weight_mode", "weight_mode", true },
-        .{ "k", "k", true },
-        .{ "node_filter", "node_filter", true },
-        .{ "algorithm", "algorithm", true },
-        .{ "algorithm_params", "algorithm_params", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.edge_filter) |value| {
-            try jw.objectField("edge_filter");
-            try jw.write(value);
-        }
-        if (self.edge_types) |value| {
-            try jw.objectField("edge_types");
-            try jw.write(value);
-        }
-        if (self.direction) |value| {
-            try jw.objectField("direction");
-            try jw.write(value);
-        }
-        if (self.max_depth) |value| {
-            try jw.objectField("max_depth");
-            try jw.write(value);
-        }
-        if (self.min_weight) |value| {
-            try jw.objectField("min_weight");
-            try jw.write(value);
-        }
-        if (self.max_weight) |value| {
-            try jw.objectField("max_weight");
-            try jw.write(value);
-        }
-        if (self.max_results) |value| {
-            try jw.objectField("max_results");
-            try jw.write(value);
-        }
-        if (self.deduplicate_nodes) |value| {
-            try jw.objectField("deduplicate_nodes");
-            try jw.write(value);
-        }
-        if (self.include_paths) |value| {
-            try jw.objectField("include_paths");
-            try jw.write(value);
-        }
-        if (self.weight_mode) |value| {
-            try jw.objectField("weight_mode");
-            try jw.write(value);
-        }
-        if (self.k) |value| {
-            try jw.objectField("k");
-            try jw.write(value);
-        }
-        if (self.node_filter) |value| {
-            try jw.objectField("node_filter");
-            try jw.write(value);
-        }
-        if (self.algorithm) |value| {
-            try jw.objectField("algorithm");
-            try jw.write(value);
-        }
-        if (self.algorithm_params) |value| {
-            try jw.objectField("algorithm_params");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
 /// Non-empty canonical graph results keyed exactly by graph_queries operation name. Keys use the versioned GraphIdentifier policy.
 pub const GraphQueryResults = std.json.ArrayHashMap(GraphResult);
-
-/// Deprecated discriminator used by LegacyGraphQuery.
-pub const GraphQueryType = enum {
-    traverse,
-    neighbors,
-    shortest_path,
-    k_shortest_paths,
-    pattern,
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .traverse => "traverse",
-            .neighbors => "neighbors",
-            .shortest_path => "shortest_path",
-            .k_shortest_paths => "k_shortest_paths",
-            .pattern => "pattern",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "traverse", .traverse },
-            .{ "neighbors", .neighbors },
-            .{ "shortest_path", .shortest_path },
-            .{ "k_shortest_paths", .k_shortest_paths },
-            .{ "pattern", .pattern },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
-};
 
 /// AND predicates applied to every relationship before neighbor admission, path ranking, and match counting. Missing or null properties fail comparisons, including ne; use explicit null operators. Maximum 64 predicates and 64 KiB of predicate fields and values. Time intervals have inclusive lower and exclusive upper bounds. Missing/null valid-time bounds are open; known_at requires a created_at value. Invalid timestamp properties never match.
 pub const GraphRelationshipFilter = struct {
@@ -9189,12 +9691,13 @@ pub const GraphResolverConfig = struct {
     /// Mention labels this resolver consumes; empty consumes every label (catch-all). Labeled resolvers sharing a source artifact must claim disjoint label sets, and every catch-all on that artifact skips the labels claimed by labeled siblings, so extraction labels stay open-vocabulary while each mention routes to exactly one labeled resolver (label-routed tables, e.g. event mentions to an events table).
     labels: ?[]const []const u8 = null,
     type_must_match: ?bool = null,
-    /// Typed matcher scorer. Cannot be combined with scorer_json.
+    /// Typed matcher scorer.
     scorer: ?GraphResolverScorerConfig = null,
     adjudicate: ?GraphResolverAdjudicationConfig = null,
     suppress: ?GraphResolverSuppressionConfig = null,
-    scorer_json: ?[]const u8 = null,
     candidate_search: ?[]const u8 = null,
+    /// Optional canonical key namespace ending in /. Prefix and ANN blocking apply it before candidate limits. Redirects and final decisions must remain in this prefix and the configured target table. Empty preserves unrestricted native matching.
+    candidate_key_prefix: ?[]const u8 = null,
     candidate_ann_index: ?[]const u8 = null,
     candidate_limit: ?i64 = null,
     name_embedding: ?[]const u8 = null,
@@ -9222,8 +9725,8 @@ pub const GraphResolverConfig = struct {
         .{ "scorer", "scorer", true },
         .{ "adjudicate", "adjudicate", true },
         .{ "suppress", "suppress", true },
-        .{ "scorer_json", "scorer_json", true },
         .{ "candidate_search", "candidate_search", true },
+        .{ "candidate_key_prefix", "candidate_key_prefix", true },
         .{ "candidate_ann_index", "candidate_ann_index", true },
         .{ "candidate_limit", "candidate_limit", true },
         .{ "name_embedding", "name_embedding", true },
@@ -9288,12 +9791,12 @@ pub const GraphResolverConfig = struct {
             try jw.objectField("suppress");
             try jw.write(value);
         }
-        if (self.scorer_json) |value| {
-            try jw.objectField("scorer_json");
-            try jw.write(value);
-        }
         if (self.candidate_search) |value| {
             try jw.objectField("candidate_search");
+            try jw.write(value);
+        }
+        if (self.candidate_key_prefix) |value| {
+            try jw.objectField("candidate_key_prefix");
             try jw.write(value);
         }
         if (self.candidate_ann_index) |value| {
@@ -9626,7 +10129,7 @@ pub const GraphResultNode = struct {
 
 /// Select nodes from a prior graph result. `binding` is valid only when `result_ref` names a prior MATCH result; traversal and path results select their returned or endpoint nodes and prohibit `binding`.
 pub const GraphResultRefNodeSelector = struct {
-    /// `$query_results` selects the final ranked query results. `$graph_results.<query-name>` selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
+    /// `$hits` (alias `$query_results`) selects the final ranked query results. `$fused` selects the fused candidates before reranking. `$retrievers.<name>` selects one retriever's ranked list. `$graph.<query-name>` (alias `$graph_results.<query-name>`) selects a prior graph query result. Prior MATCH results require `binding`; traversal and path results prohibit it. A path result selects the endpoint node of each returned path.
     result_ref: []const u8,
     binding: ?antfly_graph_identifier_openapi.GraphIdentifier = null,
     /// Maximum referenced results to use. Omit only when the referenced result is complete.
@@ -10131,6 +10634,81 @@ pub const GroupedArtifactSource = struct {
     }
 };
 
+pub const IndexAlias = struct {
+    index: []const u8,
+    previous_index: OpenApiOptionalNullable([]const u8) = .absent,
+    swapped_at_ms: i64,
+    require: []const u8,
+    idempotency_key: []const u8,
+    readiness: IndexReadinessStatus,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("index");
+        try jw.write(self.index);
+        switch (self.previous_index) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("previous_index");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("previous_index");
+                try jw.write(value);
+            },
+        }
+        try jw.objectField("swapped_at_ms");
+        try jw.write(self.swapped_at_ms);
+        try jw.objectField("require");
+        try jw.write(self.require);
+        try jw.objectField("idempotency_key");
+        try jw.write(self.idempotency_key);
+        try jw.objectField("readiness");
+        try jw.write(self.readiness);
+        try jw.endObject();
+    }
+};
+
+pub const IndexAliasRequest = struct {
+    index: []const u8,
+    expected_index: ?[]const u8 = null,
+    require: ?[]const u8 = null,
+    idempotency_key: []const u8,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "index", "index", false },
+        .{ "expected_index", "expected_index", true },
+        .{ "require", "require", true },
+        .{ "idempotency_key", "idempotency_key", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("index");
+        try jw.write(self.index);
+        if (self.expected_index) |value| {
+            try jw.objectField("expected_index");
+            try jw.write(value);
+        }
+        if (self.require) |value| {
+            try jw.objectField("require");
+            try jw.write(value);
+        }
+        try jw.objectField("idempotency_key");
+        try jw.write(self.idempotency_key);
+        try jw.endObject();
+    }
+};
+
 /// Configuration for an index
 pub const IndexConfig = struct {
     /// Name of the index
@@ -10154,7 +10732,7 @@ pub const IndexConfig = struct {
     artifact_name: ?[]const u8 = null,
     analysis_config: ?TextAnalysisConfig = null,
     publication_policy: ?IndexPublicationPolicy = null,
-    /// Source-unit completeness policy for managed embeddings. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
+    /// Source-unit completeness policy for managed embeddings. Direct field indexes default to `partial`, including when chunked. Template and artifact indexes default to `strict`. `strict` requires one produced outcome per source document; `partial` permits intentional skips; `best_effort` also treats terminal failures as complete while reporting the index unhealthy. External indexes use `external: true` and must not set this field.
     coverage_policy: ?DerivedCoveragePolicy = null,
     /// When true, embeddings are supplied externally via _embeddings and the index does not derive prompts from a field or template.
     external: ?bool = null,
@@ -10162,19 +10740,19 @@ pub const IndexConfig = struct {
     external_vector_space: ?[]const u8 = null,
     /// When true, creates a sparse (SPLADE) inverted index. When false (default), creates a dense HBC vector index.
     sparse: ?bool = null,
+    /// Optional offline clustering algorithm for fresh native Parquet lake HBC indexes. Both algorithms train on bounded samples and partition the corpus on disk. E-means requires l2_squared distance. Existing generations continue to use incremental updates.
+    lake_bulk_build: ?LakeBulkBuildAlgorithm = null,
+    /// Total vector and identity bytes admitted for a fresh offline lake build, with a server default of 512 MiB. Requires lake_bulk_build. Raise this limit for larger corpora. Live builder allocations remain capped at 256 MiB. Generation output is capped at twice this input allowance.
+    lake_bulk_build_max_input_bytes: ?i64 = null,
     /// Vector dimension for dense indexes. Required for external dense indexes. Can be omitted for managed dense indexes when an embedder is configured (auto-detected via probe). Ignored for sparse indexes.
     dimension: ?i64 = null,
-    /// Released v0.2 single-source alternative request form. Mutually exclusive with sources. Required when source_artifact_name is set. Responses also expose canonical sources while preserving these fields. Requires index_capabilities.artifact_sources=true and is rejected by serverless deployments.
-    embedding_name: ?[]const u8 = null,
-    /// Deprecated v0.2 descriptive field. When supplied for compatibility, embedding_name is required and this value must exactly match the source_artifact_name on the authoritative embedding enrichment. New clients should declare the relationship only on that enrichment.
-    source_artifact_name: ?[]const u8 = null,
     /// Handlebars template for generating prompts (managed indexes only; not allowed when external=true). See https://handlebarsjs.com/guide/ for more information.
     template: ?[]const u8 = null,
     distance_metric: ?DistanceMetric = null,
     algorithm: ?DenseIndexAlgorithm = null,
     /// LEANN tuning (dense only; requires algorithm=leann).
     leann: ?LeannIndexConfig = null,
-    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 1): larger values also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
+    /// RaBitQ bits per dimension for dense indexes (dense only). Fixed when the index is created. HBC (default 4, or 1 for a single dimension): values above 1 also store extended RaBitQ codes and use them to rescore candidates, which improves recall and reduces exact reranking at the cost of index size (about dims * bits / 8 extra bytes per vector). Values above 1 enable a random rotation of vectors. LEANN (default 4 with the rabitq quantizer; pq allows only 1): more bits tighten the error bounds, so fewer candidates get exact distances (about 15x fewer at 4 bits than 1 on NYTimes-256), and codes take bits / 8 bytes per dimension.
     quantization_bits: ?i64 = null,
     quantization_refine: ?QuantizationRefine = null,
     /// Configuration for the embeddings plugin (managed indexes only; not allowed when external=true)
@@ -10191,8 +10769,6 @@ pub const IndexConfig = struct {
     execution: ?IndexExecutionConfig = null,
     /// Creation-based edge expiration for this graph index. The duration is immutable within an index incarnation.
     ttl: ?GraphTtlConfig = null,
-    /// Compatibility alias for ttl.duration. Do not specify together with ttl.
-    ttl_duration: ?[]const u8 = null,
     /// Named published graph metrics. Serverless supports background refresh only and limits configurations to 16 metrics per graph, 64 total per publication, 64 types per filter, and 128 UTF-8 bytes per metric name.
     metrics: ?std.json.ArrayHashMap(GraphMetricConfig) = null,
     /// Configuration for generating node summaries (enables tree navigation in Retrieval Agent)
@@ -10235,9 +10811,9 @@ pub const IndexConfig = struct {
         .{ "external", "external", true },
         .{ "external_vector_space", "external_vector_space", true },
         .{ "sparse", "sparse", true },
+        .{ "lake_bulk_build", "lake_bulk_build", true },
+        .{ "lake_bulk_build_max_input_bytes", "lake_bulk_build_max_input_bytes", true },
         .{ "dimension", "dimension", true },
-        .{ "embedding_name", "embedding_name", true },
-        .{ "source_artifact_name", "source_artifact_name", true },
         .{ "template", "template", true },
         .{ "distance_metric", "distance_metric", true },
         .{ "algorithm", "algorithm", true },
@@ -10251,7 +10827,6 @@ pub const IndexConfig = struct {
         .{ "chunk_size", "chunk_size", true },
         .{ "execution", "execution", true },
         .{ "ttl", "ttl", true },
-        .{ "ttl_duration", "ttl_duration", true },
         .{ "metrics", "metrics", true },
         .{ "summarizer", "summarizer", false },
         .{ "edge_types", "edge_types", true },
@@ -10337,16 +10912,16 @@ pub const IndexConfig = struct {
             try jw.objectField("sparse");
             try jw.write(value);
         }
+        if (self.lake_bulk_build) |value| {
+            try jw.objectField("lake_bulk_build");
+            try jw.write(value);
+        }
+        if (self.lake_bulk_build_max_input_bytes) |value| {
+            try jw.objectField("lake_bulk_build_max_input_bytes");
+            try jw.write(value);
+        }
         if (self.dimension) |value| {
             try jw.objectField("dimension");
-            try jw.write(value);
-        }
-        if (self.embedding_name) |value| {
-            try jw.objectField("embedding_name");
-            try jw.write(value);
-        }
-        if (self.source_artifact_name) |value| {
-            try jw.objectField("source_artifact_name");
             try jw.write(value);
         }
         if (self.template) |value| {
@@ -10399,10 +10974,6 @@ pub const IndexConfig = struct {
         }
         if (self.ttl) |value| {
             try jw.objectField("ttl");
-            try jw.write(value);
-        }
-        if (self.ttl_duration) |value| {
-            try jw.objectField("ttl_duration");
             try jw.write(value);
         }
         if (self.metrics) |value| {
@@ -10561,6 +11132,80 @@ pub const IndexMutationConflictError = struct {
     retryable: bool,
 };
 
+pub const IndexPublicationFailure = enum {
+    duplicate_key,
+    invalid_candidate,
+    requested,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .duplicate_key => "duplicate_key",
+            .invalid_candidate => "invalid_candidate",
+            .requested => "requested",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "duplicate_key", .duplicate_key },
+            .{ "invalid_candidate", .invalid_candidate },
+            .{ "requested", .requested },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const IndexPublicationPhase = enum {
+    fencing,
+    reserving,
+    building,
+    installing,
+    releasing,
+    published,
+    canceling,
+    cancel_releasing,
+    canceled,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .fencing => "fencing",
+            .reserving => "reserving",
+            .building => "building",
+            .installing => "installing",
+            .releasing => "releasing",
+            .published => "published",
+            .canceling => "canceling",
+            .cancel_releasing => "cancel_releasing",
+            .canceled => "canceled",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "fencing", .fencing },
+            .{ "reserving", .reserving },
+            .{ "building", .building },
+            .{ "installing", .installing },
+            .{ "releasing", .releasing },
+            .{ "published", .published },
+            .{ "canceling", .canceling },
+            .{ "cancel_releasing", .cancel_releasing },
+            .{ "canceled", .canceled },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
 /// Publication behavior for a managed embeddings index. `progressive` makes a safely checkpointed active generation queryable before initial source coverage is complete. `atomic` keeps a new generation unavailable until complete validation and activation.
 pub const IndexPublicationPolicy = enum {
     progressive,
@@ -10586,6 +11231,140 @@ pub const IndexPublicationPolicy = enum {
         return map.get(s) orelse error.UnexpectedToken;
     }
 };
+
+pub const IndexPublicationState = enum {
+    admission_unknown,
+    pending,
+    published,
+    failed,
+    canceled,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .admission_unknown => "admission_unknown",
+            .pending => "pending",
+            .published => "published",
+            .failed => "failed",
+            .canceled => "canceled",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "admission_unknown", .admission_unknown },
+            .{ "pending", .pending },
+            .{ "published", .published },
+            .{ "failed", .failed },
+            .{ "canceled", .canceled },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const IndexPublicationStatusIndexType = enum {
+    relational,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .relational => "relational",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "relational", .relational },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+/// Exact observation of an online relational-index publication job, not a query-readiness certificate. Published means this retained job completed; later schema/index changes may supersede its artifacts. An absent or unmirrored job is admission_unknown, never permission to replay DDL.
+pub const IndexPublicationStatus = struct {
+    index_type: IndexPublicationStatusIndexType,
+    index_name: []const u8,
+    publication_token: IndexPublicationToken,
+    table_id: []const u8,
+    publication_id: []const u8,
+    plan_digest: []const u8,
+    metadata_incarnation: []const u8,
+    state: IndexPublicationState,
+    phase: ?IndexPublicationPhase = null,
+    failure: ?IndexPublicationFailure = null,
+    replication_pending: bool,
+    owner_count: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "index_type", "index_type", false },
+        .{ "index_name", "index_name", false },
+        .{ "publication_token", "publication_token", false },
+        .{ "table_id", "table_id", false },
+        .{ "publication_id", "publication_id", false },
+        .{ "plan_digest", "plan_digest", false },
+        .{ "metadata_incarnation", "metadata_incarnation", false },
+        .{ "state", "state", false },
+        .{ "phase", "phase", true },
+        .{ "failure", "failure", true },
+        .{ "replication_pending", "replication_pending", false },
+        .{ "owner_count", "owner_count", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("index_type");
+        try jw.write(self.index_type);
+        try jw.objectField("index_name");
+        try jw.write(self.index_name);
+        try jw.objectField("publication_token");
+        try jw.write(self.publication_token);
+        try jw.objectField("table_id");
+        try jw.write(self.table_id);
+        try jw.objectField("publication_id");
+        try jw.write(self.publication_id);
+        try jw.objectField("plan_digest");
+        try jw.write(self.plan_digest);
+        try jw.objectField("metadata_incarnation");
+        try jw.write(self.metadata_incarnation);
+        try jw.objectField("state");
+        try jw.write(self.state);
+        if (self.phase) |value| {
+            try jw.objectField("phase");
+            try jw.write(value);
+        }
+        if (self.failure) |value| {
+            try jw.objectField("failure");
+            try jw.write(value);
+        }
+        try jw.objectField("replication_pending");
+        try jw.write(self.replication_pending);
+        if (self.owner_count) |value| {
+            try jw.objectField("owner_count");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Opaque versioned recovery handle binding a metadata incarnation, immutable table identity, publication ID and plan commitment. This is not authentication or permission to execute, cancel, adopt a root or replay DDL. Retain it before admission and use current table authorization when observing the publication.
+pub const IndexPublicationToken = []const u8;
 
 /// Stable machine-readable reason why an index is pending, partial, or failed.
 pub const IndexReadinessReason = enum {
@@ -10677,9 +11456,9 @@ pub const IndexReadinessState = enum {
 
 pub const IndexReadinessStatus = struct {
     state: IndexReadinessState,
-    /// Whether the published generation can safely answer queries.
+    /// Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does.
     queryable: bool,
-    /// Whether the desired incarnation has complete coverage and publication according to its configured policies.
+    /// Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot.
     complete: bool,
     /// Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
@@ -10963,20 +11742,50 @@ pub const IndexType = enum {
     }
 };
 
+/// Offline clustering algorithm for fresh native Parquet lake HBC indexes.
+pub const LakeBulkBuildAlgorithm = enum {
+    lloyd,
+    emeans,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .lloyd => "lloyd",
+            .emeans => "emeans",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "lloyd", .lloyd },
+            .{ "emeans", .emeans },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
 /// Tuning for algorithm=leann dense indexes. All fields are optional.
 pub const LeannIndexConfig = struct {
     /// Graph degree cap M. Most nodes keep M/5 neighbors after pruning; hubs keep up to M.
     max_degree: ?i64 = null,
     /// Compact code used to steer the graph walk. "rabitq" (default) carries error bounds, so only candidates that can still reach the top k are recomputed. "pq" follows the LEANN paper's fixed rerank ratio; prefer it only for very low dimensions (below about 64).
     quantizer: ?[]const u8 = null,
-    /// Whether document embeddings stay stored after the graph covers them. "transient" (the default when possible) keeps only a small stub per document and re-embeds a few candidates per query from the document's field or template through the index's embedder, so the index stores about 15% of the raw vectors' bytes. "persistent" keeps every embedding, and is the only choice for external vectors, chunked indexes, indexes fed by other enrichments, and the pq quantizer.
+    /// Whether document embeddings stay stored after the graph covers them. "auto" (the default when the index has its own embedder) keeps only a small stub for each embedding computed from text (a field, a text-only template, or a text chunk) and re-embeds a few such candidates per query, while embeddings computed from media (images, audio windows, model outputs) stay stored. "transient" stubs every covered embedding, so it requires inputs that re-embed from text: no media chunkers. "persistent" keeps every embedding, and is the only choice for external vectors, indexes fed by other enrichments, and the pq quantizer.
     vector_storage: ?[]const u8 = null,
     /// Beam width for searches. 0 picks the default for the quantizer (512 for rabitq, 64 for pq).
     search_ef: ?i64 = null,
     /// Multiplier on RaBitQ error bounds (rabitq only). Larger recomputes more candidates and loses fewer true neighbors.
     bound_scale: ?f32 = null,
-    /// Candidates recomputed per batch. 0 uses k.
+    /// Candidates recomputed per batch. 0 uses k for bounded search and 128 for full-effort search.
     batch_size: ?i64 = null,
+    /// Time a query may spend re-embedding candidates whose stored vectors were dropped. If the budget is spent before scoring finishes, the search returns an incomplete-coverage error; retry with a larger budget. 0 means no limit.
+    reembed_budget_ms: ?i64 = null,
+    /// How vectors that cannot be re-embedded from text (images, audio windows, model outputs) are kept once the graph covers them. "full" keeps the stored float32 vector. "int8" replaces it with a stub holding an int8 copy (about a quarter of the size), read back instead of re-embedding. Requires "auto" or "transient" storage.
+    media_vectors: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -10986,6 +11795,8 @@ pub const LeannIndexConfig = struct {
         .{ "search_ef", "search_ef", true },
         .{ "bound_scale", "bound_scale", true },
         .{ "batch_size", "batch_size", true },
+        .{ "reembed_budget_ms", "reembed_budget_ms", true },
+        .{ "media_vectors", "media_vectors", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -11022,336 +11833,12 @@ pub const LeannIndexConfig = struct {
             try jw.objectField("batch_size");
             try jw.write(value);
         }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated free-form graph filter accepted by the v0.2 compatibility contract.
-pub const LegacyGraphDocumentQuery = std.json.ArrayHashMap(std.json.Value);
-
-/// Deprecated v0.2 graph selector. Unqualified target keys match any reachable table.
-pub const LegacyGraphNodeSelector = struct {
-    /// Legacy list of node keys. Target keys match any reachable table.
-    keys: ?[]const []const u8 = null,
-    /// Exact node identities. Omitted table means the query table.
-    identities: ?[]const GraphPathEndpoint = null,
-    /// Reference to search results to use as nodes: - "$full_text_results" - use full-text search results - "$embeddings_results" - use merged vector search results - "$fused_results" - use fused retrieval results - "$graph_results.<query-name>" - use a prior graph query result
-    result_ref: ?[]const u8 = null,
-    /// Maximum number of nodes to select from result_ref; invalid with keys or identities.
-    limit: ?i64 = null,
-    /// Filter which nodes to use as start/target
-    node_filter: ?NodeFilter = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "keys", "keys", true },
-        .{ "identities", "identities", true },
-        .{ "result_ref", "result_ref", true },
-        .{ "limit", "limit", true },
-        .{ "node_filter", "node_filter", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.keys) |value| {
-            try jw.objectField("keys");
+        if (self.reembed_budget_ms) |value| {
+            try jw.objectField("reembed_budget_ms");
             try jw.write(value);
         }
-        if (self.identities) |value| {
-            try jw.objectField("identities");
-            try jw.write(value);
-        }
-        if (self.result_ref) |value| {
-            try jw.objectField("result_ref");
-            try jw.write(value);
-        }
-        if (self.limit) |value| {
-            try jw.objectField("limit");
-            try jw.write(value);
-        }
-        if (self.node_filter) |value| {
-            try jw.objectField("node_filter");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated graph_searches request. Use the operation-keyed GraphQuery DSL.
-pub const LegacyGraphQuery = struct {
-    type: GraphQueryType,
-    index_name: []const u8,
-    start_nodes: ?LegacyGraphNodeSelector = null,
-    target_nodes: ?LegacyGraphNodeSelector = null,
-    params: ?GraphQueryParams = null,
-    pattern: ?[]const PatternStep = null,
-    return_aliases: ?[]const []const u8 = null,
-    include_documents: ?bool = null,
-    include_edges: ?bool = null,
-    fields: ?[]const []const u8 = null,
-    /// Graph metric names to project onto legacy graph_searches result nodes.
-    metrics: ?[]const []const u8 = null,
-    /// Sort legacy graph_searches result nodes by graph metric score.
-    order_by: ?[]const GraphMetricOrder = null,
-    /// Filter legacy graph_searches result nodes by graph metric score.
-    where_metric: ?[]const GraphMetricFilter = null,
-    /// Freshness required for projected, ordered, and filtered graph metrics.
-    metric_freshness: ?[]const u8 = null,
-    /// Include graph metric status metadata in the legacy graph_searches result.
-    include_metric_status: ?bool = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "type", "type", false },
-        .{ "index_name", "index_name", false },
-        .{ "start_nodes", "start_nodes", true },
-        .{ "target_nodes", "target_nodes", true },
-        .{ "params", "params", true },
-        .{ "pattern", "pattern", true },
-        .{ "return_aliases", "return_aliases", true },
-        .{ "include_documents", "include_documents", true },
-        .{ "include_edges", "include_edges", true },
-        .{ "fields", "fields", true },
-        .{ "metrics", "metrics", true },
-        .{ "order_by", "order_by", true },
-        .{ "where_metric", "where_metric", true },
-        .{ "metric_freshness", "metric_freshness", true },
-        .{ "include_metric_status", "include_metric_status", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("type");
-        try jw.write(self.type);
-        try jw.objectField("index_name");
-        try jw.write(self.index_name);
-        if (self.start_nodes) |value| {
-            try jw.objectField("start_nodes");
-            try jw.write(value);
-        }
-        if (self.target_nodes) |value| {
-            try jw.objectField("target_nodes");
-            try jw.write(value);
-        }
-        if (self.params) |value| {
-            try jw.objectField("params");
-            try jw.write(value);
-        }
-        if (self.pattern) |value| {
-            try jw.objectField("pattern");
-            try jw.write(value);
-        }
-        if (self.return_aliases) |value| {
-            try jw.objectField("return_aliases");
-            try jw.write(value);
-        }
-        if (self.include_documents) |value| {
-            try jw.objectField("include_documents");
-            try jw.write(value);
-        }
-        if (self.include_edges) |value| {
-            try jw.objectField("include_edges");
-            try jw.write(value);
-        }
-        if (self.fields) |value| {
-            try jw.objectField("fields");
-            try jw.write(value);
-        }
-        if (self.metrics) |value| {
-            try jw.objectField("metrics");
-            try jw.write(value);
-        }
-        if (self.order_by) |value| {
-            try jw.objectField("order_by");
-            try jw.write(value);
-        }
-        if (self.where_metric) |value| {
-            try jw.objectField("where_metric");
-            try jw.write(value);
-        }
-        if (self.metric_freshness) |value| {
-            try jw.objectField("metric_freshness");
-            try jw.write(value);
-        }
-        if (self.include_metric_status) |value| {
-            try jw.objectField("include_metric_status");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated graph_searches node response with an unqualified string path.
-pub const LegacyGraphResultNode = struct {
-    /// Document key
-    key: []const u8,
-    /// Owning table for a cross-table node; omitted for nodes in the queried table
-    table: ?[]const u8 = null,
-    /// Distance from start node
-    depth: ?i64 = null,
-    /// Weighted distance
-    distance: ?f64 = null,
-    /// Full document (if include_documents=true)
-    document: ?std.json.ArrayHashMap(std.json.Value) = null,
-    /// Deprecated unqualified keys in the path from the start node to this node
-    path: ?[]const []const u8 = null,
-    /// Edges in path from start to this node
-    path_edges: ?[]const PathEdge = null,
-    /// Algebraic provenance labels folded into this result, when requested by an algebraic graph executor
-    provenance: ?[]const []const u8 = null,
-    /// Parsed evidence envelope for provenance labels and edge metadata
-    evidence: ?std.json.ArrayHashMap(std.json.Value) = null,
-    /// Connected edges when supplied by the graph executor.
-    edges: ?[]const Edge = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "key", "key", false },
-        .{ "table", "table", true },
-        .{ "depth", "depth", true },
-        .{ "distance", "distance", true },
-        .{ "document", "document", true },
-        .{ "path", "path", true },
-        .{ "path_edges", "path_edges", true },
-        .{ "provenance", "provenance", true },
-        .{ "evidence", "evidence", true },
-        .{ "edges", "edges", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("key");
-        try jw.write(self.key);
-        if (self.table) |value| {
-            try jw.objectField("table");
-            try jw.write(value);
-        }
-        if (self.depth) |value| {
-            try jw.objectField("depth");
-            try jw.write(value);
-        }
-        if (self.distance) |value| {
-            try jw.objectField("distance");
-            try jw.write(value);
-        }
-        if (self.document) |value| {
-            try jw.objectField("document");
-            try jw.write(value);
-        }
-        if (self.path) |value| {
-            try jw.objectField("path");
-            try jw.write(value);
-        }
-        if (self.path_edges) |value| {
-            try jw.objectField("path_edges");
-            try jw.write(value);
-        }
-        if (self.provenance) |value| {
-            try jw.objectField("provenance");
-            try jw.write(value);
-        }
-        if (self.evidence) |value| {
-            try jw.objectField("evidence");
-            try jw.write(value);
-        }
-        if (self.edges) |value| {
-            try jw.objectField("edges");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated graph_searches response envelope.
-pub const LegacyGraphSearchResult = struct {
-    /// Optional transition discriminator accepted by current SDKs. Servers omit it for graph_searches during the v0.2 compatibility release so strict previously generated clients continue to decode the original response shape.
-    kind: ?[]const u8 = null,
-    type: GraphQueryType,
-    /// Result nodes. Optional for compatibility with v0.2 responses.
-    nodes: ?[]const LegacyGraphResultNode = null,
-    /// Result paths. Optional for compatibility with v0.2 responses.
-    paths: ?[]const Path = null,
-    /// Deprecated graph_searches pattern results; use rows for graph_queries.
-    matches: ?[]const PatternMatch = null,
-    /// Deprecated graph_searches result count; use stats or a named count aggregate.
-    total: i64,
-    /// Whole-query execution time in milliseconds; optional for compatibility with v0.2 responses. Use the parent query result's took field.
-    took: ?i64 = null,
-    /// Graph metric status metadata keyed by metric name.
-    metric_status: ?std.json.ArrayHashMap(GraphMetricStatus) = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "kind", "kind", true },
-        .{ "type", "type", false },
-        .{ "nodes", "nodes", true },
-        .{ "paths", "paths", true },
-        .{ "matches", "matches", true },
-        .{ "total", "total", false },
-        .{ "took", "took", true },
-        .{ "metric_status", "metric_status", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.kind) |value| {
-            try jw.objectField("kind");
-            try jw.write(value);
-        }
-        try jw.objectField("type");
-        try jw.write(self.type);
-        if (self.nodes) |value| {
-            try jw.objectField("nodes");
-            try jw.write(value);
-        }
-        if (self.paths) |value| {
-            try jw.objectField("paths");
-            try jw.write(value);
-        }
-        if (self.matches) |value| {
-            try jw.objectField("matches");
-            try jw.write(value);
-        }
-        try jw.objectField("total");
-        try jw.write(self.total);
-        if (self.took) |value| {
-            try jw.objectField("took");
-            try jw.write(value);
-        }
-        if (self.metric_status) |value| {
-            try jw.objectField("metric_status");
+        if (self.media_vectors) |value| {
+            try jw.objectField("media_vectors");
             try jw.write(value);
         }
         try jw.endObject();
@@ -11500,7 +11987,7 @@ pub const MergeConfig = struct {
     }
 };
 
-/// Merge strategy for combining results from the semantic_search and full_text_search. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
+/// Strategy for fusing the ranked lists of a query: the full-text list and one list per selected embedding index. rrf: Reciprocal Rank Fusion - combines scores using reciprocal rank formula rsf: Relative Score Fusion - normalizes scores by min/max within a window and combines weighted scores
 pub const MergeStrategy = enum {
     rrf,
     rsf,
@@ -11523,480 +12010,6 @@ pub const MergeStrategy = enum {
             .{ "rsf", .rsf },
         });
         return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
-/// Admission predicate applied to every start, target and intermediate node before returning or expanding it, for all graph operations. Denied nodes cannot occur in result paths or expose descendants through traversal.
-pub const NodeFilter = struct {
-    /// Antfly query to filter nodes (same syntax as search filter_query)
-    filter_query: ?LegacyGraphDocumentQuery = null,
-    /// Filter by key prefix
-    filter_prefix: ?[]const u8 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "filter_query", "filter_query", true },
-        .{ "filter_prefix", "filter_prefix", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.filter_query) |value| {
-            try jw.objectField("filter_query");
-            try jw.write(value);
-        }
-        if (self.filter_prefix) |value| {
-            try jw.objectField("filter_prefix");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-pub const Path = struct {
-    /// Ordered list of node keys (base64-encoded)
-    nodes: ?[]const []const u8 = null,
-    edges: ?[]const PathEdge = null,
-    /// Sum of raw edge weights along the path. Path ordering still follows the selected weight mode.
-    total_weight: ?f64 = null,
-    length: ?i64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "nodes", "nodes", true },
-        .{ "edges", "edges", true },
-        .{ "total_weight", "total_weight", true },
-        .{ "length", "length", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.nodes) |value| {
-            try jw.objectField("nodes");
-            try jw.write(value);
-        }
-        if (self.edges) |value| {
-            try jw.objectField("edges");
-            try jw.write(value);
-        }
-        if (self.total_weight) |value| {
-            try jw.objectField("total_weight");
-            try jw.write(value);
-        }
-        if (self.length) |value| {
-            try jw.objectField("length");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-pub const PathEdge = struct {
-    /// Application relationship ID. Absent on legacy tuple relationships. IDs are scoped to this graph index, owning document, and endpoint/type tuple.
-    edge_id: ?[]const u8 = null,
-    /// Owning fact document key in the graph index table when it differs from the logical source. The document is the authority for replay and deletion.
-    owner_document: ?[]const u8 = null,
-    source: ?[]const u8 = null,
-    target: ?[]const u8 = null,
-    type: ?[]const u8 = null,
-    weight: ?f64 = null,
-    metadata: ?std.json.ArrayHashMap(std.json.Value) = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "edge_id", "edge_id", true },
-        .{ "owner_document", "owner_document", true },
-        .{ "source", "source", true },
-        .{ "target", "target", true },
-        .{ "type", "type", true },
-        .{ "weight", "weight", true },
-        .{ "metadata", "metadata", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.edge_id) |value| {
-            try jw.objectField("edge_id");
-            try jw.write(value);
-        }
-        if (self.owner_document) |value| {
-            try jw.objectField("owner_document");
-            try jw.write(value);
-        }
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        if (self.target) |value| {
-            try jw.objectField("target");
-            try jw.write(value);
-        }
-        if (self.type) |value| {
-            try jw.objectField("type");
-            try jw.write(value);
-        }
-        if (self.weight) |value| {
-            try jw.objectField("weight");
-            try jw.write(value);
-        }
-        if (self.metadata) |value| {
-            try jw.objectField("metadata");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-pub const PathFindRequest = struct {
-    /// Source node key (base64-encoded)
-    source: []const u8,
-    /// Target node key (base64-encoded)
-    target: []const u8,
-    /// Filter by specific edge types
-    edge_types: ?[]const []const u8 = null,
-    max_depth: ?i64 = null,
-    weight_mode: ?PathFindWeightMode = null,
-    k: ?i64 = null,
-    min_weight: ?f64 = null,
-    max_weight: ?f64 = null,
-    direction: ?EdgeDirection = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "source", "source", false },
-        .{ "target", "target", false },
-        .{ "edge_types", "edge_types", true },
-        .{ "max_depth", "max_depth", true },
-        .{ "weight_mode", "weight_mode", true },
-        .{ "k", "k", true },
-        .{ "min_weight", "min_weight", true },
-        .{ "max_weight", "max_weight", true },
-        .{ "direction", "direction", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        try jw.objectField("source");
-        try jw.write(self.source);
-        try jw.objectField("target");
-        try jw.write(self.target);
-        if (self.edge_types) |value| {
-            try jw.objectField("edge_types");
-            try jw.write(value);
-        }
-        if (self.max_depth) |value| {
-            try jw.objectField("max_depth");
-            try jw.write(value);
-        }
-        if (self.weight_mode) |value| {
-            try jw.objectField("weight_mode");
-            try jw.write(value);
-        }
-        if (self.k) |value| {
-            try jw.objectField("k");
-            try jw.write(value);
-        }
-        if (self.min_weight) |value| {
-            try jw.objectField("min_weight");
-            try jw.write(value);
-        }
-        if (self.max_weight) |value| {
-            try jw.objectField("max_weight");
-            try jw.write(value);
-        }
-        if (self.direction) |value| {
-            try jw.objectField("direction");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-pub const PathFindResult = struct {
-    paths: ?[]const Path = null,
-    source: ?[]const u8 = null,
-    target: ?[]const u8 = null,
-    weight_mode: ?PathFindWeightMode = null,
-    paths_found: ?i64 = null,
-    search_time_ms: ?f64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "paths", "paths", true },
-        .{ "source", "source", true },
-        .{ "target", "target", true },
-        .{ "weight_mode", "weight_mode", true },
-        .{ "paths_found", "paths_found", true },
-        .{ "search_time_ms", "search_time_ms", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.paths) |value| {
-            try jw.objectField("paths");
-            try jw.write(value);
-        }
-        if (self.source) |value| {
-            try jw.objectField("source");
-            try jw.write(value);
-        }
-        if (self.target) |value| {
-            try jw.objectField("target");
-            try jw.write(value);
-        }
-        if (self.weight_mode) |value| {
-            try jw.objectField("weight_mode");
-            try jw.write(value);
-        }
-        if (self.paths_found) |value| {
-            try jw.objectField("paths_found");
-            try jw.write(value);
-        }
-        if (self.search_time_ms) |value| {
-            try jw.objectField("search_time_ms");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Algorithm for path finding: - min_hops: Shortest path by hop count (breadth-first search, ignores weights) - max_weight: Path with maximum product of edge weights (strongest connection chain) - min_weight: Path with minimum sum of edge weights (lowest cost route)
-pub const PathFindWeightMode = enum {
-    min_hops,
-    max_weight,
-    min_weight,
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .min_hops => "min_hops",
-            .max_weight => "max_weight",
-            .min_weight => "min_weight",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "min_hops", .min_hops },
-            .{ "max_weight", .max_weight },
-            .{ "min_weight", .min_weight },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
-/// Path weighting algorithm for pathfinding: - min_hops: Minimize number of edges - min_weight: Minimize sum of finite non-negative edge weights - max_weight: Maximize product of finite edge weights in [0,1]
-pub const PathWeightMode = enum {
-    min_hops,
-    min_weight,
-    max_weight,
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        const s = switch (self) {
-            .min_hops => "min_hops",
-            .min_weight => "min_weight",
-            .max_weight => "max_weight",
-        };
-        try jw.write(s);
-    }
-
-    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
-        const s = switch (try source.next()) {
-            .string => |v| v,
-            else => return error.UnexpectedToken,
-        };
-        const map = std.StaticStringMap(@This()).initComptime(.{
-            .{ "min_hops", .min_hops },
-            .{ "min_weight", .min_weight },
-            .{ "max_weight", .max_weight },
-        });
-        return map.get(s) orelse error.UnexpectedToken;
-    }
-};
-
-/// Deprecated linear graph_searches pattern edge.
-pub const PatternEdgeStep = struct {
-    edge_filter: ?GraphRelationshipFilter = null,
-    /// Empty or omitted matches every edge type; otherwise at most 64 unique types totaling at most 64 KiB.
-    types: ?[]const GraphEdgeType = null,
-    direction: ?EdgeDirection = null,
-    min_hops: ?i64 = null,
-    max_hops: ?i64 = null,
-    min_weight: ?f64 = null,
-    max_weight: ?f64 = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "edge_filter", "edge_filter", true },
-        .{ "types", "types", true },
-        .{ "direction", "direction", true },
-        .{ "min_hops", "min_hops", true },
-        .{ "max_hops", "max_hops", true },
-        .{ "min_weight", "min_weight", true },
-        .{ "max_weight", "max_weight", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.edge_filter) |value| {
-            try jw.objectField("edge_filter");
-            try jw.write(value);
-        }
-        if (self.types) |value| {
-            try jw.objectField("types");
-            try jw.write(value);
-        }
-        if (self.direction) |value| {
-            try jw.objectField("direction");
-            try jw.write(value);
-        }
-        if (self.min_hops) |value| {
-            try jw.objectField("min_hops");
-            try jw.write(value);
-        }
-        if (self.max_hops) |value| {
-            try jw.objectField("max_hops");
-            try jw.write(value);
-        }
-        if (self.min_weight) |value| {
-            try jw.objectField("min_weight");
-            try jw.write(value);
-        }
-        if (self.max_weight) |value| {
-            try jw.objectField("max_weight");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated graph_searches pattern response row.
-pub const PatternMatch = struct {
-    _computed: ?std.json.ArrayHashMap(std.json.Value) = null,
-    bindings: ?std.json.ArrayHashMap(LegacyGraphResultNode) = null,
-    path: ?[]const PathEdge = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "_computed", "_computed", true },
-        .{ "bindings", "bindings", true },
-        .{ "path", "path", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self._computed) |value| {
-            try jw.objectField("_computed");
-            try jw.write(value);
-        }
-        if (self.bindings) |value| {
-            try jw.objectField("bindings");
-            try jw.write(value);
-        }
-        if (self.path) |value| {
-            try jw.objectField("path");
-            try jw.write(value);
-        }
-        try jw.endObject();
-    }
-};
-
-/// Deprecated linear graph_searches pattern step.
-pub const PatternStep = struct {
-    alias: ?[]const u8 = null,
-    node_filter: ?NodeFilter = null,
-    edge: ?PatternEdgeStep = null,
-
-    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
-    pub const openApiFieldMetadata = .{
-        .{ "alias", "alias", true },
-        .{ "node_filter", "node_filter", true },
-        .{ "edge", "edge", true },
-    };
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        try jw.beginObject();
-        if (self.alias) |value| {
-            try jw.objectField("alias");
-            try jw.write(value);
-        }
-        if (self.node_filter) |value| {
-            try jw.objectField("node_filter");
-            try jw.write(value);
-        }
-        if (self.edge) |value| {
-            try jw.objectField("edge");
-            try jw.write(value);
-        }
-        try jw.endObject();
     }
 };
 
@@ -12340,117 +12353,6 @@ pub const SortDirection = antfly_sort_openapi.SortDirection;
 
 pub const SortField = antfly_sort_openapi.SortField;
 
-/// Stateful graph results keyed by operation name. Legacy values are possible only when the corresponding request used graph_searches.
-pub const StatefulGraphQueryResults = std.json.ArrayHashMap(StatefulGraphResult);
-
-/// Graph result emitted by the stateful compatibility transport. Canonical graph_queries produce GraphResult; deprecated graph_searches may produce LegacyGraphSearchResult during the compatibility window.
-pub const StatefulGraphResult = union(enum) {
-    graph_bindings_result: *GraphBindingsResult,
-    graph_nodes_result: *GraphNodesResult,
-    graph_aggregates_result: *GraphAggregatesResult,
-    graph_paths_result: *GraphPathsResult,
-    legacy_graph_search_result: *LegacyGraphSearchResult,
-
-    fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return null,
-        };
-        const value = try allocator.create(T);
-        value.* = parsed;
-        return value;
-    }
-
-    fn objectHasAnyKey(object: std.json.ObjectMap, comptime keys: []const []const u8) bool {
-        inline for (keys) |key| {
-            if (object.contains(key)) return true;
-        }
-        return false;
-    }
-
-    fn parseStructuralVariantFromSlice(comptime T: type, allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !*T {
-        const parsed = try std.json.parseFromSliceLeaky(T, allocator, input, options);
-        const value = try allocator.create(T);
-        value.* = parsed;
-        return value;
-    }
-
-    pub fn jsonParseFromSliceLeaky(allocator: std.mem.Allocator, input: []const u8, options: std.json.ParseOptions) !@This() {
-        const DiscriminatorProbe = union(enum) {
-            missing,
-            value: []const u8,
-            pub fn jsonParse(probe_allocator: std.mem.Allocator, probe_source: anytype, probe_options: std.json.ParseOptions) !@This() {
-                return .{ .value = try std.json.innerParse([]const u8, probe_allocator, probe_source, probe_options) };
-            }
-        };
-        const Probe = struct { kind: DiscriminatorProbe = .missing };
-        var probe_options = options;
-        probe_options.ignore_unknown_fields = true;
-        const probe = try std.json.parseFromSliceLeaky(Probe, allocator, input, probe_options);
-        switch (probe.kind) {
-            .value => |disc_str| {
-                if (std.mem.eql(u8, disc_str, "bindings")) return .{ .graph_bindings_result = try parseStructuralVariantFromSlice(GraphBindingsResult, allocator, input, options) };
-                if (std.mem.eql(u8, disc_str, "nodes")) return .{ .graph_nodes_result = try parseStructuralVariantFromSlice(GraphNodesResult, allocator, input, options) };
-                if (std.mem.eql(u8, disc_str, "aggregates")) return .{ .graph_aggregates_result = try parseStructuralVariantFromSlice(GraphAggregatesResult, allocator, input, options) };
-                if (std.mem.eql(u8, disc_str, "paths")) return .{ .graph_paths_result = try parseStructuralVariantFromSlice(GraphPathsResult, allocator, input, options) };
-                if (std.mem.eql(u8, disc_str, "legacy")) return .{ .legacy_graph_search_result = try parseStructuralVariantFromSlice(LegacyGraphSearchResult, allocator, input, options) };
-                return error.UnexpectedToken;
-            },
-            .missing => {
-                return .{ .legacy_graph_search_result = try parseStructuralVariantFromSlice(LegacyGraphSearchResult, allocator, input, options) };
-            },
-        }
-    }
-
-    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-        const value = try std.json.innerParse(std.json.Value, allocator, source, options);
-        return try jsonParseFromValue(allocator, value, options);
-    }
-
-    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        if (source != .object) return error.UnexpectedToken;
-        const disc_val = source.object.get("kind") orelse {
-            const parsed = try parseStructuralVariant(LegacyGraphSearchResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .legacy_graph_search_result = parsed };
-        };
-        const disc_str = switch (disc_val) {
-            .string => |value| value,
-            else => return error.UnexpectedToken,
-        };
-        if (std.mem.eql(u8, disc_str, "bindings")) {
-            const parsed = try parseStructuralVariant(GraphBindingsResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .graph_bindings_result = parsed };
-        }
-        if (std.mem.eql(u8, disc_str, "nodes")) {
-            const parsed = try parseStructuralVariant(GraphNodesResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .graph_nodes_result = parsed };
-        }
-        if (std.mem.eql(u8, disc_str, "aggregates")) {
-            const parsed = try parseStructuralVariant(GraphAggregatesResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .graph_aggregates_result = parsed };
-        }
-        if (std.mem.eql(u8, disc_str, "paths")) {
-            const parsed = try parseStructuralVariant(GraphPathsResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .graph_paths_result = parsed };
-        }
-        if (std.mem.eql(u8, disc_str, "legacy")) {
-            const parsed = try parseStructuralVariant(LegacyGraphSearchResult, allocator, source, options) orelse return error.UnexpectedToken;
-            return .{ .legacy_graph_search_result = parsed };
-        }
-        return error.UnexpectedToken;
-    }
-
-    pub fn jsonStringify(self: @This(), jw: anytype) !void {
-        switch (self) {
-            .graph_bindings_result => |v| try jw.write(v.*),
-            .graph_nodes_result => |v| try jw.write(v.*),
-            .graph_aggregates_result => |v| try jw.write(v.*),
-            .graph_paths_result => |v| try jw.write(v.*),
-            .legacy_graph_search_result => |v| try jw.write(v.*),
-        }
-    }
-};
-
 /// One named analysis component: its type and type-specific configuration.
 pub const TextAnalysisComponent = struct {
     type: []const u8,
@@ -12559,6 +12461,48 @@ pub const TextAnalysisConfig = struct {
     }
 };
 
+/// Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it.
+pub const TranscriberDiarizationConfig = struct {
+    /// Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization.
+    model: ?[]const u8 = null,
+    /// Optional SHA-256 pin of the diarization model revision.
+    model_identity: ?[]const u8 = null,
+    /// Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled.
+    max_speakers: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "model", "model", true },
+        .{ "model_identity", "model_identity", true },
+        .{ "max_speakers", "max_speakers", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.model) |value| {
+            try jw.objectField("model");
+            try jw.write(value);
+        }
+        if (self.model_identity) |value| {
+            try jw.objectField("model_identity");
+            try jw.write(value);
+        }
+        if (self.max_speakers) |value| {
+            try jw.objectField("max_speakers");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Speech-to-text provider for the `transcriber` enrichment shorthand. Carries the provider's STT configuration (`provider`, `model`, `api_url`, `api_key`, ...) plus the transcription options below. The fields are declared inline rather than composed from `STTConfig` so that a generated client can leave an option out: a composed schema makes a typed client serialize every field, and a `max_download_bytes` of zero would reject every recording. **Example:** ```yaml name: call_transcripts kind: asset field: recording_url transcriber: provider: antfly model: openai/whisper-base language_code: en timestamps: true ```
 pub const TranscriberEnrichmentConfig = struct {
     provider: antfly_audio_openapi.STTProvider,
@@ -12580,8 +12524,8 @@ pub const TranscriberEnrichmentConfig = struct {
     language_code: ?[]const u8 = null,
     /// Request timestamped transcript segments so chunks carry recording offsets. Providers without segment timing return plain text.
     timestamps: ?bool = null,
-    /// Request speaker labels on transcript segments where the provider supports them.
-    diarization: ?bool = null,
+    /// Label transcript phrases with their speakers. Present (even empty) enables diarization: locally with the Antfly diarizer whatever the recognizer, or by the provider where it supports speakers. Chunks then carry _speaker when one person spoke and _speakers listing everyone who did.
+    diarization: ?TranscriberDiarizationConfig = null,
     /// Largest recording fetched from a URL, in bytes. Defaults to 128 MiB, which covers a one hour voice memo or podcast.
     max_download_bytes: ?i64 = null,
     /// For Apple transcription, explicitly permit preparing and installing the selected on-device Speech assets.

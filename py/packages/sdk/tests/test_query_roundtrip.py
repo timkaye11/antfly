@@ -128,3 +128,26 @@ def test_decision_message_roundtrip_with_table_image_inside_content_array():
     }
     parsed = DecisionEvidenceMessage.from_dict(body)
     assert parsed.to_dict() == body
+
+
+def test_member_traversal_preserves_positional_artifact():
+    from antfly.client_generated.models.hierarchy_child_parent import HierarchyChildParent
+    from antfly.client_generated.models.hierarchy_children import HierarchyChildren
+    from antfly.client_generated.models.hierarchy_children_level import HierarchyChildrenLevel
+
+    parent = {"id": "doc", "level": "source"}
+    children = HierarchyChildren(HierarchyChildParent.from_dict(parent), HierarchyChildrenLevel.MEMBER, "pages")
+    assert children.to_dict() == {"parent": parent, "level": "member", "artifact": "pages"}
+    hinted = {**children.to_dict(), "literal_hint": {"index": "pages_text", "field": "text", "contains": "word"}}
+    assert HierarchyChildren.from_dict(hinted).to_dict() == hinted
+
+
+def test_named_relation_aggregation_preserves_positional_field():
+    from antfly.client_generated.models.aggregation_request import AggregationRequest
+    from antfly.client_generated.models.aggregation_type import AggregationType
+
+    aggregation = AggregationRequest(AggregationType.TERMS, "tag", from_="$hits")
+
+    assert aggregation.field == "tag"
+    assert aggregation.to_dict()["from"] == "$hits"
+    assert AggregationRequest.from_dict(aggregation.to_dict()) == aggregation

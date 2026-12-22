@@ -20,49 +20,153 @@ const std = @import("std");
 pub const Coverage = struct {
     failed: bool = false,
     retryable: bool = false,
+    retry_error: anyerror = error.ReadTransientFailure,
 };
 
-pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, manifest, .{});
+/// Unit warnings may include remediation after the error code. Never use
+/// diagnostic prose as the identity stored in a retry ticket or repair issue.
+pub fn unitFailureCode(message: []const u8) []const u8 {
+    const delimiter = " failed: ";
+    const name = if (std.mem.indexOf(u8, message, delimiter)) |at| message[at + delimiter.len ..] else message;
+    return name[0 .. std.mem.indexOfScalar(u8, name, ';') orelse name.len];
+}
+
+pub fn isUnitFailureCode(name: []const u8) bool {
+    if (name.len == 0 or name.len > 96 or !std.ascii.isAlphabetic(name[0])) return false;
+    for (name[1..]) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+    return true;
+}
+
+// Only reproduce known request-owned retry errors from durable input.
+// Unknown codes retain the ordinary bounded request retry policy.
+pub fn retryErrorForName(name: []const u8) anyerror {
+    inline for (.{ error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.PdfRenderTimeout, error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilitySelectorAbsent, error.InferenceTransportUnavailable, error.InferenceUpstreamRateLimited, error.ReadTransientFailure }) |err|
+        if (std.mem.eql(u8, name, @errorName(err))) return err;
+    return error.ReadTransientFailure;
+}
+
+// Decode only the completion header. Unknown child ranges, merge operations
+// and retained unit bodies are skipped by the typed streaming JSON parser.
+const ManifestHeader = struct {
+    const Merge = struct { status: ?[]const u8 = null };
+    reprocess_sequence: u64 = 0,
+    generation: u64 = 0,
+    route_type: ?[]const u8 = null,
+    merge_plan: ?Merge = null,
+    merge: ?Merge = null,
+    merge_status: ?[]const u8 = null,
+    last_error: ?std.json.Value = null,
+    unsupported_reason: ?[]const u8 = null,
+    incomplete_unit_count: u64 = 0,
+    retryable_incomplete_unit_count: u64 = 0,
+    ocr_failed_count: u64 = 0,
+    ocr_retryable_failed_count: u64 = 0,
+    retryable_unit_error: ?[]const u8 = null,
+    ocr_failed_page_numbers: []const u64 = &.{},
+    ocr_failure_details: []const struct { retryable: bool = false, error_code: ?[]const u8 = null, error_message: ?[]const u8 = null } = &.{},
+
+    fn coverage(self: @This()) Coverage {
+        var value: Coverage = .{
+            .failed = (if (self.unsupported_reason) |reason| reason.len != 0 else false) or
+                self.incomplete_unit_count != 0 or self.retryable_incomplete_unit_count != 0 or
+                self.ocr_failed_count != 0 or self.ocr_retryable_failed_count != 0 or
+                self.ocr_failed_page_numbers.len != 0 or self.ocr_failure_details.len != 0,
+            .retryable = self.retryable_incomplete_unit_count != 0 or self.ocr_retryable_failed_count != 0,
+        };
+        for (self.ocr_failure_details) |detail| {
+            if (!detail.retryable) continue;
+            value.retryable = true;
+            value.retry_error = retryErrorForName(detail.error_code orelse unitFailureCode(detail.error_message orelse ""));
+            break;
+        }
+        if (self.retryable_unit_error) |name| value.retry_error = retryErrorForName(name);
+        return value;
+    }
+
+    fn state(self: @This()) PublicationState {
+        const route = self.route_type orelse return .pending;
+        if (route.len == 0) return .pending;
+        if (std.mem.eql(u8, route, "error") or self.last_error != null) return .failed;
+        var published = false;
+        if (self.merge_plan orelse self.merge) |merge| {
+            const status = merge.status orelse return .pending;
+            if (std.mem.eql(u8, status, "failed")) return .failed;
+            if (!std.mem.eql(u8, status, "converged")) return .pending;
+            published = true;
+        }
+        if (self.merge_status) |status| {
+            if (std.mem.eql(u8, status, "failed")) return .failed;
+            if (!std.mem.eql(u8, status, "converged")) return .pending;
+            published = true;
+        }
+        if (!published) return .pending;
+        return if (self.coverage().failed) .failed else .complete;
+    }
+};
+
+fn parseHeader(alloc: std.mem.Allocator, manifest: []const u8) !std.json.Parsed(ManifestHeader) {
+    return std.json.parseFromSlice(ManifestHeader, alloc, manifest, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentExtractionManifest,
+    };
+}
+
+/// An unchanged source may reuse a fully published diagnostic. Keep this
+/// separate from completion: the caller must still publish terminal coverage.
+pub fn reusableForUnchangedSource(alloc: std.mem.Allocator, manifest: []const u8, fingerprint: []const u8, terminal_execution: ?[]const u8) !bool {
+    var parsed = try parseHeader(alloc, manifest);
     defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDocumentExtractionManifest;
-    var coverage: Coverage = .{};
-    if (parsed.value.object.get("unsupported_reason")) |reason| {
-        if (reason != .string and reason != .null) return error.InvalidDocumentExtractionManifest;
-        coverage.failed = reason == .string and reason.string.len > 0;
+    const h = parsed.value;
+    const coverage = h.coverage();
+    if (!coverage.failed) return h.state() != .failed;
+    if (terminal_execution == null or coverage.retryable or h.last_error != null or h.unsupported_reason != null or
+        !std.mem.eql(u8, h.route_type orelse "", "pdf") or h.generation == 0 or
+        h.incomplete_unit_count == 0 or h.ocr_failed_count != h.incomplete_unit_count or
+        h.ocr_failure_details.len != h.ocr_failed_count) return false;
+    // A bounded diagnostic sample alone cannot prove that every failure is terminal.
+    for (h.ocr_failure_details) |detail| {
+        if (!std.mem.eql(u8, detail.error_code orelse "", "ReadOutputTruncated")) return false;
     }
-    for ([_][]const u8{ "incomplete_unit_count", "retryable_incomplete_unit_count" }) |field| {
-        if (parsed.value.object.get(field)) |count| {
-            if (count != .integer or count.integer < 0) return error.InvalidDocumentExtractionManifest;
-            coverage.failed = coverage.failed or count.integer > 0;
-            if (std.mem.eql(u8, field, "retryable_incomplete_unit_count")) coverage.retryable = coverage.retryable or count.integer > 0;
-        }
+    const merge = h.merge_plan orelse h.merge;
+    if (merge) |m| if (!std.mem.eql(u8, m.status orelse "", "converged")) return false;
+    if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return false;
+    if (merge == null and h.merge_status == null) return false;
+    // Source and execution evidence are only needed on this uncommon path.
+    const Binding = struct { source_fingerprint: []const u8 = "", execution: ?std.json.Value = null };
+    var binding = try std.json.parseFromSlice(Binding, alloc, manifest, .{ .ignore_unknown_fields = true });
+    defer binding.deinit();
+    if (!std.mem.eql(u8, binding.value.source_fingerprint, fingerprint)) return false;
+    const stored = binding.value.execution orelse return terminal_execution.?.len == 0;
+    if (terminal_execution.?.len == 0) return false;
+    var requested = try std.json.parseFromSlice(std.json.Value, alloc, terminal_execution.?, .{});
+    defer requested.deinit();
+    return @import("../../../api/json_helpers.zig").jsonValuesEqual(stored, requested.value);
+}
+
+pub fn inspect(alloc: std.mem.Allocator, manifest: []const u8) !Coverage {
+    var parsed = try parseHeader(alloc, manifest);
+    defer parsed.deinit();
+    return parsed.value.coverage();
+}
+
+/// Coverage and generation come from the same immutable manifest snapshot.
+pub const Snapshot = struct {
+    reprocess_sequence: u64 = 0,
+    generation: u64 = 0,
+    state: PublicationState = .pending,
+    pub fn complete(self: Snapshot) bool {
+        return self.state == .complete;
     }
-    if (parsed.value.object.get("ocr_failed_count")) |count| {
-        if (count != .integer or count.integer < 0) return error.InvalidDocumentExtractionManifest;
-        coverage.failed = coverage.failed or count.integer > 0;
-    }
-    if (parsed.value.object.get("ocr_retryable_failed_count")) |count| {
-        if (count != .integer or count.integer < 0) return error.InvalidDocumentExtractionManifest;
-        coverage.retryable = coverage.retryable or count.integer > 0;
-        coverage.failed = coverage.failed or coverage.retryable;
-    }
-    if (parsed.value.object.get("ocr_failed_page_numbers")) |pages| {
-        if (pages != .array) return error.InvalidDocumentExtractionManifest;
-        coverage.failed = coverage.failed or pages.array.items.len > 0;
-    }
-    if (parsed.value.object.get("ocr_failure_details")) |details| {
-        if (details != .array) return error.InvalidDocumentExtractionManifest;
-        coverage.failed = coverage.failed or details.array.items.len > 0;
-        for (details.array.items) |detail| {
-            if (detail != .object) return error.InvalidDocumentExtractionManifest;
-            if (detail.object.get("retryable")) |retryable| {
-                if (retryable != .bool) return error.InvalidDocumentExtractionManifest;
-                coverage.retryable = coverage.retryable or retryable.bool;
-            }
-        }
-    }
-    return coverage;
+};
+
+pub fn snapshot(alloc: std.mem.Allocator, manifest: []const u8) !Snapshot {
+    var parsed = try parseHeader(alloc, manifest);
+    defer parsed.deinit();
+    return .{ .generation = parsed.value.generation, .state = parsed.value.state(), .reprocess_sequence = parsed.value.reprocess_sequence };
+}
+
+pub fn isComplete(alloc: std.mem.Allocator, manifest: []const u8) !bool {
+    return (try snapshot(alloc, manifest)).complete();
 }
 
 test "document extraction completion retains retryable page debt" {
@@ -102,4 +206,199 @@ test "missing modality producers and transcription failures remain incomplete" {
     try std.testing.expect(transient.failed and transient.retryable);
     const unsupported = try inspect(a, "{\"unsupported_reason\":\"video route not configured\"}");
     try std.testing.expect(unsupported.failed and !unsupported.retryable);
+}
+
+/// A converged merge can still contain incomplete OCR or another modality.
+/// All repair paths use this predicate instead of equating readability with
+/// complete extraction. Parse once; never inspect retained child bodies.
+pub const PublicationState = enum { pending, failed, complete };
+pub fn publicationState(alloc: std.mem.Allocator, manifest: []const u8) !PublicationState {
+    return (try snapshot(alloc, manifest)).state;
+}
+
+test "publication health separates readable partial and pending extraction from success" {
+    const a = std.testing.allocator;
+    const prefix = "{\"route_type\":\"pdf\",\"merge_plan\":{\"status\":\"converged\"},\"unit_count\":25,";
+    try std.testing.expectEqual(PublicationState.complete, try publicationState(a, prefix ++ "\"ocr_failed_count\":0}"));
+    inline for (.{ "\"ocr_failed_count\":1", "\"ocr_failed_page_numbers\":[7]", "\"ocr_failure_details\":[{\"retryable\":false}]", "\"incomplete_unit_count\":1", "\"unsupported_reason\":\"missing_transcriber\"", "\"last_error\":{\"code\":\"ReadTransientFailure\"}" }) |failure|
+        try std.testing.expectEqual(PublicationState.failed, try publicationState(a, prefix ++ failure ++ "}"));
+    try std.testing.expectEqual(PublicationState.pending, try publicationState(a, "{\"route_type\":\"pdf\",\"merge_plan\":{\"status\":\"in_progress\"}}"));
+}
+
+test "incomplete selection preserves only published error-free coverage" {
+    const a = std.testing.allocator;
+    const published = "{\"route_type\":\"pdf\",\"generation\":7,\"merge_plan\":{\"status\":\"converged\"},\"ocr_failed_count\":0}";
+    const view = try snapshot(a, published);
+    try std.testing.expect(view.complete());
+    try std.testing.expectEqual(@as(u64, 7), view.generation);
+    try std.testing.expect(try isComplete(a, published));
+    inline for (.{ "{}", "{\"route_type\":\"pdf\",\"merge_plan\":{\"status\":\"pending\"}}", "{\"route_type\":\"pdf\",\"merge_plan\":{\"status\":\"converged\"},\"ocr_failed_count\":1}", "{\"route_type\":\"pdf\",\"merge_plan\":{\"status\":\"converged\"},\"incomplete_unit_count\":1}" }) |manifest|
+        try std.testing.expect(!try isComplete(a, manifest));
+    try std.testing.expectError(error.InvalidDocumentExtractionManifest, snapshot(a, "{\"generation\":-1}"));
+}
+
+test "completion header skips large retained payloads" {
+    const a = std.testing.allocator;
+    const retained = try a.alloc(u8, 512 * 1024);
+    defer a.free(retained);
+    @memset(retained, 'x');
+    const raw = try std.fmt.allocPrint(a, "{{\"route_type\":\"pdf\",\"generation\":7,\"merge_plan\":{{\"status\":\"converged\",\"operations\":[{{\"retained_payload\":\"{s}\"}}]}},\"ocr_failed_count\":0}}", .{retained});
+    defer a.free(raw);
+    var memory: [8192]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&memory);
+    const header = try snapshot(bounded.allocator(), raw);
+    try std.testing.expect(header.complete());
+    try std.testing.expectEqual(@as(u64, 7), header.generation);
+}
+
+// Only the number of retained keys and descriptors is needed for eligibility.
+const ArrayLength = struct {
+    len: usize = 0,
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var count: usize = 0;
+        while (try source.peekNextTokenType() != .array_end) {
+            try source.skipValue();
+            count += 1;
+        }
+        _ = try source.next();
+        return .{ .len = count };
+    }
+};
+
+/// Retained replay needs one authenticated descriptor per published page.
+pub fn repairStateMatches(a: std.mem.Allocator, state: ?[]const u8, fingerprint: []const u8, pages: u32) !bool {
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: []const struct { fingerprint: []const u8 = "" } = &.{},
+    };
+    const header = try std.json.parseFromSlice(Header, a, state orelse return false, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    if (h.children_pending or pages == 0 or h.unit_keys.len != pages or h.unit_descriptors.len != pages or
+        !std.mem.eql(u8, h.fingerprint, fingerprint)) return false;
+    for (h.unit_descriptors) |unit| if (@import("document_unit_fingerprint.zig").persistedVersion(unit.fingerprint) == null) return false;
+    return true;
+}
+
+pub fn repairPageCount(a: std.mem.Allocator, manifest: ?[]const u8, url: []const u8, fingerprint: []const u8) !?u32 {
+    const Header = struct {
+        unit_count: u32 = 0,
+        source_url: []const u8 = "",
+        source_fingerprint: []const u8 = "",
+        route_type: ?[]const u8 = null,
+        merge_plan: ?ManifestHeader.Merge = null,
+        merge: ?ManifestHeader.Merge = null,
+        merge_status: ?[]const u8 = null,
+        last_error: ?std.json.Value = null,
+    };
+    const header = try std.json.parseFromSlice(Header, a, manifest orelse return null, .{ .ignore_unknown_fields = true });
+    defer header.deinit();
+    const h = header.value;
+    const merged = if (h.merge_plan orelse h.merge) |plan| plan.status else h.merge_status;
+    if (h.merge_status) |status| if (!std.mem.eql(u8, status, "converged")) return null;
+    if (!std.mem.eql(u8, h.route_type orelse "", "pdf") or
+        !std.mem.eql(u8, merged orelse "", "converged") or h.last_error != null or
+        !std.mem.eql(u8, h.source_url, url) or !std.mem.eql(u8, h.source_fingerprint, fingerprint)) return null;
+    return h.unit_count;
+}
+
+test "page repair admits a converged PDF with failed OCR using the stored merge plan" {
+    const a = std.testing.allocator;
+    const manifest =
+        \\{"source_url":"gs://test/file","source_fingerprint":"rev","route_type":"pdf","unit_count":2,"ocr_failed_count":2,"merge_plan":{"status":"converged"}}
+    ;
+    try std.testing.expectEqual(@as(?u32, 2), try repairPageCount(a, manifest, "gs://test/file", "rev"));
+    try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, manifest, "gs://test/file", "old"));
+    try std.testing.expect(!try repairStateMatches(a, "{\"fingerprint\":\"rev\",\"unit_keys\":[\"p\"]}", "rev", 1));
+    const pending = try std.mem.replaceOwned(u8, a, manifest, "converged", "in_progress");
+    defer a.free(pending);
+    try std.testing.expectEqual(@as(?u32, null), try repairPageCount(a, pending, "gs://test/file", "rev"));
+}
+
+/// Replay a completed pre-table generation through ordinary, fenced publication.
+/// Source identity includes both the file and the extraction recipe.
+pub fn retainedOcrRoute(a: std.mem.Allocator, state: ?[]const u8, manifest: ?[]const u8, fingerprint: []const u8) !?[]const u8 {
+    const bytes = state orelse return null;
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        chunk_unit_fingerprint_version: u32 = 0,
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: ArrayLength = .{},
+    };
+    const stored = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer stored.deinit();
+    const meta = stored.value;
+    if (meta.children_pending or !std.mem.eql(u8, meta.fingerprint, fingerprint) or
+        (meta.chunk_unit_fingerprint_version != 5 and meta.chunk_unit_fingerprint_version != 6) or
+        meta.unit_keys.len == 0 or meta.unit_keys.len != meta.unit_descriptors.len) return null;
+    const summary = manifest orelse return null;
+    const header = try parseHeader(a, summary);
+    defer header.deinit();
+    if (header.value.state() != .complete) return null;
+    const route = header.value.route_type orelse return null;
+    for ([_][]const u8{ "pdf", "image", "ocr" }) |supported|
+        if (std.mem.eql(u8, supported, route)) return supported;
+    return null;
+}
+
+test "retained OCR backfill requires complete matching pre-table state" {
+    const a = std.testing.allocator;
+    const state =
+        \\{"fingerprint":"file-and-recipe","chunk_unit_fingerprint_version":6,"unit_keys":["p"],"unit_descriptors":[{"key":"p","fingerprint":"f"}]}
+    ;
+    const manifest =
+        \\{"route_type":"pdf","merge_status":"converged","generation":1}
+    ;
+    try std.testing.expectEqualStrings("pdf", (try retainedOcrRoute(a, state, manifest, "file-and-recipe")).?);
+    const pending = try std.mem.replaceOwned(u8, a, state, "\"fingerprint\"", "\"children_pending\":true,\"fingerprint\"");
+    defer a.free(pending);
+    try std.testing.expect(try retainedOcrRoute(a, pending, manifest, "file-and-recipe") == null);
+    try std.testing.expect(try retainedOcrRoute(a, state, manifest, "changed-source") == null);
+    try std.testing.expect(try retainedOcrRoute(a, state, "{}", "file-and-recipe") == null);
+}
+
+test "retry reporting preserves the selected retryable failure independently of terminal windows" {
+    const a = std.testing.allocator;
+    const mixed = try inspect(a,
+        \\{"ocr_failure_details":[{"retryable":false,"error_message":"ocr_text failed: RenderedPageOutputTooLarge; inspect render policy"},{"retryable":true,"error_message":"ocr_text failed: RenderWorkerMemoryLimitExceeded"}]}
+    );
+    try std.testing.expectEqual(error.RenderWorkerMemoryLimitExceeded, mixed.retry_error);
+    const unsampled = try inspect(a,
+        \\{"retryable_incomplete_unit_count":1,"retryable_unit_error":"RemoteCapabilitySelectorAbsent"}
+    );
+    try std.testing.expectEqual(error.RemoteCapabilitySelectorAbsent, unsampled.retry_error);
+    try std.testing.expectEqualStrings("ReadOutputTruncated", unitFailureCode("ocr_text failed: ReadOutputTruncated; detail: retry"));
+    try std.testing.expectEqual(error.ReadTransientFailure, retryErrorForName("OutOfMemory"));
+}
+
+test "terminal PDF truncation reuse requires a complete failure inventory and unchanged policy" {
+    const a = std.testing.allocator;
+    const base =
+        \\{"generation":3,"source_fingerprint":"paper","route_type":"pdf","merge_status":"converged","incomplete_unit_count":1,"ocr_failed_count":1,"ocr_failure_details":[{"error_code":"ReadOutputTruncated","retryable":false}],"execution":{"regions":2,"tokens":4000}}
+    ;
+    const same = "{\"tokens\":4000,\"regions\":2}";
+    try std.testing.expect(try reusableForUnchangedSource(a, base, "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "new-paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", "{}"));
+    try std.testing.expect(!try reusableForUnchangedSource(a, base, "paper", null));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"error\",\"last_error\":\"fetch failed\"}", "paper", same));
+    try std.testing.expect(!try reusableForUnchangedSource(a, "{\"route_type\":\"pdf\",\"merge_status\":\"failed\"}", "paper", same));
+    for ([_][2][]const u8{
+        .{ "converged", "pending" },
+        .{ "false", "true" },
+        .{ "ReadOutputTruncated", "ReadTransientFailure" },
+        .{ "\"ocr_failed_count\":1", "\"ocr_failed_count\":33" },
+    }) |case| {
+        const changed = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        defer a.free(changed);
+        try std.testing.expect(!try reusableForUnchangedSource(a, changed, "paper", same));
+    }
 }

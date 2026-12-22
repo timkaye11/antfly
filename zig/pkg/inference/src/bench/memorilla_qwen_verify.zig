@@ -316,7 +316,7 @@ pub fn main(init: std.process.Init) !void {
     defer kv_manager.deinit();
     const backend_kind: inference.runtime.kv.pool.BackendKind = if (opts.backend == .cuda) .cuda else .native;
     const dtype: inference.runtime.kv.pool.KvDType = if (opts.kv_dtype == .f32) .f32 else .f16;
-    var pool_config = generation.kvPoolConfig(backend_kind, dtype, cfg, false);
+    var pool_config = inference.execution.decoder_storage.poolPlan(backend_kind, dtype, &cfg, .{});
     if (opts.backend == .cuda) pool_config.store_cpu_bytes = false;
     const pool = try kv_manager.addPool(pool_config);
     var storage = try inference.runtime.kv.storage_runtime.KvStorageRuntime.init(a, pool_config);

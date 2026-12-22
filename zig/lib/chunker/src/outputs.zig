@@ -32,11 +32,10 @@ pub const Target = struct {
     task_type: []const u8 = "RETRIEVAL_DOCUMENT",
     dimensions: ?usize = null,
     language: ?[]const u8 = null,
-    diarize: bool = false,
     diarization: ?diarization.Config = null,
     top_k: usize = 5,
     pub fn hasDiarization(self: Target) bool {
-        return self.kind == .diarize or (self.kind == .transcribe and self.diarize) or self.diarization != null;
+        return self.kind == .diarize or self.diarization != null;
     }
     pub fn speakerConfig(self: Target) diarization.Config {
         return self.diarization orelse .{};
@@ -45,7 +44,14 @@ pub const Target = struct {
         return if (self.kind == .diarize) self.model else self.speakerConfig().model orelse diarization.default_model;
     }
 
-    pub const Window = struct { ordinal: u64, sub_index: u32 };
+    pub const Window = struct {
+        ordinal: u64,
+        sub_index: u32,
+
+        // A real receipt index cannot reach this value. Legacy providers
+        // ignore the marker and can still honor accompanying sub-window masks.
+        pub const all_sub_windows = std.math.maxInt(u32);
+    };
     pub fn speakerRecipeIdentity(self: Target, a: std.mem.Allocator, identity: []const u8, revision: []const u8, speaker_revision: []const u8) ![64]u8 {
         const base = try self.recipeIdentity(a, identity, revision);
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .format = diarization.algorithm, .base = base, .speaker_revision = speaker_revision, .config = self.speakerConfig() }, .{});
@@ -57,9 +63,58 @@ pub const Target = struct {
     pub fn receiptRecipeIdentity(self: Target, a: std.mem.Allocator, receipt: Result) ![64]u8 {
         return if (self.hasDiarization()) self.speakerRecipeIdentity(a, receipt.model_identity, receipt.model_revision, receipt.speaker_model_revision orelse "") else self.recipeIdentity(a, receipt.model_identity, receipt.model_revision);
     }
+    /// Sorted repair windows, owned by the request arena and shared by
+    /// planning, frame preparation, and final output execution.
+    pub const Mask = struct {
+        windows: []const Window,
+
+        pub fn compile(a: std.mem.Allocator, target: Target) !Mask {
+            if (!target.execute or target.skip_windows.len == 0) return .{ .windows = &.{} };
+            const windows = try a.dupe(Window, target.skip_windows);
+            std.mem.sort(Window, windows, {}, struct {
+                fn less(_: void, left: Window, right: Window) bool {
+                    return order(left, right) == .lt;
+                }
+            }.less);
+            return .{ .windows = windows };
+        }
+
+        fn order(left: Window, right: Window) std.math.Order {
+            const ordinal = std.math.order(left.ordinal, right.ordinal);
+            return if (ordinal == .eq) std.math.order(left.sub_index, right.sub_index) else ordinal;
+        }
+
+        fn contains(self: Mask, match: Window) bool {
+            var lo: usize = 0;
+            var hi = self.windows.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                switch (order(self.windows[mid], match)) {
+                    .lt => lo = mid + 1,
+                    .gt => hi = mid,
+                    .eq => return true,
+                }
+            }
+            return false;
+        }
+    };
+
+    pub fn wantsWithMask(self: Target, mask: ?Mask, ordinal: u64, sub_index: u32) bool {
+        if (mask) |compiled| return !self.skipsOrdinalWithMask(compiled, ordinal) and !compiled.contains(.{ .ordinal = ordinal, .sub_index = sub_index });
+        return self.wants(ordinal, sub_index);
+    }
+
+    pub fn skipsOrdinalWithMask(self: Target, mask: ?Mask, ordinal: u64) bool {
+        if (!self.execute) return true;
+        const marker = Window{ .ordinal = ordinal, .sub_index = Window.all_sub_windows };
+        if (mask) |compiled| return compiled.contains(marker);
+        for (self.skip_windows) |window| if (std.meta.eql(window, marker)) return true;
+        return false;
+    }
+
     pub fn wants(self: Target, ordinal: u64, sub_index: u32) bool {
         if (!self.execute) return false;
-        for (self.skip_windows) |window| if (window.ordinal == ordinal and window.sub_index == sub_index) return false;
+        for (self.skip_windows) |window| if (window.ordinal == ordinal and (window.sub_index == sub_index or window.sub_index == Window.all_sub_windows)) return false;
         return true;
     }
 
@@ -71,7 +126,7 @@ pub const Target = struct {
         recipe.required = true; // Coverage policy does not change inference work.
         // Keep the original v1 canonical field set: adding an execution mask
         // must not invalidate every previously accepted model computation.
-        const stable = .{ .name = recipe.name, .kind = recipe.kind, .model = recipe.model, .required = recipe.required, .execute = recipe.execute, .model_identity = recipe.model_identity, .task_type = recipe.task_type, .dimensions = recipe.dimensions, .language = recipe.language, .diarize = recipe.diarize, .top_k = recipe.top_k };
+        const stable = .{ .name = recipe.name, .kind = recipe.kind, .model = recipe.model, .required = recipe.required, .execute = recipe.execute, .model_identity = recipe.model_identity, .task_type = recipe.task_type, .dimensions = recipe.dimensions, .language = recipe.language, .top_k = recipe.top_k };
         const encoded = try std.json.Stringify.valueAlloc(a, .{ .format = "antfly-media-output-v1", .target = stable, .model_identity = identity, .model_revision = revision }, .{ .emit_null_optional_fields = false });
         defer a.free(encoded);
         var digest: [32]u8 = undefined;
@@ -112,7 +167,6 @@ pub const Config = struct {
         var found = false;
         for (self.targets, 0..) |target, index| {
             if (target.diarization) |options| try options.validate();
-            if (target.diarize and target.kind != .transcribe) return error.InvalidChunkOutputs;
             if (target.diarization != null and target.kind == .classify) return error.InvalidChunkOutputs;
             if (target.kind == .diarize) if (target.speakerConfig().model) |model| if (!std.mem.eql(u8, model, target.model)) return error.InvalidChunkOutputs;
             if (target.name.len == 0 or target.name.len > 128 or target.model.len == 0 or target.model.len > 4096 or !std.unicode.utf8ValidateSlice(target.name)) return error.InvalidChunkOutputs;
@@ -140,9 +194,10 @@ pub const Span = struct {
     text: []const u8,
     start_ns: i64,
     end_ns: i64,
-    /// Source scoped when the output carries speaker_scope=source. Older
-    /// receipts without that marker retain their local sub-window scope.
-    speaker_index: ?u32 = null,
+    /// Dominant source-scoped speaker of the phrase.
+    speaker: ?diarization.SpeakerId = null,
+    /// Every speaker heard during the phrase (overlapping speech).
+    speakers: ?diarization.SpeakerSet = null,
 };
 pub const Label = struct { label: []const u8, score: f32 };
 pub const Result = struct {
@@ -163,8 +218,8 @@ pub const Result = struct {
     embedding: ?[]const f32 = null,
     spans: ?[]const Span = null,
     labels: ?[]const Label = null,
-    speaker_spans: ?[]const diarization.Span = null,
-    speaker_scope: ?enum { source } = null,
+    speaker_spans: ?[]const diarization.SpeakerSpan = null,
+    speakers_saturated: ?bool = null,
     speaker_model_revision: ?[]const u8 = null,
 
     pub fn reusable(self: Result) bool {
@@ -214,23 +269,30 @@ pub const Result = struct {
                 var previous = start;
                 for (spans) |span| {
                     if (!std.unicode.utf8ValidateSlice(span.text) or span.start_ns < previous or span.end_ns < span.start_ns or span.end_ns > end) return error.InvalidChunkOutput;
+                    const config = target.speakerConfig();
+                    if (span.speaker) |id| if (id.index >= config.max_speakers or id.index >= diarization.max_speakers) return error.InvalidChunkOutput;
+                    if (span.speakers) |set| if (set.bits & ~config.mask() != 0) return error.InvalidChunkOutput;
                     previous = span.start_ns;
                 }
             },
             .diarize => {
-                if (self.embedding != null or self.spans != null or self.labels != null or self.speaker_scope != .source) return error.InvalidChunkOutput;
+                if (self.embedding != null or self.spans != null or self.labels != null) return error.InvalidChunkOutput;
                 const spans = self.speaker_spans orelse return error.InvalidChunkOutput;
-                var previous = self.start_ns orelse return error.InvalidChunkOutput;
+                const start = self.start_ns orelse return error.InvalidChunkOutput;
                 const end = self.end_ns orelse return error.InvalidChunkOutput;
+                var previous = start;
+                var last_end: [diarization.max_speakers]i64 = @splat(start);
                 for (spans) |span| {
-                    if (span.start_ns != previous or span.end_ns <= span.start_ns or span.end_ns > end) return error.InvalidChunkOutput;
-                    if (span.speaker_index) |index| if (index >= target.speakerConfig().max_speakers) return error.InvalidChunkOutput;
-                    previous = span.end_ns;
+                    // Ordered by start; spans of different speakers may overlap.
+                    if (span.start_ns < previous or span.end_ns <= span.start_ns or span.end_ns > end) return error.InvalidChunkOutput;
+                    const index = span.speaker.index;
+                    if (index >= last_end.len or index >= target.speakerConfig().max_speakers or span.start_ns < last_end[index]) return error.InvalidChunkOutput;
+                    last_end[index] = span.end_ns;
+                    previous = span.start_ns;
                 }
-                if (previous != end) return error.InvalidChunkOutput;
             },
             .classify => {
-                if (self.embedding != null or self.spans != null or self.speaker_spans != null or self.speaker_scope != null) return error.InvalidChunkOutput;
+                if (self.embedding != null or self.spans != null or self.speaker_spans != null) return error.InvalidChunkOutput;
                 const labels = self.labels orelse return error.InvalidChunkOutput;
                 if (labels.len > target.top_k) return error.InvalidChunkOutput;
                 var previous: f32 = std.math.inf(f32);
@@ -298,8 +360,8 @@ pub const TranscriptSpan = struct {
     end_ns: i64,
     parent_ordinal: u32,
     sub_index: u32,
-    speaker_index: ?u32,
-    speaker_scope: ?enum { source } = null,
+    speaker: ?diarization.SpeakerId = null,
+    speakers: ?diarization.SpeakerSet = null,
 };
 pub const Projection = struct {
     text: []const u8,
@@ -311,8 +373,8 @@ pub const Projection = struct {
 };
 
 /// The caller owns an arena. Timing remains attached to original utterances;
-/// overlapping windows and local speaker scopes are explicit, never silently
-/// merged into invented global speaker identities or interpolated timestamps.
+/// overlapping windows are explicit, never silently merged into interpolated
+/// timestamps. Speakers are source scoped.
 pub fn project(a: std.mem.Allocator, rows: []const Row) !Projection {
     var text = std.ArrayList(u8).empty;
     var spans = std.ArrayList(TranscriptSpan).empty;
@@ -335,7 +397,7 @@ pub fn project(a: std.mem.Allocator, rows: []const Row) !Projection {
                 if (text.items.len != 0) try text.append(a, ' ');
                 const first: u32 = @intCast(text.items.len);
                 try text.appendSlice(a, phrase.text);
-                try spans.append(a, .{ .char_start = first, .char_end = @intCast(text.items.len), .start_ns = phrase.start_ns, .end_ns = phrase.end_ns, .parent_ordinal = row.chunk_id, .sub_index = output.sub_index, .speaker_index = phrase.speaker_index, .speaker_scope = if (output.speaker_scope != null) .source else null });
+                try spans.append(a, .{ .char_start = first, .char_end = @intCast(text.items.len), .start_ns = phrase.start_ns, .end_ns = phrase.end_ns, .parent_ordinal = row.chunk_id, .sub_index = output.sub_index, .speaker = phrase.speaker, .speakers = phrase.speakers });
             };
         }
         if (failed) projection.failed_chunks += 1 else projection.complete_chunks += 1;
@@ -514,13 +576,13 @@ test "model aware media selective receipts preserve healthy windows and independ
     try std.testing.expectEqual(@as(u32, 2), hydrated[0].attempts);
 }
 
-test "model aware media diarization recipes bind speaker bytes and clustering without changing unrelated recipes" {
+test "model aware media diarization recipes bind the diarizer revision and settings without changing unrelated recipes" {
     const a = std.testing.allocator;
-    var target = Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarize = true };
+    var target = Target{ .name = "speech", .kind = .transcribe, .model = "whisper", .diarization = .{} };
     const first = try target.speakerRecipeIdentity(a, "whisper-id", "whisper-rev", "speaker-rev1");
     const deployed = try target.speakerRecipeIdentity(a, "whisper-id", "whisper-rev", "speaker-rev2");
     try std.testing.expect(!std.mem.eql(u8, &first, &deployed));
-    target.diarization = .{ .similarity_threshold = 0.7 };
+    target.diarization = .{ .max_speakers = 4 };
     const configured = try target.speakerRecipeIdentity(a, "whisper-id", "whisper-rev", "speaker-rev1");
     try std.testing.expect(!std.mem.eql(u8, &first, &configured));
     target.execute = false;
@@ -529,7 +591,7 @@ test "model aware media diarization recipes bind speaker bytes and clustering wi
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const revision: [64]u8 = @splat('a');
-    const receipt = Result{ .name = "voices", .kind = .diarize, .required = true, .model = "speaker", .model_identity = &revision, .model_revision = &revision, .recipe_id = &first, .status = .complete, .speaker_scope = .source, .speaker_model_revision = &revision, .start_ns = 0, .end_ns = 30, .speaker_spans = &.{ .{ .start_ns = 0, .end_ns = 10, .speaker_index = 0 }, .{ .start_ns = 10, .end_ns = 20 }, .{ .start_ns = 20, .end_ns = 30, .speaker_index = 0 } } };
+    const receipt = Result{ .name = "voices", .kind = .diarize, .required = true, .model = "speaker", .model_identity = &revision, .model_revision = &revision, .recipe_id = &first, .status = .complete, .speaker_model_revision = &revision, .start_ns = 0, .end_ns = 30, .speaker_spans = &.{ .{ .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 0 } }, .{ .start_ns = 5, .end_ns = 20, .speaker = .{ .index = 1 } }, .{ .start_ns = 20, .end_ns = 30, .speaker = .{ .index = 0 } } } };
     const voices = Target{ .name = "voices", .kind = .diarize, .model = "speaker" };
     try receipt.validate(voices);
     const identity = try voices.receiptRecipeIdentity(a, receipt);
@@ -543,9 +605,50 @@ test "model aware media diarization recipes bind speaker bytes and clustering wi
     try std.testing.expectError(error.InvalidChunkOutput, legacy.validate(voices));
     try std.testing.expect(!std.mem.eql(u8, &identity, &try voices.receiptRecipeIdentity(a, legacy)));
     try std.testing.expect(receipt.reusable());
-    var missing = receipt;
-    missing.speaker_spans = receipt.speaker_spans.?[0..2];
-    try std.testing.expectError(error.InvalidChunkOutput, missing.validate(voices));
+    // Silence has no span, but spans stay ordered by start within the window.
+    var gap = receipt;
+    gap.speaker_spans = receipt.speaker_spans.?[0..2];
+    try gap.validate(voices);
+    var unordered = receipt;
+    unordered.speaker_spans = &.{ receipt.speaker_spans.?[2], receipt.speaker_spans.?[0] };
+    try std.testing.expectError(error.InvalidChunkOutput, unordered.validate(voices));
+    var duplicate = receipt;
+    duplicate.speaker_spans = &.{ receipt.speaker_spans.?[0], receipt.speaker_spans.?[1], .{ .start_ns = 8, .end_ns = 30, .speaker = .{ .index = 0 } } };
+    try std.testing.expectError(error.InvalidChunkOutput, duplicate.validate(voices));
+    var transcript = receipt;
+    transcript.name = target.name;
+    transcript.kind = target.kind;
+    transcript.model = target.model;
+    transcript.speaker_spans = null;
+    var phrase = Span{ .text = "hi", .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 3 }, .speakers = .{ .bits = 9 } };
+    transcript.spans = (&phrase)[0..1];
+    try transcript.validate(target);
+    phrase.speaker = .{ .index = 4 };
+    try std.testing.expectError(error.InvalidChunkOutput, transcript.validate(target));
+    phrase.speaker = null;
+    phrase.speakers = .{ .bits = 16 };
+    try std.testing.expectError(error.InvalidChunkOutput, transcript.validate(target));
+    var too_many = receipt;
+    too_many.speaker_spans = &.{.{ .start_ns = 0, .end_ns = 10, .speaker = .{ .index = 4 } }};
+    try std.testing.expectError(error.InvalidChunkOutput, too_many.validate(.{ .name = "voices", .kind = .diarize, .model = "speaker", .diarization = .{ .max_speakers = 4 } }));
     const projection = try project(arena.allocator(), &.{.{ .chunk_id = 0, .outputs = &.{receipt} }});
     try std.testing.expectEqualStrings("", projection.text);
+}
+
+test "model aware media compiled masks preserve unsorted and duplicate receipt coordinates" {
+    const a = std.testing.allocator;
+    const windows = [_]Target.Window{
+        .{ .ordinal = 7, .sub_index = 2 },
+        .{ .ordinal = 1, .sub_index = 3 },
+        .{ .ordinal = 7, .sub_index = 0 },
+        .{ .ordinal = 7, .sub_index = 2 },
+    };
+    var target = Target{ .name = "labels", .model = "fixture", .kind = .classify, .skip_windows = &windows };
+    const compiled = try Target.Mask.compile(a, target);
+    defer a.free(compiled.windows);
+    for (0..10) |ordinal| for (0..5) |slot| {
+        try std.testing.expectEqual(target.wants(ordinal, @intCast(slot)), target.wantsWithMask(compiled, ordinal, @intCast(slot)));
+    };
+    target.execute = false;
+    try std.testing.expect(!target.wantsWithMask(compiled, 0, 0));
 }

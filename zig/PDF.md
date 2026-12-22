@@ -34,12 +34,16 @@ Release-environment qualification is tracked under [Open work](#open-work).
 Operator environment variables are read by the enrichment runtime
 (`enrichment_runtime.zig`) unless noted. Empty, malformed, or overflowing values
 fall back to the default; values that would stop progress clamp to one. The
-public `execution` policy (`ExecutionPolicy` in
+public `execution` batching and page-admission policy (`ExecutionPolicy` in
 `specs/openapi/antfly/indexes.yaml`) can request smaller values, never larger
-ones.
+ones. The output-token policy instead supplies an invocation budget subject to
+node/provider ceilings; it does not invalidate complete output. See
+[execution policy and selective regeneration](ENRICHMENTS.md#execution-policy-and-selective-regeneration).
 
 | Setting | Default | Bound and semantics |
 | --- | --- | --- |
+| `execution.max_encoded_bytes_per_attachment` | 8 MiB for rendered PDF pages | Maximum bytes in each encoded attachment before framing or base64. Other media acquire a per-attachment cap only when configured. |
+| `execution.max_output_tokens_per_item` | Producer/model default | Positive uint32; overrides reader/generator `max_tokens` for future invocations. Existing complete artifacts remain valid; use explicit incomplete/all reprocessing to choose retry scope. |
 | `execution.max_document_pages` / `ANTFLY_ENRICHMENT_PDF_MAX_DOCUMENT_PAGES` | 2,048 pages | Effective limit is `min(request, operator, 16,384)`; an omitted request uses the operator ceiling. Exceeding it is a stable terminal request failure. |
 | `execution.batch_items` (OCR) / `ANTFLY_ENRICHMENT_OCR_BATCH_ITEMS` | 8 | At least 1 |
 | `ANTFLY_ENRICHMENT_OCR_BATCH_MAX_ITEMS` | 16 | Clamped to 1..128; 128 is the absolute control-plane batch ceiling, also applied by the inference server |
@@ -1381,10 +1385,19 @@ are not part of the public API. Every value and its clamp is listed under
 
 ```yaml
 execution:
+  max_output_tokens_per_item: 8192
+  max_encoded_bytes_per_attachment: 16777216
   batch_items: 8
   batch_bytes: 67108864
   max_document_pages: 2048
 ```
+
+The example allows up to 16 MiB per encoded attachment. The producer also
+respects its provider, batch and available-memory limits. The lossless PDF
+encoder uses the effective byte allowance when choosing PNG or WebP. Borrowed
+raw pixels use the pixel and memory budgets. Raising or lowering the attachment
+limit affects future work and preserves completed OCR and embedding receipts.
+Use explicit incomplete-artifact reprocessing to retry previously refused pages.
 
 Operators raise render parallelism above one only after assigning an aggregate
 byte budget that admits it. Prefetch falls back to sequential work when the
@@ -1847,6 +1860,14 @@ Speculative render preparers snapshot their owner's cancellation/deadline and
 lifecycle token before dispatch. Renewing an operation timeout for scratch retry
 must never renew the request deadline or read a sibling's mutable active guard.
 
+PDF failure manifests distinguish `PdfPreparationTimeout` (`pdf_preparation`),
+`PdfInspectionTimeout` (`pdf_inspection`), and `PdfRenderTimeout`
+(`pdf_page_render`). Inspection has one budget across its pages and excludes
+time in downstream page callbacks, including OCR. Inspection timeout messages
+report the page, configured inspection budget, and wall time. The originating
+request's deadline and cancellation still apply. Older failure records can use
+`PdfRenderTimeout` for any of these PDF stages.
+
 Local inference transport now distinguishes a request rejected before dispatch
 (`QueueFull`) from response-capacity/transport failure after possible execution.
 Only the former enters the scheduler's bounded drain-and-retry path. RPC request
@@ -2112,3 +2133,22 @@ same line; unrelated line/column boundaries and empty vector labels retain the
 surviving text's layout context. Page/clip intersections exclude every glyph
 when empty, including unknown glyph extents. Degenerate rectangular subpaths
 do not establish fill visibility or enlarge clip bounds.
+
+## Native plain text and page failures
+
+Use `Reader.extractCompleteTextAlloc` when an output string will stand in for
+the entire document. The native template backend uses this contract. A bad page
+returns its extraction error. `extractPlainTextReportAlloc` returns the surviving
+UTF-8 text and one record per physical page, with one-based numbering,
+half-open byte offsets and an optional page error. An empty successful page and
+an unreadable page can have the same offsets. Only the latter carries an error.
+Release the report using its `deinit` method and the reader's allocator.
+`extractPlainTextAlloc` remains available for explicit best-effort concatenation.
+All three methods propagate cancellation, allocation failure and PDF work limits.
+
+A pointer landing inside the final classic `xref` keyword can be corrected when
+the matching trailer immediately precedes the final `startxref`, the catalog
+resolves and its page tree is readable. The reader records the correction in
+page diagnostics. Missing markers, ambiguous earlier revisions and unfinished
+incremental appends remain errors. Ordinary bounded scanner diagnostics after
+EOF and valid linearized PDFs continue through the normal parser.

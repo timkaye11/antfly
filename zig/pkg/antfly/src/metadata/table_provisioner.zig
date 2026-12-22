@@ -155,6 +155,7 @@ pub fn provisioningFingerprint(
         hasher.update(std.mem.asBytes(&range.restore_native_manifest_size_bytes));
         hashBytes(&hasher, range.restore_native_manifest_sha256);
         hasher.update(&range.completed_restore_fingerprint);
+        hasher.update(&range.restore_admission_fingerprint);
         hasher.update(std.mem.asBytes(&table.table_id));
         hashBytes(&hasher, table.name);
         if (table.storage.dense_embeddings != .primary_lsm) hashBytes(&hasher, @tagName(table.storage.dense_embeddings));
@@ -1064,6 +1065,13 @@ fn hasVersionedFullTextIndex(alloc: std.mem.Allocator, indexes_json: []const u8,
 /// Only an active migration without the usual versioned full-text target
 /// needs the V18 owner-epoch proof. Ordinary store heartbeats stay on their
 /// negotiated predecessor profile during rolling upgrades.
+pub fn runtimeSchemaEpochRequired(alloc: std.mem.Allocator, table: table_manager.TableRecord) !bool {
+    if (table.schema_reader_requirements) |requirement| {
+        if (requirement.semantic_version >= @import("antfly_local_sources").common_schema_readers.sql_view_index_semantic_version) return true;
+    }
+    return indexlessSchemaEpochRequired(alloc, table);
+}
+
 pub fn indexlessSchemaEpochRequired(alloc: std.mem.Allocator, table: table_manager.TableRecord) !bool {
     if (table.read_schema_json.len == 0) return false;
     return !try hasVersionedFullTextIndex(alloc, table.indexes_json, try schemaVersion(alloc, table.schema_json));
@@ -1708,6 +1716,29 @@ fn implementationTests() type {
             try std.testing.expect(findIndexConfig(configs, "dense_idx").?.kind == .dense_vector);
             try std.testing.expect(findIndexConfig(configs, "sparse_idx").?.kind == .sparse_vector);
             try std.testing.expect(findIndexConfig(configs, "full_text_index_v0").?.kind == .full_text);
+        }
+
+        test "target index reconciliation and full activation fence recreated graph generations" {
+            const a = std.testing.allocator;
+            for ([_]bool{ true, false }) |targeted| {
+                var directory = try @import("antfly_local_sources").common_test_directory.TestDirectory.initFast("recreated-graph");
+                defer directory.cleanup();
+                var db = try db_mod.DB.open(a, directory.path(), .{ .start_index_workers = false, .ttl_cleanup = .{ .enabled = false } });
+                defer db.close();
+                const initial =
+                    \\{"g":{"type":"graph","_index_incarnation":42,"source":{"artifact":"kg","format":"extraction_graph"},"artifact":{"name":"kg","kind":"asset","source":{"type":"field","value":"kg"},"content_type":"application/json"}}}
+                ;
+                const replacement = try std.mem.replaceOwned(u8, a, initial, "42", "43");
+                defer a.free(replacement);
+                _ = try reconcileDbIndexesWithOptions(a, &db, initial, .{});
+                try std.testing.expect(!try db.retireGraphGeneration("g", 41));
+                try @import("antfly_local_sources").metadata_local_index_reconcile.ensureGraphReplayIndexes(a, &db, replacement);
+                try std.testing.expectEqual(42, db.core.index_manager.get("g").?.coverage_generation);
+                const result = if (targeted) try reconcileDbIndexTargetWithOptions(a, &db, replacement, "g", .{}) else try reconcileDbIndexesWithOptions(a, &db, replacement, .{});
+                try std.testing.expectEqual(1, result.indexes_removed);
+                try std.testing.expectEqual(1, result.indexes_pending);
+                try std.testing.expect(db.core.index_manager.get("g") == null);
+            }
         }
 
         test "target index reconciliation installs inline resolvers without changing siblings" {
@@ -3900,4 +3931,27 @@ fn implementationTests() type {
 }
 comptime {
     if (@import("builtin").is_test) _ = implementation_tests;
+}
+
+test "table provisioner preserves vector incarnations across JSON formatting" {
+    const alloc = std.testing.allocator;
+    for ([_]db_mod.types.IndexKind{ .dense_vector, .sparse_vector }) |kind| {
+        const original = db_mod.types.IndexConfig{ .name = "vectors", .kind = kind, .coverage_generation = 42, .config_json = "{ \"field\": \"embedding\", \"external\": true }" };
+        var desired = original;
+        desired.config_json = "{\"external\":true,\"field\":\"embedding\"}";
+        try std.testing.expect(try indexConfigsEqual(alloc, original, desired));
+        desired.config_json = "{\"field\":\"embedding\"}";
+        try std.testing.expect(!try indexConfigsEqual(alloc, original, desired));
+        desired.config_json = "{\"external\":true,\"field\":\"embedding\"}";
+        desired.config_json = "{\"external\":true,\"field\":\"embedding\",\"embedding_name\":\"vectors\"}";
+        try std.testing.expect(try indexConfigsEqual(alloc, original, desired));
+        desired.config_json = "{\"external\":true,\"field\":\"embedding\",\"embedding_name\":\"other\"}";
+        try std.testing.expect(!try indexConfigsEqual(alloc, original, desired));
+        desired.config_json = "{\"external\":true,\"field\":\"embedding\"}";
+        desired.coverage_generation += 1;
+        try std.testing.expect(!try indexConfigsEqual(alloc, original, desired));
+        desired.coverage_generation = original.coverage_generation;
+        desired.config_json = "{\"field\":\"embedding\",\"external\":false}";
+        try std.testing.expect(!try indexConfigsEqual(alloc, original, desired));
+    }
 }

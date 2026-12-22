@@ -1,0 +1,72 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Standard-library-only Tile descriptions and lowerings shared by inference and vector search.
+
+pub const tile = @import("tile.zig");
+pub const cpu = @import("cpu.zig");
+pub const gpu = @import("gpu.zig");
+pub const fexpr = @import("fexpr.zig");
+pub const vmath = @import("vmath.zig");
+pub const parallel = @import("parallel.zig");
+pub const gemm = @import("gemm.zig");
+pub const norm = @import("norm.zig");
+pub const layout = @import("layout.zig");
+pub const attention = @import("attention.zig");
+pub const gpu_model = @import("gpu_model.zig");
+pub const wgsl = @import("wgsl.zig");
+pub const scoring = @import("scoring.zig");
+pub const rows = @import("rows.zig");
+pub const conformance = @import("conformance.zig");
+pub const native_math = @import("native_math.zig");
+pub const native_normalization = @import("native_normalization.zig");
+pub const native_layout = @import("native_layout.zig");
+pub const native_statistics = @import("native_statistics.zig");
+
+pub const source_template = @import("source_template.zig");
+pub const native_convolution = @import("native_convolution.zig");
+pub const native_projection = @import("native_projection.zig");
+pub const native_audio = @import("native_audio.zig");
+pub const native_attention = @import("native_attention.zig");
+pub const decode_attention = @import("decode_attention.zig");
+pub const row_gemv = @import("row_gemv.zig");
+pub const kquant_q8_1_gemv = @import("kquant_q8_1_gemv.zig");
+pub const route_select = @import("route_select.zig");
+pub const q8_1_quantize = @import("q8_1_quantize.zig");
+pub const quant_matmul = @import("quant_matmul.zig");
+pub const prefill_attention = @import("prefill_attention.zig");
+pub const qkv_heads = @import("qkv_heads.zig");
+pub const routed_gemv = @import("routed_gemv.zig");
+pub const gated_delta_step = @import("gated_delta_step.zig");
+pub const head_norm = @import("head_norm.zig");
+pub const row_rms_bf16 = @import("row_rms_bf16.zig");
+pub const q4_0_tiled_projection = @import("q4_0_tiled_projection.zig");
+pub const sdpa_f32_hd72 = @import("sdpa_f32_hd72.zig");
+pub const sdpa_f32_tensor = @import("sdpa_f32_tensor.zig");
+pub const patch_transformer_bf16 = @import("patch_transformer_bf16.zig");
+pub const gated_delta_recurrence = @import("gated_delta_recurrence.zig");
+pub const grouped_q4_0_projection = @import("grouped_q4_0_projection.zig");
+pub const q4_0_ordered_pair = @import("q4_0_ordered_pair.zig");
+pub const dense_bf16_projection = @import("dense_bf16_projection.zig");
+pub const sequence_training = @import("sequence_training.zig");
+pub const causal_conv = @import("causal_conv.zig");
+pub const block_scaled = @import("block_scaled.zig");
+pub const residual = @import("residual.zig");
+pub const cross_entropy = @import("cross_entropy.zig");
+pub const rms_q8_1 = @import("rms_q8_1.zig");
+pub const stream_hyperconn = @import("stream_hyperconn.zig");
+pub const q4_q8_projection = @import("q4_q8_projection.zig");
+pub const q6_q8_head = @import("q6_q8_head.zig");
+pub const native_sampling = @import("native_sampling.zig");

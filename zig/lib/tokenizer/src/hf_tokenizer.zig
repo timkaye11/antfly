@@ -95,10 +95,18 @@ const ByteLevelPretokenizer = enum {
     /// Qwen3-VL. ByteLevel itself has `use_regex=false`; the preceding Split
     /// owns the pretoken boundaries.
     qwen,
+    qwen_with_marks,
+    unicode_cased,
 };
 
 const qwen_byte_level_split_regex =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+pub const qwen_marks_byte_level_split_regex =
+    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
+pub const unicode_cased_byte_level_split_regex =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 const MetaspacePrependScheme = enum {
     always,
@@ -116,6 +124,10 @@ pub const HfTokenizer = struct {
     /// Trie of added-token byte sequences for fast longest-match-at-cursor and
     /// next-occurrence lookups. Built lazily after `parseAddedTokens`.
     added_trie: AddedTokenTrie,
+    /// WordPiece resolves unnormalized markers before normalization and
+    /// normalized markers afterward. Keep both tries immutable after load.
+    wordpiece_raw_added: AddedTokenTrie = .{},
+    wordpiece_normalized_added: AddedTokenTrie = .{},
     special: SpecialTokens,
     cls_token_seen: bool,
     sep_token_seen: bool,
@@ -137,6 +149,7 @@ pub const HfTokenizer = struct {
     /// without explicit wrap tokens must not be wrapped with those defaults.
     wrap_specials_explicit: bool,
     do_lowercase: bool,
+    wordpiece_normalizer: unicode_normalizer.Profile = .{},
     /// BertNormalizer.handle_chinese_chars: pad every Han-ideograph codepoint
     /// with spaces before pre-tokenization, matching HF's `_is_chinese_char`.
     /// Only ever set from a `BertNormalizer` block (not `Lowercase`).
@@ -189,6 +202,8 @@ pub const HfTokenizer = struct {
     cache_resource_budget: ?BpeCacheResourceBudget,
     end_of_word_suffix: []const u8,
     byte_fallback: bool,
+    /// GGUF distinguishes BYTE and NORMAL pieces even when their spelling matches.
+    typed_byte_ids: ?TypedByteFallback = null,
     // Unigram fields
     unigram_vocab: std.ArrayListUnmanaged(UnigramPiece),
     unigram_unk_id: i32,
@@ -204,6 +219,13 @@ pub const HfTokenizer = struct {
     metaspace_replacement: []const u8,
     // Owned strings storage — freed on deinit.
     arena_strings: std.ArrayListUnmanaged([]const u8),
+    string_storage: []u8,
+    string_storage_used: usize,
+
+    const TypedByteFallback = struct {
+        by_id: std.AutoHashMapUnmanaged(i32, void) = .empty,
+        by_byte: [256]i32 = @splat(-1),
+    };
 
     const UnigramPiece = struct {
         token: []const u8,
@@ -622,6 +644,7 @@ pub const HfTokenizer = struct {
         single_root_byte: u8 = 0,
         single_token: []const u8 = "",
         single_token_id: i32 = -1,
+        token_count: usize = 0,
 
         const Node = struct {
             children: std.AutoHashMapUnmanaged(u8, u32) = .{},
@@ -658,8 +681,10 @@ pub const HfTokenizer = struct {
                 }
                 cur = entry.value_ptr.*;
             }
+            if (self.nodes.items[cur].token_id < 0) self.token_count += 1;
             self.nodes.items[cur].token_id = id;
             self.nodes.items[cur].token_len = @intCast(token.len);
+            if (self.token_count == 1) self.configureSingleToken(token, id) else self.single_token = "";
         }
 
         /// Retain the sole added token directly so a SIMD root-byte search can
@@ -804,6 +829,7 @@ pub const HfTokenizer = struct {
         .encodeForModel = @ptrCast(&encodeForModel),
         .encodeForModelUnpadded = @ptrCast(&encodeForModelUnpadded),
         .encodeGeneration = @ptrCast(&encodeGeneration),
+        .encodeGenerationUnpadded = @ptrCast(&encodeGenerationUnpadded),
         .decode = @ptrCast(&decode),
         .decodeToken = @ptrCast(&decodeToken),
         .tokenPiece = @ptrCast(&tokenPieceForVTable),
@@ -819,12 +845,39 @@ pub const HfTokenizer = struct {
 
     pub fn encodeWithOffsets(self: *HfTokenizer, allocator: std.mem.Allocator, text: []const u8) !?EncodingWithOffsets {
         if (text.len > std.math.maxInt(u32)) return null;
-        // The normalizer can compose/reorder codepoints and collapse spaces.
-        // Until normalized alignment tracking is implemented, do not expose
-        // offsets from the unnormalized fast path. GLiNER owns its word maps.
         if (self.unigram_normalizer.len != 0 or self.bpe_normalizer.len != 0) return null;
         if (self.model_type == .word_piece and self.pre_tokenizer_type == .bert) {
-            return try self.encodeWordPieceWithOffsets(allocator, text);
+            const protected = self.wordpiece_raw_added.findNext(text, 0) != null;
+            if (self.wordpiece_normalizer.len == 0) {
+                if (!protected and self.wordpiece_normalized_added.findNext(text, 0) == null)
+                    return try self.encodeWordPieceWithOffsets(allocator, text);
+                return try self.encodeAlignedWordPiece(allocator, text);
+            }
+            var ascii = true;
+            for (text) |byte| if (byte >= 0x80) {
+                ascii = false;
+                break;
+            };
+            if (ascii and !protected and self.wordpiece_normalizer.supportsByteAlignedOffsets()) {
+                const normalized = try self.wordpiece_normalizer.normalize(allocator, text);
+                defer allocator.free(normalized);
+                if (normalized.len == text.len) {
+                    var aligned = true;
+                    for (normalized, text) |actual, original| {
+                        if (actual == original) continue;
+                        if (actual == ' ' and (original == '\t' or original == '\n' or original == '\r')) continue;
+                        if (actual < 0x80 and std.ascii.toLower(actual) == std.ascii.toLower(original)) continue;
+                        aligned = false;
+                        break;
+                    }
+                    if (aligned and self.wordpiece_normalized_added.findNext(normalized, 0) == null)
+                        return try self.encodeWordPieceWithOffsets(allocator, normalized);
+                }
+            }
+            // Unicode rewrites and non-local steps retain exact source ranges
+            // through normalization. Model consumers such as NER need these
+            // spans; exact IDs alone cannot substitute for entity locations.
+            return try self.encodeAlignedWordPiece(allocator, text);
         }
         if (self.model_type == .unigram and self.pre_tokenizer_type == .metaspace and self.metaspace_split) {
             return try self.encodeUnigramWithOffsets(allocator, text);
@@ -901,6 +954,9 @@ pub const HfTokenizer = struct {
         /// implemented. Generic loaders retain their existing compatibility
         /// behavior for legacy profiles such as SentencePiece Precompiled.
         strict_unigram_normalizer: bool = false,
+        /// Importers with known string table sizes can allocate the table
+        /// payload once. Additional strings retain normal ownership.
+        string_storage_bytes: usize = 0,
     };
 
     pub fn loadFromBytesWithOptions(allocator: std.mem.Allocator, json_bytes: []const u8, options: LoadOptions) !*HfTokenizer {
@@ -920,7 +976,12 @@ pub const HfTokenizer = struct {
         });
         defer parsed.deinit();
 
-        const root = parsed.value;
+        return loadFromValue(allocator, parsed.value, options);
+    }
+
+    /// Build from a borrowed tokenizer configuration. Strings retained for
+    /// encoding or decoding are copied before this function returns.
+    pub fn loadFromValue(allocator: std.mem.Allocator, root: std.json.Value, options: LoadOptions) !*HfTokenizer {
         if (root != .object) return error.InvalidTokenizerJson;
 
         const self = try allocator.create(HfTokenizer);
@@ -976,8 +1037,13 @@ pub const HfTokenizer = struct {
             .metaspace_split = true,
             .metaspace_replacement = "\xe2\x96\x81", // ▁ (U+2581) in UTF-8
             .arena_strings = .empty,
+            .string_storage = &.{},
+            .string_storage_used = 0,
         };
         errdefer self.deinitSelf();
+        if (options.string_storage_bytes != 0) {
+            self.string_storage = allocator.alloc(u8, options.string_storage_bytes) catch &.{};
+        }
         self.added_trie = try AddedTokenTrie.init(allocator);
         self.unigram_trie = try VocabTrie.init(allocator);
 
@@ -1021,7 +1087,7 @@ pub const HfTokenizer = struct {
         if (root.object.get("normalizer")) |norm| {
             if (norm == .object) {
                 try self.parseNormalizer(norm.object, options.strict_unigram_normalizer);
-            } else if (options.strict_unigram_normalizer and self.model_type == .unigram and norm != .null)
+            } else if (norm != .null and (self.model_type == .word_piece or (options.strict_unigram_normalizer and self.model_type == .unigram)))
                 return error.InvalidTokenizerNormalizer;
         }
 
@@ -1081,6 +1147,12 @@ pub const HfTokenizer = struct {
         self: *HfTokenizer,
         bytes: []const u8,
     ) ![]const u8 {
+        if (self.string_storage.len - self.string_storage_used >= bytes.len) {
+            const dest = self.string_storage[self.string_storage_used..][0..bytes.len];
+            @memcpy(dest, bytes);
+            self.string_storage_used += bytes.len;
+            return dest;
+        }
         return self.adoptArenaString(try self.allocator.dupe(u8, bytes));
     }
 
@@ -1108,7 +1180,7 @@ pub const HfTokenizer = struct {
                     }
                 } else if (std.mem.eql(u8, t.string, "Sequence")) {
                     var saw_removed_inverted_split = false;
-                    var saw_qwen_byte_level_split = false;
+                    var byte_level_pretokenizer: ByteLevelPretokenizer = .gpt2;
                     // Preserve the Split semantics that precede ByteLevel. CLIP
                     // uses Removed+invert=true and intentionally discards the
                     // unmatched whitespace. Qwen and Llama use Isolated splits,
@@ -1121,12 +1193,10 @@ pub const HfTokenizer = struct {
                                         if (pt == .string) {
                                             if (std.mem.eql(u8, pt.string, "Split")) {
                                                 saw_removed_inverted_split = splitRemovesUnmatchedText(item.object);
-                                                saw_qwen_byte_level_split = splitUsesQwenByteLevelRegex(item.object);
+                                                byte_level_pretokenizer = splitByteLevelPretokenizer(item.object);
                                             } else if (std.mem.eql(u8, pt.string, "ByteLevel")) {
                                                 self.pre_tokenizer_type = if (saw_removed_inverted_split) .byte_level_split else .byte_level;
-                                                if (!saw_removed_inverted_split and saw_qwen_byte_level_split) {
-                                                    self.byte_level_pretokenizer = .qwen;
-                                                }
+                                                if (!saw_removed_inverted_split) self.byte_level_pretokenizer = byte_level_pretokenizer;
                                                 return;
                                             } else if (std.mem.eql(u8, pt.string, "Metaspace")) {
                                                 self.pre_tokenizer_type = .metaspace;
@@ -1155,20 +1225,23 @@ pub const HfTokenizer = struct {
             invert == .bool and invert.bool;
     }
 
-    fn splitUsesQwenByteLevelRegex(obj: std.json.ObjectMap) bool {
-        const behavior = obj.get("behavior") orelse return false;
-        const invert = obj.get("invert") orelse return false;
-        const pattern = obj.get("pattern") orelse return false;
+    fn splitByteLevelPretokenizer(obj: std.json.ObjectMap) ByteLevelPretokenizer {
+        const behavior = obj.get("behavior") orelse return .gpt2;
+        const invert = obj.get("invert") orelse return .gpt2;
+        const pattern = obj.get("pattern") orelse return .gpt2;
         if (behavior != .string or
             !std.mem.eql(u8, behavior.string, "Isolated") or
             invert != .bool or invert.bool or
             pattern != .object)
         {
-            return false;
+            return .gpt2;
         }
-        const regex = pattern.object.get("Regex") orelse return false;
-        return regex == .string and
-            std.mem.eql(u8, regex.string, qwen_byte_level_split_regex);
+        const regex = pattern.object.get("Regex") orelse return .gpt2;
+        if (regex != .string) return .gpt2;
+        if (std.mem.eql(u8, regex.string, qwen_byte_level_split_regex)) return .qwen;
+        if (std.mem.eql(u8, regex.string, qwen_marks_byte_level_split_regex)) return .qwen_with_marks;
+        if (std.mem.eql(u8, regex.string, unicode_cased_byte_level_split_regex)) return .unicode_cased;
+        return .gpt2;
     }
 
     fn inferModelType(obj: std.json.ObjectMap) ModelType {
@@ -1471,6 +1544,15 @@ pub const HfTokenizer = struct {
     }
 
     fn parseNormalizer(self: *HfTokenizer, obj: std.json.ObjectMap, strict_unigram: bool) anyerror!void {
+        if (self.model_type == .word_piece) {
+            var profile = unicode_normalizer.Profile{};
+            errdefer profile.deinit(self.allocator);
+            // Keep the complete ordered program, or reject it. Flattening a
+            // Sequence to flags can silently drop or reorder supported steps.
+            try profile.parseWordPiece(self.allocator, .{ .object = obj });
+            self.wordpiece_normalizer = profile;
+            return;
+        }
         if (self.model_type == .unigram) {
             // Parse transactionally. A legacy Sequence may have supported
             // steps before Precompiled/Lowercase; retaining just that prefix
@@ -1588,11 +1670,30 @@ pub const HfTokenizer = struct {
             const content = item.object.get("content") orelse continue;
             const id_val = item.object.get("id") orelse continue;
             if (content != .string or id_val != .integer) continue;
+            if (content.string.len == 0) continue;
 
             const id: i32 = @intCast(id_val.integer);
             const key = try self.dupeArenaString(content.string);
             try self.added_tokens.put(self.allocator, key, id);
             try self.added_trie.insert(self.allocator, key, id);
+            if (self.model_type == .word_piece) {
+                const normalized = if (item.object.get("normalized")) |flag| switch (flag) {
+                    .bool => flag.bool,
+                    else => return error.InvalidTokenizerAddedToken,
+                } else true;
+                const trie = if (normalized) &self.wordpiece_normalized_added else &self.wordpiece_raw_added;
+                const transformed = if (normalized) try self.wordpiece_normalizer.normalize(self.allocator, key) else null;
+                defer if (transformed) |value| self.allocator.free(value);
+                const match_key = if (transformed) |value| try self.dupeArenaString(value) else key;
+                if (match_key.len > 0) {
+                    if (trie.nodes.items.len == 0) trie.* = try AddedTokenTrie.init(self.allocator);
+                    // The reference builds normalized patterns in token-ID
+                    // order, so equal normalized spellings choose the first ID.
+                    const prior = trie.longestPrefixMatch(match_key);
+                    if (!normalized or prior == null or prior.?.len != match_key.len or id < prior.?.id)
+                        try trie.insert(self.allocator, match_key, id);
+                }
+            }
             if (item.object.get("special")) |special_value| {
                 if (special_value == .bool and special_value.bool) {
                     try self.special_token_ids.put(self.allocator, id, {});
@@ -1601,7 +1702,10 @@ pub const HfTokenizer = struct {
 
             // Also add to vocab/id_to_token if not present
             if (!self.vocab.contains(key)) {
-                try self.vocab.put(self.allocator, key, id);
+                // Added vocabulary belongs to the matcher, not WordPiece's
+                // subword model: injecting it can synthesize normalized=false
+                // tokens from text that never matched the original marker.
+                if (self.model_type != .word_piece) try self.vocab.put(self.allocator, key, id);
                 try self.id_to_token.put(self.allocator, id, key);
             }
 
@@ -1854,6 +1958,12 @@ pub const HfTokenizer = struct {
         const cache_reader = self.enterBpeCacheRead();
         defer if (cache_reader) |cache| self.leaveBpeCacheRead(cache);
 
+        if (self.model_type == .word_piece) {
+            var ids = std.ArrayListUnmanaged(i32).empty;
+            errdefer ids.deinit(allocator);
+            try self.encodeNormalizedProfile(allocator, text, &ids, &self.wordpiece_normalizer);
+            return ids.toOwnedSlice(allocator);
+        }
         if (self.bpe_normalizer.len != 0) {
             var ids = std.ArrayListUnmanaged(i32).empty;
             errdefer ids.deinit(allocator);
@@ -1900,6 +2010,8 @@ pub const HfTokenizer = struct {
         const cache_reader = self.enterBpeCacheRead();
         defer if (cache_reader) |cache| self.leaveBpeCacheRead(cache);
 
+        if (self.model_type == .word_piece)
+            return self.encodeNormalizedProfile(allocator, text, ids, &self.wordpiece_normalizer);
         if (self.bpe_normalizer.len != 0)
             return self.encodeNormalizedBpe(allocator, text, ids);
         if (self.unigram_normalizer.len != 0)
@@ -3860,6 +3972,17 @@ pub const HfTokenizer = struct {
         text: []const u8,
         ids: *std.ArrayListUnmanaged(i32),
     ) !void {
+        return self.encodeNormalizedProfile(allocator, text, ids, &self.bpe_normalizer);
+    }
+
+    fn encodeNormalizedProfile(
+        self: *HfTokenizer,
+        allocator: std.mem.Allocator,
+        text: []const u8,
+        ids: *std.ArrayListUnmanaged(i32),
+        profile: *const unicode_normalizer.Profile,
+    ) !void {
+        if (self.model_type == .word_piece) return self.encodeNormalizedWordPiece(allocator, text, ids);
         // Protect structural tokens before normalizing the text between them,
         // matching the checkpoint's normalized=false added-token markers.
         var cursor: usize = 0;
@@ -3870,9 +3993,36 @@ pub const HfTokenizer = struct {
                 continue;
             }
             const end = self.findNextAddedToken(text, cursor) orelse text.len;
-            const normalized = try self.bpe_normalizer.normalize(allocator, text[cursor..end]);
+            const normalized = try profile.normalize(allocator, text[cursor..end]);
             defer allocator.free(normalized);
             try self.encodeWithAddedTokens(allocator, normalized, ids);
+            cursor = end;
+        }
+    }
+
+    fn encodeNormalizedWordPiece(self: *HfTokenizer, allocator: std.mem.Allocator, text: []const u8, ids: *std.ArrayListUnmanaged(i32)) !void {
+        var cursor: usize = 0;
+        while (cursor < text.len) {
+            if (self.wordpiece_raw_added.longestPrefixMatch(text[cursor..])) |match| {
+                try ids.append(allocator, match.id);
+                cursor += match.len;
+                continue;
+            }
+            const end = self.wordpiece_raw_added.findNext(text, cursor) orelse text.len;
+            const owned = if (self.wordpiece_normalizer.len != 0) try self.wordpiece_normalizer.normalize(allocator, text[cursor..end]) else null;
+            defer if (owned) |value| allocator.free(value);
+            const normalized = owned orelse text[cursor..end];
+            var position: usize = 0;
+            while (position < normalized.len) {
+                if (self.wordpiece_normalized_added.longestPrefixMatch(normalized[position..])) |match| {
+                    try ids.append(allocator, match.id);
+                    position += match.len;
+                    continue;
+                }
+                const next = self.wordpiece_normalized_added.findNext(normalized, position) orelse normalized.len;
+                try self.encodeWordPiece(allocator, normalized[position..next], ids);
+                position = next;
+            }
             cursor = end;
         }
     }
@@ -4033,6 +4183,47 @@ pub const HfTokenizer = struct {
         return result;
     }
 
+    fn encodeAlignedWordPiece(self: *HfTokenizer, allocator: std.mem.Allocator, text: []const u8) !RawWordPieceEncoding {
+        var result = RawWordPieceEncoding{};
+        errdefer result.deinit(allocator);
+        var cursor: usize = 0;
+        while (cursor < text.len) {
+            if (self.wordpiece_raw_added.longestPrefixMatch(text[cursor..])) |match| {
+                try result.ids.append(allocator, match.id);
+                try result.offsets.append(allocator, .{ @intCast(cursor), @intCast(cursor + match.len) });
+                cursor += match.len;
+                continue;
+            }
+            const end = self.wordpiece_raw_added.findNext(text, cursor) orelse text.len;
+            var normalized = if (self.wordpiece_normalizer.len != 0) try self.wordpiece_normalizer.normalizeAligned(allocator, text[cursor..end]) else null;
+            defer if (normalized) |*value| value.deinit(allocator);
+            const normalized_text = if (normalized) |value| value.text else text[cursor..end];
+            if (normalized_text.len > std.math.maxInt(u32)) return error.InputTooLong;
+            var position: usize = 0;
+            while (position < normalized_text.len) {
+                if (self.wordpiece_normalized_added.longestPrefixMatch(normalized_text[position..])) |match| {
+                    const span: [2]u32 = if (normalized) |*value| value.sourceRange(position, position + match.len) else .{ @intCast(position), @intCast(position + match.len) };
+                    try result.ids.append(allocator, match.id);
+                    try result.offsets.append(allocator, .{ @intCast(cursor + span[0]), @intCast(cursor + span[1]) });
+                    position += match.len;
+                    continue;
+                }
+                const next = self.wordpiece_normalized_added.findNext(normalized_text, position) orelse normalized_text.len;
+                var raw = try self.encodeWordPieceWithOffsets(allocator, normalized_text[position..next]);
+                defer raw.deinit(allocator);
+                try result.ids.appendSlice(allocator, raw.ids.items);
+                try result.offsets.ensureUnusedCapacity(allocator, raw.offsets.items.len);
+                for (raw.offsets.items) |offset| {
+                    const span: [2]u32 = if (normalized) |*value| value.sourceRange(position + offset[0], position + offset[1]) else .{ @intCast(position + offset[0]), @intCast(position + offset[1]) };
+                    result.offsets.appendAssumeCapacity(.{ @intCast(cursor + span[0]), @intCast(cursor + span[1]) });
+                }
+                position = next;
+            }
+            cursor = end;
+        }
+        return result;
+    }
+
     fn encodeUnigramWithOffsets(self: *HfTokenizer, allocator: std.mem.Allocator, text: []const u8) !RawWordPieceEncoding {
         const words = try metaspacePreTokenizeWithOffsets(
             allocator,
@@ -4069,12 +4260,6 @@ pub const HfTokenizer = struct {
             return;
         }
 
-        // Check if the whole word is an added token
-        if (self.added_tokens.get(word)) |id| {
-            try ids.append(allocator, id);
-            return;
-        }
-
         // Stack scratch buffer for "##xxx" lookups. The continuing prefix is
         // written once; each iteration only updates the substring tail.
         var prefix_buf: [256]u8 = undefined;
@@ -4084,6 +4269,7 @@ pub const HfTokenizer = struct {
             @memcpy(prefix_buf[0..prefix.len], prefix);
         }
 
+        const initial_count = ids.items.len;
         var start: usize = 0;
         while (start < word.len) {
             var end = word.len;
@@ -4121,6 +4307,8 @@ pub const HfTokenizer = struct {
             }
 
             if (!found) {
+                // WordPiece rejects the whole word if any suffix is unknown.
+                ids.shrinkRetainingCapacity(initial_count);
                 try ids.append(allocator, self.special.unk_id);
                 return;
             }
@@ -4150,12 +4338,6 @@ pub const HfTokenizer = struct {
             return;
         }
 
-        if (self.added_tokens.get(lookup_word)) |id| {
-            try result.ids.append(allocator, id);
-            try result.offsets.append(allocator, .{ @intCast(word_start), @intCast(word_start + word.len) });
-            return;
-        }
-
         var prefix_buf: [256]u8 = undefined;
         const prefix = self.continuing_prefix;
         const prefix_buf_ok = prefix.len + lookup_word.len <= prefix_buf.len;
@@ -4163,6 +4345,7 @@ pub const HfTokenizer = struct {
             @memcpy(prefix_buf[0..prefix.len], prefix);
         }
 
+        const initial_count = result.ids.items.len;
         var start: usize = 0;
         while (start < lookup_word.len) {
             var end = lookup_word.len;
@@ -4201,6 +4384,8 @@ pub const HfTokenizer = struct {
             }
 
             if (!found) {
+                result.ids.shrinkRetainingCapacity(initial_count);
+                result.offsets.shrinkRetainingCapacity(initial_count);
                 try result.ids.append(allocator, self.special.unk_id);
                 try result.offsets.append(allocator, .{ @intCast(word_start), @intCast(word_start + word.len) });
                 return;
@@ -4287,10 +4472,10 @@ pub const HfTokenizer = struct {
         scratch: *BpeScratch,
     ) !void {
         try ids.ensureUnusedCapacity(allocator, (text.len / 3) + 8);
-        if (self.byte_level_pretokenizer == .qwen) {
+        if (self.byte_level_pretokenizer != .gpt2) {
             var start: usize = 0;
             while (start < text.len) {
-                const end = qwenPreTokenEnd(text, start);
+                const end = byteLevelSplitEnd(self.byte_level_pretokenizer, text, start);
                 try self.bpeEncodeWord(allocator, text[start..end], ids, scratch);
                 start = end;
             }
@@ -5579,9 +5764,9 @@ pub const HfTokenizer = struct {
         }
         var count: usize = 0;
         var start: usize = 0;
-        if (self.byte_level_pretokenizer == .qwen) {
+        if (self.byte_level_pretokenizer != .gpt2) {
             while (start < text.len) {
-                start = qwenPreTokenEnd(text, start);
+                start = byteLevelSplitEnd(self.byte_level_pretokenizer, text, start);
                 count +|= 1;
             }
             return count;
@@ -5976,6 +6161,18 @@ pub const HfTokenizer = struct {
             return error.InvalidParallelBpeConfig;
         }
         self.parallel_bpe_config = config;
+    }
+
+    pub const FixedCacheCharge = struct { observer_id: usize, bytes: usize };
+
+    /// The installed tables remain allocated until teardown. Configuration
+    /// finishes before publication. Entry and parallel workspace lifetimes
+    /// are independent of the tables.
+    pub fn fixedCacheCharge(self: *const HfTokenizer) ?FixedCacheCharge {
+        const cache = self.bpe_cache orelse return null;
+        if (cache.resource_budget == null) return null;
+        const bulk = if (cache.bulk_slots) |slots| slots.len * @sizeOf(std.atomic.Value(usize)) else 0;
+        return .{ .observer_id = self.cache_resource_budget_observer_id, .bytes = @sizeOf(BpeCache) + bulk };
     }
 
     pub fn bpeCacheStats(self: *const HfTokenizer) BpeCacheStats {
@@ -7106,15 +7303,7 @@ pub const HfTokenizer = struct {
                 } else if (self.vocab.get(bytes)) |id| {
                     try ids.append(allocator, id);
                 } else if (self.byte_fallback) {
-                    for (bytes) |byte| {
-                        var hex_buf: [6]u8 = undefined;
-                        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch continue;
-                        if (self.vocab.get(hex)) |id| {
-                            try ids.append(allocator, id);
-                        } else {
-                            try ids.append(allocator, self.special.unk_id);
-                        }
-                    }
+                    try self.appendBpeFallbackBytes(allocator, ids, bytes);
                 } else {
                     try ids.append(allocator, self.special.unk_id);
                 }
@@ -7183,18 +7372,7 @@ pub const HfTokenizer = struct {
             const end_cp = @min(start + cp_len, word.len);
             const piece = word[start..end_cp];
             if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7234,18 +7412,7 @@ pub const HfTokenizer = struct {
             if (self.vocab.get(piece)) |id| {
                 try ids.append(allocator, id);
             } else if (self.byte_fallback) {
-                for (piece) |byte| {
-                    var buf: [6]u8 = undefined;
-                    const hex = std.fmt.bufPrint(&buf, "<0x{X:0>2}>", .{byte}) catch {
-                        try ids.append(allocator, self.special.unk_id);
-                        continue;
-                    };
-                    if (self.vocab.get(hex)) |id| {
-                        try ids.append(allocator, id);
-                    } else {
-                        try ids.append(allocator, self.special.unk_id);
-                    }
-                }
+                try self.appendBpeFallbackBytes(allocator, ids, piece);
             } else {
                 try ids.append(allocator, self.special.unk_id);
             }
@@ -7306,6 +7473,14 @@ pub const HfTokenizer = struct {
     }
 
     fn encodeGeneration(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return encodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, true);
+    }
+
+    fn encodeGenerationUnpadded(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool) anyerror!@import("tokenizer.zig").EncodeResult {
+        return encodeGenerationWithPadding(ptr, allocator, text, max_length, add_bos_token, false);
+    }
+
+    fn encodeGenerationWithPadding(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, add_bos_token: bool, padded: bool) anyerror!@import("tokenizer.zig").EncodeResult {
         const self: *HfTokenizer = @ptrCast(@alignCast(ptr));
         var raw = std.ArrayListUnmanaged(i32).empty;
         defer raw.deinit(allocator);
@@ -7329,9 +7504,10 @@ pub const HfTokenizer = struct {
         const prepend_bos = add_bos_token and tok_iface.specialTokens().cls_id >= 0 and max_length > 0;
         const available = if (prepend_bos) max_length - 1 else max_length;
         const token_count = @min(raw_ids.len, available);
-        const ids = try allocator.alloc(i32, max_length);
+        const output_len = if (padded) max_length else token_count + @intFromBool(prepend_bos);
+        const ids = try allocator.alloc(i32, output_len);
         errdefer allocator.free(ids);
-        const mask = try allocator.alloc(i32, max_length);
+        const mask = try allocator.alloc(i32, output_len);
 
         var pos: usize = 0;
         if (prepend_bos) {
@@ -7343,7 +7519,7 @@ pub const HfTokenizer = struct {
             ids[pos + i] = raw_ids[i];
             mask[pos + i] = 1;
         }
-        for (pos + token_count..max_length) |i| {
+        for (pos + token_count..output_len) |i| {
             ids[i] = tok_iface.specialTokens().pad_id;
             mask[i] = 0;
         }
@@ -7365,13 +7541,8 @@ pub const HfTokenizer = struct {
 
     fn encodeForModelWithPadding(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8, max_length: usize, padded: bool) anyerror!@import("tokenizer.zig").EncodeResult {
         const self: *HfTokenizer = @ptrCast(@alignCast(ptr));
-        if (self.model_type == .word_piece and self.pre_tokenizer_type == .bert) {
-            var raw = try self.encodeWordPieceWithOffsets(allocator, text);
-            defer raw.deinit(allocator);
-            return HfTokenizer.wrapModelEncodingWithOffsets(self, allocator, raw.ids.items, raw.offsets.items, max_length, padded);
-        }
-        if (self.model_type == .unigram and self.pre_tokenizer_type == .metaspace and self.metaspace_split and self.unigram_normalizer.len == 0) {
-            var raw = try self.encodeUnigramWithOffsets(allocator, text);
+        if (try self.encodeWithOffsets(allocator, text)) |encoded| {
+            var raw = encoded;
             defer raw.deinit(allocator);
             return HfTokenizer.wrapModelEncodingWithOffsets(self, allocator, raw.ids.items, raw.offsets.items, max_length, padded);
         }
@@ -7587,24 +7758,10 @@ pub const HfTokenizer = struct {
             try ids.append(allocator, id);
             return;
         }
-        if (self.byte_fallback) {
-            var complete = true;
-            for (piece) |byte| {
-                var buffer: [6]u8 = undefined;
-                const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                if (!self.vocab.contains(key)) {
-                    complete = false;
-                    break;
-                }
-            }
-            if (complete) {
-                for (piece) |byte| {
-                    var buffer: [6]u8 = undefined;
-                    const key = try std.fmt.bufPrint(&buffer, "<0x{X:0>2}>", .{byte});
-                    try ids.append(allocator, self.vocab.get(key).?);
-                }
-                return;
-            }
+        if (self.byte_fallback) fallback: {
+            for (piece) |byte| if (self.byteFallbackId(byte) == null) break :fallback;
+            for (piece) |byte| try ids.append(allocator, self.byteFallbackId(byte).?);
+            return;
         }
         try ids.append(allocator, self.unigram_unk_id);
     }
@@ -7713,20 +7870,48 @@ pub const HfTokenizer = struct {
     // Decoding
     // =====================================================================
 
-    fn byteFallbackValue(self: *const HfTokenizer, token: []const u8) ?u8 {
-        if (!self.byte_fallback or token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
+    fn parseByteFallbackPiece(token: []const u8) ?u8 {
+        if (token.len != 6 or !std.mem.startsWith(u8, token, "<0x") or token[5] != '>') return null;
         return std.fmt.parseInt(u8, token[3..5], 16) catch null;
+    }
+
+    pub fn registerTypedByteFallback(self: *HfTokenizer, id: i32, token: []const u8) !void {
+        const byte = parseByteFallbackPiece(token) orelse return;
+        const typed = &self.typed_byte_ids.?;
+        try typed.by_id.put(self.allocator, id, {});
+        typed.by_byte[byte] = id;
+    }
+
+    fn byteFallbackId(self: *const HfTokenizer, byte: u8) ?i32 {
+        if (self.typed_byte_ids) |*typed| {
+            const id = typed.by_byte[byte];
+            return if (id >= 0) id else null;
+        }
+        var hex_buf: [6]u8 = undefined;
+        const hex = std.fmt.bufPrint(&hex_buf, "<0x{X:0>2}>", .{byte}) catch unreachable;
+        return self.vocab.get(hex);
+    }
+
+    fn appendBpeFallbackBytes(self: *const HfTokenizer, allocator: std.mem.Allocator, ids: *std.ArrayListUnmanaged(i32), bytes: []const u8) !void {
+        for (bytes) |byte| try ids.append(allocator, self.byteFallbackId(byte) orelse self.special.unk_id);
+    }
+
+    fn byteFallbackValue(self: *const HfTokenizer, id: i32, token: []const u8) ?u8 {
+        if (!self.byte_fallback) return null;
+        const byte = parseByteFallbackPiece(token) orelse return null;
+        if (self.typed_byte_ids) |*typed| if (!typed.by_id.contains(id)) return null;
+        return byte;
     }
     fn tokenPieceForVTable(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ?Tokenizer.TokenPiece {
         const bytes = self.tokenBytes(allocator, id) catch return null;
-        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(token) != null else false;
+        const fallback = if (self.id_to_token.get(id)) |token| self.byteFallbackValue(id, token) != null else false;
         return .{ .bytes = bytes, .is_byte_fallback = fallback };
     }
 
     fn tokenBytes(self: *HfTokenizer, allocator: std.mem.Allocator, id: i32) ![]u8 {
         const token = self.id_to_token.get(id) orelse return allocator.dupe(u8, "");
         if (self.added_tokens.contains(token)) return allocator.dupe(u8, "");
-        if (self.byteFallbackValue(token)) |byte| return allocator.dupe(u8, &.{byte});
+        if (self.byteFallbackValue(id, token)) |byte| return allocator.dupe(u8, &.{byte});
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
         switch (self.model_type) {
@@ -7768,10 +7953,22 @@ pub const HfTokenizer = struct {
         var result = std.ArrayListUnmanaged(u8).empty;
         errdefer result.deinit(allocator);
 
+        const metaspace = self.model_type == .unigram or
+            (self.model_type == .bpe and (self.pre_tokenizer_type == .metaspace or self.replace_space_with != null));
+        var normalized_end: usize = 0;
         for (token_ids) |id| {
             if (self.id_to_token.get(id)) |token| {
                 // Skip special tokens in decode output
                 if (self.added_tokens.contains(token)) continue;
+
+                if (self.byteFallbackValue(id, token)) |byte| {
+                    // Only vocabulary text goes through metaspace normalization.
+                    // A literal scalar assembled from bytes (including ▁) stays intact.
+                    if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
+                    try result.append(allocator, byte);
+                    normalized_end = result.items.len;
+                    continue;
+                }
 
                 switch (self.model_type) {
                     .word_piece => {
@@ -7806,16 +8003,7 @@ pub const HfTokenizer = struct {
             }
         }
 
-        // For metaspace/unigram or BPE with ▁ normalizer: replace ▁ with spaces and strip leading space
-        if (self.model_type == .unigram or
-            (self.model_type == .bpe and self.pre_tokenizer_type == .metaspace) or
-            (self.model_type == .bpe and self.replace_space_with != null))
-        {
-            const cleaned = try replaceMetaspaceWithPrefix(allocator, result.items, self.metaspace_replacement, at_start);
-            result.deinit(allocator);
-            return cleaned;
-        }
-
+        if (metaspace) result.items.len = normalized_end + replaceMetaspaceInPlace(result.items[normalized_end..], self.metaspace_replacement, at_start and normalized_end == 0);
         return try result.toOwnedSlice(allocator);
     }
 
@@ -7862,19 +8050,24 @@ pub const HfTokenizer = struct {
 
     pub fn deinitSelf(self: *HfTokenizer) void {
         const allocator = self.allocator;
+        self.wordpiece_normalizer.deinit(allocator);
         self.unigram_normalizer.deinit(allocator);
         self.bpe_normalizer.deinit(allocator);
         for (self.arena_strings.items) |s| {
             allocator.free(s);
         }
         self.arena_strings.deinit(allocator);
+        allocator.free(self.string_storage);
         if (self.template_prepend_ids.len > 0) allocator.free(self.template_prepend_ids);
         if (self.template_append_ids.len > 0) allocator.free(self.template_append_ids);
         self.vocab.deinit(allocator);
         self.id_to_token.deinit(allocator);
+        if (self.typed_byte_ids) |*typed| typed.by_id.deinit(allocator);
         self.added_tokens.deinit(allocator);
         self.special_token_ids.deinit(allocator);
         self.added_trie.deinit(allocator);
+        self.wordpiece_raw_added.deinit(allocator);
+        self.wordpiece_normalized_added.deinit(allocator);
         self.merge_ranks.deinit(allocator);
         self.merge_pairs.deinit(allocator);
         if (self.bpe_cache) |cache| {
@@ -7972,16 +8165,7 @@ fn adjustedOffset(pos: usize, prefix_len: usize, word_len: usize) usize {
 /// HF tokenizers' `_is_chinese_char`: CJK Unified Ideographs and the
 /// Extension A-F / Compatibility blocks. Deliberately narrower than "any CJK
 /// script" — it does not cover hiragana/katakana/hangul, matching HF exactly.
-fn isChineseChar(cp: u21) bool {
-    return (cp >= 0x4E00 and cp <= 0x9FFF) or
-        (cp >= 0x3400 and cp <= 0x4DBF) or
-        (cp >= 0x20000 and cp <= 0x2A6DF) or
-        (cp >= 0x2A700 and cp <= 0x2B73F) or
-        (cp >= 0x2B740 and cp <= 0x2B81F) or
-        (cp >= 0x2B820 and cp <= 0x2CEAF) or
-        (cp >= 0xF900 and cp <= 0xFAFF) or
-        (cp >= 0x2F800 and cp <= 0x2FA1F);
-}
+const isChineseChar = unicode_normalizer.isChineseChar;
 
 /// Non-ASCII whitespace for the BERT pre-tokenizer. ASCII whitespace is
 /// handled by the existing `std.ascii.isWhitespace` fast path; this reuses
@@ -8367,21 +8551,32 @@ fn qwenContractionLen(text: []const u8) ?usize {
     return null;
 }
 
+// Qwen4 includes Unicode combining marks in word runs. Keep older
+// tokenizer signatures on their original classification.
+fn splitCharAt(comptime word_marks: bool, text: []const u8, pos: usize) Gpt2Char {
+    const c = gpt2CharAt(text, pos);
+    if (word_marks and c.class == .other and c.len > 1) {
+        const cp = std.unicode.utf8Decode(text[pos..][0..c.len]) catch return c;
+        if (unicode_classes.caseOverride(cp) == .mark) return .{ .class = .letter, .len = c.len };
+    }
+    return c;
+}
+
 /// Return the next boundary for Qwen3-VL's exact Split regex. Keeping this
 /// scanner separate from GPT-2 is important: Qwen emits one numeric codepoint
 /// per pretoken, permits one non-CR/LF prefix before a letter run, and attaches
 /// CR/LF runs to preceding punctuation. Those distinctions change BPE merges.
-fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
+fn qwenPreTokenEnd(comptime word_marks: bool, text: []const u8, start: usize) usize {
     std.debug.assert(start < text.len);
     if (qwenContractionLen(text[start..])) |contraction_len| {
         return start + contraction_len;
     }
 
-    const first = gpt2CharAt(text, start);
+    const first = splitCharAt(word_marks, text, start);
     if (first.class == .letter) {
         var end = start + first.len;
         while (end < text.len) {
-            const next = gpt2CharAt(text, end);
+            const next = splitCharAt(word_marks, text, end);
             if (next.class != .letter) break;
             end += next.len;
         }
@@ -8393,11 +8588,11 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     if (text[start] != '\r' and text[start] != '\n' and
         first.class != .number and next_start < text.len)
     {
-        const next = gpt2CharAt(text, next_start);
+        const next = splitCharAt(word_marks, text, next_start);
         if (next.class == .letter) {
             var end = next_start + next.len;
             while (end < text.len) {
-                const letter = gpt2CharAt(text, end);
+                const letter = splitCharAt(word_marks, text, end);
                 if (letter.class != .letter) break;
                 end += letter.len;
             }
@@ -8408,21 +8603,25 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     // \p{N} intentionally matches exactly one Unicode numeric codepoint.
     if (first.class == .number) return next_start;
 
-    //  ?[^\s\p{L}\p{N}]+[\r\n]*
+    return splitPunctuationOrSpaceEnd(word_marks, text, start, first, false);
+}
+
+fn splitPunctuationOrSpaceEnd(comptime word_marks: bool, text: []const u8, start: usize, first: Gpt2Char, slash_tail: bool) usize {
+    const next_start = start + first.len;
     var punctuation_start = start;
     if (text[start] == ' ' and next_start < text.len and
-        gpt2CharAt(text, next_start).class == .other)
+        splitCharAt(word_marks, text, next_start).class == .other)
     {
         punctuation_start = next_start;
     }
-    if (gpt2CharAt(text, punctuation_start).class == .other) {
+    if (splitCharAt(word_marks, text, punctuation_start).class == .other) {
         var end = punctuation_start;
         while (end < text.len) {
-            const punctuation = gpt2CharAt(text, end);
+            const punctuation = splitCharAt(word_marks, text, end);
             if (punctuation.class != .other) break;
             end += punctuation.len;
         }
-        while (end < text.len and (text[end] == '\r' or text[end] == '\n')) {
+        while (end < text.len and (text[end] == '\r' or text[end] == '\n' or (slash_tail and text[end] == '/'))) {
             end += 1;
         }
         return end;
@@ -8435,7 +8634,7 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
         else
             null;
         while (end < text.len) {
-            const whitespace = gpt2CharAt(text, end);
+            const whitespace = splitCharAt(word_marks, text, end);
             if (whitespace.class != .whitespace) break;
             if (text[end] == '\r' or text[end] == '\n') {
                 last_crlf_end = end + whitespace.len;
@@ -8460,6 +8659,127 @@ fn qwenPreTokenEnd(text: []const u8, start: usize) usize {
     // Invalid UTF-8 is classified as punctuation above. Retain an explicit
     // progress fallback so malformed inputs can never stall tokenization.
     return next_start;
+}
+
+const UnicodeLetterCase = enum { upper, lower, either, neither };
+
+fn unicodeLetterCase(codepoint: u21) UnicodeLetterCase {
+    if (codepoint < 0x80) {
+        const c: u8 = @intCast(codepoint);
+        if (std.ascii.isUpper(c)) return .upper;
+        if (std.ascii.isLower(c)) return .lower;
+        return .neither;
+    }
+    return switch (unicode_classes.caseOverride(codepoint)) {
+        .lower => .lower,
+        .upper => .upper,
+        .mark => .either,
+        .none => if (unicode_classes.classify(codepoint) == .letter) .either else .neither,
+    };
+}
+
+fn casedCharAt(text: []const u8, pos: usize) struct { case: UnicodeLetterCase, len: usize } {
+    const first = text[pos];
+    if (first < 0x80) return .{ .case = unicodeLetterCase(first), .len = 1 };
+    const len: usize = std.unicode.utf8ByteSequenceLength(first) catch
+        return .{ .case = .neither, .len = 1 };
+    if (len > text.len - pos) return .{ .case = .neither, .len = 1 };
+    const codepoint = std.unicode.utf8Decode(text[pos..][0..len]) catch
+        return .{ .case = .neither, .len = 1 };
+    return .{ .case = unicodeLetterCase(codepoint), .len = len };
+}
+
+const CasedWord = struct {
+    ending_in_lower: ?usize = null,
+    beginning_in_upper: ?usize = null,
+};
+
+// The regex tries upper* lower+ before upper+ lower*. Uncased letters and
+// marks are in both classes, so the first arm can backtrack to the last one.
+fn casedWordEnds(text: []const u8, start: usize) CasedWord {
+    var end = start;
+    var ambiguous_end: ?usize = null;
+    var saw_upper = false;
+    while (end < text.len) {
+        const c = casedCharAt(text, end);
+        const kind = c.case;
+        if (kind != .upper and kind != .either) break;
+        end += c.len;
+        if (kind == .either) ambiguous_end = end;
+        saw_upper = true;
+    }
+    const lower_start = end;
+    while (end < text.len) {
+        const c = casedCharAt(text, end);
+        const kind = c.case;
+        if (kind != .lower and kind != .either) break;
+        end += c.len;
+    }
+    return .{
+        .ending_in_lower = if (end > lower_start) end else ambiguous_end,
+        .beginning_in_upper = if (saw_upper) end else null,
+    };
+}
+
+fn unicodeCasedPreTokenEnd(text: []const u8, start: usize) usize {
+    const first = gpt2CharAt(text, start);
+    const next_start = start + first.len;
+    const prefixed = if (first.class != .letter and first.class != .number and
+        text[start] != '\r' and text[start] != '\n')
+        casedWordEnds(text, next_start)
+    else
+        CasedWord{};
+    const word_end = prefixed.ending_in_lower orelse blk: {
+        const unprefixed = casedWordEnds(text, start);
+        break :blk unprefixed.ending_in_lower orelse
+            prefixed.beginning_in_upper orelse unprefixed.beginning_in_upper;
+    };
+    if (word_end) |end| return end + (qwenContractionLen(text[end..]) orelse 0);
+
+    if (first.class == .number) {
+        var end = next_start;
+        for (0..2) |_| {
+            if (end == text.len) break;
+            const next = gpt2CharAt(text, end);
+            if (next.class != .number) break;
+            end += next.len;
+        }
+        return end;
+    }
+    return splitPunctuationOrSpaceEnd(false, text, start, first, true);
+}
+
+fn byteLevelSplitEnd(mode: ByteLevelPretokenizer, text: []const u8, start: usize) usize {
+    return switch (mode) {
+        .gpt2 => gpt2PreTokenEnd(text, start),
+        .qwen => qwenPreTokenEnd(false, text, start),
+        .qwen_with_marks => qwenPreTokenEnd(true, text, start),
+        .unicode_cased => unicodeCasedPreTokenEnd(text, start),
+    };
+}
+
+test "ByteLevel cased Unicode split preserves checkpoint regex priority" {
+    const a = std.testing.allocator;
+    const spec = try std.json.Stringify.valueAlloc(a, .{
+        .behavior = "Isolated",
+        .invert = false,
+        .pattern = .{ .Regex = unicode_cased_byte_level_split_regex },
+    }, .{});
+    defer a.free(spec);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, spec, .{});
+    defer parsed.deinit();
+    const mode = HfTokenizer.splitByteLevelPretokenizer(parsed.value.object);
+    try std.testing.expectEqual(ByteLevelPretokenizer.unicode_cased, mode);
+    const input = "HTTPServer helloWorld 中文ABC 1234567 isn't!?\r\n/after";
+    const expected = [_][]const u8{ "HTTPServer", " hello", "World", " 中文", "ABC", " ", "123", "456", "7", " isn't", "!?\r\n/", "after" };
+    var start: usize = 0;
+    for (expected) |piece| {
+        try std.testing.expect(start < input.len);
+        const end = byteLevelSplitEnd(mode, input, start);
+        try std.testing.expectEqualStrings(piece, input[start..end]);
+        start = end;
+    }
+    try std.testing.expectEqual(input.len, start);
 }
 
 const Gpt2AsciiClassMasks = struct {
@@ -9223,24 +9543,29 @@ fn replaceMetaspace(allocator: std.mem.Allocator, text: []const u8, replacement:
     return replaceMetaspaceWithPrefix(allocator, text, replacement, true);
 }
 fn replaceMetaspaceWithPrefix(allocator: std.mem.Allocator, text: []const u8, replacement: []const u8, strip_leading: bool) ![]u8 {
-    var result = std.ArrayListUnmanaged(u8).empty;
-    errdefer result.deinit(allocator);
-    var i: usize = 0;
-    var at_start = strip_leading;
-    while (i < text.len) {
-        if (i + replacement.len <= text.len and std.mem.eql(u8, text[i .. i + replacement.len], replacement)) {
-            if (!at_start) {
-                try result.append(allocator, ' ');
+    const bytes = try allocator.dupe(u8, text);
+    errdefer allocator.free(bytes);
+    return allocator.realloc(bytes, replaceMetaspaceInPlace(bytes, replacement, strip_leading));
+}
+
+fn replaceMetaspaceInPlace(bytes: []u8, replacement: []const u8, strip_leading: bool) usize {
+    if (replacement.len == 0) return bytes.len;
+    var read: usize = 0;
+    var written: usize = 0;
+    while (read < bytes.len) {
+        if (std.mem.startsWith(u8, bytes[read..], replacement)) {
+            if (read != 0 or !strip_leading) {
+                bytes[written] = ' ';
+                written += 1;
             }
-            i += replacement.len;
-            at_start = false;
+            read += replacement.len;
         } else {
-            try result.append(allocator, text[i]);
-            i += 1;
-            at_start = false;
+            bytes[written] = bytes[read];
+            written += 1;
+            read += 1;
         }
     }
-    return try result.toOwnedSlice(allocator);
+    return written;
 }
 
 fn unicodeToByte(cp: u21) ?u8 {
@@ -9911,15 +10236,19 @@ test "real tokenizer.json golden values" {
     const Case = struct { text: []const u8, expected: []const i32 };
     const cases = [_]Case{
         .{ .text = "hello world", .expected = &.{ 7592, 2088 } },
+        // Independent tokenizers==0.22.1, identical checked-in tokenizer.json,
+        // padding/truncation disabled and add_special_tokens=false.
+        .{ .text = "Café 世界!", .expected = &.{ 7668, 1745, 100, 999 } },
+        .{ .text = "CAFÉ cafe\u{301} 世界!", .expected = &.{ 7668, 7668, 1745, 100, 999 } },
+        .{ .text = "İΣẮ が ば ぱ", .expected = &.{ 1045, 29733, 2050, 1651, 1672, 1672 } },
+        .{ .text = "a\x00b\u{200d}c\u{a0}d", .expected = &.{ 5925, 1040 } },
+        .{ .text = "Antfly maintains counterrevolutionary representations. Café 世界! ", .expected = &.{ 14405, 14151, 9319, 4675, 2890, 6767, 7630, 3508, 5649, 15066, 1012, 7668, 1745, 100, 999 } },
+        .{ .text = "Antfly maintains counterrevolutionary representations. Plain text! ", .expected = &.{ 14405, 14151, 9319, 4675, 2890, 6767, 7630, 3508, 5649, 15066, 1012, 5810, 3793, 999 } },
         .{ .text = "testing", .expected = &.{5604} },
         .{ .text = "machine learning", .expected = &.{ 3698, 4083 } },
         .{ .text = "The quick brown fox jumps over the lazy dog.", .expected = &.{ 1996, 4248, 2829, 4419, 14523, 2058, 1996, 13971, 3899, 1012 } },
         // #933: unspaced Japanese sentence — was 1 token (whole sentence as
         // one [UNK]); reference (HF `tokenizers`, same tokenizer.json) is 16.
-        // (Picked a sentence with no voiced/handakuten kana: those normalize
-        // through BertNormalizer's accent-stripping step, which is a
-        // separate, not-yet-implemented gap — see the NFD/strip_accents note
-        // in the patch plan's Risks section.)
         .{
             .text = "私は毎日日本語を勉強しています。",
             .expected = &.{ 100, 1672, 100, 1864, 1864, 1876, 1950, 1690, 100, 100, 1657, 30191, 30173, 30203, 30184, 1636 },
@@ -9947,6 +10276,10 @@ test "real tokenizer.json golden values" {
         for (tc.expected, 0..) |expected_id, i| {
             try std.testing.expectEqual(expected_id, ids[i]);
         }
+        var reused = std.ArrayListUnmanaged(i32).empty;
+        defer reused.deinit(allocator);
+        try tok.encodeInto(allocator, tc.text, &reused);
+        try std.testing.expectEqualSlices(i32, tc.expected, reused.items);
     }
 
     const special = tok.getSpecialTokens();
@@ -10306,6 +10639,7 @@ test "worker BPE caches honor external resource-budget denial" {
             .observe = Budget.observe,
         },
     });
+    try std.testing.expectEqual(HfTokenizer.FixedCacheCharge{ .observer_id = tok.cache_resource_budget_observer_id, .bytes = base_bytes }, tok.fixedCacheCharge().?);
     try tok.configureParallelBpe(.{
         .worker_cache_count = 4,
         .worker_cache_slots = 1024,
@@ -11820,6 +12154,27 @@ test "BPE NFC normalization releases every failed allocation" {
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, bpeNfcAllocationFailure, .{});
 }
 
+test "Inkling 2 Mini released ByteLevel tokenizer matches the reference prompt lengths" {
+    const a = std.testing.allocator;
+    const path = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_TOKENIZER_JSON") orelse return error.SkipZigTest;
+    const tokenizer = try HfTokenizer.loadFromDir(a, std.Io.Dir.cwd(), std.testing.io, path);
+    defer tokenizer.deinitSelf();
+    try std.testing.expectEqual(ByteLevelPretokenizer.unicode_cased, tokenizer.byte_level_pretokenizer);
+    const prefix = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>";
+    const suffix = "<|end_message|><|message_model|><|content_text|>";
+    const short = try tokenizer.encode(a, prefix ++ "What is 2 plus 2? Answer with one number." ++ suffix);
+    defer a.free(short);
+    try std.testing.expectEqual(@as(usize, 28), short.len);
+    var prompt: std.ArrayList(u8) = .empty;
+    defer prompt.deinit(a);
+    try prompt.appendSlice(a, prefix ++ "Remember that the lookup key is 271.\n");
+    for (0..530) |_| try prompt.appendSlice(a, "The sky is blue today. The grass is green.\n");
+    try prompt.appendSlice(a, "\nWhat is the lookup key? Answer with one number." ++ suffix);
+    const long = try tokenizer.encode(a, prompt.items);
+    defer a.free(long);
+    try std.testing.expectEqual(@as(usize, 6396), long.len);
+}
+
 test "GLiNER2.5 family pinned full tokenizers match multilingual golden IDs" {
     const a = std.testing.allocator;
     const root = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_FAMILY_TOKENIZER_DIR") orelse return error.SkipZigTest;
@@ -12298,6 +12653,25 @@ test "isolated Sequence Split preserves Qwen whitespace through ByteLevel" {
     try std.testing.expectEqualStrings("Okay let see\n", text);
 }
 
+test "Qwen4 split keeps combining marks and repeated newlines in the release token boundaries" {
+    const a = std.testing.allocator;
+    const spec = try std.json.Stringify.valueAlloc(a, .{ .behavior = "Isolated", .invert = false, .pattern = .{ .Regex = qwen_marks_byte_level_split_regex } }, .{});
+    defer a.free(spec);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, spec, .{});
+    defer parsed.deinit();
+    const mode = HfTokenizer.splitByteLevelPretokenizer(parsed.value.object);
+    try std.testing.expectEqual(ByteLevelPretokenizer.qwen_with_marks, mode);
+    const input = "a\u{301} ?!\u{301}x\n\n56";
+    const expected = [_][]const u8{ "a\u{301}", " ?!", "\u{301}x", "\n\n", "5", "6" };
+    var at: usize = 0;
+    for (expected) |part| {
+        const end = byteLevelSplitEnd(mode, input, at);
+        try std.testing.expectEqualStrings(part, input[at..end]);
+        at = end;
+    }
+    try std.testing.expectEqual(input.len, at);
+}
+
 test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
     const input = "We'RE QWEN42?\n<Document: Mars>\tOK  tail\r\n  ";
     const expected = [_][]const u8{
@@ -12320,7 +12694,7 @@ test "Qwen ByteLevel Split scanner matches reference regex boundaries" {
 
     var start: usize = 0;
     for (expected) |piece| {
-        const end = qwenPreTokenEnd(input, start);
+        const end = qwenPreTokenEnd(false, input, start);
         try std.testing.expectEqualStrings(piece, input[start..end]);
         start = end;
     }
@@ -12629,4 +13003,230 @@ test "raw token bytes retain metaspace and split byte fallback without sequence 
     const byte = try tokenizer.tokenBytes(a, 5);
     defer a.free(byte);
     try std.testing.expectEqualSlices(u8, &.{0xc3}, byte);
+    const joined = try tokenizer.decode(a, &.{ 2, 5, 6, 2 });
+    defer a.free(joined);
+    try std.testing.expectEqualStrings("1é 1", joined);
+}
+
+const ordered_wordpiece_model =
+    \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[PAD]":0,"hello":1,"HELLO":2,"world":3,"WORLD":4,"cafe":5,"café":6,"Café":7,"世":8,"界":9,"世界":10,"##world":11,"é":12,"e":13,"##́":14,"[UNK]":100,"[CLS]":101,"[SEP]":102}},"pre_tokenizer":{"type":"BertPreTokenizer"},"post_processor":{"type":"BertProcessing","cls":["[CLS]",101],"sep":["[SEP]",102]},"added_tokens":[{"id":101,"content":"[CLS]","normalized":false,"special":true},{"id":50,"content":"hello world","normalized":true,"special":false}],"normalizer":
+;
+
+fn checkOrderedWordPiece(a: std.mem.Allocator, normalizer: []const u8, text: []const u8, expected: []const i32) !void {
+    const json = try std.fmt.allocPrint(a, "{s}{s}}}", .{ ordered_wordpiece_model, normalizer });
+    defer a.free(json);
+    const tok = try HfTokenizer.loadFromBytes(a, json);
+    defer tok.deinitSelf();
+    try checkWordPiecePaths(a, tok, text, expected);
+}
+
+fn checkWordPiecePaths(a: std.mem.Allocator, tok: *HfTokenizer, text: []const u8, expected: []const i32) !void {
+    const ids = try tok.tokenizer().encode(a, text);
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(i32, expected, ids);
+    var reused = std.ArrayListUnmanaged(i32).empty;
+    defer reused.deinit(a);
+    try tok.tokenizer().encodeInto(a, text, &reused);
+    try std.testing.expectEqualSlices(i32, expected, reused.items);
+    {
+        var offsets = (try tok.encodeWithOffsets(a, text)) orelse return error.TestUnexpectedResult;
+        defer offsets.deinit(a);
+        try std.testing.expectEqualSlices(i32, expected, offsets.ids.items);
+        for (offsets.offsets.items) |span| {
+            try std.testing.expect(span[0] <= span[1] and span[1] <= text.len);
+        }
+    }
+    inline for (.{ true, false }) |padded| {
+        var model = if (padded)
+            try tok.tokenizer().encodeForModel(a, text, expected.len + 4)
+        else
+            try tok.tokenizer().encodeForModelUnpadded(a, text, expected.len + 4);
+        defer model.deinit();
+        try std.testing.expectEqual(@as(i32, 101), model.ids[0]);
+        try std.testing.expectEqualSlices(i32, expected, model.ids[1 .. expected.len + 1]);
+        try std.testing.expectEqual(@as(i32, 102), model.ids[expected.len + 1]);
+        for (model.attention_mask[0 .. expected.len + 2]) |mask| try std.testing.expectEqual(@as(i32, 1), mask);
+        for (model.attention_mask[expected.len + 2 ..]) |mask| try std.testing.expectEqual(@as(i32, 0), mask);
+    }
+}
+
+test "WordPiece ignores empty added-token records like the reference loader" {
+    const a = std.testing.allocator;
+    const tok = try HfTokenizer.loadFromBytes(a,
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"hello":1}},"pre_tokenizer":{"type":"BertPreTokenizer"},"added_tokens":[{"id":2,"content":"","normalized":true,"special":false}]}
+    );
+    defer tok.deinitSelf();
+    const ids = try tok.tokenizer().encode(a, "hello");
+    defer a.free(ids);
+    try std.testing.expectEqualSlices(i32, &.{1}, ids);
+    try std.testing.expectEqual(@as(usize, 2), tok.tokenizer().vocabSize());
+}
+
+test "WordPiece added tokens honor normalization phase without leaking into subword vocabulary" {
+    const a = std.testing.allocator;
+    // Independent tokenizers==0.22.1 references, with both marker phases.
+    for ([_]bool{ false, true }) |normalized| {
+        const lower_model = try std.fmt.allocPrint(a, "{s}{{\"type\":\"Lowercase\"}}}}", .{ordered_wordpiece_model});
+        defer a.free(lower_model);
+        const json = try std.mem.replaceOwned(u8, a, lower_model, "{\"id\":50,\"content\":\"hello world\",\"normalized\":true,\"special\":false}", if (normalized) "{\"id\":50,\"content\":\"HELLO WORLD\",\"normalized\":true,\"special\":false}" else "{\"id\":50,\"content\":\"hello world\",\"normalized\":false,\"special\":false}");
+        defer a.free(json);
+        const tok = try HfTokenizer.loadFromBytes(a, json);
+        defer tok.deinitSelf();
+        try checkWordPiecePaths(a, tok, "hello world", &.{50});
+        try checkWordPiecePaths(a, tok, "HELLO WORLD", if (normalized) &.{50} else &.{ 1, 3 });
+        try checkWordPiecePaths(a, tok, "X hello world Y", &.{ 100, 50, 100 });
+    }
+}
+
+test "WordPiece normalized added-token collisions choose the lowest ID regardless of record order" {
+    const a = std.testing.allocator;
+    const lower_model = try std.fmt.allocPrint(a, "{s}{{\"type\":\"Lowercase\"}}}}", .{ordered_wordpiece_model});
+    defer a.free(lower_model);
+    const first = "{\"id\":50,\"content\":\"HELLO WORLD\",\"normalized\":true,\"special\":false}";
+    const second = "{\"id\":51,\"content\":\"Hello World\",\"normalized\":true,\"special\":false}";
+    for ([_]bool{ false, true }) |reverse| {
+        const records = try std.fmt.allocPrint(a, "{s},{s}", .{ if (reverse) second else first, if (reverse) first else second });
+        defer a.free(records);
+        const json = try std.mem.replaceOwned(u8, a, lower_model, "{\"id\":50,\"content\":\"hello world\",\"normalized\":true,\"special\":false}", records);
+        defer a.free(json);
+        const tok = try HfTokenizer.loadFromBytes(a, json);
+        defer tok.deinitSelf();
+        try checkWordPiecePaths(a, tok, "hello world", &.{50});
+    }
+}
+
+test "ordered WordPiece normalizers preserve sequence semantics across encoding paths" {
+    // Independent reference: tokenizers==0.22.1 with the identical model.
+    // Both orders of BERT/Lowercase preserve an earlier transformation.
+    const cases = [_]struct { normalizer: []const u8, text: []const u8, ids: []const i32 }{
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false,"strip_accents":false,"handle_chinese_chars":false},{"type":"Lowercase"}]}
+        , .text = "HELLO", .ids = &.{1} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"Lowercase"},{"type":"BertNormalizer","lowercase":false,"strip_accents":false,"handle_chinese_chars":false}]}
+        , .text = "HELLO", .ids = &.{1} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"Replace","pattern":{"String":"HELLO"},"content":"world"},{"type":"Lowercase"}]}
+        , .text = "HELLO", .ids = &.{3} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"Lowercase"},{"type":"Replace","pattern":{"String":"HELLO"},"content":"world"}]}
+        , .text = "HELLO", .ids = &.{1} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false,"strip_accents":null,"handle_chinese_chars":false},{"type":"Lowercase"}]}
+        , .text = "Café", .ids = &.{6} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"NFD"},{"type":"Sequence","normalizers":[{"type":"Lowercase"},{"type":"StripAccents"}]}]}
+        , .text = "Café", .ids = &.{5} },
+        .{ .normalizer =
+        \\{"type":"StripAccents"}
+        , .text = "Café", .ids = &.{7} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false,"strip_accents":false},{"type":"Lowercase"}]}
+        , .text = "Café 世界", .ids = &.{ 6, 8, 9 } },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false,"strip_accents":false},{"type":"Replace","pattern":{"String":" 世 "},"content":"HELLO"},{"type":"Lowercase"}]}
+        , .text = "世", .ids = &.{1} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer"},{"type":"Replace","pattern":{"String":"cafe"},"content":"HELLO"}]}
+        , .text = "Café", .ids = &.{2} },
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false},{"type":"Lowercase"}]}
+        , .text = "[CLS]HELLO", .ids = &.{ 101, 1 } },
+    };
+    for (cases) |case| try checkOrderedWordPiece(std.testing.allocator, case.normalizer, case.text, case.ids);
+    try checkOrderedWordPiece(std.testing.allocator,
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer"},{"type":"Replace","pattern":{"String":" "},"content":""}]}
+    , "HELLO\u{2028}WORLD\u{2029}", &.{50});
+    try checkOrderedWordPiece(std.testing.allocator,
+        \\{"type":"BertNormalizer"}
+    , "hello\u{7fd}", &.{100});
+    try checkOrderedWordPiece(std.testing.allocator,
+        \\{"type":"BertNormalizer"}
+    , "hello\u{2b820}", &.{100});
+    // A normalized added token can span multiple pre-tokenizer words.
+    try checkOrderedWordPiece(std.testing.allocator,
+        \\{"type":"Lowercase"}
+    , "HELLO WORLD", &.{50});
+}
+
+fn orderedWordPieceAllocationFailures(a: std.mem.Allocator) !void {
+    try checkOrderedWordPiece(a,
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer"},{"type":"Replace","pattern":{"String":"cafe"},"content":"HELLO"},{"type":"Lowercase"}]}
+    , "Café", &.{1});
+}
+
+test "ordered WordPiece profiles clean up allocation failures and reject partial programs" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, orderedWordPieceAllocationFailures, .{});
+    const json = ordered_wordpiece_model ++
+        \\{"type":"Sequence","normalizers":[{"type":"Lowercase"},{"type":"UnknownNormalizer"}]}}
+    ;
+    try std.testing.expectError(error.UnsupportedTokenizerNormalizer, HfTokenizer.loadFromBytes(std.testing.allocator, json));
+}
+
+test "WordPiece offsets retain source spans through Unicode sequences and replacement" {
+    const a = std.testing.allocator;
+    // IDs checked against tokenizers==0.22.1. Source spans cover complete
+    // consumed units, including combining marks and literal replacements.
+    const cases = [_]struct { normalizer: []const u8, text: []const u8, ids: []const i32, spans: []const [2]u32 }{
+        .{ .normalizer =
+        \\{"type":"Sequence","normalizers":[{"type":"BertNormalizer","lowercase":false},{"type":"Lowercase"}]}
+        , .text = "HELLO", .ids = &.{1}, .spans = &.{.{ 0, 5 }} },
+        .{ .normalizer =
+        \\{"type":"BertNormalizer"}
+        , .text = "Café 世界", .ids = &.{ 5, 8, 9 }, .spans = &.{ .{ 0, 5 }, .{ 6, 9 }, .{ 9, 12 } } },
+        .{ .normalizer =
+        \\{"type":"BertNormalizer"}
+        , .text = "cafe\u{301}", .ids = &.{5}, .spans = &.{.{ 0, 6 }} },
+        .{ .normalizer =
+        \\{"type":"BertNormalizer"}
+        , .text = "世\u{301}", .ids = &.{8}, .spans = &.{.{ 0, 5 }} },
+        .{ .normalizer =
+        \\{"type":"StripAccents"}
+        , .text = "cafe\u{301}", .ids = &.{5}, .spans = &.{.{ 0, 6 }} },
+        .{ .normalizer =
+        \\{"type":"Replace","pattern":{"String":"HELLO"},"content":"worldworld"}
+        , .text = "HELLO", .ids = &.{ 3, 11 }, .spans = &.{ .{ 0, 5 }, .{ 0, 5 } } },
+        .{ .normalizer =
+        \\{"type":"NFC"}
+        , .text = "é", .ids = &.{12}, .spans = &.{.{ 0, 3 }} },
+        .{ .normalizer =
+        \\{"type":"NFD"}
+        , .text = "é", .ids = &.{ 13, 14 }, .spans = &.{ .{ 0, 2 }, .{ 0, 2 } } },
+    };
+    for (cases) |case| {
+        const json = try std.fmt.allocPrint(a, "{s}{s}}}", .{ ordered_wordpiece_model, case.normalizer });
+        defer a.free(json);
+        const tok = try HfTokenizer.loadFromBytes(a, json);
+        defer tok.deinitSelf();
+        var raw = (try tok.encodeWithOffsets(a, case.text)) orelse return error.TestUnexpectedResult;
+        defer raw.deinit(a);
+        try std.testing.expectEqualSlices(i32, case.ids, raw.ids.items);
+        try std.testing.expectEqual(case.spans.len, raw.offsets.items.len);
+        for (case.spans, raw.offsets.items) |expected, actual| try std.testing.expectEqualSlices(u32, &expected, &actual);
+        var model = try tok.tokenizer().encodeForModel(a, case.text, case.ids.len + 2);
+        defer model.deinit();
+        try std.testing.expect(model.offsets != null);
+        for (case.spans, model.offsets.?[1 .. case.ids.len + 1]) |expected, actual| try std.testing.expectEqualSlices(u32, &expected, &actual);
+    }
+}
+
+test "WordPiece identity profiles preserve added-token phases across encoding paths" {
+    // Independent tokenizers==0.22.1 reference: raw `a` protects its span before
+    // normalized `ab` can match, even when normalization itself is the identity.
+    const a = std.testing.allocator;
+    const model =
+        \\{"model":{"type":"WordPiece","unk_token":"[UNK]","continuing_subword_prefix":"##","max_input_chars_per_word":100,"vocab":{"[UNK]":0,"b":1,"[CLS]":101,"[SEP]":102}},"pre_tokenizer":{"type":"BertPreTokenizer"},"added_tokens":[{"id":101,"content":"[CLS]","normalized":false,"special":true},{"id":102,"content":"[SEP]","normalized":false,"special":true},{"id":2,"content":"a","normalized":false,"special":false},{"id":3,"content":"ab","normalized":true,"special":false}]
+    ;
+    for ([_][]const u8{ "}", ",\"normalizer\":null}", ",\"normalizer\":{\"type\":\"Sequence\",\"normalizers\":[]}}", ",\"normalizer\":{\"type\":\"Lowercase\"}}" }) |suffix| {
+        const json = try std.mem.concat(a, u8, &.{ model, suffix });
+        defer a.free(json);
+        const tok = try HfTokenizer.loadFromBytes(a, json);
+        defer tok.deinitSelf();
+        try checkWordPiecePaths(a, tok, "ab", &.{ 2, 1 });
+        try checkWordPiecePaths(a, tok, "ab ab", &.{ 2, 1, 2, 1 });
+        var offsets = (try tok.encodeWithOffsets(a, "ab")) orelse return error.TestUnexpectedResult;
+        defer offsets.deinit(a);
+        try std.testing.expectEqualSlices(u32, &.{ 0, 1 }, &offsets.offsets.items[0]);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, &offsets.offsets.items[1]);
+    }
 }

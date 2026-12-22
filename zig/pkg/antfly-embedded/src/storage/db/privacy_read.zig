@@ -33,6 +33,11 @@ pub const PolicySnapshot = struct {
 /// The caller owns the allocator (normally a request arena). Do not retain
 /// borrowed enrichment catalog pointers after dropping the catalog lock.
 pub fn capture(db: anytype, a: A) !?PolicySnapshot {
+    return captureWithBudget(db, a, null);
+}
+
+pub fn captureWithBudget(db: anytype, a: A, budget: ?*@import("artifact_scan_budget.zig").Budget) !?PolicySnapshot {
+    if (budget) |b| try b.check();
     const manager = db.core.index_manager;
     manager.catalog_mutex.lockShared();
     const guard = manager.getEnrichment(.asset, document.state_artifact_name);
@@ -41,6 +46,10 @@ pub fn capture(db: anytype, a: A) !?PolicySnapshot {
     } else {
         manager.catalog_mutex.unlockShared();
         return null;
+    };
+    if (budget) |b| b.consume(cfg.name.len +| cfg.producer_json.len) catch |err| {
+        manager.catalog_mutex.unlockShared();
+        return err;
     };
     const artifact_name = a.dupe(u8, cfg.name) catch |err| {
         manager.catalog_mutex.unlockShared();
@@ -78,6 +87,10 @@ pub fn project(a: A, snapshot: PolicySnapshot, key: []const u8, source: []const 
     if (snapshot.prepared.policy.mode == .monitor) return a.dupe(u8, source);
     const original = try std.json.parseFromSlice(std.json.Value, a, source, .{ .parse_numbers = false });
     const canonical = try std.json.Stringify.valueAlloc(a, original.value, .{});
+    return projectCanonical(a, snapshot, key, canonical, read);
+}
+
+fn projectCanonical(a: A, snapshot: PolicySnapshot, key: []const u8, canonical: []const u8, read: anytype) ![]u8 {
     const artifact_key = try keys.artifactNamedPrefixAlloc(a, key, "asset", snapshot.artifact_name);
     var input = try @import("artifact_extraction_generation.zig").captureInput(a, read, artifact_key);
     defer input.deinit();
@@ -117,7 +130,7 @@ pub fn observation(a: A, snapshot: PolicySnapshot, key: []const u8, source: []co
 }
 
 fn requireArtifactPublication(a: A, snapshot: PolicySnapshot, source: []const u8, artifact: []const u8, output: []const u8, proof_key: []const u8, proof_value: ?[]const u8, read: anytype) !void {
-    if (snapshot.native and try @import("../source_authority.zig").maintenanceMode(read) == .local and try @import("artifact_publication.zig").authority(read) == null) {
+    if (try usesLocalWitness(snapshot, read)) {
         return @import("../../privacy/local_publication.zig").require(a, read, artifact, snapshot.prepared.version, source, output);
     }
     var accepted = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(a, read, proof_key, proof_value)) orelse return error.PrivacyPublicationPending;
@@ -152,6 +165,28 @@ pub fn pending(err: anyerror) bool {
         err == error.EnrichmentSourceChanged or err == error.ArtifactPublicationPending or err == error.ArtifactCatalogDrift;
 }
 
+fn usesLocalWitness(snapshot: PolicySnapshot, read: anytype) !bool {
+    return snapshot.native and try @import("../source_authority.zig").maintenanceMode(read) == .local and try @import("artifact_publication.zig").authority(read) == null;
+}
+
+fn projectLocalArtifact(a: A, snapshot: PolicySnapshot, physical: []const u8, read: anytype, raw: []const u8) ![]u8 {
+    var ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, physical)) orelse return error.UnsupportedQueryRequest;
+    defer ref.deinit(a);
+    const root = std.mem.eql(u8, ref.name, snapshot.artifact_name);
+    const version = snapshot.prepared.version;
+    if (!root and !std.meta.eql(document.consumerPolicyVersion(ref.name), @as(?[64]u8, version))) return error.UnsupportedQueryRequest;
+    const primary = try keys.documentKeyAlloc(a, ref.document_id);
+    const source = read.get(primary) catch |err| if (err == error.NotFound) return error.PrivacyStale else return err;
+    if (root) return project(a, snapshot, ref.document_id, source, read);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, source, .{ .parse_numbers = false });
+    const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    const expected = try @import("../../privacy/local_publication.zig").expectedOutput(a, read, physical, version, canonical);
+    // Check both publications on this cut before fetching an external vector.
+    if (snapshot.prepared.policy.mode != .monitor) _ = try projectCanonical(a, snapshot, ref.document_id, canonical, read);
+    if (!std.mem.eql(u8, &expected, &contract.fingerprint(raw))) return error.PrivacyStale;
+    return a.dupe(u8, raw);
+}
+
 /// Derived bytes are safe only when accepted under the active policy-owned
 /// producer graph. Orphaned pre-policy chunks/assets remain physically present
 /// for GC but cannot be read through their old public IDs.
@@ -159,23 +194,7 @@ pub fn projectArtifact(a: A, snapshot: PolicySnapshot, physical: []const u8, rea
     var input = try @import("artifact_extraction_generation.zig").captureInput(a, read, physical);
     defer input.deinit();
     const raw = input.value orelse return error.PrivacyPending;
-    if (snapshot.native and try @import("../source_authority.zig").maintenanceMode(read) == .local and try @import("artifact_publication.zig").authority(read) == null) {
-        var ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, physical)) orelse return error.UnsupportedQueryRequest;
-        defer ref.deinit(a);
-        const root = std.mem.eql(u8, ref.name, snapshot.artifact_name);
-        const version = snapshot.prepared.version;
-        if (!root and !std.meta.eql(document.consumerPolicyVersion(ref.name), @as(?[64]u8, version))) return error.UnsupportedQueryRequest;
-        const primary = try keys.documentKeyAlloc(a, ref.document_id);
-        const source = read.get(primary) catch |err| if (err == error.NotFound) return error.PrivacyStale else return err;
-        if (root) return project(a, snapshot, ref.document_id, source, read);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, source, .{ .parse_numbers = false });
-        const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
-        try @import("../../privacy/local_publication.zig").require(a, read, physical, version, canonical, raw);
-        // Independently require the current root, even when the descendant's
-        // own publication is current. These bytes never grant original access.
-        _ = try project(a, snapshot, ref.document_id, source, read);
-        return a.dupe(u8, raw);
-    }
+    if (try usesLocalWitness(snapshot, read)) return projectLocalArtifact(a, snapshot, physical, read, raw);
     var proof = (try @import("artifact_producer_provenance.zig").readCurrentForArtifact(a, read, input.proofKey(physical), input.proofValue())) orelse return error.PrivacyPublicationPending;
     defer proof.deinit();
     const name = proof.proof.producer_artifact_name;
@@ -195,16 +214,176 @@ pub fn projectArtifact(a: A, snapshot: PolicySnapshot, physical: []const u8, rea
     return a.dupe(u8, raw);
 }
 
+const ReceiptRead = struct {
+    scope: @import("../backend_erased.zig").ReadScope,
+    payload: ?*@import("../artifact_payload.zig").Session,
+    alloc: A,
+
+    fn logical(self: *@This(), key: []const u8, stored: []const u8) ![]const u8 {
+        const payload = @import("../artifact_payload.zig");
+        if (!payload.isEmbeddingKey(key) or !payload.isReference(stored)) return stored;
+        const session = self.payload orelse return error.VectorMigrationReadEpochChanged;
+        return session.getAlloc(self.alloc, key, stored);
+    }
+
+    pub fn get(self: *@This(), key: []const u8) ![]const u8 {
+        return self.logical(key, try self.scope.get(key));
+    }
+};
+
+/// All calls in a batch share a pinned transaction and policy. Retain only
+/// document IDs and fingerprints. Decoded sources and vector bodies stay in
+/// the candidate arena, including when a later output supplies the citation.
+pub const PageValidation = struct {
+    alloc: A,
+    policy: PolicySnapshot,
+    local: ?bool = null,
+    sources: std.StringHashMapUnmanaged(?[64]u8) = .empty,
+
+    pub fn deinit(self: *@This()) void {
+        var it = self.sources.keyIterator();
+        while (it.next()) |key| self.alloc.free(key.*);
+        self.sources.deinit(self.alloc);
+    }
+
+    fn rootFingerprint(self: *@This(), a: A, id: []const u8, read: *ReceiptRead) ![64]u8 {
+        if (self.sources.get(id)) |cached| return cached orelse error.PrivacyStale;
+        const fingerprint = validatedRootFingerprint(a, self.policy, id, read) catch |err| blk: {
+            if (!pending(err)) return err;
+            break :blk null;
+        };
+        const key = try self.alloc.dupe(u8, id);
+        self.sources.put(self.alloc, key, fingerprint) catch |err| {
+            self.alloc.free(key);
+            return err;
+        };
+        // The map owns key even when this document is ineligible.
+        return fingerprint orelse return error.PrivacyStale;
+    }
+
+    pub fn permits(self: *@This(), a: A, physical: []const u8, stored: []const u8, scope: @import("../backend_erased.zig").ReadScope, payload: ?*@import("../artifact_payload.zig").Session) !bool {
+        var read = ReceiptRead{ .alloc = a, .scope = scope, .payload = payload };
+        if (self.local == null) self.local = try usesLocalWitness(self.policy, &read);
+        return self.validate(a, physical, stored, &read) catch |err| {
+            if (pending(err) or err == error.UnsupportedQueryRequest) return false;
+            return err;
+        };
+    }
+
+    fn validate(self: *@This(), a: A, physical: []const u8, stored: []const u8, read: *ReceiptRead) !bool {
+        const snapshot = self.policy;
+        if (self.local.?) {
+            var ref = (try @import("artifact_ids.zig").decodeArtifactRefAlloc(a, physical)) orelse return false;
+            defer ref.deinit(a);
+            const version = snapshot.prepared.version;
+            if (std.mem.eql(u8, ref.name, snapshot.artifact_name) or !std.meta.eql(document.consumerPolicyVersion(ref.name), @as(?[64]u8, version))) return false;
+            const fingerprint = try self.rootFingerprint(a, ref.document_id, read);
+            const expected = try @import("../../privacy/local_publication.zig").expectedOutputFingerprint(a, read, physical, version, fingerprint);
+            return std.mem.eql(u8, &expected, &contract.fingerprint(try read.logical(physical, stored)));
+        }
+        var proof = (try @import("artifact_producer_provenance.zig").readCurrentArtifactMetadata(a, read, physical)) orelse return false;
+        defer proof.deinit();
+        const name = proof.proof.producer_artifact_name;
+        if (std.mem.eql(u8, name, snapshot.artifact_name) or !std.meta.eql(document.consumerPolicyVersion(name), @as(?[64]u8, snapshot.prepared.version))) return false;
+        for (proof.proof.effects) |effect| if (std.mem.eql(u8, effect.key, physical)) return effect.value_digest != null;
+        return error.ArtifactCatalogCorrupt;
+    }
+};
+
+fn validatedRootFingerprint(a: A, policy: PolicySnapshot, id: []const u8, read: *ReceiptRead) ![64]u8 {
+    const primary = try keys.documentKeyAlloc(a, id);
+    const source = read.get(primary) catch |err| if (err == error.NotFound) return error.PrivacyStale else return err;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, source, .{ .parse_numbers = false });
+    const canonical = try std.json.Stringify.valueAlloc(a, parsed.value, .{});
+    if (policy.prepared.policy.mode != .monitor) _ = try projectCanonical(a, policy, id, canonical, read);
+    return contract.fingerprint(canonical);
+}
+
+// Resolve exactly the physical consumers used by retrieval and text filters.
+// A read with no resolvable consumer retains the stronger global fence.
+// Explicit status observations bypass this resolver and request all consumers.
+// Names are pinned by the caller's apply cut.
+fn requestedConsumers(db: anytype, a: A, input: @import("types.zig").SearchRequest) !std.StringHashMapUnmanaged(void) {
+    var selected: std.StringHashMapUnmanaged(void) = .empty;
+    const manager = db.core.index_manager;
+    const control = @import("query/control_contract.zig");
+    const req = control.directSingleVectorRequest(input) orelse input;
+    const composed = control.searchRequestRequiresComposedSearch(req);
+    if (req.dense_queries.len != 0) {
+        for (req.dense_queries) |query| {
+            const entry = manager.denseIndex(query.index_name) orelse return error.IndexNotFound;
+            try selected.put(a, entry.config.name, {});
+        }
+    } else if (req.dense != null) {
+        const entry = manager.denseIndex(req.index_name) orelse return error.IndexNotFound;
+        try selected.put(a, entry.config.name, {});
+    }
+    if (req.sparse_queries.len != 0) {
+        for (req.sparse_queries) |query| {
+            const entry = manager.sparseIndex(query.index_name) orelse return error.IndexNotFound;
+            try selected.put(a, entry.config.name, {});
+        }
+    } else if (req.sparse != null) {
+        const entry = manager.sparseIndex(req.index_name) orelse return error.IndexNotFound;
+        try selected.put(a, entry.config.name, {});
+    }
+    if (!composed and req.full_text == null and req.dense == null and req.sparse == null and req.query == .dense_knn) {
+        const entry = manager.denseIndex(req.index_name) orelse return error.IndexNotFound;
+        try selected.put(a, entry.config.name, {});
+    }
+    if (!composed and req.full_text == null and req.dense == null and req.sparse == null and req.query == .sparse_knn) {
+        const entry = manager.sparseIndex(req.index_name) orelse return error.IndexNotFound;
+        try selected.put(a, entry.config.name, {});
+    }
+    if (req.full_text_queries.len != 0) {
+        for (req.full_text_queries) |query| {
+            const entry = manager.textIndexEntry(query.index_name) orelse return error.IndexNotFound;
+            try selected.put(a, entry.config.name, {});
+        }
+    } else if (req.full_text != null or
+        (control.isTextQuery(req.query) and (if (composed) !control.isDefaultMatchAll(req.query) else req.dense == null and req.sparse == null)))
+    {
+        if (manager.textIndexEntry(req.index_name)) |entry| try selected.put(a, entry.config.name, {});
+    }
+    if (control.requestBindsFilterTextIndex(req) or req.filter_query_json.len != 0 or req.exclusion_query_json.len != 0) {
+        const entry = (if (req.primary_text_index_name) |name| manager.textIndexEntry(name) else null) orelse
+            (if (req.index_name) |name| manager.textIndexEntry(name) else null) orelse manager.textIndexEntry(null);
+        if (entry) |value| try selected.put(a, value.config.name, {});
+        // Each composed component inherits the filters, with its own root name.
+        inline for (.{ "full_text_queries", "dense_queries", "sparse_queries" }) |field| {
+            for (@field(req, field)) |query| {
+                const child = (if (req.primary_text_index_name) |name| manager.textIndexEntry(name) else null) orelse manager.textIndexEntry(query.index_name) orelse manager.textIndexEntry(null);
+                if (child) |value| try selected.put(a, value.config.name, {});
+            }
+        }
+    }
+    // Graph execution has its own producer/edge proof. Preserve the global
+    // privacy fence until that proof is represented as a consumer dependency.
+    if (req.query == .graph or req.graph_queries.len != 0 or req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null) selected.clearRetainingCapacity();
+    return selected;
+}
+
 /// Ranking uses receiver-owned producer summaries, not a corpus scan or an
 /// artifact's self-reported receipt. Primary/dependency writes enroll pending
 /// requirements in their own transaction; only verified native witnesses can
 /// settle them. Bind those summaries and physical consumer checkpoints to the
 /// same apply-shared cut before candidates, statistics or totals are read.
 pub fn requirePublished(db: anytype, a: A, req: @import("types.zig").SearchRequest) !bool {
-    var arena = std.heap.ArenaAllocator.init(a);
+    return requirePublishedWithBudget(db, a, req, null);
+}
+
+pub fn requirePublishedWithBudget(db: anytype, a: A, req: @import("types.zig").SearchRequest, budget: ?*@import("artifact_scan_budget.zig").Budget) !bool {
+    return requireConsumersPublishedWithBudget(db, a, req, null, budget);
+}
+
+/// Explicit physical consumers for internal statistics and inspection reads.
+/// Null retains request resolution; an empty list requests global readiness.
+pub fn requireConsumersPublishedWithBudget(db: anytype, a: A, req: @import("types.zig").SearchRequest, indexes: ?[]const []const u8, budget: ?*@import("artifact_scan_budget.zig").Budget) !bool {
+    if (budget) |b| try b.check();
+    var arena = std.heap.ArenaAllocator.init(@import("antfly_platform").allocator.reclaimingScratch(a));
     defer arena.deinit();
     const scratch = arena.allocator();
-    const captured = try capture(db, scratch);
+    const captured = try captureWithBudget(db, scratch, budget);
     try requireExpected(scratch, req.privacy_policy_version, captured);
     const policy = captured orelse return false;
     if (policy.prepared.policy.mode == .monitor) return false;
@@ -225,26 +404,86 @@ pub fn requirePublished(db: anytype, a: A, req: @import("types.zig").SearchReque
         const count = try @import("range_cardinality.zig").loadOrProveEmptyFromTxn(&read);
         break :blk count != null and count.? == 0;
     };
+    var selected: std.StringHashMapUnmanaged(void) = .empty;
+    if (indexes) |names| {
+        for (names) |name| try selected.put(scratch, name, {});
+    } else selected = try requestedConsumers(db, scratch, req);
+    var sources: std.ArrayList([]const u8) = .empty;
+    try sources.append(scratch, policy.artifact_name);
+    const readiness = @import("artifact_producer_readiness.zig");
     var root_found = false;
     for (requirements.nodes) |node| {
+        if (budget) |b| try b.consume(node.artifact.len +| node.embedding.len +| @sizeOf(@TypeOf(node)));
         if (node.kind != .generated and node.kind != .unit_children) continue;
         if (std.mem.eql(u8, node.artifact, policy.artifact_name)) root_found = true;
-        if (!local and node.artifact.len != 0 and !try @import("artifact_producer_readiness.zig").sourceComplete(scratch, &read, plan.plan(), db.root_incarnation, node.artifact, inputs_empty)) return error.IndexRebuilding;
-        if (!local and node.embedding.len != 0 and !try @import("artifact_producer_readiness.zig").sourceComplete(scratch, &read, plan.plan(), db.root_incarnation, node.embedding, inputs_empty)) return error.IndexRebuilding;
     }
     if (!root_found) return error.IndexRebuilding;
+    var found_consumers: usize = 0;
     inline for (.{ "text_indexes", "dense_indexes", "sparse_indexes" }) |collection| {
         for (@field(db.core.index_manager, collection).items) |*entry| {
             const name = entry.config.name;
-            if (local and !try db.privacyLocalIndexSourcesComplete(scratch, &read, name, entry.config.kind, plan.plan())) return error.IndexRebuilding;
+            if (budget) |b| try b.consume(name.len);
+            if (selected.count() != 0 and !selected.contains(name)) continue;
+            found_consumers += 1;
+            if (budget) |b| try b.consume(entry.config.config_json.len);
+            const names = try db.core.index_manager.artifactSourceNamesForIndexAlloc(scratch, name);
+            if (!local and selected.count() != 0) try sources.appendSlice(scratch, names);
+            if (local and !try db.privacyLocalIndexSourcesCompleteWithBudget(scratch, &read, name, entry.config.kind, plan.plan(), budget)) return error.IndexRebuilding;
             if (db.core.index_manager.loadFailure(name) != null) return error.IndexRebuilding;
             var applied = try db.core.loadAppliedSequence(scratch, name);
             if (db.executor.appliedSequence(name)) |live| applied = @max(applied, live);
-            const target = try db.managedIndexReplayTargetSequence(scratch, name, entry.config.kind, applied);
+            const target = (try @import("derived/replay_source.zig").artifactTargetAtCut(scratch, &read, names, applied, budget)) orelse
+                try db.managedIndexReplayTargetSequence(scratch, name, entry.config.kind, applied);
             if (applied < target) return error.IndexRebuilding;
             const checkpoint = try db.core.loadProjectionCheckpoint(scratch, name);
             if (checkpoint.status != .clean or checkpoint.config_hash != @import("types.zig").indexConfigHash(entry.config)) return error.IndexRebuilding;
         }
     }
+    if (selected.count() != 0 and found_consumers != selected.count()) return error.IndexNotFound;
+    if (!local) {
+        const complete = if (selected.count() == 0)
+            try readiness.allSourcesComplete(scratch, &read, plan.plan(), db.root_incarnation, inputs_empty, budget)
+        else
+            try readiness.sourcesComplete(scratch, &read, plan.plan(), db.root_incarnation, sources.items, inputs_empty, budget);
+        if (!complete) return error.IndexRebuilding;
+    }
+    if (budget) |b| try b.check();
     return true;
+}
+
+test "privacy scoped readiness selects named sparse text and inherited filters" {
+    const Entry = struct { config: struct { name: []const u8 } };
+    const Manager = struct {
+        text: Entry = .{ .config = .{ .name = "text" } },
+        dense: Entry = .{ .config = .{ .name = "dense" } },
+        sparse: Entry = .{ .config = .{ .name = "sparse" } },
+        pub fn textIndexEntry(self: *@This(), name: ?[]const u8) ?*Entry {
+            return if (name == null or std.mem.eql(u8, name.?, "text")) &self.text else null;
+        }
+        pub fn denseIndex(self: *@This(), name: ?[]const u8) ?*Entry {
+            return if (name == null or std.mem.eql(u8, name.?, "dense")) &self.dense else null;
+        }
+        pub fn sparseIndex(self: *@This(), name: ?[]const u8) ?*Entry {
+            return if (name == null or std.mem.eql(u8, name.?, "sparse")) &self.sparse else null;
+        }
+    };
+    var manager: Manager = .{};
+    const core = .{ .index_manager = &manager };
+    const db = .{ .core = &core };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = @import("types.zig");
+    var req: types.SearchRequest = .{ .sparse_queries = &.{.{ .name = "s", .index_name = "sparse", .query = .{ .indices = &.{1}, .values = &.{1} } }} };
+    var selected = try requestedConsumers(&db, a, req);
+    try std.testing.expect(selected.count() == 1 and selected.contains("sparse"));
+    req.filter_text = .{ .match_all = {} };
+    selected = try requestedConsumers(&db, a, req);
+    try std.testing.expect(selected.count() == 2 and selected.contains("text"));
+    req.full_text_queries = &.{.{ .name = "t", .index_name = "text", .query = .{ .match_all = {} } }};
+    req.dense_queries = &.{.{ .name = "d", .index_name = "dense", .query = .{ .vector = &.{1}, .k = 1 } }};
+    selected = try requestedConsumers(&db, a, req);
+    try std.testing.expectEqual(@as(u32, 3), selected.count());
+    req.sparse_queries = &.{.{ .name = "bad", .index_name = "absent", .query = .{ .indices = &.{1}, .values = &.{1} } }};
+    try std.testing.expectError(error.IndexNotFound, requestedConsumers(&db, a, req));
 }

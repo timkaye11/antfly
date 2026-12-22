@@ -26,30 +26,32 @@ const image = @import("antfly_image");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const A = std.mem.Allocator;
 const V = std.json.Value;
-const adapter_version = "antfly-documents-v15";
+const adapter_version = "antfly-documents-v16";
 const durable = @import("durable.zig");
 
 /// Payloads are borrowed for the complete synchronous operation. Durable runs
 /// persist these exact bytes before leaf dispatch, just like downloaded sources.
 pub const Attachments = union(enum) {
     images: readers.EncodedRequest,
+    framed_images: readers.EncodedRequest,
     audio: struct { bytes: []const u8, mime_type: []const u8 },
 
     fn bytes(self: @This(), index: usize) []const u8 {
         return switch (self) {
-            .images => |request| request.images[index].bytes,
+            .images, .framed_images => |request| request.images[index].bytes,
             .audio => |value| value.bytes,
         };
     }
     fn pageNumber(self: @This(), index: usize) ?u32 {
         return switch (self) {
-            .images => |request| request.images[index].page_number,
+            .images, .framed_images => |request| request.images[index].page_number,
             .audio => null,
         };
     }
 };
 
 pub const ReadRequest = struct {
+    metadata_only: bool = false,
     model: []const u8,
     retain_artifact: bool = false,
     audio: ?[]const u8 = null,
@@ -58,7 +60,84 @@ pub const ReadRequest = struct {
     images: ?[]const struct { url: []const u8 } = null,
     prompt: ?[]const u8 = null,
     max_tokens: ?i64 = null,
+    cache_dtype: ?[]const u8 = null,
 };
+/// A read request body. `root` is the caller's parse of `bytes`, when it has
+/// one: the service then builds its typed request from that tree instead of
+/// scanning the body again. `bytes` stays the durable identity of the request.
+pub const ReadBody = struct {
+    bytes: []const u8,
+    root: ?V = null,
+};
+
+pub const ReadOutput = struct {
+    json: []u8,
+    /// The request's `retain_artifact`, so a caller that retains the result
+    /// does not parse the body again to find out.
+    retain_artifact: bool,
+};
+
+/// Type a request from a tree that was parsed from the body without duplicate
+/// keys. Field rules and errors match the typed parse of the same bytes.
+/// Source strings (the recording, image and document URLs) can be megabytes
+/// of inline data, so they are borrowed from the tree instead of copied; the
+/// tree must outlive the request.
+pub fn readRequestFromValue(a: A, root: V) !ReadRequest {
+    const Borrowed = struct { slot: *V, text: []const u8 };
+    var borrowed = std.ArrayList(Borrowed).empty;
+    defer {
+        for (borrowed.items) |entry| entry.slot.* = .{ .string = entry.text };
+        borrowed.deinit(a);
+    }
+    var audio: ?[]const u8 = null;
+    var document_count: usize = 0;
+    var image_count: usize = 0;
+    if (root == .object) {
+        if (root.object.getPtr("audio")) |slot| if (slot.* == .string) {
+            try borrowed.append(a, .{ .slot = slot, .text = slot.string });
+            audio = slot.string;
+            slot.* = .{ .string = "" };
+        };
+        inline for (.{ "documents", "images" }, .{ &document_count, &image_count }) |name, count| {
+            if (root.object.get(name)) |list| if (list == .array) {
+                count.* = list.array.items.len;
+                for (list.array.items) |*item| {
+                    if (item.* != .object) continue;
+                    const slot = item.object.getPtr("url") orelse continue;
+                    if (slot.* != .string) continue;
+                    try borrowed.append(a, .{ .slot = slot, .text = slot.string });
+                    slot.* = .{ .string = "" };
+                }
+            };
+        }
+    }
+    var request = std.json.parseFromValueLeaky(ReadRequest, a, root, .{}) catch |err| switch (err) {
+        // A fixed-size array of the wrong length is a token error in the
+        // typed parse of the bytes.
+        error.LengthMismatch => return error.UnexpectedToken,
+        else => return err,
+    };
+    if (audio) |text| request.audio = text;
+    // A successful parse kept every array element, in order, so the borrowed
+    // URLs line up with the typed items.
+    var next: usize = if (audio != null) 1 else 0;
+    if (request.documents) |documents| {
+        std.debug.assert(documents.len == document_count);
+        for (@constCast(documents)) |*document| {
+            document.url = borrowed.items[next].text;
+            next += 1;
+        }
+    }
+    if (request.images) |images| {
+        std.debug.assert(images.len == image_count);
+        for (@constCast(images)) |*entry| {
+            entry.url = borrowed.items[next].text;
+            next += 1;
+        }
+    }
+    return request;
+}
+
 pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
 }
@@ -144,7 +223,7 @@ pub fn Service(comptime Node: type) type {
                     } else {
                         const pinned = self.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                         h.update("antfly:");
-                        h.update(&pinned.identity);
+                        h.update(&(pinned.independence_identity orelse pinned.identity));
                     }
                     var digest: [32]u8 = undefined;
                     h.final(&digest);
@@ -198,7 +277,13 @@ pub fn Service(comptime Node: type) type {
                 };
             }
             fn snapshot(self: *const Graph, binding: c.Binding) ?c.Snapshot {
-                for (self.snapshots.items) |item| if (item.binding.operation == binding.operation and item.binding.input == binding.input and std.mem.eql(u8, item.binding.model, binding.model)) return item;
+                for (self.snapshots.items) |item| {
+                    const pinned = item.binding;
+                    if (pinned.operation == binding.operation and pinned.input == binding.input and
+                        pinned.max_total_tokens == binding.max_total_tokens and
+                        std.mem.eql(u8, pinned.model, binding.model) and
+                        std.mem.eql(u8, pinned.model_identity orelse "", binding.model_identity orelse "")) return item;
+                }
                 return null;
             }
             fn readScope(self: *const Graph, key: Key) ?ReadScope {
@@ -232,7 +317,7 @@ pub fn Service(comptime Node: type) type {
             return control.io orelse if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
         }
         fn driver(self: *Self) executor.Driver {
-            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .validate_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
+            return .{ .ptr = self, .read_fn = read, .decide_fn = decide, .verify_fn = validate, .parallel = if (ioFor(self.node, self.control)) |io| .{ .io = io, .prepare_fn = prepareRegions, .fork_fn = forkRegion } else null };
         }
         fn prepareRegions(raw: *anyopaque, run: *c.Run) !bool {
             const self: *Self = @ptrCast(@alignCast(raw));
@@ -260,17 +345,24 @@ pub fn Service(comptime Node: type) type {
         }
 
         pub fn readAttachedJson(node: *Node, backing: A, bytes: []const u8, supplied: Control, attached: ?Attachments) ![]u8 {
+            return (try readBody(node, backing, .{ .bytes = bytes }, supplied, attached)).json;
+        }
+
+        /// Read a request whose body the caller may already have parsed.
+        pub fn readBody(node: *Node, backing: A, body: ReadBody, supplied: Control, attached: ?Attachments) !ReadOutput {
+            var retain_artifact = false;
             if (supplied.document_store.configured() and supplied.document_session == null) {
-                const runtime = try durable.Runtime.create(backing, ioFor(node, supplied) orelse return error.DocumentStorageNotConfigured, bytes, supplied);
+                const runtime = try durable.Runtime.create(backing, ioFor(node, supplied) orelse return error.DocumentStorageNotConfigured, body.bytes, supplied);
                 defer runtime.deinit();
                 var control = supplied;
                 control.document_session = &runtime.session;
-                const result = try readJsonWithRun(node, backing, bytes, control, null, null, attached, .read);
+                const result = try readJsonWithRun(node, backing, body, control, null, null, attached, .read, &retain_artifact);
                 errdefer backing.free(result);
                 try runtime.finish(result);
-                return result;
+                return .{ .json = result, .retain_artifact = retain_artifact };
             }
-            return readJsonWithRun(node, backing, bytes, supplied, null, null, attached, .read);
+            const result = try readJsonWithRun(node, backing, body, supplied, null, null, attached, .read, &retain_artifact);
+            return .{ .json = result, .retain_artifact = retain_artifact };
         }
 
         pub fn readEncodedJson(node: *Node, backing: A, model: []const u8, request: readers.EncodedRequest, control: Control) ![]u8 {
@@ -285,7 +377,21 @@ pub fn Service(comptime Node: type) type {
                 .media_type = encoded.mime_type,
             };
             const bytes = try std.json.Stringify.valueAlloc(a, ReadRequest{ .model = model, .documents = inputs, .prompt = request.prompt, .max_tokens = request.max_tokens }, .{ .emit_null_optional_fields = false });
-            return readJsonWithRun(node, backing, bytes, control, null, null, .{ .images = request }, .read);
+            return readJsonWithRun(node, backing, .{ .bytes = bytes }, control, null, null, .{ .images = request }, .read, null);
+        }
+
+        /// Fetch one source. An inline recording validated when the request
+        /// was typed is handed to the node with that result, which describes
+        /// exactly the URI text it was built from; every other source, and a
+        /// node without the validated entry point, takes the URL.
+        fn downloadSource(node: *Node, a: A, audio_input: ?sources.AudioInput, url: []const u8, max_bytes: usize, control: Control) ![]const u8 {
+            if (comptime @hasDecl(Node, "documentDownloadValidated")) {
+                if (audio_input) |audio| if (audio.inline_data) |validated| {
+                    if (validated.uri.ptr == url.ptr and validated.uri.len == url.len)
+                        return (try node.documentDownloadValidated(a, validated, max_bytes, control)).data;
+                };
+            }
+            return (try node.documentDownload(a, url, max_bytes, control)).data;
         }
 
         fn validateAudioGraph(node: *Node, a: A, definition: c.Definition, graph: *Graph, requested: c.AudioReadOptions, prompt: ?[]const u8, max_tokens: ?i64, control: Control, depth: usize) !void {
@@ -314,26 +420,44 @@ pub fn Service(comptime Node: type) type {
             }
         }
 
-        fn readJsonWithRun(node: *Node, backing: A, bytes: []const u8, supplied: Control, shared: ?*c.Run, snapshot: ?*Graph, attached: ?Attachments, definition_operation: c.Operation) ![]u8 {
+        fn readJsonWithRun(node: *Node, backing: A, body: ReadBody, supplied: Control, shared: ?*c.Run, snapshot: ?*Graph, attached: ?Attachments, definition_operation: c.Operation, retain_artifact: ?*bool) ![]u8 {
             try supplied.check();
             var arena = std.heap.ArenaAllocator.init(backing);
             defer arena.deinit();
             const a = arena.allocator();
-            const request = try std.json.parseFromSliceLeaky(ReadRequest, a, bytes, .{ .duplicate_field_behavior = .@"error" });
+            // The body is scanned once per request: by the caller when it
+            // supplies its tree, otherwise here.
+            const request = if (body.root) |root|
+                try readRequestFromValue(a, root)
+            else
+                try std.json.parseFromSliceLeaky(ReadRequest, a, body.bytes, .{ .duplicate_field_behavior = .@"error" });
+            if (retain_artifact) |out| out.* = request.retain_artifact;
+            if (request.metadata_only and (request.documents == null or definition_operation != .read)) return error.InvalidDocumentSource;
             const forms = @as(usize, @intFromBool(request.images != null)) + @intFromBool(request.documents != null) + @intFromBool(request.audio != null);
             if (forms != 1 or std.mem.trim(u8, request.model, " \t\r\n").len == 0) return error.InvalidDocumentSource;
-            const audio_input = if (request.audio) |value| blk: {
+            const audio_input: ?sources.AudioInput = if (request.audio) |value| blk: {
                 if (attached) |payload| if (payload == .audio) {
                     if (!std.mem.eql(u8, value, "attachment:0") or !sources.isAudioMediaType(payload.audio.mime_type)) return error.InvalidDocumentSource;
-                    break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
+                    break :blk .{ .input = .{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" } };
                 };
                 // On resume the source stage supplies the persisted payload.
                 // A missing stage still fails through the download policy.
-                if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk sources.Input{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" };
-                break :blk try sources.audioInput(a, value);
+                if (supplied.document_session != null and std.mem.eql(u8, value, "attachment:0")) break :blk .{ .input = .{ .id = "audio-0", .url = "antfly:borrowed-audio", .media_type = "" } };
+                // An inline recording is validated here, once, before any
+                // model work; the download below reuses that result.
+                break :blk try sources.audioInputValidated(a, value);
             } else null;
-            if (attached) |payload| if (payload == .audio and request.audio == null) return error.InvalidDocumentSource;
-            if (request.audio_options != null and request.images != null) return error.UnsupportedAudioReadCapability;
+            if (attached) |payload| switch (payload) {
+                .audio => if (request.audio == null) return error.InvalidDocumentSource,
+                .images => |encoded| if (request.documents == null or request.documents.?.len != encoded.images.len) return error.InvalidDocumentSource,
+                .framed_images => |encoded| if (request.images == null or request.images.?.len != encoded.images.len) return error.InvalidDocumentSource,
+            };
+            if (request.images) |images| {
+                if (@hasDecl(Node, "documentImageRequestMaxItems")) {
+                    if (images.len > node.documentImageRequestMaxItems()) return error.ReadBatchTooLarge;
+                }
+                if (request.audio_options != null) return error.UnsupportedAudioReadCapability;
+            }
             if (request.max_tokens) |tokens| if (tokens < 1 or tokens > readers.max_output_tokens) return error.InvalidMaxTokens;
             const key = Key{ .name = request.model, .operation = definition_operation };
             const known_definition = if (snapshot) |graph| graph.get(key) else null;
@@ -353,6 +477,9 @@ pub fn Service(comptime Node: type) type {
             try def.validate();
             if (def.read == null) return error.DocumentCapabilityMismatch;
             var control = supplied;
+            if (request.cache_dtype) |dtype| control.reader_cache_dtype =
+                try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype);
+            if (audio_request and control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             var local_graph = Graph{};
@@ -369,7 +496,7 @@ pub fn Service(comptime Node: type) type {
                     try ctl.check();
                 }
             };
-            var owned_run = c.Run{ .durable = control.document_session, .event_allocator = a, .work_allocator = backing, .limits = if (@hasDecl(Node, "documentLimits")) node.documentLimits(def.budget) else def.budget, .control = .{ .ptr = &control, .check_fn = Probe.check } };
+            var owned_run = c.Run{ .durable = if (control.document_session) |session| @ptrCast(@alignCast(session)) else null, .event_allocator = a, .work_allocator = backing, .limits = if (@hasDecl(Node, "documentLimits")) node.documentLimits(def.budget) else def.budget, .control = .{ .ptr = &control, .check_fn = Probe.check } };
             defer owned_run.deinit();
             const run = shared orelse &owned_run;
             const parent_limits = run.limits;
@@ -387,12 +514,13 @@ pub fn Service(comptime Node: type) type {
                 try inputs.appendSlice(a, documents);
             } else if (request.audio) |audio| {
                 if (audio.len == 0) return error.InvalidDocumentSource;
-                try inputs.append(a, audio_input.?);
+                try inputs.append(a, audio_input.?.input);
             } else for (request.images.?, 0..) |img, i| {
                 // MIME is verified from the actual bytes after download.
                 try inputs.append(a, .{ .id = try std.fmt.allocPrint(a, "image-{d}", .{i}), .url = img.url, .media_type = "" });
             }
-            if (inputs.items.len == 0 or inputs.items.len > run.limits.max_sources -| run.source_count) return error.InvalidDocumentSource;
+            if (inputs.items.len == 0) return error.InvalidDocumentSource;
+            if (inputs.items.len > run.limits.max_sources -| run.source_count) return error.DocumentSourceLimitExceeded;
             const audio_reader = (try def.binding(def.read.?.reader, .read)).input == .audio;
             for (inputs.items) |input| {
                 const audio_source = if (input.media_type.len > 0) sources.isAudioMediaType(input.media_type) else request.audio != null;
@@ -405,7 +533,7 @@ pub fn Service(comptime Node: type) type {
             defer response.deinit();
             try response.begin("list", request.model);
             var page_count: usize = 0;
-            var fingerprints = std.ArrayList(struct { id: []const u8, sha256: []const u8, page_number: ?u32 = null }).empty;
+            var fingerprints = std.ArrayList(struct { id: []const u8, sha256: []const u8, page_count: usize, page_number: ?u32 = null }).empty;
             const pinned_sources = if (run.durable != null) try prepareDurableSources(node, a, backing, inputs.items, attached, control, run) else null;
             for (inputs.items, 0..) |input_value, source_index| {
                 var input = input_value;
@@ -414,25 +542,30 @@ pub fn Service(comptime Node: type) type {
                 const source_alloc = source_arena.allocator();
                 run.source_count += 1;
                 var source_limits = run.limits;
-                source_limits.max_pages = run.limits.max_pages -| run.usage.visited_pages;
+                // Metadata visits no pages. Keep the source parser's absolute
+                // bound even when the reader has a smaller processing budget.
+                source_limits.max_pages = if (request.metadata_only) sources.max_source_pages else run.limits.max_pages -| run.usage.visited_pages;
                 source_limits.max_source_bytes = run.limits.max_source_bytes -| run.source_bytes;
                 const source_bytes = if (pinned_sources) |refs|
                     try run.durable.?.store.read(source_alloc, refs[source_index], source_limits.max_source_bytes)
-                else if (attached) |attachments| attachments.bytes(source_index) else (try node.documentDownload(source_alloc, input.url, source_limits.max_source_bytes, control)).data;
+                else if (attached) |attachments| attachments.bytes(source_index) else try downloadSource(node, source_alloc, audio_input, input.url, source_limits.max_source_bytes, control);
                 if (source_bytes.len > source_limits.max_source_bytes) return error.DocumentSourceLimitExceeded;
                 run.source_bytes += source_bytes.len;
                 if (attached) |payload| if (payload == .audio) {
                     input.media_type = payload.audio.mime_type;
                 };
                 if (input.media_type.len == 0) input.media_type = if (request.audio != null) try sources.audioMime(source_bytes) else image.inferenceMimeEssenceForFormat(image.detectFormat(source_bytes)) orelse return error.UnsupportedDocumentFormat;
-                var source = sources.Source.init(source_alloc, input, source_bytes, source_limits, run.control) catch |err| {
+                const diagnostic = if (shared == null) supplied.document_diagnostic else null;
+                if (diagnostic) |info| info.* = .{ .max_output_bytes = response_limit };
+                var source = sources.Source.initReporting(source_alloc, input, source_bytes, source_limits, run.control, if (diagnostic) |info| &info.page_count else null) catch |err| {
                     try run.control.check();
                     return err;
                 };
                 defer source.deinit();
                 inputs.items[source_index].media_type = source.input.media_type;
-                try fingerprints.append(a, .{ .id = input.id, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
                 const count = try source.pageCount();
+                try fingerprints.append(a, .{ .id = input.id, .page_count = count, .sha256 = try a.dupe(u8, &source.fingerprint), .page_number = if (attached) |attachments| attachments.pageNumber(source_index) else null });
+                if (request.metadata_only) continue;
                 // Sources freeze their shared PDF index before workers borrow
                 // it; every page owns mutable decode/render state and scratch.
                 const io: ?std.Io = if (control.io) |owned_io| owned_io else if (@hasDecl(Node, "documentIo")) node.documentIo() else null;
@@ -509,6 +642,10 @@ pub fn Service(comptime Node: type) type {
                     // Only the bounded wave is buffered. Publication and events
                     // follow source order even when models finish out of order.
                     for (tasks[0..filled]) |*task| {
+                        if (diagnostic) |info| {
+                            info.page_number = task.number;
+                            info.output_bytes = response.len();
+                        }
                         if (task.failure) |err| return err;
                         try task.publish();
                         for (task.run.events.items) |event| {
@@ -550,7 +687,7 @@ pub fn Service(comptime Node: type) type {
             for (model_limits, graph.snapshots.items) |*limit, pinned| limit.* = .{ .model = pinned.binding.model, .operation = pinned.binding.operation, .max_total_tokens = pinned.max_total_tokens, .token_usage = pinned.token_usage, .adjustable_output_budget = pinned.adjustable_output_budget };
             const runtime_version = @import("build_info").version();
             var run_digest: [32]u8 = undefined;
-            std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(a, .{ .definition = std.fmt.bytesToHex(definition_digest, .lower), .sources = fingerprints.items, .models = models.items, .model_limits = model_limits, .options = source_options, .prompt = request.prompt, .max_tokens = request.max_tokens, .audio_options = request.audio_options, .audio_executions = graph.audio_pins.items, .limits = run.limits, .adapter_version = adapter_version, .runtime_version = runtime_version }, .{}), &run_digest, .{});
+            std.crypto.hash.sha2.Sha256.hash(try std.json.Stringify.valueAlloc(a, .{ .definition = std.fmt.bytesToHex(definition_digest, .lower), .sources = fingerprints.items, .metadata_only = request.metadata_only, .models = models.items, .model_limits = model_limits, .options = source_options, .prompt = request.prompt, .max_tokens = request.max_tokens, .audio_options = request.audio_options, .audio_executions = graph.audio_pins.items, .limits = run.limits, .adapter_version = adapter_version, .runtime_version = runtime_version }, .{}), &run_digest, .{});
             try run.emit(.{ .phase = .complete, .source_id = "", .page_number = 0, .status = status });
             try response.raw("],\"document\":");
             try response.value(.{ .version = @as(u32, 1), .status = status, .sources = fingerprints.items, .definition_sha256 = @as([]const u8, &std.fmt.bytesToHex(definition_digest, .lower)), .run_sha256 = @as([]const u8, &std.fmt.bytesToHex(run_digest, .lower)), .runtime_version = runtime_version, .models = models.items, .adapter_version = adapter_version });
@@ -571,7 +708,15 @@ pub fn Service(comptime Node: type) type {
             for (graph.plans.items) |plan| try plans.append(a, .{ .key = plan.key, .definition = plan.definition });
             const ModelPin = struct { binding: c.Binding, identity: durable.Digest, max_total_tokens: u64, token_usage: @FieldType(c.Snapshot, "token_usage"), adjustable_output_budget: bool };
             var models = std.ArrayList(ModelPin).empty;
-            for (graph.snapshots.items) |model| try models.append(a, .{ .binding = model.binding, .identity = model.identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            for (graph.snapshots.items) |model| {
+                // Identical model files can be published with different
+                // resolved revisions. Replay must pin that attribution too.
+                const identity = if (model.managed_publication) |publication|
+                    durable.hash(std.mem.asBytes(&[2]durable.Digest{ model.identity, publication }))
+                else
+                    model.identity;
+                try models.append(a, .{ .binding = model.binding, .identity = identity, .max_total_tokens = model.max_total_tokens, .token_usage = model.token_usage, .adjustable_output_budget = model.adjustable_output_budget });
+            }
             try durable.pin(session, a, .{ .root = key, .definition = definition, .children = plans.items, .limits = run.limits }, .{ .models = models.items, .audio_executions = graph.audio_pins.items }, adapter_version);
             const record = try session.store.loadAt(a, session.lease.run_id, session.lease.owner, durable.now(null));
             run.limits.max_model_calls = @min(run.limits.max_model_calls, @as(usize, @intCast(record.limits.calls)));
@@ -916,6 +1061,8 @@ pub fn Service(comptime Node: type) type {
             // definition also owns a per-view ceiling inside nested calls.
             const child_definition = if (binding.provider == .antfly) self.graph.get(.{ .name = binding.model, .operation = binding.operation }) else null;
             const encoded_limit = @min(run.limits.max_source_bytes, self.definition.budget.max_source_bytes, if (child_definition) |child| child.budget.max_source_bytes else std.math.maxInt(usize));
+            if (self.control.reader_cache_dtype != null and
+                (binding.provider != .antfly or self.source.parsed == .audio)) return error.UnsupportedReadCacheDType;
             if (std.mem.eql(u8, binding.model, "antfly/native-document")) {
                 if (bbox != null) return error.DocumentCapabilityMismatch;
                 const native = self.native_page orelse try self.source.analyzeWithRegionLimit(a, self.number, run.limits.max_regions, run.control);
@@ -942,8 +1089,8 @@ pub fn Service(comptime Node: type) type {
                         }
                     };
                     run.control = .{ .ptr = &nested.control, .check_fn = Probe.check };
-                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
-                    return .{ .text = page.text, .model = binding.model, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
+                    const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .audio, .coordinate_space = .none }, run);
+                    return .{ .text = page.text, .model = binding.model, .reader_attribution = page.reader_attribution, .base_reader_attribution = page.base_reader_attribution, .reader_evidence = page.reader_evidence, .origin = @import("representation.zig").inheritOrigin(page.origin, binding.output_origin), .status = page.status, .audio = page.audio, .silent_audio = page.kind == .audio and @import("representation.zig").hasFinding(page, "audio_silence") };
                 }
                 const pinned = try self.verifyBinding(a, binding);
                 var permit = try run.acquire(ioFor(self.node, self.control), false);
@@ -1096,21 +1243,27 @@ pub fn Service(comptime Node: type) type {
                 nested.source = &nested_source;
                 nested.rendered_costs = try view_costs.costs.snapshot(a);
                 nested.rendered = .{ .bytes = data, .mime_type = mime, .width = raster_width, .height = raster_height, .effective_dpi = 0, .raster_to_source = .{} };
-                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .validate_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
+                const page = try executor.readPage(a, child, .{ .ptr = &nested, .read_fn = read, .decide_fn = decide, .verify_fn = validate }, 0, .{ .source_id = self.source.input.id, .number = self.number, .kind = .image }, run);
                 const ir = @import("representation.zig");
                 const regions = try ir.cloneRegions(a, page.regions, run.limits.max_regions);
                 const tables = try ir.cloneTables(a, page.tables, run.limits.max_regions);
                 try ir.transformRegions(regions, view.raster_to_source, offset, binding.output_origin == .interpretation);
                 try ir.transformTables(tables, view.raster_to_source, offset, binding.output_origin == .interpretation);
-                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .fields = page.fields };
+                return .{
+                    .text = page.text,
+                    .model = binding.model,
+                    .reader_attribution = page.reader_attribution,
+                    .base_reader_attribution = page.base_reader_attribution,
+                    .reader_evidence = page.reader_evidence,
+                    .origin = ir.inheritOrigin(page.origin, binding.output_origin),
+                    .status = page.status,
+                    .regions = regions,
+                    .tables = tables,
+                    .blocks = page.blocks,
+                    .findings = page.findings,
+                    .fields = page.fields,
+                };
             }
-            const Cancel = struct {
-                fn cancelled(ptr: *const anyopaque) bool {
-                    const ctl: *const Control = @ptrCast(@alignCast(ptr));
-                    ctl.check() catch return true;
-                    return false;
-                }
-            };
             const pinned = try self.verifyBinding(a, binding);
             const request = readers.EncodedRequest{
                 .allow_incomplete = true,
@@ -1120,9 +1273,30 @@ pub fn Service(comptime Node: type) type {
             };
             var permit = try run.acquire(ioFor(self.node, self.control), false);
             defer permit.deinit();
+            if (pinned.remote and @hasDecl(Node, "documentReadRemoteImage")) {
+                if (self.control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
+                try run.unmeasuredTokens(pinned.max_total_tokens);
+                const remote = self.node.documentReadRemoteImage(a, pinned.path, request, self.control, run) catch |err| switch (err) {
+                    error.ReadOutputTruncated => return .{ .model = binding.model, .text = "", .status = .truncated, .truncated = true },
+                    error.DocumentUnresolved => return .{ .model = binding.model, .text = "", .status = .unresolved },
+                    else => return err,
+                };
+                const batch = remote orelse return error.DocumentCapabilityMismatch;
+                _ = try self.verifyBinding(a, binding);
+                if (batch.items.len != 1) return error.InvalidDocumentModelResult;
+                if (batch.usage) |usage| {
+                    const input: u64 = @intCast(usage.prompt_tokens);
+                    const output: u64 = @intCast(usage.completion_tokens);
+                    const total: u64 = @intCast(usage.total_tokens);
+                    if (@max(total, input + output) > pinned.max_total_tokens) return error.DocumentTokenLimitExceeded;
+                }
+                var candidate = try @import("reader_result.zig").decode(a, batch.items[0], binding, run.limits.max_regions, run.remainingOutput(), view.raster_to_source, offset);
+                @import("reader_result.zig").applyConfiguredAttribution(&candidate, pinned.reader_attribution);
+                return candidate;
+            }
             const batch = if (self.reader_batcher) |batcher| try batcher.read(a, pinned.path, request, self.control, run) else direct: {
                 run.physicalCall();
-                break :direct try self.node.readEncodedImagesReportedDirectWithContext(a, pinned.path, request, self.control.deadline_ns, .{ .ptr = &self.control, .is_cancelled_fn = Cancel.cancelled });
+                break :direct try self.node.readEncodedImagesReportedDirectWithControl(a, pinned.path, request, self.control);
             };
             _ = try self.verifyBinding(a, binding);
             if (batch.usage) |usage| {
@@ -1228,18 +1402,18 @@ pub fn Service(comptime Node: type) type {
             if (answers != .array or answers.array.items.len != 1) return error.InvalidDocumentModelResult;
             return routingAction(answers.array.items[0], error.InvalidDocumentModelResult);
         }
-        fn validate(raw: *anyopaque, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.Validation {
+        fn validate(raw: *anyopaque, a: A, page: c.Page, region: ?c.Region, candidate: executor.Candidate, run: *c.Run) !executor.ValidationReceipt {
             const self: *Self = @ptrCast(@alignCast(raw));
             const ir = @import("representation.zig");
             const original = if (region) |r| r.text else page.text;
             const original_origin = if (region) |r| r.origin else page.origin;
             const unchanged = std.mem.eql(u8, original, candidate.text);
             const structure_changed = !try @import("content.zig").sameAccepted(page, region, candidate);
-            const no_support: executor.Validation = if (unchanged and !structure_changed) .unchanged else .unsupported;
+            const no_support: executor.ValidationReceipt = .{ .outcome = if (unchanged and !structure_changed) .unchanged else .unsupported };
             // Reusing equal literal text or another nonliteral answer is a
             // no-op. A literal upgrade of interpreted text still needs proof.
-            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .unchanged;
-            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .source_supported;
+            if (unchanged and !structure_changed and (ir.isLiteral(original_origin) or !ir.isLiteral(candidate.origin))) return .{ .outcome = .unchanged };
+            if (!structure_changed and try @import("source_support.zig").nativeSupports(run.work_allocator orelse self.work_allocator, page.native_text, self.native_regions, region, candidate.text)) return .{ .outcome = .source_supported, .evidence = .{ .kind = .native_text } };
             if (region) |selected| if (selected.bbox == null) return no_support;
             const name = self.definition.read.?.verification_reader orelse return no_support;
             const binding = try self.definition.binding(name, .read);
@@ -1255,7 +1429,12 @@ pub fn Service(comptime Node: type) type {
             var arena = std.heap.ArenaAllocator.init(run.work_allocator orelse self.work_allocator);
             defer arena.deinit();
             const corroboration = try read(raw, arena.allocator(), binding, 0, if (region) |r| r.bbox else null, run);
-            return if (try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) .source_supported else no_support;
+            if (!try corroborates(run.work_allocator orelse self.work_allocator, candidate, corroboration, structure_changed)) return no_support;
+            return .{ .outcome = .source_supported, .evidence = .{
+                .kind = .independent_reader,
+                .reader_alias = binding.model,
+                .reader_attribution = try ir.cloneReaderAttribution(a, corroboration.reader_attribution),
+            } };
         }
         fn corroborates(a: A, candidate: executor.Candidate, corroboration: executor.Candidate, structure_changed: bool) !bool {
             return !corroboration.truncated and (corroboration.status == null or corroboration.status.? == .complete) and
@@ -1307,7 +1486,7 @@ pub fn Service(comptime Node: type) type {
                     var segment = cf.object();
                     try cf.put(a, &segment, "start", .{ .integer = @intCast(offset) });
                     try cf.put(a, &segment, "end", .{ .integer = @intCast(offset + text.len) });
-                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
+                    for ([_][]const u8{ "number", "coordinate_space", "regions", "tables", "notes", "origin", "audio", "reader_attribution", "base_reader_attribution", "reader_evidence" }) |key| if (cf.field(page, key)) |value| try cf.put(a, &segment, key, value);
                     try view.appendSegment(&segments, segment, &metadata_remaining);
                     try joined.raw(text);
                     offset += text.len;
@@ -1345,7 +1524,35 @@ pub fn Service(comptime Node: type) type {
         }
 
         const ExtractionPhase = enum { fresh, after_read };
-        const Produced = struct { value: V, output_bytes: usize };
+        const Produced = struct {
+            value: V,
+            output_bytes: usize,
+            attribution: ?c.ExtractionProvenance = null,
+        };
+
+        fn addExtractionVerifier(a: A, produced: *Produced, checked: Produced) !void {
+            const verifier = checked.attribution orelse return;
+            const accepted = if (produced.attribution) |*value| value else return;
+            var contributors: std.ArrayList(c.ExtractionAttribution) = .empty;
+            try contributors.appendSlice(a, accepted.verifiers);
+            const matches = struct {
+                fn same(left: c.ExtractionAttribution, right: c.ExtractionAttribution) bool {
+                    return std.mem.eql(u8, left.provider, right.provider) and
+                        std.mem.eql(u8, left.model, right.model) and
+                        std.mem.eql(u8, left.revision orelse "", right.revision orelse "") and
+                        std.mem.eql(u8, left.identity orelse "", right.identity orelse "");
+                }
+            }.same;
+            for (0..verifier.verifiers.len + 1) |index| {
+                if (contributors.items.len >= 16) break;
+                const candidate = if (index == 0) verifier.producer else verifier.verifiers[index - 1];
+                if (matches(accepted.producer, candidate)) continue;
+                for (contributors.items) |prior| {
+                    if (matches(prior, candidate)) break;
+                } else try contributors.append(a, candidate);
+            }
+            accepted.verifiers = try contributors.toOwnedSlice(a);
+        }
 
         // Keep caller intent separate from the effective leaf protocol. Native
         // extractors negotiate an omitted version using their pinned model.
@@ -1380,9 +1587,10 @@ pub fn Service(comptime Node: type) type {
             var corroborated = true;
             if (policy.verification_model) |name| {
                 const verifier = try def.binding(name, .extract);
-                const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
+                const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
                 try run.emit(.{ .phase = .verification, .source_id = if (cf.field(input, "id")) |id| try cf.text(id) else "", .page_number = 0, .model = verifier.model });
-                corroborated = try evidence.sameValues(a, item, check);
+                corroborated = try evidence.sameValues(a, item, check.value);
+                if (corroborated and supported) try addExtractionVerifier(a, &produced, check);
             }
             if (!supported or !corroborated) {
                 const fallback = try def.binding(policy.fallback_model orelse return error.DocumentUnresolved, .extract);
@@ -1393,11 +1601,13 @@ pub fn Service(comptime Node: type) type {
                 if (policy.verification_model) |name| {
                     const verifier = try def.binding(name, .extract);
                     if (!graph.independent(verifier, fallback)) return error.DocumentUnresolved;
-                    const check = (try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh)).value;
-                    if (!try evidence.sameValues(a, item, check)) return error.DocumentUnresolved;
+                    const check = try invokeExtraction(node, a, verifier, graph, input, provenance, schema, version, options, control, run, .fresh);
+                    if (!try evidence.sameValues(a, item, check.value)) return error.DocumentUnresolved;
+                    try addExtractionVerifier(a, &produced, check);
                 }
             }
-            return .{ .value = item, .output_bytes = produced.output_bytes };
+            produced.value = item;
+            return produced;
         }
 
         fn invokeExtraction(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, provenance: ?V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run, phase: ExtractionPhase) anyerror!Produced {
@@ -1430,7 +1640,7 @@ pub fn Service(comptime Node: type) type {
             };
             return extractionLeaf(node, a, binding, graph, input, schema, version, options, control, run);
         }
-        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32 };
+        const CachedExtraction = struct { value: V, output_bytes: usize, usage: c.Usage, costs: []const c.costs.Receipt, version: ?u32, attribution: ?c.ExtractionProvenance = null };
         fn extractionLeaf(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const session = run.durable orelse return extractionLeafImpl(node, a, binding, graph, input, schema, version, options, control, run);
             const key = session.key(try std.json.Stringify.valueAlloc(a, .{ .operation = "extract", .binding = binding, .input = input, .schema = schema, .version = version.requested, .options = options }, .{}));
@@ -1452,7 +1662,7 @@ pub fn Service(comptime Node: type) type {
                     const before = ctx.run.usage;
                     const result = try extractionLeafImpl(ctx.node, work, ctx.binding, ctx.graph, ctx.input, ctx.schema, ctx.version, ctx.options, ctx.control, ctx.run);
                     const usage = durable.delta(ctx.run.usage, before);
-                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective }, .{});
+                    const bytes = try std.json.Stringify.valueAlloc(work, CachedExtraction{ .value = result.value, .output_bytes = result.output_bytes, .usage = usage, .costs = try capture.costs.snapshot(work), .version = ctx.version.effective, .attribution = result.attribution }, .{});
                     return .{ .bytes = bytes, .actual = durable.leafCharge(usage, bytes.len, 1), .tokens_measured = usage.unmeasured_tokens == 0 };
                 }
             };
@@ -1467,7 +1677,7 @@ pub fn Service(comptime Node: type) type {
                 try durable.restore(run, cached.usage, cached.costs, false);
                 try version.accept(if (cached.version) |v| V{ .integer = v } else null);
             }
-            return .{ .value = cached.value, .output_bytes = cached.output_bytes };
+            return .{ .value = cached.value, .output_bytes = cached.output_bytes, .attribution = cached.attribution };
         }
         fn extractionLeafImpl(node: *Node, a: A, binding: c.Binding, graph: *const Graph, input: V, schema: V, version: *ExtractionVersion, options: V, control: Control, run: *c.Run) !Produced {
             const content = try cf.text(cf.field(input, "content") orelse return error.UnsupportedDocumentFormat);
@@ -1479,6 +1689,7 @@ pub fn Service(comptime Node: type) type {
             run.physicalCall();
             const native_plan = if (binding.provider == .cloudflare) try cf.extractionSchema(work, schema) else null;
             var item: V = undefined;
+            var observed: ?c.ExtractionAttribution = null;
             if (binding.provider == .cloudflare) {
                 const payload = try cf.evidenceRequest(work, binding.model, .{ .state = content, .images = .{ .array = .init(a) } }, native_plan.?.fields);
                 const result = try node.invokeCloudflare(work, binding, payload, control, run);
@@ -1490,26 +1701,49 @@ pub fn Service(comptime Node: type) type {
                 const canonical = extracting.Input{ .id = if (cf.field(input, "id")) |id| try cf.text(id) else null, .content_json = try std.json.Stringify.valueAlloc(work, cf.string(content), .{}) };
                 const pinned = graph.snapshot(binding) orelse return error.DocumentCapabilityMismatch;
                 const current = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, current.path) or !std.mem.eql(u8, &pinned.identity, &current.identity) or !std.meta.eql(pinned.managed_publication, current.managed_publication) or pinned.max_total_tokens != current.max_total_tokens or pinned.token_usage != current.token_usage or pinned.adjustable_output_budget != current.adjustable_output_budget) return error.DocumentModelRevisionMismatch;
+                const selected: @import("../registry/model_selection.zig").ResolvedModel = .{ .path = pinned.path, .publication = pinned.managed_publication };
                 var response = try node.extractDirectWithControl(work, binding.model, .{
                     .inputs = &.{canonical},
                     .schema_json = try std.json.Stringify.valueAlloc(work, schema, .{}),
                     .schema_version = version.requested,
                     .options_json = try std.json.Stringify.valueAlloc(work, options, .{}),
                     .max_response_bytes = run.limits.max_output_bytes,
-                }, control);
+                }, selected.bind(control));
                 defer response.deinit();
                 const after = try node.documentResolveBinding(work, binding);
-                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity)) return error.DocumentModelRevisionMismatch;
+                if (!std.mem.eql(u8, pinned.path, after.path) or !std.mem.eql(u8, &pinned.identity, &after.identity) or !std.meta.eql(pinned.managed_publication, after.managed_publication)) return error.DocumentModelRevisionMismatch;
                 const result = try std.json.parseFromSliceLeaky(V, work, response.json, .{ .allocate = .alloc_always, .parse_numbers = false });
                 try recordUsage(run, result);
+                if (@hasDecl(Node, "documentExtractionAttribution")) {
+                    if (cf.field(result, "model_attribution")) |attribution| {
+                        var reported = try std.json.parseFromValueLeaky(c.ExtractionAttribution, a, attribution, .{ .allocate = .alloc_always });
+                        if (pinned.managed_publication) |generation| {
+                            if (!std.mem.eql(u8, reported.identity orelse "", &std.fmt.bytesToHex(generation, .lower))) return error.DocumentModelRevisionMismatch;
+                        } else if (reported.identity == null) {
+                            reported.identity = try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower));
+                        }
+                        observed = reported;
+                    }
+                }
                 try version.accept(cf.field(result, "schema_version"));
                 const rows = cf.field(result, "data") orelse return error.InvalidDocumentModelResult;
                 if (rows != .array or rows.array.items.len != 1) return error.InvalidDocumentModelResult;
                 item = rows.array.items[0];
             }
+            if (item != .object) return error.InvalidDocumentModelResult;
+            _ = item.object.swapRemove("extraction_provenance");
             const output_bytes = try run.outputJson(item);
-            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes };
+            const attribution: c.ExtractionAttribution = observed orelse if (@hasDecl(Node, "documentExtractionAttribution"))
+                try node.documentExtractionAttribution(a, binding, graph.snapshot(binding))
+            else
+                .{
+                    .alias = binding.model,
+                    .provider = @tagName(binding.provider),
+                    .model = binding.model,
+                    .identity = if (graph.snapshot(binding)) |pinned| try a.dupe(u8, &std.fmt.bytesToHex(pinned.identity, .lower)) else null,
+                };
+            return .{ .value = (try @import("representation.zig").cloneValue(a, item)).?, .output_bytes = output_bytes, .attribution = .{ .producer = attribution } };
         }
 
         pub fn extractJson(node: *Node, backing: A, bytes: []const u8, control: Control) ![]u8 {
@@ -1538,7 +1772,7 @@ pub fn Service(comptime Node: type) type {
             if (root != .object) return error.InvalidDocumentSource;
             for (root.object.keys()) |key| {
                 var known = false;
-                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
+                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options", "read_cache_dtype" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
                     known = true;
                 };
                 if (!known) return error.UnsupportedDocumentRequestField;
@@ -1547,6 +1781,11 @@ pub fn Service(comptime Node: type) type {
             const forms = @as(u8, @intFromBool(cf.field(root, "documents") != null)) + @as(u8, @intFromBool(cf.field(root, "inputs") != null)) + @as(u8, @intFromBool(cf.field(root, "read_artifact") != null));
             if (forms != 1) return error.InvalidDocumentSource;
             if (cf.field(root, "audio_options") != null and cf.field(root, "documents") == null) return error.UnsupportedDocumentRequestField;
+            const reader_cache_dtype = if (cf.field(root, "read_cache_dtype")) |dtype| dtype: {
+                if (cf.field(root, "documents") == null or dtype != .string)
+                    return error.InvalidReadCacheDType;
+                break :dtype try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype.string);
+            } else control.reader_cache_dtype;
             const requested_version: ?u32 = if (cf.field(root, "schema_version")) |v| version: {
                 const n = jsonUnsigned(v) catch return error.UnsupportedExtractionSchemaVersion;
                 if (n != 1 and n != 2) return error.UnsupportedExtractionSchemaVersion;
@@ -1566,6 +1805,7 @@ pub fn Service(comptime Node: type) type {
             const audio_options = if (cf.field(root, "audio_options")) |options| (try std.json.parseFromValueLeaky(c.AudioReadOptions, a, options, .{})) else c.AudioReadOptions{};
             if (@hasDecl(Node, "documentValidateAudioOptions")) try validateAudioGraph(node, a, def, &graph, audio_options, null, null, control, 0);
             var extraction_control = control;
+            extraction_control.reader_cache_dtype = reader_cache_dtype;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             extraction_control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             const Probe = struct {
@@ -1574,7 +1814,7 @@ pub fn Service(comptime Node: type) type {
                     try ctl.check();
                 }
             };
-            var run = c.Run{ .durable = control.document_session, .event_allocator = a, .work_allocator = backing, .limits = if (@hasDecl(Node, "documentLimits")) node.documentLimits(def.budget) else def.budget, .control = .{ .ptr = &extraction_control, .check_fn = Probe.check } };
+            var run = c.Run{ .durable = if (control.document_session) |session| @ptrCast(@alignCast(session)) else null, .event_allocator = a, .work_allocator = backing, .limits = if (@hasDecl(Node, "documentLimits")) node.documentLimits(def.budget) else def.budget, .control = .{ .ptr = &extraction_control, .check_fn = Probe.check } };
             defer run.deinit();
             try pinDurableGraph(a, &run, root_key, def, &graph);
             const binding = try extractionBinding(def, &graph);
@@ -1638,7 +1878,7 @@ pub fn Service(comptime Node: type) type {
                     var read_control = extraction_control;
                     const read_deadline = reader.deadline_ns;
                     read_control.deadline_ns = if (read_control.deadline_ns) |d| @min(d, read_deadline) else read_deadline;
-                    const read_bytes = try readJsonWithRun(node, backing, try std.json.Stringify.valueAlloc(a, request, .{}), read_control, &run, &graph, null, reader.key.operation);
+                    const read_bytes = try readJsonWithRun(node, backing, .{ .bytes = try std.json.Stringify.valueAlloc(a, request, .{}) }, read_control, &run, &graph, null, reader.key.operation, null);
                     defer backing.free(read_bytes);
                     const read_result = try std.json.parseFromSliceLeaky(V, a, read_bytes, .{ .allocate = .alloc_always, .parse_numbers = false });
                     try inputs.appendSlice(try inputsFromRead(a, backing, read_result, run.limits, run.control));
@@ -1707,6 +1947,10 @@ pub fn Service(comptime Node: type) type {
                     break :fresh value;
                 };
                 var item = produced.value;
+                if (produced.attribution) |attribution| {
+                    const encoded = try std.json.Stringify.valueAlloc(row_allocator, attribution, .{ .emit_null_optional_fields = false });
+                    try cf.put(row_allocator, &item, "extraction_provenance", try std.json.parseFromSliceLeaky(V, row_allocator, encoded, .{}));
+                }
                 if (cf.field(input, "id")) |id| try cf.put(row_allocator, &item, "id", id);
                 if (cf.field(input, "metadata")) |metadata| try cf.put(row_allocator, &item, if (document_inputs) "document" else "metadata", metadata);
                 const credit = produced.output_bytes +| decorations[index];
@@ -1786,6 +2030,7 @@ fn dataUri(a: A, mime: []const u8, bytes: []const u8) ![]const u8 {
 test "document nested composites share one budget and one rendered view" {
     const Fake = struct {
         reads: usize = 0,
+        borrowed_request: bool = false,
         last_max_tokens: ?i64 = null,
         structured: bool = false,
         narrow_child: bool = false,
@@ -1823,16 +2068,17 @@ test "document nested composites share one budget and one rendered view" {
         fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, model: []const u8, request: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, model: []const u8, request: readers.EncodedRequest, control: Control) !readers.BatchResult {
             try std.testing.expectEqualStrings("leaf", model);
             try std.testing.expectEqual(@as(usize, 1), request.images.len);
             try std.testing.expectEqualStrings("image/png", request.images[0].mime_type);
+            self.borrowed_request = control.request_slot_admitted;
             self.reads += 1;
             self.last_max_tokens = request.max_tokens;
             const results = try a.alloc(readers.Result, 1);
             results[0] = .{ .text = "Receipt total 12.50", .completion = if (self.incomplete) .length else .complete, .prompt_tokens = if (self.measured) @as(usize, 10) else null, .completion_tokens = if (self.measured) @as(usize, 256) else null };
             if (self.structured) results[0].document_json =
-                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
+                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","blocks":[{"kind":"table","start":0,"end":19,"table_id":3}],"findings":["unresolved_table_markup"],"regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
             ;
             return .{ .items = results, .usage = try readers.measuredUsage(results), .execution = .{ .requested_items = 1, .serial_items = 1 } };
         }
@@ -1863,11 +2109,12 @@ test "document nested composites share one budget and one rendered view" {
     fake.malformed_vision = false;
     const result = try Service(Fake).readJson(&fake, a,
         \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
-    , .{});
+    , .{ .request_slot_admitted = true });
     defer a.free(result);
     var parsed = try std.json.parseFromSlice(V, a, result, .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 1), fake.reads);
+    try std.testing.expect(fake.borrowed_request);
     const encoded = try Service(Fake).readEncodedJson(&fake, a, "parent", .{ .images = &.{.{ .bytes = @import("antfly_documents").fixtures.get("one-pixel.png"), .mime_type = "IMAGE/PNG; charset=binary", .item_id = "receipt", .page_number = 11 }} }, .{});
     defer a.free(encoded);
     var encoded_result = try std.json.parseFromSlice(V, a, encoded, .{});
@@ -1926,6 +2173,22 @@ test "document nested composites share one budget and one rendered view" {
     try std.testing.expect(hosted_region.object.get("bbox").? == .null);
     try std.testing.expectEqualStrings("interpretation", hosted_region.object.get("children").?.array.items[0].object.get("origin").?.string);
     try std.testing.expectEqualStrings("12.50", hosted_page.object.get("tables").?.array.items[0].object.get("cells").?.array.items[0].object.get("text").?.string);
+    const document = try Service(Fake).readJson(&fake, a,
+        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
+    , .{});
+    defer a.free(document);
+    var document_result = try std.json.parseFromSlice(V, a, document, .{});
+    defer document_result.deinit();
+    const document_page = document_result.value.object.get("data").?.array.items[0];
+    try std.testing.expectEqual(@as(i64, 3), hosted_page.object.get("blocks").?.array.items[0].object.get("table_id").?.integer);
+    try std.testing.expectEqualStrings("unresolved_table_markup", hosted_page.object.get("findings").?.array.items[0].string);
+    for ([_][]const u8{ "text", "tables", "blocks", "findings" }) |key| {
+        const expected = try std.json.Stringify.valueAlloc(a, hosted_page.object.get(key).?, .{});
+        defer a.free(expected);
+        const actual = try std.json.Stringify.valueAlloc(a, document_page.object.get(key).?, .{});
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
     fake = .{};
     try testDurableReading(Fake, &fake, false);
     // Document composition must preserve model defaults and larger explicit
@@ -1960,14 +2223,22 @@ test "document extraction keeps independent sources atomic and reuses retained r
         require_omitted_version: bool = false,
         verifier_version: ?u32 = null,
         slides: bool = false,
+        publication: ?durable.Digest = null,
         fn documentDefinition(self: *@This(), a: A, name: []const u8, operation: c.Operation) !?[]const u8 {
+            // The current PDF fixture must exhaust either budget on its first source.
+            if (std.mem.eql(u8, name, "single-page-reader")) return try a.dupe(u8,
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_pages":1}}
+            );
             if (std.mem.eql(u8, name, "limited-output-reader")) return try a.dupe(u8,
-                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"native","model":"antfly/native-document","operation":"read"}],"read":{"reader":"native"},"budget":{"max_output_bytes":512}}
             );
             if (std.mem.eql(u8, name, "limited-output-extractor")) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":8192}}
+                \\{"models":[{"name":"leaf","model":"leaf","operation":"extract"}],"extract":{"model":"leaf"},"budget":{"max_output_bytes":512}}
             );
             if (operation != .extract) return null;
+            if (std.mem.eql(u8, name, "nested-provenance")) return try a.dupe(u8,
+                \\{"models":[{"name":"child","model":"composite","operation":"extract"}],"extract":{"model":"child"}}
+            );
             if (std.mem.eql(u8, name, "nested-parent")) return try a.dupe(u8,
                 \\{"models":[{"name":"child","model":"nested-middle","operation":"extract"}],"extract":{"model":"child"}}
             );
@@ -1988,10 +2259,10 @@ test "document extraction keeps independent sources atomic and reuses retained r
                 \\{"models":[{"name":"extractor","model":"leaf","operation":"extract"},{"name":"verifier","model":"verifier","operation":"extract"}],"extract":{"model":"extractor","verification_model":"verifier","require_source_support":true},"budget":{"max_model_calls":4}}
             );
         }
-        fn documentResolveBinding(_: *@This(), _: A, binding: c.Binding) !c.Snapshot {
+        fn documentResolveBinding(self: *@This(), _: A, binding: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(binding.model, &identity, .{});
-            return .{ .binding = binding, .path = binding.model, .identity = identity };
+            return .{ .binding = binding, .path = binding.model, .identity = identity, .managed_publication = self.publication };
         }
         fn documentDownload(self: *@This(), _: A, url: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             self.downloads += 1;
@@ -2045,7 +2316,7 @@ test "document extraction keeps independent sources atomic and reuses retained r
             const value = if (self.disagree and std.mem.eql(u8, name, "verifier")) "wrong" else content.string[0..5];
             return .{ .allocator = a, .json = try std.json.Stringify.valueAlloc(a, .{ .object = "extraction", .model = name, .schema_version = effective_version, .data = .{.{ .structures = .{ .record = .{.{ .value = .{ .value = value, .start = @as(u32, 0), .end = @as(u32, 5) } }} } }}, .usage = .{ .input_tokens = @as(u32, 4), .output_tokens = @as(u32, 0) } }, .{}) };
         }
-        fn readEncodedImagesReportedDirectWithContext(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) anyerror!readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: Control) anyerror!readers.BatchResult {
             return error.UnexpectedCall;
         }
         fn invokeCloudflare(_: *@This(), _: A, _: c.Binding, _: V, _: Control, _: *c.Run) anyerror!V {
@@ -2132,6 +2403,20 @@ test "document extraction keeps independent sources atomic and reuses retained r
     , .{}));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     fake.downloads = 0;
+    {
+        var reader = Fake{};
+        const summary = try Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","metadata_only":true,"documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{});
+        defer a.free(summary);
+        const summary_result = try std.json.parseFromSlice(V, a, summary, .{});
+        defer summary_result.deinit();
+        try std.testing.expectEqual(@as(i64, 2), summary_result.value.object.get("document").?.object.get("sources").?.array.items[0].object.get("page_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), summary_result.value.object.get("usage").?.object.get("visited_pages").?.integer);
+        try std.testing.expectError(error.DocumentPageLimitExceeded, Service(Fake).readJson(&reader, a,
+            \\{"model":"single-page-reader","documents":[{"id":"pdf","url":"fixture","media_type":"application/pdf"}]}
+        , .{}));
+    }
     try std.testing.expectError(error.DocumentOutputTooLarge, Service(Fake).readJson(&fake, a,
         \\{"model":"limited-output-reader","documents":[{"id":"one","url":"output-regions","media_type":"application/pdf"},{"id":"two","url":"output-regions","media_type":"application/pdf"}]}
     , .{}));
@@ -2209,6 +2494,58 @@ test "document extraction keeps independent sources atomic and reuses retained r
     const fallback_response = try Service(Fake).extractJson(&fake, a, relation_request, .{});
     defer a.free(fallback_response);
     try std.testing.expectEqual(@as(usize, 4), fake.calls);
+    {
+        const nested_request =
+            \\{"model":"nested-provenance","schema_version":2,"schema":{"relations":["works_for"]},"inputs":[{"content":"Alice Antfly"}]}
+        ;
+        const runs = readers.document_runs;
+        var memory = readers.testing.Store{ .a = a };
+        defer memory.deinit();
+        const store = memory.interface();
+        var io_impl = std.Io.Threaded.init(a, .{});
+        defer io_impl.deinit();
+        var scope = std.heap.ArenaAllocator.init(a);
+        defer scope.deinit();
+        const work = scope.allocator();
+        const identity: runs.Identity = .{ .request = durable.hash(nested_request), .sources = @splat(0), .definition = @splat(0), .models = @splat(0), .runtime = @splat(0) };
+        try store.create(.{ .run_id = "extract", .owner = "alice", .identity = identity, .prepared = false, .limits = .{ .calls = 16, .tokens = 1000000, .pixels = 400000000, .source_bytes = 67108864 + nested_request.len, .output_bytes = 268435456 }, .inputs = &.{} });
+        const lease = try store.claim(work, "extract", "alice", identity, durable.now(null), 30000);
+        _ = try store.installRequest(work, lease, @splat(9), .{ .source_bytes = nested_request.len }, nested_request, durable.now(null));
+        var session = try runs.Session.init(a, store, lease, identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer session.deinit();
+        session.io = io_impl.io();
+        fake.calls = 0;
+        fake.publication = @splat(1);
+        const nested = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &session });
+        defer a.free(nested);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        try store.yieldLease(work, lease, durable.now(null));
+        const pinned = try store.load(work, "extract", "alice");
+        const next = try store.claim(work, "extract", "alice", pinned.identity, durable.now(null), 30000);
+        var resumed = try runs.Session.init(a, store, next, pinned.identity, .{ .now_fn = durable.now }, 4096, 33554432);
+        defer resumed.deinit();
+        resumed.io = io_impl.io();
+        const replayed = try Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed });
+        defer a.free(replayed);
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        for ([_][]const u8{ nested, replayed }) |response| {
+            var result = try std.json.parseFromSlice(V, a, response, .{});
+            defer result.deinit();
+            const row = result.value.object.get("data").?.array.items[0];
+            const proof = row.object.get("extraction_provenance").?;
+            try std.testing.expectEqualStrings("fallback", proof.object.get("producer").?.object.get("model").?.string);
+            const verifiers = proof.object.get("verifiers").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), verifiers.len);
+            try std.testing.expectEqualStrings("verifier", verifiers[0].object.get("model").?.string);
+        }
+
+        // A new receipt may name a different revision for identical weights.
+        // Replay cannot silently relabel the existing accepted result.
+        fake.publication = @splat(2);
+        try std.testing.expectError(error.DocumentModelRevisionMismatch, Service(Fake).extractJson(&fake, a, nested_request, .{ .document_session = &resumed }));
+        try std.testing.expectEqual(@as(usize, 3), fake.calls);
+        fake.publication = null;
+    }
 
     fake.with_fallback = false;
     fake.unsupported_relation = false;
@@ -2393,7 +2730,7 @@ test "document equal text retains provenance unless an independent literal reade
         fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.calls += 1;
             const initial = std.mem.eql(u8, model, "initial");
             const declared = if (initial) self.initial_origin else if (std.mem.eql(u8, model, "verifier")) self.verifier_origin.? else c.Origin.transcription;
@@ -2463,6 +2800,23 @@ test "document equal text retains provenance unless an independent literal reade
             }
         }
     }
+}
+
+test "composed OCR keeps separate snapshots for distinct binding ceilings and pins" {
+    const S = Service(struct {});
+    const a = std.testing.allocator;
+    const binding: c.Binding = .{ .name = "fast", .model = "readers/document/leaf", .operation = .read, .max_total_tokens = 128 };
+    var graph = S.Graph{};
+    defer graph.snapshots.deinit(a);
+    try graph.snapshots.append(a, .{ .binding = binding, .path = binding.model, .identity = @splat(1), .max_total_tokens = 128 });
+    var alternate = binding;
+    alternate.max_total_tokens = 256;
+    try std.testing.expect(graph.snapshot(alternate) == null);
+    try graph.snapshots.append(a, .{ .binding = alternate, .path = binding.model, .identity = @splat(1), .max_total_tokens = 256 });
+    try std.testing.expectEqual(@as(u64, 128), graph.snapshot(binding).?.max_total_tokens);
+    try std.testing.expectEqual(@as(u64, 256), graph.snapshot(alternate).?.max_total_tokens);
+    alternate.model_identity = "different pin";
+    try std.testing.expect(graph.snapshot(alternate) == null);
 }
 
 test "document verifier preflight indexes pinned identities across aliases copied artifacts and composites" {
@@ -2541,7 +2895,7 @@ test "document preflight rejects verifier aliases and specialists retain indepen
             self.downloads += 1;
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.calls += 1;
             const initial = std.mem.eql(u8, model, "initial");
             const verifier = std.mem.eql(u8, model, "verifier");
@@ -2641,7 +2995,7 @@ test "document primitive table reports corroborate composed flat table views" {
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, model: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             const items = try a.alloc(readers.Result, 1);
             items[0] = .{ .text = if (std.mem.eql(u8, model, "initial")) "bad" else "caption", .document_json = if (std.mem.eql(u8, model, "initial"))
                 \\{"text":"bad","origin":"transcription","status":"complete","regions":[{"id":0,"text":"bad","label":"table","bbox":[0,0,1,1]}]}
@@ -2706,7 +3060,7 @@ test "document extraction consumes qualified table cells from fresh and retained
             self.downloads += 1;
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             const items = try a.alloc(readers.Result, 1);
             const cells = [_]c.Cell{.{ .row = 0, .column = 0, .text = "12.50" }};
             const tables = [_]c.Table{.{ .id = 1, .rows = 1, .columns = 1, .cells = &cells, .origin = self.cell_origin }};
@@ -2789,7 +3143,7 @@ test "document regional encoding bounds every provider and nested view before di
         fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("crop-byte-limit.png") };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, model: []const u8, req: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, model: []const u8, req: readers.EncodedRequest, _: Control) !readers.BatchResult {
             const info = try image.inspectEncoded(req.images[0].bytes);
             try std.testing.expectEqual(@as(u32, 256), info.width);
             try std.testing.expectEqual(@as(u32, 256), info.height);
@@ -2866,7 +3220,7 @@ test "document checked projection and table validation agree across fresh and re
         pub fn readDocumentArtifact(self: *@This(), a: A, _: []const u8) ![]u8 {
             return a.dupe(u8, self.retained);
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.calls += 1;
             const items = try a.alloc(readers.Result, 1);
             items[0] = .{ .text = "Total 12.50", .completion = .complete, .document_json = self.raw_report };
@@ -3000,7 +3354,7 @@ test "document routers share abstention semantics and retain accepted structure"
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return error.UnexpectedCall;
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.reads += 1;
             var page = try std.json.parseFromSliceLeaky(V, a,
                 \\{"text":"Visible","status":"complete","fields":{"amount":12.5},"tables":[{"id":0,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"Visible"}]}]}
@@ -3065,10 +3419,10 @@ test "document specialists nested readers and verifiers receive identical alpha 
         digest: ?[32]u8 = null,
         pub fn documentDefinition(self: *@This(), a: A, name: []const u8, _: c.Operation) !?[]const u8 {
             if (std.mem.eql(u8, name, "child") and self.nested) return try a.dupe(u8,
-                \\{"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
+                \\{"allow_remote":true,"models":[{"name":"leaf","model":"accurate","operation":"read"}],"read":{"reader":"leaf"}}
             );
             if (!std.mem.eql(u8, name, "agent")) return null;
-            return try std.json.Stringify.valueAlloc(a, c.Definition{ .models = &.{
+            return try std.json.Stringify.valueAlloc(a, c.Definition{ .allow_remote = true, .models = &.{
                 .{ .name = "initial", .model = "initial", .operation = .read },
                 .{ .name = "accurate", .model = if (self.nested) "child" else "accurate", .operation = .read },
                 .{ .name = "verifier", .model = "verifier", .operation = .read },
@@ -3077,12 +3431,22 @@ test "document specialists nested readers and verifiers receive identical alpha 
         pub fn documentResolveBinding(_: *@This(), _: A, b: c.Binding) !c.Snapshot {
             var identity: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(b.model, &identity, .{});
-            return .{ .binding = b, .path = b.model, .identity = identity };
+            return .{
+                .binding = b,
+                .path = b.model,
+                .identity = identity,
+                .remote = true,
+                .max_total_tokens = 16384,
+                .reader_attribution = .{ .model = b.model, .revision = "4b4a2c1d584be7264f87aac328a1bc739ce81b6c", .revision_source = .configured },
+            };
         }
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return error.UnexpectedCall;
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn documentReadRemoteImage(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, control: Control, _: *c.Run) !?readers.BatchResult {
+            return try self.readEncodedImagesReportedDirectWithControl(a, name, req, control);
+        }
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, name: []const u8, req: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.reads += 1;
             const initial = std.mem.eql(u8, name, "initial");
             if (!initial) {
@@ -3125,6 +3489,12 @@ test "document specialists nested readers and verifiers receive identical alpha 
         try std.testing.expectEqualStrings("complete", page.object.get("status").?.string);
         try std.testing.expectEqualStrings("Fixed", page.object.get("text").?.string);
         try std.testing.expect(region.object.get("validated").?.bool);
+        try std.testing.expect(page.object.get("reader_attribution").? == .null);
+        try std.testing.expectEqualStrings("initial", page.object.get("base_reader_attribution").?.object.get("model").?.string);
+        try std.testing.expectEqualStrings("accurate", region.object.get("reader_attribution").?.object.get("model").?.string);
+        const evidence = region.object.get("reader_evidence").?.array.items[0];
+        try std.testing.expectEqualStrings("independent_reader", evidence.object.get("kind").?.string);
+        try std.testing.expectEqualStrings("verifier", evidence.object.get("reader_attribution").?.object.get("model").?.string);
         try std.testing.expectEqual(@as(usize, 3), fake.reads);
     }
 }
@@ -3154,7 +3524,7 @@ fn expectExtractionParameterDepth(field: []const u8, depth: usize, expected: any
         pub fn readDocumentArtifact(_: *@This(), _: A, _: []const u8) ![]u8 {
             return error.UnexpectedCall;
         }
-        pub fn readEncodedImagesReportedDirectWithContext(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             return error.UnexpectedCall;
         }
         pub fn invokeCloudflare(_: *@This(), _: A, _: c.Binding, _: V, _: Control, _: *c.Run) anyerror!V {
@@ -3220,7 +3590,7 @@ test "document parallel pages finish out of order with canonical output and shar
         pub fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("two-pages.pdf") };
         }
-        pub fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, _: []const u8, req: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        pub fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, _: []const u8, req: readers.EncodedRequest, _: Control) !readers.BatchResult {
             _ = self.calls.fetchAdd(1, .monotonic);
             const number = req.images[0].page_number.?;
             if (!self.batching and number == 1) try self.second_finished.waitTimeout(self.io, .{ .duration = .{ .raw = .fromMilliseconds(5000), .clock = .awake } });
@@ -3285,7 +3655,7 @@ fn testDurableReading(comptime Node: type, node: *Node, comptime audio: bool) !v
     defer arena.deinit();
     const work = arena.allocator();
     const request = if (audio)
-        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"audio/wav"}],"audio_options":{"timestamps":true,"diarization":true}}
+        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"audio/wav"}],"audio_options":{"timestamps":true,"diarization":{}}}
     else
         \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
     ;
@@ -3338,7 +3708,7 @@ test "document pixel ownership settles failed crop encoding before a sibling adm
         fn documentResolveBinding(_: *@This(), _: A, binding: c.Binding) !c.Snapshot {
             return .{ .binding = binding, .path = binding.model, .identity = @splat(0) };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.calls += 1;
             return error.UnexpectedCall;
         }
@@ -3457,7 +3827,7 @@ test "document durable shared leaf receipts count measured work once across sour
         fn documentDownload(_: *@This(), _: A, _: []const u8, _: usize, _: Control) !struct { data: []const u8 } {
             return .{ .data = @import("antfly_documents").fixtures.get("one-pixel.png") };
         }
-        fn readEncodedImagesReportedDirectWithContext(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) !readers.BatchResult {
+        fn readEncodedImagesReportedDirectWithControl(self: *@This(), a: A, _: []const u8, _: readers.EncodedRequest, _: Control) !readers.BatchResult {
             self.calls += 1;
             const items = try a.alloc(readers.Result, 1);
             items[0] = .{ .text = "Total", .completion = .complete };
@@ -3579,6 +3949,8 @@ const AudioPlanTestNode = struct {
     reads: usize = 0,
     extracts: usize = 0,
     downloads: usize = 0,
+    validated_downloads: usize = 0,
+    validated_decoded_size: usize = 0,
     repair: bool = false,
     incomplete: bool = false,
     unresolved: bool = false,
@@ -3590,10 +3962,10 @@ const AudioPlanTestNode = struct {
         try control.check();
         const bytes = try std.json.Stringify.valueAlloc(a, .{ .path = path, .options = options, .revision = self.audio_revision }, .{});
         defer a.free(bytes);
-        return .{ .identity = durable.hash(bytes), .speaker_revision = if (options.diarization orelse false) @as([64]u8, @splat(self.audio_revision)) else null };
+        return .{ .identity = durable.hash(bytes), .speaker_revision = if (options.diarization != null) @as([64]u8, @splat(self.audio_revision)) else null };
     }
     pub fn documentValidateAudioOptions(self: *@This(), _: A, _: []const u8, options: c.AudioReadOptions, _: ?[]const u8, _: ?i64) !void {
-        if (self.reject_features and (options.language != null or (options.timestamps orelse false) or (options.diarization orelse false))) return error.UnsupportedAudioReadCapability;
+        if (self.reject_features and (options.language != null or (options.timestamps orelse false) or options.diarization != null)) return error.UnsupportedAudioReadCapability;
     }
     fn readDocumentArtifact(self: *@This(), a: A, _: []const u8) ![]u8 {
         return a.dupe(u8, self.retained orelse return error.UnexpectedCall);
@@ -3626,6 +3998,13 @@ const AudioPlanTestNode = struct {
         self.downloads += 1;
         return .{ .data = try @import("../pipelines/audio.zig").wav.encodeMono(a, &.{ 0, 0 }, .{ .audio_format = 1, .sample_rate = 16000, .bits_per_sample = 16 }) };
     }
+    /// Inline recordings arrive already validated; record what was carried.
+    pub fn documentDownloadValidated(self: *@This(), a: A, validated: @import("antfly_scraping").data_uri.Validated, _: usize, _: Control) !struct { data: []const u8 } {
+        self.downloads += 1;
+        self.validated_downloads += 1;
+        self.validated_decoded_size = validated.decoded_size;
+        return .{ .data = try @import("../pipelines/audio.zig").wav.encodeMono(a, &.{ 0, 0 }, .{ .audio_format = 1, .sample_rate = 16000, .bits_per_sample = 16 }) };
+    }
     pub fn documentReadAudio(self: *@This(), a: A, model: []const u8, bytes: []const u8, _: ?[]const u8, _: ?i64, options: c.AudioReadOptions, control: Control, _: *c.Run) !struct { text: []const u8, prompt_tokens: ?usize, completion_tokens: ?usize, truncated: bool, silent_audio: bool, unresolved: bool, audio_json: ?[]const u8 = null } {
         try control.check();
         if (self.expected_allowance) |expected| {
@@ -3645,7 +4024,7 @@ const AudioPlanTestNode = struct {
         try std.testing.expectEqualStrings("RIFF", bytes[0..4]);
         self.reads += 1;
         const truncated = self.incomplete or (self.repair and std.mem.eql(u8, model, "gemma4-fast"));
-        const audio_json = if (self.hosted) try a.dupe(u8, "{\"duration_ms\":null,\"language\":null,\"language_source\":\"unknown\",\"segments\":null,\"speakers\":null}") else if ((options.timestamps orelse false) or (options.diarization orelse false)) try a.dupe(u8, "{\"duration_ms\":90000,\"language\":\"en\",\"language_source\":\"forced\",\"segments\":[{\"text\":\"Alice spoke.\",\"text_start\":0,\"text_end\":12,\"start_ms\":65000,\"end_ms\":66000,\"speaker\":\"SPEAKER_00\"}],\"speakers\":[\"SPEAKER_00\"]}") else null;
+        const audio_json = if (self.hosted) try a.dupe(u8, "{\"duration_ms\":null,\"language\":null,\"language_source\":\"unknown\",\"segments\":null,\"speakers\":null}") else if ((options.timestamps orelse false) or options.diarization != null) try a.dupe(u8, "{\"duration_ms\":90000,\"language\":\"en\",\"language_source\":\"forced\",\"segments\":[{\"text\":\"Alice spoke.\",\"text_start\":0,\"text_end\":12,\"start_ms\":65000,\"end_ms\":66000,\"speaker\":\"SPEAKER_00\"}],\"speakers\":[\"SPEAKER_00\"]}") else null;
         return .{ .unresolved = self.unresolved, .audio_json = audio_json, .text = try a.dupe(u8, if (self.silent) "" else if (truncated) "Alice" else "Alice spoke."), .prompt_tokens = if (self.hosted) null else if (self.silent) 0 else 10, .completion_tokens = if (self.hosted) null else if (self.silent) 0 else 3, .truncated = if (self.silent) false else truncated, .silent_audio = self.silent };
     }
     fn extractDirectWithControl(self: *@This(), a: A, _: []const u8, request: @import("antfly_extracting").Request, _: Control) !@import("antfly_extracting").Response {
@@ -3656,7 +4035,7 @@ const AudioPlanTestNode = struct {
             \\{"object":"extraction","schema_version":2,"data":[{"entities":[{"label":"person","text":"Alice","start":0,"end":5,"score":0.9}]}],"usage":{"input_tokens":4,"output_tokens":0}}
         ) };
     }
-    fn readEncodedImagesReportedDirectWithContext(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: ?u64, _: anytype) anyerror!readers.BatchResult {
+    fn readEncodedImagesReportedDirectWithControl(_: *@This(), _: A, _: []const u8, _: readers.EncodedRequest, _: Control) anyerror!readers.BatchResult {
         return error.UnexpectedCall;
     }
     fn invokeCloudflare(_: *@This(), _: A, _: c.Binding, _: V, _: Control, _: *c.Run) anyerror!V {
@@ -3770,7 +4149,7 @@ test "document audio preflights feature requirements through nested fallback gra
     try std.testing.expectError(error.UnsupportedAudioReadCapability, Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":true}}", .{}));
     try std.testing.expectEqual(@as(usize, 0), node.downloads);
     try std.testing.expectEqual(@as(usize, 0), node.reads);
-    _ = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":false,\"diarization\":false}}", .{});
+    _ = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":false}}", .{});
     try std.testing.expect(node.reads > 0);
 }
 
@@ -3779,7 +4158,7 @@ test "document audio temporal evidence survives nested reads and retained extrac
     defer arena.deinit();
     const a = arena.allocator();
     var node = AudioPlanTestNode{};
-    const bytes = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":true}}", .{});
+    const bytes = try Service(AudioPlanTestNode).readJson(&node, a, "{\"model\":\"parent\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":{}}}", .{});
     const value = try std.json.parseFromSliceLeaky(V, a, bytes, .{});
     const audio = value.object.get("data").?.array.items[0].object.get("audio").?;
     const segment = audio.object.get("segments").?.array.items[0].object;
@@ -3942,4 +4321,131 @@ test "document audio run identity includes deployment decoder ceilings" {
 test "document audio unresolved prefix remains unresolved after durable replay" {
     var node = AudioPlanTestNode{ .unresolved = true };
     try testDurableReading(AudioPlanTestNode, &node, true);
+}
+
+test "document read types a caller-parsed body like the typed parse of its bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bodies = [_][]const u8{
+        "{\"model\":\"m\",\"audio\":\"data:audio/wav;base64,AAAA\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"language\":\"en\",\"timestamps\":true,\"diarization\":{\"max_speakers\":2}},\"retain_artifact\":true}",
+        "{\"model\":\"m\",\"audio\":\"line\\nbreak \\u00e9\",\"prompt\":\"p\\t\",\"max_tokens\":12,\"cache_dtype\":\"f16\"}",
+        "{\"model\":\"m\",\"max_tokens\":1.0e1,\"images\":[{\"url\":\"data:image/png;base64,AQID\"},{\"url\":\"https://example.com/a.png\"}]}",
+        "{\"metadata_only\":true,\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"data:application/pdf;base64,AQID\",\"media_type\":\"application/pdf\",\"pages\":[1,3],\"include_notes\":true,\"quadrilateral\":[[0,0],[1,0.5],[1,1],[0,1e0]]},{\"id\":\"b\",\"url\":\"u\",\"media_type\":\"\"}]}",
+        "{\"model\":\"m\",\"audio\":null,\"documents\":null,\"images\":null,\"prompt\":null,\"max_tokens\":null}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"images\":[{\"url\":\"x\"}],\"documents\":[{\"id\":\"a\",\"url\":\"y\",\"media_type\":\"\"}]}",
+        // Rejected bodies fail with the same error either way.
+        "{\"audio\":\"AAAA\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"bogus\":1}",
+        "{\"bogus\":{\"nested\":[1,2]},\"model\":5}",
+        "{\"model\":5,\"audio\":\"AAAA\"}",
+        "{\"model\":\"m\",\"audio\":5}",
+        "{\"model\":\"m\",\"audio\":[\"AAAA\"]}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"retain_artifact\":\"yes\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":1.5}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":99999999999999999999}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"max_tokens\":\"7\"}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"timestamps\":1}}",
+        "{\"model\":\"m\",\"audio\":\"AAAA\",\"audio_options\":{\"speed\":2}}",
+        "{\"model\":\"m\",\"images\":[{\"url\":5}]}",
+        "{\"model\":\"m\",\"images\":[{}]}",
+        "{\"model\":\"m\",\"images\":[\"x\"]}",
+        "{\"model\":\"m\",\"images\":{\"url\":\"x\"}}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\"}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"pages\":[-1]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1]]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1],[0,1],[0,0]]}]}",
+        "{\"model\":\"m\",\"documents\":[{\"id\":\"a\",\"url\":\"u\",\"media_type\":\"\",\"quadrilateral\":[[0,0],[1,0],[1,1],[0]]}]}",
+        "[]",
+        "\"text\"",
+    };
+    var accepted: usize = 0;
+    for (bodies) |body| {
+        const tree = try std.json.parseFromSliceLeaky(V, a, body, .{ .parse_numbers = false });
+        const before = try std.json.Stringify.valueAlloc(a, tree, .{});
+        const from_bytes = std.json.parseFromSliceLeaky(ReadRequest, a, body, .{ .duplicate_field_behavior = .@"error" });
+        const from_tree = readRequestFromValue(a, tree);
+        // The tree is whole again whether or not the request was accepted.
+        try std.testing.expectEqualStrings(before, try std.json.Stringify.valueAlloc(a, tree, .{}));
+        const expected = from_bytes catch |err| {
+            try std.testing.expectError(err, from_tree);
+            continue;
+        };
+        const actual = try from_tree;
+        accepted += 1;
+        try std.testing.expectEqualStrings(
+            try std.json.Stringify.valueAlloc(a, expected, .{}),
+            try std.json.Stringify.valueAlloc(a, actual, .{}),
+        );
+        // Source strings are borrowed from the tree, never copied.
+        if (actual.audio) |audio| try std.testing.expectEqual(tree.object.get("audio").?.string.ptr, audio.ptr);
+        if (actual.images) |images| for (images, tree.object.get("images").?.array.items) |entry, item|
+            try std.testing.expectEqual(item.object.get("url").?.string.ptr, entry.url.ptr);
+        if (actual.documents) |documents| for (documents, tree.object.get("documents").?.array.items) |document, item|
+            try std.testing.expectEqual(item.object.get("url").?.string.ptr, document.url.ptr);
+    }
+    // Both outcomes are exercised: the first seven bodies are accepted.
+    try std.testing.expect(accepted >= 7 and bodies.len - accepted >= 15);
+}
+
+test "document audio validates an inline recording once and reads a caller-parsed body identically" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const S = Service(AudioPlanTestNode);
+    const body = "{\"model\":\"parent\",\"audio\":\"data:audio/wav;base64,Zml4dHVyZQ==\",\"audio_options\":{\"timestamps\":false}}";
+
+    var from_bytes = AudioPlanTestNode{};
+    const expected = try S.readBody(&from_bytes, a, .{ .bytes = body }, .{}, null);
+    try std.testing.expect(!expected.retain_artifact);
+    // The validation made when the request was typed reaches the download:
+    // the plain download, which validates the URI text again, is not used.
+    try std.testing.expectEqual(@as(usize, 1), from_bytes.downloads);
+    try std.testing.expectEqual(@as(usize, 1), from_bytes.validated_downloads);
+    try std.testing.expectEqual(@as(usize, 7), from_bytes.validated_decoded_size);
+    var plain = AudioPlanTestNode{};
+    try std.testing.expectEqualStrings(expected.json, try S.readJson(&plain, a, body, .{}));
+
+    var from_tree = AudioPlanTestNode{};
+    const tree = try std.json.parseFromSliceLeaky(V, a, body, .{ .parse_numbers = false });
+    const actual = try S.readBody(&from_tree, a, .{ .bytes = body, .root = tree }, .{}, null);
+    try std.testing.expectEqualStrings(expected.json, actual.json);
+    try std.testing.expectEqual(@as(usize, 1), from_tree.validated_downloads);
+    try std.testing.expectEqual(from_bytes.reads, from_tree.reads);
+
+    // A bare base64 recording is wrapped and carried the same way.
+    var bare = AudioPlanTestNode{};
+    _ = try S.readJson(&bare, a, "{\"model\":\"parent\",\"audio\":\"Zml4dHVyZQ==\"}", .{});
+    try std.testing.expectEqual(@as(usize, 1), bare.validated_downloads);
+    try std.testing.expectEqual(@as(usize, 7), bare.validated_decoded_size);
+
+    // `retain_artifact` is reported from the one typed parse.
+    var retaining = AudioPlanTestNode{};
+    const retain_body = "{\"model\":\"parent\",\"audio\":\"data:audio/wav;base64,Zml4dHVyZQ==\",\"retain_artifact\":true}";
+    try std.testing.expect((try S.readBody(&retaining, a, .{ .bytes = retain_body }, .{}, null)).retain_artifact);
+    try std.testing.expect((try S.readBody(&retaining, a, .{ .bytes = retain_body, .root = try std.json.parseFromSliceLeaky(V, a, retain_body, .{ .parse_numbers = false }) }, .{}, null)).retain_artifact);
+
+    // Rejections happen when the request is typed: nothing is downloaded and
+    // no model is called. A malformed payload wins over an unsupported type.
+    const Case = struct { audio: []const u8, err: anyerror };
+    for ([_]Case{
+        .{ .audio = "data:audio/wav;base64,Zml4*HVyZQ==", .err = error.InvalidBase64 },
+        .{ .audio = "Zml4*HVyZQ==", .err = error.InvalidBase64 },
+        // Canonical alphabet and padding with non-zero trailing bits.
+        .{ .audio = "data:audio/wav;base64,Zml4dHVyZR==", .err = error.InvalidBase64 },
+        .{ .audio = "data:audio/wav;base64,Zml4dHVyZQ=", .err = error.InvalidBase64 },
+        .{ .audio = "data:audio/wav,%4", .err = error.InvalidDataUri },
+        .{ .audio = "data:image/png;base64,Zml4dHVyZQ==", .err = error.UnsupportedInferenceMimeType },
+        .{ .audio = "data:image/png;base64,Zml4*HVyZQ==", .err = error.InvalidBase64 },
+    }) |case| {
+        inline for (.{ false, true }) |parsed| {
+            var node = AudioPlanTestNode{};
+            const request = try std.json.Stringify.valueAlloc(a, .{ .model = "parent", .audio = case.audio }, .{});
+            const root: ?V = if (parsed) try std.json.parseFromSliceLeaky(V, a, request, .{ .parse_numbers = false }) else null;
+            try std.testing.expectError(case.err, S.readBody(&node, a, .{ .bytes = request, .root = root }, .{}, null));
+            try std.testing.expectEqual(@as(usize, 0), node.downloads);
+            try std.testing.expectEqual(@as(usize, 0), node.reads);
+        }
+    }
 }

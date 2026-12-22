@@ -23,6 +23,8 @@ pub const test_sources = [_][]const u8{
     "kernel_owner_provisioned_source_test.zig",
     "enrichment_compute_test.zig",
     "kernel_owner_handoff_reopen_test.zig",
+    "kernel_owner_legacy_terminal_test.zig",
+    "kernel_wal_owner.zig",
 };
 
 /// Exercise the same storage archive linked by serving and embedded consumers.
@@ -35,7 +37,6 @@ pub fn add(
     optimize: std.lang.Optimize,
     imports: AntflyRootImports,
     vopr: *std.Build.Module,
-    lmdb_engine: *std.Build.Module,
     artifacts: [@typeInfo(runtime.RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
 ) Result {
     const owner_filter = b.option([]const u8, "storage-owner-test-filter", "Compile and run one matching storage owner test subset");
@@ -60,8 +61,12 @@ pub fn add(
         owner_imports.boundary_profile = if (index == 2) .enrichment else .owner;
         if (index == 2)
             owner_imports.configureEnrichment(b, module, true)
-        else
-            owner_imports.configureStorage(b, module, true);
+        else if (index == 1) {
+            // This suite drives the public API-key document route against a
+            // paused storage owner. Reuse the combined API/storage contracts.
+            owner_imports.configureStorageBenchmark(b, module);
+            module.addImport("antfly_lite_options", owner_imports.lite_options);
+        } else owner_imports.configureStorage(b, module, true);
         owner_imports.storage_boundary.configureProfile(module, true, true, owner_imports.boundary_profile);
         if (comptime index < 3) {
             const tests = @import("linked_tests.zig").add(b, .{
@@ -76,17 +81,32 @@ pub fn add(
                         b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])}),
                         "compiled structural reconciliation publishes",
                         "api.kernel_owner_source.",
+                        "SQL relation lifetime native retained status requires explicit complete role and exact bounded roster",
+                        "schema apply queue",
+                        "compiled schema apply control",
                         "compiled startup catch-up retains exact retries",
                         "compiled owner coordinated ttl admission",
                         "source owner deadlines normalize executor clock epochs",
+                        "query joins cold owner recovery",
                         "distributed txn native lookup read-index rejects leader loss before storage execution",
+                    }
+                else if (index == 0)
+                    &.{
+                        b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])}),
+                        "storage.kernel_owner_trigger_test.",
                     }
                 else
                     &.{b.fmt("storage.{s}.", .{std.fs.path.stem(test_sources[index])})},
                 .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
             });
             tests.executable.root_module.addObject(test_metadata.object);
+            // The provisioned source suite opens the Debug storage engine
+            // on the test process's main thread, like the Debug CLI.
+            if (index == 1 and optimize == .debug) tests.executable.stack_size = 32 * 1024 * 1024;
+            if (index == 1) @import("../../../build_support/antfly/test_support.zig").addTestCheckStep(b, tests.object, "antfly-storage-owner-source-check", "Type-check the owning provisioned source tests without emitting their binary");
             runs[index] = tests.run(b);
+            if (index == 0) b.step("history-resolution-owner-test", "Verify compiled immutable resolution reads and qualified cuts").dependOn(&runs[index].step);
+            if (index == 1) b.step("history-resolution-routed-test", "Verify frozen routed completion receipt reads").dependOn(&runs[index].step);
             if (index == 2) {
                 b.step("enrichment-compute-owner-test", "Run the compiled media owner contract regressions").dependOn(&runs[index].step);
                 tests.executable.root_module.linkLibrary(artifacts[@backingInt(runtime.RuntimeLibraryUnit.enrichment_compute)].?);
@@ -218,18 +238,21 @@ pub fn add(
     var physical_imports = imports;
     physical_imports.boundary_profile = .owner;
     physical_imports.configureStorage(b, physical_module, true);
-    @import("../../../build_support/embedded/storage.zig").configureLmdb(b, physical_module, lmdb_engine, true);
-    physical_imports.storage_boundary.configureProfile(physical_module, true, true, .owner);
+    physical_imports.storage_boundary.configureProfile(physical_module, false, true, .all);
     const handoff_tests = @import("linked_tests.zig").add(b, .{
         .name = "storage-owner-handoff-reopen-tests",
         .root_module = physical_module,
-        .filters = &.{"storage owner handoff receipt survives shared-context hidden to public reopen"},
+        .filters = &.{ "storage owner synced WAL append survives", "storage owner handoff receipt survives shared-context hidden to public reopen", "storage owner Raft schema controls cross the checked archive", "storage owner native schema controls cross the checked archive", "storage owner durable catalog cold open", "storage owner legacy terminal resolution" },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     handoff_tests.executable.root_module.addObject(test_metadata.object);
     inline for (.{ .storage_kernel, .local_query, .enrichment_compute, .inference }) |unit|
         handoff_tests.executable.root_module.linkLibrary(artifacts[@backingInt(@as(runtime.RuntimeLibraryUnit, unit))].?);
-    b.step("antfly-storage-owner-handoff-reopen-test", "Run physical shared-context owner handoff receipt reopen regression")
-        .dependOn(&handoff_tests.run(b).step);
+    const run_physical_owners = handoff_tests.run(b);
+    runs[0].step.dependOn(&run_physical_owners.step);
+    b.step("antfly-storage-owner-handoff-reopen-test", "Run physical shared-context owner receipt and schema-control reopen regressions")
+        .dependOn(&run_physical_owners.step);
+    b.step("antfly-storage-owner-legacy-terminal-test", "Run original terminal recovery through the native opaque owner and physical reopen")
+        .dependOn(&run_physical_owners.step);
     return .{ .runs = std.mem.concat(b.allocator, *std.Build.Step.Run, &.{ &runs, additional_runs.items }) catch @panic("OOM"), .benchmark = benchmark };
 }

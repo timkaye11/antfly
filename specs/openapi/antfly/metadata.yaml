@@ -600,59 +600,69 @@ tags:
       - How do I improve search relevance?
       - What's the difference between RAG and Retrieval Agent?
     description: |
-      Execute queries across tables using full-text search, vector similarity search,
-      or hybrid approaches combining both with Reciprocal Rank Fusion (RRF).
+      Execute queries across tables with text retrieval, vector similarity, graph
+      traversal, or several of them fused with Reciprocal Rank Fusion (RRF). A request
+      is a pipeline: `query` decides which documents may match, `retrievers` rank them,
+      `fusion` combines several rankings, `rerank` stages reorder the candidates, and
+      `post_filter` narrows the returned page.
 
-      ## Query Types
+      ## Retrievers
 
-      ### Full-Text Search
-      Uses Antfly query syntax for powerful text searching:
-      - Field-specific queries: `body:computer`
-      - Boolean operators: `AND`, `OR`, `NOT`
-      - Range queries: `year:>2020`
-      - Phrase queries: `"exact phrase"`
+      ### Text
+      Structured text queries scored with BM25:
+      ```json
+      {"retrievers": {"text": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}}}
+      ```
+      The shortest form is the `text` shorthand, which matches every text field:
+      ```json
+      {"text": "computer"}
+      ```
 
-      ### Semantic Search
-      Natural language queries using vector similarity:
-      - Searches across specified embedding indexes
-      - Returns semantically similar documents
-      - Supports multiple embedding models
+      ### Semantic
+      Natural-language queries ranked by vector similarity over an embedding index:
+      ```json
+      {"retrievers": {"meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}}}
+      ```
 
       ### Hybrid Search (RRF)
-      Combines full-text and semantic search using Reciprocal Rank Fusion:
+      Several retrievers fuse into one ranking:
       ```json
       {
-        "full_text_search": {"query": "body:computer"},
-        "semantic_search": "artificial intelligence",
-        "indexes": ["title_body_nomic"]
+        "retrievers": {
+          "keywords": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}},
+          "meaning": {"semantic": {"index": "title_body_nomic", "text": "artificial intelligence"}}
+        },
+        "fusion": {"method": "rrf", "weights": {"keywords": 1, "meaning": 2}}
       }
       ```
 
-      ## Filtering and Exclusion
+      ## Membership
 
-      Refine results with powerful filtering:
+      `query` decides membership with structured predicates and never scores when
+      retrievers are present:
+      ```json
+      {
+        "query": {
+          "bool": {
+            "filter": [
+              {"term": {"field": "category", "value": "technology"}},
+              {"range": {"year": {"gt": 2020}}}
+            ],
+            "must_not": [{"terms": {"field": "status", "values": ["deprecated", "archived"]}}]
+          }
+        },
+        "text": "computer"
+      }
+      ```
 
-      ### Filter Prefix
+      ### Key Prefix
       Only return documents whose keys start with a specific string:
       ```json
-      {"filter_prefix": "user:"}
+      {"query": {"prefix": {"field": "_id", "value": "user:"}}}
       ```
-      Returns only keys like "user:123", "user:456"
+      Returns only keys like "user:123", "user:456".
 
-      ### Filter Query
-      Apply an Antfly query as an AND condition:
-      ```json
-      {"filter_query": {"query": "+category:technology +year:>2020"}}
-      ```
-      Documents must match both the main query and filter query.
-
-      ### Exclusion Query
-      Exclude documents matching an Antfly query (NOT condition):
-      ```json
-      {"exclusion_query": {"query": "category:deprecated OR status:archived"}}
-      ```
-
-      **Performance Note**: All filters are applied before scoring and ranking, improving query performance.
+      **Performance Note**: Membership is resolved before scoring and ranking.
 
       ## RAG (Retrieval-Augmented Generation)
 
@@ -672,36 +682,29 @@ tags:
 
       ## Improving Search Relevance
 
-      Antfly provides several techniques to improve search result quality:
-
-      ### 1. Hybrid Search (Combine Full-Text + Semantic)
-      Use both `full_text_search` and `semantic_search` together. Results are merged using
-      Reciprocal Rank Fusion (RRF) to balance keyword matching and semantic similarity.
+      ### 1. Hybrid Search
+      Combine a text retriever and a semantic retriever. Their rankings fuse with RRF to
+      balance keyword matching and semantic similarity.
 
       ### 2. Reranking
-      Apply a cross-encoder model to re-score results based on query-document relevance.
-      Rerankers are more accurate than embedding models but slower, so use them on
-      already-filtered results (e.g., top 50-100).
-
+      A cross-encoder model re-scores the fused candidates. Rerankers are more accurate
+      than embedding models but slower, so give them a bounded window:
       ```json
       {
-        "semantic_search": "gaming laptops",
-        "limit": 10,
-        "reranker": {
-          "provider": "antfly",
-          "model": "mixedbread-ai/mxbai-rerank-base-v1",
-          "field": "description",
-          "candidate_count": 100
-        }
+        "retrievers": {"meaning": {"semantic": {"index": "description_embedding", "text": "gaming laptops"}}},
+        "rerank": [
+          {"model": {"provider": "antfly", "model": "mixedbread-ai/mxbai-rerank-base-v1", "field": "description", "candidate_count": 100}}
+        ],
+        "limit": 10
       }
       ```
+      Stages run in order; each one's `candidate_count` is the window it reranks.
 
       ### 3. Result Pruning
       Filter out low-quality results by detecting score gaps or setting minimum thresholds:
-
       ```json
       {
-        "semantic_search": "machine learning",
+        "retrievers": {"meaning": {"semantic": {"index": "body_embedding", "text": "machine learning"}}},
         "pruner": {
           "min_score_ratio": 0.5,
           "max_score_gap_percent": 30.0
@@ -712,20 +715,20 @@ tags:
       - `min_score_ratio`: Keep only results scoring at least X% of the top result
       - `max_score_gap_percent`: Stop when a consecutive score gap exceeds X% of the total score range
 
-      ### 4. Merge Strategies
-      Choose how full-text and semantic results are combined:
+      ### 4. Fusion Methods
+      Choose how retriever rankings combine with `fusion.method`:
       - `rrf` (default): Reciprocal Rank Fusion - balanced, works well in most cases
       - `rsf`: Relative Score Fusion - normalizes and weights scores differently
 
-      ### 5. Query Filtering
-      Use `filter_query` and `filter_prefix` to pre-filter before scoring, improving
-      both performance and relevance by removing irrelevant documents early.
+      ### 5. Membership First
+      Use `query` to remove irrelevant documents before scoring, improving both
+      performance and relevance.
 
       **Best Practice**: Combine techniques for optimal results:
-      1. Start with hybrid search (full-text + semantic)
-      2. Apply filters to narrow the domain
-      3. Use reranker on top results
-      4. Apply pruner to remove outliers
+      1. Start with hybrid retrieval (text + semantic)
+      2. Narrow the domain with `query`
+      3. Rerank the top candidates
+      4. Prune outliers
 
   - name: index_management
     x-displayName: Index Management
@@ -1082,11 +1085,11 @@ tags:
       **3. Query with bool-prefix multi-match:**
       ```json
       {
-        "full_text_search": {
-          "multi_match": {
-            "query": "lap",
-            "type": "bool_prefix",
-            "fields": ["name"]
+        "retrievers": {
+          "typeahead": {
+            "text": {
+              "query": {"multi_match": {"query": "lap", "type": "bool_prefix", "fields": ["name"]}}
+            }
           }
         }
       }
@@ -1146,7 +1149,8 @@ tags:
       1. **Embedding API Unavailable**
          - Enrichment retries automatically when service recovers
          - Documents remain indexed (without embeddings) for full-text search
-         - Use `sync_level: enrichments` to precompute enrichments before committing.
+         - On supported mutation surfaces, use `commit_requires: direct_enrichments`
+           to precompute eligible enrichments before committing. `sync_level` selects a wait.
            A synchronous producer failure rejects the write. Failures detected after a
            document has committed retain it and may report `committed_repair_required` so
            operators can repair the derived state.
@@ -1404,10 +1408,14 @@ components:
           type: boolean
     SQLColumnType:
       type: string
-      description: Logical SQL result type. Integer values and numbers with element_type numeric are decimal strings to preserve exact precision in every client.
-      enum: [string, uuid, integer, number, boolean, datetime, json, array, unknown]
+      description: Logical SQL result type. The void pseudotype uses an empty string for a non-NULL value and cannot be stored in table columns. Integer values and numbers with element_type numeric are decimal strings to preserve exact precision in every client. Bytea results use PostgreSQL hex text (a backslash followed by x and lowercase hex digits) in JSON and opaque bytes in PostgreSQL binary format.
+      enum: [string, uuid, integer, number, boolean, datetime, json, array, unknown, numrange, daterange, tsrange, tstzrange, enumeration, bytea, void]
     SQLArrayElementType:
       $ref: "schema.yaml#/components/schemas/SQLArrayElementType"
+    SQLTemporalKind:
+      type: string
+      description: Exact temporal identity for datetime-family SQL values. Omission means timestamp_tz. Intervals preserve separate calendar months, days, and microseconds and use PostgreSQL interval text in JSON results.
+      enum: [date, time, time_tz, timestamp, timestamp_tz, interval]
     SQLArrayDimension:
       type: object
       additionalProperties: false
@@ -1462,6 +1470,11 @@ components:
           description: Display label. Labels need not be unique; rows use matching ordinal positions.
         type:
           $ref: "#/components/schemas/SQLColumnType"
+        named_type:
+          $ref: "schema.yaml#/components/schemas/SQLNamedTypeIdentity"
+          description: Required for enum and domain values, including NULL. Identifies the immutable logical catalog type and its scalar/array wire OIDs. The type and element_type fields describe the physical value; enum cells use exact label strings. Domain parameters undergo fresh constraint validation; a declared identity does not prove an already validated value. SQL NULL remains a null cell.
+        temporal_kind:
+          $ref: "#/components/schemas/SQLTemporalKind"
         element_type:
           $ref: "#/components/schemas/SQLArrayElementType"
           description: Required for array columns and exact NUMERIC number columns. Identifies scalar widths when supplied. The descriptor applies even to NULL or empty arrays.
@@ -1556,10 +1569,15 @@ components:
       type: object
       additionalProperties: false
       required: [type, nullable]
-      description: Immutable positional input contract. Element identity also preserves primitive widths; array inputs require it. Unknown slots have no SQL constraint.
+      description: Immutable positional input contract. Element identity also preserves primitive widths; array inputs require it. Unknown slots have no SQL constraint. Bytea arguments are PostgreSQL bytea input strings; use hex text (a backslash followed by x and hexadecimal octets) for arbitrary binary data. SQL NULL remains a null cell.
       properties:
         type:
           $ref: '#/components/schemas/SQLColumnType'
+        named_type:
+          $ref: "schema.yaml#/components/schemas/SQLNamedTypeIdentity"
+          description: Required for enum and domain values, including NULL. Identifies the immutable logical catalog type and its scalar/array wire OIDs. The type and element_type fields describe the physical value; enum cells use exact label strings. Domain parameters undergo fresh constraint validation; a declared identity does not prove an already validated value. SQL NULL remains a null cell.
+        temporal_kind:
+          $ref: '#/components/schemas/SQLTemporalKind'
         element_type:
           $ref: '#/components/schemas/SQLArrayElementType'
         nullable:
@@ -1736,6 +1754,51 @@ components:
           type: string
           pattern: '^[0-9a-fA-F]{32}$'
           description: Durable idle HTTP connection. Its scope and settings are inherited; active transaction IDs cannot be bypassed by omitting session_id. DISCARD ALL requires this identity and is rejected while a transaction is active or uncertain.
+    SQLNotification:
+      type: object
+      additionalProperties: false
+      required: [channel, payload, sender_pid]
+      properties:
+        channel:
+          type: string
+          maxLength: 63
+        payload:
+          type: string
+          description: UTF-8 payload, fewer than 8000 bytes.
+        sender_pid:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Sender backend identifier; equals pgwire BackendKeyData for wire clients.
+    SQLNotificationPollRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        acknowledge:
+          type: string
+          pattern: '^[0-9a-f]{20}$'
+          description: Cursor from a previously received page. Acknowledge only after consuming every notification in that page; omitted acknowledgements replay the same unconsumed prefix.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 128
+          default: 128
+    SQLNotificationPage:
+      type: object
+      additionalProperties: false
+      required: [notifications, pending]
+      properties:
+        notifications:
+          type: array
+          maxItems: 128
+          items: {$ref: '#/components/schemas/SQLNotification'}
+        cursor:
+          type: string
+          pattern: '^[0-9a-f]{20}$'
+          description: Opaque connection-bound acknowledgement cursor for this page.
+        pending:
+          type: boolean
+          description: More queue work remains, or a committed notification is waiting for its visibility barrier. Poll again without replaying any SQL.
     SQLTransactionStatus:
       type: string
       enum: [idle, in_transaction, failed]
@@ -1747,6 +1810,18 @@ components:
         cause the statement to be replayed. Pending or repair outcomes require
         visibility convergence or operator action rather than another write.
       enum: [committed, committed_pending, committed_repair_required, committed_graph_metric_materialization_rejected]
+    SQLNotice:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          minLength: 5
+          maxLength: 5
+        message:
+          type: string
+          description: Nonfatal statement notice; prior notices remain visible if a later instruction fails.
     SQLResponse:
       type: object
       additionalProperties: false
@@ -1755,10 +1830,24 @@ components:
         Ordinal result rows with corresponding logical column metadata. SQL NULL
         is JSON null; sql_nulls distinguishes it from a JSON column containing
         the JSON literal null. Integer-typed values are exact decimal strings; datetime
-        values are strings. Objects and arrays in JSON columns remain JSON.
+        values are strings in PostgreSQL ISO output, the same text pgwire returns
+        (timestamptz as `2026-11-06 12:00:00+00` in UTC, with up to six fraction
+        digits when present). Document properties declared as timestamps
+        (an `x-antfly-field` type of `date`, `datetime` or `timestamp`, or
+        `format: date-time`) are timestamptz columns. Objects and arrays in JSON
+        columns remain JSON.
         Array-typed columns contain SQLArrayValue envelopes, with their element
         descriptor in the corresponding SQLColumn. They are not JSON columns.
       properties:
+        notices:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/SQLNotice'
+        resolved_indexes:
+          type: array
+          items: {type: string}
+          description: Concrete graph index names selected from the statement catalog cut.
         columns:
           type: array
           items:
@@ -1793,6 +1882,8 @@ components:
           $ref: "#/components/schemas/SQLMutationOutcome"
         ddl_receipt:
           $ref: "#/components/schemas/SQLDDLReceipt"
+        catalog_receipt:
+          $ref: "#/components/schemas/SQLCatalogOperationReceipt"
         transaction_id:
           type: string
           pattern: '^[0-9a-fA-F]{32}$'
@@ -1810,12 +1901,17 @@ components:
       additionalProperties: false
       required: [database, namespace, table, table_id, schema_version, state]
       description: |
-        Durable DDL declaration receipt. admission_unknown means admission has
-        not been confirmed; reconcile restore_job_id and idempotency_key without replaying DDL.
-        Pending or invalid means the declaration
-        committed but validation has not established an active constraint. Do not
-        replay it. Inspect table constraint status using this immutable table
-        identity and schema generation; a later generation supersedes this receipt.
+        Durable DDL operation receipt. admission_unknown means admission has
+        not been confirmed; retain the matching restore job, FK publication ID,
+        index publication token, or schema validation token and reconcile its
+        status without replaying DDL.
+        Pending means a durable operation was admitted, not necessarily that its
+        successor schema is published. Invalid means declaration validation failed.
+        Do not replay either. For an index build, observe the exact publication
+        token. For validation-only schema changes, observe the exact schema
+        validation token; otherwise inspect its restore job or table constraint status using
+        this immutable table identity and schema generation. A later generation
+        may supersede the completed operation.
       properties:
         database:
           type: string
@@ -1839,11 +1935,143 @@ components:
         idempotency_key:
           type: string
           description: Durable retry identity for an admitted or uncertain schema rewrite. Retain it with restore_job_id when reconciling admission; do not replay the DDL.
+        fk_generation_publication_id:
+          type: string
+          pattern: "^[0-9a-f]{32}$"
+          description: Immutable FK-generation publication identity. Retain it when admission is unknown or activation remains pending; do not replay DDL.
+        index_publication_token:
+          $ref: "indexes.yaml#/components/schemas/IndexPublicationToken"
+        schema_validation_token:
+          $ref: "#/components/schemas/SchemaValidationToken"
+    SchemaValidationToken:
+      type: string
+      minLength: 182
+      maxLength: 182
+      pattern: "^[A-Za-z0-9_-]{182}$"
+      description: Opaque immutable validation-only schema job identity. Retain it across timeouts or lost replies and observe its exact status without replaying DDL. It grants no authorization.
+    SchemaValidationState:
+      type: string
+      enum: [admission_unknown, pending, succeeded, canceled, failed]
+    SchemaValidationPhase:
+      type: string
+      enum: [validating, validated, installing, installed, releasing, succeeded, canceling, canceled]
+    SchemaValidationFailure:
+      type: string
+      enum: [requested, not_null_violation, foreign_key_violation, owner_failed]
+    SchemaValidationStatus:
+      type: object
+      additionalProperties: false
+      required: [schema_validation_token, table_id, active_schema_version, state]
+      description: Historical job completion, not an authorization or promise that a later DDL has not superseded this schema. Success requires all owner installation, metadata publication and fence release barriers. Current table ownership is checked atomically with the job observation.
+      properties:
+        schema_validation_token:
+          $ref: "#/components/schemas/SchemaValidationToken"
+        table_id:
+          type: string
+        active_schema_version:
+          type: integer
+          format: int64
+          minimum: 0
+        state:
+          $ref: "#/components/schemas/SchemaValidationState"
+        phase:
+          $ref: "#/components/schemas/SchemaValidationPhase"
+        failure:
+          $ref: "#/components/schemas/SchemaValidationFailure"
+        owner_count:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 4096
+        ready:
+          type: integer
+          format: int32
+          minimum: 0
+        installed:
+          type: integer
+          format: int32
+          minimum: 0
+        released:
+          type: integer
+          format: int32
+          minimum: 0
+        canceled:
+          type: integer
+          format: int32
+          minimum: 0
+    SQLCatalogObjectKind:
+      type: string
+      enum: [sequence, function, procedure, operator, aggregate, cast, type, authorization, table, index, database, namespace, tablespace, query_source, view, extension, collation, publication, subscription]
+      description: Catalog object affected by an exact recoverable operation.
+    SQLCatalogOperationKind:
+      type: string
+      enum: [create, alter, rename, drop]
+    SQLCatalogOperationState:
+      type: string
+      enum: [committed, rejected, unknown, pending]
+      description: A retained authoritative result, or an unconfirmed outcome. Unknown is never permission to replay DDL.
+    SQLCatalogOperationReceipt:
+      type: object
+      additionalProperties: false
+      required: [kind, operation, database, namespace, name, state, recovery_token]
+      description: |
+        Recovery receipt for an atomic native catalog mutation, separate from
+        physical table/schema publication receipts. Retain recovery_token and
+        observe it with getSQLCatalogOperation; never resubmit uncertain DDL.
+        Retention is bounded by catalog activity, not a promised wall-clock
+        interval. Missing, expired, inaccessible or superseded-authority outcomes
+        cannot be inferred from a current object name and remain unknown.
+        This receipt does not make a new request idempotent or recover a token
+        lost with an entire response. All identity integers are exact decimal strings.
+      properties:
+        kind:
+          $ref: '#/components/schemas/SQLCatalogObjectKind'
+        operation:
+          $ref: '#/components/schemas/SQLCatalogOperationKind'
+        database:
+          type: string
+        namespace:
+          type: string
+        name:
+          type: string
+        state:
+          $ref: '#/components/schemas/SQLCatalogOperationState'
+        recovery_token:
+          type: string
+          minLength: 1
+          maxLength: 8192
+          description: Opaque versioned operation handle. Send it unchanged; it is not a reusable admission ticket.
+        object_id:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+          description: Actual committed catalog identity, when the result carries one; never a predicted allocation.
+        generation:
+          type: string
+          pattern: '^[1-9][0-9]*$'
+        catalog_revision:
+          type: string
+          pattern: '^[0-9]+$'
+        diagnostic:
+          $ref: '#/components/schemas/SQLDiagnostic'
+    SQLCatalogRecoveryRequest:
+      type: object
+      additionalProperties: false
+      required: [recovery_token]
+      properties:
+        recovery_token:
+          type: string
+          minLength: 1
+          maxLength: 8192
     SQLDiagnostic:
       type: object
       additionalProperties: false
       required: [code, message]
       properties:
+        notices:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/SQLNotice'
         code:
           type: string
           minLength: 5
@@ -1889,6 +2117,10 @@ components:
           type: string
           description: JSON-encoded database settings owned by the catalog.
           example: "{}"
+        description:
+          type: string
+          nullable: true
+          description: SQL COMMENT annotation. NULL or an empty string removes the annotation without changing the object's identity or data schema.
         tablespace_name:
           type: string
           nullable: true
@@ -1921,6 +2153,10 @@ components:
           type: string
           description: Namespace name.
           example: analytics
+        description:
+          type: string
+          nullable: true
+          description: SQL COMMENT annotation. NULL or an empty string removes the annotation without changing the object's identity or data schema.
         tablespace_name:
           type: string
           nullable: true
@@ -2265,11 +2501,16 @@ components:
       type: object
       additionalProperties: false
       description: A stable failure envelope for query execution policy and embedding, reranking, and decision dependencies.
-      required: [code, error, message, retryable]
+      required: [code, message, retryable]
       properties:
         code:
           type: string
           enum:
+            - index_not_found
+            - secret_not_found
+            - semantic_index_required
+            - ambiguous_semantic_index
+            - ambiguous_text_index
             - embedding_index_not_found
             - query_embedding_input_too_large
             - query_embedding_overloaded
@@ -2285,11 +2526,15 @@ components:
             - decision_rate_limited
             - decision_upstream_failure
             - query_timeout
-        error:
-          type: string
-          description: Legacy alias of code. Use code for programmatic handling.
         message:
           type: string
+        index:
+          type: string
+          description: The index the request named that the table does not declare (`index_not_found` only).
+        candidates:
+          type: array
+          items: {type: string}
+          description: The indexes a retriever without `index` could use (`ambiguous_semantic_index` and `ambiguous_text_index`); name one.
         retryable:
           type: boolean
     HierarchyCursorStaleError:
@@ -2363,15 +2608,26 @@ components:
         retryable:
           type: boolean
           enum: [false]
+    RetainedQuerySnapshotUnavailableError:
+      type: object
+      additionalProperties: false
+      description: The retained snapshot can no longer serve this continuation. Restart the scan without its snapshot or cursor.
+      required: [error]
+      properties:
+        error:
+          type: string
+          enum: [retained_query_snapshot_unavailable]
     QueryConflictError:
       oneOf:
         - $ref: '#/components/schemas/HierarchyCursorStaleError'
+        - $ref: '#/components/schemas/RetainedQuerySnapshotUnavailableError'
         - $ref: '#/components/schemas/TopologyChangedError'
         - $ref: '#/components/schemas/DocumentArtifactPublicationFailedError'
       discriminator:
         propertyName: error
         mapping:
           hierarchy_cursor_stale: '#/components/schemas/HierarchyCursorStaleError'
+          retained_query_snapshot_unavailable: '#/components/schemas/RetainedQuerySnapshotUnavailableError'
           topology_changed: '#/components/schemas/TopologyChangedError'
           document_artifact_publication_failed: '#/components/schemas/DocumentArtifactPublicationFailedError'
     UnsupportedHierarchyGroupingError:
@@ -3334,6 +3590,164 @@ components:
           type: integer
           nullable: true
           description: Approximate extracted text bytes covered by this range when available.
+    ArtifactDependencies:
+      type: object
+      description: |
+        Dependency state of one document artifact whose enrichment declares
+        `context_sources`. `freshness` is null when the artifact was never
+        generated with context dependencies. Freshness (`current`, `stale`,
+        `failed`, `pending`) is reported separately from rebuild execution
+        state. `versions` lists retained lineage manifests, newest first.
+      required: [freshness, versions]
+      properties:
+        freshness:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: State, generation, published generation, version, validated-through frontier, input fingerprint, rebuild state, and bounded change reasons.
+        subscriptions:
+          type: integer
+          format: int64
+          description: Live subscription tuples registered for this artifact.
+        versions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        sources:
+          type: array
+          description: Each declared context source with its effective tracking. A ranked query (or a source declared `snapshot`) keeps the artifact `unverified`.
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              kind:
+                type: string
+                enum: [document, query]
+              tracking:
+                type: string
+                enum: [live, snapshot]
+              ranked:
+                type: boolean
+              traversal:
+                type: boolean
+                description: A live graph traversal (`graph_queries` traverse).
+        current:
+          type: boolean
+          description: |
+            Present when `freshness=require_current` was requested: true when a
+            read barrier observed no undelivered committed change to any of the
+            artifact's source tables and its dependency state is current.
+    ArtifactNotCurrent:
+      type: object
+      required: [error, message, retryable, dependencies]
+      properties:
+        error:
+          type: string
+          enum: [artifact_not_current]
+        message:
+          type: string
+        retryable:
+          type: boolean
+        pending:
+          type: array
+          description: What kept the artifact from being current when the wait ended (for example `stale`, `inbox`, or `outbox:<table>`).
+          items:
+            type: string
+        dependencies:
+          $ref: "#/components/schemas/ArtifactDependencies"
+    DependencyImpactRequest:
+      type: object
+      required: [key]
+      properties:
+        key:
+          type: string
+          description: Source document key whose dependents are requested.
+        revision:
+          type: string
+          description: Optional hex input revision; only outputs that consumed that revision are returned.
+        traversal:
+          type: string
+          enum: [direct, transitive]
+          default: direct
+          description: "`transitive` follows every dependent output onward: same-document artifacts that consume it (live candidates with their path) and rows of any table whose declarations read it as `_artifacts.<name>` (with `via`), up to `max_depth` hops."
+        max_depth:
+          type: integer
+          minimum: 1
+          maximum: 64
+          default: 8
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 100
+    DependencyImpactRow:
+      type: object
+      required: [table_id, key, artifact, freshness, path]
+      properties:
+        table_id:
+          type: string
+        table:
+          type: string
+          description: Public name of the dependent table, when visible to the caller.
+        key:
+          type: string
+        artifact:
+          type: string
+        version:
+          type: integer
+          format: int64
+        historical:
+          type: boolean
+        live_candidate:
+          type: boolean
+        freshness:
+          type: string
+        path:
+          type: array
+          description: Same-document artifact chain from the consumed input to this output.
+          items:
+            type: string
+        via:
+          type: array
+          description: Transitive rows only, the generated outputs (in other rows or tables) this dependent consumed on the way from the input, nearest the input first.
+          items:
+            type: object
+            properties:
+              table:
+                type: string
+              key:
+                type: string
+              artifact:
+                type: string
+    DependencyImpactResponse:
+      type: object
+      required: [input, dependents, complete, traversal]
+      description: |
+        Reverse lineage of one source document: dependent artifact versions that
+        consumed it, across every table whose enrichments read this table. A
+        dependency establishes possible impact, not that regenerated bytes
+        differ. `complete` is false whenever a depth or row budget was reached
+        or a group could not be read.
+      properties:
+        input:
+          type: object
+          properties:
+            table_id:
+              type: string
+            key:
+              type: string
+        dependents:
+          type: array
+          items:
+            $ref: "#/components/schemas/DependencyImpactRow"
+        complete:
+          type: boolean
+        traversal:
+          type: string
+        semantics:
+          type: string
     DocumentArtifactManifest:
       type: object
       description: |
@@ -3457,13 +3871,142 @@ components:
           type: string
           nullable: true
           description: Human-readable last extraction or materialization error summary, when available.
+        reprocess:
+          $ref: "#/components/schemas/DocumentArtifactReprocessStatus"
+        resolution:
+          type: object
+          description: Document-scoped resolver output when fetched by the configured resolution_artifact name. Reprocessing this alias refreshes its source artifact.
+          properties:
+            config_generation:
+              type: integer
+            skipped_mentions:
+              type: integer
+            entities:
+              type: array
+              items:
+                type: object
+                properties:
+                  local_id:
+                    type: string
+                  decision:
+                    type: string
+                  confidence:
+                    type: number
+                  doc_ref:
+                    type: object
+                    properties:
+                      table:
+                        type: string
+                      key:
+                        type: string
         manifest_json:
           type: string
-          description: Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses.
+          description: "Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it."
         state_json:
           type: string
           nullable: true
           description: Optional opaque JSON state for incremental processing. Present only for raw detail responses.
+    DocumentArtifactReprocessStatus:
+      type: object
+      description: Latest explicit native document-extraction reprocess intent for this artifact. Present on single-artifact inspection when an intent exists. When the first publication is pending, the summary has generation zero and no raw manifest.
+      required: [requested_generation, status]
+      properties:
+        requested_generation:
+          type: integer
+          format: uint64
+          description: Target generation recorded by the accepted request.
+        accepted_sequence:
+          type: integer
+          format: uint64
+          description: Replay sequence committed with the request in the accepting shard, when available.
+        status:
+          type: string
+          enum: [pending, published, superseded, unverified]
+          description: Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+        worker:
+          $ref: "#/components/schemas/DocumentArtifactReprocessWorker"
+        last_retry:
+          $ref: "#/components/schemas/DocumentArtifactReprocessRetry"
+    DocumentArtifactReprocessRetry:
+      type: object
+      description: Most recent durable deferral for this accepted extraction attempt, retained independently of publication status. This is a historical observation and does not imply the attempt is still waiting.
+      required: [reason, retry_at_ms]
+      properties:
+        reason:
+          type: string
+          enum: [provider_capacity, provider_retry_after, transient]
+        retry_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp in milliseconds before which this attempt is deferred.
+        stage:
+          type: string
+          enum: [source_fetch, pdf_prepare, pdf_inspect, pdf_render, ocr, publication, enrichment]
+          description: Enrichment stage identified by the retry outcome, when available. Enrichment is used when the failure does not identify a narrower stage.
+        error_code:
+          type: string
+          maxLength: 96
+          description: Stable error identifier associated with the deferral, when available.
+    DocumentArtifactRetryBacklog:
+      type: object
+      description: Shard-wide retry debt sampled from the replay worker.
+      required: [active_tickets, sleeping_tickets]
+      properties:
+        active_tickets:
+          type: integer
+          format: uint32
+        sleeping_tickets:
+          type: integer
+          format: uint32
+        oldest_unresolved_sequence:
+          type: integer
+          format: uint64
+        admission_blocked_by:
+          type: string
+          enum: [document_workset, backlog_ticket_limit, backlog_byte_limit]
+          description: Admission constraint preventing replay from admitting fresh work, when blocked.
+    DocumentArtifactReprocessWorker:
+      type: object
+      description: Sample of the owning shard's enrichment worker, when present. The worker services multiple documents and producers. Sequence values use the shard's enrichment replay sequence space.
+      required: [scanned_sequence, applied_sequence, target_sequence, retry_queue_full, retrying, failed, background_running]
+      properties:
+        scanned_sequence:
+          type: integer
+          format: uint64
+          description: Replay scan watermark, which can run ahead of the contiguous applied watermark while requests wait.
+        applied_sequence:
+          type: integer
+          format: uint64
+          description: Contiguous applied enrichment watermark.
+        target_sequence:
+          type: integer
+          format: uint64
+          description: Latest enrichment replay watermark requested of the worker.
+        retry_queue_full:
+          type: boolean
+          description: Whether retry debt is preventing the worker from admitting new source groups.
+        backlog:
+          $ref: "#/components/schemas/DocumentArtifactRetryBacklog"
+        retrying:
+          type: boolean
+          description: Whether the worker has retry work.
+        next_retry_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp in milliseconds for the worker's next scheduled retry, when available. This is shard-wide.
+        failed:
+          type: boolean
+          description: Whether the shard's worker has failed.
+        last_error_code:
+          type: string
+          description: Latest known worker error such as a publication wait. This is shard-wide.
+        last_progress_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp of the last observed worker activity, when available. This is shard-wide.
+        background_running:
+          type: boolean
+          description: Whether a background worker has started. Embedded callers can also drive replay inline.
     DocumentArtifactManifestList:
       type: object
       description: Available derived document artifact manifests for a source document.
@@ -3478,6 +4021,79 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DocumentArtifactManifest"
+    EnrichmentCountsRequest:
+      type: object
+      additionalProperties: false
+      description: One page of an enrichment output count walk.
+      properties:
+        from:
+          type: string
+          description: Document key to resume from (a previous response's `next`); empty starts at the first key.
+          default: ""
+        limit:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 100000
+          default: 1000
+          description: Documents to count in this page.
+    EnrichmentOriginCount:
+      type: object
+      required: [name, kind, seeded, generated, external, pending]
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          description: "`asset`, `chunk` or `embedding`."
+        seeded:
+          type: integer
+          format: uint64
+          description: Outputs accepted from artifact seeds for their current input.
+        generated:
+          type: integer
+          format: uint64
+          description: Outputs Antfly's producers generated.
+        external:
+          type: integer
+          format: uint64
+          description: Externally maintained assets and authored vectors.
+        pending:
+          type: integer
+          format: uint64
+          description: "Outputs held waiting for a seed (`on_missing: pending`), or, on serverless tables, awaiting generation."
+        failed:
+          type: integer
+          format: uint64
+          description: Serverless only. Outputs whose generation failed its bounded retries for the current input.
+    EnrichmentCounts:
+      type: object
+      required: [documents, enrichments]
+      description: |
+        Enrichment output counts by origin over one page of documents, for
+        migration and readiness. Counts are exact for the page; page with
+        `next` and sum. They are not a snapshot across ranges.
+      properties:
+        documents:
+          type: integer
+          format: uint64
+          description: Documents counted in this page.
+        next:
+          type: string
+          nullable: true
+          description: Key to resume from, or null when the walk is complete.
+        enrichments:
+          type: array
+          items:
+            $ref: "#/components/schemas/EnrichmentOriginCount"
+        head_version:
+          type: integer
+          format: uint64
+          description: Serverless only. The published version counted.
+        pending_documents:
+          type: integer
+          format: uint64
+          description: Serverless only. Documents awaiting named enrichment generation (table-wide).
     TableArtifactEnrichmentList:
       type: object
       description: Table-level generated artifact enrichments configured for a table.
@@ -3752,7 +4368,7 @@ components:
         in_progress:
           type: integer
           format: uint64
-          description: Number of selected repair records or indexes skipped because another repair pass already owns them.
+          description: Number of selected repair records or indexes still in progress after this pass, including queued native producer work and work owned by another repair pass.
         indexes_rebuilt:
           type: integer
           format: uint64
@@ -3836,6 +4452,7 @@ components:
           description: What to do next.
     TableRepairJobStartRequest:
       type: object
+      x-go-type: RepairJobStartOptions
       description: Starts a durable table repair job. The job advances in bounded passes using the same repair request shape as runTableRepair.
       properties:
         target:
@@ -3863,7 +4480,7 @@ components:
         advance:
           type: boolean
           default: true
-          description: When true, the server immediately attempts the first bounded repair pass before returning the job.
+          description: When true, the server starts the job and continues bounded passes automatically, including after restart. When false, each pass requires an explicit advance request.
     TableRepairControlJobStartRequest:
       type: object
       description: Starts a durable named-index control traversal. The server advances every bounded pass, including after restart. Use the repair job status and cancellation endpoints to inspect or stop the traversal.
@@ -3894,7 +4511,11 @@ components:
           description: Attempt the first bounded pass immediately. Remaining passes always run server-side.
     TableRepairJob:
       type: object
-      description: Durable table repair job state.
+      description: |
+        Durable table repair job state. In result, work counters accumulate across
+        passes, while unresolved and in_progress describe only the latest bounded
+        pass. Earlier failures remain represented by cumulative failure counters,
+        debt_remaining, and the current remaining_failures summary.
       required:
         - job_id
         - attempt_id
@@ -4002,10 +4623,19 @@ components:
           enum:
             - triggered
           description: Indicates that reprocessing was accepted.
+        accepted_sequence:
+          type: integer
+          format: uint64
+          description: Committed replay sequence for a deferred native extraction request. Scope to the accepting shard and the artifact identified by this route.
     DocumentArtifactTableReprocessRequest:
       type: object
       description: Bounded request for reprocessing a derived artifact across source rows in key order.
       properties:
+        selection:
+          type: string
+          enum: [all, incomplete]
+          default: all
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         from_key:
           type: string
           description: Exclusive lower bound source document key. Use the prior response next_key to continue.
@@ -4135,6 +4765,11 @@ components:
       type: object
       description: Request to create a durable table artifact reprocess job.
       properties:
+        selection:
+          type: string
+          enum: [all, incomplete]
+          default: all
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         from_key:
           type: string
           description: Exclusive lower bound source document key.
@@ -4176,6 +4811,11 @@ components:
         - last_updated_at_millis
         - expires_at_millis
       properties:
+        selection:
+          type: string
+          enum: [all, incomplete]
+          default: all
+          description: "all explicitly regenerates selected source records, including accepted artifacts. incomplete selects only missing or incomplete document_extraction artifacts, including converged manifests with failed OCR pages. Complete accepted results are skipped. Other producer kinds reject incomplete selection. Selection and cursors are retained by durable jobs. Acceptance does not certify inference completion."
         job_id:
           type: integer
           format: uint64
@@ -4544,24 +5184,52 @@ components:
         format: byte
       minItems: 2
       maxItems: 2
+    CommitRequires:
+      type: string
+      enum: [none, direct_enrichments]
+      description: |
+        Admission prerequisite independent of sync_level. Explicit none commits the
+        source without precomputing enrichments. direct_enrichments requires eligible
+        document-local producers to succeed, committing their outputs and coverage
+        atomically with the source; producer failure rejects the whole batch.
+        Artifact-source stages, committed graph/neighbor context, grouped producers,
+        protected producers and PDF page-image embeddings remain asynchronous.
+        Configured producers with no eligible request reject the requirement.
+        Direct admission has an 8 MiB and 16384-row budget for the complete mutation,
+        including source keys/values, artifact effects, deletions, coverage, revisions,
+        counters and replay payload. Both the submitted source envelope and final
+        physical effect set must fit; this is not an artifact-only allowance.
+        Supported by embedded batches, server/Raft writes and distributed transactions.
+        Raft prepares on the leader and replays immutable effects without inference.
+        Transactions reserve the complete envelope before voting prepared; their
+        conservative reservation can reject a batch below the final physical limit.
+        Serverless supports source-local pipeline stages through conditional atomic
+        WAL batches (at most 1024 mutations and 8 MiB including WAL framing).
+        Backends without that capability reject before source admission.
+        Omission retains legacy embedded precomputation for enrichments/full_index
+        during the compatibility window; other surfaces retain their existing waits.
     SyncLevel:
       type: string
       enum:
         - propose
         - write
+        - query
         - full_text
         - enrichments
         - full_index
       default: propose
       description: |
-        Synchronization level for batch operations:
+        Response acknowledgment/publication barrier, independent of commit_requires:
         - "propose": Wait for Raft proposal acceptance (fastest, default)
-        - "write": Wait for the write to be durably applied to the local key-value store
-        - "full_text": Wait for full-text index WAL write
-        - "enrichments": Precompute enrichments before committing the document. A synchronous
-          producer failure rejects the write; post-commit worker failures retain the document
-          and may return `committed_repair_required`.
-        - "full_index": Wait for all index writes to complete (full-text + enrichments + vector indexes)
+        - "write": Wait for durable application to the local key-value store
+        - "query": Wait for durable application and document full-text query visibility
+        - "full_text": Compatibility alias for query
+        - "enrichments": Wait for this write's enrichment publication
+        - "full_index": Wait for full-text, enrichment and vector-index publication
+        A post-commit wait failure never rolls back the source. Terminal background
+        failures may return committed_repair_required. During the embedded migration
+        window, omitting commit_requires retains legacy precomputation for enrichments
+        and full_index; explicit none disables that implicit admission prerequisite.
     ShardConfig: # Simplified from common.ShardInfo for brevity
       type: object
       required:
@@ -5057,6 +5725,18 @@ components:
       properties:
         type:
           $ref: "#/components/schemas/AggregationType"
+        from:
+          type: string
+          pattern: '^\$(matches|candidates|hits|fused|retrievers\.[^.]+|graph\.[^.]+)$'
+          description: |
+            Relation a top-level aggregation reads, like a CTE name:
+            `$matches` (default for field aggregations), every document the request
+            matches; `$candidates` (default for `_computed.<name>` aggregations, which
+            also accept `$hits`), the candidate window the rerank stages and
+            `post_filter` see; `$fused`, the fused window before reranking; `$hits`, the returned
+            page; `$retrievers.<name>`, one retriever's list; `$graph.<name>`, the
+            nodes a graph operation returned in this table. Every aggregation type
+            works over every relation.
         field:
           type: string
           description: Field to aggregate on. Required unless `fields` is supplied for a multi-field terms aggregation.
@@ -5293,6 +5973,8 @@ components:
         - status
         - shard_status
       properties:
+        publication:
+          $ref: "indexes.yaml#/components/schemas/IndexPublicationStatus"
         shard_status:
           type: object
           additionalProperties:
@@ -6006,7 +6688,18 @@ components:
           $ref: "#/components/schemas/TransformOpType"
         path:
           type: string
-          description: JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name")
+          description: |
+            JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name").
+
+            Reserved DB-owned paths take exactly two segments and accept only
+            `$set` and `$unset` (`$unset` deletes, like a `null` value in an
+            insert); every other operator is rejected:
+            - `_embeddings.<index>`: explicit vectors for an external index.
+            - `_artifacts.<name>`: an artifact seed for an asset or embedding
+              enrichment (see `ArtifactSeed`).
+            - `_chunks.<name>`: an artifact seed for a chunk enrichment.
+
+            `_edges.<index>.<type>` accepts `$push`, `$pull` and `$addToSet`.
           example: "$.views"
         value:
           description: >-
@@ -6015,6 +6708,432 @@ components:
             equal to this JSON value; projected graph-edge values identify the
             relationship by `target`.
 
+    ArtifactView:
+      type: string
+      enum:
+        - descriptive
+        - seed
+      default: descriptive
+      description: |
+        Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly
+        the artifact seed write shapes, vectors included, and omits descriptive
+        and internal fields. Document extraction assets export their extracted
+        text. Outputs without a seed write shape (explicit external vectors,
+        unit-scoped extraction children) are omitted.
+    SeedConflictPolicy:
+      type: string
+      enum: [keep, replace]
+      default: keep
+      description: |
+        What a seed does when the enrichment already has accepted output for
+        the same input (same source version, producer and configuration)
+        that differs from the seed. `keep` leaves the accepted output in
+        place and the rest of the write commits; the item is reported as
+        `conflict` with the existing output's origin. Identical output is
+        reported `unchanged`. `replace` publishes the seed. Embedded and Lite
+        batches return these outcomes in the batch response (`seeds`); on a
+        server, plan the batch with `validate_only` to see them before
+        writing. A document or transform may set its own
+        policy with the reserved `_seed_conflict` member, which wins over the
+        request. During distributed transaction resolution a conflict never
+        fails: the existing output is kept.
+    SeedOutcome:
+      type: object
+      required: [key, outcome]
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+          description: Enrichment name. Absent for items rejected as a whole.
+        outcome:
+          type: string
+          enum: [accepted, unchanged, conflict, replaced, deleted, missing, pending, rejected]
+          description: |
+            - `accepted`: the seed becomes the output.
+            - `unchanged`: identical output is already accepted for this input.
+            - `conflict`: different output is already accepted (kept).
+            - `replaced`: different output is replaced by the seed.
+            - `deleted`: a `null` seed drops the accepted output.
+            - `missing`: no seed was supplied; the producer will run.
+            - `pending`: no seed was supplied and the field mapping waits for
+              one (`on_missing: pending`); nothing generates it.
+            - `rejected`: the write would fail with `error`.
+        existing_origin:
+          type: string
+          enum: [generated, seeded, external]
+        via:
+          type: string
+          enum: [explicit, mapping]
+          description: |
+            Where the seed came from: an explicit `_artifacts`/`_chunks` seed
+            in the write, which wins, or the enrichment's field mapping.
+            Absent for `missing` and `rejected`.
+        error:
+          type: string
+    SeedPlanResponse:
+      type: object
+      required: [seeds]
+      properties:
+        seeds:
+          type: array
+          items:
+            $ref: "#/components/schemas/SeedOutcome"
+    ArtifactSeed:
+      type: object
+      description: |
+        An already computed result for a named enrichment, written as
+        `_artifacts.<name>` in a document or transform. The enrichment defines
+        the output contract (content type, dimensions, vector space); the seed
+        does not repeat it. `"<name>": null` drops the accepted output so its
+        producer regenerates it; omitting a name leaves it unchanged.
+
+        `value` by enrichment kind:
+        - Text asset: a string (`""` is a valid, complete empty result), or
+          `{ "text": "..." }`.
+        - JSON asset: any JSON value.
+        - Document extraction asset: `{ "text": "..." }`, the already
+          extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the
+          extracted units themselves with their pages, layout and transcript
+          phrases. No fetch, OCR or transcription runs; `source` identifies
+          the remote object it was extracted from. With `"partial": true`
+          the units are some pages of the document (each with its
+          `page_number`, once): the producer extracts the document after the
+          write and uses these pages in place of its own, so only the other
+          pages are extracted, OCRed or transcribed. Unit-scoped chunks and
+          vectors cannot be seeded in that write.
+          For an already published PDF, use `{"repair": {"generation": N,
+          "source_fingerprint": "..."}, "units": [...]}` with the values from
+          its raw manifest. Each listed page requires nonempty text, its local
+          one-based page number, and the caller-asserted `reader_model` and
+          `reader_revision`. Optional text_regions identify the accepted region
+          outputs in source page points. Receipt of this write queues replay.
+          The native local and Lite engines retain the other published pages
+          and their coverage when publishing the repair.
+        - Document embedding: an array of finite numbers.
+        - Chunk-derived embedding: an array of `ChunkVectorSeed`.
+        - Sparse embedding: `{ "indices": [...], "values": [...] }` with
+          unique indices.
+        - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`.
+
+        For chunk-derived vectors (dense or sparse, including those of a
+        document extraction's unit chunks), `null` embeds the chunks again in
+        the same write; an embedder must be configured.
+
+        Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`,
+        `status`, `dims`, `items`, `content_type`) and internal routing
+        fields are rejected.
+      required:
+        - value
+      properties:
+        value:
+          description: The seeded result; its shape follows the enrichment kind.
+        source:
+          type: object
+          description: Optional identity of the remote content the result was computed from.
+          additionalProperties: false
+          properties:
+            generation:
+              type: string
+              description: Immutable object generation or version.
+            sha256:
+              type: string
+              description: Hex SHA-256 of the fetched bytes.
+            source_hash:
+              type: string
+              description: The `source_hash` of an Antfly artifact read, `xxh64:<hex>`.
+        provenance:
+          type: object
+          description: Optional caller assertion about the producer; never proof that Antfly ran it.
+          additionalProperties: false
+          properties:
+            producer:
+              type: string
+            model:
+              type: string
+            revision:
+              type: string
+      example:
+        value: [0.12, 0.34, 0.56]
+    ChunkVectorSeed:
+      type: object
+      description: |
+        One seeded vector of a chunk-derived embedding. An entry without
+        `window_index` is the chunk's only vector, stored unsplit (window 0).
+        If any entry for a chunk has a `window_index`, that chunk's windows
+        must be supplied contiguously from 0. Chunks without a seeded vector
+        are embedded as usual.
+
+        Vectors of a document extraction's unit chunks name their unit with
+        `unit_id` or its alias `parent_unit_id` (every entry, no
+        `window_index`: unit chunks are embedded whole) and are accepted with the extraction seed in the
+        same write; each must name a text chunk of an extracted unit.
+      required:
+        - chunk_id
+        - vector
+      properties:
+        unit_id:
+          type: string
+          description: The extraction unit of the chunk, e.g. `page:000003`.
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        window_index:
+          type: integer
+          format: int64
+          minimum: 0
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+    SparseChunkVectorSeed:
+      type: object
+      additionalProperties: false
+      required: [chunk_id, indices, values]
+      description: |
+        One seeded sparse vector of a chunk. Sparse chunk vectors are never
+        windowed. Vectors of a document extraction's unit chunks name their
+        unit with `unit_id` or its alias `parent_unit_id` (every entry) and
+        are accepted with the extraction seed in the same write; plain chunk
+        vectors must not name one. Every entry must name a chunk of this revision; chunks without a
+        seeded vector are embedded as usual.
+      properties:
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        unit_id:
+          type: string
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        indices:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+        values:
+          type: array
+          items:
+            type: number
+    ChunkSeed:
+      type: object
+      description: |
+        One chunk of a seeded chunk collection (`_chunks.<name>`), the plain
+        shape a `_chunks` read returns minus internal fields. Chunk ids must be
+        unique and ascending; character spans must lie within the source text.
+
+        Chunks of a document extraction's chunk consumer are unit-scoped: each
+        names its unit with `_parent_unit_id` (ids ascend within a unit) and
+        may carry its `_speaker`. They are accepted together with the
+        extraction seed in the same write and must name one of its units.
+        A collection is either entirely unit-scoped or not at all.
+
+        The accepted collection is kept for its input: later edits and replays
+        that leave the source text (or unit text) and the chunker
+        configuration unchanged keep it; a changed input is chunked again.
+      required:
+        - _content
+      properties:
+        _chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Chunk ordinal. `_id` is accepted as an alias and must agree.
+        _content:
+          type: string
+        _start_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _end_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _start_time_ms:
+          type: number
+          minimum: 0
+        _end_time_ms:
+          type: number
+          minimum: 0
+        _parent_unit_id:
+          type: string
+          description: The extraction unit this chunk belongs to, e.g. `page:000003`.
+        _speaker:
+          description: The one diarized speaker heard in the chunk, `SPEAKER_NN` as reads label it.
+          type: string
+          pattern: "^SPEAKER_[0-9]{1,3}$"
+        _speakers:
+          description: Every diarized speaker heard in the chunk, ordered by speaking time.
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: "^SPEAKER_[0-9]{1,3}$"
+    ExtractionUnitSeed:
+      type: object
+      additionalProperties: false
+      x-antfly-exactly-one-of: [text, review]
+      description: |
+        One unit of a rich document extraction seed. Only data the caller has
+        is recorded; nothing absent (coordinates, timing) is fabricated. Unit
+        ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+        A page repair retains the published unit id and original page geometry.
+        Its additional string fields `reader_model` and `reader_revision` name
+        the reader that produced the replacement text.
+      properties:
+        text:
+          type: string
+        unit_type:
+          type: string
+          pattern: "^[a-z0-9_]{1,64}$"
+          description: Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
+        page_number:
+          type: integer
+          minimum: 1
+        page_label:
+          type: string
+        page_bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        page_rotation:
+          type: integer
+          enum: [0, 90, 180, 270]
+        spans:
+          type: array
+          description: Ordered, disjoint transcript phrases in unit text coordinates.
+          items:
+            $ref: "#/components/schemas/TranscriptSpanSeed"
+        text_regions:
+          type: array
+          description: Grounded text regions (citations, highlights), ordered by span start. Requires `page_bbox`.
+          items:
+            $ref: "#/components/schemas/TextBoxSeed"
+        text_blocks:
+          type: array
+          description: Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`.
+          items:
+            $ref: "#/components/schemas/TextBoxSeed"
+        reader_model:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted reader model.
+        reader_revision:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: Required only for page repair. Caller-asserted immutable reader revision.
+        review:
+          $ref: '#/components/schemas/PdfPageFragmentReview'
+    PdfPageFragmentReview:
+      type: object
+      additionalProperties: false
+      required: [pdf_sha256, reviewer, fragments]
+      description: A partial page repair seed. Its unit contains only page_number and review. Keeps the original OCR status. Empty fragments withdraw previously reviewed text.
+      properties:
+        pdf_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        reviewer:
+          type: string
+          minLength: 1
+          maxLength: 256
+        fragments:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/PdfPageReviewFragment'
+    PdfPageReviewFragment:
+      type: object
+      additionalProperties: false
+      required: [text, bbox]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          description: One legible line. Combined review text including separators is limited to 64 KiB.
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          description: Normalized left, top, right and bottom on the displayed, composited page.
+          items:
+            type: number
+            minimum: 0
+            maximum: 1
+    TextBoxSeed:
+      type: object
+      additionalProperties: false
+      required: [span, bbox]
+      description: |
+        Geometry of a span of unit text on its page. `span` holds UTF-8 byte
+        offsets into the unit text on character boundaries. `bbox` is
+        `[x0, y0, x1, y1]` in the page's own coordinate space, the space of
+        `page_bbox` (source page points, as native extraction records them),
+        and lies within the page box.
+      properties:
+        span:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: integer
+            minimum: 0
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        font_size:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+        bold:
+          type: boolean
+        italic:
+          type: boolean
+        reading_order:
+          type: integer
+          minimum: 0
+          description: Blocks only; must equal the block's position.
+    TranscriptSpanSeed:
+      type: object
+      additionalProperties: false
+      required: [char_start, char_end, start_ms, end_ms]
+      properties:
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+        speaker:
+          description: "Dominant speaker of the span, `SPEAKER_NN`."
+          type: string
+          pattern: "^SPEAKER_[0-9]{1,3}$"
+        speakers:
+          description: "Every speaker heard during the span; more than one for overlapping speech."
+          type: array
+          maxItems: 255
+          items:
+            type: string
+            pattern: "^SPEAKER_[0-9]{1,3}$"
     Transform:
       type: object
       required:
@@ -6039,7 +7158,21 @@ components:
         upsert:
           type: boolean
           default: false
-          description: If true, create document if it doesn't exist (like MongoDB upsert)
+          description: |
+            If true, create document if it doesn't exist (like MongoDB upsert).
+            A transform that only writes artifact seeds never creates a
+            document: it is rejected for a missing key with or without
+            `upsert`.
+        expected_version:
+          type: string
+          description: |
+            Optional precondition: the document's current version, as returned
+            in the `X-Antfly-Version` header of a lookup. The whole batch is
+            rejected when the stored version differs. Required for a transform
+            whose operations only write artifact seeds (`_artifacts.<name>`,
+            `_chunks.<name>`), which binds those seeds to the source version
+            they were computed from.
+          example: "4182"
       example:
         key: "article:123"
         operations:
@@ -6095,6 +7228,8 @@ components:
             - Exclusions: "-_chunks.*._embedding"
             - Special fields: "_embeddings", "_summaries", "_chunks"
           example: ["title", "author", "metadata.tags"]
+        artifact_view:
+          $ref: "#/components/schemas/ArtifactView"
         filter_query:
           $ref: "#/components/schemas/RawQuery"
           description: |
@@ -6321,6 +7456,23 @@ components:
             - Use consistent key naming schemes (e.g., "user:123", "article:456")
             - Key length affects storage and performance - keep them reasonably short
             - Keys are sorted lexicographically, so choose prefixes that support range scans
+
+            Artifact seeds: a document may carry existing results for its named
+            enrichments beside its source fields, under `_artifacts.<name>`
+            (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>`
+            (chunk collections, an array of `ChunkSeed`). Seeds are stripped
+            from the stored document, bound atomically to this source version,
+            and published as that enrichment's accepted output without invoking
+            its producer. Unseeded outputs are generated as usual. Invalid
+            seeds, names that match no enrichment of the document, and seeds a
+            producer cannot accept reject the batch; they never fall back to
+            inference silently. A document carrying only seeds is rejected; use
+            a transform with `expected_version` to seed an existing document.
+
+            Chains seed in one write: an asset, the chunks of that asset (bound
+            to the seeded output) and the vectors of those chunks are all
+            accepted together, as are a document extraction and the
+            unit-scoped chunks of its units.
           additionalProperties:
             type: object # map[string]any
             description: Document object with arbitrary fields matching your table schema.
@@ -6378,6 +7530,19 @@ components:
                 - op: "$addToSet"
                   path: "$.tags"
                   value: "vip"
+        seed_conflict:
+          $ref: "#/components/schemas/SeedConflictPolicy"
+        validate_only:
+          type: boolean
+          description: |
+            Plan the batch's artifact seeds without writing anything. Each
+            seeded insert or transform is planned by its owning shard with the
+            write's exact producer preparation; the response (200,
+            `SeedPlanResponse`) reports one outcome per seeded output, and
+            items the write would reject are reported as `rejected` with the
+            error instead of failing the request.
+        commit_requires:
+          $ref: "#/components/schemas/CommitRequires"
         sync_level:
           $ref: "#/components/schemas/SyncLevel"
       example:
@@ -6418,6 +7583,19 @@ components:
           description: Number of documents successfully transformed
         failure:
           $ref: "#/components/schemas/BatchCommittedFailure"
+        seeds:
+          type: array
+          description: |
+            Per-item outcomes of the artifact seeds the batch carried, when any
+            did. Serverless tables and embedded databases report them. A
+            distributed table reports them for a single-shard write whose
+            seeds the Raft leader prepared (all replicas decode seed
+            preparation). Multi-shard transactions, `sync_level: propose`,
+            standalone servers, and writes whose preparation kept losing
+            races accept seeds at apply and omit `seeds` (plan those with
+            `validate_only`).
+          items:
+            $ref: "#/components/schemas/SeedOutcome"
     BatchCommittedFailure:
       type: object
       description: |
@@ -6474,6 +7652,13 @@ components:
       required:
         - tables
       properties:
+        commit_requires:
+          allOf:
+            - $ref: "#/components/schemas/CommitRequires"
+          description: |
+            Default admission prerequisite for tables without an explicit commit_requires.
+            A table-level value overrides this default. Staged transaction statements
+            retain the strongest prerequisite selected for each table.
         tables:
           type: object
           description: |
@@ -6553,6 +7738,13 @@ components:
         - read_set
         - tables
       properties:
+        commit_requires:
+          allOf:
+            - $ref: "#/components/schemas/CommitRequires"
+          description: |
+            Default admission prerequisite for tables without an explicit commit_requires.
+            A table-level value overrides this default. Staged transaction statements
+            retain the strongest prerequisite selected for each table.
         read_set:
           type: array
           description: |
@@ -6746,6 +7938,42 @@ components:
           description: Version observed while validating the transaction predicate.
         participant:
           $ref: "#/components/schemas/TransactionConflictParticipant"
+    GraphConstraintWriteError:
+      type: object
+      description: |
+        The graph authority rejected the proposed relationship changes.
+        A graph_cycle fails the atomic mutation. Capacity and readiness
+        failures allow the caller to retry. The response omits node identifiers.
+      required: [code, retryable]
+      properties:
+        code:
+          type: string
+          enum: [graph_cycle, graph_constraint_capacity, graph_constraint_not_ready]
+        retryable:
+          type: boolean
+          description: False for a semantic cycle violation and true for a temporary validation failure.
+    TransactionWriteError:
+      type: object
+      description: A classified write failure. An aborted status confirms that the transaction did not commit.
+      required: [code, message, retryable]
+      properties:
+        status:
+          type: string
+          description: Set to aborted for a confirmed transaction abort.
+        code:
+          type: string
+          description: Machine-readable cause, including row_policy_denied and transaction_precommit_aborted.
+        message:
+          type: string
+        retryable:
+          type: boolean
+        transaction_id:
+          type: string
+          description: The transaction ID for session commit responses.
+        retry_after_ms:
+          type: integer
+          format: int64
+          minimum: 0
     TransactionCommitResponse:
       type: object
       description: Result of an OCC transaction commit attempt.
@@ -6931,7 +8159,7 @@ components:
           type: string
         disposition:
           type: string
-          enum: [active, outcome_unknown, committed, committed_pending, committed_repair_required, aborted]
+          enum: [active, prepared, outcome_unknown, committed, committed_pending, committed_repair_required, aborted]
           description: Durable read-only transaction outcome. outcome_unknown is not permission to replay a mutation with another ID.
         staged_table_count:
           type: integer
@@ -7040,7 +8268,7 @@ components:
           maxLength: 4096
           description: |
             Storage location for the backup. Supports multiple backends:
-            - Scoped filesystem connection: `file:///logical/path`
+            - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
             - Amazon S3: `s3://bucket-name/path/to/backup`
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
 
@@ -7065,6 +8293,23 @@ components:
 
             On restore, the format is auto-detected from file magic bytes.
           example: "portable"
+    RestoreRoutineMapping:
+      type: object
+      additionalProperties: false
+      required: [source_metadata_incarnation, source_routine_id, destination_routine_id]
+      properties:
+        source_metadata_incarnation:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+          description: Metadata catalog incarnation recorded in the source attachment.
+        source_routine_id:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Immutable source function identifier, expressed losslessly as decimal.
+        destination_routine_id:
+          type: string
+          pattern: '^[1-9][0-9]{0,19}$'
+          description: Existing immutable destination function identifier, expressed losslessly as decimal.
     RestoreRequest:
       type: object
       additionalProperties: false
@@ -7073,6 +8318,18 @@ components:
         - location
         - connection
       properties:
+        routine_mappings:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/RestoreRoutineMapping'
+          description: |
+            Explicit immutable routine identity handoff for trigger attachments.
+            Cross-catalog restores require a mapping for every referenced trigger
+            function. Destination functions must already exist and be authorized
+            compatible zero-argument trigger functions. Routine bodies and names
+            are never imported or rebound by this operation. Mappings are part
+            of the durable job and its idempotency identity.
         backup_id:
           type: string
           minLength: 1
@@ -7126,7 +8383,7 @@ components:
           maxLength: 4096
           description: |
             Storage location for the backup. Supports multiple backends:
-            - Scoped filesystem connection: `file:///logical/path`
+            - Scoped filesystem connection: an absolute `file:///path/inside/connection/root`
             - Amazon S3: `s3://bucket-name/path/to/backup`
             - Google Cloud Storage: `gs://bucket-name/path/to/backup`
 
@@ -7238,6 +8495,18 @@ components:
         - location
         - connection
       properties:
+        routine_mappings:
+          type: array
+          maxItems: 256
+          items:
+            $ref: '#/components/schemas/RestoreRoutineMapping'
+          description: |
+            Explicit immutable routine identity handoff for trigger attachments.
+            Cross-catalog restores require a mapping for every referenced trigger
+            function. Destination functions must already exist and be authorized
+            compatible zero-argument trigger functions. Routine bodies and names
+            are never imported or rebound by this operation. Mappings are part
+            of the durable job and its idempotency identity.
         backup_id:
           type: string
           minLength: 1
@@ -7443,6 +8712,22 @@ components:
             type: string
           description: Tables included in the backup
           example: ["users", "products"]
+        table_selectors:
+          type: array
+          description: Exact restore selectors paired with display names, in the same order as tables. Use selector in ClusterRestoreRequest.table_names to disambiguate identical display names.
+          items:
+            type: object
+            required: [name, selector]
+            properties:
+              name:
+                type: string
+                description: Display name of the backed-up table.
+              selector:
+                type: string
+                description: Opaque identifier accepted by restore for this backup.
+        table_details_omitted:
+          type: boolean
+          description: True when the listing returned only backup metadata because table details exceeded the page size.
         location:
           type: string
           description: Storage location of the backup
@@ -8045,6 +9330,7 @@ components:
       properties:
         classification:
           $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for query classification and transformation.
             When set, runs classification before retrieval to select the optimal
@@ -8056,16 +9342,19 @@ components:
             narrow the top-level tools policy when both are provided.
         generation:
           $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generation from retrieved documents.
             When set, generates a response with citations after retrieval completes.
         followup:
           $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for generating follow-up questions.
             Requires steps.generation to be set.
         confidence:
           $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
+          x-go-type-skip-optional-pointer: false
           description: |
             Configuration for confidence assessment of the generated response.
             Requires steps.generation to be set.
@@ -8075,6 +9364,115 @@ components:
             Configuration for inline evaluation. Runs evaluators on retrieved
             documents and/or generated response. Requires steps.generation for
             generation-quality evaluators (faithfulness, completeness, etc.).
+
+    AgentContextEvent:
+      type: object
+      required: [diagnostics, counting_method, latency_ms]
+      properties:
+        counting_method:
+          type: string
+        latency_ms:
+          type: integer
+          format: int64
+        summary_provider:
+          type: string
+        summary_model:
+          type: string
+        diagnostics:
+          $ref: "#/components/schemas/AgentContextDiagnostics"
+    AgentContextDiagnostics:
+      type: object
+      description: Summary usage is separate from destination generation usage; retries are always zero.
+      properties:
+        contract_version:
+          type: integer
+          format: int64
+        original_input_tokens:
+          type: integer
+          format: int64
+        effective_input_tokens:
+          type: integer
+          format: int64
+        retained_messages:
+          type: integer
+          format: int64
+        compacted_messages:
+          type: integer
+          format: int64
+        batches:
+          type: integer
+          format: int64
+        retries:
+          type: integer
+          format: int64
+        summary_input_tokens:
+          type: integer
+          format: int64
+        summary_output_tokens:
+          type: integer
+          format: int64
+
+    AgentContextManagement:
+      type: object
+      description: |
+        Opt-in conversation/evidence preparation before agent model calls. The
+        summarizer uses the same GeneratorConfig, secrets and provider dispatch
+        as generation; omitted summarizer inherits the effective generator
+        (the first link when a chain is configured). Summary calls have no
+        fallback or retries and consume the agent's model-call budget.
+        A remote summarizer receives the selected conversation and tool evidence.
+        Input accounting conservatively charges serialized UTF-8 bytes plus
+        framing and tool schemas. Configure windows supported by both models.
+        Failure returns a typed error without replacing authoritative history.
+        Derived memory is request-local; continuations supply authoritative
+        history/research_state and are prepared again. This does not alter KV caches.
+      required: [context_window_tokens]
+      properties:
+        mode:
+          type: string
+          enum: [inspect, reject, window, compact]
+          default: compact
+          description: Inspect only reports; reject fails oversized prompts; window drops eligible exchanges; compact summarizes them.
+        context_window_tokens:
+          type: integer
+          minimum: 1
+          maximum: 16777216
+          description: Destination model capacity including reserved generation output.
+        target_input_tokens:
+          type: integer
+          minimum: 1
+          description: Compaction threshold and final input ceiling; defaults to context_window_tokens minus reserved_output_tokens.
+        reserved_output_tokens:
+          type: integer
+          minimum: 1
+          default: 4000
+          description: Must cover every destination generator's configured output limit.
+        keep_recent_turns:
+          x-go-type-skip-optional-pointer: false
+          type: integer
+          minimum: 0
+          maximum: 4096
+          default: 2
+          description: Prior completed user turns retained verbatim. Current question, most recent exchange and open tool transactions are always retained.
+        summarizer:
+          $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
+        summarizer_context_window_tokens:
+          type: integer
+          minimum: 1
+          maximum: 16777216
+          default: 8192
+          description: Independent summary capacity, including instructions, schema, prior memory, one complete exchange and summary output.
+        summary_output_tokens:
+          type: integer
+          minimum: 1
+          maximum: 32768
+          default: 1024
+        max_summary_batches:
+          type: integer
+          minimum: 1
+          maximum: 32
+          default: 8
+          description: Maximum summary calls per preparation. No automatic retries or provider fallback.
 
     RetrievalAgentRequest:
       type: object
@@ -8099,6 +9497,8 @@ components:
         - query
         - queries
       properties:
+        context_management:
+          $ref: "#/components/schemas/AgentContextManagement"
         query:
           type: string
           description: User's natural language query
@@ -8114,16 +9514,27 @@ components:
             In pipeline mode (max_internal_iterations=0), these are executed directly.
             In agentic mode, these declare which table and indexes are available.
 
-            `filter_query` and `exclusion_query` are mandatory table predicates
-            for retrieval-agent execution. Predicates declared by any query for
+            Queries use the same stage shape as `/query` (`text`, `vector`, or one
+            `retrievers` list; the agent refines one ranked list per query, so put
+            fused lists in separate queries). `query` decides membership: its
+            `bool.filter` and `bool.must_not` clauses (and the v0.4 `filter_query`
+            and `exclusion_query` aliases) are mandatory table predicates for
+            retrieval-agent execution. Predicates declared by any query for
             a table are conjoined (or unioned for exclusions) and applied to
             every initial query, generated refinement, probe, aggregation,
             graph/tree traversal, root scan, and follow-up for that table.
             They cannot be weakened by generated operations.
           example:
             - table: "docs"
-              semantic_search: "How do I configure OAuth?"
-              indexes: ["doc_embeddings"]
+              retrievers:
+                docs:
+                  semantic:
+                    index: "doc_embeddings"
+                    text: "How do I configure OAuth?"
+              query:
+                bool:
+                  filter:
+                    - term: {field: "kind", value: "guide"}
               limit: 10
         messages:
           type: array
@@ -8243,6 +9654,11 @@ components:
         - hits
         - status
       properties:
+        context_management:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentContextEvent"
+          description: Per-model-call preparation diagnostics, also emitted as context_management SSE events.
         id:
           type: string
           description: Unique response ID for logging and tracing
@@ -8915,6 +10331,8 @@ components:
         - query
         - queries
       properties:
+        context_management:
+          $ref: "#/components/schemas/AgentContextManagement"
         query:
           type: string
           description: The research question.
@@ -8924,8 +10342,9 @@ components:
           items:
             $ref: "#/components/schemas/QueryRequest"
           description: |
-            Authorized table scopes, as for the retrieval agent. `filter_query`
-            and `exclusion_query` are mandatory predicates for every researcher.
+            Authorized table scopes, as for the retrieval agent. A query's `query`
+            filter and exclusion clauses (or the v0.4 `filter_query` and
+            `exclusion_query` aliases) are mandatory predicates for every researcher.
             May be empty when web search is enabled.
         messages:
           type: array
@@ -8989,6 +10408,11 @@ components:
         - status
         - research_state
       properties:
+        context_management:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentContextEvent"
+          description: Per-model-call preparation diagnostics, also emitted as context_management SSE events.
         id:
           type: string
           description: Unique response ID.
@@ -9128,133 +10552,6 @@ components:
     # Answer Agent (DEPRECATED) - Backward-compatible wrapper for Retrieval Agent
     # ==========================================
 
-    AnswerAgentSteps:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentSteps instead.
-        Configuration for the answer agent's pipeline steps.
-      properties:
-        classification:
-          $ref: "generating.yaml#/components/schemas/ClassificationStepConfig"
-          description: Configuration for query classification and transformation.
-        answer:
-          $ref: "generating.yaml#/components/schemas/GenerationStepConfig"
-          description: |
-            DEPRECATED: Use steps.generation on RetrievalAgentRequest instead.
-            Configuration for answer generation from retrieved documents.
-        followup:
-          $ref: "generating.yaml#/components/schemas/FollowupStepConfig"
-          description: Configuration for generating follow-up questions.
-        confidence:
-          $ref: "generating.yaml#/components/schemas/ConfidenceStepConfig"
-          description: Configuration for confidence assessment.
-
-    AnswerAgentRequest:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentRequest instead.
-        Request for the answer agent. Accepts the old request format and
-        internally delegates to the retrieval agent.
-      required:
-        - query
-        - queries
-      properties:
-        query:
-          type: string
-          description: User's natural language query
-        queries:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryRequest"
-          description: Queries to execute. Each query specifies its own table.
-        with_streaming:
-          type: boolean
-          default: true
-          description: |
-            DEPRECATED: Use stream on RetrievalAgentRequest instead.
-            Enable SSE streaming vs JSON response.
-        generator:
-          $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
-          description: Generator for LLM calls
-        chain:
-          type: array
-          items:
-            $ref: "../shared/generating.yaml#/components/schemas/ChainLink"
-          description: Chain of generators
-        agent_knowledge:
-          type: string
-          description: Domain-specific knowledge for the agent
-        max_context_tokens:
-          type: integer
-          description: Maximum tokens for document context
-        reserve_tokens:
-          type: integer
-          description: Tokens to reserve for overhead
-          default: 4000
-        steps:
-          $ref: "#/components/schemas/AnswerAgentSteps"
-          description: Step configuration
-        eval:
-          $ref: "eval.yaml#/components/schemas/EvalConfig"
-          description: |
-            DEPRECATED: Use steps.eval on RetrievalAgentRequest instead.
-            Evaluation configuration (moved to steps.eval in new API).
-        without_generation:
-          type: boolean
-          default: false
-          description: |
-            DEPRECATED: Omit steps.generation on RetrievalAgentRequest instead.
-            If true, skip the generation step.
-
-    AnswerAgentResult:
-      type: object
-      deprecated: true
-      description: |
-        DEPRECATED: Use RetrievalAgentResult instead.
-        Result from the answer agent.
-      properties:
-        answer:
-          type: string
-          description: |
-            DEPRECATED: Use generation on RetrievalAgentResult instead.
-            Generated answer in markdown format.
-        answer_confidence:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: |
-            DEPRECATED: Use generation_confidence on RetrievalAgentResult instead.
-            Confidence in the generated answer.
-        context_relevance:
-          type: number
-          format: float
-          minimum: 0.0
-          maximum: 1.0
-          description: Relevance of retrieved documents to the query
-        classification_transformation:
-          $ref: "generating.yaml#/components/schemas/ClassificationTransformationResult"
-          description: |
-            DEPRECATED: Use classification on RetrievalAgentResult instead.
-            Query classification and transformation result.
-        query_results:
-          type: array
-          items:
-            $ref: "#/components/schemas/QueryResult"
-          description: |
-            DEPRECATED: Use hits on RetrievalAgentResult instead.
-            Query results grouped by table.
-        followup_questions:
-          type: array
-          items:
-            type: string
-          description: Suggested follow-up questions
-        eval_result:
-          $ref: "eval.yaml#/components/schemas/EvalResult"
-          description: Evaluation results
-
     # ==========================================
     # Shared value type for the embeddings map (dense or sparse).
     Embedding:
@@ -9356,8 +10653,12 @@ components:
     HierarchyGroupBy:
       type: object
       additionalProperties: false
-      required: [level]
+      description: Specify exactly one of `field` or `level`.
       properties:
+        field:
+          type: string
+          enum: [_hierarchy.source, _hierarchy.unit]
+          description: Collapse matches on this hierarchy column; replaces `level`.
         level:
           type: string
           enum: [source, unit]
@@ -9404,6 +10705,10 @@ components:
       required: [parent, level]
       not:
         anyOf:
+          - required: [literal_hint]
+            properties:
+              level:
+                enum: [unit]
           - required: [artifact]
             properties:
               level:
@@ -9438,6 +10743,15 @@ components:
           type: string
           minLength: 1
           description: Producer name; required for member traversal and omitted for unit traversal.
+        literal_hint:
+          type: object
+          additionalProperties: false
+          required: [index, field, contains]
+          description: Optional case-sensitive necessary literal for member traversal. The server may omit members only when their published text cannot contain it at the retained cut. Callers verify returned members. Unsupported or unproven plans may return the full traversal.
+          properties:
+            index: {type: string, minLength: 1, maxLength: 256}
+            field: {type: string, minLength: 1, maxLength: 256}
+            contains: {type: string, minLength: 3, maxLength: 4096}
 
     HierarchyChildrenOrderBy:
       type: array
@@ -9499,8 +10813,7 @@ components:
         size predictable. The presence of this object selects the canonical contract:
         without `group_by` or `children`, including when the object is empty, direct index
         matches are returned. `ancestors` only controls projected context and never changes result
-        cardinality. Omit `hierarchy` entirely to retain the v0.2-compatible implicit
-        source-grouped result shape.
+        cardinality. Omitting `hierarchy` also returns direct index matches.
       allOf:
         - not:
             description: Relevance grouping and sequential child traversal are separate operations.
@@ -9540,21 +10853,197 @@ components:
       required: [table]
       additionalProperties: false
 
+    QueryRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text`, `semantic`, `graph_metric` or `traverse`, with an optional `filter` on text and semantic retrievers.
+      properties:
+        text:
+          $ref: "#/components/schemas/TextRetriever"
+        semantic:
+          $ref: "#/components/schemas/SemanticRetriever"
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricQuery"
+        traverse:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          required: [index, start]
+          description: |
+            Ranked traversal: GraphTraversal fields plus `index`. `start` must be
+            `{"result_ref": "$retrievers.<name>", "limit": n}` naming another retriever,
+            including another traversal (cycles are rejected). `score` orders the list,
+            which then fuses with the others: `path_cost` (the default, 1 / (1 + path
+            distance), the hop count for unweighted traversals), `inverse_depth`
+            (1 / (1 + hops)), or `{"expression": ...}`, a pure computed value over
+            `_traverse.depth`, `_traverse.path_cost`, `_traverse.edge_weight` (the edge
+            that reached the node) and `_traverse.seed_score` (the score of the start node
+            it came from), for example
+            `{"expression": {"divide": [{"field": "_traverse.seed_score"}, {"add": [{"literal": 1}, {"field": "_traverse.depth"}]}]}}`.
+            `edge_weight` and `seed_score` need `include_paths: true` and are null without it;
+            an expression that yields null scores 0. Nodes keep
+            the request's `query` membership filter; nodes in other tables are dropped.
+            On a multi-shard table the coordinator runs it across every shard from the
+            global list and fuses once.
+        filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Structured predicate that restricts this retriever's list only, on top of `query`. Text and semantic retrievers accept it; graph metric and traverse retrievers reject it. Clauses that need a text index (`match`, `query_string`) are rejected.
+    TextRetriever:
+      type: object
+      additionalProperties: false
+      required: [query]
+      properties:
+        query:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: Scoring query tree (`match`, `match_phrase`, `multi_match`, `fuzzy`, `autocomplete`, `query_string`, `bool` with `should` and boosts). BM25 scores within one list add.
+        index:
+          type: string
+          minLength: 1
+          description: Full-text index; defaults to the table's active full-text index.
+    SemanticRetriever:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `text` or `vector`. Every semantic retriever in a request shares one query text and the same template, effort and distance bounds.
+      properties:
+        index:
+          type: string
+          minLength: 1
+          description: |
+            Embedding index to search. When omitted, Antfly binds the table's only eligible
+            embeddings index: for `text`, a non-external index with an `embedder`, dense
+            before sparse; for `vector`, an index whose `dimension` matches the vector. No
+            eligible index is 400 `semantic_index_required`; several are 400
+            `ambiguous_semantic_index` listing `candidates`. Antfly never guesses between
+            indexes and never falls back to full-text scoring. Embedded Lite binds the same way.
+        text:
+          type: string
+          description: Query text embedded with the index's embedder.
+        vector:
+          type: array
+          items: {type: number, format: float}
+          description: Precomputed query vector.
+        k:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          description: Nearest neighbors this list contributes; defaults to the candidate window.
+        template:
+          type: string
+          description: Handlebars template for multimodal query embedding; replaces `embedding_template`.
+        effort:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 1
+          description: Recall and latency tradeoff; replaces `search_effort`.
+        max_distance:
+          type: number
+          format: float
+          description: Exclude results farther than this; replaces `distance_under`.
+        min_distance:
+          type: number
+          format: float
+          description: Exclude results closer than this; replaces `distance_over`.
+    QueryFusion:
+      type: object
+      additionalProperties: false
+      description: Combines retriever lists; replaces `merge_config`.
+      properties:
+        method:
+          $ref: "indexes.yaml#/components/schemas/MergeStrategy"
+        k:
+          type: number
+          format: double
+          description: RRF rank constant (1/(k+rank)); defaults to 60.
+        window_size:
+          type: integer
+          minimum: 1
+          description: RSF normalization window; defaults to `limit`.
+        weights:
+          type: object
+          additionalProperties: {type: number, format: double}
+          description: Weights keyed by retriever name; unspecified retrievers weigh 1.0.
+        sources:
+          $ref: "#/components/schemas/QuerySourceFusion"
+    QuerySourceFusion:
+      type: object
+      additionalProperties: false
+      description: |
+        Global queries over composed `source` lists only. Each source table fuses its
+        own retrievers with the rest of `fusion` and keeps its own ranking, because a
+        retriever names that table's index and its scores mean nothing to another
+        table. This stage then interleaves the per-source lists by reciprocal rank,
+        weight / (60 + rank), where rank counts visible hits in that source. Replaces
+        `source_ranking: "rrf"` (equal weights), which may not be combined with it.
+      properties:
+        method:
+          type: string
+          enum: [rrf]
+        weights:
+          type: object
+          additionalProperties: {type: number, format: double, minimum: 0}
+          description: Weights keyed by source table; unlisted sources weigh 1.
+          example: {current: 2, history: 1}
+    QueryRerankStage:
+      type: object
+      additionalProperties: false
+      description: |
+        Exactly one of `graph_metric`, `model` or `evaluate`. Stages run in list order and
+        each one's `candidate_count` is its window: the first stage's window is the
+        retrieval window, and each later stage reranks the top `candidate_count` of the
+        previous stage's output, dropping the rest. A first stage without
+        `candidate_count` covers what the stages after it need (a model before `evaluate`
+        orders every evaluated candidate); a later one reranks everything its predecessor
+        kept. A later stage whose
+        `candidate_count` exceeds its predecessor's window is rejected, so a cascade such
+        as `[{"evaluate": {"candidate_count": 100, ...}}, {"model": {"candidate_count": 20}}]`
+        is always explicit.
+      properties:
+        graph_metric:
+          $ref: "indexes.yaml#/components/schemas/GraphMetricRerank"
+        model:
+          $ref: "reranking.yaml#/components/schemas/RerankerConfig"
+        evaluate:
+          $ref: "#/components/schemas/QueryEvaluationStage"
+    QueryEvaluationStage:
+      type: object
+      additionalProperties: false
+      required: [scope]
+      description: Inference over the candidates. Computed values that need it come from `computed`; `post_filter` and `_computed` orders and aggregations apply here.
+      properties:
+        scope: {type: string, enum: [candidates, matches]}
+        candidate_count: {type: integer, minimum: 1, maximum: 10000}
+        max_rows: {type: integer, minimum: 1, maximum: 10000}
+        graph_query:
+          type: string
+          description: Evaluate completed bindings of this named graph MATCH instead of hits.
     QueryEvaluation:
       type: object
       additionalProperties: false
-      required: [scope, compute]
+      required: [scope]
       description: |
         Evaluate expressions after global retrieval merging, before final
         offset/limit. Candidates require candidate_count; matches require
         max_rows and fail if the full qualifying population exceeds that budget.
-        Cursor pagination, reranking, pruning, and ordinary aggregations cannot
-        be combined with evaluation. NULL inputs skip inference; errors fail.
+        Cursor pagination, pruning, and ordinary aggregations cannot be combined
+        with evaluation. A reranker may order the candidates first (candidates
+        scope only). NULL inputs skip inference; errors fail.
+        Evaluation working memory is bounded at 64 MiB per request; exceeding it
+        fails with a decision limit error instead of returning partial results.
+        Embedded storage queries reject evaluation.
       properties:
         graph_query:
           type: string
           description: Evaluate completed bindings of this named graph MATCH instead of retrieval hits. Fields use alias.document.path or alias.key. Existing graph aggregates cannot be combined with this stage.
         scope: {type: string, enum: [candidates, matches]}
+        aggregation_scope:
+          type: string
+          enum: [accepted, evaluated]
+          description: Rows evaluation aggregations count. `accepted` (default) counts rows `where` accepts; `evaluated` counts every evaluated row, so `where` narrows hits but not facets.
         candidate_count: {type: integer, minimum: 1, maximum: 10000}
         max_rows: {type: integer, minimum: 1, maximum: 10000}
         compute:
@@ -9563,6 +11052,13 @@ components:
           maxProperties: 64
           additionalProperties:
             $ref: "#/components/schemas/QueryExpression"
+        projection:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          additionalProperties:
+            $ref: "#/components/schemas/ProjectionExpression"
+          description: Pure named values in the `select` grammar, computed on the SQL scalar engine before `compute`. `compute`, `where`, `order_by` and `aggregations` may reference them. Requires `compute` or `projection`; not valid with `graph_query`.
         where:
           type: object
           description: Exactly one of eq, neq, lt, lte, gt, gte (two expressions), is_null (expression), not (predicate), and, or (predicate arrays). Comparisons propagate NULL.
@@ -9584,8 +11080,12 @@ components:
             additionalProperties: false
             required: [type, expression]
             properties:
-              type: {type: string, enum: [terms, avg, sum, count]}
+              type: {type: string, enum: [terms, avg, sum, count, min, max]}
               expression: {$ref: "#/components/schemas/QueryExpression"}
+              scope:
+                type: string
+                enum: [candidates, hits]
+                description: Rows aggregated; `candidates` (default) every evaluated row, `hits` the returned page.
     QueryExpression:
       x-zig-type: std.json.Value
       x-go-type-skip-optional-pointer: false
@@ -9685,6 +11185,13 @@ components:
       additionalProperties: false
       description: Execution controls; these affect admitted work, never predicate meaning or read freshness.
       properties:
+        timeout_ms:
+          type: integer
+          minimum: 0
+          description: Query deadline in milliseconds; replaces top-level `timeout_ms`.
+        profile:
+          type: boolean
+          description: Include per-phase execution profiling; replaces top-level `profile`.
         value_verification:
           $ref: '#/components/schemas/ValueVerification'
     QueryRequest: # Based on remoteindex.Query
@@ -9785,6 +11292,13 @@ components:
                     required: [children]
               - anyOf:
                   - required: [query]
+                  - required: [retrievers]
+                  - required: [text]
+                  - required: [vector]
+                  - required: [fusion]
+                  - required: [rerank]
+                  - required: [post_filter]
+                  - required: [graph]
                   - required: [full_text_search]
                   - required: [full_text_index]
                   - required: [exclusion_query]
@@ -9804,11 +11318,9 @@ components:
                   - required: [reranker]
                   - required: [graph_metric]
                   - required: [graph_metric_rerank]
-                  - required: [analyses]
                   - required: [highlight]
                   - required: [aggregations]
                   - required: [graph_queries]
-                  - required: [document_renderer]
                   - required: [pruner]
                   - required: [evaluate]
                   - required: [join]
@@ -9859,7 +11371,98 @@ components:
               must_not:
                 - exists:
                     path: /deleted_at
+        text:
+          type: string
+          minLength: 1
+          description: |
+            Shorthand for one text retriever named `text` matching every text field:
+            `{"text": "raft snapshots"}` is
+            `{"retrievers": {"text": {"text": {"query": {"match": {"field": "_all", "text": "raft snapshots"}}}}}}`.
+            May not be combined with `retrievers`; with `vector`, the two lists are fused
+            like any two retrievers. To scope a field or name an index, use the
+            `retrievers` form.
+          example: "raft snapshots"
+        vector:
+          type: array
+          minItems: 1
+          items:
+            type: number
+          description: |
+            Shorthand for one semantic retriever named `vector` over the table's only
+            embeddings index of the vector's dimension (400 `semantic_index_required`
+            when none fits, `ambiguous_semantic_index` when several do). May not be
+            combined with `retrievers`; to name the index, use the `retrievers` form.
+        retrievers:
+          type: object
+          minProperties: 1
+          maxProperties: 16
+          additionalProperties:
+            $ref: "#/components/schemas/QueryRetriever"
+          description: |
+            Named ranked sources. Each retriever produces one ranked list; with several,
+            `fusion` combines them. When retrievers are present, `query` decides
+            membership only and never scores. Replaces `full_text_search`,
+            `full_text_index`, `semantic_search`, `embeddings`, `indexes`,
+            `embedding_template`, `search_effort`, `distance_under`, `distance_over`
+            and `graph_metric`, which remain accepted as aliases through v0.4 but may
+            not be combined with `retrievers`. Graph operations reference a
+            retriever's list as `$retrievers.<name>`.
+          example:
+            title_and_body:
+              text:
+                query: {match: {field: body, text: "raft snapshots"}}
+            body_vectors:
+              semantic: {index: body_embedding, text: "raft snapshots", k: 100}
+        fusion:
+          $ref: "#/components/schemas/QueryFusion"
+        rerank:
+          type: array
+          minItems: 1
+          maxItems: 3
+          items:
+            $ref: "#/components/schemas/QueryRerankStage"
+          description: |
+            Ordered stages over the fused candidates, each at most once, run in the
+            order given: a `graph_metric` blend, a `model` cross-encoder and an
+            `evaluate` stage. Replaces `graph_metric_rerank`, `reranker` and the
+            candidate window of `evaluate`.
+        computed:
+          type: object
+          minProperties: 1
+          maxProperties: 64
+          x-zig-type: std.json.Value
+          x-go-type-skip-optional-pointer: false
+          additionalProperties:
+            type: object
+            x-zig-type: std.json.Value
+            additionalProperties: true
+          description: |
+            Named computed values returned in `_computed`, in the `select` grammar
+            (ProjectionExpression). Pure expressions run after paging. Inference calls
+            (`ai_decide`, `ai_choice`, `ai_score`, `ai_probability`) take the positional
+            arguments of the SQL functions, for example
+            `{"call": "ai_score", "args": [{"field": "body"}, {"literal": "Severity"},
+            {"literal": ["low", "high"]}, {"literal": "default"}]}`. They and the values
+            that `post_filter`, `order_by` or an aggregation reference run over the
+            candidates of an `evaluate` rerank stage before paging. Order or aggregate on a value with the field path
+            `_computed.<name>`. Replaces `select` and `evaluate.compute`.
+        post_filter:
+          type: object
+          x-zig-type: std.json.Value
+          additionalProperties: true
+          description: |
+            Predicate over computed values, applied after ranking and after
+            aggregations, as in Elasticsearch: hits are filtered, facet counts are
+            not. Requires an `evaluate` rerank stage. Uses the `evaluate.where`
+            grammar.
+        graph:
+          $ref: "indexes.yaml#/components/schemas/GraphQueries"
+          description: |
+            Named graph operations; replaces `graph_queries`. Start selectors may
+            reference `$hits` (the final page), `$fused` (fused candidates before
+            reranking), `$retrievers.<name>` and `$graph.<name>`.
         full_text_search:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query for full-text search. Supports all Antfly query types.
@@ -9893,6 +11496,7 @@ components:
             from filter-only or exclusion-only trees.
           example: "document_text"
         semantic_search:
+          deprecated: true
           type: string
           x-antfly-max-utf8-bytes: 1048576
           description: |
@@ -9931,6 +11535,7 @@ components:
             When not specified, the semantic_search string is embedded as plain text.
           example: "{{remoteMedia url=this}}"
         indexes:
+          deprecated: true
           type: array
           items:
             type: string
@@ -9947,16 +11552,18 @@ components:
           example: ["title_body_nomic", "description_embedding"]
         filter_prefix:
           type: string
-          format: byte
           description: |
             Filter results by key prefix. Only returns documents whose keys start with this string.
-            Applied before scoring to improve performance.
+            Applied before scoring to improve performance. The prefix is the literal key text,
+            not base64. Prefer `{"prefix": {"field": "_id", "value": "tenant:acme:"}}` inside
+            `query`, which lowers to this field.
 
             Common use cases:
             - Multi-tenant filtering: `"tenant:acme:"`
             - User-specific data: `"user:123:"`
             - Document type filtering: `"article:"`
         filter_query:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query applied as an AND condition. Documents must match both the main query
@@ -9976,6 +11583,7 @@ components:
             query: "+category:technology +year:>2020"
             boost: 1.0
         exclusion_query:
+          deprecated: true
           $ref: "#/components/schemas/RawQuery"
           description: |
             Antfly query applied as a NOT condition. Documents matching this query are excluded
@@ -10046,7 +11654,12 @@ components:
 
             - `0.0` = fastest, lowest recall
             - `0.5` = balanced default
-            - `1.0` = highest recall
+            - `1.0` = exact dense top-k over the eligible indexed vectors
+
+            Full effort on dense HBC indexes establishes exactness using certified bounds and
+            authoritative scoring. It may examine every eligible vector;
+            latency scales with corpus size and can be substantially higher
+            than approximate search at values below `1.0`.
 
             When omitted, Antfly uses the balanced default effort (`0.5`) unless
             lower-level vector search overrides are provided internally.
@@ -10172,6 +11785,7 @@ components:
             Supported for exact text-backed, match_all, and filter-only requests;
             not supported for semantic_search or count-only requests.
         distance_under:
+          deprecated: true
           x-go-type-skip-optional-pointer: false
           type: number
           format: float
@@ -10182,6 +11796,7 @@ components:
             Useful for filtering out low-confidence matches.
           example: 0.5
         distance_over:
+          deprecated: true
           x-go-type-skip-optional-pointer: false
           type: number
           format: float
@@ -10192,6 +11807,7 @@ components:
             Useful for excluding near-exact duplicates or finding dissimilar documents.
           example: 0.1
         merge_config:
+          deprecated: true
           $ref: "indexes.yaml#/components/schemas/MergeConfig"
           description: |
             Configuration for merging full-text and semantic search results.
@@ -10213,6 +11829,7 @@ components:
             Has minor performance overhead — not recommended for production traffic.
           example: false
         reranker:
+          deprecated: true
           $ref: "reranking.yaml#/components/schemas/RerankerConfig"
           description: |
             Optional reranker configuration to improve result relevance.
@@ -10229,6 +11846,8 @@ components:
             (often 50-100) and use the query `limit` for the final page size. Antfly
             retrieves and globally merges that window, calls the reranker once, then
             applies pruning, offset, and limit at the coordinator.
+            Embedded storage queries (Antfly Lite and the C API) have no coordinator
+            and reject `reranker`.
 
             Example:
             ```json
@@ -10261,9 +11880,8 @@ components:
             valid for pagerank metrics with metric_freshness=fresh.
             Caller-supplied seed_nodes always take precedence and are never
             overwritten.
-        analyses:
-          $ref: "#/components/schemas/Analyses"
         graph_queries:
+          deprecated: true
           $ref: "indexes.yaml#/components/schemas/GraphQueries"
           description: |
             Declarative graph matching, traversal, and path queries. A nested node
@@ -10275,12 +11893,6 @@ components:
             versioned policy published in the GraphIdentifier schema.
             Put multiple counts over one pattern in the same `match` return
             object so they share one complete anchor scan.
-        document_renderer:
-          type: string
-          description: |
-            Not supported on queries, which do not generate text; requests that
-            set it are rejected. Set `document_renderer` on a retrieval agent
-            request to control how documents appear in the generation prompt.
         pruner:
           $ref: "indexes.yaml#/components/schemas/Pruner"
           description: |
@@ -10290,6 +11902,7 @@ components:
             results that are significantly worse than top matches. It runs once
             on globally merged results, after optional reranking and before the
             final offset/limit page is selected.
+            Embedded storage queries (Antfly Lite and the C API) reject `pruner`.
 
             **Common patterns:**
             - RAG queries: Use `max_score_gap_percent: 30` to stop at quality drop-offs
@@ -10326,7 +11939,7 @@ components:
             ```json
             {
               "table": "orders",
-              "full_text_search": {"query": "status:pending"},
+              "query": {"term": {"field": "status", "value": "pending"}},
               "join": {
                 "right_table": "customers",
                 "join_type": "inner",
@@ -10335,7 +11948,7 @@ components:
                   "right_field": "id"
                 },
                 "right_filters": {
-                  "filter_query": {"query": "tier:premium"}
+                  "query": {"term": {"field": "tier", "value": "premium"}}
                 }
               },
               "fields": ["order_id", "amount", "customers.name", "customers.email"]
@@ -10374,14 +11987,18 @@ components:
             This enables joining Antfly search results with structured relational data (customer records,
             product catalogs, etc.) without ingesting that data into Antfly.
 
-            **Supported operations on foreign tables:** filter_query, field selection, limit/offset.
-            **Not supported:** full_text_search, semantic_search, graph_queries, aggregations, reranker.
+            **Supported operations on foreign tables:** `query` (membership; also the v0.4 `filter_query` alias), filter_prefix, field selection,
+            order_by, limit/offset, joins (including nested joins and joins between two foreign tables),
+            and the `stats`, `terms`, `count`, `sum`, `avg`, `min`, and `max` aggregations, which run as
+            SQL in PostgreSQL. Other aggregation types and sub-aggregations return 422.
+            **Not supported when the foreign table drives the query:** `retrievers` and the other ranking
+            stages (`fusion`, `rerank`), `graph`, search_after.
 
             **Example - Join Antfly products with Postgres customers:**
             ```json
             {
               "table": "products",
-              "full_text_search": {"query": "category:electronics"},
+              "query": {"term": {"field": "category", "value": "electronics"}},
               "join": {
                 "right_table": "pg_customers",
                 "on": {"left_field": "customer_id", "right_field": "id"}
@@ -10395,57 +12012,6 @@ components:
               }
             }
             ```
-    StatefulQueryRequest:
-      description: >-
-        Stateful Antfly query request. Canonical clients use graph_queries;
-        deprecated graph_searches is retained only at the stateful public
-        transport boundary for the v0.2 transition window.
-      allOf:
-        - $ref: '#/components/schemas/QueryRequest'
-        - type: object
-          not:
-            anyOf:
-              - description: Use graph_queries or deprecated graph_searches, never both.
-                required: [graph_queries, graph_searches]
-              - description: Canonical graph_queries return typed results and cannot use the legacy hit expansion adapter.
-                required: [graph_queries, expand_strategy]
-              - description: Hierarchy child traversal cannot use the legacy graph hit expansion adapter.
-                allOf:
-                  - required: [hierarchy]
-                    properties:
-                      hierarchy:
-                        required: [children]
-                  - anyOf:
-                      - required: [graph_searches]
-                      - required: [expand_strategy]
-          properties:
-            graph_searches:
-              deprecated: true
-              type: object
-              maxProperties: 64
-              additionalProperties:
-                $ref: "indexes.yaml#/components/schemas/LegacyGraphQuery"
-              description: |
-                Deprecated compatibility alias for the v0.2 graph query contract.
-                Use `graph_queries`; requests containing both fields are rejected.
-                Legacy operation names remain opaque and byte-for-byte compatible;
-                canonical GraphIdentifier rules apply only to `graph_queries`.
-                The request-wide limit of 64 operations also applies here to bound
-                execution work during the compatibility window.
-            expand_strategy:
-              deprecated: true
-              type: string
-              enum:
-                - union
-                - intersection
-              description: |
-                Deprecated compatibility behavior for `graph_searches`. Canonical
-                `graph_queries` return independently typed, potentially table-qualified
-                identities and cannot be combined with this field.
-
-                Strategy for merging legacy graph results with search results:
-                - union: Include nodes from both search and graph results
-                - intersection: Only include nodes appearing in both
     ComposedTableSource:
       type: object
       additionalProperties: false
@@ -10517,6 +12083,10 @@ components:
       type: object
       required: [wire_version, columns, rows, plan, stats, graph_incarnation, graph_revision, complete]
       properties:
+        resolved_indexes:
+          type: array
+          items: {type: string}
+          description: Concrete graph index names selected from the statement catalog cut.
         wire_version: {type: integer, enum: [1]}
         columns:
           type: array
@@ -10646,7 +12216,7 @@ components:
     GlobalStatefulQueryRequest:
       description: A stateful global query. Specify a table target or a composed source.
       allOf:
-        - $ref: '#/components/schemas/StatefulQueryRequest'
+        - $ref: '#/components/schemas/QueryRequest'
         - type: object
           properties:
             table:
@@ -10658,18 +12228,14 @@ components:
             source_ranking:
               type: string
               enum: [rrf]
-              description: Explicit reciprocal rank scoring across source lists after visibility resolution. Required for score ordering; shared corpus BM25 is not implemented. Constant 60, equal source weights.
+              description: >-
+                Explicit reciprocal rank scoring across source lists after visibility resolution,
+                with constant 60 and equal source weights. Alias of `fusion.sources` with method
+                rrf, which also takes per-source weights; the two may not be combined. Shared
+                corpus BM25 is not implemented.
             source_cursor:
               type: string
               description: Opaque composed continuation retaining per-leaf native generations or archive publications and accepted WAL cuts for the configured retention period from their creation (default five minutes; maximum one hour). Publication and restart preserve the cut. Authorization, policy, recipe, source and table incarnation changes invalidate it. Leaf search_after/search_before tuples are unsupported.
-    Analyses:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: boolean
-        tsne:
-          type: boolean
     JoinClause:
       type: object
       description: |
@@ -10770,13 +12336,23 @@ components:
       type: object
       description: Filters to apply to a table before joining.
       properties:
+        query:
+          x-go-type: json.RawMessage
+          x-zig-type: std.json.Value
+          type: object
+          additionalProperties: true
+          description: |
+            Structured query deciding which right-table rows join, in the same form as
+            `QueryRequest.query`. It filters without scoring; `bool.must_not` clauses are
+            not supported here.
+          example:
+            term: {field: tier, value: premium}
         filter_query:
           $ref: "#/components/schemas/RawQuery"
-          description: Antfly query to filter rows before joining.
+          description: Antfly query to filter rows before joining. Prefer `query`.
         filter_prefix:
           type: string
-          format: byte
-          description: Key prefix filter for the table.
+          description: Key prefix filter for the table, as literal key text.
         limit:
           type: integer
           description: Maximum number of rows to include from this table.
@@ -11229,22 +12805,6 @@ components:
         avg_size:
           type: integer
           description: Average size in bytes for variable-length fields.
-    AnalysesResult:
-      x-go-type-skip-optional-pointer: false
-      type: object
-      properties:
-        pca:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
-        tsne:
-          type: array
-          items:
-            type: number
-            format: float
-            x-go-type: float64
     HierarchyArtifactSource:
       type: object
       additionalProperties: false
@@ -11438,12 +12998,6 @@ components:
         revision:
           type: string
           description: Composite source hierarchy revision to which the position and cursor are bound.
-        chunks:
-          type: array
-          deprecated: true
-          description: Deprecated child chunk hits included by the v0.2-compatible implicit source rollup.
-          items:
-            $ref: "#/components/schemas/HierarchyMatchHit"
 
     QueryScoreDetails:
       type: object
@@ -11519,8 +13073,10 @@ components:
         authorization and retained source revision as value reads. Metadata may
         accelerate them; unsupported/old metadata falls back to ordinary reads.
         Untaken CASE branches do not load fields or evaluate erroring calls.
-        Supported binary nodes include eq, neq, lt, lte, gt, gte, is_distinct_from,
-        is_not_distinct_from, and, or, add, subtract, multiply, divide and concat.
+        Supported binary nodes are eq, neq, lt, lte, gt, gte, is_distinct_from,
+        is_not_distinct_from, and, or, add, subtract, multiply, divide, modulo,
+        concat, like, ilike, json_get and json_text. like and ilike follow SQL
+        LIKE and ILIKE; json_get and json_text follow the SQL -> and ->> operators.
         Expressions are limited to depth 64 including referenced aliases, and
         8192 nodes per request. Alias dependencies are acyclic; each alias is a
         requested output and is evaluated once per row.
@@ -11577,7 +13133,12 @@ components:
         subtract: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         multiply: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         divide: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        modulo: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
         concat: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        like: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        ilike: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_get: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
+        json_text: {type: array, minItems: 2, maxItems: 2, items: {$ref: "#/components/schemas/ProjectionExpression"}}
     QueryHit:
       type: object
       description: A single query result hit
@@ -11638,8 +13199,6 @@ components:
             group includes nested matches. Standard fields include `level`,
             `parent_doc_key`, optional `parent_unit_id`, `artifact` or `matched_artifact`, `matches`, and
             `ancestors` with response-local or requested DB-backed source/unit context when available.
-            V0.2-compatible implicit rollup requests continue to use the deprecated
-            `chunks` field instead of `matches`.
         _sort:
           type: array
           items: {}
@@ -11771,24 +13330,17 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/QueryResult"
-    StatefulQueryResponses:
-      type: object
-      description: >-
-        Responses from the stateful compatibility transport. Canonical requests
-        still produce canonical graph result variants; deprecated graph_searches
-        may produce LegacyGraphSearchResult values during the transition window.
-      properties:
-        responses:
-          type: array
-          items:
-            $ref: "#/components/schemas/StatefulQueryResult"
     QueryResultBase:
       type: object
-      description: Fields shared by canonical and stateful query result envelopes.
+      description: Fields returned by a query operation.
       required:
         - took
         - status
       properties:
+        resolved_indexes:
+          type: array
+          items: {type: string}
+          description: Concrete index names selected for this query before embedding and execution.
         source_ranking:
           type: string
           enum: [rrf, ordered]
@@ -11816,11 +13368,6 @@ components:
           description: |
             Aggregation results keyed by the user-defined aggregation names from the request.
             Contains computed metrics or buckets depending on the aggregation type.
-        analyses:
-          type: object
-          additionalProperties:
-            $ref: "#/components/schemas/AnalysesResult"
-          description: Analysis results like PCA and t-SNE per index embeddings.
         graph_metric_results:
           type: object
           additionalProperties:
@@ -11855,14 +13402,6 @@ components:
           properties:
             graph_results:
               $ref: "indexes.yaml#/components/schemas/GraphQueryResults"
-    StatefulQueryResult:
-      description: Result emitted by the stateful compatibility transport.
-      allOf:
-        - $ref: "#/components/schemas/QueryResultBase"
-        - type: object
-          properties:
-            graph_results:
-              $ref: "indexes.yaml#/components/schemas/StatefulGraphQueryResults"
     LinearMergePageStatus:
       type: string
       enum:
@@ -12086,26 +13625,6 @@ components:
         count:
           type: integer
           description: Total number of edges returned
-    TraverseResponse:
-      type: object
-      properties:
-        results:
-          type: array
-          items:
-            $ref: "#/components/schemas/TraversalResult"
-        count:
-          type: integer
-          description: Total number of results
-    PathFindWeightMode:
-      $ref: "indexes.yaml#/components/schemas/PathFindWeightMode"
-    PathFindRequest:
-      $ref: "indexes.yaml#/components/schemas/PathFindRequest"
-    PathFindResult:
-      $ref: "indexes.yaml#/components/schemas/PathFindResult"
-    Path:
-      $ref: "indexes.yaml#/components/schemas/Path"
-    PathEdge:
-      $ref: "indexes.yaml#/components/schemas/PathEdge"
     ForeignSource:
       type: object
       required:
@@ -12138,7 +13657,7 @@ components:
             $ref: "#/components/schemas/ForeignColumn"
           description: |
             Optional column definitions for the foreign table. If omitted, columns are
-            auto-discovered from `information_schema.columns` on first query.
+            auto-discovered from the PostgreSQL catalog (`pg_attribute`) on first query.
     ForeignColumn:
       type: object
       required:
@@ -12431,6 +13950,22 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    QueryBadRequest:
+      description: The request is invalid; a semantic retriever without `index` that matches no embedding index (`semantic_index_required`) or several (`ambiguous_semantic_index`, listing `candidates`) returns a query dependency error.
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/QueryDependencyError"
+              - $ref: "#/components/schemas/Error"
+    QueryNotFound:
+      description: The table does not exist, the request names an index the table does not declare (`index_not_found`, naming it in `index`), or a `${secret:...}` reference names no configured secret (`secret_not_found`).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/QueryDependencyError"
+              - $ref: "#/components/schemas/Error"
     Conflict:
       description: Request conflicts with the current resource state
       content:
@@ -12558,6 +14093,45 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/InferenceCapacityError"
+    BatchWriteConflict:
+      description: |
+        The atomic batch conflicted, the serving replica is fenced, or the
+        server could not determine whether a single-group Raft command
+        committed. An ambiguous outcome is not safe to replay blindly when
+        the request contains non-idempotent transforms. A graph_cycle response
+        confirms the authority rejected a cycle in the final batch state.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/GraphConstraintWriteError"
+              - $ref: "#/components/schemas/TransactionWriteError"
+        text/plain:
+          schema:
+            type: string
+    WriteForbidden:
+      description: Write permission was denied, or a row policy rejected the transaction.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/TransactionWriteError"
+              - $ref: "#/components/schemas/Error"
+        text/plain:
+          schema:
+            type: string
+    WriteTemporarilyUnavailable:
+      description: Write admission or preparation is temporarily unavailable. A transaction_precommit_aborted response confirms that the transaction did not commit.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/GraphConstraintWriteError"
+              - $ref: "#/components/schemas/TransactionWriteError"
+              - $ref: "#/components/schemas/Error"
+        text/plain:
+          schema:
+            type: string
     StatelessTransactionFailure:
       description: |
         Internal transaction failure. If the response says that the outcome is
@@ -12595,14 +14169,8 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/QueryUnprocessableError"
-    HierarchyCursorStale:
-      description: Deprecated response component retained for generated-client source compatibility; query endpoints now use QueryConflict
-      content:
-        application/json:
-          schema:
-            $ref: "#/components/schemas/HierarchyCursorStaleError"
     QueryConflict:
-      description: The query's pinned hierarchy or table topology changed, or a requested source artifact failed publication
+      description: The retained query snapshot is unavailable, the pinned hierarchy or table topology changed, or a requested source artifact failed publication
       content:
         application/json:
           schema:
@@ -13850,19 +15418,20 @@ paths:
         "400":
           $ref: "#/components/responses/BadRequest"
         "409":
-          description: Transaction aborted because a predicate, topology fence, or participant state conflicted
+          description: Transaction conflict. Preparation diagnostics are returned as plain text.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransactionCommitResponse"
-        "404":
-          $ref: "#/components/responses/NotFound"
-        "503":
-          description: The coordinator was unavailable before a commit decision; retry is safe
-          content:
             text/plain:
               schema:
                 type: string
+        "403":
+          $ref: "#/components/responses/WriteForbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":
           $ref: "#/components/responses/StatelessTransactionFailure"
   /tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}:
@@ -14070,20 +15639,21 @@ paths:
                 $ref: "#/components/schemas/TransactionCommitResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/WriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Transaction aborted due to version conflict
+          description: Transaction conflict. Preparation diagnostics are returned as plain text.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransactionCommitResponse"
-        "503":
-          description: The coordinator was unavailable before a commit decision; retry is safe
-          content:
             text/plain:
               schema:
                 type: string
+        "503":
+          $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":
           $ref: "#/components/responses/StatelessTransactionFailure"
   /transactions:
@@ -14398,14 +15968,21 @@ paths:
                 $ref: "#/components/schemas/TransactionSessionCommitResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/WriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: Session commit conflict
+          description: Session commit conflict. A plain-text response describes a mismatched retry body or table identity.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/TransactionSessionCommitResponse"
+            text/plain:
+              schema:
+                type: string
+        "503":
+          $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":
           $ref: "#/components/responses/InternalServerError"
   /transactions/{transaction_id}/abort:
@@ -14696,6 +16273,42 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "500":
           $ref: "#/components/responses/InternalServerError"
+  /sql/operations/status:
+    post:
+      operationId: getSQLCatalogOperation
+      summary: Observe an exact retained SQL catalog operation
+      tags: [data_operations]
+      description: |
+        Read-only, body-bound observation of the original native catalog operation.
+        Requires current administrative permission on its qualified logical resource.
+        It does not execute, rebind, retry or admit a mutation. A retained rejection
+        includes its precise SQL diagnostic. Unknown or evicted outcomes remain
+        non-retryable SQLSTATE 40003; reconcile administratively rather than replaying.
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
+        max_response_size: 16777216
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SQLCatalogRecoveryRequest'}
+      responses:
+        '200':
+          description: Exact retained operation result or explicitly unknown outcome
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SQLCatalogOperationReceipt'}
+        default:
+          description: Authentication, current authorization, token or observation admission failed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SQLDiagnostic'}
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
   /sql/connections:
     post:
       operationId: openSQLConnection
@@ -14762,6 +16375,51 @@ paths:
                 type: object
         default:
           description: Connection close rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SQLDiagnostic'}
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
+  /sql/connections/{connection_id}/notifications:
+    parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          pattern: '^[0-9a-f]{32}$'
+    post:
+      operationId: pollSQLNotifications
+      summary: Receive and acknowledge committed SQL notifications
+      tags: [data_operations]
+      description: |
+        Poll a connection's database-scoped LISTEN registrations. This operation
+        never evaluates or retries SQL. Delivery is deferred while the connection
+        has an active or uncertain transaction. Pages contain at most 128 events
+        and 64 KiB of logical channel/payload bytes. A lost response is replayable
+        until its cursor is acknowledged. Queue capacity is reserved before the
+        sender's irreversible commit decision. Connection close and DISCARD ALL
+        retire registrations through the same durable source lifecycle.
+      x-antfly-client-request-policy:
+        max_retries: 0
+        follow_redirects: false
+        cookies_enabled: false
+        max_response_size: 1048576
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/SQLNotificationPollRequest'}
+      responses:
+        '200':
+          description: Bounded notification page; an active transaction yields no events.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SQLNotificationPage'}
+        default:
+          description: Notification poll rejected; no SQL was executed.
           content:
             application/json:
               schema: {$ref: '#/components/schemas/SQLDiagnostic'}
@@ -14990,13 +16648,25 @@ paths:
       tags:
         - data_operations
       description: |
-        Executes the bounded relational SELECT, INSERT, UPDATE, and DELETE
-        subset through the current catalog and native row execution contracts.
-        Parameters are bound separately from statement text. Document, graph,
-        and lake SQL sources, DDL, and SQL sessions are not yet supported.
-        Reads inherit native owner-local consistency, not a global SQL
-        transaction snapshot. Statements requiring a retained multi-page
-        statement snapshot fail when that capability is unavailable.
+        Executes supported SQL statements through the current catalog and native
+        typed plans, including reads over read-only lake attachments. Stored
+        views use CREATE [OR REPLACE] VIEW, ALTER VIEW RENAME TO, and DROP VIEW
+        [CASCADE | RESTRICT] on this same endpoint. Views retain durable source
+        identities; owner/invoker access reuses native row policies and
+        caller/owner filters without changing the caller's SQL identity.
+        Document fields can be projected with jsonb_to_record and declared SQL
+        types, including typed arrays. Parameters are bound separately from
+        statement text. DDL returns a durable `ddl_receipt`; a 202 response
+        means the declaration was admitted and validation is pending, and
+        admitted DDL must not be replayed. BEGIN starts a SQL session: send the
+        returned `session_id` with later statements until COMMIT or ROLLBACK.
+        Open a connection with `/sql/connections` to keep scope and settings
+        across requests, and use `/sql/prepared` for prepared statements.
+        Source, DDL, session, and transaction capabilities are checked
+        explicitly; not every PostgreSQL statement or cross-source transaction
+        is supported. Reads require the native retained statement-snapshot
+        capabilities of their sources, not an implied global SQL transaction
+        snapshot.
         Unsupported statement shapes fail explicitly; the server never
         silently substitutes a different query or truncates the result.
       operationId: executeSQL
@@ -15077,11 +16747,20 @@ paths:
 
         ## Query Examples
 
-        **Full-text search:**
+        **Text search** across every text field:
         ```json
         {
           "table": "wikipedia",
-          "full_text_search": {"query": "body:computer"},
+          "text": "computer",
+          "limit": 10
+        }
+        ```
+
+        **Text search in one field:**
+        ```json
+        {
+          "table": "wikipedia",
+          "retrievers": {"body": {"text": {"query": {"match": {"field": "body", "text": "computer"}}}}},
           "limit": 10
         }
         ```
@@ -15090,8 +16769,9 @@ paths:
         ```json
         {
           "table": "articles",
-          "semantic_search": "artificial intelligence applications",
-          "indexes": ["title_body_embedding"],
+          "retrievers": {
+            "meaning": {"semantic": {"index": "title_body_embedding", "text": "artificial intelligence applications"}}
+          },
           "limit": 20
         }
         ```
@@ -15100,10 +16780,18 @@ paths:
         ```json
         {
           "table": "products",
-          "full_text_search": {"query": "laptop gaming"},
-          "semantic_search": "high performance gaming computers",
-          "indexes": ["product_embedding"],
-          "filter_query": {"query": "+price:<2000 +in_stock:true"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"range": {"price": {"lt": 2000}}},
+                {"term": {"field": "in_stock", "value": true}}
+              ]
+            }
+          },
+          "retrievers": {
+            "keywords": {"text": {"query": {"match": {"field": "name", "text": "laptop gaming"}}}},
+            "meaning": {"semantic": {"index": "product_embedding", "text": "high performance gaming computers"}}
+          },
           "fields": ["name", "price", "description"],
           "limit": 15
         }
@@ -15113,9 +16801,15 @@ paths:
         ```json
         {
           "table": "users",
-          "filter_prefix": "tenant:acme:",
-          "full_text_search": {"query": "active:true"},
-          "exclusion_query": {"query": "status:deleted"},
+          "query": {
+            "bool": {
+              "filter": [
+                {"prefix": {"field": "_id", "value": "tenant:acme:"}},
+                {"term": {"field": "active", "value": true}}
+              ],
+              "must_not": [{"term": {"field": "status", "value": "deleted"}}]
+            }
+          },
           "limit": 50
         }
         ```
@@ -15124,8 +16818,8 @@ paths:
         For bulk queries, send multiple queries as NDJSON with `Content-Type: application/x-ndjson`.
         Each line must end with `\n`:
         ```
-        {"table":"wiki","semantic_search":"AI","indexes":["emb"],"limit":5}
-        {"table":"docs","full_text_search":{"query":"tutorial"},"limit":10}
+        {"table":"wiki","retrievers":{"meaning":{"semantic":{"index":"emb","text":"AI"}}},"limit":5}
+        {"table":"docs","text":"tutorial","limit":10}
         ```
       operationId: globalQuery
       x-antfly-response-streaming: true
@@ -15142,27 +16836,12 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
-          description: Invalid query request
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "413":
@@ -15814,7 +17493,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest" # Table name in path takes precedence
+              $ref: "#/components/schemas/QueryRequest" # Table name in path takes precedence
           application/x-ndjson:
             schema:
               type: string
@@ -15822,23 +17501,12 @@ paths:
       responses:
         "200":
           description: Query successful
-          headers:
-            Deprecation:
-              description: |
-                RFC 9745 structured deprecation date. Stateful Antfly emits
-                this header when a successful request used the deprecated
-                `graph_searches` field; canonical requests and canonical-only
-                serverless surfaces omit it.
-              schema:
-                type: string
-                pattern: '^@[0-9]+$'
-                example: '@1787702400'
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StatefulQueryResponses"
+                $ref: "#/components/schemas/QueryResponses"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "413":
@@ -15846,7 +17514,7 @@ paths:
         "422":
           $ref: "#/components/responses/QueryUnprocessable"
         "404":
-          $ref: "#/components/responses/NotFound" # If table doesn't exist
+          $ref: "#/components/responses/QueryNotFound"
         "429":
           $ref: "#/components/responses/QueryRateLimited"
         "502":
@@ -16103,6 +17771,12 @@ paths:
             schema:
               $ref: "#/components/schemas/BatchRequest"
       responses:
+        "200":
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SeedPlanResponse"
         "201": # Corrected to 201 as per handler
           description: Batch operation successful
           content:
@@ -16117,26 +17791,16 @@ paths:
                 $ref: "#/components/schemas/BatchResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/WriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: |
-            The atomic batch conflicted, the serving replica is fenced, or the
-            server could not determine whether a single-group Raft command
-            committed. An ambiguous outcome is not safe to replay blindly when
-            the request contains non-idempotent transforms.
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: "#/components/responses/BatchWriteConflict"
         "429":
           $ref: "#/components/responses/DenseRepairBackpressure"
         "503":
-          description: Write routing, document identity, or the coordinator is temporarily unavailable before a commit decision
-          content:
-            text/plain:
-              schema:
-                type: string
+          $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":
           $ref: "#/components/responses/StatelessTransactionFailure"
   /tables/{tableName}/merge:
@@ -16607,6 +18271,18 @@ paths:
           schema:
             type: string
           example: "title,author,metadata.tags"
+        - name: artifact_view
+          in: query
+          required: false
+          description: |
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+            default) returns artifact metadata. `seed` returns exactly the
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+            included, so the response can be written into another table to
+            publish the same outputs without invoking producers. Example:
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: "#/components/schemas/ArtifactView"
         - name: consistency
           in: query
           required: false
@@ -16723,6 +18399,46 @@ paths:
                 $ref: "#/components/schemas/TableArtifactEnrichmentList"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /tables/{tableName}/enrichments/counts:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the table
+        schema:
+          type: string
+    post:
+      summary: Count enrichment outputs by origin
+      description: |
+        Counts each enrichment's outputs by origin (seeded, generated,
+        external, pending) over one page of documents in key order, for
+        migration and readiness tracking (#1791). Page with `next`. Range
+        owners count their own documents; counts are exact per page rather
+        than maintained counters. Relational tables are not supported.
+      tags:
+        - index_management
+      operationId: countEnrichmentOutputs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EnrichmentCountsRequest"
+      responses:
+        "200":
+          description: Enrichment output counts
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnrichmentCounts"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/InternalServerError"
   /tables/{tableName}/repair/issues:
@@ -17244,7 +18960,16 @@ paths:
       summary: Register or replace an artifact enrichment
       description: |
         Registers a table-level generated artifact definition. Reusing the same
-        artifact name replaces the existing mapping. Chunk or asset enrichments
+        artifact name replaces the existing mapping.
+        Omitting all producer fields (producer and transcriber)
+        on an existing same-kind artifact retains its admitted producer. Supplying
+        any one of these fields explicitly replaces the producer; mutually
+        exclusive spellings cannot be combined. Execution-policy updates persist
+        separately from publication authority, without reading credentials,
+        reconstructing the recipe, or invalidating completed output.
+        Changing execution alone preserves completed artifacts; changing producer
+        semantics may invalidate them. Use explicit reprocessing for incomplete
+        or all existing work. Chunk or asset enrichments
         may set `full_text_index: true` to map generated text into the table's
         default full-text index.
       tags:
@@ -17258,11 +18983,28 @@ paths:
               $ref: "indexes.yaml#/components/schemas/EnrichmentConfig"
       responses:
         "201":
-          description: Artifact enrichment registered
+          description: |
+            Artifact enrichment registered. With `context_sources`, reports each
+            source's effective tracking (`live` or `snapshot`) and, for a
+            snapshot, the ranking clause that made it one (or `declared`).
           content:
             application/json:
               schema:
                 type: object
+                properties:
+                  context_sources:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum: [document, query]
+                        tracking:
+                          type: string
+                          enum: [live, snapshot]
+                        reason:
+                          type: string
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -17510,6 +19252,24 @@ paths:
         such as the document-unit hierarchy extracted from a PDF, HTML page, or
         text field. The route is shard-aware; hosted deployments route the
         request to the data group that owns the source document key.
+
+        A graph index with a rejected generated contribution returns a
+        graph_publication_inspection manifest. Its last_error_code is graph_cycle
+        while the failure is outstanding. Raw detail includes the latest rejected
+        candidate digest, source and configuration versions, and output status
+        (missing, stale, or repaired) for this document and index incarnation.
+
+        On a privacy-protected table, a dense index name without a same-named
+        asset also selects its stored text-chunk vectors for administrator
+        inspection. The response uses route_type `dense_index_inspection` and
+        manifest_version 1; raw manifest_json carries the versioned
+        `antfly.dense-index-inspection.v1` snapshot. Its current flag, policy,
+        index recipe, sanitized source and vector publication evidence belong
+        to one publication-fenced storage cut. The top-level artifact_id is empty;
+        member artifact IDs are included in the raw snapshot. This bounded
+        inspection does not re-embed missing vectors and does not alter normal
+        protected search projection permissions. See the table privacy guide
+        for the raw payload and supported recipe limits.
       parameters:
         - name: detail
           in: query
@@ -17535,6 +19295,140 @@ paths:
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          description: |
+            Dense inspection exceeds fixed payload or traversal limits. The JSON
+            response has code `inspection_limit_exceeded`, retryable `false`,
+            and a `limits` object. Reduce the source or selected index recipe.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, retryable, message, limits]
+                properties:
+                  code:
+                    type: string
+                    enum: [inspection_limit_exceeded]
+                  retryable:
+                    type: boolean
+                    enum: [false]
+                  message:
+                    type: string
+                  limits:
+                    type: object
+                    additionalProperties:
+                      type: integer
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the table
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        description: Percent-encoded source document key.
+        schema:
+          type: string
+      - name: artifactName
+        in: path
+        required: true
+        description: Name of an asset enrichment that declares context sources.
+        schema:
+          type: string
+    get:
+      summary: Inspect an artifact's context dependencies and freshness
+      description: |
+        Returns the dependency state of one generated artifact: its freshness,
+        live subscriptions, and retained lineage manifests. With
+        `freshness=require_current` the read waits up to `wait_timeout_ms` for
+        a read barrier: every group of every source table the enrichment reads
+        has delivered all committed change notices for this table, this
+        group's inbox has applied them, and the artifact's state is current.
+        Otherwise it answers 409 `artifact_not_current`. The route is
+        shard-aware and requires read permission on the table.
+      tags:
+        - data_operations
+      operationId: getArtifactDependencies
+      parameters:
+        - name: freshness
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [any, require_current]
+            default: any
+        - name: wait_timeout_ms
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 30000
+            default: 0
+      responses:
+        "200":
+          description: Dependency state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactDependencies"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: The artifact did not become current before the wait ended.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ArtifactNotCurrent"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+  /tables/{tableName}/dependencies/impact:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the source table
+        schema:
+          type: string
+    post:
+      summary: Find generated artifacts that consumed a source document
+      description: |
+        Reverse lineage for one source document key: retained dependent artifact
+        versions confirmed against their lineage manifests, from every table
+        whose enrichments read this table, and optionally their same-document
+        downstream consumers. Rows from tables the caller may not read are
+        omitted and make the response incomplete.
+      tags:
+        - data_operations
+      operationId: analyzeDependencyImpact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DependencyImpactRequest"
+      responses:
+        "200":
+          description: Impact rows
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DependencyImpactResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
         "500":
@@ -17567,9 +19461,12 @@ paths:
         reader, transcriber, extractor, and document-extraction producers are
         all supported, as are dense and sparse embedding producers. Embedding
         reprocessing regenerates vectors even when the source chunks are unchanged.
-        Embedding requests are committed durably and queued for supervised
-        inference. Acceptance does not wait for inference; inspect index coverage
-        and repair issues for the eventual outcome.
+        Embedding requests and document-extraction requests on servers with an
+        enrichment runtime are committed durably and queued for supervised
+        inference. Acceptance does not wait for inference. For native extraction,
+        inspect the artifact's reprocess intent and its published generation, merge
+        status and per-page failures. For embeddings, inspect index coverage and repair issues. Embedded databases without an
+        enrichment runtime execute document extraction inline.
       tags:
         - data_operations
       operationId: reprocessDocumentArtifact
@@ -17588,6 +19485,186 @@ paths:
           $ref: "#/components/responses/ServiceUnavailable"
         "500":
           $ref: "#/components/responses/InternalServerError"
+  /tables/{tableName}/index-aliases/{aliasName}:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        schema: {type: string}
+      - name: aliasName
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [index_management]
+      operationId: getTableIndexAlias
+      summary: Inspect an index alias
+      responses:
+        "200":
+          description: Current alias and committed readiness proof
+          headers:
+            ETag:
+              description: Strong validator required by conditional alias deletion
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: "indexes.yaml#/components/schemas/IndexAlias"}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "409":
+          description: Stale expected target, incompatible kind, unready target, or catalog conflict
+    put:
+      tags: [index_management]
+      operationId: putTableIndexAlias
+      summary: Atomically create or swap an index alias
+      description: Requires table administration. The target must satisfy the reported readiness proof. Creation requires expected_index to be absent; replacement requires the exact current target. Retry the identical request with the same idempotency key to reconcile an ambiguous response, including after later swaps. Receipts are retained for at least 24 hours, with at most 128 retained receipts per alias, 64 aliases per table, and 512 KiB of retained alias control state per table. Every mutation reclaims expired receipts across the table; capacity exhaustion rejects new mutations with HTTP 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "indexes.yaml#/components/schemas/IndexAliasRequest"}
+      responses:
+        "200":
+          description: Current alias and committed readiness proof
+          content:
+            application/json:
+              schema: {$ref: "indexes.yaml#/components/schemas/IndexAlias"}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "409":
+          description: Stale expected target, incompatible kind, unready target, or catalog conflict
+        "501":
+          description: This index kind or runtime does not support alias mutations
+    delete:
+      tags: [index_management]
+      operationId: deleteTableIndexAlias
+      summary: Conditionally delete an index alias
+      description: Requires table administration and the exact ETag returned by GET. The whole table-definition CAS prevents concurrent swaps or recreations from being deleted. Physical indexes and retained PUT idempotency receipts remain unchanged. A retry after successful deletion returns 404; a stale validator against a recreated alias returns 412.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Alias deleted; physical indexes remain available by name
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Concurrent catalog change or a dependent catalog binding
+        "412":
+          description: Alias changed since the supplied ETag was read
+        "428":
+          description: If-Match is required
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: The metadata runtime does not support alias mutations
+
+  /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}:
+    parameters:
+      - name: databaseName
+        in: path
+        required: true
+        schema: {type: string}
+      - name: namespaceName
+        in: path
+        required: true
+        schema: {type: string}
+      - name: tableName
+        in: path
+        required: true
+        schema: {type: string}
+      - name: aliasName
+        in: path
+        required: true
+        schema: {type: string}
+    get:
+      tags: [index_management]
+      operationId: getNamespaceTableIndexAlias
+      summary: Inspect an index alias
+      responses:
+        "200":
+          description: Current alias and committed readiness proof
+          headers:
+            ETag:
+              description: Strong validator required by conditional alias deletion
+              schema: {type: string}
+          content:
+            application/json:
+              schema: {$ref: "indexes.yaml#/components/schemas/IndexAlias"}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "409":
+          description: Stale expected target, incompatible kind, unready target, or catalog conflict
+    put:
+      tags: [index_management]
+      operationId: putNamespaceTableIndexAlias
+      summary: Atomically create or swap an index alias
+      description: Requires table administration. The target must satisfy the reported readiness proof. Creation requires expected_index to be absent; replacement requires the exact current target. Retry the identical request with the same idempotency key to reconcile an ambiguous response, including after later swaps. Receipts are retained for at least 24 hours, with at most 128 retained receipts per alias, 64 aliases per table, and 512 KiB of retained alias control state per table. Every mutation reclaims expired receipts across the table; capacity exhaustion rejects new mutations with HTTP 409.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "indexes.yaml#/components/schemas/IndexAliasRequest"}
+      responses:
+        "200":
+          description: Current alias and committed readiness proof
+          content:
+            application/json:
+              schema: {$ref: "indexes.yaml#/components/schemas/IndexAlias"}
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "409":
+          description: Stale expected target, incompatible kind, unready target, or catalog conflict
+        "501":
+          description: This index kind or runtime does not support alias mutations
+    delete:
+      tags: [index_management]
+      operationId: deleteNamespaceTableIndexAlias
+      summary: Conditionally delete an index alias
+      description: Requires table administration and the exact ETag returned by GET. The whole table-definition CAS prevents concurrent swaps or recreations from being deleted. Physical indexes and retained PUT idempotency receipts remain unchanged. A retry after successful deletion returns 404; a stale validator against a recreated alias returns 412.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: {type: string}
+      responses:
+        "200":
+          description: Alias deleted; physical indexes remain available by name
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Concurrent catalog change or a dependent catalog binding
+        "412":
+          description: Alias changed since the supplied ETag was read
+        "428":
+          description: If-Match is required
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+        "501":
+          description: The metadata runtime does not support alias mutations
+
   /tables/{tableName}/indexes:
     parameters:
       - name: tableName
@@ -17796,6 +19873,83 @@ paths:
         "500":
           $ref: "#/components/responses/InternalServerError"
 
+  /tables/{tableName}/schema/publication:
+    parameters:
+      - { name: tableName, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Observe an exact validation-only schema publication
+      description: Requires administration of the current logical table. This read never replays DDL; absent or unavailable observations cannot prove non-admission.
+      tags: [table_management]
+      operationId: getSchemaValidationPublication
+      parameters:
+        - name: X-Antfly-Schema-Validation-Token
+          in: header
+          required: true
+          schema:
+            $ref: "#/components/schemas/SchemaValidationToken"
+      responses:
+        "200":
+          description: Exact historical job and current table observation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SchemaValidationStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Current logical table administration is required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Table ownership or metadata incarnation changed
+        "503":
+          description: Metadata observation unavailable; retain the token and retry this read
+
+  /tables/{tableName}/indexes/{indexName}/publication:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        schema: { type: string }
+      - name: indexName
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Observe an exact index publication
+      description: >-
+        Requires administration of the current logical table and the retained
+        recovery token. This read never replays DDL. Unknown admission remains
+        unknown, including after an absent or unmirrored observation. Published
+        is historical job completion, not current index query readiness.
+      tags: [index_management]
+      operationId: getIndexPublication
+      parameters:
+        - name: X-Antfly-Index-Publication-Token
+          in: header
+          required: true
+          schema:
+            $ref: "indexes.yaml#/components/schemas/IndexPublicationToken"
+      responses:
+        "200":
+          description: Exact read-only publication observation
+          content:
+            application/json:
+              schema:
+                $ref: "indexes.yaml#/components/schemas/IndexPublicationStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Current logical table administration is required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Table identity, publication identity or metadata incarnation changed
+        "426":
+          description: Authoritative relation ownership is not supported by the metadata owner
+        "503":
+          description: Metadata observation is unavailable; retain the token and retry this read
+
   /sources:
     get:
       summary: List saved query sources
@@ -17998,6 +20152,7 @@ paths:
         "403": {description: Graph or underlying table access denied}
         "404": {$ref: '#/components/responses/NotFound'}
         "409": {description: "Catalog or policy generation changed, or a write conflicted"}
+        "413": {description: Graph write exceeds transaction capacity}
         "429": {description: Query capacity or resource budget exhausted}
         "503": {description: Required owner unavailable}
 
@@ -18623,7 +20778,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/StatefulQueryRequest"
+              $ref: "#/components/schemas/QueryRequest"
           application/x-ndjson:
             schema:
               type: string
@@ -18636,11 +20791,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/QueryResponses"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          $ref: "#/components/responses/QueryBadRequest"
         "409":
           $ref: "#/components/responses/QueryConflict"
         "404":
-          $ref: "#/components/responses/NotFound"
+          $ref: "#/components/responses/QueryNotFound"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "501":
@@ -18682,6 +20837,12 @@ paths:
             schema:
               $ref: "#/components/schemas/BatchRequest"
       responses:
+        "200":
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SeedPlanResponse"
         "201":
           description: Batch operation successful
           content:
@@ -18690,10 +20851,16 @@ paths:
                 $ref: "#/components/schemas/BatchResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/WriteForbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/BatchWriteConflict"
+        "503":
+          $ref: "#/components/responses/WriteTemporarilyUnavailable"
         "500":
-          $ref: "#/components/responses/InternalServerError"
+          $ref: "#/components/responses/StatelessTransactionFailure"
         "501":
           description: Catalog target cannot be delegated to legacy table storage unambiguously.
 
@@ -18966,6 +21133,18 @@ paths:
           description: Comma-separated list of fields to include in the response.
           schema:
             type: string
+        - name: artifact_view
+          in: query
+          required: false
+          description: |
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+            default) returns artifact metadata. `seed` returns exactly the
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+            included, so the response can be written into another table to
+            publish the same outputs without invoking producers. Example:
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: "#/components/schemas/ArtifactView"
         - name: consistency
           in: query
           required: false
@@ -19125,6 +21304,92 @@ paths:
           $ref: "#/components/responses/InternalServerError"
         "501":
           description: Catalog target cannot be delegated to legacy table storage unambiguously.
+
+  /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication:
+    parameters:
+      - { name: databaseName, in: path, required: true, schema: { type: string } }
+      - { name: namespaceName, in: path, required: true, schema: { type: string } }
+      - { name: tableName, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Observe an exact namespaced validation-only schema publication
+      description: Requires administration of the current logical table. This read never replays DDL; absent or unavailable observations cannot prove non-admission.
+      tags: [table_management]
+      operationId: getNamespaceSchemaValidationPublication
+      parameters:
+        - name: X-Antfly-Schema-Validation-Token
+          in: header
+          required: true
+          schema:
+            $ref: "#/components/schemas/SchemaValidationToken"
+      responses:
+        "200":
+          description: Exact historical job and current table observation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SchemaValidationStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Current logical table administration is required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Table ownership or metadata incarnation changed
+        "503":
+          description: Metadata observation unavailable; retain the token and retry this read
+
+  /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication:
+    parameters:
+      - name: databaseName
+        in: path
+        required: true
+        schema: { type: string }
+      - name: namespaceName
+        in: path
+        required: true
+        schema: { type: string }
+      - name: tableName
+        in: path
+        required: true
+        schema: { type: string }
+      - name: indexName
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Observe an exact index publication in an explicit namespace
+      description: >-
+        Requires administration of the current logical table and its retained
+        recovery token. Unknown admission is not permission to replay DDL;
+        published is historical job completion, not current index query readiness.
+      tags: [index_management]
+      operationId: getNamespaceTableIndexPublication
+      parameters:
+        - name: X-Antfly-Index-Publication-Token
+          in: header
+          required: true
+          schema:
+            $ref: "indexes.yaml#/components/schemas/IndexPublicationToken"
+      responses:
+        "200":
+          description: Exact read-only publication observation
+          content:
+            application/json:
+              schema:
+                $ref: "indexes.yaml#/components/schemas/IndexPublicationStatus"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Current logical table administration is required
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: Table identity, publication identity or metadata incarnation changed
+        "426":
+          description: Authoritative relation ownership is not supported by the metadata owner
+        "503":
+          description: Metadata observation is unavailable; retain the token and retry this read
 
   /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/status:
     parameters:

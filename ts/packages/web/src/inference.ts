@@ -6,6 +6,10 @@ import type {
   ExtractionResponseV2,
   DecisionRequest,
   DecisionResponse,
+  EmbeddingRequest,
+  EmbeddingResponse,
+  TranscribeRequest,
+  TranscribeResponse,
   ModelCapabilities,
   ModelInspection,
   ModelFamily,
@@ -33,6 +37,8 @@ export * from "./contracts.js";
 export * from "./lifecycle.js";
 export { RUNTIME_COMPATIBILITY } from "./runtime-compatibility.js";
 
+const WEBGPU_BUFFER_BUDGET = 1024 ** 3;
+
 type BundleInfo = {
   architecture: string;
   family: ModelFamily;
@@ -45,6 +51,11 @@ type BundleInfo = {
   cpuReason?: string;
   config?: { laya?: { format?: string } };
 };
+type TextRequest =
+  | InferenceRequest
+  | ExtensionInferenceRequest
+  | DecisionRequest
+  | EmbeddingRequest;
 type Runtime = {
   init: (url: string, options: object) => Promise<void>;
   loadExtractionBundle: (
@@ -52,15 +63,28 @@ type Runtime = {
     precision?: WeightPrecision,
     progress?: (p: InferenceProgress) => void
   ) => Promise<BundleInfo>;
+  loadWhisperBundle: (
+    files: BundleFiles,
+    precision?: WeightPrecision,
+    progress?: (p: InferenceProgress) => void
+  ) => Promise<BundleInfo>;
+  loadParakeetBundle: (
+    files: BundleFiles,
+    progress?: (p: InferenceProgress) => void,
+    precision?: WeightPrecision
+  ) => Promise<BundleInfo>;
+  transcribe: (
+    request: TranscribeRequest
+  ) => Promise<Omit<RunResult<TranscribeResponse>, "backend">>;
   runExtraction: (
-    request: InferenceRequest | ExtensionInferenceRequest | DecisionRequest,
+    request: TextRequest,
     validate: boolean,
-    operation?: InferenceTask
+    operation?: Exclude<InferenceTask, "transcribe">
   ) => Promise<Omit<RunResult<unknown>, "backend">>;
   destroy: (reason?: Error) => void;
 };
 type Gpu = {
-  init: () => Promise<boolean>;
+  init: (options?: { parakeet: boolean }) => Promise<boolean>;
   destroy: () => void;
   device?: {
     lost: Promise<{ message: string }>;
@@ -249,7 +273,11 @@ export class Inference {
       precision: result.precision,
       bytes: result.bytes,
       qualified: false as const,
-      cpuReason: result.cpuReason,
+      cpuReason:
+        result.cpuReason ??
+        (result.architecture === "parakeet" && result.bytes >= WEBGPU_BUFFER_BUDGET
+          ? "This Parakeet checkpoint exceeds the browser WebGPU weight budget. Use WASM CPU or quantized weights."
+          : undefined),
       tasks: result.tasks ?? [],
       capabilities: result.capabilities ?? [],
       execution: result.execution,
@@ -345,7 +373,7 @@ export class Inference {
         const { WebGPUOps } = await moduleAt(this.assets, "webgpu-ops.js");
         check();
         pendingGpu = new WebGPUOps();
-        pendingGpu.maxBufferBytes = 1024 ** 3;
+        pendingGpu.maxBufferBytes = WEBGPU_BUFFER_BUDGET;
         progress({ stage: "gpu-init", loaded: 0, total: 1 });
         const initialized = await pendingGpu.init();
         check();
@@ -401,7 +429,11 @@ export class Inference {
         }
       );
       check();
-      const loaded = await runtime.loadExtractionBundle(files, options.precision, progress);
+      const loaded = await (inspected.architecture === "whisper"
+        ? runtime.loadWhisperBundle(files, options.precision, progress)
+        : inspected.architecture === "parakeet"
+          ? runtime.loadParakeetBundle(files, progress, options.precision)
+          : runtime.loadExtractionBundle(files, options.precision, progress));
       check();
       this.files = files;
       this.precision = options.precision;
@@ -449,6 +481,26 @@ export class Inference {
   decide(request: DecisionRequest, options: RunOptions = {}): Promise<RunResult<DecisionResponse>> {
     return this.execute(request, options, false, "decide");
   }
+  /** Retrieval embeddings from a loaded EmbeddingGemma2 bundle (WASM CPU). */
+  embed(
+    request: EmbeddingRequest,
+    options: RunOptions = {}
+  ): Promise<RunResult<EmbeddingResponse>> {
+    return this.execute(request, options, false, "embed");
+  }
+  /** Text-only transcription of one audio clip, at most 30 seconds. */
+  transcribe(
+    request: TranscribeRequest,
+    options: RunOptions = {}
+  ): Promise<RunResult<TranscribeResponse>> {
+    return this.execute(request, options, false, "transcribe");
+  }
+  validateEmbedding(
+    request: EmbeddingRequest,
+    options: RunOptions = {}
+  ): Promise<ValidationResult> {
+    return this.execute(request, options, true, "embed");
+  }
   validateExtraction(
     request: ExtractionRequest,
     options: RunOptions = {}
@@ -481,7 +533,7 @@ export class Inference {
     return this.execute(request, options, true);
   }
   private async execute<T>(
-    request: InferenceRequest | ExtensionInferenceRequest | DecisionRequest,
+    request: TextRequest | TranscribeRequest,
     options: RunOptions,
     validateOnly: boolean,
     task?: InferenceTask
@@ -520,7 +572,9 @@ export class Inference {
         ? validateOnly
           ? task === "extract"
             ? "validate-extraction"
-            : "validate-decision"
+            : task === "embed"
+              ? "validate-embedding"
+              : "validate-decision"
           : task
         : validateOnly
           ? "validate"
@@ -536,7 +590,9 @@ export class Inference {
         total: 1,
       });
       check();
-      const result = await this.runtime.runExtraction(request, validateOnly, task);
+      const result = await (task === "transcribe"
+        ? this.runtime.transcribe(request as TranscribeRequest)
+        : this.runtime.runExtraction(request as TextRequest, validateOnly, task));
       check();
       options.onProgress?.({ stage: "complete", loaded: 1, total: 1 });
       check();
@@ -595,6 +651,3 @@ export class Inference {
   }
 }
 export { clearModelCache, downloadCatalogModel } from "./model-cache.js";
-
-/** @deprecated Use Inference from @antfly/web/inference. */
-export { Inference as InferenceClient };

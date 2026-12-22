@@ -33,6 +33,14 @@ func main() {
 		panic(err)
 	}
 	for _, change := range []struct{ function, from, to string }{
+		{`func \(c \*Client\) PollSQLNotificationsWithBody\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
+		{`func \(c \*Client\) PollSQLNotifications\(`, "return c.Client.Do(req)", "return executeSQLNotificationRequest(c.Client, req)"},
+		{`func NewPollSQLNotificationsRequest\(`, "json.Marshal(body)", "marshalSQLRequest(body)"},
+		{`func ParsePollSQLNotificationsResponse\(`, "io.ReadAll(rsp.Body)", "readSQLNotificationResponseBody(rsp.Body)"},
+		{`func \(c \*Client\) GetSQLCatalogOperationWithBody\(`, "return c.Client.Do(req)", "return executeSQLRequest(c.Client, req)"},
+		{`func \(c \*Client\) GetSQLCatalogOperation\(`, "return c.Client.Do(req)", "return executeSQLRequest(c.Client, req)"},
+		{`func NewGetSQLCatalogOperationRequest\(`, "json.Marshal(body)", "marshalSQLRequest(body)"},
+		{`func ParseGetSQLCatalogOperationResponse\(`, "io.ReadAll(rsp.Body)", "readSQLResponseBody(rsp.Body)"},
 		{`func \(c \*Client\) ExecuteGraphQueryWithBody\(`, "return c.Client.Do(req)", "return executeGraphRequest(c.Client, req)"},
 		{`func \(c \*Client\) ExecuteGraphQuery\(`, "return c.Client.Do(req)", "return executeGraphRequest(c.Client, req)"},
 		{`func NewExecuteGraphQueryRequest\(`, "json.Marshal(body)", "marshalGraphRequest(body)"},
@@ -77,6 +85,12 @@ func main() {
 		updated = append(updated, replacement...)
 		source = append(updated, source[end:]...)
 	}
+	// Each generated transport method constructs the URL/body before Do.
+	method := regexp.MustCompile(`(?m)^(func \(c \*Client\) \w+\(ctx context\.Context[^\n]+\(\*http\.Response, error\) \{\n)`)
+	if len(method.FindAllIndex(source, -1)) == 0 {
+		panic("no SDK request methods found")
+	}
+	source = method.ReplaceAll(source, []byte("${1}\tctx, abandon, err := PrepareRequest(ctx, c.Client)\n\tif err != nil { return nil, err }; defer abandon()\n"))
 	source, err = format.Source(source)
 	if err != nil {
 		panic(err)

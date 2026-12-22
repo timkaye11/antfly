@@ -82,16 +82,93 @@ pub const PageRenderDiagnostics = struct {
 pub const CancellationProbe = struct {
     context: ?*const anyopaque = null,
     is_cancelled_fn: ?*const fn (?*const anyopaque) bool = null,
+    cancellation_error_fn: ?*const fn (?*const anyopaque, anyerror) anyerror = null,
+
+    /// At the operation boundary, recover the cause from the probe that
+    /// the lower-level decoder or renderer observed as a boolean.
+    pub fn classifyError(self: CancellationProbe, err: anyerror) anyerror {
+        if (err != error.Canceled and err != error.Cancelled) return err;
+        const classify = self.cancellation_error_fn orelse return err;
+        return classify(self.context, err);
+    }
 
     pub fn check(self: CancellationProbe) !void {
         if (self.is_cancelled_fn) |is_cancelled| if (is_cancelled(self.context)) return error.Canceled;
     }
 };
 
+/// One-based page provenance. Offsets are UTF-8 byte offsets into the report's text.
+pub const PlainTextPage = struct {
+    number: usize,
+    start: usize,
+    end: usize,
+    failure: ?anyerror,
+};
+
+pub const PlainTextReport = struct {
+    text: []u8,
+    pages: []PlainTextPage,
+
+    pub fn deinit(self: *PlainTextReport, alloc: std.mem.Allocator) void {
+        alloc.free(self.text);
+        alloc.free(self.pages);
+        self.* = undefined;
+    }
+};
+
+pub const PlainTextPolicy = enum { strict, best_effort, report };
+
+/// These errors apply to the extraction operation, even in best-effort mode.
+pub fn isFatalTextExtractionError(err: anyerror) bool {
+    return switch (err) {
+        error.Canceled,
+        error.Cancelled,
+        error.OutOfMemory,
+        error.DecodedStreamTooLarge,
+        error.ToUnicodeMapTooLarge,
+        error.PdfMetadataWorkLimit,
+        error.PdfDecodeWorkingSetTooLarge,
+        => true,
+        else => false,
+    };
+}
+
+/// A string-only strict consumer must never accept an incomplete document.
+/// Best effort and reporting preserve successful pages without hiding resource
+/// exhaustion or loss of authority. Only reporting allocates the page directory.
+pub fn collectPlainText(doc: anytype, comptime policy: PlainTextPolicy) !if (policy == .report) PlainTextReport else []u8 {
+    const alloc = doc.alloc;
+    const cancellation = doc.cancellationProbe();
+    try cancellation.check();
+    const count = try doc.pageCount();
+    var out = std.ArrayList(u8).empty;
+    defer out.deinit(alloc);
+    const pages = if (policy == .report) try alloc.alloc(PlainTextPage, count) else {};
+    errdefer if (policy == .report) alloc.free(pages);
+    for (0..count) |i| {
+        try cancellation.check();
+        const start = out.items.len;
+        const text = doc.extractPageTextAlloc(i + 1) catch |err| {
+            if (policy == .strict or isFatalTextExtractionError(err)) return err;
+            if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = start, .failure = err };
+            continue;
+        };
+        defer alloc.free(text);
+        try out.appendSlice(alloc, text);
+        if (policy == .report) pages[i] = .{ .number = i + 1, .start = start, .end = out.items.len, .failure = null };
+    }
+    try cancellation.check();
+    const text = try out.toOwnedSlice(alloc);
+    if (policy == .report) return .{ .text = text, .pages = pages };
+    return text;
+}
+
 pub const TextRun = struct {
     text: []const u8,
     raw_text: ?[]const u8 = null,
     font_index: ?u16 = null,
+    /// Page-local extraction font identity. Zero means overpaint is ambiguous.
+    overpaint_font: usize = 0,
     /// Render-time font resource for text nested inside a Form XObject. Form
     /// font indices are local to their resource dictionary and cannot be
     /// interpreted against the page font slice. This borrow is consumed and
@@ -367,6 +444,21 @@ pub const PatternRun = struct {
     }
 };
 
+pub const RuledGridShape = struct {
+    rows: usize,
+    columns: usize,
+    // Bounds of the rule pixels, normalized to PDF's bottom-left coordinate system.
+    bounds: PageBox,
+
+    pub fn placedBounds(self: RuledGridShape, image: PageBox) PageBox {
+        const w = image.max_x - image.min_x;
+        const h = image.max_y - image.min_y;
+        return .{ .min_x = image.min_x + self.bounds.min_x * w, .max_x = image.min_x + self.bounds.max_x * w, .min_y = image.min_y + self.bounds.min_y * h, .max_y = image.min_y + self.bounds.max_y * h };
+    }
+};
+
+pub const EmptyRuledGrid = struct { shape: RuledGridShape, image_box: PageBox, text_chars: usize };
+
 pub const PageBox = struct {
     min_x: f64,
     min_y: f64,
@@ -542,8 +634,39 @@ pub const RenderedPagePng = struct {
     quality: RenderQuality = .native,
     diagnostics: ?PageRenderDiagnostics = null,
 
+    pub fn intoEncoded(self: @This()) RenderedPageImage {
+        return .{ .encoded = self.png, .width = self.width, .height = self.height, .requested_dpi = self.requested_dpi, .effective_dpi = self.effective_dpi, .quality = self.quality, .diagnostics = self.diagnostics };
+    }
+
     pub fn deinit(self: *RenderedPagePng, alloc: Allocator) void {
         alloc.free(self.png);
+        self.* = undefined;
+    }
+};
+
+pub const RenderedPageImage = struct {
+    pub const MimeType = enum { png, webp };
+
+    encoded: []u8,
+    mime_type: MimeType = .png,
+    resized_for_output: bool = false,
+
+    requested_dpi: u16,
+    effective_dpi: u16,
+    width: u32,
+    height: u32,
+    quality: RenderQuality = .native,
+    diagnostics: ?PageRenderDiagnostics = null,
+
+    pub fn mime(self: @This()) []const u8 {
+        return switch (self.mime_type) {
+            .png => "image/png",
+            .webp => "image/webp",
+        };
+    }
+
+    pub fn deinit(self: *RenderedPageImage, alloc: Allocator) void {
+        alloc.free(self.encoded);
         self.* = undefined;
     }
 };
@@ -558,7 +681,31 @@ pub const PixelFormat = enum {
     }
 };
 
+/// Axis-aligned page-to-device transform used for an unrotated compatibility raster.
+pub const PageRasterTransform = struct {
+    scale_x: f64,
+    scale_y: f64,
+    offset_x: f64,
+    offset_y: f64,
+
+    pub fn toPagePoints(self: @This(), page_box: PageBox, width: u32, height: u32, bbox: [4]f64) ?[4]f64 {
+        for ([_]f64{ self.scale_x, self.scale_y, self.offset_x, self.offset_y, page_box.min_x, page_box.min_y, page_box.max_x, page_box.max_y } ++ bbox) |v|
+            if (!std.math.isFinite(v)) return null;
+        if (self.scale_x <= 0 or self.scale_y <= 0 or page_box.min_x >= page_box.max_x or page_box.min_y >= page_box.max_y) return null;
+        const h: f64 = @floatFromInt(height);
+        if (bbox[0] < 0 or bbox[1] < 0 or bbox[0] >= bbox[2] or bbox[1] >= bbox[3] or bbox[2] > @as(f64, @floatFromInt(width)) or bbox[3] > h) return null;
+        return clipRasterBboxToPage(page_box, .{
+            (bbox[0] - self.offset_x) / self.scale_x,
+            (h - bbox[3] - self.offset_y) / self.scale_y,
+            (bbox[2] - self.offset_x) / self.scale_x,
+            (h - bbox[1] - self.offset_y) / self.scale_y,
+        });
+    }
+};
+
 pub const RenderedPageRaster = struct {
+    compatibility_transform: ?PageRasterTransform = null,
+
     bytes: []u8,
     pixel_format: PixelFormat,
     width: u32,
@@ -568,6 +715,15 @@ pub const RenderedPageRaster = struct {
     effective_dpi: u16,
     quality: RenderQuality = .native,
     diagnostics: ?PageRenderDiagnostics = null,
+
+    pub fn bboxToPagePoints(self: @This(), page_box: PageBox, rotation: ?i32, bbox: [4]f64) ?[4]f64 {
+        if (self.quality == .compatibility_backend) {
+            if ((rotation orelse 0) != 0) return null;
+            const transform = self.compatibility_transform orelse return null;
+            return transform.toPagePoints(page_box, self.width, self.height, bbox);
+        }
+        return nativeRasterBboxToPagePoints(page_box, self.effective_dpi, self.width, self.height, rotation, bbox);
+    }
 
     pub fn deinit(self: *RenderedPageRaster, alloc: Allocator) void {
         alloc.free(self.bytes);
@@ -627,6 +783,12 @@ pub const RenderProfile = enum {
 pub const RenderResolutionPolicy = enum { requested_dpi, model_input };
 
 pub const PageRenderRequest = struct {
+    pub const Codecs = enum { png, adaptive, webp };
+
+    /// Explicitly negotiated for encoded OCR. The default keeps PNG-only callers compatible.
+    codecs: Codecs = .png,
+    /// Borrowed for this synchronous batch. A collision only changes trial order.
+    codec_hint: ?*u32 = null,
     page_number: usize,
     sampling: ImageSamplingPolicy = .auto,
     requested_dpi: u16 = 150,
@@ -684,7 +846,9 @@ pub const RenderScratchGrowth = struct {
 
 pub const PageRenderResult = struct {
     page_number: usize,
-    rendered: ?RenderedPagePng = null,
+    /// Effective encoded ceiling for this page, including failed attempts.
+    max_output_bytes: ?usize = null,
+    rendered: ?RenderedPageImage = null,
     failure: ?anyerror = null,
     /// Wall-clock time spent inside the page worker's render operation. This
     /// excludes wave preparation, admission, and start-gate wait time.
@@ -864,6 +1028,7 @@ const Self = @This();
 pub const reader = struct {
     pub const TextExtractionPolicy = Self.TextExtractionPolicy;
     pub const NativeTextDiagnostics = Self.NativeTextDiagnostics;
+    pub const GlyphMappings = Self.GlyphMappings;
     pub const SemanticTextSpan = Self.SemanticTextSpan;
     pub const default_max_decoded_stream_bytes = Self.default_max_decoded_stream_bytes;
     pub const default_max_decode_working_set_bytes = Self.default_max_decode_working_set_bytes;
@@ -975,6 +1140,10 @@ pub fn nativeRasterBboxToPagePoints(
         page_box.min_x + unrotated[2] / scale,
         page_box.min_y + (unrotated_height - unrotated[1]) / scale,
     };
+    return clipRasterBboxToPage(page_box, mapped);
+}
+
+fn clipRasterBboxToPage(page_box: PageBox, mapped: [4]f64) ?[4]f64 {
     // The renderer rounds the trailing CropBox edges up to whole pixels. A
     // region touching those pixels may extend past the original page bounds.
     const clipped = [4]f64{
@@ -993,7 +1162,15 @@ pub const TextExtractionPolicy = enum {
     visible,
 };
 
+pub const GlyphMappings = struct {
+    direct: usize = 0,
+    fallback: usize = 0,
+    unresolved: usize = 0,
+};
+
 pub const NativeTextDiagnostics = struct {
+    startxref_corrected: bool = false,
+    glyph_mappings: ?GlyphMappings = null,
     actual_text_incomplete: bool = false,
     actual_text_replacements: usize = 0,
     outside_page_runs: usize = 0,

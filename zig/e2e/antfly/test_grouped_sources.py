@@ -27,7 +27,8 @@ from uuid import uuid4
 import pytest
 import requests
 
-from helpers import start_http_server, wait_until
+from conftest import ready_index_status
+from helpers import PhaseTimings, start_http_server, wait_until
 
 
 # Server ownership is dynamic/direct, outside static fixture inference.
@@ -35,17 +36,27 @@ pytestmark = pytest.mark.e2e_resource("antfly_process")
 
 
 def _write_grouped_fixture(
-    api, table_name, *, inserts=None, deletes=None, sync_level=None, timeout_s=120.0
+    api,
+    table_name,
+    *,
+    inserts=None,
+    deletes=None,
+    sync_level=None,
+    timeout_s=120.0,
+    timings=None,
 ):
     """Retry only idempotent fixture rows until their visibility fence succeeds."""
-    deadline = time.monotonic() + timeout_s
+    started = time.monotonic()
+    deadline = started + timeout_s
     observed = {}
+    attempts = admission_retries = pending_responses = 0
 
     def attempt():
-        nonlocal observed
+        nonlocal observed, attempts, admission_retries, pending_responses
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
+        attempts += 1
         try:
             observed = api.batch_write_with_timeout(
                 table_name,
@@ -65,12 +76,15 @@ def _write_grouped_fixture(
                 and response.text.strip() == "write unavailable"
             ):
                 observed = {"status": "write unavailable"}
+                admission_retries += 1
                 return False
             raise
         assert observed.get("status") != "committed_repair_required", (
             observed,
             api.debug_logs()[-16000:],
         )
+        if observed.get("status") == "committed_pending":
+            pending_responses += 1
         return (
             observed.get("status") != "committed_pending"
             and time.monotonic() <= deadline
@@ -80,6 +94,18 @@ def _write_grouped_fixture(
         observed,
         api.debug_logs()[-16000:],
     )
+    if timings is not None:
+        timings.observe(
+            "batch-visibility",
+            sync_level=sync_level,
+            result_status=observed.get("status"),
+            attempts=attempts,
+            admission_retries=admission_retries,
+            pending_responses=pending_responses,
+            insert_count=len(inserts or {}),
+            delete_count=len(deletes or []),
+            visibility_wait_seconds=round(time.monotonic() - started, 6),
+        )
     return observed
 
 
@@ -114,6 +140,7 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
     siblings,
     cells,
 ):
+    timings = PhaseTimings(request.node.name)
     if raft:
         monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
     if max_members == 1:
@@ -372,7 +399,7 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
             }
 
         def write(table_name, **kwargs):
-            return _write_grouped_fixture(api, table_name, **kwargs)
+            return _write_grouped_fixture(api, table_name, timings=timings, **kwargs)
 
         def matching(prefix):
             with lock:
@@ -508,6 +535,20 @@ def test_grouped_generation_orders_prior_context_and_bounds_replay(
             interval_s=0.1,
         ), api.debug_logs()[-16000:]
         assert "claim-a-beta" not in graph_nodes()
+        if not raft:
+            with lock:
+                before_retirement_restart = list(calls)
+            api.restart_server()
+            assert wait_until(
+                lambda: "claim-c" in graph_nodes("other"),
+                timeout_s=60,
+                interval_s=0.1,
+            ), api.debug_logs()[-16000:]
+            assert not (
+                graph_nodes() & {"claim-a-v2", "claim-a-beta", "claim-b", "claim-c"}
+            )
+            with lock:
+                assert calls == before_retirement_restart, calls
         assert not errors, errors
     finally:
         server.shutdown()
@@ -528,6 +569,8 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
     later_started = threading.Event()
     release_later = threading.Event()
     errors: list[Exception] = []
+    # Item inputs of every provider request, in arrival order.
+    provider_requests: list[list[str]] = []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -538,6 +581,7 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 prompt = json.loads(body["messages"][1]["content"])
                 items = []
+                provider_requests.append([item["input"] for item in prompt["items"]])
                 for item in prompt["items"]:
                     if item["input"].startswith("earlier"):
                         earlier_started.set()
@@ -641,6 +685,17 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
             },
         )
 
+        # Creation returns before the new owner has installed the graph index.
+        # Start the barrier experiment after that initial reconciliation.
+        assert wait_until(
+            lambda: ready_index_status(
+                api.get_index(table, "claims_graph"), until="queryable"
+            ),
+            timeout_s=120,
+            interval_s=0.5,
+            retry_not_found=True,
+        ), api.debug_logs()[-16000:]
+
         def write_earlier():
             # The fixture serializes its shared requests.Session. Use an
             # independent connection so the later write can enter while the
@@ -663,7 +718,16 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
             return api._check(response)
 
         earlier = pool.submit(write_earlier)
-        assert earlier_started.wait(20), api.debug_logs()[-16000:]
+        if not earlier_started.wait(20):
+            raise AssertionError(
+                (
+                    "earlier provider never received its input",
+                    earlier.result() if earlier.done() else "write still pending",
+                    errors,
+                    provider_requests,
+                    api.debug_logs()[-16000:],
+                )
+            )
         api.batch_write_with_timeout(
             table,
             timeout_s=20,
@@ -675,7 +739,16 @@ def test_grouped_visibility_excludes_a_later_blocked_provider(
         release_earlier.set()
         assert later_started.wait(20), api.debug_logs()[-16000:]
         # The later provider remains blocked throughout the earlier barrier.
-        result = earlier.result(timeout=15)
+        try:
+            result = earlier.result(timeout=15)
+        except TimeoutError:
+            raise AssertionError(
+                (
+                    "earlier barrier waited on the later provider",
+                    provider_requests,
+                    api.debug_logs()[-16000:],
+                )
+            ) from None
         assert result.get("status") not in {
             "committed_pending",
             "committed_repair_required",

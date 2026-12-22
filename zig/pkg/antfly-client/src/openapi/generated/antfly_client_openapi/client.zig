@@ -151,6 +151,12 @@ pub const ListBackupsParams = struct {
     cursor: ?[]const u8 = null,
 };
 
+pub const PullChangefeedParams = struct {
+    after: []const u8,
+    limit: ?[]const u8 = null,
+    max_bytes: ?[]const u8 = null,
+};
+
 pub const ListConnectionsParams = struct {
     /// Comma-separated list of connection kinds to include (e.g. "inference,external_io,cdc"). Defaults to all kinds. This filters by the response "kind" field.
     types: ?[]const u8 = null,
@@ -223,6 +229,24 @@ pub const CreateNamespaceTableResponse = union(enum) {
     }
 };
 
+/// Success payload selected by HTTP status, never by trial-decoding another status's schema.
+pub const BatchNamespaceTableResponse = union(enum) {
+    status_200: types.SeedPlanResponse,
+    status_201: types.BatchResponse,
+    pub fn parseResponse(allocator: std.mem.Allocator, status: u16, body: []const u8) !std.json.Parsed(@This()) {
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        errdefer allocator.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const value: @This() = switch (status) {
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            else => return error.InvalidApiResponse,
+        };
+        return .{ .arena = arena, .value = value };
+    }
+};
+
 pub const NamespaceListCurationProposalsParams = struct {
     state: ?[]const u8 = null,
     action: ?[]const u8 = null,
@@ -233,6 +257,8 @@ pub const NamespaceListCurationProposalsParams = struct {
 pub const LookupNamespaceTableDocumentParams = struct {
     /// Comma-separated list of fields to include in the response.
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
 };
@@ -459,6 +485,26 @@ pub const CreateTableResponse = union(enum) {
     }
 };
 
+/// Success payload selected by HTTP status, never by trial-decoding another status's schema.
+pub const BatchWriteResponse = union(enum) {
+    status_200: types.SeedPlanResponse,
+    status_201: types.BatchResponse,
+    status_202: types.BatchResponse,
+    pub fn parseResponse(allocator: std.mem.Allocator, status: u16, body: []const u8) !std.json.Parsed(@This()) {
+        const arena = try allocator.create(std.heap.ArenaAllocator);
+        errdefer allocator.destroy(arena);
+        arena.* = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const value: @This() = switch (status) {
+            200 => .{ .status_200 = try std.json.parseFromSliceLeaky(types.SeedPlanResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            201 => .{ .status_201 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            202 => .{ .status_202 = try std.json.parseFromSliceLeaky(types.BatchResponse, arena.allocator(), body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true }) },
+            else => return error.InvalidApiResponse,
+        };
+        return .{ .arena = arena, .value = value };
+    }
+};
+
 pub const ListCurationProposalsParams = struct {
     state: ?[]const u8 = null,
     action: ?[]const u8 = null,
@@ -469,6 +515,8 @@ pub const ListCurationProposalsParams = struct {
 pub const LookupKeyParams = struct {
     /// Comma-separated list of fields to include in the response. If not specified, returns the full document. Supports: - Simple fields: "title,author" - Nested paths: "user.address.city" - Wildcards: "_chunks.*" - Exclusions: "-_chunks.*._embedding" - Special fields: "_embeddings,_summaries,_chunks"
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency for the lookup. The default `read_index` routes to the primary for linearizable reads. `stale` allows a hot standby to serve the lookup at its safe-read LSN. Owned object document tables support only explicit `stale` reads of published generations. The default `read_index` and `leader_lease` are rejected with HTTP 400. Use `sync_level=full_index` on writes to wait for publication before a stale lookup.
     consistency: ?[]const u8 = null,
 };
@@ -481,6 +529,11 @@ pub const ListDocumentArtifactManifestsParams = struct {
 pub const GetDocumentArtifactManifestParams = struct {
     /// Response detail level. `summary` returns typed manifest fields only. `raw` also includes opaque manifest/state JSON and requires table admin permission when authentication is enabled.
     detail: ?[]const u8 = null,
+};
+
+pub const GetArtifactDependenciesParams = struct {
+    freshness: ?[]const u8 = null,
+    wait_timeout_ms: ?[]const u8 = null,
 };
 
 pub const ListEntityResolverProgressParams = struct {
@@ -638,6 +691,7 @@ pub const GetMemoryEvaluationTasksParams = struct {
 pub const ListMemoriesParams = struct {
     cursor: ?[]const u8 = null,
     limit: ?[]const u8 = null,
+    lifecycle: ?[]const u8 = null,
     subject: ?[]const u8 = null,
     predicate: ?[]const u8 = null,
     scope: ?[]const u8 = null,
@@ -717,6 +771,17 @@ pub const Client = struct {
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
         defer resp.deinit();
         return .{ .status_code = resp.status.code, .body = if (resp.body) |b| (self.allocator.dupe(u8, b) catch null) else null, .content_type = if (resp.contentType()) |ct| (self.allocator.dupe(u8, ct) catch null) else null, .allocator = self.allocator };
+    }
+
+    /// Answer named decision questions (imperative alias)
+    /// POST /ai/v1/decide
+    pub fn decideAlias(self: *@This(), body: types.DecisionRequest) !ApiResponse(types.InferenceDecideResponse) {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/ai/v1/decide", .{self.base_url});
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.InferenceDecideResponse).fromResponse(self.allocator, &resp);
     }
 
     /// Answer named decision questions
@@ -1906,6 +1971,110 @@ pub const Client = struct {
         return ApiResponse(types.MultiBatchResponse).fromResponse(self.allocator, &resp);
     }
 
+    /// Create or resume enrollment for a durable changefeed
+    /// POST /db/v1/changefeeds
+    pub fn createChangefeed(self: *@This(), body: types.ChangefeedCreate, idempotency_key: []const u8) !ApiResponse(types.ChangefeedCreated) {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds", .{self.base_url});
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "Idempotency-Key", idempotency_key });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.ChangefeedCreated).fromResponse(self.allocator, &resp);
+    }
+
+    /// Inspect a changefeed's lease and acknowledged progress
+    /// GET /db/v1/changefeeds/{feed_id}
+    pub fn inspectChangefeed(self: *@This(), feed_id: []const u8) !ApiResponse(types.ChangefeedProgress) {
+        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
+        defer self.allocator.free(encoded_feed_id);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}", .{ self.base_url, encoded_feed_id });
+        defer self.allocator.free(url);
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.ChangefeedProgress).fromResponse(self.allocator, &resp);
+    }
+
+    /// Close a feed and release its retention grants
+    /// DELETE /db/v1/changefeeds/{feed_id}
+    pub fn closeChangefeed(self: *@This(), feed_id: []const u8) !ApiResponse(std.json.Value) {
+        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
+        defer self.allocator.free(encoded_feed_id);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}", .{ self.base_url, encoded_feed_id });
+        defer self.allocator.free(url);
+        var resp = try self.http.delete(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
+    }
+
+    /// Acknowledge a successfully applied page
+    /// POST /db/v1/changefeeds/{feed_id}/ack
+    pub fn acknowledgeChangefeed(self: *@This(), feed_id: []const u8, body: types.ChangefeedCheckpoint) !ApiResponse(types.ChangefeedCheckpoint) {
+        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
+        defer self.allocator.free(encoded_feed_id);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/ack", .{ self.base_url, encoded_feed_id });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.ChangefeedCheckpoint).fromResponse(self.allocator, &resp);
+    }
+
+    /// Read or replay a bounded changefeed page
+    /// GET /db/v1/changefeeds/{feed_id}/events
+    pub fn pullChangefeed(self: *@This(), feed_id: []const u8, params: PullChangefeedParams) !ApiResponse(types.ChangefeedPage) {
+        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
+        defer self.allocator.free(encoded_feed_id);
+        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/events", .{ self.base_url, encoded_feed_id });
+        defer self.allocator.free(url);
+        var query_buf = std.ArrayListUnmanaged(u8).empty;
+        defer query_buf.deinit(self.allocator);
+        var sep: u8 = '?';
+        const encoded_query_value_after = try httpx.PercentEncoding.encode(self.allocator, params.after);
+        defer self.allocator.free(encoded_query_value_after);
+        try query_buf.appendSlice(self.allocator, &.{sep});
+        try query_buf.appendSlice(self.allocator, "after=");
+        try query_buf.appendSlice(self.allocator, encoded_query_value_after);
+        sep = '&';
+        if (params.limit) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "limit=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.max_bytes) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "max_bytes=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (query_buf.items.len > 0) {
+            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
+            self.allocator.free(url);
+            url = new_url;
+        }
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.ChangefeedPage).fromResponse(self.allocator, &resp);
+    }
+
+    /// Extend the retention lease for a streaming feed
+    /// POST /db/v1/changefeeds/{feed_id}/renew
+    pub fn renewChangefeed(self: *@This(), feed_id: []const u8, body: types.ChangefeedLease) !ApiResponse(types.ChangefeedLease) {
+        const encoded_feed_id = try httpx.PercentEncoding.encode(self.allocator, feed_id);
+        defer self.allocator.free(encoded_feed_id);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/changefeeds/{s}/renew", .{ self.base_url, encoded_feed_id });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.ChangefeedLease).fromResponse(self.allocator, &resp);
+    }
+
     /// Get cluster topology
     /// GET /db/v1/cluster
     pub fn getCluster(self: *@This()) !ApiResponse(types.ClusterTopology) {
@@ -2233,7 +2402,7 @@ pub const Client = struct {
 
     /// Perform batch inserts and deletes on an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/batch
-    pub fn batchNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.BatchRequest) !ApiResponse(types.BatchResponse) {
+    pub fn batchNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.BatchRequest) !ApiResponse(BatchNamespaceTableResponse) {
         const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
         defer self.allocator.free(encoded_database_name);
         const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
@@ -2245,7 +2414,7 @@ pub const Client = struct {
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.BatchResponse).fromResponse(self.allocator, &resp);
+        return ApiResponse(BatchNamespaceTableResponse).fromResponse(self.allocator, &resp);
     }
 
     /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -2465,6 +2634,14 @@ pub const Client = struct {
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }
+        if (params.artifact_view) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "artifact_view=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
         if (params.consistency) |v| {
             const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
             defer self.allocator.free(encoded_query_value);
@@ -2635,6 +2812,63 @@ pub const Client = struct {
         return ApiResponse(types.EntityCurationResult).fromResponse(self.allocator, &resp);
     }
 
+    /// Inspect an index alias
+    /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+    pub fn getNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8) !ApiResponse(types.IndexAlias) {
+        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
+        defer self.allocator.free(encoded_database_name);
+        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
+        defer self.allocator.free(encoded_namespace_name);
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
+    }
+
+    /// Atomically create or swap an index alias
+    /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+    pub fn putNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8, body: types.IndexAliasRequest) !ApiResponse(types.IndexAlias) {
+        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
+        defer self.allocator.free(encoded_database_name);
+        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
+        defer self.allocator.free(encoded_namespace_name);
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.put(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
+    }
+
+    /// Conditionally delete an index alias
+    /// DELETE /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
+    pub fn deleteNamespaceTableIndexAlias(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, alias_name: []const u8, if_match: []const u8) !ApiResponse(std.json.Value) {
+        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
+        defer self.allocator.free(encoded_database_name);
+        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
+        defer self.allocator.free(encoded_namespace_name);
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "If-Match", if_match });
+        var resp = try self.http.delete(url, .{ .headers = request_headers.items });
+        return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
+    }
+
     /// List indexes for an explicit namespace table
     /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes
     pub fn listNamespaceTableIndexes(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8) !ApiResponse([]const types.IndexStatus) {
@@ -2722,6 +2956,27 @@ pub const Client = struct {
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.GraphMetricActionResponse).fromResponse(self.allocator, &resp);
+    }
+
+    /// Observe an exact index publication in an explicit namespace
+    /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication
+    pub fn getNamespaceTableIndexPublication(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, index_name: []const u8, x_antfly_index_publication_token: []const u8) !ApiResponse(types.IndexPublicationStatus) {
+        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
+        defer self.allocator.free(encoded_database_name);
+        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
+        defer self.allocator.free(encoded_namespace_name);
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
+        defer self.allocator.free(encoded_index_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/indexes/{s}/publication", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name, encoded_index_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "X-Antfly-Index-Publication-Token", x_antfly_index_publication_token });
+        var resp = try self.http.get(url, .{ .headers = request_headers.items });
+        return ApiResponse(types.IndexPublicationStatus).fromResponse(self.allocator, &resp);
     }
 
     /// Repair an index generation
@@ -2939,7 +3194,7 @@ pub const Client = struct {
 
     /// Query an explicit namespace table
     /// POST /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query
-    pub fn queryNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.StatefulQueryRequest) !ApiResponse(types.QueryResponses) {
+    pub fn queryNamespaceTable(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
         const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
         defer self.allocator.free(encoded_database_name);
         const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
@@ -3373,6 +3628,25 @@ pub const Client = struct {
         return ApiResponse(PatchNamespaceTableSchemaResponse).fromResponse(self.allocator, &resp);
     }
 
+    /// Observe an exact namespaced validation-only schema publication
+    /// GET /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication
+    pub fn getNamespaceSchemaValidationPublication(self: *@This(), database_name: []const u8, namespace_name: []const u8, table_name: []const u8, x_antfly_schema_validation_token: []const u8) !ApiResponse(types.SchemaValidationStatus) {
+        const encoded_database_name = try httpx.PercentEncoding.encode(self.allocator, database_name);
+        defer self.allocator.free(encoded_database_name);
+        const encoded_namespace_name = try httpx.PercentEncoding.encode(self.allocator, namespace_name);
+        defer self.allocator.free(encoded_namespace_name);
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/databases/{s}/namespaces/{s}/tables/{s}/schema/publication", .{ self.base_url, encoded_database_name, encoded_namespace_name, encoded_table_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "X-Antfly-Schema-Validation-Token", x_antfly_schema_validation_token });
+        var resp = try self.http.get(url, .{ .headers = request_headers.items });
+        return ApiResponse(types.SchemaValidationStatus).fromResponse(self.allocator, &resp);
+    }
+
     /// Set namespace tablespace
     /// PUT /db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
     pub fn setNamespaceTableTablespace(self: *@This(), table_name: []const u8, database_name: []const u8, namespace_name: []const u8, body: types.CatalogTablespaceBindingRequest) !ApiResponse(std.json.Value) {
@@ -3553,13 +3827,13 @@ pub const Client = struct {
 
     /// Perform a global query
     /// POST /db/v1/query
-    pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.StatefulQueryResponses) {
+    pub fn globalQuery(self: *@This(), body: types.GlobalStatefulQueryRequest) !ApiResponse(types.QueryResponses) {
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/query", .{self.base_url});
         defer self.allocator.free(url);
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.StatefulQueryResponses).fromResponse(self.allocator, &resp);
+        return ApiResponse(types.QueryResponses).fromResponse(self.allocator, &resp);
     }
 
     /// Restore multiple tables from a backup
@@ -3772,6 +4046,30 @@ pub const Client = struct {
         return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
     }
 
+    /// Receive and acknowledge committed SQL notifications
+    /// POST /db/v1/sql/connections/{connection_id}/notifications
+    pub fn pollSQLNotifications(self: *@This(), connection_id: []const u8, body: types.SQLNotificationPollRequest) !ApiResponse(types.SQLNotificationPage) {
+        const encoded_connection_id = try httpx.PercentEncoding.encode(self.allocator, connection_id);
+        defer self.allocator.free(encoded_connection_id);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/connections/{s}/notifications", .{ self.base_url, encoded_connection_id });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .max_response_size = 1048576 });
+        return ApiResponse(types.SQLNotificationPage).fromResponse(self.allocator, &resp);
+    }
+
+    /// Observe an exact retained SQL catalog operation
+    /// POST /db/v1/sql/operations/status
+    pub fn getSQLCatalogOperation(self: *@This(), body: types.SQLCatalogRecoveryRequest) !ApiResponse(types.SQLCatalogOperationReceipt) {
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/sql/operations/status", .{self.base_url});
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders(), .max_retries = 0, .follow_redirects = false, .cookies_enabled = false, .max_response_size = 16777216 });
+        return ApiResponse(types.SQLCatalogOperationReceipt).fromResponse(self.allocator, &resp);
+    }
+
     /// Create a durable prepared SQL resource
     /// POST /db/v1/sql/prepared
     pub fn prepareSQL(self: *@This(), body: types.SQLPrepareRequest) !ApiResponse(types.SQLPreparedResponse) {
@@ -3939,7 +4237,7 @@ pub const Client = struct {
 
     /// Register or replace an artifact enrichment
     /// PUT /db/v1/tables/{tableName}/artifacts/{artifactName}/enrichment
-    pub fn putArtifactEnrichment(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: types.EnrichmentConfig) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
+    pub fn putArtifactEnrichment(self: *@This(), table_name: []const u8, artifact_name: []const u8, body: types.EnrichmentConfig) !ApiResponse(std.json.Value) {
         const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
         defer self.allocator.free(encoded_table_name);
         const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
@@ -3949,7 +4247,7 @@ pub const Client = struct {
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.put(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(std.json.ArrayHashMap(std.json.Value)).fromResponse(self.allocator, &resp);
+        return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
     }
 
     /// Delete an artifact enrichment
@@ -4061,7 +4359,7 @@ pub const Client = struct {
 
     /// Perform batch inserts and deletes on a table
     /// POST /db/v1/tables/{tableName}/batch
-    pub fn batchWrite(self: *@This(), table_name: []const u8, body: types.BatchRequest) !ApiResponse(types.BatchResponse) {
+    pub fn batchWrite(self: *@This(), table_name: []const u8, body: types.BatchRequest) !ApiResponse(BatchWriteResponse) {
         const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
         defer self.allocator.free(encoded_table_name);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/batch", .{ self.base_url, encoded_table_name });
@@ -4069,7 +4367,7 @@ pub const Client = struct {
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.BatchResponse).fromResponse(self.allocator, &resp);
+        return ApiResponse(BatchWriteResponse).fromResponse(self.allocator, &resp);
     }
 
     /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -4229,6 +4527,19 @@ pub const Client = struct {
         return ApiResponse(types.CurationProposalDecisionResult).fromResponse(self.allocator, &resp);
     }
 
+    /// Find generated artifacts that consumed a source document
+    /// POST /db/v1/tables/{tableName}/dependencies/impact
+    pub fn analyzeDependencyImpact(self: *@This(), table_name: []const u8, body: types.DependencyImpactRequest) !ApiResponse(types.DependencyImpactResponse) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/dependencies/impact", .{ self.base_url, encoded_table_name });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.DependencyImpactResponse).fromResponse(self.allocator, &resp);
+    }
+
     /// Adopt stored write destinations with the current credential
     /// POST /db/v1/tables/{tableName}/destination-authorization
     pub fn reauthorizeTableDestinations(self: *@This(), table_name: []const u8) !ApiResponse(std.json.Value) {
@@ -4274,6 +4585,14 @@ pub const Client = struct {
             defer self.allocator.free(encoded_query_value);
             try query_buf.appendSlice(self.allocator, &.{sep});
             try query_buf.appendSlice(self.allocator, "fields=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.artifact_view) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "artifact_view=");
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }
@@ -4354,6 +4673,45 @@ pub const Client = struct {
         return ApiResponse(types.DocumentArtifactManifest).fromResponse(self.allocator, &resp);
     }
 
+    /// Inspect an artifact's context dependencies and freshness
+    /// GET /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies
+    pub fn getArtifactDependencies(self: *@This(), table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetArtifactDependenciesParams) !ApiResponse(types.ArtifactDependencies) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_key = try httpx.PercentEncoding.encode(self.allocator, key);
+        defer self.allocator.free(encoded_key);
+        const encoded_artifact_name = try httpx.PercentEncoding.encode(self.allocator, artifact_name);
+        defer self.allocator.free(encoded_artifact_name);
+        var url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/documents/{s}/artifacts/{s}/dependencies", .{ self.base_url, encoded_table_name, encoded_key, encoded_artifact_name });
+        defer self.allocator.free(url);
+        var query_buf = std.ArrayListUnmanaged(u8).empty;
+        defer query_buf.deinit(self.allocator);
+        var sep: u8 = '?';
+        if (params.freshness) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "freshness=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.wait_timeout_ms) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "wait_timeout_ms=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (query_buf.items.len > 0) {
+            const new_url = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ url, query_buf.items });
+            self.allocator.free(url);
+            url = new_url;
+        }
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.ArtifactDependencies).fromResponse(self.allocator, &resp);
+    }
+
     /// Reprocess a derived artifact
     /// POST /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess
     pub fn reprocessDocumentArtifact(self: *@This(), table_name: []const u8, key: []const u8, artifact_name: []const u8) !ApiResponse(types.DocumentArtifactReprocessResponse) {
@@ -4367,6 +4725,22 @@ pub const Client = struct {
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.DocumentArtifactReprocessResponse).fromResponse(self.allocator, &resp);
+    }
+
+    /// Count enrichment outputs by origin
+    /// POST /db/v1/tables/{tableName}/enrichments/counts
+    pub fn countEnrichmentOutputs(self: *@This(), table_name: []const u8, body: ?types.EnrichmentCountsRequest) !ApiResponse(types.EnrichmentCounts) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/enrichments/counts", .{ self.base_url, encoded_table_name });
+        defer self.allocator.free(url);
+        const json_body = if (body) |value| try httpx.json.Json.stringifyRequest(self.allocator, value) else null;
+        defer if (json_body) |value| self.allocator.free(value);
+        var resp = if (json_body) |value|
+            try self.http.post(url, .{ .json = value, .headers = self.authHeaders() })
+        else
+            try self.http.post(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.EnrichmentCounts).fromResponse(self.allocator, &resp);
     }
 
     /// List a bounded page of entity consumer replay progress
@@ -4494,6 +4868,51 @@ pub const Client = struct {
         return ApiResponse(types.EntityCurationResult).fromResponse(self.allocator, &resp);
     }
 
+    /// Inspect an index alias
+    /// GET /db/v1/tables/{tableName}/index-aliases/{aliasName}
+    pub fn getTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8) !ApiResponse(types.IndexAlias) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
+    }
+
+    /// Atomically create or swap an index alias
+    /// PUT /db/v1/tables/{tableName}/index-aliases/{aliasName}
+    pub fn putTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8, body: types.IndexAliasRequest) !ApiResponse(types.IndexAlias) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.put(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.IndexAlias).fromResponse(self.allocator, &resp);
+    }
+
+    /// Conditionally delete an index alias
+    /// DELETE /db/v1/tables/{tableName}/index-aliases/{aliasName}
+    pub fn deleteTableIndexAlias(self: *@This(), table_name: []const u8, alias_name: []const u8, if_match: []const u8) !ApiResponse(std.json.Value) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_alias_name = try httpx.PercentEncoding.encode(self.allocator, alias_name);
+        defer self.allocator.free(encoded_alias_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/index-aliases/{s}", .{ self.base_url, encoded_table_name, encoded_alias_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "If-Match", if_match });
+        var resp = try self.http.delete(url, .{ .headers = request_headers.items });
+        return ApiResponse(std.json.Value).fromResponse(self.allocator, &resp);
+    }
+
     /// List all indexes for a table
     /// GET /db/v1/tables/{tableName}/indexes
     pub fn listIndexes(self: *@This(), table_name: []const u8) !ApiResponse([]const types.IndexStatus) {
@@ -4561,6 +4980,23 @@ pub const Client = struct {
         defer self.allocator.free(url);
         var resp = try self.http.post(url, .{ .headers = self.authHeaders() });
         return ApiResponse(types.GraphMetricActionResponse).fromResponse(self.allocator, &resp);
+    }
+
+    /// Observe an exact index publication
+    /// GET /db/v1/tables/{tableName}/indexes/{indexName}/publication
+    pub fn getIndexPublication(self: *@This(), table_name: []const u8, index_name: []const u8, x_antfly_index_publication_token: []const u8) !ApiResponse(types.IndexPublicationStatus) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const encoded_index_name = try httpx.PercentEncoding.encode(self.allocator, index_name);
+        defer self.allocator.free(encoded_index_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/indexes/{s}/publication", .{ self.base_url, encoded_table_name, encoded_index_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "X-Antfly-Index-Publication-Token", x_antfly_index_publication_token });
+        var resp = try self.http.get(url, .{ .headers = request_headers.items });
+        return ApiResponse(types.IndexPublicationStatus).fromResponse(self.allocator, &resp);
     }
 
     /// Repair an index generation
@@ -4845,7 +5281,7 @@ pub const Client = struct {
 
     /// Query a specific table
     /// POST /db/v1/tables/{tableName}/query
-    pub fn queryTable(self: *@This(), table_name: []const u8, body: types.StatefulQueryRequest) !ApiResponse(types.StatefulQueryResponses) {
+    pub fn queryTable(self: *@This(), table_name: []const u8, body: types.QueryRequest) !ApiResponse(types.QueryResponses) {
         const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
         defer self.allocator.free(encoded_table_name);
         const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/query", .{ self.base_url, encoded_table_name });
@@ -4853,7 +5289,7 @@ pub const Client = struct {
         const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
         defer self.allocator.free(json_body);
         var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
-        return ApiResponse(types.StatefulQueryResponses).fromResponse(self.allocator, &resp);
+        return ApiResponse(types.QueryResponses).fromResponse(self.allocator, &resp);
     }
 
     /// Start a durable index control job
@@ -5316,6 +5752,45 @@ pub const Client = struct {
         return ApiResponse(PatchSchemaResponse).fromResponse(self.allocator, &resp);
     }
 
+    /// Observe an exact validation-only schema publication
+    /// GET /db/v1/tables/{tableName}/schema/publication
+    pub fn getSchemaValidationPublication(self: *@This(), table_name: []const u8, x_antfly_schema_validation_token: []const u8) !ApiResponse(types.SchemaValidationStatus) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/schema/publication", .{ self.base_url, encoded_table_name });
+        defer self.allocator.free(url);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        try request_headers.append(self.allocator, .{ "X-Antfly-Schema-Validation-Token", x_antfly_schema_validation_token });
+        var resp = try self.http.get(url, .{ .headers = request_headers.items });
+        return ApiResponse(types.SchemaValidationStatus).fromResponse(self.allocator, &resp);
+    }
+
+    /// Read managed-source configuration, progress, and destination capabilities
+    /// GET /db/v1/tables/{tableName}/sources/managed
+    pub fn getManagedSources(self: *@This(), table_name: []const u8) !ApiResponse(types.ManagedSourceStatus) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/sources/managed", .{ self.base_url, encoded_table_name });
+        defer self.allocator.free(url);
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.ManagedSourceStatus).fromResponse(self.allocator, &resp);
+    }
+
+    /// Replace managed-source configuration using the current table ID and source hash
+    /// POST /db/v1/tables/{tableName}/sources/managed
+    pub fn replaceManagedSources(self: *@This(), table_name: []const u8, body: types.ManagedSourceReplacement) !ApiResponse(types.ManagedSourceConfigured) {
+        const encoded_table_name = try httpx.PercentEncoding.encode(self.allocator, table_name);
+        defer self.allocator.free(encoded_table_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/db/v1/tables/{s}/sources/managed", .{ self.base_url, encoded_table_name });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = self.authHeaders() });
+        return ApiResponse(types.ManagedSourceConfigured).fromResponse(self.allocator, &resp);
+    }
+
     /// Create or resume a table storage migration job
     /// POST /db/v1/tables/{tableName}/storage/migrations
     pub fn createTableStorageMigration(self: *@This(), table_name: []const u8, body: std.json.Value) !ApiResponse(std.json.ArrayHashMap(std.json.Value)) {
@@ -5732,6 +6207,17 @@ pub const Client = struct {
         return ApiResponse(types.PackageManifest).fromResponse(self.allocator, &resp);
     }
 
+    /// Get the explicit global SQL package default.
+    /// GET /extensions/v1/packages/{name}/sql-control
+    pub fn getExtensionSqlPackageControl(self: *@This(), name: []const u8) !ApiResponse(types.SQLPackageDefaultControl) {
+        const encoded_name = try httpx.PercentEncoding.encode(self.allocator, name);
+        defer self.allocator.free(encoded_name);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/extensions/v1/packages/{s}/sql-control", .{ self.base_url, encoded_name });
+        defer self.allocator.free(url);
+        var resp = try self.http.get(url, .{ .headers = self.authHeaders() });
+        return ApiResponse(types.SQLPackageDefaultControl).fromResponse(self.allocator, &resp);
+    }
+
     /// Get a specific immutable package version.
     /// GET /extensions/v1/packages/{name}/versions/{version}
     pub fn getExtensionPackageVersion(self: *@This(), name: []const u8, version: []const u8) !ApiResponse(types.PackageManifest) {
@@ -5819,6 +6305,25 @@ pub const Client = struct {
         try request_headers.append(self.allocator, .{ "Idempotency-Key", idempotency_key });
         var resp = try self.http.put(url, .{ .json = json_body, .headers = request_headers.items });
         return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
+    }
+
+    /// DELETE /memory/v1/spaces/{space}
+    pub fn deleteMemorySpace(self: *@This(), space: []const u8, body: types.MemoryDeleteSpaceRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8, idempotency_key: []const u8) !ApiResponse(types.MemoryDeleteSpaceResult) {
+        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
+        defer self.allocator.free(encoded_space);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}", .{ self.base_url, encoded_space });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        if (x_antfly_database) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Database", value });
+        if (x_antfly_namespace) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Namespace", value });
+        if (x_antfly_memory_branch) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Memory-Branch", value });
+        try request_headers.append(self.allocator, .{ "Idempotency-Key", idempotency_key });
+        var resp = try self.http.delete(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.MemoryDeleteSpaceResult).fromResponse(self.allocator, &resp);
     }
 
     /// PATCH /memory/v1/spaces/{space}
@@ -6754,6 +7259,24 @@ pub const Client = struct {
         return ApiResponse(types.MemoryOperation).fromResponse(self.allocator, &resp);
     }
 
+    /// POST /memory/v1/spaces/{space}/join
+    pub fn joinMemoryClaims(self: *@This(), space: []const u8, body: types.MemoryJoinRequest, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryJoinResult) {
+        const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
+        defer self.allocator.free(encoded_space);
+        const url = try std.fmt.allocPrint(self.allocator, "{s}/memory/v1/spaces/{s}/join", .{ self.base_url, encoded_space });
+        defer self.allocator.free(url);
+        const json_body = try httpx.json.Json.stringifyRequest(self.allocator, body);
+        defer self.allocator.free(json_body);
+        var request_headers = std.ArrayListUnmanaged([2][]const u8).empty;
+        defer request_headers.deinit(self.allocator);
+        if (self.auth_header) |header| try request_headers.append(self.allocator, header);
+        if (x_antfly_database) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Database", value });
+        if (x_antfly_namespace) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Namespace", value });
+        if (x_antfly_memory_branch) |value| try request_headers.append(self.allocator, .{ "X-Antfly-Memory-Branch", value });
+        var resp = try self.http.post(url, .{ .json = json_body, .headers = request_headers.items });
+        return ApiResponse(types.MemoryJoinResult).fromResponse(self.allocator, &resp);
+    }
+
     /// GET /memory/v1/spaces/{space}/lineage
     pub fn getMemoryLineage(self: *@This(), space: []const u8, x_antfly_database: ?[]const u8, x_antfly_namespace: ?[]const u8, x_antfly_memory_branch: ?[]const u8) !ApiResponse(types.MemoryLineageHead) {
         const encoded_space = try httpx.PercentEncoding.encode(self.allocator, space);
@@ -6809,6 +7332,14 @@ pub const Client = struct {
             defer self.allocator.free(encoded_query_value);
             try query_buf.appendSlice(self.allocator, &.{sep});
             try query_buf.appendSlice(self.allocator, "limit=");
+            try query_buf.appendSlice(self.allocator, encoded_query_value);
+            sep = '&';
+        }
+        if (params.lifecycle) |v| {
+            const encoded_query_value = try httpx.PercentEncoding.encode(self.allocator, v);
+            defer self.allocator.free(encoded_query_value);
+            try query_buf.appendSlice(self.allocator, &.{sep});
+            try query_buf.appendSlice(self.allocator, "lifecycle=");
             try query_buf.appendSlice(self.allocator, encoded_query_value);
             sep = '&';
         }

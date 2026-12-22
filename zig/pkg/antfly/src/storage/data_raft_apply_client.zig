@@ -19,6 +19,8 @@ const std = @import("std");
 const abi = @import("kernel_owner_abi");
 const error_identity = @import("kernel_error_identity");
 pub const projection_wire = @import("data_raft_projection_wire.zig");
+const raft = @import("raft_engine");
+const return_outcome = @import("../replication/return_outcome.zig");
 
 pub const RaftApplyStoreConfig = struct {
     root_dir: []const u8,
@@ -38,7 +40,11 @@ pub const AppliedDataBatch = struct {
 };
 
 pub const RaftApplyStore = struct {
-    native_snapshot_delegate: ?@import("../raft/native_snapshot_delegate.zig").Delegate = null,
+    native_snapshot_delegate: ?@import("../replication/native_snapshot_delegate.zig").Delegate = null,
+    /// Retain the same immutable construction contract sent to the owner so
+    /// the compiled projection adapter cannot lose its second-store requirement.
+    native_source_delegate: bool = false,
+    no_sync: bool = false,
     handle: ?*anyopaque,
 
     pub fn init(_: std.mem.Allocator, cfg: RaftApplyStoreConfig) !RaftApplyStore {
@@ -50,7 +56,11 @@ pub const RaftApplyStore = struct {
             .context = cfg.context,
             .root_dir = .fromSlice(cfg.root_dir),
         }, &handle));
-        return .{ .handle = handle orelse return error.StorageKernelFailure };
+        return .{
+            .handle = handle orelse return error.StorageKernelFailure,
+            .native_source_delegate = cfg.native_source_delegate,
+            .no_sync = cfg.no_sync,
+        };
     }
 
     pub fn deinit(self: *RaftApplyStore) void {
@@ -64,6 +74,39 @@ pub const RaftApplyStore = struct {
             .commit_index = commit_index,
             .entries = .fromSlice(entries),
         }));
+    }
+
+    pub fn inspectIdentifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry) !return_outcome.RowDecision {
+        const result = try self.identifiedRows(group, entry, null);
+        const value: return_outcome.RowResult = .{ .bytes = result.result };
+        _ = try value.rejection();
+        return switch (result.decision) {
+            0 => if (std.mem.eql(u8, &value.bytes, &return_outcome.RowResult.success.bytes)) .execute else error.InvalidProjectionWire,
+            1 => .{ .replay = value },
+            2 => .{ .durable = value },
+            3 => .{ .reject = value },
+            else => error.InvalidProjectionWire,
+        };
+    }
+
+    pub fn completeIdentifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry, result: return_outcome.RowResult) !void {
+        _ = try self.identifiedRows(group, entry, result);
+    }
+
+    fn identifiedRows(self: *RaftApplyStore, group: u64, entry: raft.core.Entry, outcome: ?return_outcome.RowResult) !abi.DataApplyIdentifiedResult {
+        if (entry.entry_type != .normal) return error.InvalidProjectionWire;
+        var result: abi.DataApplyIdentifiedResult = .{};
+        try statusToError(abi.antfly_data_apply_store_identified_entry(self.handle, &.{
+            .operation = @intFromBool(outcome != null),
+            .result = if (outcome) |value| value.bytes else @splat(0),
+            .group_id = group,
+            .term = entry.term,
+            .index = entry.index,
+            .entry = .fromSlice(entry.data),
+        }, &result));
+        if (result.version != abi.abi_version) return error.InvalidAbiVersion;
+        if (!std.mem.allEqual(u8, &result._reserved, 0)) return error.InvalidProjectionWire;
+        return result;
     }
 
     pub fn buildSnapshot(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]u8 {
@@ -88,9 +131,16 @@ pub const RaftApplyStore = struct {
         }));
     }
 
+    pub const SnapshotSourceHistory = enum { prune, retain };
+
     pub fn prepareSnapshot(self: *RaftApplyStore, group_id: u64, applied_index: u64) !?PreparedSnapshot {
+        return self.prepareSnapshotWithHistory(group_id, applied_index, .prune);
+    }
+
+    pub fn prepareSnapshotWithHistory(self: *RaftApplyStore, group_id: u64, applied_index: u64, history: SnapshotSourceHistory) !?PreparedSnapshot {
         var handle: ?*anyopaque = null;
         try statusToError(abi.antfly_data_apply_store_prepare_snapshot(self.handle, &.{
+            .flags = if (history == .retain) abi.DataApplyPrepareSnapshotRequest.retain_source_history else 0,
             .group_id = group_id,
             .applied_index = applied_index,
         }, &handle));
@@ -114,6 +164,65 @@ pub const RaftApplyStore = struct {
         };
     }
 
+    pub fn workAssignment(self: *RaftApplyStore, group_id: u64) !?@import("../data/quepaxa_work.zig").Assignment {
+        var response = try self.projection(.{ .kind = .quepaxa_work_assignment, .group_id = group_id });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len == 0) return null;
+        return try @import("../data/quepaxa_work.zig").Assignment.decode(response.slice());
+    }
+
+    pub fn verifyRaftReturnReceipts(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        try self.verifyReturn(.verify_raft_return_receipts, group, cut, plan, applied);
+    }
+
+    pub fn verifyNativeRaftReturn(self: *RaftApplyStore, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        if (!self.native_source_delegate) return error.WrongHandoffApplication;
+        try self.verifyReturn(.verify_native_raft_return, group, cut, plan, applied);
+    }
+
+    pub fn verifyNativeRaftImport(self: *RaftApplyStore, group: u64, cut: u64, origin: [32]u8) !void {
+        try self.verifyReturn(.verify_native_raft_import, group, cut, origin, 0);
+    }
+
+    fn verifyReturn(self: *RaftApplyStore, kind: abi.DataApplyProjectionKind, group: u64, cut: u64, plan: [32]u8, applied: u64) !void {
+        var response = try self.projection(.{
+            .kind = kind,
+            .group_id = group,
+            .after_sequence = cut,
+            .through_sequence = applied,
+            .after_key = .fromSlice(&plan),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const bytes = response.slice();
+        if (bytes.len != 1) return error.InvalidProjectionWire;
+        try projection_wire.ReturnStatus.check(bytes[0]);
+    }
+
+    pub fn raftReturnReceiptMatching(self: *RaftApplyStore, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request: u128, match: projection_wire.ReturnReceiptMatch) !?ReturnReceipt {
+        const lookup = (projection_wire.ReturnLookup{ .plan = plan, .request = request, .match = match }).encode();
+        var response = try self.projection(.{
+            .kind = .raft_return_receipt,
+            .group_id = group,
+            .after_key = .fromSlice(&lookup),
+        });
+        defer abi.antfly_storage_owner_buffer_destroy(&response);
+        const receipt = (try projection_wire.ReturnReceipt.decode(response.slice())) orelse return null;
+        return .{ .index = receipt.index, .outcome_bytes = try alloc.dupe(u8, &receipt.outcome) };
+    }
+
+    pub const ReturnReceipt = struct {
+        index: u64,
+        outcome_bytes: []u8,
+
+        pub fn outcome(self: ReturnReceipt) []const u8 {
+            return self.outcome_bytes;
+        }
+
+        pub fn deinit(self: ReturnReceipt, alloc: std.mem.Allocator) void {
+            alloc.free(self.outcome_bytes);
+        }
+    };
+
     pub fn latestBatchForTransition(self: *RaftApplyStore, group_id: u64) !?AppliedDataBatch {
         var result: abi.DataApplyLatestResult = .{};
         try statusToError(abi.antfly_data_apply_store_latest_for_transition(self.handle, &.{
@@ -130,6 +239,27 @@ pub const RaftApplyStore = struct {
             &version,
         ));
         return version;
+    }
+
+    pub const CommittedEntry = struct {
+        buffer: abi.OwnedBytes,
+        pub fn bytes(self: *const @This()) []const u8 {
+            return self.buffer.slice();
+        }
+        pub fn deinit(self: *@This()) void {
+            abi.antfly_storage_owner_buffer_destroy(&self.buffer);
+            self.* = undefined;
+        }
+    };
+
+    /// Own the raw kernel buffer directly; no second large transport copy or
+    /// JSON/base64 expansion. Control executors release it after preparation.
+    pub fn committedNormalEntry(self: *RaftApplyStore, group_id: u64, term: u64, index: u64, max_bytes: usize) !CommittedEntry {
+        if (group_id == 0 or term == 0 or index == 0 or max_bytes == 0 or max_bytes > projection_wire.max_committed_entry_bytes) return error.InvalidDataApplyBatch;
+        var response = try self.projection(.{ .kind = .committed_normal_entry, .group_id = group_id, .after_sequence = index, .through_sequence = term, .max_bytes = max_bytes });
+        errdefer abi.antfly_storage_owner_buffer_destroy(&response);
+        if (response.len > max_bytes or (response.len != 0 and response.ptr == null)) return error.InvalidDataApplyBatch;
+        return .{ .buffer = response };
     }
 
     pub fn observeSplitControl(
@@ -395,6 +525,13 @@ pub const RaftApplyStore = struct {
         }
     };
 
+    pub fn beginStagedGroup(self: *RaftApplyStore, group: u64) !ActiveGroupTransition {
+        var handle: ?*anyopaque = null;
+        const request: abi.DataApplyGroupRequest = .{ .group_id = group };
+        try statusToError(abi.antfly_data_apply_store_begin_staged_group(self.handle, &request, &handle));
+        return .{ .handle = handle orelse return error.StorageKernelFailure };
+    }
+
     pub const PreparedSnapshot = struct {
         handle: ?*anyopaque,
 
@@ -410,10 +547,12 @@ pub const RaftApplyStore = struct {
         pub const MaterializedFile = struct {
             path: []u8,
             size: u64,
+            application_manifest: []u8 = &.{},
 
             pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
                 std.Io.Dir.cwd().deleteFile(std.Options.debug_io, self.path) catch {};
                 alloc.free(self.path);
+                alloc.free(self.application_manifest);
                 self.* = undefined;
             }
         };
@@ -422,12 +561,20 @@ pub const RaftApplyStore = struct {
             var result: abi.DataApplyPreparedSnapshotResult = .{};
             try statusToError(abi.antfly_data_apply_prepared_snapshot_materialize(self.handle, &result));
             defer abi.antfly_storage_owner_buffer_destroy(&result.path);
+            defer abi.antfly_storage_owner_buffer_destroy(&result.application_manifest);
             if (result.version != abi.abi_version) return error.InvalidAbiVersion;
+            if (result.application_manifest.len > @import("raft_engine").runtime.storage_iface.SnapshotArtifact.max_application_manifest_bytes or
+                (result.application_manifest.len != 0 and result.application_manifest.ptr == null)) return error.InvalidSnapshot;
             const path = alloc.dupe(u8, result.path.slice()) catch |err| {
                 std.Io.Dir.cwd().deleteFile(std.Options.debug_io, result.path.slice()) catch {};
                 return err;
             };
-            return .{ .path = path, .size = result.size };
+            errdefer alloc.free(path);
+            const manifest = alloc.dupe(u8, result.application_manifest.slice()) catch |err| {
+                std.Io.Dir.cwd().deleteFile(std.Options.debug_io, result.path.slice()) catch {};
+                return err;
+            };
+            return .{ .path = path, .size = result.size, .application_manifest = manifest };
         }
 
         pub fn cancel(self: *PreparedSnapshot) void {

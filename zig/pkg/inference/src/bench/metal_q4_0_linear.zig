@@ -149,12 +149,12 @@ const Config = struct {
     expect_q4_pair_mm_route: ?Q4PairMmRoute = null,
     expect_q4_pair_mm_fallbacks: ?usize = null,
     expect_output_hash: ?u64 = null,
-    skip_unless_apple_m4: bool = false,
+    skip_unless_apple_simdgroup: bool = false,
 };
 
 fn usage() void {
     std.debug.print(
-        \\usage: zig build inference-metal-bench -- [--mode linear|q6-linear|q6-argmax|head-rope|pair|qkv|split-qkv|ffn|ple] [--q4-k] [--q4-k-f16-mps|--q4-k-bf16] [--compare-q6-high-row] [--compare-q4-e2b-disabled-baseline] [--rows N] [--in N] [--out N] [--kv-out N] [--warmup N] [--iters N] [--ops-per-frame N] [--weight-slots N] [--planned-linear-scope] [--expect-q4-route aligned|aligned-tail|unrolled] [--expect-q4-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-mmv-auto] [--expect-q4-mmv-fallbacks N] [--expect-q4-pair-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-pair-mmv-fallbacks N] [--expect-q4-pair-mm-route m32-n64-aligned|m32-n64-tail|m32-n32-aligned|m32-n32-tail] [--expect-q4-pair-mm-fallbacks N] [--expect-output-hash HEX] [--skip-unless-apple-m4]
+        \\usage: zig build inference-metal-bench -- [--mode linear|q6-linear|q6-argmax|head-rope|pair|qkv|split-qkv|ffn|ple] [--q4-k] [--q4-k-f16-mps|--q4-k-bf16] [--compare-q6-high-row] [--compare-q4-e2b-disabled-baseline] [--rows N] [--in N] [--out N] [--kv-out N] [--warmup N] [--iters N] [--ops-per-frame N] [--weight-slots N] [--planned-linear-scope] [--expect-q4-route aligned|aligned-tail|unrolled] [--expect-q4-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-mmv-auto] [--expect-q4-mmv-fallbacks N] [--expect-q4-pair-mmv-variant nr4-nsg2|nr8-nsg2|nr4-nsg4|nr8-nsg4] [--expect-q4-pair-mmv-fallbacks N] [--expect-q4-pair-mm-route m32-n64-aligned|m32-n64-tail|m32-n32-aligned|m32-n32-tail] [--expect-q4-pair-mm-fallbacks N] [--expect-output-hash HEX] [--skip-unless-apple-simdgroup]
         \\
     , .{});
 }
@@ -183,8 +183,8 @@ fn parseArgs(args: []const [:0]const u8) !Config {
             cfg.expect_q4_mmv_auto = true;
             continue;
         }
-        if (std.mem.eql(u8, arg, "--skip-unless-apple-m4")) {
-            cfg.skip_unless_apple_m4 = true;
+        if (std.mem.eql(u8, arg, "--skip-unless-apple-simdgroup")) {
+            cfg.skip_unless_apple_simdgroup = true;
             continue;
         }
         if (std.mem.eql(u8, arg, "--q4-k")) {
@@ -276,25 +276,15 @@ fn parseArgs(args: []const [:0]const u8) !Config {
     return cfg;
 }
 
-fn isQualifiedAppleM4() !bool {
-    var device: metal_runtime.MetalDeviceInfo = .{};
-    if (metal_runtime.termite_metal_device_info_get(&device) != 0) return error.MetalDeviceInfoUnavailable;
-    var device_name_buffer: [256]u8 = undefined;
-    const device_name_len = metal_runtime.termite_metal_copy_device_name(null, 0);
-    if (device_name_len == 0 or device_name_len > device_name_buffer.len or
-        metal_runtime.termite_metal_copy_device_name(device_name_buffer[0..].ptr, device_name_buffer.len) != device_name_len)
-    {
-        return error.MetalDeviceInfoUnavailable;
-    }
-    const device_name = device_name_buffer[0..device_name_len];
-    return device.apple_gpu_family == 9 and std.mem.startsWith(u8, device_name, "Apple M4");
+fn isAppleSimdgroupDevice() bool {
+    return metal_runtime.appleSimdgroupDeviceDefault();
 }
 
-fn expectedAutoQ4MmvVariant(cfg: Config) !Q4MmvVariant {
-    const exact_m4 = try isQualifiedAppleM4();
-    const gemma4_ffn = (cfg.in_dim == 2560 and cfg.out_dim == 10240) or
-        (cfg.in_dim == 10240 and cfg.out_dim == 2560);
-    if (exact_m4 and gemma4_ffn) return .nr4_nsg2;
+// Mirrors the runtime's automatic Q4_0 MMV portfolio selection.
+fn expectedAutoQ4MmvVariant(cfg: Config) Q4MmvVariant {
+    const aligned_projection = cfg.out_dim % 16 == 0 and
+        (cfg.in_dim == 1536 or cfg.in_dim == 2560 or cfg.out_dim == 1536 or cfg.out_dim == 2560);
+    if (isAppleSimdgroupDevice() and aligned_projection) return .nr4_nsg4;
     return if (cfg.in_dim <= 4096 and cfg.out_dim <= 4096) .nr4_nsg2 else .nr8_nsg2;
 }
 
@@ -869,9 +859,9 @@ fn encodeFfnOutput(
         ?*anyopaque,
         usize,
     ) callconv(.c) c_int = if (cfg.q4_k)
-        metal_runtime.termite_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device
+        metal_runtime.antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device
     else
-        metal_runtime.termite_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device;
+        metal_runtime.antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_0_slots_device;
     const rc = apply_ffn(
         runtime,
         input.deviceHandle(),
@@ -941,12 +931,12 @@ fn applyFfnOutput(
 fn setQ4E2bCandidateEnabled(mode: Mode, enabled: bool) !void {
     const enable_env, const disable_env = switch (mode) {
         .linear => .{
-            "TERMITE_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED",
-            "TERMITE_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED",
+            "ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED",
+            "ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED",
         },
         .ffn => .{
-            "TERMITE_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
-            "TERMITE_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
+            "ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
+            "ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM",
         },
         else => return error.InvalidArgument,
     };
@@ -1052,8 +1042,8 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (!metal_runtime.metalDeviceAvailable()) return error.MetalDeviceUnavailable;
-    if (cfg.skip_unless_apple_m4 and !try isQualifiedAppleM4()) {
-        std.debug.print("metal_q4_0_bench: skipped (requires qualified Apple M4 device)\n", .{});
+    if (cfg.skip_unless_apple_simdgroup and !isAppleSimdgroupDevice()) {
+        std.debug.print("metal_q4_0_bench: skipped (requires an Apple SIMD-group Metal device)\n", .{});
         return;
     }
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -1148,8 +1138,8 @@ pub fn main(init: std.process.Init) !void {
     var input = try deviceTensorFromSlice(runtime, input_data, &[_]i32{ @intCast(cfg.rows), @intCast(cfg.in_dim) });
     defer input.deinit();
     if (cfg.compare_q6_high_row) {
-        const enable_env = "TERMITE_METAL_ENABLE_Q6_K_HIGH_ROW_MM";
-        const disable_env = "TERMITE_METAL_DISABLE_Q6_K_HIGH_ROW_MM";
+        const enable_env = "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM";
+        const disable_env = "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM";
         if (unsetenv(enable_env) != 0 or setenv(disable_env, "1", 1) != 0) return error.EnvironmentUpdateFailed;
         var baseline = try captureLinearOutput(&provider, runtime, input, cfg.in_dim, cfg.out_dim);
         defer baseline.deinit();
@@ -1223,7 +1213,7 @@ pub fn main(init: std.process.Init) !void {
             .ffn => try applyFfnOnce(runtime, input, cfg, frame_outputs),
             .ple => try applyPleOnce(&provider, runtime, input, ple_input.?, cfg, frame_outputs),
         };
-        gpu_sample.* = metal_runtime.termite_metal_decode_runtime_last_frame_gpu_nanos(runtime);
+        gpu_sample.* = metal_runtime.antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime);
     }
     const after = metal_runtime.runtimeMemorySnapshot(runtime);
     std.mem.sort(u64, samples, {}, std.sort.asc(u64));
@@ -1296,7 +1286,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const expected_q4_mmv_variant = if (cfg.expect_q4_mmv_auto)
-        try expectedAutoQ4MmvVariant(cfg)
+        expectedAutoQ4MmvVariant(cfg)
     else
         cfg.expect_q4_mmv_variant;
     if (expected_q4_mmv_variant) |expected_variant| {
@@ -1420,7 +1410,7 @@ pub fn main(init: std.process.Init) !void {
             q6_high_row_mm,
             rms_norm_add_sumsq,
             @as(f64, @floatFromInt(median_gpu_ns)) / 1_000_000.0,
-            @as(f64, @floatFromInt(metal_runtime.termite_metal_decode_runtime_last_frame_gpu_nanos(runtime))) / 1_000_000.0,
+            @as(f64, @floatFromInt(metal_runtime.antfly_metal_decode_runtime_last_frame_gpu_nanos(runtime))) / 1_000_000.0,
             after.last_frame_compute_encoder_count,
             after.last_frame_blit_encoder_count,
             after.last_frame_planned_command_op_count,

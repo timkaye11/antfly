@@ -1647,11 +1647,11 @@ Changes:
      upload in `session_factory`, the checks in `requireMemorillaProfile`,
      `requireCudaExecutionStats` and `memorilla_generation.Decoder.validate`).
    - `ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL=1`: dense multi-row attention runs
-     a new tiled F32 kernel (`ops/cuda/memorilla_tiled_prefill.cu`: 32x32
-     query/key tiles in shared memory, online softmax, head_dim 128; prebuilt
-     sm_121 cubin via `scripts/build_memorilla_tiled_prefill.sh`, because
-     nvcc 13.2 PTX 9.2 does not JIT on driver 580; loaded lazily in
-     `ops/cuda/kernels.zig`); max abs error <= 1.7e-6 against an F64
+     the tiled F32 kernel from `src/tile/families/memorilla.zig` with 32x32
+     query/key tiles in shared memory, online softmax and head_dim 128.
+     `scripts/build_memorilla_tiled_prefill.sh` generates the source and
+     sm_121 PTX with the pinned CUDA 13.0 toolchain for driver 580.
+     `ops/cuda/kernels.zig` loads it lazily. Max abs error <= 1.7e-6 against an F64
      reference, ~1.5 ms per layer for 3 x 190 tokens vs ~35 ms for the
      cooperative kernel. The pooled pass pads to the batch's longest text; the
      plain-prompt cap rises from 1024 to 4096 tokens (RAG baselines).

@@ -42,14 +42,14 @@ own policies.
 Pull a model, then embed a sentence through the running engine:
 
 ```bash
-antfly inference pull antflydb/clipclap:gguf:Q4_K
+antfly inference pull hf:google/embeddinggemma-2:bf16-safetensors-bundle-v1
 
 curl -X POST http://127.0.0.1:8080/ai/v1/embed \
   -H "Content-Type: application/json" \
-  -d '{"model":"antflydb/clipclap","input":["a photograph of a lighthouse"]}'
+  -d '{"model":"google/embeddinggemma-2:bf16-safetensors-bundle-v1","input":["a photograph of a lighthouse"]}'
 ```
 
-The response is a 512-dimension vector in the OpenAI embeddings shape (`{"object":"list","data":[{"embedding":[...]}]}`).
+The response is a 768-dimension vector in the OpenAI embeddings shape (`{"object":"list","data":[{"embedding":[...]}]}`).
 
 ## Where It Listens
 
@@ -82,6 +82,27 @@ Pull the referenced models into `models_dir` before starting the process. CLI fl
 override the file; see the [inference runtime reference](../reference/inference-runtime.md)
 for every setting, preload rules, and migrating older flat configs.
 
+## Inference-Only Executable
+
+From the `zig/` directory, build and start `antfly-inference`:
+
+```sh
+zig build inference-artifact -Doptimize=ReleaseFast
+zig-out/bin/antfly-inference run --config inference.json
+```
+
+The executable serves the same routes as `antfly inference run`. Use `/ai/v1`
+for embeddings, generation, reranking, reading, and other inference operations.
+Both `/ai/v1` and `/ml/v1` expose OpenAI-compatible `/embeddings` and
+`/chat/completions` routes. Use `/ml/v1` for traditional ML predictors and
+metrics, and `/healthz` and `/readyz` for operational probes.
+
+Models installed in the runtime can serve these operations. The listener also
+accepts configured OpenAI-compatible image readers for `/ai/v1/read`, including
+[llama.cpp-backed LightOnOCR](/docs/guides/models/lightonocr3#run-quantized-models-with-llamacpp).
+The database API gateway provides additional named provider and connection
+routing.
+
 ## Pulling Models
 
 Models come from Hugging Face by their full `owner/name` reference. Pull rejects all bare names and friendly aliases. The `hf:` prefix is accepted. Append `@revision` to request a branch, tag, or commit; omit it to use `main`. Each pull resolves one immutable snapshot for all files. See [Model Downloads](/docs/guides/model-downloads) for format selection and revision examples.
@@ -101,19 +122,21 @@ to a minute for a newly pulled model to appear there.
 
 `--projector auto` is the default. Gemma 4's unified projector enables image and audio inputs and is recorded in the generated model manifest. Use `--projector none` for a text-only installation.
 
-On Apple silicon the Gemma 4 audio encoder runs on Metal end to end: the log-mel front end is two BLAS matrix products, and from the convolutional subsampler through the conformer blocks (clamped projections, chunked local attention with relative position bias, gated depthwise convolution) to the output projection every op executes as a device kernel inside one command buffer. The projector's tensors are served from the session's resident copies and the projector file is parsed once per model rather than per request. A 2.5-second clip encodes in about 50 ms on an M-series laptop, and the audio prompt tokens then flow through the same framed prefill as text. Set `TERMITE_SERVER_GENERATE_TIMING=1` to log the `multimodal_prepare`, `prefill` and `decode` split for each request, and `TERMITE_GEMMA4_AUDIO_METAL_PROFILE=1` to print the encoder's per-stage GPU time for each clip.
+On Apple silicon the Gemma 4 audio encoder runs on Metal end to end: the log-mel front end is two BLAS matrix products, and from the convolutional subsampler through the conformer blocks (clamped projections, chunked local attention with relative position bias, gated depthwise convolution) to the output projection every op executes as a device kernel inside one command buffer. The projector's tensors are served from the session's resident copies and the projector file is parsed once per model rather than per request. A 2.5-second clip encodes in about 50 ms on an M-series laptop, and the audio prompt tokens then flow through the same framed prefill as text. Set `ANTFLY_SERVER_GENERATE_TIMING=1` to log the `multimodal_prepare`, `prefill` and `decode` split for each request, and `ANTFLY_GEMMA4_AUDIO_METAL_PROFILE=1` to print the encoder's per-stage GPU time for each clip.
 
-Verified starting points, one per job:
+Verified starting points, one per job. Start with the first model, which runs well on a laptop, and move to the second for quality:
 
-| Job | Model |
-|-----|-------|
-| Text and image embedding | [`google/embeddinggemma-2:bf16-safetensors-bundle-v1`](/docs/guides/models/embeddinggemma2) |
-| Multimodal embedding (text, image, audio) | `antflydb/clipclap` |
-| Reranking | `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0` |
-| Generation | `ggml-org/gemma-4-E4B-it-GGUF` |
-| Transcription | `openai/whisper-tiny` |
-| Reading and OCR | [`lightonai/LightOnOCR-3-0.8B`](/docs/guides/models/lightonocr3) |
-| Extraction | `fastino/gliner2.5-base-v1` |
+| Job | Start with | For quality |
+|-----|------------|-------------|
+| Embedding (text, image, audio, video) | [`google/embeddinggemma-2:bf16-safetensors-bundle-v1`](/docs/guides/models/embeddinggemma2) | |
+| Reranking | `ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF:gguf:Q8_0` | |
+| Generation | `ggml-org/gemma-4-E4B-it-GGUF` | `google/gemma-4-E4B-it-qat-q4_0-gguf` |
+| Transcription | `openai/whisper-tiny` | `antflydb/whisper-large-v3-turbo:gguf:Q8_0` |
+| Reading and OCR | [`lightonai/LightOnOCR-3-0.8B`](/docs/guides/models/lightonocr3) | `lightonai/LightOnOCR-3-4B` |
+| Extraction | `fastino/gliner2.5-base-v1` | |
+| Classification | `fastino/gliner2.5-base-v1` | `fastino/GLiNER2.5-Decide` |
+
+[Local Model Compatibility](/docs/guides/supported-models) has the pull command for each.
 
 See what is installed:
 
@@ -135,35 +158,59 @@ With no variant the pull is `auto`. Keep one variant per model directory: a seco
 
 ## Local Gemma4 Video Prompts
 
-Linux CUDA builds accept one local H.264 MP4 clip with a Gemma4 GGUF model and
-its matching vision projector:
+Gemma 4 generation accepts one video alongside text when the model has its
+matching vision projector. For example, to describe a local MP4 file, run
 
 ```bash
 antfly inference generate /models/gemma4 'Describe this video.' \
   --video clip.mp4 --backend cuda --max-tokens 128 --disable-thinking
 ```
 
-The GPU must support compute capability 7.5 or newer, and the NVIDIA driver must
-expose `libnvcuvid.so.1` and support H.264 NVDEC decoding.
-In NVIDIA containers, expose the driver's `video` capability alongside `compute`
-and `utility`. The runtime uses checked-in CUDA kernels; video decoding does not
-require FFmpeg, a CUDA compiler, or NVRTC at runtime.
+The CLI, native generation library, and inference gateway support video. Named
+gateway targets declare `video: supported` under `inference_capabilities`.
+With a compatible E2B, E4B, or 12B audio projector, the same video prompt includes
+the supported MP4 or WebM soundtrack. For example, use `Transcribe the spoken words exactly.`
+with `--video clip.webm`. The Google 26B-A4B QAT projector accepts visual input
+only. To analyze dialogue with 26B-A4B, transcribe the soundtrack first and
+include the transcript as text alongside the video. For speech-only requests,
+the audio reader skips frame projection. The
+standard E2B and E4B audio frontends process up to 30 seconds per input. For a
+long recording, use the windowed Whisper reader or split it into bounded clips
+before sending them to Gemma. See [Transcription](./transcription.mdx).
 
-Clips must be progressive 8-bit 4:2:0 SDR, at most 256 MiB and 60 seconds, with
-coded dimensions no larger than 4096 on either axis and no more than 18,000
-samples. The GPU's own decoder minimum and maximum dimensions also apply.
-Frames are selected in presentation order at one frame per second, with up to
-70 visual tokens per selected frame. MP4 edit-list end times are respected.
-Decoded surfaces, resized patches, projected features, and the prompt embedding
-handoff stay on the GPU. Compressed packets, timestamps, and model weights still
-use host memory; weights upload once per request.
+Each selected frame contributes up to 70
+visual tokens. The model targets one frame per second in presentation order and
+uniformly spaces up to 32 targets across the clip. MP4 edit bounds apply.
 
-This route supports the local CLI and native generation library. The HTTP API
-does not accept video yet. Audio tracks in the clip are ignored. Rotation,
-non-square pixels, HDR, interlacing, other codecs, mixed image/audio attachments,
-raw prompts, and speculative decoding are unsupported. Unsupported clips fail
-explicitly. NVDEC owns additional driver memory outside Antfly's tensor-budget
-counters; leave GPU headroom for decoder surfaces when setting memory limits.
+On Linux, the CUDA path uses NVDEC for compatible progressive H.264, HEVC and
+AV1 MP4 files. Its limits include 256 MiB, 60 seconds, 18,000 samples and 4096
+pixels per coded axis. The GPU must also support the clip's codec, bit depth
+and dimensions. NVIDIA containers should expose the driver's `video` capability
+alongside `compute` and `utility`. The runtime uses checked-in CUDA kernels.
+
+When NVDEC is unavailable or a clip falls outside its decoder envelope, the
+runtime tries the host's portable decoding route under the request's memory
+budget. Projection still runs on the selected backend. HEVC requires NVDEC or
+VideoToolbox. See the [inference gateway reference](../reference/inference-gateway.md)
+for supported inputs and host-specific decoder requirements.
+
+## Send Media Through the Gateway
+
+Use the media fields supported by the operation and model you select. For
+example, use document sources for PDF reading and extraction, ordered media
+parts for video embedding, audio for dictation or transcription, and image
+inputs for vision and OCR.
+
+For a framed attachment, declare the MIME type with the original bytes. Include
+codec parameters when they matter, such as `audio/webm;codecs=opus`. The gateway
+preserves declared types and can identify formats from bounded headers when a
+type is missing or is `application/octet-stream`. ISO BMFF and WebM can carry
+audio, video, or both. If their tracks cannot be identified from available
+metadata, declare the type explicitly. For remote URLs, provide the type when
+the route requires it.
+
+The selected provider or Antfly runtime validates the codec and prepares the
+media for the model. Supported media and limits vary by operation and model.
 
 ## Model Storage
 
@@ -200,6 +247,48 @@ Reranking supports `antfly`, `cohere`, and `vertex`. Ollama reranking is not adv
 
 The chunkers `fixed_bert` and `fixed_bpe` are built in and need no download. Chunk sizing nests under `text`, and `target_tokens` must be larger than `overlap_tokens` or the request fails with `InvalidChunkOverlap`.
 
+## GLiNER2.5 extraction options by model
+
+For local `POST /ai/v1/extract` with `schema_version: 2`, choose a model and request shape together. OpenAPI lists options across models. Each request must fit one supported combination for the installed checkpoint, backend and precision.
+
+| Option | `fastino/gliner2.5-base-v1` (single window) | `fastino/GLiNER2.5-Decide` (v2) |
+| --- | --- | --- |
+| Tasks | Entities, attributes, relations, structures and classification | Classification only |
+| Classification | Single label, including structured labels and constraints | Single or multiple labels (`multi_label: true`), label definitions, prompts, examples and constraints |
+| Classification fields to omit | `multi_label: true`, `mode: "multi"`, `prompt`, `instruction`, `examples`, `hypothesis_template` | `hypothesis_template` |
+| Structure fields | `str` or `string` for text, `list` or `array` for lists. Choices and field rules are supported. Omit `validators`. | No structures |
+| Entity overlap | `flat` or its alias `disallow`. See below for `allow`. Omit `nested` and `longest`. | No entity spans |
+
+The local GLiNER v2 schema compiler rejects `date` and `number` structure fields. Extract those values as strings and parse them in your application.
+
+**Overlapping entities.** For compatibility with 0.3.9 and 0.3.10-rc.2, use `flat` or `disallow`. Both releases rejected `allow`. The current base FP32 profile also supports this single-window request with plain entity labels, automatic decoding, whitespace splitting and Unicode code point offsets. Adding relations, descriptions or classification, or switching to the default UTF-8 byte offsets, falls outside this profile.
+
+```json
+{
+  "model": "fastino/gliner2.5-base-v1",
+  "schema_version": 2,
+  "inputs": [{"content": "Mara Quill joined Fennel Labs."}],
+  "schema": {"entities": ["person", "company"]},
+  "options": {"overlap": "allow", "offset_unit": "unicode_codepoints"}
+}
+```
+
+**Long documents.** With `options.long_document.mode` set to `window`, start with flat entities, optional relations and UTF-8 byte offsets. The current base FP32 profile also supports descriptions and single-label classification when each window fits the model's token budget. Decide repeats the full classification schema in every window.
+
+For `UNSUPPORTED_EXTRACTION_FEATURE`, check `reason`, `unsupported_features` and `unsupported_combination` when present. The [base qualification record](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25.md) and [Decide runtime notes](https://github.com/antflydb/antfly/blob/main/zig/pkg/inference/models/gliner2/GLINER25_DECIDE.md) describe the checkpoint and length limits.
+
+## Optional choices in structured extraction
+
+GLiNER boundary extraction scores the supplied labels even when the text never states a value. A high score measures preference for a label and can occur without evidence. `optional_one` allows an empty result, while `threshold` filters by score.
+
+For a field that needs literal evidence, set `require_literal` on a choice field. The extractor excludes labels absent from the input before selecting a value.
+
+```json
+{"stage":{"type":"str","cardinality":"optional_one","choices":["pilot","customer"],"require_literal":true}}
+```
+
+A question about export formats now leaves the stage empty. Literal matching can miss paraphrases and cannot distinguish a negation from an assertion. For inferred categories, another option is to include a `"not stated"` label and treat it as abstention in your application. Check that behavior against your own examples.
+
 ## Capacity, Admission, and Memory
 
 - **Request admission.** At most 32 concurrent inference requests by default (`resources.inference.admission.max_concurrent_requests`).
@@ -209,6 +298,43 @@ The chunkers `fixed_bert` and `fixed_bpe` are built in and need no download. Chu
 
 Admission checks every request limit before considering contention. A request that exceeds its own scratch, KV, backend, host, or combined limit fails permanently even when another model currently occupies memory. Feasible requests may reclaim idle models and caches before returning a retryable capacity refusal.
 
+Default CPU and Metal host budgets use the shared safe host pool; on Metal, host and device allocations also share a combined unified-memory cap. Lazy media encoders must fit alongside their required resident model. Explicit `--host-budget-mb` and other budget overrides remain hard caps.
+
+CPU scratch defaults to one quarter of the safe host pool (with a 256 MiB tuning
+floor, always clamped to that pool). It scales with the effective process/cgroup
+limit instead of stopping at 1 GiB. This is a ceiling for actual reservations,
+not memory allocated at startup. Host and combined limits still constrain the
+sum of weights, KV and scratch across concurrent requests. An explicit
+`resources.inference.memory.max_scratch_bytes` overrides the automatic value.
+
+For a bounded CPU media worker, start with a 32 GiB process envelope and one
+concurrent request. A reproducible fixed policy can set a 4 GiB scratch cap:
+
+```json
+{
+  "resources": {
+    "memory": {"max_bytes": 34359738368},
+    "inference": {
+      "admission": {"max_concurrent_requests": 1, "max_work_units": 64},
+      "request_limits": {"max_decoded_pixels_per_batch": 4000000},
+      "memory": {"max_scratch_bytes": 4294967296}
+    }
+  }
+}
+```
+
+These are workload starting points, not a promise that every page, clip or model
+fits. Keep request/output ceilings and deadlines bounded; measure the actual
+checkpoint and geometry before enabling a CPU fallback. Changing the number of
+CPU threads does not change the memory envelope. The
+[CPU media verification procedure](../design/inference/native-cpu-media.md)
+records complete `/read` results, first-use and warm timings, checkpoint/library
+hashes, and request cancellation recovery.
+
+Feasibility includes the model's live session and tokenizer leases in their original CPU or GPU domains. Releasing an optional component removes it from the required working set. Incremental preprocessing checks the cumulative memory owned by that request, while charging only its new allocations. Failed trial reservations remain local to their retrying operation; successful fallbacks do not overwrite another operation’s terminal diagnostic.
+
+Generation requests that exceed a stable budget return HTTP 400 with `retryable: false`, the blocking `budget`, `required_bytes` (including required resident resources), and `limit_bytes`. These diagnostics also cover lazy model/component loads and incremental media preprocessing. A checkpoint resume includes its held upload/decode reservation when checking whether execution can fit; that reservation is not charged twice. After streaming headers have been sent, permanent budget failures use the same JSON fields in an SSE `error` event and close without `[DONE]`. SDK stream readers preserve these fields and continue to accept legacy plain-text error events.
+
 Both permanent and temporary memory-admission failures record the error identity, requested bytes, current reservations, and configured limits in the inference process logs. For `MODEL_RESOURCE_LIMIT`, inspect the `inference run admission denied` and `inference run admission request` records before changing budgets. A loaded model's RSS does not include all request scratch or preprocessing memory. The process envelope and live host/cgroup capacity apply in addition to the individual inference budgets.
 
 Native EmbeddingGemma text execution lets physical temporary allocations consume its prepaid workspace, reserving only additional bytes. The 512 MiB temporary-allocation ceiling is a guard, not an upfront reservation. Retained output buffers keep their admission when an execution phase finishes. Cumulative scratch owned by one request is checked against the policy separately from other requests' occupancy.
@@ -217,7 +343,7 @@ The [inference runtime reference](../reference/inference-runtime.md) covers weig
 
 ### Loading models in Antfarm
 
-Antfarm's Models page shows whether a local model is available, loading, loaded, or in use. **Load model** warms the same cache used by ordinary inference. **Unload** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
+Antfarm's Models page (`/models`) shows whether a local model is available, loading, loaded, or in use. **Load model**, on a model's page, warms the same cache used by ordinary inference. **Unload instance** releases an idle model; it does not delete downloaded files. These are dashboard controls, not public model-instance resources or SDK operations.
 
 The controls affect the shared local inference process, not just the current browser tab. Loading does not pin weights: normal idle and memory-pressure eviction still applies. Loaded models may use streamed or backend-managed weights rather than full GPU residency. Models that are loading, serving requests, or managed by startup preload configuration cannot be unloaded from the dashboard.
 
@@ -231,6 +357,19 @@ Embedded inference suits a single machine and models that fit comfortably beside
 
 Query-over-backfill priority applies within one database process. Admission and memory limits apply within one inference process.
 
+## Reading native layout and naming decisions
+
+For born-digital PDFs, `antfly/native-document` groups compatible glyphs on
+the same line. Regions include a bounding box and, when available, `font_size`,
+`bold` and `italic`. Heading and list labels are heuristics. Paragraph labels
+can cover a single line. The reader also accepts UTF-8 `text/html` as one page.
+It extracts text from headings, paragraphs, lists and table cells without
+loading external content or evaluating CSS or JavaScript.
+
+With GLiNER2.5-Decide, the question name is part of the model input. Use
+a short descriptive name consistent with the instructions and keep it stable
+when comparing scores. See [Decisions](../reference/decisions.md).
+
 ## When Enrichment Falls Behind
 
 An embeddings index reports its own backlog. Inspect it while enrichment is pending:
@@ -243,7 +382,7 @@ The `enrichment_runtime` object carries sequence progress, retry and failure cou
 
 During capacity contention, `retrying: true`, `last_error_code: "EmbedAdmissionRefused"` (or `ResourceTemporarilyUnavailable`), and `next_retry_at_ms` explain the wait. Admission refusals do not consume the provider-failure attempt budget. A separate ceiling allows 16 admission attempts for the same request, approximately five minutes of capped backoff excluding execution time. That counter survives restart. Persistent refusals then become terminal repair debt, preserving the underlying error; they do not retry indefinitely. Once capacity or configuration is corrected, run a bounded repair pass for the affected documents.
 
-Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Query hierarchy validation reports a JSON pointer and a reason when grouped matches omit `fields` or child navigation uses an invalid `order_by`.
+Index creation preserves permanent inference-budget failures as HTTP 400 `MODEL_RESOURCE_LIMIT` with `retryable: false`; a temporarily unavailable validation probe remains HTTP 503 with a retry hint. Queries using `hierarchy.group_by` require top-level `fields` for the group hits and, when requesting nested matches, `hierarchy.group_by.matches.fields` for each match. Use `[]` at either level to return identity and hierarchy metadata without stored fields. Both query endpoints return HTTP 400 with a JSON pointer to the missing projection. Child navigation also reports a pointer for invalid `order_by`.
 
 For keys that have reached the durable repair queues, ask the bounded operator endpoint:
 
@@ -270,8 +409,40 @@ Then prompt it with the outcome, for example "Set up local embeddings and rerank
 
 - [Local Model Compatibility](/docs/guides/supported-models): which artifacts load, which are rejected, and why
 - [Inference Components and Providers](/docs/guides/inference-providers): every component and the hosted providers that can serve it
-- [Multimodal Embeddings](/docs/guides/multimodal): the ClipClap embedder on an image index
+- [Multimodal Embeddings](/docs/guides/multimodal): the EmbeddingGemma 2 embedder on an image index
 - [Tune Hybrid Search](/docs/guides/hybrid-search): the reranker in a query pipeline
-- [Inference API reference](/inference/api): the HTTP surface
+- [Inference API reference](/docs/ml-ai/api): the HTTP surface
 - [Typed Decisions](../reference/decisions.md): named choice, ordinal score, and Boolean questions
 - [Inference runtime reference](../reference/inference-runtime.md): configuration, admission, memory, and model instances
+
+### Plan a PDF read
+
+Send `metadata_only: true` with a `documents` request to `POST /ai/v1/read`
+to read the source metadata without processing pages. Each entry in
+`document.sources` includes `page_count` for the entire source, including
+when the request selects only some pages. Use one-based page numbers.
+
+A selection beyond the last page returns HTTP 400 with `page_count`.
+If the serialized output exceeds the budget, HTTP 413 reports
+`limit.name` (`max_output_bytes`), `limit.maximum` in bytes, and the
+current page and bytes written so far when available. Retry with a smaller
+page range. The standard native reader budget is 16 MiB.
+
+### Keep paragraphs separate
+
+For fixed text requests to `POST /ai/v1/chunk`, the separator marks a
+preferred split. By default the chunker can pack adjacent sections into
+one chunk. Use this configuration to keep chunks and their overlap within
+a paragraph. Long paragraphs can still produce several chunks.
+
+```json
+{
+  "input": "First paragraph.\n\nSecond paragraph.",
+  "config": {"text": {"separator": "\n\n", "hard_separator": true, "target_tokens": 30}}
+}
+```
+
+Each text chunk reports the zero-based `section_index` where it starts.
+Empty sections count toward the index. The default overlap is 50 tokens
+for targets above 50. Smaller targets, including 50, default to ten percent
+rounded down. An explicit overlap must be nonnegative and below the target.

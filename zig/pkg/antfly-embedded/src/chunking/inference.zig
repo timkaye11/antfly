@@ -24,7 +24,6 @@ const http_common = @import("../common/http/http_common.zig");
 const std_http_listener = @import("../common/http/std_http_listener.zig");
 const inference_chunker = @import("inference_chunker");
 const chunk_provider = @import("provider.zig");
-const runtime_callback_abi = @import("../runtime_callback_abi.zig");
 const remote_capabilities = @import("antfly_inference_remote_capabilities");
 const inference_work = @import("antfly_inference_work");
 const execution_context = @import("antfly_inference_execution_context");
@@ -34,30 +33,12 @@ const Allocator = std.mem.Allocator;
 const remote_chunk_max_response_bytes: usize = 16 << 20;
 const remote_chunk_max_timeout_ms: u64 = 300_000;
 
-const ChunkInputFn = *const fn (
-    ptr: *anyopaque,
-    alloc: std.mem.Allocator,
-    model: []const u8,
-    input: inference_chunker.Input,
-    config: chunking_types.Config,
-) anyerror![]inference_chunker.Chunk;
-const ChunkInputWithContextFn = *const fn (
-    ptr: *anyopaque,
-    alloc: Allocator,
-    model: []const u8,
-    input: inference_chunker.Input,
-    config: chunking_types.Config,
-    context: execution_context.RequestContext,
-) anyerror![]inference_chunker.Chunk;
+const ChunkInputFn = chunk_provider.ChunkInputFn;
+const ChunkInputWithContextFn = chunk_provider.ChunkInputWithContextFn;
 pub const ChunkPage = inference_chunker.types.ChunkPage;
 pub const RemoteMetadata = inference_chunker.types.ModelMetadata;
-const ChunkPageWithContextFn = *const fn (*anyopaque, Allocator, []const u8, inference_chunker.Input, chunking_types.Config, execution_context.RequestContext) anyerror!ChunkPage;
-const ChunkProviderVTable = struct {
-    chunk_page_with_context: ?ChunkPageWithContextFn = null,
-    chunk_input: ?ChunkInputFn = null,
-    chunk_input_with_context: ?ChunkInputWithContextFn = null,
-};
-const ChunkProviderBoundary = runtime_callback_abi.Boundary(ChunkProviderVTable);
+const ChunkPageWithContextFn = chunk_provider.ChunkPageWithContextFn;
+const ChunkProviderBoundary = chunk_provider.CallbackBoundary;
 
 pub const RemoteChunk = inference_chunker.Chunk;
 pub const RemoteInput = inference_chunker.Input;
@@ -197,6 +178,14 @@ pub fn chunkPageWithProvider(alloc: Allocator, cfg: chunking_types.Config, input
     return page;
 }
 
+fn appendChunkRequirement(a: Allocator, entries: *std.ArrayList([]const u8), task: []const u8, model: []const u8, identity: ?[]const u8) !void {
+    const value = if (identity) |pin|
+        try std.fmt.allocPrint(a, "{s}@{s}:{s}", .{ task, pin, model })
+    else
+        try std.fmt.allocPrint(a, "{s}:{s}", .{ task, model });
+    try entries.append(a, value);
+}
+
 fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_types.Config, input: RemoteInput, antfly_provider: ?chunk_provider.Provider) !(if (paged) ChunkPage else []RemoteChunk) {
     // An empty source has nothing to chunk. Short-circuit before any
     // provider or remote dispatch: the inference endpoint rejects an empty
@@ -209,6 +198,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         .binary => |binary| if (binary.data.len == 0) return try alloc.alloc(RemoteChunk, 0),
     };
     const execution: execution_context.Context = if (antfly_provider) |provider| provider.execution else .{};
+    const accounting = if (antfly_provider) |provider| provider.dispatch_accounting else null;
     try execution.check(platform_time.monotonicNs());
     const linked_callback_available = if (antfly_provider) |provider|
         if (paged) provider.chunk_page_with_context_callback != null else provider.chunk_input_with_context_callback != null or provider.chunk_input_callback != null
@@ -224,6 +214,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
     // linked chunk callback. They still use the local direct chunker when no
     // remote endpoint resolves (for example while rebuilding a restore).
     if (resolved_endpoint == null and linked_callback_available) if (antfly_provider) |provider| {
+        if (!paged) try provider.admitLinkedInput();
         const ptr = provider.ptr orelse return error.InvalidChunkProvider;
         const dispatch = provider.boundary_dispatch orelse return error.InvalidChunkProvider;
         const io = execution.io orelse if (builtin.os.tag == .freestanding)
@@ -232,6 +223,8 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
             std.Io.Threaded.global_single_threaded.io();
         const request_context = execution.requestContext(io);
         try request_context.check();
+        const started = if (accounting) |hook| try hook.begin(hook.ptr) else 0;
+        defer if (accounting) |hook| hook.finish(hook.ptr, started);
         if (paged) {
             const callback: ChunkPageWithContextFn = @ptrCast(@alignCast(provider.chunk_page_with_context_callback orelse return error.InvalidChunkProvider));
             var page = try ChunkProviderBoundary.call("chunk_page_with_context", dispatch, callback, .{ ptr, alloc, if (cfg.model.len > 0) cfg.model else "fixed", input, cfg, request_context });
@@ -285,6 +278,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         fallback_http = httpx.Client.initWithConfig(alloc, io, .{
             .keep_alive = false,
             .cookies_enabled = false,
+            .equivalent_route = execution.equivalent_route,
         });
         break :blk &fallback_http.?;
     };
@@ -302,8 +296,18 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         value.value = try value.value.includingEmbedding(value.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
     };
     const boundary = if (resolved_outputs) |value| try value.value.boundary() else null;
-    const model = if (boundary) |value| value.model else if (cfg.embedding) |target| target.model else if (cfg.model.len > 0) cfg.model else "fixed";
-    const capability_task: inference_work.Operation = if (boundary) |value| if (value.kind == .transcribe) .transcribe else .embed else if (cfg.embedding != null) .embed else .chunk;
+    const configured_chunk_model = std.mem.trim(u8, cfg.model, " \t\r\n");
+    const chunk_model = if (configured_chunk_model.len == 0 or
+        std.mem.eql(u8, configured_chunk_model, "fixed_bert") or
+        std.mem.eql(u8, configured_chunk_model, "fixed_bpe") or
+        std.mem.eql(u8, configured_chunk_model, "fixed-bert-tokenizer")) "fixed" else configured_chunk_model;
+    const boundary_model = if (boundary) |value| value.model else if (cfg.embedding) |target| target.model else null;
+    const boundary_task: []const u8 = if (boundary) |target| switch (target.kind) {
+        .transcribe => "transcribe",
+        .diarize => "diarize",
+        .embedding => "embed",
+        .classify => return error.InvalidChunkBoundaryModel,
+    } else "embed";
     // The node default credential accompanies only the node default endpoint
     // (chunkers carry no credential of their own); discovery and the chunk
     // call authenticate identically.
@@ -317,21 +321,63 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
     }
     routing_header_count = try execution.routing.appendHeaders(&routing_header_storage, routing_header_count);
     const routing_headers = routing_header_storage[0..routing_header_count];
-    var capability_lease = try capability_cache.?.getOrDiscoverLeaseWithContext(
-        http,
-        endpoint,
-        model,
-        capability_task,
-        routing_headers,
-        execution.waitContext(),
-    );
+    var placement: remote_capabilities.DiscoveryHeaders = .{};
+    var boundary_value: ?[]u8 = null;
+    defer if (boundary_value) |value| alloc.free(value);
+    var discovery_base: [4][2][]const u8 = undefined;
+    @memcpy(discovery_base[0..routing_header_count], routing_headers);
+    var discovery_count = routing_header_count;
+    if (boundary_model) |model| {
+        boundary_value = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ boundary_task, model });
+        discovery_base[discovery_count] = .{ "X-Antfly-Inference-Chunk-Boundary", boundary_value.? };
+        discovery_count += 1;
+    }
+    var requirements: ?[]u8 = null;
+    defer if (requirements) |value| alloc.free(value);
+    if (boundary_value != null) {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var entries: std.ArrayList([]const u8) = .empty;
+        const allow_partial = cfg.page or (if (cfg.embedding) |target| target.allow_partial orelse false else false);
+        if (resolved_outputs) |outputs| {
+            for (outputs.value.targets) |target| {
+                if (!std.mem.eql(u8, target.name, outputs.value.boundary_model) and (allow_partial or !target.required)) continue;
+                const task = if (target.kind == .embedding) "embed" else @tagName(target.kind);
+                const speaker_pin = target.speakerConfig().model_identity;
+                const pin = target.model_identity orelse if (target.kind == .diarize) speaker_pin else null;
+                if (target.kind == .diarize and speaker_pin != null and !std.mem.eql(u8, pin.?, speaker_pin.?))
+                    return error.EmbeddingIdentityMismatch;
+                try appendChunkRequirement(a, &entries, task, target.model, pin);
+                if (target.kind != .diarize and target.hasDiarization())
+                    try appendChunkRequirement(a, &entries, "diarize", target.speakerModel(), speaker_pin);
+            }
+        } else if (cfg.embedding) |target| {
+            try appendChunkRequirement(a, &entries, "embed", target.model, target.model_identity);
+        }
+        if (entries.items.len > 1 or (entries.items.len == 1 and !std.mem.eql(u8, entries.items[0], boundary_value.?))) {
+            requirements = try std.json.Stringify.valueAlloc(alloc, entries.items, .{});
+            discovery_base[discovery_count] = .{ "X-Antfly-Inference-Chunk-Requirements", requirements.? };
+            discovery_count += 1;
+        }
+    }
+    const discovery_headers = try placement.withShape(discovery_base[0..discovery_count], .{ .items = 1, .media = input != .text, .output_tokens = 0 });
+    var capability_lease = dispatch: {
+        const started = if (accounting) |hook| try hook.begin(hook.ptr) else 0;
+        defer if (accounting) |hook| hook.finish(hook.ptr, started);
+        break :dispatch capability_cache.?.getOrDiscoverLeaseWithContext(http, endpoint, chunk_model, .chunk, discovery_headers, execution.waitContext()) catch |err| switch (err) {
+            error.RemoteCapabilitySelectorAbsent, error.RemoteCapabilityDiscoveryUnsupported => if (boundary_model != null)
+                remote_capabilities.CapabilityLease{ .capabilities = null }
+            else
+                return err,
+            else => return err,
+        };
+    };
     var attachment_transport: inference_work.AttachmentTransport = .base64_payload;
     if (capability_lease.capabilities) |capabilities| {
-        if (cfg.isModelAware() and !capabilities.model_aware_chunking_v1) return error.ModelAwareChunkProviderRequired;
-        if (capabilities.framed_attachments and switch (input) {
-            .binary => true,
-            .text, .source => false,
-        }) attachment_transport = .segmented_framed_binary;
+        if (boundary_model != null and !capabilities.model_aware_chunking_v1) return error.ModelAwareChunkProviderRequired;
+        if (capabilities.framed_attachments and input == .binary)
+            attachment_transport = .segmented_framed_binary;
         const shape: inference_work.InvocationShape = switch (input) {
             .source => .{ .item_count = 1 },
             .text => |text| .{
@@ -378,18 +424,22 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         header_storage[header_count] = .{ "Content-Type", httpx.attachment_envelope.content_type };
         header_count += 1;
     }
-    var resp = try http.post(url, .{
-        .follow_redirects = false,
-        .json = if (attachment_transport == .segmented_framed_binary) null else body.metadata_or_json,
-        .borrowed_body_segments = if (body.envelope) |envelope| envelope.segments else null,
-        .headers = header_storage[0..header_count],
-        .timeout_ms = try execution.remainingTimeoutMs(platform_time.monotonicNs(), remote_chunk_max_timeout_ms),
-        .max_response_size = execution.boundedResponseBytes(remote_chunk_max_response_bytes),
-        .cancellation = httpx.CancellationToken.fromCallback(
-            execution.cancellation.ptr,
-            execution.cancellation.is_cancelled_fn,
-        ),
-    });
+    var resp = dispatch: {
+        const started = if (accounting) |hook| try hook.begin(hook.ptr) else 0;
+        defer if (accounting) |hook| hook.finish(hook.ptr, started);
+        break :dispatch try http.post(url, .{
+            .follow_redirects = false,
+            .json = if (attachment_transport == .segmented_framed_binary) null else body.metadata_or_json,
+            .borrowed_body_segments = if (body.envelope) |envelope| envelope.segments else null,
+            .headers = header_storage[0..header_count],
+            .timeout_ms = try execution.remainingTimeoutMs(platform_time.monotonicNs(), remote_chunk_max_timeout_ms),
+            .max_response_size = execution.boundedResponseBytes(remote_chunk_max_response_bytes),
+            .cancellation = httpx.CancellationToken.fromCallback(
+                execution.cancellation.ptr,
+                execution.cancellation.is_cancelled_fn,
+            ),
+        });
+    };
     defer resp.deinit();
     if (!resp.ok()) {
         // Never log the request payload (it embeds the full source document)
@@ -408,10 +458,13 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         if (resp.status.code == 409 and stale != null and
             std.ascii.eqlIgnoreCase(std.mem.trim(u8, stale.?, " \t"), "true"))
         {
-            try capability_cache.?.invalidate(endpoint, model, capability_task, routing_headers);
+            try capability_cache.?.invalidateLease(endpoint, chunk_model, .chunk, discovery_headers, .{
+                .routing_token = capability_lease.routing_token,
+                .descriptor_revision = capability_lease.descriptor_revision,
+            });
             return error.InferenceCapabilitiesStale;
         }
-        if (paged and resp.status.code == 409) {
+        if (paged and (resp.status.code == 400 or resp.status.code == 409)) {
             if (std.json.parseFromSlice(struct { @"error": []const u8 }, alloc, resp.body orelse "", .{ .ignore_unknown_fields = true })) |failure| {
                 defer failure.deinit();
                 return remoteChunkFailure(failure.value.@"error");
@@ -440,6 +493,10 @@ fn validateModelChunks(alloc: Allocator, cfg: chunking_types.Config, chunks: []c
         defer config.deinit();
         if (cfg.embedding) |legacy| config.value = try config.value.includingEmbedding(config.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
         const boundary = try config.value.boundary();
+        var masks: [16]inference_chunker.outputs.Target.Mask = undefined;
+        for (config.value.targets, masks[0..config.value.targets.len]) |target, *mask| {
+            mask.* = try inference_chunker.outputs.Target.Mask.compile(config.arena.allocator(), target);
+        }
         for (chunks) |chunk| {
             const metadata = chunk.metadata orelse return error.ModelAwareChunkProviderRequired;
             if (!std.mem.eql(u8, metadata.model, boundary.model)) return error.InvalidChunkOutput;
@@ -455,11 +512,11 @@ fn validateModelChunks(alloc: Allocator, cfg: chunking_types.Config, chunks: []c
             };
             var results = try std.json.parseFromSlice([]inference_chunker.outputs.Result, a, results_json, .{});
             defer results.deinit();
-            for (config.value.targets) |target| {
+            for (config.value.targets, masks[0..config.value.targets.len]) |target, mask| {
                 var seen: usize = 0;
                 for (results.value) |result| if (std.mem.eql(u8, result.name, target.name)) {
                     try result.validate(target);
-                    if (result.status == .skipped and target.wants(metadata.descriptor.ordinal, result.sub_index)) return error.InvalidChunkOutput;
+                    if (result.status == .skipped and target.wantsWithMask(mask, metadata.descriptor.ordinal, result.sub_index)) return error.InvalidChunkOutput;
                     if (result.sub_index != seen) return error.InvalidChunkOutput;
                     if (result.status == .failed and !cfg.page) return error.IncompleteChunkCoverage;
                     seen += 1;
@@ -516,6 +573,7 @@ fn chunkInputDirect(alloc: Allocator, cfg: chunking_types.Config, input: RemoteI
     fixed_cfg.text.min_chars = cfg.text.min_chars;
     if (cfg.text.target_tokens > 0) fixed_cfg.text.target_tokens = @intCast(cfg.text.target_tokens);
     if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0) fixed_cfg.text.overlap_tokens = @intCast(cfg.text.overlap_tokens);
+    fixed_cfg.text.hard_separator = cfg.text.hard_separator;
     if (cfg.text.separator.len > 0) fixed_cfg.text.separator = cfg.text.separator;
     if (cfg.audio.window_duration_ms > 0) fixed_cfg.audio.window_duration_ms = @intCast(cfg.audio.window_duration_ms);
     if (cfg.audio.overlap_duration_ms > 0) fixed_cfg.audio.overlap_duration_ms = @intCast(cfg.audio.overlap_duration_ms);
@@ -600,10 +658,11 @@ fn encodeChunkRequest(
         .model = cfg.model,
         .max_chunks = if (cfg.replay != null and !cfg.page) 1 else if (cfg.max_chunks > 0) cfg.max_chunks else null,
         .threshold = cfg.threshold,
-        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.separator.len > 0) .{
+        .text = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0 or cfg.text.min_chars > 0 or cfg.text.hard_separator or cfg.text.separator.len > 0) .{
             .target_tokens = if (cfg.text.target_tokens > 0) cfg.text.target_tokens else null,
             .overlap_tokens = if (cfg.text.target_tokens > 0 or cfg.text.overlap_tokens > 0) cfg.text.overlap_tokens else null,
             .min_chars = if (cfg.text.min_chars > 0) cfg.text.min_chars else null,
+            .hard_separator = if (cfg.text.hard_separator) true else null,
             .separator = if (cfg.text.separator.len > 0) cfg.text.separator else null,
         } else null,
         .audio = if (cfg.audio.window_duration_ms > 0 or cfg.audio.overlap_duration_ms > 0) .{
@@ -758,18 +817,27 @@ fn responsePolicy(raw: @TypeOf(@as(inference_api.ChunkEmbeddingResponse, undefin
 }
 
 fn parseModelChunkResponse(a: Allocator, body: []const u8, replay: ?chunking_types.Replay) ![]RemoteChunk {
-    return parseModelChunks(a, body, replay, false);
-}
-
-fn parseModelChunks(a: Allocator, body: []const u8, replay: ?chunking_types.Replay, paged: bool) ![]RemoteChunk {
     var parsed = try std.json.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    const response = parsed.value;
+    return decodeModelChunks(a, parsed.value, replay, false);
+}
+
+fn modelPageTerminal(response: inference_api.ChunkEmbeddingResponse) ?ChunkPage.Terminal {
+    if (response.data.len == 0 or response.next_continuation != null or (response.source_complete orelse false) or !std.mem.eql(u8, response.status, "failed")) return null;
+    const failure = response.@"error" orelse return null;
+    return ChunkPage.Terminal.fromCode(failure.code);
+}
+
+fn decodeModelChunks(a: Allocator, response: inference_api.ChunkEmbeddingResponse, replay: ?chunking_types.Replay, paged: bool) ![]RemoteChunk {
+    if (response.data.len == 0) if (response.@"error") |failure| {
+        if (ChunkPage.Terminal.fromCode(failure.code)) |terminal| return terminal.failure();
+    };
+    const terminal = modelPageTerminal(response);
     if (paged) {
-        if (response.@"error") |failure| return remoteChunkFailure(failure.code);
-        if ((!std.mem.eql(u8, response.status, "complete") and !std.mem.eql(u8, response.status, "partial")) or response.start_ordinal < 0 or response.covered_through_ordinal < response.start_ordinal or response.covered_through_ordinal - response.start_ordinal != response.data.len) return error.IncompleteChunkCoverage;
+        if (response.@"error") |failure| if (terminal == null) return remoteChunkFailure(failure.code);
+        if ((terminal == null and !std.mem.eql(u8, response.status, "complete") and !std.mem.eql(u8, response.status, "partial")) or response.start_ordinal < 0 or response.covered_through_ordinal < response.start_ordinal or response.covered_through_ordinal - response.start_ordinal != response.data.len) return error.IncompleteChunkCoverage;
     } else if (replay) |expected| {
-        if ((!std.mem.eql(u8, response.status, "complete") and !std.mem.eql(u8, response.status, "partial")) or response.gaps.len != 0 or response.data.len != 1 or response.@"error" != null or response.start_ordinal != expected.ordinal or response.covered_through_ordinal != expected.ordinal + 1 or !std.mem.eql(u8, expected.plan_id, response.plan_id) or !std.mem.eql(u8, expected.source_fingerprint, response.source_fingerprint) or !std.mem.eql(u8, expected.source_version, response.source_version)) return error.InvalidChunkReplay;
+        if ((terminal == null and !std.mem.eql(u8, response.status, "complete") and !std.mem.eql(u8, response.status, "partial")) or response.gaps.len != 0 or response.data.len != 1 or (response.@"error" != null and terminal == null) or response.start_ordinal != expected.ordinal or response.covered_through_ordinal != expected.ordinal + 1 or !std.mem.eql(u8, expected.plan_id, response.plan_id) or !std.mem.eql(u8, expected.source_fingerprint, response.source_fingerprint) or !std.mem.eql(u8, expected.source_version, response.source_version)) return error.InvalidChunkReplay;
     } else if (!std.mem.eql(u8, response.status, "complete") or response.next_continuation != null or response.gaps.len != 0 or response.start_ordinal != 0 or response.covered_through_ordinal != response.data.len) return error.IncompleteChunkCoverage;
     if (response.source_fingerprint.len != 64 or response.plan_id.len != 64 or response.model_identity.len != 64 or response.source_version.len == 0 or response.dimensions < 0) return error.InvalidChunkerResponse;
     var plan: [32]u8 = undefined;
@@ -789,8 +857,18 @@ fn parseModelChunks(a: Allocator, body: []const u8, replay: ?chunking_types.Repl
         if (!std.mem.eql(u8, item.descriptor.id, (inference_chunker.planning.Identity{ .plan = plan, .source = source }).cursor(ordinal, &cursor))) return error.InvalidChunkerResponse;
         const raw = item.descriptor.coordinates;
         var coordinates = inference_chunker.planning.Coordinates{ .kind = std.meta.stringToEnum(inference_chunker.planning.Kind, raw.kind) orelse return error.InvalidChunkerResponse };
-        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "speaker_index", "raster_width", "raster_height" }) |name| {
+        inline for (.{ "start_byte", "end_byte", "page", "start_ns", "end_ns", "first_picture", "picture_count", "start_sample", "end_sample", "sample_rate", "start_tick", "end_tick", "timescale", "page_rotation", "raster_width", "raster_height" }) |name| {
             if (@field(raw, name)) |number| @field(coordinates, name) = std.math.cast(@typeInfo(@TypeOf(@field(coordinates, name))).optional.child, number) orelse return error.InvalidChunkerResponse;
+        }
+        if (raw.speaker) |label| coordinates.speaker = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+        if (raw.speakers) |labels| {
+            var set: inference_chunker.diarization.SpeakerSet = .{};
+            for (labels) |label| {
+                const id = inference_chunker.diarization.SpeakerId.parse(label) catch return error.InvalidChunkerResponse;
+                if (id.index >= inference_chunker.diarization.max_speakers) return error.InvalidChunkerResponse;
+                set.add(@intCast(id.index));
+            }
+            coordinates.speakers = set;
         }
         var owned_pictures: ?[]u64 = null;
         defer if (owned_pictures) |pictures| a.free(pictures);
@@ -1256,6 +1334,10 @@ test "model aware media transport retains vector provenance and rejects incomple
 }
 
 fn remoteChunkFailure(code: []const u8) anyerror {
+    if (ChunkPage.Terminal.fromCode(code)) |terminal| return terminal.failure();
+    inline for (.{ error.RemoteReadBudgetExceeded, error.RemoteRequestBudgetExceeded }) |err| {
+        if (std.mem.eql(u8, code, @errorName(err))) return err;
+    }
     if (std.mem.eql(u8, code, "StaleChunkContinuation") or std.mem.eql(u8, code, "SourceVersionChanged")) return error.StaleChunkContinuation;
     if (std.mem.eql(u8, code, "EmbeddingIdentityMismatch")) return error.EmbeddingIdentityMismatch;
     return error.ChunkRequestFailed;
@@ -1264,8 +1346,11 @@ fn remoteChunkFailure(code: []const u8) anyerror {
 fn parseModelChunkPage(a: Allocator, body: []const u8, cfg: chunking_types.Config) !ChunkPage {
     var parsed = try std.json.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
-    const r = parsed.value;
-    const chunks = try parseModelChunks(a, body, cfg.replay, true);
+    return decodeModelChunkPage(a, parsed.value, cfg);
+}
+
+fn decodeModelChunkPage(a: Allocator, r: inference_api.ChunkEmbeddingResponse, cfg: chunking_types.Config) !ChunkPage {
+    const chunks = try decodeModelChunks(a, r, cfg.replay, true);
     errdefer freeRemoteChunks(a, chunks);
     const plan = try a.dupe(u8, r.plan_id);
     errdefer a.free(plan);
@@ -1281,13 +1366,13 @@ fn parseModelChunkPage(a: Allocator, body: []const u8, cfg: chunking_types.Confi
         defer a.free(outputs_json);
         observation = try (RemoteMetadata{ .descriptor = .{ .ordinal = 0, .input_tokens = 0, .coordinates = .{ .kind = .text, .start_byte = 0, .end_byte = 0 } }, .inference_id = item.descriptor.id, .source_fingerprint = r.source_fingerprint, .source_version = r.source_version, .plan_id = r.plan_id, .model = r.model, .model_identity = r.model_identity, .model_revision = r.model_revision, .task_type = r.task_type, .dimensions = @intCast(r.dimensions), .policy = try responsePolicy(r.policy), .outputs_json = outputs_json }).clone(a);
     }
-    const page = ChunkPage{ .observation = observation, .chunks = chunks, .plan_id = plan, .source_fingerprint = source, .source_version = version, .start_ordinal = @intCast(r.start_ordinal), .covered_through_ordinal = @intCast(r.covered_through_ordinal), .complete = r.source_complete orelse (std.mem.eql(u8, r.status, "complete") and r.next_continuation == null) };
+    const page = ChunkPage{ .observation = observation, .chunks = chunks, .plan_id = plan, .source_fingerprint = source, .source_version = version, .start_ordinal = @intCast(r.start_ordinal), .covered_through_ordinal = @intCast(r.covered_through_ordinal), .complete = r.source_complete orelse (std.mem.eql(u8, r.status, "complete") and r.next_continuation == null), .terminal = modelPageTerminal(r) };
     if (r.next_continuation) |next| {
         if (page.complete) return error.InvalidChunkerResponse;
         var buffer: [85]u8 = undefined;
         const expected = try std.fmt.bufPrint(&buffer, "{s}:{d}", .{ page.plan_id, page.covered_through_ordinal });
         if (!std.mem.eql(u8, expected, next)) return error.InvalidChunkerResponse;
-    } else if (!page.complete and observation == null) return error.IncompleteChunkCoverage;
+    } else if (!page.complete and observation == null and page.terminal == null) return error.IncompleteChunkCoverage;
     var gaps: usize = 0;
     for (chunks) |chunk| if (chunk.metadata.?.embedding_error != null) {
         gaps += 1;
@@ -1299,6 +1384,7 @@ fn parseModelChunkPage(a: Allocator, body: []const u8, cfg: chunking_types.Confi
 
 pub fn validateChunkPage(a: Allocator, cfg: chunking_types.Config, page: ChunkPage) !void {
     const start = if (cfg.replay) |position| position.ordinal else 0;
+    if (page.terminal != null and (page.complete or page.observation != null or page.chunks.len == 0)) return error.InvalidChunkerResponse;
     if (page.observation != null) {
         if (page.plan_id.len != 64 or page.source_fingerprint.len != 64 or page.source_version.len == 0) return error.InvalidChunkerResponse;
         var digest: [32]u8 = undefined;
@@ -1347,6 +1433,18 @@ test "model aware media pages preserve continuation coverage and partial output 
     var resumed = cfg;
     resumed.replay = .{ .plan_id = page.plan_id, .source_fingerprint = page.source_fingerprint, .source_version = page.source_version, .ordinal = 1 };
     try std.testing.expectError(error.IncompleteChunkCoverage, parseModelChunkPage(a, partial, resumed));
+    for (std.meta.tags(ChunkPage.Terminal)) |terminal| {
+        try std.testing.expectEqual(terminal.failure(), remoteChunkFailure(@errorName(terminal.failure())));
+    }
+    try std.testing.expectEqual(error.RemoteReadBudgetExceeded, remoteChunkFailure("RemoteReadBudgetExceeded"));
+    try std.testing.expectEqual(error.RemoteRequestBudgetExceeded, remoteChunkFailure("RemoteRequestBudgetExceeded"));
+    const terminal_body = try std.mem.replaceOwned(u8, a, model_page_fixture, "\"status\":\"complete\"", "\"status\":\"failed\",\"source_complete\":false,\"error\":{\"code\":\"ChunkCodedWindowBudgetExceeded\",\"message\":\"unreplayable next window\"}");
+    defer a.free(terminal_body);
+    var terminal_page = try parseModelChunkPage(a, terminal_body, cfg);
+    defer terminal_page.deinit(a);
+    try std.testing.expectEqual(ChunkPage.Terminal.coded_window_budget_exceeded, terminal_page.terminal.?);
+    try std.testing.expectEqual(@as(usize, 1), terminal_page.chunks.len);
+    try std.testing.expect(!terminal_page.complete);
     const empty = try std.mem.replaceOwned(u8, a, partial, "\"covered_through_ordinal\":1", "\"covered_through_ordinal\":0");
     defer a.free(empty);
     try std.testing.expectError(error.IncompleteChunkCoverage, parseModelChunkPage(a, empty, cfg));
@@ -1404,8 +1502,7 @@ fn parseModelChunkStream(a: Allocator, body: []const u8, cfg: chunking_types.Con
     if (start.start_ordinal != response.start_ordinal or !std.meta.eql(start.policy, response.policy) or response.data.len != 0) return error.InvalidChunkerResponse;
     if (start.dimensions) |dimensions| if (dimensions != response.dimensions) return error.InvalidChunkerResponse;
     response.data = items.items;
-    const encoded = try std.json.Stringify.valueAlloc(temporary, response, .{});
-    return parseModelChunkPage(a, encoded, cfg);
+    return decodeModelChunkPage(a, response, cfg);
 }
 
 test "model aware media NDJSON acknowledges only matching terminal coverage" {

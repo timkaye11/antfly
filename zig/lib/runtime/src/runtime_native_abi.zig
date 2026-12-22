@@ -22,9 +22,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-// Tokenizer vtables include additive token-byte decoding. Reject older
-// native handles before interpreting the added callback slot.
-pub const abi_version: u32 = 10;
+// Token-byte decoding, routing budgets and combined SQL identities require
+// matching native handles before any callback layout is interpreted.
+// The immutable state header and DB maintenance owners have new lifetime metadata.
+pub const abi_version: u32 = 14;
 pub const zig_compiler_id: u64 = stableId(builtin.zig_version_string);
 
 pub const TypeContract = extern struct {
@@ -37,7 +38,7 @@ pub const TypeContract = extern struct {
     compiler_id: u64 = zig_compiler_id,
 
     pub fn of(comptime T: type) TypeContract {
-        return .{
+        return comptime .{
             .alignment = @alignOf(T),
             .size = @sizeOf(T),
             .bit_size = @sizeOf(T) * 8,
@@ -78,7 +79,7 @@ pub const CallContract = extern struct {
         comptime Arguments: type,
         comptime Output: type,
     ) CallContract {
-        return .{
+        return comptime .{
             .method_id = stableId(method_name),
             .function = .of(Function),
             .arguments = .of(Arguments),
@@ -98,6 +99,13 @@ pub const CallContract = extern struct {
 };
 
 pub fn stableId(comptime name: []const u8) u64 {
+    return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk hashName(name);
+    };
+}
+
+fn hashName(comptime name: []const u8) u64 {
     // FNV-1a is deliberately simple and reproducible in every compilation
     // unit. Type size/alignment/bit-size are checked independently.
     var hash: u64 = 0xcbf29ce484222325;
@@ -116,6 +124,28 @@ pub fn stableId(comptime name: []const u8) u64 {
 /// recursive reflection over the large query/storage type graph materially
 /// increases analysis and code-generation time in every runtime unit.
 pub fn shallowLayoutId(comptime T: type) u64 {
+    // Descriptors depend exclusively on reflected compile-time inputs. Debug
+    // callers must not repeatedly hash long type names or entire vtables.
+    return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk computeShallowLayoutId(T);
+    };
+}
+
+/// Anonymous container types are named `Parent__struct_<N>` with an `N` that
+/// varies between compilations, so a field typed with one gives the owner and
+/// its clients different layout ids. Such fields must use a named type.
+fn requireStableFieldTypeName(comptime T: type, comptime field: []const u8, comptime Field: type) void {
+    const name = @typeName(Field);
+    for ([_][]const u8{ "__struct_", "__union_", "__enum_", "__opaque_" }) |marker| {
+        if (std.mem.indexOf(u8, name, marker) != null) @compileError(
+            "native ABI field " ++ @typeName(T) ++ "." ++ field ++ " has anonymous type " ++ name ++
+                "; declare it as a named type so its layout id is stable across compilations",
+        );
+    }
+}
+
+fn computeShallowLayoutId(comptime T: type) u64 {
     var hash: u64 = stableId(@tagName(@typeInfo(T)));
     hashInteger(&hash, @sizeOf(T));
     hashInteger(&hash, @alignOf(T));
@@ -124,6 +154,7 @@ pub fn shallowLayoutId(comptime T: type) u64 {
         .@"struct" => |structure| {
             hashBytes(&hash, @tagName(structure.layout));
             inline for (structure.field_names, structure.field_types) |reflected_name, Field| {
+                requireStableFieldTypeName(T, reflected_name, Field);
                 hashBytes(&hash, reflected_name);
                 hashBytes(&hash, @typeName(Field));
                 hashInteger(&hash, @offsetOf(T, reflected_name));

@@ -23,6 +23,7 @@
 // Partitions execute sequentially in plan order. True pipeline overlap
 // (concurrent stages) is a future extension requiring std.Thread.
 
+const tensor_transfer = @import("../execution/tensor_transfer.zig");
 const std = @import("std");
 const ml = @import("ml");
 const build_options = @import("build_options");
@@ -49,7 +50,7 @@ const partition_mod = @import("partition.zig");
 const native_partition_executor = @import("native_partition_executor.zig");
 const metal_partition_executor = @import("metal_partition_executor.zig");
 const webgpu_partition_executor = @import("webgpu_partition_executor.zig");
-const buffer_plan_mod = @import("buffer_plan.zig");
+const buffer_plan_mod = @import("../execution/buffer_plan.zig");
 const executor_stats = @import("executor_stats.zig");
 const Partition = partition_mod.Partition;
 const PartitionPlan = partition_mod.PartitionPlan;
@@ -81,16 +82,13 @@ pub const DevicePartitionPlan = struct {
     }
 };
 
-/// Result of multi-device graph execution.
-pub const MultiExecutionResult = struct {
-    /// Output tensors (same order as graph.outputs).
+/// Owned output handles, independent of optional execution diagnostics. The
+/// caller's stats sink is invocation-local and never retained by this payload.
+pub const DeviceOutputs = struct {
     outputs: []CT,
-    /// Which device produced each output.
     output_devices: []DeviceId,
-    stats: ExecutionStats = .{},
     allocator: std.mem.Allocator,
-
-    pub fn deinit(self: *MultiExecutionResult, mesh: *const DeviceMesh) void {
+    pub fn deinit(self: *DeviceOutputs, mesh: *const DeviceMesh) void {
         const trace = traceOutputsEnabled();
         for (self.outputs, self.output_devices, 0..) |ct, dev_id, idx| {
             var duplicate = false;
@@ -118,79 +116,20 @@ pub const MultiExecutionResult = struct {
     }
 };
 
-/// Transfer a tensor from one backend to another via CPU f32 buffer.
-pub fn transferTensor(
+/// Compatibility value result. Internal submissions write their large stats
+/// directly to a caller-owned sink rather than copying it through each layer.
+pub const MultiExecutionResult = struct {
+    outputs: []CT,
+    output_devices: []DeviceId,
+    stats: ExecutionStats = .{},
     allocator: std.mem.Allocator,
-    value: CT,
-    from: *const ComputeBackend,
-    to: *const ComputeBackend,
-) !CT {
-    return transferTensorWithKnownShape(allocator, value, from, to, null);
-}
+    pub fn deinit(self: *MultiExecutionResult, mesh: *const DeviceMesh) void {
+        var outputs = DeviceOutputs{ .outputs = self.outputs, .output_devices = self.output_devices, .allocator = self.allocator };
+        outputs.deinit(mesh);
+    }
+};
 
-fn transferTensorWithKnownShape(
-    allocator: std.mem.Allocator,
-    value: CT,
-    from: *const ComputeBackend,
-    to: *const ComputeBackend,
-    known_shape: ?[]const i64,
-) !CT {
-    const trace = traceTransfersEnabled();
-    if (trace) std.debug.print("graph_executor_transfer_stage: begin from={s} to={s}\n", .{ @tagName(from.kind()), @tagName(to.kind()) });
-    if (try to.copyTensorFromBackend(from, value)) |copied| return copied;
-    const runtime_shape_needed = if (known_shape) |shape| blk: {
-        for (shape) |dim| if (dim < 0) break :blk true;
-        break :blk false;
-    } else true;
-    const owned_shape_i64 = if (runtime_shape_needed) try from.tensorShape(value, allocator) else null;
-    defer if (owned_shape_i64) |shape| allocator.free(shape);
-    const shape_i64 = owned_shape_i64 orelse known_shape.?;
-    if (trace) std.debug.print("graph_executor_transfer_stage: shape_i64={any}\n", .{shape_i64});
-    const shape_i32 = try tensorShapeI32(allocator, shape_i64);
-    defer allocator.free(shape_i32);
-    if (trace) std.debug.print("graph_executor_transfer_stage: shape_i32={any}\n", .{shape_i32});
-    const dtype = from.tensorDType(value) catch |err| switch (err) {
-        error.UnsupportedTensorType => .f32,
-        else => return err,
-    };
-    switch (dtype) {
-        inline .i8, .i16, .i32, .i64, .u8, .bool_ => |tag| {
-            const exported = (try from.exportTensorData(value, allocator)) orelse return error.UnsupportedTensorType;
-            const bytes = switch (exported.payload) {
-                .bytes => |bytes| bytes,
-                .quantized_f32 => |quant| {
-                    allocator.free(quant.raw_bytes);
-                    allocator.free(quant.shape);
-                    return error.UnsupportedTensorType;
-                },
-            };
-            defer allocator.free(bytes);
-            if (exported.dtype != dtype) return error.UnsupportedTensorType;
-            if (try to.fromConstantBytes(bytes, @field(ml.graph.DType, @tagName(tag)), shape_i64)) |exact| return exact;
-            if (dtype != .i32 or bytes.len % 4 != 0) return error.UnsupportedTensorType;
-            const integers = try allocator.alloc(i32, bytes.len / 4);
-            defer allocator.free(integers);
-            for (integers, 0..) |*integer, i| integer.* = std.mem.readInt(i32, bytes[i * 4 ..][0..4], .little);
-            return (try to.fromInt32Shape(integers, shape_i32)) orelse return error.UnsupportedTensorType;
-        },
-        else => {},
-    }
-    const f32_data = try from.toFloat32(value, allocator);
-    defer allocator.free(f32_data);
-    if (trace) std.debug.print("graph_executor_transfer_stage: f32_len={d}\n", .{f32_data.len});
-    const transferred = try to.fromFloat32Shape(f32_data, shape_i32);
-    errdefer to.free(transferred);
-    if (trace) std.debug.print("graph_executor_transfer_stage: from_float32_shape_done\n", .{});
-    if (to.kind() == .metal) {
-        if (try metal_partition_executor.makeMetalDeviceResident(to, transferred)) |device_transferred| {
-            to.free(transferred);
-            if (trace) std.debug.print("graph_executor_transfer_stage: made_metal_device_resident\n", .{});
-            return device_transferred;
-        }
-    }
-    if (trace) std.debug.print("graph_executor_transfer_stage: end host_resident\n", .{});
-    return transferred;
-}
+pub const transferTensor = tensor_transfer.copy;
 
 fn graphShapeDims(shape: ml.graph.Shape, buf: *[ml.graph.shape.max_rank]i64) ![]const i64 {
     const rank = shape.rank();
@@ -199,28 +138,15 @@ fn graphShapeDims(shape: ml.graph.Shape, buf: *[ml.graph.shape.max_rank]i64) ![]
     return buf[0..rank];
 }
 
-fn traceTransfersEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_TRANSFERS", false);
-}
-
 fn traceOutputsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_OUTPUTS", false);
-}
-
-fn tensorShapeI32(allocator: std.mem.Allocator, shape: []const i64) ![]i32 {
-    const out = try allocator.alloc(i32, shape.len);
-    errdefer allocator.free(out);
-    for (shape, 0..) |dim, i| {
-        out[i] = std.math.cast(i32, dim) orelse return error.UnsupportedShape;
-    }
-    return out;
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_OUTPUTS", false);
 }
 
 /// Partitions may schedule independent branches in a different order from
 /// graph node IDs. Keep values whose graph-order last consumer runs early
 /// until request cleanup; executor fusion checks also compare these IDs, so
 /// using a backwards scheduled ID as a lifetime would be unsafe.
-fn partitionLastUses(
+pub fn partitionLastUses(
     allocator: std.mem.Allocator,
     graph: *const Graph,
     plan: *const PartitionPlan,
@@ -243,6 +169,14 @@ fn partitionLastUses(
     return result;
 }
 
+fn runtimeInputDevice(mesh: *const DeviceMesh, input: RuntimeInput) !DeviceId {
+    const owner = input.source_backend orelse return 0;
+    for (mesh.devices) |device| {
+        if (device.backend.ptr == owner.ptr and device.backend.vtable == owner.vtable) return device.id;
+    }
+    return error.RuntimeInputBackendUnavailable;
+}
+
 /// Execute a partitioned graph across a device mesh.
 ///
 /// Each partition runs on its assigned device. Cross-partition edges
@@ -255,8 +189,44 @@ pub fn executeMultiDevice(
     mesh: *const DeviceMesh,
     options: ExecuteOptions,
 ) !MultiExecutionResult {
+    var stats: ExecutionStats = undefined;
+    const outputs = try executeDeviceOutputs(allocator, graph, plan, mesh, &options, &stats);
+    return .{ .outputs = outputs.outputs, .output_devices = outputs.output_devices, .allocator = outputs.allocator, .stats = stats };
+}
+
+/// Synchronous submission. Options and the writable stats sink must outlive
+/// this call; neither pointer escapes into cached plans, tensors or resources.
+pub fn executeDeviceOutputs(
+    allocator: std.mem.Allocator,
+    graph: *const Graph,
+    plan: *const DevicePartitionPlan,
+    mesh: *const DeviceMesh,
+    options: *const ExecuteOptions,
+    stats: *ExecutionStats,
+) !DeviceOutputs {
+    const transfer_audit = @import("../execution/transfer_audit.zig");
+    var audit = transfer_audit.Audit{ .forbid_activation_readbacks = options.activation_readbacks == .forbidden };
+    const auditing = options.collect_partition_stats or audit.forbid_activation_readbacks;
+    if (audit.forbid_activation_readbacks) for (mesh.devices) |device| {
+        try transfer_audit.validateBackend(device.kind);
+    };
+    if (auditing) try transfer_audit.begin(&audit);
+    defer if (auditing) transfer_audit.end();
+    const result = try executeMultiDeviceImpl(allocator, graph, plan, mesh, options, stats);
+    if (auditing) audit.recordStats(stats);
+    return result;
+}
+
+fn executeMultiDeviceImpl(allocator: std.mem.Allocator, graph: *const Graph, plan: *const DevicePartitionPlan, mesh: *const DeviceMesh, options: *const ExecuteOptions, stats: *ExecutionStats) !DeviceOutputs {
+    stats.* = .{};
     if (options.execution_control) |control| try control.check();
     const count = graph.nodeCount();
+    // Validate ownership before querying tensor metadata or consuming inputs.
+    if (options.runtime_inputs) |inputs| for (inputs) |input| {
+        if (input.node_id >= count) return error.InvalidRuntimeInputNode;
+        const device = try runtimeInputDevice(mesh, input);
+        if (mesh.device(device) == null) return error.DeviceNotFound;
+    };
     if (count == 0 or plan.base.partitions.len == 0) {
         return .{
             .outputs = try allocator.alloc(CT, 0),
@@ -275,28 +245,22 @@ pub fn executeMultiDevice(
     @memset(value_device, 0);
 
     // Build runtime input lookup.
-    var rt_map = std.AutoHashMapUnmanaged(NodeId, CT).empty;
-    defer rt_map.deinit(allocator);
-    var donated = std.AutoHashMapUnmanaged(NodeId, void).empty;
-    defer donated.deinit(allocator);
+    var runtime_input_index = try PartitionExecutor.RuntimeInputIndex.init(allocator, options.*);
+    defer runtime_input_index.deinit(allocator);
+    const rt_map = runtime_input_index.values;
+    const donated = runtime_input_index.donated;
     var owned_runtime_transfers = std.AutoHashMapUnmanaged(NodeId, void).empty;
     defer owned_runtime_transfers.deinit(allocator);
     if (options.runtime_inputs) |inputs| {
-        for (inputs, 0..) |ri, idx| {
-            try rt_map.put(allocator, ri.node_id, ri.value);
-            if (options.donate) |donate| {
-                if (idx < donate.len and donate[idx]) {
-                    try donated.put(allocator, ri.node_id, {});
-                }
-            }
+        for (inputs) |ri| {
             values[@intCast(ri.node_id)] = ri.value;
-            value_device[@intCast(ri.node_id)] = 0;
+            value_device[@intCast(ri.node_id)] = try runtimeInputDevice(mesh, ri);
         }
     }
     errdefer {
         cleanup: for (values, 0..) |maybe_value, index| {
             const value = maybe_value orelse continue;
-            if (interpreter.isBorrowedRuntimeValue(options, value)) continue;
+            if (interpreter.isBorrowedRuntimeValue(options.*, value)) continue;
             for (values[0..index]) |prior| {
                 if (prior == value) continue :cleanup;
             }
@@ -310,15 +274,15 @@ pub fn executeMultiDevice(
     defer if (!have_cache) allocator.free(reachable);
     const graph_last_use = if (options.cached_analysis) |ca| ca.last_use else try interpreter.computeLastUse(allocator, graph, reachable);
     defer if (!have_cache) allocator.free(graph_last_use);
-    const last_use = try partitionLastUses(allocator, graph, &plan.base, reachable, graph_last_use);
-    defer allocator.free(last_use);
+    const last_use = options.cached_partition_last_use orelse try partitionLastUses(allocator, graph, &plan.base, reachable, graph_last_use);
+    defer if (options.cached_partition_last_use == null) allocator.free(last_use);
+    if (last_use.len != count) return error.InvalidCachedPartitionLastUse;
 
     var runtime_shape_tracker = try interpreter.RuntimeShapeTracker.init(allocator, graph, options.cached_analysis);
     defer runtime_shape_tracker.deinit();
     if (options.runtime_inputs) |inputs| {
-        const runtime_backend = (mesh.device(0) orelse return error.DeviceNotFound).backend;
         for (inputs) |ri| {
-            if (ri.node_id >= count) continue;
+            const runtime_backend = (mesh.device(value_device[ri.node_id]) orelse return error.DeviceNotFound).backend;
             try runtime_shape_tracker.record(runtime_backend, ri.node_id, ri.value);
         }
     }
@@ -331,15 +295,24 @@ pub fn executeMultiDevice(
         owned_graph_buffer_plan = try buffer_plan_mod.build(allocator, graph, &plan.base, .{});
         break :blk &owned_graph_buffer_plan.?;
     };
-    try graph_buffer_plan.validate(graph, &plan.base);
+    if (!options.cached_buffer_plan_validated or options.cached_buffer_plan == null) try graph_buffer_plan.validate(graph, &plan.base);
 
     // Track attention layer counter across partitions.
     var attention_layer: usize = 0;
     var pair_second: ?CT = null;
     var exec_attention = options.attention;
     const collect_stats = options.collect_partition_stats or executor_stats.enabled();
-    var exec_stats: ExecutionStats = .{};
+    const exec_stats = stats;
     const trace_partitions = tracePartitionsEnabled();
+
+    const BorrowedPartitionInput = struct {
+        node: NodeId,
+        producer_value: CT,
+        producer_device: DeviceId,
+        producer_is_owned_transfer: bool,
+    };
+    var preserved_inputs: std.ArrayList(BorrowedPartitionInput) = .empty;
+    defer preserved_inputs.deinit(allocator);
 
     // Execute each partition in order.
     for (plan.base.partitions, 0..) |part, part_idx| {
@@ -352,12 +325,29 @@ pub fn executeMultiDevice(
             printPartitionTrace("begin", graph, part, part_idx, dev_id);
         }
 
+        defer {
+            for (preserved_inputs.items) |input| {
+                if (values[input.node]) |copy| {
+                    // A partition may give the alias an output slot. That slot
+                    // retains ownership after restoring the producer binding.
+                    for (part.node_ids) |local| {
+                        if (values[local] == copy) break;
+                    } else cb.free(copy);
+                }
+                values[input.node] = input.producer_value;
+                value_device[input.node] = input.producer_device;
+                if (!input.producer_is_owned_transfer) _ = owned_runtime_transfers.remove(input.node);
+            }
+            preserved_inputs.clearRetainingCapacity();
+        }
+
         // Transfer external inputs from source device to this device.
         for (part.external_inputs) |ext_in| {
             const nid: usize = @intCast(ext_in.node_id);
             const src_val = values[nid] orelse continue;
             const src_dev = value_device[nid];
             if (src_dev != dev_id) {
+                if (options.execution_control) |control| try control.check();
                 const src_entry = mesh.device(src_dev) orelse continue;
                 if (trace_partitions) {
                     std.debug.print(
@@ -374,9 +364,23 @@ pub fn executeMultiDevice(
                         },
                     );
                 }
-                var static_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-                const static_shape = try graphShapeDims(graph.node(ext_in.node_id).output_shape, &static_shape_buf);
-                const transferred = try transferTensorWithKnownShape(allocator, src_val, src_entry.backend, cb, static_shape);
+                const runtime_input = rt_map.contains(ext_in.node_id);
+                const final_user = last_use[nid];
+                const preserve_producer = final_user >= count or
+                    (plan.base.node_assignment[final_user] != part_idx and
+                        hasLaterConsumerOnAnotherDevice(plan, part_idx + 1, ext_in.node_id, dev_id));
+                if (preserve_producer) try preserved_inputs.ensureUnusedCapacity(allocator, 1);
+                if (runtime_input) try owned_runtime_transfers.ensureUnusedCapacity(allocator, 1);
+                const planned_transfer = if (options.physical_frame) |frame|
+                    try frame.transfer(src_entry.backend, cb, src_val, ext_in.node_id, @intCast(part_idx))
+                else
+                    null;
+                const transferred = planned_transfer orelse fallback: {
+                    if (options.require_assigned_kernels) return error.UnsupportedCompiledGraphRuntime;
+                    var static_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
+                    const static_shape = try graphShapeDims(graph.node(ext_in.node_id).output_shape, &static_shape_buf);
+                    break :fallback try tensor_transfer.copyWithKnownShape(allocator, src_val, src_entry.backend, cb, static_shape);
+                };
                 if (collect_stats) exec_stats.cross_device_transfers += 1;
                 if (collect_stats and cb.kind() == .metal and metal_partition_executor.isMetalDeviceResident(cb, transferred)) {
                     exec_stats.device_resident_transfers += 1;
@@ -387,17 +391,19 @@ pub fn executeMultiDevice(
                     ext_in.node_id,
                     src_val,
                 );
-                // Keep the old value alive (other partitions may need it).
-                // Store the transferred copy as an additional ref.
-                // We'll use the transferred value for this partition's nodes.
-                values[nid] = transferred;
-                value_device[nid] = dev_id;
-                if (!source_is_borrowed_runtime_input) {
+                if (preserve_producer) {
+                    preserved_inputs.appendAssumeCapacity(.{
+                        .node = ext_in.node_id,
+                        .producer_value = src_val,
+                        .producer_device = src_dev,
+                        .producer_is_owned_transfer = owned_runtime_transfers.contains(ext_in.node_id),
+                    });
+                } else if (!source_is_borrowed_runtime_input) {
                     src_entry.backend.free(src_val);
                 }
-                if (rt_map.contains(ext_in.node_id)) {
-                    try owned_runtime_transfers.put(allocator, ext_in.node_id, {});
-                }
+                values[nid] = transferred;
+                value_device[nid] = dev_id;
+                if (runtime_input) owned_runtime_transfers.putAssumeCapacity(ext_in.node_id, {});
             }
         }
 
@@ -406,14 +412,15 @@ pub fn executeMultiDevice(
             .graph = graph,
             .backend = cb,
             .mesh = mesh,
-            .options = options,
+            .options = options.*,
             .reachable = reachable,
             .last_use = last_use,
             .partition_plan = &plan.base,
             .buffer_plan = graph_buffer_plan,
             .owned_runtime_transfers = &owned_runtime_transfers,
+            .runtime_input_index = &runtime_input_index,
             .materialize_boundary_outputs = part.backend != .metal,
-            .stats = if (collect_stats) &exec_stats else null,
+            .stats = if (collect_stats) exec_stats else null,
             .attention = if (exec_attention) |*attn| attn else null,
             .attention_layer = &attention_layer,
             .pair_second = &pair_second,
@@ -441,7 +448,7 @@ pub fn executeMultiDevice(
             // Build per-partition ExecState.
             var exec_state = interpreter.ExecState{
                 .attention_layer = attention_layer,
-                .options = options,
+                .options = options.*,
                 .last_use = last_use,
                 .pair_second = pair_second,
                 .runtime_shapes = runtime_shape_tracker.runtimeShapes(),
@@ -457,16 +464,51 @@ pub fn executeMultiDevice(
                 if (rt_map.get(node_id)) |rt_val| {
                     const current_dev = value_device[i];
                     if (current_dev != dev_id) {
+                        if (options.require_assigned_kernels) return error.UnsupportedCompiledGraphRuntime;
                         const src_entry = mesh.device(current_dev) orelse return error.DeviceNotFound;
+                        try owned_runtime_transfers.ensureUnusedCapacity(allocator, 1);
                         const transferred = try transferTensor(allocator, rt_val, src_entry.backend, cb);
                         values[i] = transferred;
-                        try owned_runtime_transfers.put(allocator, node_id, {});
+                        owned_runtime_transfers.putAssumeCapacity(node_id, {});
+                        if (collect_stats) exec_stats.runtime_input_transfers += 1;
                     } else {
                         values[i] = rt_val;
                     }
                     value_device[i] = dev_id;
                     try runtime_shape_tracker.record(cb, node_id, values[i].?);
                     if (collect_stats and part.backend == .cuda) exec_stats.planned_operator_dispatches += 1;
+                    continue;
+                }
+
+                // The ordinary frame executes a selected numerical region
+                // once at entry; its covered intermediates must never re-enter
+                // the compatibility interpreter or overwrite publications.
+                const installed = if (options.physical_frame) |frame|
+                    try @import("../execution/region_dispatch.zig").execute(frame, cb, node_id, values)
+                else
+                    null;
+                if (installed) |region| {
+                    if (region.owner.entry_node == node_id) {
+                        for (region.outputs) |output| {
+                            value_device[output.slot.node] = dev_id;
+                            try runtime_shape_tracker.record(cb, output.slot.node, values[output.slot.node].?);
+                        }
+                        if (options.execution_control) |control| try control.check();
+                        if (collect_stats) {
+                            exec_stats.runtime_region_plan_dispatches += 1;
+                            exec_stats.runtime_region_plan_active_regions += 1;
+                            exec_stats.runtime_region_plan_covered_nodes += region.owner.covered_nodes.len;
+                            exec_stats.runtime_region_plan_elided_nodes += region.owner.covered_nodes.len - 1;
+                        }
+                        for (region.owner.input_nodes) |input| {
+                            if (last_use[input] != node_id or (rt_map.contains(input) and !donated.contains(input) and !owned_runtime_transfers.contains(input))) continue;
+                            if (values[input]) |value| {
+                                const source = mesh.device(value_device[input]) orelse return error.DeviceNotFound;
+                                source.backend.free(value);
+                                values[input] = null;
+                            }
+                        }
+                    }
                     continue;
                 }
 
@@ -533,7 +575,9 @@ pub fn executeMultiDevice(
     // Collect outputs.
     const num_outputs = graph.outputs.items.len;
     const outputs = try allocator.alloc(CT, num_outputs);
+    errdefer allocator.free(outputs);
     const output_devices = try allocator.alloc(DeviceId, num_outputs);
+    errdefer allocator.free(output_devices);
 
     for (graph.outputs.items, 0..) |out_id, idx| {
         const ct = values[@intCast(out_id)] orelse return error.MissingValue;
@@ -548,11 +592,26 @@ pub fn executeMultiDevice(
                 }
             }
         }
-        if (aliases_rt) {
+        const planned_copy = if (options.physical_frame) |frame| try frame.publishLiteralOutput(out_entry.backend, out_id, ct) else null;
+        if (planned_copy) |independent| {
+            outputs[idx] = independent;
+            values[@intCast(out_id)] = independent;
+            if (!aliases_rt) {
+                var retained_elsewhere = false;
+                for (values) |other| if (other == ct) {
+                    retained_elsewhere = true;
+                    break;
+                };
+                if (!retained_elsewhere) out_entry.backend.free(ct);
+            }
+        } else if (aliases_rt) {
             const one_data: [1]f32 = .{1.0};
             const one = try out_entry.backend.fromFloat32(&one_data);
             defer out_entry.backend.free(one);
             outputs[idx] = try out_entry.backend.multiply(ct, one);
+            // The value table is the sole rollback owner until publication.
+            // The replaced runtime handle remains borrowed from the caller.
+            values[@intCast(out_id)] = outputs[idx];
         } else {
             outputs[idx] = ct;
         }
@@ -568,7 +627,7 @@ pub fn executeMultiDevice(
     // exclusively owned device buffers before returning (see
     // copyPartitionGraphOutputsToOwnedStorage), and non-Metal partitions
     // materialize boundary outputs into owned tensors.
-    var freed_values = std.AutoHashMapUnmanaged(CT, void).empty;
+    var freed_values = std.AutoHashMapUnmanaged(CT, DeviceId).empty;
     defer freed_values.deinit(allocator);
     for (0..count) |i| {
         if (values[i] == null) continue;
@@ -590,22 +649,35 @@ pub fn executeMultiDevice(
         if (aliases_output) continue;
         if (rt_map.contains(@intCast(i)) and !donated.contains(@intCast(i)) and !owned_runtime_transfers.contains(@intCast(i))) continue;
         if (freed_values.contains(values[i].?)) continue;
-        try freed_values.put(allocator, values[i].?, {});
-        const dev = value_device[i];
-        if (mesh.device(dev)) |entry| {
-            entry.backend.free(values[i].?);
-        }
+        try freed_values.put(allocator, values[i].?, value_device[i]);
+    }
+    // Finish every fallible bookkeeping allocation before retiring any value.
+    // On error the value-table rollback still sees all original owners.
+    var retired = freed_values.iterator();
+    while (retired.next()) |entry| {
+        if (mesh.device(entry.value_ptr.*)) |device| device.backend.free(entry.key_ptr.*);
     }
 
-    if (collect_stats) executor_stats.record(exec_stats);
-    if (executor_stats.enabled()) executor_stats.print(exec_stats);
+    if (collect_stats) executor_stats.record(exec_stats.*);
+    if (executor_stats.enabled()) executor_stats.print(exec_stats.*);
 
     return .{
         .outputs = outputs,
         .output_devices = output_devices,
-        .stats = exec_stats,
         .allocator = allocator,
     };
+}
+
+/// If the remaining consumers all use the current destination, that copy
+/// can become the last owner. Other devices still need the producer value.
+fn hasLaterConsumerOnAnotherDevice(plan: *const DevicePartitionPlan, start: usize, node: NodeId, destination: DeviceId) bool {
+    for (plan.base.partitions[start..], plan.device_assignment[start..]) |partition, device| {
+        if (device == destination) continue;
+        for (partition.external_inputs) |input| {
+            if (input.node_id == node) return true;
+        }
+    }
+    return false;
 }
 
 fn isBorrowedRuntimeInputValue(
@@ -623,7 +695,7 @@ fn isBorrowedRuntimeInputValue(
 }
 
 fn tracePartitionsEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_GRAPH_EXECUTOR_TRACE_PARTITIONS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GRAPH_EXECUTOR_TRACE_PARTITIONS", false);
 }
 
 fn printPartitionTrace(
@@ -849,7 +921,7 @@ test "graph backend partition executes through native partition executor path" {
     try std.testing.expectEqualSlices(f32, &.{ -1, 2, -3, 4 }, raw);
 }
 
-test "native partition executor transfers borrowed runtime input across devices" {
+test "native partition executor transfers borrowed runtime input across devices with partition transfer ownership" {
     const allocator = std.testing.allocator;
 
     var g = Graph.init(allocator);
@@ -911,6 +983,41 @@ test "native partition executor transfers borrowed runtime input across devices"
     const original = try cb_a.toFloat32(input, allocator);
     defer allocator.free(original);
     try std.testing.expectEqualSlices(f32, &input_data, original);
+
+    const AllocationProbe = struct {
+        fn run(scratch: std.mem.Allocator, graph: *const Graph, placement: *const DevicePartitionPlan, devices: *const DeviceMesh, node: NodeId, borrowed: CT) !void {
+            var executed = try executeMultiDevice(scratch, graph, placement, devices, .{
+                .runtime_inputs = &.{.{ .node_id = node, .value = borrowed }},
+            });
+            defer executed.deinit(devices);
+            try std.testing.expectEqual(@as(DeviceId, 1), executed.output_devices[0]);
+        }
+    };
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(allocator, AllocationProbe.run, .{ &g, &dpp, &mesh, x, input });
+
+    // A resident input on a non-default device needs no upload to that same
+    // device. Its owner is independent of the parameter's proposed placement.
+    const resident_input = try cb_b.fromFloat32Shape(&input_data, &.{4});
+    defer cb_b.free(resident_input);
+    var resident_result = try executeMultiDevice(allocator, &g, &dpp, &mesh, .{
+        .runtime_inputs = &.{.{ .node_id = x, .value = resident_input, .source_backend = &cb_b }},
+        .collect_partition_stats = true,
+    });
+    defer resident_result.deinit(&mesh);
+    try std.testing.expectEqual(@as(u64, 0), resident_result.stats.runtime_input_transfers);
+    try std.testing.expectEqual(@as(u64, 0), resident_result.stats.cross_device_transfers);
+    const resident_values = try cb_b.toFloat32(resident_result.outputs[0], allocator);
+    defer allocator.free(resident_values);
+    try std.testing.expectEqualSlices(f32, output, resident_values);
+
+    var absent = cb_b;
+    absent.ptr = @ptrFromInt(4096);
+    try std.testing.expectError(error.RuntimeInputBackendUnavailable, executeMultiDevice(allocator, &g, &dpp, &mesh, .{
+        .runtime_inputs = &.{.{ .node_id = x, .value = @ptrFromInt(8), .source_backend = &absent }},
+    }));
+    try std.testing.expectError(error.InvalidRuntimeInputNode, executeMultiDevice(allocator, &g, &dpp, &mesh, .{
+        .runtime_inputs = &.{.{ .node_id = @intCast(g.nodeCount()), .value = @ptrFromInt(8) }},
+    }));
 }
 
 test "multi-executor keeps metal partition outputs resident until final readback" {
@@ -980,6 +1087,22 @@ test "multi-executor keeps metal partition outputs resident until final readback
         const expected = input_value / (1.0 + @exp(-input_value));
         try std.testing.expectApproxEqAbs(expected, actual, 1e-5);
     }
+    const resident_input = try metal_cb.fromFloat32Shape(&input_data, &.{ 1, 4 });
+    defer metal_cb.free(resident_input);
+    const before = metal_cb.debugTimingSnapshot().provider;
+    var resident_result = try executeMultiDevice(allocator, &g, &dpp, &mesh, .{
+        .runtime_inputs = &.{.{ .node_id = x, .value = resident_input, .source_backend = &metal_cb }},
+        .collect_partition_stats = true,
+    });
+    defer resident_result.deinit(&mesh);
+    const after = metal_cb.debugTimingSnapshot().provider;
+    try std.testing.expectEqual(@as(u64, 0), resident_result.stats.runtime_input_transfers);
+    try std.testing.expectEqual(@as(u64, 0), resident_result.stats.cross_device_transfers);
+    try std.testing.expectEqual(before.metal_tensor_to_host_device_calls, after.metal_tensor_to_host_device_calls);
+    try std.testing.expect(metal_partition_executor.isMetalDeviceResident(&metal_cb, resident_result.outputs[0]));
+    const resident_values = try metal_cb.toFloat32(resident_result.outputs[0], allocator);
+    defer allocator.free(resident_values);
+    try std.testing.expectEqualSlices(f32, output, resident_values);
 }
 
 test "multi-executor metal graph outputs survive plan-slot reuse across executions" {
@@ -1112,4 +1235,143 @@ test "multi-executor retains inputs when partitions reorder independent consumer
     defer a.free(square_values);
     try std.testing.expectEqualSlices(f32, &.{ -1, -2, -3, -4 }, neg_values);
     try std.testing.expectEqualSlices(f32, &.{ 1, 4, 9, 16 }, square_values);
+}
+
+test "multi-executor preserves a published producer across cross-device fan-out" {
+    const a = std.testing.allocator;
+    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var source_ctx = try Context.init(a, .native, std.testing.io);
+    defer source_ctx.deinit(a);
+    var target_ctx = try Context.init(a, .native, std.testing.io);
+    defer target_ctx.deinit(a);
+    const source = source_ctx.computeBackend();
+    const target = target_ctx.computeBackend();
+    var mesh = try DeviceMesh.init(a, &.{
+        .{ .id = 0, .backend = &source, .kind = .native },
+        .{ .id = 1, .backend = &target, .kind = .native },
+    });
+    defer mesh.deinit();
+
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var b = Builder.init(&graph);
+    const x = try b.tensorConst(&.{ 1, 2, 3, 4 }, Shape.init(.f32, &.{4}));
+    const negative = try b.neg(x);
+    const square = try b.mul(x, x);
+    for ([_]NodeId{ x, negative, square }) |output| try graph.markOutput(output);
+    const incoming: []const @import("partition.zig").ExternalInput = &.{.{ .node_id = x, .source_partition = 0 }};
+    var parts = [_]Partition{
+        .{ .backend = .native, .node_ids = &.{x}, .external_inputs = &.{} },
+        .{ .backend = .native, .node_ids = &.{negative}, .external_inputs = incoming },
+        .{ .backend = .native, .node_ids = &.{square}, .external_inputs = incoming },
+    };
+    const plan = DevicePartitionPlan{
+        .base = .{ .partitions = &parts, .node_assignment = &.{ 0, 1, 2 }, .node_operator_plans = &.{ null, null, null }, .allocator = a, .owns_executors = false },
+        .device_assignment = &.{ 0, 1, 0 },
+        .allocator = a,
+    };
+    // An existing runtime binding makes the producer available before
+    // dispatch. Strict execution must decline the undeclared copy itself.
+    const bound = try source.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
+    defer source.free(bound);
+    var strict_stats: ExecutionStats = .{};
+    try std.testing.expectError(error.UnsupportedCompiledGraphRuntime, executeDeviceOutputs(a, &graph, &plan, &mesh, &.{
+        .runtime_inputs = &.{.{ .node_id = x, .value = bound }},
+        .require_assigned_kernels = true,
+        .collect_partition_stats = true,
+    }, &strict_stats));
+    try std.testing.expectEqual(@as(u64, 0), strict_stats.cross_device_transfers);
+
+    var result = try executeMultiDevice(a, &graph, &plan, &mesh, .{ .collect_partition_stats = true });
+    defer result.deinit(&mesh);
+    try std.testing.expectEqualSlices(DeviceId, &.{ 0, 1, 0 }, result.output_devices);
+    try std.testing.expectEqual(@as(u64, 1), result.stats.cross_device_transfers);
+    const expected = [_][4]f32{ .{ 1, 2, 3, 4 }, .{ -1, -2, -3, -4 }, .{ 1, 4, 9, 16 } };
+    for (result.outputs, result.output_devices, expected) |tensor, device, want| {
+        const values = try mesh.device(device).?.backend.toFloat32(tensor, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &want, values);
+    }
+
+    // With no published source and both consumers on the destination, the
+    // first copy remains the live binding until the final use.
+    _ = graph.outputs.orderedRemove(0);
+    var same_destination = plan;
+    same_destination.device_assignment = &.{ 0, 1, 1 };
+    var reused = try executeMultiDevice(a, &graph, &same_destination, &mesh, .{ .collect_partition_stats = true });
+    defer reused.deinit(&mesh);
+    try std.testing.expectEqualSlices(DeviceId, &.{ 1, 1 }, reused.output_devices);
+    try std.testing.expectEqual(@as(u64, 1), reused.stats.cross_device_transfers);
+    for (reused.outputs, expected[1..]) |tensor, want| {
+        const values = try target.toFloat32(tensor, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &want, values);
+    }
+}
+
+test "transferTensor preserves typed storage without numeric conversion" {
+    const a = std.testing.allocator;
+    var weights = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer deinitEmptyNativeWeightStore(&weights, a);
+    var compute = native_compute.NativeCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const native = compute.computeBackend();
+    const DType = @import("../backends/tensor.zig").DType;
+    const Probe = struct {
+        dtype: DType,
+        bytes: []const u8,
+        fn kind(_: *anyopaque) contracts.BackendKind {
+            return .cuda;
+        }
+        fn dtypeOf(ctx: *anyopaque, _: CT) !DType {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.dtype;
+        }
+        fn shape(_: *anyopaque, _: CT, allocator: std.mem.Allocator) ![]i64 {
+            return allocator.dupe(i64, &.{2});
+        }
+        fn exportData(ctx: *anyopaque, _: CT, allocator: std.mem.Allocator) !?ops_mod.ExportTensorData {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ .dtype = self.dtype, .payload = .{ .bytes = try allocator.dupe(u8, self.bytes) } };
+        }
+        fn numeric(_: *anyopaque, _: CT, _: std.mem.Allocator) ![]f32 {
+            return error.UnexpectedNumericConversion;
+        }
+        fn importData(ctx: *anyopaque, bytes: []const u8, dtype: ops_mod.GraphDType, _: []const i64) !?CT {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqualStrings(@tagName(self.dtype), @tagName(dtype));
+            try std.testing.expectEqualSlices(u8, self.bytes, bytes);
+            return ctx;
+        }
+        fn free(_: *anyopaque, _: CT) void {}
+    };
+    const doubles = [_]f64{ 1.0000000000000002, -1.23456789012345e100 };
+    const halves = [_]u16{ 0x7e19, 0x8000 };
+    const indices = [_]i64{ 16777219, -9007199254740993 };
+    for ([_]DType{ .f16, .bf16, .f64, .i64 }) |dtype| {
+        var probe = Probe{ .dtype = dtype, .bytes = switch (dtype) {
+            .f64 => std.mem.sliceAsBytes(&doubles),
+            .i64 => std.mem.sliceAsBytes(&indices),
+            else => std.mem.sliceAsBytes(&halves),
+        } };
+        var vtable = native.vtable.*;
+        vtable.backendKind = Probe.kind;
+        vtable.tensorDType = Probe.dtypeOf;
+        vtable.tensorShape = Probe.shape;
+        vtable.exportTensorData = Probe.exportData;
+        vtable.toFloat32 = Probe.numeric;
+        const source = ComputeBackend{ .ptr = &probe, .vtable = &vtable };
+        var target_vtable = vtable;
+        target_vtable.copyTensorFromBackend = null;
+        target_vtable.fromConstantBytes = Probe.importData;
+        target_vtable.freeTensor = Probe.free;
+        const target = ComputeBackend{ .ptr = &probe, .vtable = &target_vtable };
+        const tensor = try transferTensor(a, &probe, &source, &target);
+        defer target.free(tensor);
+        const exported = (try target.exportTensorData(tensor, a)).?;
+        defer a.free(exported.payload.bytes);
+        try std.testing.expectEqual(dtype, exported.dtype);
+        try std.testing.expectEqualSlices(u8, probe.bytes, exported.payload.bytes);
+    }
 }

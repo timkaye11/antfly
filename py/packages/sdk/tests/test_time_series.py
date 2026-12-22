@@ -11,8 +11,9 @@ def test_series_query_preserves_nanosecond_bounds_and_half_open_range():
         measurement="value",
         dimensions={"device_id": "sensor"},
     )
-    assert query["filter_query"]["conjuncts"][0]["inclusive_end"] is False
-    assert query["filter_query"]["conjuncts"][1] == {"field": "device_id", "equals": "sensor"}
+    assert "filter_query" not in query
+    assert query["query"]["bool"]["filter"][0]["inclusive_end"] is False
+    assert query["query"]["bool"]["filter"][1] == {"field": "device_id", "equals": "sensor"}
     assert query["aggregations"]["points"]["date_bounds"]["start"].endswith("000000001Z")
 
 
@@ -27,12 +28,21 @@ def test_composite_elapsed_duration():
 
 
 def test_exact_bucket_limit():
-    options = dict(
-        timestamp="ts", measurement="v", start="2026-01-01T00:00:00Z", end="2026-01-01T02:46:40Z", every="1s"
+    series_query(
+        timestamp="ts",
+        measurement="v",
+        start="2026-01-01T00:00:00Z",
+        end="2026-01-01T02:46:40Z",
+        every="1s",
     )
-    series_query(**options)
     with pytest.raises(ValueError, match="10000"):
-        series_query(**dict(options, end="2026-01-01T02:46:40.000000001Z"))
+        series_query(
+            timestamp="ts",
+            measurement="v",
+            start="2026-01-01T00:00:00Z",
+            end="2026-01-01T02:46:40.000000001Z",
+            every="1s",
+        )
 
 
 def test_series_grouping_excludes_null_keys():

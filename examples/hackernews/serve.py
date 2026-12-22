@@ -121,6 +121,7 @@ def search_request(value):
         "fields": [
             "hn_id",
             "title",
+            "url",
             "author",
             "item_type",
             "points",
@@ -325,9 +326,11 @@ class Gateway(BaseHTTPRequestHandler):
                 index = self.upstream(f"/tables/{table}/indexes/body_text", timeout=3)
                 status = index.get("status") if isinstance(index, dict) else None
                 readiness = (
-                    status.get("readiness") if isinstance(status, dict) else None
+                    status.get("milestones") if isinstance(status, dict) else None
                 )
-                if not isinstance(readiness, dict) or not readiness.get("queryable"):
+                if not isinstance(readiness, dict) or not readiness.get(
+                    "queryable", {}
+                ).get("reached"):
                     return False
             self.upstream("/sources/hackernews", timeout=3)
             return True

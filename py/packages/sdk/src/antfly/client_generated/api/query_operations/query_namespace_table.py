@@ -9,8 +9,10 @@ from ...client import AuthenticatedClient, Client
 from ...models.document_artifact_publication_failed_error import DocumentArtifactPublicationFailedError
 from ...models.error import Error
 from ...models.hierarchy_cursor_stale_error import HierarchyCursorStaleError
+from ...models.query_dependency_error import QueryDependencyError
+from ...models.query_request import QueryRequest
 from ...models.query_responses import QueryResponses
-from ...models.stateful_query_request import StatefulQueryRequest
+from ...models.retained_query_snapshot_unavailable_error import RetainedQuerySnapshotUnavailableError
 from ...models.topology_changed_error import TopologyChangedError
 from ...types import File, Response
 
@@ -20,7 +22,7 @@ def _get_kwargs(
     namespace_name: str,
     table_name: str,
     *,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> dict[str, Any]:
     headers: dict[str, Any] = {}
 
@@ -33,7 +35,7 @@ def _get_kwargs(
         ),
     }
 
-    if isinstance(body, StatefulQueryRequest):
+    if isinstance(body, QueryRequest):
         _kwargs["json"] = body.to_dict()
 
         headers["Content-Type"] = "application/json"
@@ -52,8 +54,11 @@ def _parse_response(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
     | None
 ):
@@ -63,12 +68,44 @@ def _parse_response(
         return response_200
 
     if response.status_code == 400:
-        response_400 = Error.from_dict(response.json())
+
+        def _parse_response_400(data: object) -> Error | QueryDependencyError:
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                response_400_type_0 = QueryDependencyError.from_dict(data)
+
+                return response_400_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            if not isinstance(data, dict):
+                raise TypeError()
+            response_400_type_1 = Error.from_dict(data)
+
+            return response_400_type_1
+
+        response_400 = _parse_response_400(response.json())
 
         return response_400
 
     if response.status_code == 404:
-        response_404 = Error.from_dict(response.json())
+
+        def _parse_response_404(data: object) -> Error | QueryDependencyError:
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                response_404_type_0 = QueryDependencyError.from_dict(data)
+
+                return response_404_type_0
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
+            if not isinstance(data, dict):
+                raise TypeError()
+            response_404_type_1 = Error.from_dict(data)
+
+            return response_404_type_1
+
+        response_404 = _parse_response_404(response.json())
 
         return response_404
 
@@ -76,7 +113,12 @@ def _parse_response(
 
         def _parse_response_409(
             data: object,
-        ) -> DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError:
+        ) -> (
+            DocumentArtifactPublicationFailedError
+            | HierarchyCursorStaleError
+            | RetainedQuerySnapshotUnavailableError
+            | TopologyChangedError
+        ):
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
@@ -88,16 +130,24 @@ def _parse_response(
             try:
                 if not isinstance(data, dict):
                     raise TypeError()
-                componentsschemas_query_conflict_error_type_1 = TopologyChangedError.from_dict(data)
+                componentsschemas_query_conflict_error_type_1 = RetainedQuerySnapshotUnavailableError.from_dict(data)
 
                 return componentsschemas_query_conflict_error_type_1
             except (TypeError, ValueError, AttributeError, KeyError):
                 pass
+            try:
+                if not isinstance(data, dict):
+                    raise TypeError()
+                componentsschemas_query_conflict_error_type_2 = TopologyChangedError.from_dict(data)
+
+                return componentsschemas_query_conflict_error_type_2
+            except (TypeError, ValueError, AttributeError, KeyError):
+                pass
             if not isinstance(data, dict):
                 raise TypeError()
-            componentsschemas_query_conflict_error_type_2 = DocumentArtifactPublicationFailedError.from_dict(data)
+            componentsschemas_query_conflict_error_type_3 = DocumentArtifactPublicationFailedError.from_dict(data)
 
-            return componentsschemas_query_conflict_error_type_2
+            return componentsschemas_query_conflict_error_type_3
 
         response_409 = _parse_response_409(response.json())
 
@@ -124,8 +174,11 @@ def _build_response(
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
 ]:
     return Response(
@@ -142,13 +195,16 @@ def sync_detailed(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> Response[
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
 ]:
     """Query an explicit namespace table
@@ -161,9 +217,7 @@ def sync_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -171,7 +225,7 @@ def sync_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses]
+        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | QueryDependencyError | QueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -194,13 +248,16 @@ def sync(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> (
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
     | None
 ):
@@ -214,9 +271,7 @@ def sync(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -224,7 +279,7 @@ def sync(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses
+        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | QueryDependencyError | QueryResponses
     """
 
     return sync_detailed(
@@ -242,13 +297,16 @@ async def asyncio_detailed(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> Response[
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
 ]:
     """Query an explicit namespace table
@@ -261,9 +319,7 @@ async def asyncio_detailed(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -271,7 +327,7 @@ async def asyncio_detailed(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses]
+        Response[Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | QueryDependencyError | QueryResponses]
     """
 
     kwargs = _get_kwargs(
@@ -292,13 +348,16 @@ async def asyncio(
     table_name: str,
     *,
     client: AuthenticatedClient,
-    body: StatefulQueryRequest | File,
+    body: QueryRequest | File,
 ) -> (
     Any
     | DocumentArtifactPublicationFailedError
     | HierarchyCursorStaleError
+    | RetainedQuerySnapshotUnavailableError
     | TopologyChangedError
     | Error
+    | Error
+    | QueryDependencyError
     | QueryResponses
     | None
 ):
@@ -312,9 +371,7 @@ async def asyncio(
         database_name (str):
         namespace_name (str):
         table_name (str):
-        body (StatefulQueryRequest): Stateful Antfly query request. Canonical clients use
-            graph_queries; deprecated graph_searches is retained only at the stateful public transport
-            boundary for the v0.2 transition window.
+        body (QueryRequest):
         body (File):
 
     Raises:
@@ -322,7 +379,7 @@ async def asyncio(
         httpx.TimeoutException: If the request takes longer than Client.timeout.
 
     Returns:
-        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | TopologyChangedError | Error | QueryResponses
+        Any | DocumentArtifactPublicationFailedError | HierarchyCursorStaleError | RetainedQuerySnapshotUnavailableError | TopologyChangedError | Error | Error | QueryDependencyError | QueryResponses
     """
 
     return (

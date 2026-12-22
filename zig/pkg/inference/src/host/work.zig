@@ -170,6 +170,9 @@ pub const MimeTypes = struct {
     image_png: bool = false,
     image_jpeg: bool = false,
     image_webp: bool = false,
+    image_bmp: bool = false,
+    image_gif: bool = false,
+    image_tiff: bool = false,
     audio_wav: bool = false,
     audio_mpeg: bool = false,
     audio_aac: bool = false,
@@ -226,6 +229,9 @@ pub const MimeTypes = struct {
         if (std.ascii.eqlIgnoreCase(essence, "image/png")) return self.image_png;
         if (std.ascii.eqlIgnoreCase(essence, "image/jpeg") or std.ascii.eqlIgnoreCase(essence, "image/jpg")) return self.image_jpeg;
         if (std.ascii.eqlIgnoreCase(essence, "image/webp")) return self.image_webp;
+        if (std.ascii.eqlIgnoreCase(essence, "image/bmp")) return self.image_bmp;
+        if (std.ascii.eqlIgnoreCase(essence, "image/gif")) return self.image_gif;
+        if (std.ascii.eqlIgnoreCase(essence, "image/tiff")) return self.image_tiff;
         if (std.ascii.eqlIgnoreCase(essence, "audio/wav") or std.ascii.eqlIgnoreCase(essence, "audio/x-wav")) return self.audio_wav;
         if (std.ascii.eqlIgnoreCase(essence, "audio/mpeg")) return self.audio_mpeg;
         if (std.ascii.eqlIgnoreCase(essence, "audio/aac")) return self.audio_aac;
@@ -271,6 +277,9 @@ const known_mime_fields = [_]KnownMimeField{
     .{ .field = "image_png", .value = "image/png" },
     .{ .field = "image_jpeg", .value = "image/jpeg" },
     .{ .field = "image_webp", .value = "image/webp" },
+    .{ .field = "image_bmp", .value = "image/bmp" },
+    .{ .field = "image_gif", .value = "image/gif" },
+    .{ .field = "image_tiff", .value = "image/tiff" },
     .{ .field = "audio_wav", .value = "audio/wav" },
     .{ .field = "audio_mpeg", .value = "audio/mpeg" },
     .{ .field = "audio_aac", .value = "audio/aac" },
@@ -446,6 +455,14 @@ pub fn encodedImagePixels(content_type: []const u8, bytes: []const u8) !u64 {
     return info.pixels() catch return error.InferenceDecodedPixelsExceeded;
 }
 
+pub fn encodedImagePrefixPixels(content_type: []const u8, bytes: []const u8) !u64 {
+    const essence = mimeTypeEssence(content_type) catch return error.UnsupportedInferenceMimeType;
+    if (antfly_image.inferenceFormatForMimeEssence(essence) != .webp)
+        return encodedImagePixels(content_type, bytes);
+    const info = antfly_image.inspectWebpPrefix(bytes) catch return error.InvalidInferenceMedia;
+    return info.pixels() catch return error.InferenceDecodedPixelsExceeded;
+}
+
 test "inference capabilities measure physical image pixels and MIME" {
     var png = @as([24]u8, @splat(0));
     @memcpy(png[0..8], "\x89PNG\r\n\x1a\n");
@@ -493,11 +510,13 @@ pub const TaskResourceLimits = struct {
 
 /// Inline value ownership allows plans to outlive discovery-cache entries.
 pub const RoutingToken = struct {
-    bytes: [128]u8 = undefined,
+    const max_len = 160;
+
+    bytes: [max_len]u8 = undefined,
     len: u8 = 0,
 
     pub fn init(value: []const u8) !RoutingToken {
-        if (value.len == 0 or value.len > 128)
+        if (value.len == 0 or value.len > max_len)
             return error.InvalidCapabilityRoutingToken;
         var result = RoutingToken{};
         @memcpy(result.bytes[0..value.len], value);
@@ -537,6 +556,9 @@ pub const CapabilityLease = struct {
     descriptor_revision: ?CapabilityRevision = null,
     /// Digest of URL, model, task and authorization/source headers at planning.
     scope_digest: ?[32]u8 = null,
+    /// Capacity placement was resolved for this many media items. The same
+    /// routing lease covers smaller media windows within the descriptor limits.
+    media_placement_items: ?usize = null,
 };
 
 /// Physical representation/ownership selected by the concrete executor, not
@@ -978,6 +1000,15 @@ pub fn parseInlineDataUri(uri: []const u8) !?InlineDataUri {
     };
 }
 
+pub fn inlineImageDiscoveryPrefix(uri: []const u8, buffer: []u8) !?struct { mime_type: []const u8, bytes: []const u8 } {
+    const parsed = (data_uri.parse(uri) catch return error.InvalidDataURI) orelse return null;
+    if (!parsed.has_explicit_media_type or parsed.payload.len == 0) return error.InvalidDataURI;
+    return .{
+        .mime_type = parsed.media_type,
+        .bytes = parsed.decodePrefix(buffer) catch return error.InvalidDataURI,
+    };
+}
+
 pub const DecodedInlineDataUri = struct {
     mime_type: []u8,
     data: []u8,
@@ -993,9 +1024,10 @@ pub fn decodeInlineDataUriAlloc(
     alloc: std.mem.Allocator,
     uri: []const u8,
 ) !DecodedInlineDataUri {
-    const parsed = parseInlineDataUri(uri) catch return error.InvalidDataURI;
-    if (parsed == null) return error.InvalidDataURI;
-    const decoded = data_uri.decodeAlloc(alloc, uri) catch |err| switch (err) {
+    // One validation covers both the admission rule and the decode.
+    const validated = data_uri.validate(uri) catch return error.InvalidDataURI;
+    if (!validated.parsed.has_explicit_media_type) return error.InvalidDataURI;
+    const decoded = validated.decodeAlloc(alloc) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDataURI,
     };
@@ -1020,6 +1052,7 @@ pub const DenseEmbeddingOutput = struct {
 };
 
 pub const InferenceCapabilities = struct {
+    remote_result_cardinality_declared: bool = false,
     /// Stable model/tokenizer identity, available before loading weights.
     model_revision: ?[32]u8 = null,
     /// The HTTP embed executor enforces model_revision and acknowledges it
@@ -1061,6 +1094,11 @@ pub const InferenceCapabilities = struct {
     borrowed_rasters: bool = false,
     /// Physical local transport ceilings, distinct from model codec limits.
     attachment_payload_max_bytes: ?usize = null,
+    remote_json_max_request_bytes: ?usize = null,
+    remote_framed_max_request_bytes: ?usize = null,
+    remote_framed_max_attachments: ?usize = null,
+    remote_framed_max_metadata_bytes: ?usize = null,
+    remote_framed_max_mime_bytes: ?usize = null,
     attachment_metadata_max_bytes: ?usize = null,
     /// Complete linked-worker envelope, including metadata, framing and payload.
     /// Applies even to text-only invocations with no physical attachments.
@@ -1426,6 +1464,26 @@ test "inline data URI parser validates canonical metadata" {
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:;base64,AQID"));
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:image/png;base64,YR=="));
     try std.testing.expectError(error.InvalidDataURI, parseInlineDataUri("data:image/png,%8"));
+}
+
+test "inline data URI decode validates once and rejects what the parser rejects" {
+    const alloc = std.testing.allocator;
+    var decoded = try decodeInlineDataUriAlloc(alloc, "data:image/png;charset=binary;base64,AQID");
+    defer decoded.deinit(alloc);
+    try std.testing.expectEqualStrings("image/png;charset=binary", decoded.mime_type);
+    try std.testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, decoded.data);
+    var percent = try decodeInlineDataUriAlloc(alloc, "data:image/png,%89PNG");
+    defer percent.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &.{ 0x89, 'P', 'N', 'G' }, percent.data);
+    // Every rejection is reported before the decoded copy is allocated.
+    inline for (.{
+        "https://example.invalid/image.png",
+        "data:;base64,AQID",
+        "data:image/png;base64,AQ*D",
+        "data:image/png;base64,YR==",
+        "data:image/png;base64,AQID=",
+        "data:image/png,%8",
+    }) |uri| try std.testing.expectError(error.InvalidDataURI, decodeInlineDataUriAlloc(std.testing.failing_allocator, uri));
 }
 
 test "inference capabilities keep every model family output typed" {

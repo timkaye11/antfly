@@ -797,6 +797,22 @@ pub const Logits = struct {
     start: []f32,
     end: []f32,
 
+    /// Both native and device heads return a row-major [tokens + null, 2] projection.
+    pub fn fromInterleaved(a: A, data: []const f32, rows: usize) !Logits {
+        const layout = @import("antfly_tile").layout;
+        const split = layout.InterleavedRows{ .parts = 2 };
+        if (rows == 0 or data.len != try std.math.mul(usize, rows, 2)) return error.InvalidMemorillaStates;
+        for (data) |value| if (!std.math.isFinite(value)) return error.NonFiniteMemorillaFeature;
+        const start = try a.alloc(f32, rows);
+        errdefer a.free(start);
+        const end = try a.alloc(f32, rows);
+        errdefer a.free(end);
+        for ([_][]f32{ start, end }, 0..) |column, i| {
+            try layout.copyRows(f32, data, try split.view(rows, 1, i), column, .{ .rows = rows, .cols = 1, .row_stride = 1 });
+        }
+        return .{ .allocator = a, .start = start, .end = end };
+    }
+
     pub fn deinit(self: *Logits) void {
         self.allocator.free(self.start);
         self.allocator.free(self.end);
@@ -928,16 +944,17 @@ pub fn forward(a: A, io: ?std.Io, head: *const Head, features: []const f32, coun
     const logits = try a.alloc(f32, n * 2);
     defer a.free(logits);
     try linear(io, normed, n, h, head.out_w, head.out_b, logits);
-    const start = try a.alloc(f32, n);
-    errdefer a.free(start);
-    const end = try a.alloc(f32, n);
-    errdefer a.free(end);
-    for (0..n) |row| {
-        start[row] = logits[row * 2];
-        end[row] = logits[row * 2 + 1];
-        if (!std.math.isFinite(start[row]) or !std.math.isFinite(end[row])) return error.NonFiniteMemorillaFeature;
-    }
-    return .{ .allocator = a, .start = start, .end = end };
+    return Logits.fromInterleaved(a, logits, n);
+}
+
+test "Memorilla span split preserves the null row and checks both channels" {
+    const a = std.testing.allocator;
+    var result = try Logits.fromInterleaved(a, &.{ 7, -1, 0, 4, 5, 2 }, 3);
+    defer result.deinit();
+    try std.testing.expectEqualSlices(f32, &.{ 7, 0, 5 }, result.start);
+    try std.testing.expectEqualSlices(f32, &.{ -1, 4, 2 }, result.end);
+    try std.testing.expectError(error.InvalidMemorillaStates, Logits.fromInterleaved(a, &.{1}, 1));
+    try std.testing.expectError(error.NonFiniteMemorillaFeature, Logits.fromInterleaved(a, &.{ 1, std.math.nan(f32) }, 1));
 }
 
 // --- decoding --------------------------------------------------------------------

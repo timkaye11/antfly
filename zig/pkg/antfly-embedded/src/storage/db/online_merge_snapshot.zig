@@ -324,7 +324,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
             continue;
         }
         const key_len = try number(u32, &reader, position.object, position.offset);
-        const contract = @import("relational_integrity_contract.zig");
+        const contract = @import("relational/integrity/contract.zig");
         if (key_len != contract.key_len and key_len != contract.key_len + 32) return error.SourceSnapshotCorrupt;
         const key_offset = try std.math.add(u64, position.offset, 4);
         const length_offset = try std.math.add(u64, key_offset, key_len);
@@ -422,7 +422,7 @@ pub fn executeJson(db: *DB, alloc: Allocator, scope: source.Scope, receipt: page
             break :signed source_bytes;
         } else null;
         const value = if (flags == codec.doc_value_flag_relational_row) decoded: {
-            const version = try @import("relational_store.zig").rowSchemaVersion(raw);
+            const version = try @import("relational/rows/store.zig").rowSchemaVersion(raw);
             var view = (try db.core.acquireSchemaVersionView(version)) orelse return error.UnknownSchemaVersion;
             defer view.release();
             const row = try @import("algebraic/relational_row_codec.zig").ordinalRowViewSelective(raw, view.tableSchema().*, view.physicalLayout());
@@ -516,8 +516,10 @@ fn testVectorReceiver(active_vectors: bool, full_sync: bool, transfer_proof: boo
     const receiver_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/vector-receiver", .{tmp.sub_path});
     defer alloc.free(receiver_path);
     const OpenOptions = @import("antfly_source_root").antfly_sources.physical_db.OpenOptions;
-    const donor_options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false };
-    const receiver_options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .primary_backend = .{ .lsm = .{} }, .start_optional_runtimes = false };
+    // This harness delivers committed entries directly and advances replay at
+    // explicit checkpoints; unrelated worker lock contention is not a Raft owner.
+    const donor_options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
+    const receiver_options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 3, .range_id = 3 }, .primary_backend = .{ .lsm = .{} }, .start_index_workers = false, .start_optional_runtimes = false };
     var donor = try DB.open(alloc, donor_path, donor_options);
     defer donor.close();
     var receiver = try DB.open(alloc, receiver_path, receiver_options);

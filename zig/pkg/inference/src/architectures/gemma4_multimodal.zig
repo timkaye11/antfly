@@ -19,6 +19,7 @@ const tokenizer_mod = @import("inference_tokenizer");
 const gpt_mod = @import("../models/gpt.zig");
 const gemma3_mm = @import("../pipelines/gemma3_multimodal.zig");
 const gemma4_projector = @import("gemma4_projector.zig");
+const prompt_rows = @import("../execution/decoder_prefill.zig");
 
 const ComputeBackend = ops.ComputeBackend;
 
@@ -35,36 +36,58 @@ const SpecialTokenIds = struct {
 /// use the existing image placeholder for soft slots: it is replaced by projected
 /// rows and masked from PLE, so no dynamic tokenizer vocabulary entry is needed.
 /// This preserves the same per-frame vision mask as upstream video token slots.
-pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64) ![]u8 {
+pub const VideoSoundtrack = enum { none, separate, adjacent };
+
+pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, soundtrack: VideoSoundtrack) ![]u8 {
     const marker = "<|video|>";
     const offset = std.mem.indexOf(u8, prompt, marker) orelse return error.VideoPlaceholderCountMismatch;
-    if (std.mem.indexOfPos(u8, prompt, offset + marker.len, marker) != null or timestamps_us.len == 0 or timestamps_us.len > 60) return error.VideoPlaceholderCountMismatch;
+    if (std.mem.indexOfPos(u8, prompt, offset + marker.len, marker) != null or timestamps_us.len == 0 or timestamps_us.len > @import("antfly_video").packet_sampling.gemma4_max_frames) return error.VideoPlaceholderCountMismatch;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, prompt[0..offset]);
     var last: i64 = -1;
     for (timestamps_us, 0..) |us, i| {
-        if (us < 0 or us <= last or us >= 60_000_000) return error.InvalidVideoTimestamp;
+        if (us <= last) return error.InvalidVideoTimestamp;
         last = us;
         if (i != 0) try out.append(allocator, ' ');
         var buffer: [32]u8 = undefined;
         const seconds: u64 = @intCast(@divFloor(us, 1_000_000));
         try out.appendSlice(allocator, try std.fmt.bufPrint(&buffer, "{d:0>2}:{d:0>2} <|image|>", .{ @divFloor(seconds, 60), @mod(seconds, 60) }));
     }
+    switch (soundtrack) {
+        .none => {},
+        .separate => try out.appendSlice(allocator, " <|audio|>"),
+        .adjacent => try out.appendSlice(allocator, "<|audio|>"),
+    }
     try out.appendSlice(allocator, prompt[offset + marker.len ..]);
     return out.toOwnedSlice(allocator);
 }
 
+/// DiffusionGemma uses the image delimiters and a distinct soft token for each video row.
+pub fn expandDiffusionVideoPrompt(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, rows_per_frame: []const usize) ![]u8 {
+    const frames = try expandVideoPromptText(allocator, prompt, timestamps_us, .none);
+    defer allocator.free(frames);
+    const expanded = try expandPromptText(allocator, frames, rows_per_frame, &.{});
+    defer allocator.free(expanded);
+    return std.mem.replaceOwned(u8, allocator, expanded, "<|image|>", "<|video|>");
+}
+
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
     const a = std.testing.allocator;
-    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 });
+    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, .none);
     defer a.free(result);
     try std.testing.expectEqualStrings("User: 00:00 <|image|> 00:01 <|image|> 00:59 <|image|> summarize", result);
+    const with_audio = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, .separate);
+    defer a.free(with_audio);
+    try std.testing.expectEqualStrings("00:00 <|image|> <|audio|> transcribe", with_audio);
+    const unified = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, .adjacent);
+    defer a.free(unified);
+    try std.testing.expectEqualStrings("00:00 <|image|><|audio|> transcribe", unified);
     const expanded = try expandPromptText(a, result, &.{ 2, 1, 2 }, &.{});
     defer a.free(expanded);
     try std.testing.expectEqualStrings("User: 00:00 <|image><|image|><|image|><image|> 00:01 <|image><|image|><image|> 00:59 <|image><|image|><|image|><image|> summarize", expanded);
-    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}));
-    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }));
+    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}, .none));
+    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }, .none));
 }
 
 pub fn expandPromptText(
@@ -166,48 +189,101 @@ pub fn prepareExpandedPromptEmbeddings(
     projected_images: ?*const gemma4_projector.ProjectedImages,
     projected_audio: ?*const gemma4_projector.ProjectedAudio,
 ) !gemma3_mm.PreparedPrompt {
-    return preparePromptEmbeddings(cb, allocator, tokenizer, config, expanded_token_ids, if (projected_images) |p| .{ .tokens_per_image = p.tokens_per_image, .hidden_size = p.hidden_size, .host = p.embeddings } else null, projected_audio);
+    return prepareExpandedPromptEmbeddingsFromRows(
+        cb,
+        allocator,
+        tokenizer,
+        config,
+        expanded_token_ids,
+        if (projected_images) |value| value.promptRows() else null,
+        if (projected_audio) |value| value.promptRows() else null,
+    );
 }
 
-/// Image features and the assembled language prompt remain resident. Audio,
-/// when present, is uploaded once into the same prompt without downloading it.
-pub fn prepareExpandedPromptEmbeddingsResident(
+pub fn frameVisibilityMaskBytes(rows: usize) !usize {
+    const bytes = std.math.mul(usize, rows, rows) catch return error.MemoryBudgetExceeded;
+    // CUDA's paged-attention ABI carries the byte length as a u32.
+    if (bytes > std.math.maxInt(u32)) return error.MemoryBudgetExceeded;
+    return bytes;
+}
+
+/// The unified checkpoint grants future visibility only between soft tokens
+/// belonging to the same frame. Timestamps and media delimiters stay causal.
+pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image_id: i32) ![]u8 {
+    const mask = try allocator.alloc(u8, try frameVisibilityMaskBytes(ids.len));
+    @memset(mask, 0);
+    var first: usize = 0;
+    while (first < ids.len) {
+        if (ids[first] != image_id) {
+            first += 1;
+            continue;
+        }
+        var end = first + 1;
+        while (end < ids.len and ids[end] == image_id) : (end += 1) {}
+        for (first..end) |query| @memset(mask[query * ids.len + first ..][0 .. end - first], 1);
+        first = end;
+    }
+    return mask;
+}
+
+test "unified vision visibility grants peers only within a single soft frame" {
+    try std.testing.expectError(error.MemoryBudgetExceeded, frameVisibilityMaskBytes(65_536));
+    const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4 };
+    const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
+    defer std.testing.allocator.free(mask);
+    for (0..ids.len) |q| for (0..ids.len) |k| {
+        const peers = (q >= 1 and q < 3 and k >= 1 and k < 3) or (q >= 4 and q < 7 and k >= 4 and k < 7);
+        try std.testing.expectEqual(@as(u8, @intFromBool(peers)), mask[q * ids.len + k]);
+    };
+}
+
+pub fn copyMediaPromptRows(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    prompt: ops.CT,
+    offsets: []const usize,
+    projected: prompt_rows.ProjectedInputRows,
+) !void {
+    const counts = projected.rows_per_item;
+    const width = projected.width;
+    const resident = if (projected.source == .resident) projected.source.resident.rows else null;
+    const source = resident orelse uploaded: {
+        const host = projected.source.host;
+        var rows: usize = 0;
+        for (counts) |count| rows = try std.math.add(usize, rows, count);
+        const shape = [_]i32{
+            std.math.cast(i32, rows) orelse return error.InvalidTensorShape,
+            std.math.cast(i32, width) orelse return error.InvalidTensorShape,
+        };
+        break :uploaded try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(host, &shape));
+    };
+    defer if (resident == null) cb.free(source);
+    var source_row: usize = 0;
+    for (offsets, counts) |offset, count| {
+        try cb.checkExecutionControl();
+        if (count != 0 and !try cb.copyRows2D(allocator, prompt, offset, source, source_row, count, width))
+            return error.ResidentImageOperationUnavailable;
+        source_row += count;
+    }
+}
+
+pub fn prepareExpandedPromptEmbeddingsFromRows(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
     tokenizer: tokenizer_mod.Tokenizer,
     config: gpt_mod.Config,
     expanded_token_ids: []const i32,
-    projected_images: *const gemma4_projector.ResidentProjectedImages,
-    projected_audio: ?*const gemma4_projector.ProjectedAudio,
-) !gemma3_mm.PreparedPrompt {
-    if (!cb.supportsCopyRows2D()) return error.ResidentImageOperationUnavailable;
-    return preparePromptEmbeddings(cb, allocator, tokenizer, config, expanded_token_ids, .{ .tokens_per_image = projected_images.tokens_per_image, .hidden_size = projected_images.hidden_size, .resident = projected_images.embeddings }, projected_audio);
-}
-
-const ImageFeatures = struct {
-    tokens_per_image: []const usize,
-    hidden_size: usize,
-    host: ?[]const f32 = null,
-    resident: ?ops.CT = null,
-};
-
-fn preparePromptEmbeddings(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    tokenizer: tokenizer_mod.Tokenizer,
-    config: gpt_mod.Config,
-    expanded_token_ids: []const i32,
-    projected_images: ?ImageFeatures,
-    projected_audio: ?*const gemma4_projector.ProjectedAudio,
+    projected_images: ?prompt_rows.ProjectedInputRows,
+    projected_audio: ?prompt_rows.ProjectedInputRows,
 ) !gemma3_mm.PreparedPrompt {
     if (projected_images == null and projected_audio == null) return error.NoMultimodalInputs;
-    if (projected_images) |projected| {
-        if (projected.tokens_per_image.len == 0) return error.NoImages;
-        if (projected.hidden_size != config.hidden_size) return error.InvalidTensorShape;
-    }
-    if (projected_audio) |projected| {
-        if (projected.tokens_per_audio.len == 0) return error.NoAudio;
-        if (projected.hidden_size != config.hidden_size) return error.InvalidTensorShape;
+    const projections = [_]?prompt_rows.ProjectedInputRows{ projected_images, projected_audio };
+    for (projections, 0..) |maybe, modality| {
+        const projected = maybe orelse continue;
+        if (projected.rows_per_item.len == 0) return if (modality == 0) error.NoImages else error.NoAudio;
+        try projected.validateFor(cb, config.hidden_size);
+        if (projected.source == .resident and !cb.supportsCopyRows2D())
+            return error.ResidentImageOperationUnavailable;
     }
 
     const special = try resolveSpecialTokenIds(allocator, tokenizer);
@@ -215,8 +291,8 @@ fn preparePromptEmbeddings(
     errdefer allocator.free(token_ids);
     const ple_token_ids: ?[]i64 = if (config.hasPle()) try allocator.alloc(i64, expanded_token_ids.len) else null;
     errdefer if (ple_token_ids) |ids| allocator.free(ids);
-    const image_count = if (projected_images) |projected| projected.tokens_per_image.len else 0;
-    const audio_count = if (projected_audio) |projected| projected.tokens_per_audio.len else 0;
+    const image_count = if (projected_images) |projected| projected.rows_per_item.len else 0;
+    const audio_count = if (projected_audio) |projected| projected.rows_per_item.len else 0;
     var image_offsets = try allocator.alloc(usize, image_count);
     defer allocator.free(image_offsets);
     var audio_offsets = try allocator.alloc(usize, audio_count);
@@ -253,8 +329,8 @@ fn preparePromptEmbeddings(
             switch (run_kind) {
                 .image => {
                     const projected = projected_images orelse return error.ImagePlaceholderCountMismatch;
-                    if (image_idx >= projected.tokens_per_image.len) return error.ImagePlaceholderCountMismatch;
-                    const expected = projected.tokens_per_image[image_idx];
+                    if (image_idx >= projected.rows_per_item.len) return error.ImagePlaceholderCountMismatch;
+                    const expected = projected.rows_per_item[image_idx];
                     if (idx - start != expected) return error.ImagePlaceholderCountMismatch;
                     if (start == 0 or expanded_token_ids[start - 1] != special.boi) return error.ImagePlaceholderCountMismatch;
                     if (token_id != special.eoi) return error.ImagePlaceholderCountMismatch;
@@ -263,8 +339,8 @@ fn preparePromptEmbeddings(
                 },
                 .audio => {
                     const projected = projected_audio orelse return error.AudioPlaceholderCountMismatch;
-                    if (audio_idx >= projected.tokens_per_audio.len) return error.AudioPlaceholderCountMismatch;
-                    const expected = projected.tokens_per_audio[audio_idx];
+                    if (audio_idx >= projected.rows_per_item.len) return error.AudioPlaceholderCountMismatch;
+                    const expected = projected.rows_per_item[audio_idx];
                     if (idx - start != expected) return error.AudioPlaceholderCountMismatch;
                     if (start == 0 or expanded_token_ids[start - 1] != special.boa) return error.AudioPlaceholderCountMismatch;
                     if (token_id != special.eoa) return error.AudioPlaceholderCountMismatch;
@@ -277,15 +353,15 @@ fn preparePromptEmbeddings(
     }
     if (run_start != null) return error.MultimodalPlaceholderCountMismatch;
     if (projected_images) |projected| {
-        if (image_idx != projected.tokens_per_image.len) return error.ImagePlaceholderCountMismatch;
+        if (image_idx != projected.rows_per_item.len) return error.ImagePlaceholderCountMismatch;
         var expected_soft_tokens: usize = 0;
-        for (projected.tokens_per_image) |count| expected_soft_tokens += count;
+        for (projected.rows_per_item) |count| expected_soft_tokens += count;
         if (image_soft_token_count != expected_soft_tokens) return error.ImagePlaceholderCountMismatch;
     }
     if (projected_audio) |projected| {
-        if (audio_idx != projected.tokens_per_audio.len) return error.AudioPlaceholderCountMismatch;
+        if (audio_idx != projected.rows_per_item.len) return error.AudioPlaceholderCountMismatch;
         var expected_soft_tokens: usize = 0;
-        for (projected.tokens_per_audio) |count| expected_soft_tokens += count;
+        for (projected.rows_per_item) |count| expected_soft_tokens += count;
         if (audio_soft_token_count != expected_soft_tokens) return error.AudioPlaceholderCountMismatch;
     }
 
@@ -295,64 +371,42 @@ fn preparePromptEmbeddings(
     defer cb.free(base_embeddings);
 
     const hidden_size: usize = config.hidden_size;
-    if (projected_images) |projected| if (projected.resident) |features| {
-        const scale = config.tokenEmbeddingScale();
-        const scaled = try cb.multiplyScalar(base_embeddings, scale) orelse return error.ResidentImageOperationUnavailable;
-        const input_embeddings = try cb.ensureDeviceResidentOwned(scaled);
+    const offsets = [_][]const usize{ image_offsets, audio_offsets };
+    const has_resident = for (projections) |maybe| {
+        if (maybe) |projected| if (projected.source == .resident) break true;
+    } else false;
+    const embedding_scale = config.tokenEmbeddingScale();
+    const unit_scale = std.math.approxEqAbs(f32, embedding_scale, 1.0, 1e-6);
+    const device_assembly = has_resident or (cb.kind() == .metal and cb.supportsCopyRows2D());
+    const scaled = if (device_assembly)
+        try cb.multiplyScalar(base_embeddings, if (!has_resident and unit_scale) 1.0 else embedding_scale)
+    else
+        null;
+    if (scaled) |owned| {
+        const input_embeddings = try cb.ensureDeviceResidentOwned(owned);
         errdefer cb.free(input_embeddings);
-        var source_row: usize = 0;
-        for (image_offsets, projected.tokens_per_image) |offset, count| {
-            try cb.checkExecutionControl();
-            if (!try cb.copyRows2D(allocator, input_embeddings, offset, features, source_row, count, hidden_size)) return error.ResidentImageOperationUnavailable;
-            source_row += count;
-        }
-        if (projected_audio) |audio| {
-            var rows: usize = 0;
-            for (audio.tokens_per_audio) |count| rows += count;
-            const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
-            const audio_tensor = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(audio.embeddings, &shape));
-            defer cb.free(audio_tensor);
-            source_row = 0;
-            for (audio_offsets, audio.tokens_per_audio) |offset, count| {
-                if (count > 0 and !try cb.copyRows2D(allocator, input_embeddings, offset, audio_tensor, source_row, count, hidden_size)) return error.ResidentImageOperationUnavailable;
-                source_row += count;
-            }
+        for (projections, offsets) |maybe, starts| {
+            if (maybe) |projected| try copyMediaPromptRows(cb, allocator, input_embeddings, starts, projected);
         }
         return .{ .allocator = allocator, .token_ids = token_ids, .ple_token_ids = ple_token_ids, .input_embeddings = input_embeddings, .attn_or_mask = null };
-    };
+    }
+
+    if (has_resident) return error.ResidentImageOperationUnavailable;
 
     const prompt_embeddings = try cb.toFloat32(base_embeddings, allocator);
     defer allocator.free(prompt_embeddings);
 
-    const embedding_scale = config.tokenEmbeddingScale();
-    if (!std.math.approxEqAbs(f32, embedding_scale, 1.0, 1e-6)) {
+    if (!unit_scale) {
         for (prompt_embeddings) |*value| value.* *= embedding_scale;
     }
 
-    if (projected_images) |projected| {
-        var src_token_offset: usize = 0;
-        for (image_offsets, 0..) |offset, idx| {
-            const tokens = projected.tokens_per_image[idx];
-            const dst = offset * hidden_size;
-            const src = src_token_offset * hidden_size;
-            @memcpy(
-                prompt_embeddings[dst..][0 .. tokens * hidden_size],
-                projected.host.?[src..][0 .. tokens * hidden_size],
-            );
-            src_token_offset += tokens;
-        }
-    }
-    if (projected_audio) |projected| {
-        var src_token_offset: usize = 0;
-        for (audio_offsets, 0..) |offset, idx| {
-            const tokens = projected.tokens_per_audio[idx];
-            const dst = offset * hidden_size;
-            const src = src_token_offset * hidden_size;
-            @memcpy(
-                prompt_embeddings[dst..][0 .. tokens * hidden_size],
-                projected.embeddings[src..][0 .. tokens * hidden_size],
-            );
-            src_token_offset += tokens;
+    for (projections, offsets) |maybe, starts| {
+        const projected = maybe orelse continue;
+        var source_offset: usize = 0;
+        for (starts, projected.rows_per_item) |offset, rows| {
+            const elements = rows * hidden_size;
+            @memcpy(prompt_embeddings[offset * hidden_size ..][0..elements], projected.source.host[source_offset..][0..elements]);
+            source_offset += elements;
         }
     }
 
@@ -379,7 +433,7 @@ fn resolveSpecialTokenIds(allocator: std.mem.Allocator, tokenizer: tokenizer_mod
     };
 }
 
-fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
+pub fn singleTokenId(allocator: std.mem.Allocator, tokenizer: tokenizer_mod.Tokenizer, literal: []const u8) !i32 {
     const ids = try tokenizer.encode(allocator, literal);
     defer allocator.free(ids);
     if (ids.len != 1) return error.InvalidGemma4ImageToken;
@@ -421,4 +475,48 @@ test "gemma4 expands dynamic audio token sequence" {
     const expanded = try expandPromptText(allocator, "a <|audio|> b", &.{}, &.{2});
     defer allocator.free(expanded);
     try std.testing.expectEqualStrings("a <|audio><|audio|><|audio|><audio|> b", expanded);
+}
+
+test "Metal assembles host-projected Gemma media directly on device" {
+    const helpers = @import("../ops/media_residency_test.zig");
+    const Fixture = struct {
+        fn weights(store: *@import("../ops/native_compute.zig").WeightStore) !void {
+            try helpers.putWeight(store, "model.embed_tokens.weight", &.{ 8, 4 }, 0.25);
+        }
+
+        fn check(backend: ComputeBackend, reference: ComputeBackend) !void {
+            const a = std.testing.allocator;
+            const tokenizer_json =
+                \\{"model":{"type":"BPE","unk_token":"[UNK]","vocab":{"[UNK]":0,"<|image>":1,"<|image|>":2,"<image|>":3,"<|audio>":4,"<|audio|>":5,"<audio|>":6,"text":7},"merges":[]},
+                \\"added_tokens":[
+                \\{"id":1,"content":"<|image>","special":true,"normalized":false},
+                \\{"id":2,"content":"<|image|>","special":true,"normalized":false},
+                \\{"id":3,"content":"<image|>","special":true,"normalized":false},
+                \\{"id":4,"content":"<|audio>","special":true,"normalized":false},
+                \\{"id":5,"content":"<|audio|>","special":true,"normalized":false},
+                \\{"id":6,"content":"<audio|>","special":true,"normalized":false}
+                \\]}
+            ;
+            const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, tokenizer_json);
+            defer tokenizer.deinitSelf();
+            const model: gpt_mod.Config = .{ .family = .gemma, .hidden_size = 4 };
+            const tokens = [_]i32{ 1, 2, 3, 4, 5, 6, 7 };
+            const image: prompt_rows.ProjectedInputRows = .{ .rows_per_item = &.{1}, .width = 4, .source = .{ .host = &.{ 1, 2, 3, 4 } } };
+            const audio: prompt_rows.ProjectedInputRows = .{ .rows_per_item = &.{1}, .width = 4, .source = .{ .host = &.{ 5, 6, 7, 8 } } };
+            var actual = try prepareExpandedPromptEmbeddingsFromRows(&backend, a, tokenizer.tokenizer(), model, &tokens, image, audio);
+            defer actual.deinit(&backend);
+            const actual_tensor = actual.input_embeddings orelse return error.MissingResidentPromptEmbedding;
+
+            try std.testing.expect(@import("../ops/metal_compute.zig").MetalCompute.debugHasDeviceTensor(&backend, actual_tensor));
+
+            var expected = try prepareExpandedPromptEmbeddingsFromRows(&reference, a, tokenizer.tokenizer(), model, &tokens, image, audio);
+            defer expected.deinit(&reference);
+            const have = try backend.toFloat32(actual_tensor, a);
+            defer a.free(have);
+            const want = try reference.toFloat32(expected.input_embeddings orelse return error.MissingReferencePromptEmbedding, a);
+            defer a.free(want);
+            try std.testing.expectEqualSlices(f32, want, have);
+        }
+    };
+    try helpers.onMetal(Fixture.weights, Fixture.check);
 }

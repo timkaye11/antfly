@@ -16,7 +16,6 @@
 //! Owned JSON response passed across table runtime callback boundaries.
 
 const std = @import("std");
-const graph_wire_envelope = @import("graph_wire_envelope.zig");
 
 pub const QueryResponse = struct {
     /// Internal group-query response header used to carry the storage snapshot
@@ -28,10 +27,6 @@ pub const QueryResponse = struct {
     /// empty in that case; internal/group callers continue receiving owned JSON.
     delivered_bytes: ?usize = null,
     identity_read_generation: ?u64 = null,
-    /// Dialect admitted at the public graph boundary. This is transport
-    /// metadata only: graph execution and storage always use the canonical IR.
-    graph_dialect: ?graph_wire_envelope.Dialect = null,
-
     pub fn deinit(self: *QueryResponse, alloc: std.mem.Allocator) void {
         alloc.free(self.json);
         self.* = undefined;
@@ -52,12 +47,21 @@ pub const ResultView = struct {
 /// transports to reject a response before committing headers. Backpressure and
 /// disconnects propagate through write; no background producer outlives a query.
 pub const Delivery = struct {
+    prefer_retained_snapshot: bool = false,
     ptr: *anyopaque,
     /// Optional in-process consumer of the same admitted public result. The
     /// borrow ends when consume returns; retain only caller-owned copies.
     typed_result: ?struct {
         ptr: *anyopaque,
         consume: *const fn (*anyopaque, ResultView) anyerror!void,
+    } = null,
+    /// Internal synchronous graph relation handoff. This preserves native
+    /// per-binding depth/distance without expanding the public graph schema.
+    /// The receiver must copy values before returning; the graph snapshot and
+    /// authorization lease remain owned by the producer throughout the call.
+    native_graph_result: ?struct {
+        ptr: *anyopaque,
+        consume: *const fn (*anyopaque, []const @import("../storage/db/types.zig").GraphSearchResult) anyerror!void,
     } = null,
     start_fn: *const fn (*anyopaque, usize) anyerror!void,
     write_fn: *const fn (*anyopaque, []const u8) anyerror!void,
@@ -74,6 +78,16 @@ pub const Delivery = struct {
         load: *const fn (*anyopaque, std.mem.Allocator, []@import("../storage/db/types.zig").SearchHit) anyerror!void,
         release: *const fn (*anyopaque, []@import("../storage/db/types.zig").SearchHit) void,
     } = null,
+    /// Public typed rows do not attest graph enumeration or retained query
+    /// continuation. A native graph consumer instead receives the complete
+    /// engine relation and validates truncation before publishing SQL rows.
+    pub fn forQuery(requested: ?Delivery, has_retained_cut: bool, has_graph: bool) ?Delivery {
+        const sink = requested orelse return null;
+        if (has_graph and sink.native_graph_result != null) return sink;
+        if (has_retained_cut or has_graph) return null;
+        return sink;
+    }
+
     pub const Writer = struct {
         sink: Delivery,
         buffer: [16 * 1024]u8 = undefined,

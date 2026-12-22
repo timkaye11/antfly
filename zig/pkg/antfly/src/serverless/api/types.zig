@@ -27,6 +27,10 @@ pub const MutationKind = enum(u8) {
     checkpoint = 3,
     /// Internal self-contained derived output carrying admitted source cost.
     enriched = 4,
+    /// Atomic primary postimage plus direct outputs; private WAL format v5.
+    prepared = 5,
+    /// Durable catalog transition intent; private HEAD format 8.
+    catalog = 6,
 };
 
 pub const DocumentMutation = struct {
@@ -46,6 +50,14 @@ pub const IngestBatchRequest = struct {
     namespace: []const u8,
     timestamp_ns: u64,
     mutations: []const DocumentMutation,
+    /// Append only while the namespace's latest LSN is still this one
+    /// (`VersionConflict` otherwise): the cut its version preconditions
+    /// were checked at.
+    expected_latest_lsn: ?u64 = null,
+    /// Read-modify-write of named outputs. Legacy stores compare the WAL
+    /// frontier, indexed stores validate each touched document and catalog.
+    source_cut: ?u64 = null,
+    catalog_fence: ?@import("../wal/types.zig").CatalogFence = null,
 };
 
 pub const TableUpsertMutation = struct {

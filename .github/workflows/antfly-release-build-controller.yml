@@ -18,7 +18,7 @@ env:
 jobs:
   resolve:
     name: Validate release build request
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.request.outputs.tag }}
@@ -63,9 +63,13 @@ jobs:
           current_default_head="$(git rev-parse FETCH_HEAD)"
           policy_paths=(
             .github/workflows/antfly-release-build-controller.yml
+            scripts/release/channels.json
             scripts/release/release-lines.json
             scripts/release/release_lines.py
             scripts/release/release_channels.py
+            scripts/release/release_profiles.py
+            scripts/release/release_platforms.py
+            scripts/release/platforms.json
           )
           for path in "${policy_paths[@]}"; do
             controller_blob="$(git rev-parse "$build_controller_commit:$path")"
@@ -132,6 +136,7 @@ jobs:
     uses: ./.github/workflows/antfly-artifact-build.yml
     permissions:
       contents: read
+      actions: read
       id-token: write
     with:
       tag_name: ${{ needs.resolve.outputs.tag }}

@@ -48,12 +48,38 @@ const ComputeBackend = ops_mod.ComputeBackend;
 const interpreter = @import("interpreter.zig");
 const RuntimeInput = interpreter.RuntimeInput;
 const partition_mod = @import("partition.zig");
-const buffer_plan_mod = @import("buffer_plan.zig");
+const buffer_plan_mod = @import("../execution/buffer_plan.zig");
 const metal_capabilities = @import("metal_capabilities.zig");
 const metal_partition_executor = @import("metal_partition_executor.zig");
 const device_mesh = @import("device_mesh.zig");
 const multi_executor = @import("multi_executor.zig");
 const io_compat = @import("../io/compat.zig");
+
+/// Backend-authored forward shared by top-level recordings and embedded
+/// regions. Operands are x, gate, up, down or x, packed gate/up, down.
+pub const GatedMlp = struct {
+    rows: u32,
+    hidden: u32,
+    intermediate: u32,
+    layout: enum { swiglu, packed_geglu } = .swiglu,
+
+    pub fn forward(self: GatedMlp, cb: *const ComputeBackend, args: []const CT) !CT {
+        const split = self.layout == .packed_geglu;
+        if (args.len != @as(usize, if (split) 3 else 4)) return error.InvalidProgramBinding;
+        const width = self.intermediate;
+        const projected = try cb.linearNoBias(args[0], args[1], self.rows, self.hidden, if (split) try std.math.mul(u32, 2, width) else width);
+        defer cb.free(projected);
+        const gate = if (split) try cb.sliceLastDim(projected, 0, width) else projected;
+        defer if (split) cb.free(gate);
+        const up = if (split) try cb.sliceLastDim(projected, width, 2 * width) else try cb.linearNoBias(args[0], args[2], self.rows, self.hidden, width);
+        defer cb.free(up);
+        const activated = if (split) (try cb.geluExact(gate)) orelse return error.UnsupportedOperation else try cb.silu(gate);
+        defer cb.free(activated);
+        const product = try cb.multiply(activated, up);
+        defer cb.free(product);
+        return cb.linearNoBias(product, args[args.len - 1], self.rows, width, self.hidden);
+    }
+};
 
 pub const TrainStepResult = struct {
     loss: f32,
@@ -467,6 +493,22 @@ pub const CompiledTrainSession = struct {
     cached_cuda_constants: std.AutoHashMapUnmanaged(NodeId, CT) = .empty,
     cached_cuda_constants_backend: ?*const ComputeBackend = null,
 
+    /// Compile a ComputeBackend forward once per model/shape. The caller
+    /// predeclares the runtime inputs on a fresh tracer and retains their
+    /// original node IDs for execute(). The session owns the differentiated
+    /// graph, so the tracer and recording can be released after this call.
+    pub fn initRecorded(
+        allocator: std.mem.Allocator,
+        tracer: *@import("tracing_compute.zig").TracingCompute,
+        key: u64,
+        guides: ?*@import("../plan/compute.zig").Guides,
+        model: anytype,
+        options: TrainStepOptions,
+    ) !CompiledTrainSession {
+        const id = try tracer.captureTraining(key, guides, model, .forwardLoss);
+        return init(allocator, tracer.getGraph(), id, options);
+    }
+
     pub fn init(
         allocator: std.mem.Allocator,
         graph: *const Graph,
@@ -514,6 +556,9 @@ pub const CompiledTrainSession = struct {
             profile.peak_resident_bytes = @max(profile.peak_resident_bytes, currentResidentBytes());
             compiledDiag("checkpoint done checkpoint_ms={d:.3} rss={}", .{ nsToMs(profile.checkpoint_ns), profile.peak_resident_bytes });
         }
+
+        if (options.checkpoint_config == null)
+            try ml.graph.passes.cse.shareAdjoints(allocator, &grad_result.graph, grad_result.forward_node_count);
 
         const lowered_loss = grad_result.id_map[loss_node];
         compiledDiag("mark outputs begin lowered_loss={} existing_outputs={} rss={}", .{ lowered_loss, grad_result.graph.outputs.items.len, currentResidentBytes() });
@@ -652,7 +697,7 @@ pub const CompiledTrainSession = struct {
         runtime_inputs: ?std.AutoHashMapUnmanaged(NodeId, CT),
     ) !TrainStepResult {
         if (cb.kind() != .cuda) return error.StrictCudaBackendRequired;
-        if (platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) {
+        if (platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) {
             return error.StrictCudaGraphExecutorDisabled;
         }
         return self.executeInternal(cb, runtime_inputs, true, true);
@@ -711,7 +756,7 @@ pub const CompiledTrainSession = struct {
             }
         }
 
-        if (trainingGraphExecutorParityCheckEnabled() and cb.kind() == .metal and platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and !platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) {
+        if (trainingGraphExecutorParityCheckEnabled() and cb.kind() == .metal and platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false) and !platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) {
             var direct_result = try self.executeWithDirectInterpreter(cb, rt_slice, retain_device_gradients, nowNs(), .{});
             errdefer direct_result.deinit();
             const graph_result_opt = try self.executeWithSingleMetalGraphExecutor(cb, rt_slice, retain_device_gradients, total_start, execute_start, &profile);
@@ -745,7 +790,7 @@ pub const CompiledTrainSession = struct {
         node_ids_raw: []const u8,
     ) !bool {
         if (cb.kind() != .metal) return error.TrainingGraphExecutorParityDiagnosticRequiresMetal;
-        if (!platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false)) return error.TrainingGraphExecutorUnavailable;
+        if (!platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false)) return error.TrainingGraphExecutorUnavailable;
 
         const selected = try parseParityNodeIds(self.allocator, node_ids_raw, self.graph.nodeCount());
         defer self.allocator.free(selected);
@@ -758,7 +803,7 @@ pub const CompiledTrainSession = struct {
         // parity run executes with the exact reachability/liveness of a real
         // training step — required to reproduce bugs that only manifest with
         // the full loss+gradient output set.
-        const keep_outputs = platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_KEEP_OUTPUTS", false);
+        const keep_outputs = platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_KEEP_OUTPUTS", false);
         const saved_outputs = try self.allocator.dupe(NodeId, self.graph.outputs.items);
         defer self.allocator.free(saved_outputs);
         if (!keep_outputs) self.graph.outputs.clearRetainingCapacity();
@@ -802,7 +847,7 @@ pub const CompiledTrainSession = struct {
         try submitOwnedExecutionFrame(cb, &owned_execution_frame);
 
         var diagnostics = partition_mod.CapabilityDiagnostics{};
-        var base_plan = if (platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_PARTITIONED", false))
+        var base_plan = if (platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARTITIONED", false))
             try self.buildPartitionedMetalGraphExecutorPlan(&diagnostics)
         else
             try self.buildSingleMetalGraphExecutorPlan();
@@ -835,6 +880,9 @@ pub const CompiledTrainSession = struct {
             &mesh,
             .{
                 .runtime_inputs = runtime_inputs,
+                // Share inference's primitive command frames on the opt-in
+                // Metal executor, including partitions with no fused region.
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = false,
                 .preserve_runtime_input_residency = true,
@@ -867,7 +915,7 @@ pub const CompiledTrainSession = struct {
                     diff.first_diff_index,
                 },
             );
-            if (platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_PRINT_VALUES", false) and graph_data.len > 0 and direct_data.len > 0) {
+            if (platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_PRINT_VALUES", false) and graph_data.len > 0 and direct_data.len > 0) {
                 const start = if (diff.first_diff_index != std.math.maxInt(usize)) diff.first_diff_index else 0;
                 const limit = @min(@min(direct_data.len, graph_data.len), start + 8);
                 var sample_idx = start;
@@ -884,7 +932,7 @@ pub const CompiledTrainSession = struct {
                     );
                 }
             }
-            if (platform.env.getenv("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_SAMPLE_INDICES")) |sample_raw| {
+            if (platform.env.getenv("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_SAMPLE_INDICES")) |sample_raw| {
                 var parts = std.mem.splitScalar(u8, sample_raw, ',');
                 while (parts.next()) |part_raw| {
                     const part = std.mem.trim(u8, part_raw, " \t\r\n");
@@ -1034,8 +1082,8 @@ pub const CompiledTrainSession = struct {
         profile: *TrainStepProfile,
     ) !?TrainStepResult {
         if (cb.kind() != .metal) return null;
-        if (!platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false)) return null;
-        if (platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) return null;
+        if (!platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false)) return null;
+        if (platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false)) return null;
 
         const cached = try self.cachedMetalGraphExecutorPlan(cb, profile);
         if (retain_device_gradients and !self.planKeepsGradientOutputsOnMetal(&cached.base_plan)) {
@@ -1073,6 +1121,7 @@ pub const CompiledTrainSession = struct {
                 .runtime_inputs = runtime_inputs,
                 .cached_analysis = self.analysis,
                 .cached_buffer_plan = &cached.buffer_plan,
+                .planned_device_execution = true,
                 .skip_metal_fused_patterns = trainingGraphExecutorSkipMetalFusedPatterns(),
                 .collect_partition_stats = true,
                 .preserve_runtime_input_residency = true,
@@ -1234,8 +1283,8 @@ pub const CompiledTrainSession = struct {
         if (cb.kind() != .cuda) return null;
         const graph_executor_selected = try selectCudaTrainingGraphExecutor(
             strict_cuda_execution,
-            platform.env.getenvBoolDefault("TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR", false),
-            platform.env.getenvBoolDefault("TERMITE_DISABLE_TRAINING_GRAPH_EXECUTOR", false),
+            platform.env.getenvBoolDefault("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR", false),
+            platform.env.getenvBoolDefault("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR", false),
         );
         if (!graph_executor_selected) return null;
 
@@ -1293,7 +1342,7 @@ pub const CompiledTrainSession = struct {
         cb: *const ComputeBackend,
         profile: *TrainStepProfile,
     ) !*const CachedMetalGraphExecutorPlan {
-        const partitioned = platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_PARTITIONED", false);
+        const partitioned = platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARTITIONED", false);
         if (self.cached_metal_graph_executor_plan) |*cached| {
             if (cached.partitioned == partitioned) {
                 profile.graph_executor_plan_cache_hits += 1;
@@ -1611,7 +1660,7 @@ pub const CompiledTrainSession = struct {
             const grad_ct = outputs[grad_output_idx];
             const grad_output_node = self.graph.outputs.items[grad_output_idx];
             const grad_device = mesh.device(multi_result.output_devices[grad_output_idx]) orelse return error.DeviceNotFound;
-            if (!grad_diag_emitted and platform.env.getenvBoolDefault("TERMITE_COMPILED_TRAIN_TRACE", false)) {
+            if (!grad_diag_emitted and platform.env.getenvBoolDefault("ANTFLY_COMPILED_TRAIN_TRACE", false)) {
                 grad_diag_emitted = true;
                 const grad_data_diag = try grad_device.backend.toFloat32(grad_ct, self.allocator);
                 defer self.allocator.free(grad_data_diag);
@@ -1668,7 +1717,7 @@ pub const CompiledTrainSession = struct {
         };
     }
 
-    /// TERMITE_METAL_OUTPUT_LIFETIME_DEBUG=1: after a full device drain,
+    /// ANTFLY_METAL_OUTPUT_LIFETIME_DEBUG=1: after a full device drain,
     /// read BOTH the owned graph-output copy the trainer extracts from and
     /// the ORIGINAL source buffer it was copied out of (retained by the
     /// partition executor's debug registry), printing the first values of
@@ -1897,28 +1946,28 @@ pub const CompiledTrainSession = struct {
 };
 
 fn trainingGraphExecutorParityCheckEnabled() bool {
-    return platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_CHECK", false);
+    return platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_CHECK", false);
 }
 
 fn trainingGraphExecutorSkipMetalFusedPatterns() bool {
-    return platform.env.getenvBoolDefault("TERMITE_TRAINING_GRAPH_EXECUTOR_SKIP_METAL_FUSED_PATTERNS", false);
+    return platform.env.getenvBoolDefault("ANTFLY_TRAINING_GRAPH_EXECUTOR_SKIP_METAL_FUSED_PATTERNS", false);
 }
 
 fn trainingGraphExecutorParityNodeIds() ?[]const u8 {
-    return platform.env.getenv("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_NODE_IDS");
+    return platform.env.getenv("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_NODE_IDS");
 }
 
 var graph_node_dump_done: bool = false;
 
 /// Env-gated graph node dump for parity debugging. Set
-/// `TERMITE_DUMP_GRAPH_NODES="1030-1040"` (or a comma list like
+/// `ANTFLY_DUMP_GRAPH_NODES="1030-1040"` (or a comma list like
 /// `"1031,1033,1035"`) to print, once per process, the definition of the
 /// selected nodes in the compiled training graph: op, output shape, inputs
 /// (id/op/shape, parameter names) and the full dot_general / transpose
 /// attribute configuration.
 fn maybeDumpGraphNodes(graph: *const Graph) void {
     if (graph_node_dump_done) return;
-    const raw = platform.env.getenv("TERMITE_DUMP_GRAPH_NODES") orelse return;
+    const raw = platform.env.getenv("ANTFLY_DUMP_GRAPH_NODES") orelse return;
     graph_node_dump_done = true;
     var parts = std.mem.splitScalar(u8, raw, ',');
     while (parts.next()) |part_raw| {
@@ -1976,13 +2025,13 @@ fn dumpGraphNode(graph: *const Graph, node_id: NodeId) void {
 
 // ── Graph-output truth-diff dump ───────────────────────────────────────
 //
-// TERMITE_DUMP_GRAPH_OUTPUT_VALUES=/path.jsonl writes, after every executed
+// ANTFLY_DUMP_GRAPH_OUTPUT_VALUES=/path.jsonl writes, after every executed
 // training step, one JSON line per graph output:
 //   {"step":N,"mode":"executor|interpreter","idx":I,"node":ID,"op":"add",
 //    "shape":[..],"len":L,"first4":[..],"abs_sum":S}
 // Works on BOTH the Metal graph-executor path and the direct-interpreter
 // path, so an orchestrator can run each mode once (toggling
-// TERMITE_ENABLE_TRAINING_GRAPH_EXECUTOR) into two files and diff them:
+// ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR) into two files and diff them:
 // outputs nonzero under the interpreter but zero (or differing beyond fp
 // tolerance) under the executor form the genuinely-broken set — outputs
 // zero in BOTH modes (e.g. step-1 LoRA grad_A with B=0 init) are
@@ -2069,7 +2118,7 @@ fn maybeDumpGraphOutputValues(
     outputs: []const CT,
     mode: []const u8,
 ) void {
-    const path = platform.env.getenv("TERMITE_DUMP_GRAPH_OUTPUT_VALUES") orelse return;
+    const path = platform.env.getenv("ANTFLY_DUMP_GRAPH_OUTPUT_VALUES") orelse return;
     const step_counter = if (std.mem.eql(u8, mode, "executor"))
         &graph_output_dump_steps_executor
     else
@@ -2096,23 +2145,23 @@ fn maybeDumpGraphOutputValues(
 }
 
 fn trainingGraphExecutorParityMaxGradientValues() usize {
-    return platform.env.getenvUsize("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_MAX_GRAD_VALUES") orelse 4096;
+    return platform.env.getenvUsize("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_MAX_GRAD_VALUES") orelse 4096;
 }
 
 fn trainingGraphExecutorParityLossAbsTolerance() f32 {
-    return getenvF32("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_LOSS_ATOL", 1e-5);
+    return getenvF32("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_LOSS_ATOL", 1e-5);
 }
 
 fn trainingGraphExecutorParityLossRelTolerance() f32 {
-    return getenvF32("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_LOSS_RTOL", 1e-4);
+    return getenvF32("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_LOSS_RTOL", 1e-4);
 }
 
 fn trainingGraphExecutorParityGradAbsTolerance() f32 {
-    return getenvF32("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_GRAD_ATOL", 1e-4);
+    return getenvF32("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_GRAD_ATOL", 1e-4);
 }
 
 fn trainingGraphExecutorParityGradRelTolerance() f32 {
-    return getenvF32("TERMITE_TRAINING_GRAPH_EXECUTOR_PARITY_GRAD_RTOL", 1e-3);
+    return getenvF32("ANTFLY_TRAINING_GRAPH_EXECUTOR_PARITY_GRAD_RTOL", 1e-3);
 }
 
 fn getenvF32(comptime name: [*:0]const u8, default: f32) f32 {
@@ -2393,7 +2442,7 @@ fn nsToMs(ns: u64) f64 {
 }
 
 fn compiledDiag(comptime fmt: []const u8, args: anytype) void {
-    if (!platform.env.getenvBoolDefault("TERMITE_COMPILED_TRAIN_TRACE", false)) return;
+    if (!platform.env.getenvBoolDefault("ANTFLY_COMPILED_TRAIN_TRACE", false)) return;
     std.debug.print("[compiled-train] " ++ fmt ++ "\n", args);
 }
 
@@ -2873,4 +2922,47 @@ test "trainStep emits checkpoint summary when enabled" {
 
     try std.testing.expect(result.checkpoint_summary != null);
     try std.testing.expect(result.checkpoint_summary.?.recomputable_activations > 0);
+}
+
+test "plan compute graph runs a recorded training session twice with new bindings" {
+    const tracing = @import("tracing_compute.zig");
+    const Model = struct {
+        pub fn forwardLoss(_: @This(), cb: *const ComputeBackend) !CT {
+            const x = try tracing.TracingCompute.namedRuntimeInput(cb, "x", Shape.init(.f32, &.{2}));
+            defer cb.free(x);
+            const w = try tracing.TracingCompute.namedRuntimeInput(cb, "w", Shape.init(.f32, &.{2}));
+            defer cb.free(w);
+            const y = try cb.multiply(x, w);
+            defer cb.free(y);
+            return cb.primReduceSum(y, &.{0}, &.{2});
+        }
+    };
+    const a = std.testing.allocator;
+    var session = blk: {
+        var tracer = tracing.TracingCompute.init(a);
+        defer tracer.deinit();
+        for ([_][]const u8{ "x", "w" }, 0..) |name, i| {
+            try std.testing.expectEqual(i, try tracer.bindRuntimeInputShape(name, Shape.init(.f32, &.{2})));
+        }
+        break :blk try CompiledTrainSession.initRecorded(a, &tracer, 7, null, Model{}, .{ .trainable_params = &.{"w"} });
+    };
+    defer session.deinit();
+    var ws = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    var compute = NativeCompute.init(a, &ws, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const w = try cb.fromFloat32Shape(&.{ 3, 4 }, &.{2});
+    defer cb.free(w);
+    for ([_]f32{ 2, 5 }) |v| {
+        const x = try cb.fromFloat32Shape(&.{ 1, v }, &.{2});
+        defer cb.free(x);
+        var rt = std.AutoHashMapUnmanaged(NodeId, CT){};
+        defer rt.deinit(a);
+        try rt.put(a, 0, x);
+        try rt.put(a, 1, w);
+        var result = try session.execute(&cb, rt);
+        defer result.deinit();
+        try std.testing.expectEqual(3 + 4 * v, result.loss);
+        try std.testing.expectEqualSlices(f32, &.{ 1, v }, result.gradients.get("w").?);
+    }
 }

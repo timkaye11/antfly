@@ -16,6 +16,8 @@
 //! Exact per-document accounting shared by publication and scheduling. No
 //! namespace-wide scan is needed when the policy fingerprint remains stable.
 const std = @import("std");
+const named_enrichments = @import("../catalog/named_enrichments.zig");
+const named_outputs = @import("../enrichment/named_outputs.zig");
 const Allocator = std.mem.Allocator;
 const facts = @import("document_facts.zig");
 const builder = @import("builder.zig");
@@ -33,6 +35,8 @@ pub fn fingerprint(alloc: Allocator, policy: catalog.NamespacePolicy, indexes_js
     // A version tag owns changes to projection/enrichment semantics. Policy is
     // a fixed struct, giving deterministic field ordering and explicit values.
     const encoded = try std.json.Stringify.valueAlloc(alloc, .{
+        .lexical_model = if (policy.enrichment_enabled) policy.lexical_sparse_model_preference else .deterministic_only,
+        .chunk_model = if (policy.chunk_embeddings_enabled) policy.chunk_embeddings_model_preference else .deterministic_only,
         .enrichment_enabled = policy.enrichment_enabled,
         .enrichment_pipeline_version = if (policy.enrichment_enabled) policy.enrichment_pipeline_version else 0,
         .chunk_preview_enabled = policy.chunk_preview_enabled,
@@ -44,13 +48,13 @@ pub fn fingerprint(alloc: Allocator, policy: catalog.NamespacePolicy, indexes_js
     }, .{});
     defer alloc.free(encoded);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("antfly:document-facts:semantics:v4:");
+    hash.update("antfly:document-facts:semantics:v6:");
     var len: [8]u8 = undefined;
     std.mem.writeInt(u64, &len, encoded.len, .little);
     hash.update(&len);
     hash.update(encoded);
     // Presence uses only chunked full-text source extraction. Graph aliases,
-    // metric policies, dense index options and JSON presentation cannot change
+    // metric policies and JSON presentation cannot change
     // any fact. Names/order/duplicates of equivalent chunk sources cannot
     // change their any-source-present result either.
     const chunked = try full_text_indexes.listChunkedFullTextSourcesAlloc(alloc, indexes_json);
@@ -91,6 +95,21 @@ pub fn fingerprint(alloc: Allocator, policy: catalog.NamespacePolicy, indexes_js
         std.mem.writeInt(u64, &length, field.len, .little);
         hash.update(&length);
         hash.update(field);
+    }
+    if (policy.enrichment_enabled or policy.chunk_embeddings_enabled) {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, if (indexes_json.len == 0) "{}" else indexes_json, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.InvalidTableIndexMetadata;
+        var producers: std.json.Value = .{ .object = .empty };
+        var it = parsed.value.object.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.* != .object) continue;
+            const kind = entry.value_ptr.object.get("type");
+            if (entry.value_ptr.object.contains("chunker") or (kind != null and kind.? == .string and std.mem.eql(u8, kind.?.string, "embeddings"))) try producers.object.put(parsed.arena.allocator(), entry.key_ptr.*, entry.value_ptr.*);
+        }
+        const canonical = try @import("antfly_local_sources").storage_db_document_content_hash.canonicalJsonValueAlloc(alloc, producers);
+        defer alloc.free(canonical);
+        hash.update(canonical);
     }
     return hash.finalResult();
 }
@@ -143,7 +162,7 @@ pub fn needsRebuild(alloc: Allocator, root: facts.Root, policy: catalog.Namespac
     return !std.mem.eql(u8, &root.policy_fingerprint, &try fingerprint(alloc, policy, indexes_json));
 }
 
-pub const Flags = struct { present: u3, pending: u4, body_has_dependencies: bool = false };
+pub const Flags = struct { present: u3, pending: u4, body_has_dependencies: bool = false, named_pending: bool = false };
 pub fn outputsFromCountsAlloc(alloc: Allocator, counts: [7]u64, requested: builder.DerivedOutputDetectionSelection) !sources.MaterializedDerivedOutputs {
     var outputs = std.ArrayListUnmanaged(sources.DerivedOutputDescriptor).empty;
     errdefer {
@@ -173,13 +192,24 @@ pub const Context = struct {
     policy: catalog.NamespacePolicy,
     chunked_sources: []full_text_indexes.ChunkedFullTextSource,
     media_fields: [][]const u8,
+    prepared_catalog: [32]u8,
+    /// Named enrichments (#1791); admission validated them, so a table whose
+    /// stored declarations no longer parse simply schedules none.
+    named: named_enrichments.Declarations = .{},
 
     pub fn init(alloc: Allocator, policy: catalog.NamespacePolicy, indexes_json: []const u8) !Context {
         const fields = try mediaFields(alloc, indexes_json);
         errdefer freeMediaFields(alloc, fields);
-        return .{ .alloc = alloc, .policy = policy, .media_fields = fields, .chunked_sources = try full_text_indexes.listChunkedFullTextSourcesAlloc(alloc, indexes_json) };
+        const digest = try fingerprint(alloc, policy, indexes_json);
+        var named = named_enrichments.parseAlloc(alloc, indexes_json) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => named_enrichments.Declarations{},
+        };
+        errdefer named.deinit(alloc);
+        return .{ .alloc = alloc, .policy = policy, .prepared_catalog = digest, .media_fields = fields, .named = named, .chunked_sources = try full_text_indexes.listChunkedFullTextSourcesAlloc(alloc, indexes_json) };
     }
     pub fn deinit(self: *Context) void {
+        self.named.deinit(self.alloc);
         freeMediaFields(self.alloc, self.media_fields);
         full_text_indexes.freeChunkedFullTextSources(self.alloc, self.chunked_sources);
         self.* = undefined;
@@ -193,6 +223,7 @@ pub const Context = struct {
             defer self.alloc.free(text);
             has_chunk_preview = text.len > 0;
         }
+        const stale_prepared = if (projection.prepared_catalog) |digest| !std.mem.eql(u8, &digest, &self.prepared_catalog) else false;
         const policy = self.policy;
         const needs_text = policy.enrichment_enabled or policy.chunk_preview_enabled or policy.rerank_terms_enabled or
             (policy.chunk_embeddings_enabled and projection.chunk_preview == null);
@@ -201,16 +232,17 @@ pub const Context = struct {
             defer self.alloc.free(normalized);
             break :text normalized.len > 0;
         } else false;
-        const has_chunk_source = projection.chunk_embeddings_pending or projection.model_media_source_present or (if (projection.chunk_preview) |chunks| chunks.len > 0 else has_text);
+        const has_chunk_source = projection.chunk_embeddings_pending or projection.chunk_embeddings_terminal or projection.model_media_source_present or (if (projection.chunk_preview) |chunks| chunks.len > 0 else has_text);
         return .{
+            .named_pending = try named_outputs.needsGeneration(self.alloc, self.named, doc.body),
             .body_has_dependencies = projection.has_media_checkpoint,
             .present = @as(u3, @intFromBool(has_chunk_preview)) |
                 (@as(u3, @intFromBool(projection.chunk_embeddings != null)) << 1) |
                 (@as(u3, @intFromBool(projection.rerank_terms != null)) << 2),
-            .pending = @as(u4, @intFromBool(policy.enrichment_enabled and has_text and (projection.lexical_sparse_version == null or projection.lexical_sparse_version.? < policy.enrichment_pipeline_version))) |
-                (@as(u4, @intFromBool(policy.chunk_preview_enabled and has_text and (projection.chunk_preview_version == null or projection.chunk_preview_version.? < policy.chunk_preview_pipeline_version))) << 1) |
-                (@as(u4, @intFromBool(policy.chunk_embeddings_enabled and has_chunk_source and (projection.chunk_embeddings_pending or projection.chunk_embeddings_version == null or projection.chunk_embeddings_version.? < policy.chunk_embeddings_pipeline_version))) << 2) |
-                (@as(u4, @intFromBool(policy.rerank_terms_enabled and has_text and (projection.rerank_terms_version == null or projection.rerank_terms_version.? < policy.rerank_terms_pipeline_version))) << 3),
+            .pending = @as(u4, @intFromBool(policy.enrichment_enabled and has_text and (stale_prepared or projection.lexical_sparse_version == null or projection.lexical_sparse_version.? < policy.enrichment_pipeline_version))) |
+                (@as(u4, @intFromBool(policy.chunk_preview_enabled and has_text and (stale_prepared or projection.chunk_preview_version == null or projection.chunk_preview_version.? < policy.chunk_preview_pipeline_version))) << 1) |
+                (@as(u4, @intFromBool(policy.chunk_embeddings_enabled and has_chunk_source and (stale_prepared or projection.chunk_embeddings_pending or projection.chunk_embeddings_version == null or projection.chunk_embeddings_version.? < policy.chunk_embeddings_pipeline_version))) << 2) |
+                (@as(u4, @intFromBool(policy.rerank_terms_enabled and has_text and (stale_prepared or projection.rerank_terms_version == null or projection.rerank_terms_version.? < policy.rerank_terms_pipeline_version))) << 3),
         };
     }
 };
@@ -281,6 +313,8 @@ pub fn publishAlloc(
     var source = if (rebuild) facts.Root{ .domain = pages.domain, .policy_fingerprint = policy_hash } else previous.?;
     source.packed_records = source.packed_records or (pages.artifacts.point_read_blocks and pages.artifacts.canonical_point_bodies);
     source.inline_leaf_format = source.inline_leaf_format or (source.packed_records and pages.artifacts.inline_fact_leaves);
+    // Tables with named enrichments index their pending outputs (#1791).
+    if (rebuild) source.named_format = context.named.configs.len != 0;
     var cache = tree.Cache{ .alloc = alloc, .underlying = pages.store() };
     defer cache.deinit();
     var pending = PendingBodies{ .alloc = alloc, .pages = pages };
@@ -297,6 +331,7 @@ pub fn publishAlloc(
         }
     } else {
         for (mutations.?) |mutation| {
+            if (mutation.kind == .catalog) continue;
             try pages.cancellation.check();
             const entry = try seen.getOrPut(alloc, mutation.doc_id);
             if (entry.found_existing) continue;
@@ -339,7 +374,7 @@ fn makeFact(alloc: Allocator, pages: *page_store.PageStore, store: tree.Store, p
     const audit_json = if (doc.stored_body == null and !flags.body_has_dependencies) try @import("../enrichment/media_audit.zig").buildAlloc(alloc, doc.body) else null;
     defer if (audit_json) |json| alloc.free(json);
     const audit = if (audit_json) |json| try facts.putBody(alloc, pages, json) else null;
-    return .{ .canonical_body = canonical, .inline_payload = if (canonical or (pages.artifacts.inline_point_bodies and eligible and (if (body.pack) |pack| pack.leaf_records == 0 else true))) physical else null, .body = body, .media_audit = audit, .source_input_bytes = doc.source_input_bytes, .body_has_dependencies = doc.stored_body != null or flags.body_has_dependencies, .last_lsn = doc.last_lsn, .last_timestamp_ns = doc.last_timestamp_ns, .present = flags.present, .pending = flags.pending };
+    return .{ .canonical_body = canonical, .inline_payload = if (canonical or (pages.artifacts.inline_point_bodies and eligible and (if (body.pack) |pack| pack.leaf_records == 0 else true))) physical else null, .body = body, .media_audit = audit, .source_input_bytes = doc.source_input_bytes, .body_has_dependencies = doc.stored_body != null or flags.body_has_dependencies, .last_lsn = doc.last_lsn, .last_timestamp_ns = doc.last_timestamp_ns, .present = flags.present, .pending = flags.pending, .named_pending = flags.named_pending };
 }
 
 fn findDocument(docs: []const materializer.Document, id: []const u8) ?materializer.Document {
@@ -734,6 +769,8 @@ test "model aware media serverless pending facts retain empty vector failures an
     const policy = catalog.NamespacePolicy{ .chunk_embeddings_enabled = true, .chunk_embeddings_pipeline_version = 2 };
     const retry = try flagsForDocumentAlloc(a, .{ .doc_id = @constCast("doc"), .last_lsn = 0, .last_timestamp_ns = 0, .body = @constCast("{\"text\":\"\",\"chunk_preview\":[],\"_enrichment\":{\"chunk_embeddings_pending\":true}}") }, policy, "{}");
     try std.testing.expect(retry.pending & 4 != 0);
+    const blocked = try flagsForDocumentAlloc(a, .{ .doc_id = @constCast("doc"), .last_lsn = 0, .last_timestamp_ns = 0, .body = @constCast("{\"chunk_preview\":[],\"_enrichment\":{\"chunk_embeddings_version\":2,\"chunk_embeddings_terminal_error\":\"ChunkCodedWindowBudgetExceeded\"}}") }, policy, "{}");
+    try std.testing.expect(blocked.pending & 4 != 0);
     const initial = try flagsForDocumentAlloc(a, .{ .doc_id = @constCast("doc"), .last_lsn = 0, .last_timestamp_ns = 0, .body = @constCast("{\"text\":\"\",\"clip\":{\"uri\":\"s3://bucket/clip\"}}") }, policy, "{\"dense\":{\"field\":\"clip\",\"embedder\":{\"provider\":\"antfly\"}}}");
     try std.testing.expect(initial.pending & 4 != 0);
 }

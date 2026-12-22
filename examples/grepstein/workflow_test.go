@@ -261,18 +261,18 @@ func TestExplorerHasFixedReadOnlyQueryBoundary(t *testing.T) {
 func TestCompleteReadinessRequiresEveryShardAndServingMilestone(t *testing.T) {
 	for _, payload := range []string{
 		`{}`,
-		`{"status":{"readiness":{"complete":true,"queryable":true}}}`,
-		`{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":false}}}}`,
+		`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}`,
+		`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":false}}}}}`,
 	} {
 		if ready, err := indexComplete([]byte(payload)); err != nil || ready {
 			t.Fatalf("incomplete readiness accepted: %s %v", payload, err)
 		}
 	}
-	complete := []byte(`{"status":{"readiness":{"complete":true,"queryable":true}},"shard_status":{"one":{"readiness":{"complete":true,"queryable":true}}}}`)
+	complete := []byte(`{"status":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}},"shard_status":{"one":{"milestones":{"complete":{"reached":true},"queryable":{"reached":true}}}}}`)
 	if ready, err := indexComplete(complete); err != nil || !ready {
 		t.Fatal("complete readiness rejected")
 	}
-	if _, err := indexComplete([]byte(`{"status":{"readiness":{"state":"failed","pending_reasons":["provider_failed"]}}}`)); err == nil {
+	if _, err := indexComplete([]byte(`{"status":{"readiness_state":"failed","pending_reasons":["provider_failed"]}}`)); err == nil {
 		t.Fatal("terminal provider failure was hidden")
 	}
 }
@@ -368,11 +368,15 @@ func TestVertexOCRProfilePinsModelAndCompatibleLocation(t *testing.T) {
 			} `json:"ocr"`
 		} `json:"config"`
 	}
-	if err := json.Unmarshal([]byte(units["producer_json"].(string)), &producer); err != nil {
+	encoded, err := json.Marshal(units["producer"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encoded, &producer); err != nil {
 		t.Fatal(err)
 	}
 	reader := producer.Config.OCR.Reader
-	if reader.Model != "gemini-3.8-flash" || reader.Location != "global" || reader.MaxTokens != 32768 {
+	if reader.Model != "gemini-3.8-flash" || reader.Location != "global" || reader.MaxTokens != 0 || units["execution"].(map[string]any)["max_output_tokens_per_item"] != uint32(32768) {
 		t.Fatalf("OCR profile must persist its model, location and output budget: %+v", reader)
 	}
 }
@@ -399,11 +403,7 @@ func TestSourceConnectionIsNativeProducerConfiguration(t *testing.T) {
 				t.Fatal(err)
 			}
 			enrichments := indexes[corpusTextIndex].(map[string]any)["enrichments"].([]any)
-			raw := enrichments[0].(map[string]any)["producer_json"].(string)
-			var producer map[string]any
-			if err := json.Unmarshal([]byte(raw), &producer); err != nil {
-				t.Fatal(err)
-			}
+			producer := enrichments[0].(map[string]any)["producer"].(map[string]any)
 			config := producer["config"].(map[string]any)
 			if config["credentials"] != "cloud-gcs-originals" {
 				t.Fatal("source connection not passed to native extraction")
@@ -447,6 +447,7 @@ func TestNativeGrepUsesExtractionUnitsWithoutReingestion(t *testing.T) {
 		Tables []struct {
 			Table   string
 			Streams []struct {
+				LocationProjection     []string `json:"location_projection"`
 				Artifact, Index, Field string
 				Default                bool
 			}
@@ -461,5 +462,8 @@ func TestNativeGrepUsesExtractionUnitsWithoutReingestion(t *testing.T) {
 	streams := config.Tables[0].Streams
 	if len(streams) != 2 || streams[0].Artifact != corpusUnits || !streams[0].Default || streams[1].Default {
 		t.Fatal("default lexical evidence must be nonoverlapping native units")
+	}
+	if strings.Join(streams[0].LocationProjection, ",") != "page_number,page_label,page_bbox,page_rotation,char_start,char_end" || len(streams[1].LocationProjection) != 0 {
+		t.Fatal("expected compact PDF page locations")
 	}
 }

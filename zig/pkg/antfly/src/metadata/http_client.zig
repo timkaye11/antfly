@@ -51,6 +51,8 @@ const RetryPolicy = enum {
     replay_safe,
     /// Retry only failures that prove the server did not admit the mutation.
     at_most_once,
+    /// Repeat the same expected/replacement pair after a definite loss.
+    pinned_table_definition,
 };
 
 /// One monotonic budget shared by every transport and not-leader retry in a
@@ -101,7 +103,7 @@ fn isUriUnreserved(ch: u8) bool {
         ch == '-' or ch == '.' or ch == '_' or ch == '~';
 }
 
-fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
+pub fn percentEncodePathComponent(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     for (value) |ch| {
@@ -470,6 +472,162 @@ pub const MetadataHttpClient = struct {
         return try self.fetchRoutingSnapshotAt(base_uri, .POST, path, body, budget);
     }
 
+    pub fn fetchRoutingToken(self: *MetadataHttpClient, base_uri: []const u8, budget: ?RequestBudget) !std.json.Parsed(metadata_api.CatalogRoutingChangeToken) {
+        return self.fetchCatalogReadAt(metadata_api.CatalogRoutingChangeToken, base_uri, .POST, routes.Routes.internal_routing_token, "{}", budget) catch |err| switch (err) {
+            error.OutOfMemory, error.CatalogRoutingSnapshotTimeout, error.Canceled, error.DeadlineExceeded, error.UnsupportedOperation => return err,
+            error.Cancelled => return error.Canceled,
+            else => return error.StorageReadTemporarilyUnavailable,
+        };
+    }
+
+    pub fn fetchOwnerReadiness(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.OwnerReadinessRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.OwnerReadiness) {
+        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(body);
+        return self.fetchCatalogReadAt(metadata_api.OwnerReadiness, base_uri, .POST, routes.Routes.internal_owner_readiness, body, budget) catch |err| switch (err) {
+            error.OutOfMemory, error.CatalogRoutingSnapshotTimeout, error.Canceled, error.DeadlineExceeded, error.UnsupportedOperation => return err,
+            error.Cancelled => return error.Canceled,
+            // Legacy/malformed readiness replies are a peer capability or
+            // availability failure, never an invalid public graph query.
+            else => return error.StorageReadTemporarilyUnavailable,
+        };
+    }
+
+    /// Construct only from a fresh authenticated capture, never from a caller's
+    /// snapshot body. Physical destination ownership and legacy drainage remain
+    /// independent native-owner checks before proposing this private command.
+    pub fn authorizeSourceScopeIntent(self: *MetadataHttpClient, base_uri: []const u8, intent: @import("antfly_local_sources").storage_source_scope_control.Intent, context: @import("antfly_local_sources").api_operation.RequestContext) !@import("antfly_local_sources").storage_source_scope_control.Command {
+        try intent.validate();
+        var snapshot = try self.captureSourceScope(base_uri, .{ .version = 1, .query = .{ .metadata_group_id = intent.owner.metadata_group_id, .metadata_incarnation = intent.owner.metadata_incarnation, .actor_table_id = intent.spec.actor_table_id, .source_id = intent.spec.source_id, .minimum_applied_index = intent.minimum_metadata_index } }, context);
+        defer snapshot.deinit(self.alloc);
+        try context.ensureActive();
+        return snapshot.authorize(intent);
+    }
+
+    pub fn captureSourceScope(self: *MetadataHttpClient, base_uri: []const u8, input: @import("source_scope_wire.zig").Request, context: @import("antfly_local_sources").api_operation.RequestContext) !@import("source_scope_capture.zig").Snapshot {
+        const scopes = @import("../api/source_scope_metadata.zig");
+        try context.ensureActive();
+        if (self.internal_service == null) return error.Unauthorized;
+        const bytes = try scopes.wire.encodeRequest(self.alloc, input);
+        defer self.alloc.free(bytes);
+        const uri = try join(self.alloc, base_uri, scopes.path);
+        defer self.alloc.free(uri);
+        const timeout = @min(@as(u32, 5000), (try context.remainingTimeoutMs()) orelse 5000);
+        var encoded_budget: [20]u8 = undefined;
+        const headers = [_]http_common.RequestHeader{.{ .name = routes.routing_remaining_ms_header, .value = try std.fmt.bufPrint(&encoded_budget, "{d}", .{timeout}) }};
+        var signal = http_common.RequestCancellation.fromToken(context.cancellation);
+        const budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() +| @as(u64, timeout) * std.time.ns_per_ms, .cancellation = &signal };
+        var response = self.executeWithRetryPolicy(.{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .headers = &headers, .timeout_ms = timeout, .max_response_bytes = scopes.wire.max_reply_bytes, .cancellation = &signal }, budget, .replay_safe) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.Timeout, error.ConnectionTimedOut, error.ConnectionRefused, error.ConnectionResetByPeer, error.BrokenPipe, error.EndOfStream, error.HttpConnectionClosing => return error.ReadUnavailable,
+            else => return err,
+        };
+        defer response.deinit(self.alloc);
+        try context.ensureActive();
+        if (response.status != 200) return switch (response.status) {
+            400 => error.InvalidSourceControl,
+            401 => error.Unauthorized,
+            403 => error.Forbidden,
+            404, 405, 501 => error.ChangefeedCapabilityUnsupported,
+            409 => error.SourceBindingConflict,
+            else => error.StorageReadTemporarilyUnavailable,
+        };
+        if (response.body.len > scopes.wire.max_reply_bytes) return error.SourceControlCorrupt;
+        var ack_count: usize = 0;
+        for (response.headers) |header| if (std.ascii.eqlIgnoreCase(header.name, scopes.ack_header)) {
+            if (!std.mem.eql(u8, header.value, scopes.ack_value)) return error.SourceControlCorrupt;
+            ack_count += 1;
+        };
+        const media_type = response.header("Content-Type") orelse response.content_type orelse return error.SourceControlCorrupt;
+        if (ack_count != 1 or !std.ascii.eqlIgnoreCase(media_type, "application/json") or response.header(routes.Routes.raft_mutation_outcome_header) != null) return error.SourceControlCorrupt;
+        var snapshot = try scopes.wire.decodeReply(self.alloc, input, response.body);
+        errdefer snapshot.deinit(self.alloc);
+        try context.ensureActive();
+        return snapshot;
+    }
+
+    pub fn accessChangefeedState(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../api/changefeed_metadata.zig").Request, request: @import("antfly_local_sources").api_operation.RequestContext) !std.json.Parsed(@import("../api/changefeed_metadata.zig").Reply) {
+        const feeds = @import("../api/changefeed_metadata.zig");
+        try input.validate();
+        const wire_limit: usize = if (input.action == .scan_maintenance) feeds.max_scan_wire_bytes else feeds.max_wire_bytes;
+        const mutates = input.action == .mutate;
+        var parsed = try self.accessFencedCatalog(feeds.Reply, base_uri, feeds.path, wire_limit, mutates, null, input, request);
+        errdefer parsed.deinit();
+        parsed.value.validate(self.alloc, input) catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
+        return parsed;
+    }
+
+    pub fn accessPgPublication(self: *MetadataHttpClient, base_uri: []const u8, input: @import("pg_publication.zig").Request, request: @import("antfly_local_sources").api_operation.RequestContext) !std.json.Parsed(@import("pg_publication.zig").Reply) {
+        const publication = @import("pg_publication.zig");
+        try input.validate();
+        const mutates = input.write != null;
+        var parsed = try self.accessFencedCatalog(publication.Reply, base_uri, publication.path, publication.max_transport_bytes, mutates, error.PgPublicationConflict, input, request);
+        errdefer parsed.deinit();
+        parsed.value.validate(input) catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
+        return parsed;
+    }
+
+    fn accessFencedCatalog(self: *MetadataHttpClient, comptime Reply: type, base_uri: []const u8, path: []const u8, wire_limit: usize, mutates: bool, conflict: ?anyerror, input: anytype, request: @import("antfly_local_sources").api_operation.RequestContext) !std.json.Parsed(Reply) {
+        try request.ensureActive();
+        const bytes = try std.json.Stringify.valueAlloc(self.alloc, input, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(bytes);
+        if (bytes.len > wire_limit) return error.InvalidChangefeed;
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        const timeout = @min(@as(u32, 5000), (try request.remainingTimeoutMs()) orelse 5000);
+        var encoded_budget: [20]u8 = undefined;
+        const headers = [_]http_common.RequestHeader{.{ .name = routes.routing_remaining_ms_header, .value = try std.fmt.bufPrint(&encoded_budget, "{d}", .{timeout}) }};
+        var signal = http_common.RequestCancellation.fromToken(request.cancellation);
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        delivery.markNotSent();
+        // Translate the remaining budget once into the executor's platform
+        // clock. The request's absolute deadline may use a borrowed test clock.
+        const transport_budget: RequestBudget = .{ .deadline_ns = platform_time.monotonicNs() +| @as(u64, timeout) * std.time.ns_per_ms, .cancellation = &signal };
+        const policy: RetryPolicy = if (mutates) .at_most_once else .replay_safe;
+        var response = self.executeWithRetryPolicy(.{ .method = .POST, .uri = uri, .body = bytes, .content_type = "application/json", .headers = &headers, .timeout_ms = timeout, .max_response_bytes = wire_limit, .cancellation = &signal, .delivery_tracker = &delivery }, transport_budget, policy) catch |err| {
+            if (mutates) {
+                if (err == error.ReallocationOutcomeUnknown or err == error.MetadataMutationOutcomeUnknown or delivery.load() != .not_sent) return error.MetadataMutationOutcomeUnknown;
+                return err;
+            }
+            return switch (err) {
+                error.ReallocationOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.Timeout, error.ConnectionTimedOut, error.ConnectionRefused, error.ConnectionResetByPeer, error.BrokenPipe, error.EndOfStream, error.HttpConnectionClosing => error.ReadUnavailable,
+                else => err,
+            };
+        };
+        defer response.deinit(self.alloc);
+        var outcome_count: usize = 0;
+        var outcome: []const u8 = "";
+        for (response.headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, routes.Routes.raft_mutation_outcome_header)) {
+                outcome_count += 1;
+                outcome = header.value;
+            }
+        }
+        const committed = outcome_count == 1 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed);
+        const not_proposed = outcome_count == 1 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed);
+        if (mutates and !committed) {
+            if (not_proposed and response.status == 400) return error.InvalidChangefeed;
+            if (not_proposed and response.status == 403) return error.Forbidden;
+            if (not_proposed and response.status == 409 and conflict != null) return conflict.?;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+        if (response.status != 200) return error.StorageReadTemporarilyUnavailable;
+        var parsed = std.json.parseFromSlice(Reply, self.alloc, response.body, .{ .allocate = .alloc_always }) catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
+        errdefer parsed.deinit();
+        request.ensureActive() catch |err| return if (mutates) error.MetadataMutationOutcomeUnknown else err;
+        return parsed;
+    }
+
+    pub fn fetchDecisionAdmission(self: *MetadataHttpClient, base_uri: []const u8, request: metadata_api.DecisionAdmissionRequest, budget: ?RequestBudget) !std.json.Parsed(metadata_api.DecisionAdmission) {
+        const body = try std.json.Stringify.valueAlloc(self.alloc, request, .{ .emit_null_optional_fields = false });
+        defer self.alloc.free(body);
+        const path = if (request.table_batch != null) routes.Routes.internal_transaction_admission else routes.Routes.internal_decision_admission;
+        return self.fetchCatalogReadAt(metadata_api.DecisionAdmission, base_uri, .POST, path, body, budget) catch |err| switch (err) {
+            error.OutOfMemory, error.CatalogRoutingSnapshotTimeout, error.Canceled, error.DeadlineExceeded, error.UnsupportedOperation => return err,
+            error.Cancelled => return error.Canceled,
+            // Older peers cannot certify transition stability.
+            else => return error.StorageReadTemporarilyUnavailable,
+        };
+    }
+
     pub fn fetchPrivacyPolicyBinding(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, budget: ?RequestBudget) !std.json.Parsed(metadata_api.PrivacyPolicyBinding) {
         const body = try std.json.Stringify.valueAlloc(self.alloc, metadata_api.CatalogTableRoutingSnapshotRequest{ .table_name = table_name }, .{});
         defer self.alloc.free(body);
@@ -500,7 +658,7 @@ pub const MetadataHttpClient = struct {
             .method = method,
             .uri = uri,
             .timeout_ms = default_request_timeout_ms,
-            .max_response_bytes = if (Result == metadata_api.PrivacyPolicyBinding) 4096 else null,
+            .max_response_bytes = if (Result == metadata_api.CatalogRoutingChangeToken or Result == metadata_api.PrivacyPolicyBinding or Result == metadata_api.OwnerReadiness or Result == metadata_api.DecisionAdmission) 4096 else null,
         };
         if (method == .POST) {
             request.body = body orelse "{}";
@@ -524,9 +682,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(Result, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -572,9 +728,7 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRoutingChangeResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
@@ -614,13 +768,24 @@ pub const MetadataHttpClient = struct {
             else => return err,
         };
         defer resp.deinit(self.alloc);
-        if (resp.status == 404 or resp.status == 405) return error.UnsupportedOperation;
-        if (resp.status == 504) return error.CatalogRoutingSnapshotTimeout;
-        if (resp.status < 200 or resp.status >= 300) return error.UnexpectedHttpStatus;
+        try requireCatalogReadStatus(resp);
         var parsed = try parseJson(metadata_api.CatalogRouteResolveResult, self.alloc, resp.body);
         errdefer parsed.deinit();
         try ensureRoutingBudget(budget);
         return parsed;
+    }
+
+    fn requireCatalogReadStatus(response: http_common.HttpResponse) !void {
+        return switch (response.status) {
+            200...299 => {},
+            404, 405 => error.UnsupportedOperation,
+            504 => error.CatalogRoutingSnapshotTimeout,
+            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogRoutingUnavailable
+            else
+                error.UnexpectedHttpStatus,
+            else => error.UnexpectedHttpStatus,
+        };
     }
 
     pub fn validateCatalogPublication(
@@ -744,37 +909,52 @@ pub const MetadataHttpClient = struct {
     ) !void {
         const uri = try join(self.alloc, base_uri, routes.Routes.internal_nodes);
         defer self.alloc.free(uri);
-        var response = try self.executeWithRetry(.{
+        var response = self.executeWithRetryPolicy(.{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        });
+        }, null, .at_most_once) catch |err| return switch (err) {
+            error.ReallocationOutcomeUnknown => error.MetadataMutationOutcomeUnknown,
+            else => err,
+        };
         defer response.deinit(self.alloc);
         // The v17 decoder preflight rejects before proposing a UUID-bearing
         // store record. Keep this verdict distinct from an ambiguous transport
         // or mutation failure so only that response can use legacy fallback.
+        if (response.status == 503 and std.mem.eql(u8, response.body, "metadata registration outcome unknown"))
+            return error.MetadataMutationOutcomeUnknown;
         if (response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
         try mapResponseStatus(response, error.InvalidNodeRegistrationRequest, null, null);
     }
 
-    /// A successful authenticated response proves the metadata leader has
-    /// durably activated the store-root UUID decoder on every member that can
-    /// apply the subsequent registration. Absent/upgrade-required routes are
-    /// a safe legacy registration verdict; all other failures remain errors.
-    pub fn storeRootReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        return self.storeRootCapabilityReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
+    /// Return the topology version activated across the metadata membership.
+    /// Zero selects the baseline registration when the route is unavailable on
+    /// a released peer. Transient failures and malformed replies remain errors.
+    pub fn storeRootActivatedVersion(self: *MetadataHttpClient, base_uri: []const u8) !u16 {
+        return self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_readiness, topology_protocol.store_root_uuid_decoder_version);
     }
 
     /// Separate authenticated v18 admission. Old leaders do not expose this
     /// route, so callers omit the public key rather than appending a command
     /// their followers cannot decode.
     pub fn storeRootSigningReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
-        return self.storeRootCapabilityReadiness(base_uri, routes.Routes.internal_store_root_signing_readiness, topology_protocol.store_root_signing_decoder_version);
+        return (try self.storeDecoderReadiness(base_uri, routes.Routes.internal_store_root_signing_readiness, topology_protocol.store_root_signing_decoder_version)) != 0;
     }
 
-    fn storeRootCapabilityReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !bool {
+    /// Absence is a safe rolling-upgrade verdict; transient/ambiguous failures
+    /// are not permission to discard a capability already enrolled.
+    pub fn schemaReaderReadiness(self: *MetadataHttpClient, base_uri: []const u8) !bool {
+        const version = self.storeDecoderReadiness(base_uri, routes.Routes.internal_schema_reader_readiness, topology_protocol.schema_reader_capability_version) catch |err| return switch (err) {
+            error.InvalidStoreRootReadinessResponse => error.InvalidSchemaReaderReadinessResponse,
+            error.StoreRootReadinessUnavailable => error.SchemaReaderReadinessUnavailable,
+            else => err,
+        };
+        return version != 0;
+    }
+
+    fn storeDecoderReadiness(self: *MetadataHttpClient, base_uri: []const u8, route: []const u8, required_version: u16) !u16 {
         const uri = try join(self.alloc, base_uri, route);
         defer self.alloc.free(uri);
         var response = try self.executeWithRetry(.{
@@ -785,7 +965,7 @@ pub const MetadataHttpClient = struct {
             .timeout_ms = default_request_timeout_ms,
         });
         defer response.deinit(self.alloc);
-        if (response.status == 404 or response.status == 405 or response.status == 426) return false;
+        if (response.status == 404 or response.status == 405 or response.status == 426) return 0;
         if (response.status != 200) return error.StoreRootReadinessUnavailable;
         if (response.body.len > 1024) return error.InvalidStoreRootReadinessResponse;
         var parsed = parseJson(struct { activated_version: u16 }, self.alloc, response.body) catch
@@ -793,7 +973,7 @@ pub const MetadataHttpClient = struct {
         defer parsed.deinit();
         if (parsed.value.activated_version < required_version)
             return error.InvalidStoreRootReadinessResponse;
-        return true;
+        return parsed.value.activated_version;
     }
 
     pub fn requestNodeShutdown(
@@ -1113,7 +1293,10 @@ pub const MetadataHttpClient = struct {
         );
     }
 
+    pub const sql_scope_supersession_header = "x-antfly-sql-scope-supersession";
+
     pub const CatalogRead = struct {
+        sql_scope_supersession_ready: bool = false,
         body: []u8,
         metadata_group_id: u64,
         metadata_incarnation: metadata_api.MetadataClusterIncarnation,
@@ -1137,12 +1320,118 @@ pub const MetadataHttpClient = struct {
         return parsed.value;
     }
 
+    pub fn relationalIndexOwnerAck(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/publication.zig").Ack, remaining_ms: u32) !@import("relational_index/publication.zig").AckStatus {
+        const publication = @import("relational_index/publication.zig");
+        if (remaining_ms == 0) return error.Timeout;
+        try request.validate();
+        const bytes = try self.forwardSystemCatalog(base_uri, .{ .relational_index_owner_ack = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false);
+        defer self.alloc.free(bytes);
+        if (bytes.len == 0 or bytes.len > publication.max_ack_status_bytes) return error.MetadataMutationOutcomeUnknown;
+        var parsed = std.json.parseFromSlice(publication.AckStatus, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        if (!(parsed.value.isAcknowledged(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
+        return parsed.value;
+    }
+
+    pub fn acceptRelationalIndexSource(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/delivery_journal.zig").Request, remaining_ms: u32) !@import("relational_index/delivery_journal.zig").Status {
+        return self.acceptRelationalIndexSourceControlled(base_uri, request, remaining_ms, null);
+    }
+    pub fn acceptRelationalIndexSourceControlled(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/delivery_journal.zig").Request, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/delivery_journal.zig").Status {
+        const journal = @import("relational_index/delivery_journal.zig");
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        if (remaining_ms == 0) return error.Timeout;
+        try request.signed.verify();
+        const bytes = try self.forwardSystemCatalogControlled(base_uri, .{ .relational_index_source_accept = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false, cancellation);
+        defer self.alloc.free(bytes);
+        if (bytes.len == 0 or bytes.len > 16 * 1024) return error.MetadataMutationOutcomeUnknown;
+        var parsed = std.json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        if (!(parsed.value.isAccepted(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
+        return parsed.value;
+    }
+    pub fn relationalIndexSourceAcceptanceStatus(self: *MetadataHttpClient, base_uri: []const u8, query: @import("relational_index/delivery_journal.zig").Query, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/delivery_journal.zig").Status {
+        const journal = @import("relational_index/delivery_journal.zig");
+        if (remaining_ms == 0) return error.Timeout;
+        try query.validate();
+        const observed = try self.readSystemCatalog(base_uri, .{ .relational_index_source_accept_status = query }, remaining_ms, cancellation);
+        defer observed.deinit(self.alloc);
+        if (observed.body.len == 0 or observed.body.len > 16 * 1024) return error.MetadataMutationOutcomeUnknown;
+        var parsed = try std.json.parseFromSlice(journal.Status, self.alloc, observed.body, .{});
+        defer parsed.deinit();
+        if (!std.meta.eql(parsed.value.query, query)) return error.InvalidGenerationPublication;
+        if (parsed.value.head) |head| {
+            if (!std.mem.eql(u8, &head.metadata_incarnation, &observed.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+            _ = try head.encode();
+        }
+        return parsed.value;
+    }
+    pub fn completeRelationalIndexSourceControlled(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/delivery_journal.zig").CompletionRequest, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/delivery_journal.zig").Status {
+        const journal = @import("relational_index/delivery_journal.zig");
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        if (remaining_ms == 0) return error.Timeout;
+        try request.validate();
+        const bytes = try self.forwardSystemCatalogControlled(base_uri, .{ .relational_index_source_complete = request }, .{ .remaining_ms = remaining_ms, .forwards_remaining = 2, .campaign_allowed = true }, false, cancellation);
+        defer self.alloc.free(bytes);
+        if (bytes.len == 0 or bytes.len > journal.max_completion_bytes) return error.MetadataMutationOutcomeUnknown;
+        var parsed = std.json.parseFromSlice(journal.Status, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer parsed.deinit();
+        if (!(parsed.value.isCompleted(request) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
+        return parsed.value;
+    }
+
+    pub fn relationalIndexStatus(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/publication.zig").StatusRequest, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/publication.zig").AdmissionStatus {
+        const publication = @import("relational_index/publication.zig");
+        try request.validate();
+        const observed = try self.readSystemCatalog(base_uri, .{ .relational_index_status = request }, remaining_ms, cancellation);
+        defer observed.deinit(self.alloc);
+        if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.admission.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        if (observed.body.len == 0 or observed.body.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
+        defer parsed.deinit();
+        _ = try parsed.value.isAdmitted(request.admission);
+        return parsed.value;
+    }
+
+    pub fn relationalIndexAdmissionStatus(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/publication.zig").AdmissionRequest, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/publication.zig").AdmissionStatus {
+        const publication = @import("relational_index/publication.zig");
+        try request.validate();
+        const observed = try self.readSystemCatalog(base_uri, .{ .relational_index_admission_status = request }, remaining_ms, cancellation);
+        defer observed.deinit(self.alloc);
+        if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        if (observed.body.len == 0 or observed.body.len > publication.AdmissionStatus.max_wire_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(publication.AdmissionStatus, self.alloc, observed.body, .{});
+        defer parsed.deinit();
+        _ = try parsed.value.isAdmitted(request);
+        return parsed.value;
+    }
+
+    pub fn relationalIndexOwnerAckStatus(self: *MetadataHttpClient, base_uri: []const u8, request: @import("relational_index/publication.zig").Ack, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("relational_index/publication.zig").AckStatus {
+        const publication = @import("relational_index/publication.zig");
+        try request.validate();
+        const observed = try self.readSystemCatalog(base_uri, .{ .relational_index_owner_ack_status = request }, remaining_ms, cancellation);
+        defer observed.deinit(self.alloc);
+        if (!std.mem.eql(u8, &observed.metadata_incarnation, &request.signed.proof.identity.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        if (observed.body.len == 0 or observed.body.len > publication.max_ack_status_bytes) return error.InvalidCatalogRecord;
+        var parsed = try std.json.parseFromSlice(publication.AckStatus, self.alloc, observed.body, .{});
+        defer parsed.deinit();
+        _ = try parsed.value.isAcknowledged(request);
+        return parsed.value;
+    }
+
     /// Read-only retries are safe. The response proves the metadata identity;
     /// callers need no preceding status/discovery round trip on the happy path.
     pub fn readSystemCatalog(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !CatalogRead {
+        if (input == .schema_validation_submit or input == .table_retirement_submit) return error.InvalidGenerationPublication;
         if (input == .fk_initial_retirement_page) return error.InitialFkRetirementNotActivated;
         if (input.isMutation()) return error.InvalidCatalogMutation;
-        if (remaining_ms == 0) return error.Timeout;
+        if (input == .schema_validation_owner_read) try input.schema_validation_owner_read.validate();
+        if (input == .schema_validation_discover) try input.schema_validation_discover.validate();
+        if (input == .schema_validation_work) try input.schema_validation_work.validate();
+        if (input == .schema_validation_prepare) try input.schema_validation_prepare.validate();
+        if (input == .schema_validation_status) try input.schema_validation_status.validate();
+        if (input == .schema_validation_receipt_read) try input.schema_validation_receipt_read.validate();
+        const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
+        if (budget_ms == 0) return error.Timeout;
         if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
         const body = try std.json.Stringify.valueAlloc(self.alloc, input, .{});
         defer self.alloc.free(body);
@@ -1157,20 +1446,45 @@ pub const MetadataHttpClient = struct {
         const grant = if (input.requiresAdministrativeGrant() or input.requiresSettingAuthorityReadGrant()) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (input.requiresAdministrativeGrant()) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
         defer if (grant) |value| self.alloc.free(value);
         const headers = [_]http_common.RequestHeader{
-            .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{remaining_ms}) },
+            .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{budget_ms}) },
             .{ .name = routes.Routes.raft_mutation_forwards_remaining_header, .value = "0" },
             .{ .name = routes.Routes.raft_mutation_campaign_allowed_header, .value = "false" },
             .{ .name = authority.header_name, .value = grant orelse "" },
         };
-        var response = try internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, remaining_ms), .cancellation = cancellation }, self.internal_service);
+        var response = try internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, budget_ms), .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service);
         defer response.deinit(self.alloc);
+        if (input.isSchemaValidationCall()) {
+            if (response.status != 200) {
+                if (input == .scope_retirement_prepare or input == .scope_retirement_work or input == .scope_retirement_manifest or input == .scope_retirement_observation) {
+                    if (@import("retirement/scope/wire.zig").definiteHttpFailure(response.status, response.body)) |err| return err;
+                }
+                return @import("schema_validation/read.zig").ownerReadHttpFailure(response.status, response.body) orelse error.RemoteUnavailable;
+            }
+            const media = responseHeader(response, "content-type") orelse return error.InvalidGenerationPublication;
+            const token = std.mem.trim(u8, media[0 .. std.mem.indexOfScalar(u8, media, ';') orelse media.len], " \t");
+            if (!std.ascii.eqlIgnoreCase(token, input.responseContentType())) return error.InvalidGenerationPublication;
+        }
+        if (input == .query_population_job and response.status != 200) {
+            if (@import("query_population_job.zig").definiteHttpFailure(response.status, response.body)) |err| return err;
+        }
+        if (input == .sql_catalog_prepare and input.sql_catalog_prepare.security_label != null and response.status != 200) {
+            inline for (.{ error.SqlInvalidParameterValue, error.SqlWrongObjectType, error.SqlAmbiguousFunction, error.SqlUndefinedProcedure, error.CatalogSourceUntracked }) |err| {
+                if (response.status == system_catalog.httpStatus(err) and std.mem.eql(u8, response.body, @errorName(err))) return err;
+            }
+        }
+        if ((input == .sql_catalog_prepare or input == .table_retirement_prepare or input == .fk_initial_create_prepare or input == .query_population_prepare or input == .constraint_name_prepare or input == .constraint_name_check) and response.status != 200) {
+            if (system_catalog.definiteNamingError(response.status, response.body)) |err| return err;
+            if (response.status == 405 and std.mem.eql(u8, response.body, "ExtensionOwnedObject")) return error.ExtensionOwnedObject;
+        }
+        if (input.isRelationalIndexOwnerCall()) if (@import("relational_index/publication.zig").ownerAckHttpFailure(response.status, response.body)) |err| return err;
         if (response.status != 200) return switch (response.status) {
             // Older peers reject an unknown private Call tag before dispatch.
             // Only this exact response permits the authoritative legacy read;
             // permission, identity and ordinary validation failures stay errors.
-            400 => if (input == .lake_source_owner_read and std.mem.eql(u8, response.body, "invalid catalog request"))
+            400 => if ((input == .lake_source_owner_read or input == .policy_definition_read or (input == .sql_lock_read and input.sql_lock_read.retired_connection != null) or (input == .resolve_many and input.resolve_many.include_source_epoch)) and std.mem.eql(u8, response.body, "invalid catalog request"))
                 error.UnsupportedOperation
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
+                input == .relational_index_owner_decision or
                 input == .fk_generation_publication_source_decision or input == .fk_initial_create_status or
                 input == .fk_initial_child_decision or input == .fk_initial_parent_decision) and
                 std.mem.eql(u8, response.body, "InvalidGenerationPublication"))
@@ -1184,11 +1498,13 @@ pub const MetadataHttpClient = struct {
             else if (input == .policy_publication_status and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged"))
                 error.RowPolicyCatalogChanged
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
+                input == .relational_index_owner_decision or
                 input == .fk_generation_publication_source_decision or input == .fk_initial_create_status or
                 input == .fk_initial_child_decision or input == .fk_initial_parent_decision) and
                 std.mem.eql(u8, response.body, "GenerationPublicationNotFound"))
                 error.GenerationPublicationNotFound
             else if ((input == .fk_generation_publication_status or input == .fk_generation_publication_decision or
+                input == .relational_index_owner_decision or
                 input == .fk_generation_publication_source_decision or input == .fk_initial_create_status or
                 input == .fk_initial_child_decision or input == .fk_initial_parent_decision) and
                 std.mem.eql(u8, response.body, "GenerationPublicationChanged"))
@@ -1197,7 +1513,12 @@ pub const MetadataHttpClient = struct {
                 error.CatalogGenerationChanged,
             413 => error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
-            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending")) error.CatalogPublicationProofPending else error.NotLeader,
+            503 => if (std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                error.CatalogPublicationProofPending
+            else if (std.mem.eql(u8, response.body, @errorName(error.UnsupportedOperation)))
+                error.UnsupportedOperation
+            else
+                error.NotLeader,
             else => error.RemoteUnavailable,
         };
         const group = responseHeader(response, "x-antfly-catalog-metadata-group") orelse return error.MetadataIncarnationUnavailable;
@@ -1205,20 +1526,324 @@ pub const MetadataHttpClient = struct {
         if (raw_incarnation.len != 32) return error.InvalidMetadataIncarnation;
         const incarnation: metadata_api.MetadataClusterIncarnation = raw_incarnation[0..32].*;
         if (!@import("antfly_local_sources").metadata_incarnation.isValid(incarnation)) return error.InvalidMetadataIncarnation;
+        const group_id = std.fmt.parseInt(u64, group, 10) catch return error.MetadataGroupMismatch;
+        if (input.schemaValidationLookup()) |lookup| {
+            if (group_id != lookup.group) return error.MetadataGroupMismatch;
+            if (!std.mem.eql(u8, &incarnation, &lookup.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        }
+        if (input == .schema_validation_discover) {
+            if (group_id != input.schema_validation_discover.group) return error.MetadataGroupMismatch;
+            if (!std.mem.eql(u8, &incarnation, &input.schema_validation_discover.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        }
+        if (input == .schema_validation_work) {
+            if (group_id != input.schema_validation_work.group) return error.MetadataGroupMismatch;
+            if (!std.mem.eql(u8, &incarnation, &input.schema_validation_work.metadata_incarnation)) return error.MetadataIncarnationMismatch;
+        }
+        if (input == .table_retirement_prepare) {
+            const expected = std.fmt.bytesToHex(input.table_retirement_prepare.incarnation, .lower);
+            if (!std.mem.eql(u8, &incarnation, &expected)) return error.MetadataIncarnationMismatch;
+        }
+        if (input == .schema_validation_prepare) {
+            const expected = std.fmt.bytesToHex(input.schema_validation_prepare.guard.incarnation, .lower);
+            if (!std.mem.eql(u8, &incarnation, &expected)) return error.MetadataIncarnationMismatch;
+        }
         return .{
-            .metadata_group_id = std.fmt.parseInt(u64, group, 10) catch return error.MetadataGroupMismatch,
+            .metadata_group_id = group_id,
             .metadata_incarnation = incarnation,
+            .sql_scope_supersession_ready = input == .sql_prepared_read and std.mem.eql(u8, responseHeader(response, sql_scope_supersession_header) orelse "", "1"),
             .body = try self.alloc.dupe(u8, response.body),
         };
     }
 
-    pub fn forwardSystemCatalog(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool) ![]u8 {
-        return self.forwardSystemCatalogObserved(base_uri, input, forwarding, setting_admin, null);
+    pub fn readSchemaValidationOwnerControl(self: *MetadataHttpClient, base_uri: []const u8, request: @import("schema_validation/read.zig").OwnerReadRequest, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(@import("schema_validation/read.zig").OwnerControlRead) {
+        if (request.projection != .control) return error.InvalidGenerationPublication;
+        const read = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = request }, remaining_ms, cancellation);
+        defer read.deinit(self.alloc);
+        var parsed = std.json.parseFromSlice(@import("schema_validation/read.zig").OwnerControlRead, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidGenerationPublication,
+        };
+        errdefer parsed.deinit();
+        try parsed.value.requireFor(request);
+        return parsed;
     }
 
-    pub fn forwardSystemCatalogObserved(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool, submitted: ?*bool) ![]u8 {
+    pub fn readSchemaValidationOwnerInputs(self: *MetadataHttpClient, base_uri: []const u8, request: @import("schema_validation/read.zig").OwnerReadRequest, expected_digest: [32]u8, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        if (request.projection != .inputs or std.mem.allEqual(u8, &expected_digest, 0)) return error.InvalidGenerationPublication;
+        const read = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = request }, remaining_ms, cancellation);
+        errdefer read.deinit(self.alloc);
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        _ = try contract.inputParts(read.body);
+        if (!std.mem.eql(u8, &contract.hash(read.body), &expected_digest)) return error.SchemaValidationJobChanged;
+        return read.body;
+    }
+
+    pub fn readSchemaValidationReceipt(self: *MetadataHttpClient, base_uri: []const u8, request: @import("schema_validation/receipt.zig").Request, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(@import("schema_validation/receipt.zig").Observation) {
+        const read = try self.readSystemCatalog(base_uri, .{ .schema_validation_receipt_read = request }, remaining_ms, cancellation);
+        defer read.deinit(self.alloc);
+        var parsed = std.json.parseFromSlice(@import("schema_validation/receipt.zig").Observation, self.alloc, read.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidGenerationPublication,
+        };
+        errdefer parsed.deinit();
+        _ = try parsed.value.isAcknowledged(request);
+        return parsed;
+    }
+
+    pub fn readSchemaValidationRestoration(self: *MetadataHttpClient, base_uri: []const u8, lookup: @import("schema_validation/read.zig").Lookup, image: @import("schema_validation/read.zig").ImageIdentity, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(?@import("schema_validation/read.zig").RestorationControl) {
+        const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = 0, .projection = .parent, .source_image = image } }, remaining_ms, cancellation);
+        defer response.deinit(self.alloc);
+        var parsed = std.json.parseFromSlice(?@import("schema_validation/read.zig").RestorationControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        errdefer parsed.deinit();
+        if (parsed.value) |value| try value.requireFor(lookup, image);
+        return parsed;
+    }
+
+    pub fn readSchemaValidationRecoveryInputs(self: *MetadataHttpClient, base_uri: []const u8, parent: @import("schema_validation/parent.zig").Request, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        try parent.validate();
+        const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = parent.lookup, .ordinal = parent.ordinal, .projection = .recovery_inputs, .source_image = try parent.image() } }, remaining_ms, cancellation);
+        errdefer response.deinit(self.alloc);
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        _ = try contract.inputParts(response.body);
+        if (!std.mem.eql(u8, &contract.hash(response.body), &parent.signed.value.binding.inputs)) return error.SchemaValidationJobChanged;
+        return response.body;
+    }
+
+    pub fn readSchemaValidationReplay(self: *MetadataHttpClient, base_uri: []const u8, lookup: @import("schema_validation/read.zig").Lookup, address: @import("schema_validation/read.zig").OwnerAddress, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) !std.json.Parsed(?@import("schema_validation/read.zig").ReplayControl) {
+        const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = 0, .projection = .replay, .source_owner = address } }, remaining_ms, cancellation);
+        defer response.deinit(self.alloc);
+        var parsed = std.json.parseFromSlice(?@import("schema_validation/read.zig").ReplayControl, self.alloc, response.body, .{ .allocate = .alloc_always, .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        errdefer parsed.deinit();
+        if (parsed.value) |value| try value.requireFor(lookup, address);
+        return parsed;
+    }
+
+    pub fn readSchemaValidationReplayInputs(self: *MetadataHttpClient, base_uri: []const u8, control: @import("schema_validation/read.zig").ReplayControl, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        const lookup = @import("schema_validation/read.zig").Lookup.fromHead(control.head);
+        const address = @import("schema_validation/read.zig").OwnerAddress.fromBinding(control.owner.binding);
+        try control.requireFor(lookup, address);
+        const response = try self.readSystemCatalog(base_uri, .{ .schema_validation_owner_read = .{ .lookup = lookup, .ordinal = control.owner.ordinal, .projection = .replay_inputs, .source_owner = address } }, remaining_ms, cancellation);
+        errdefer response.deinit(self.alloc);
+        const contract = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+        _ = try contract.inputParts(response.body);
+        if (!std.mem.eql(u8, &contract.hash(response.body), &control.owner.binding.inputs)) return error.SchemaValidationJobChanged;
+        return response.body;
+    }
+
+    /// One raw binary command, one attempt. A successful HTTP response is not
+    /// acceptance until its durable observation matches the retained command.
+    pub fn submitSchemaValidationControlled(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, remaining_ms: u32, setting_admin: bool, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        return self.submitSchemaValidationWithControl(base_uri, command, remaining_ms, setting_admin, .{ .cancellation = cancellation });
+    }
+    fn submitSchemaValidationWithControl(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, remaining_ms: u32, setting_admin: bool, control: CatalogControl) ![]u8 {
+        const cancellation = control.cancellation;
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        if (remaining_ms == 0) return error.Timeout;
+        const grant = try self.prepareSchemaValidationGrant(command, setting_admin);
+        defer self.alloc.free(grant);
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        // This call just minted the grant. Do not hash a potentially large
+        // binary admission again merely to verify our own fresh signature.
+        return self.submitSchemaValidationGranted(base_uri, command, grant, remaining_ms, setting_admin, cancellation, &delivery, false, control.submitted);
+    }
+
+    /// Preparation has no external side effects. A durable producer must save
+    /// this EXACT body-bound grant before submitting; recovery must never mint
+    /// a new one for an uncertain operation. Full command decoding remains on
+    /// submission so large binary admission inputs are parsed only once.
+    pub fn prepareSchemaValidationGrant(self: *MetadataHttpClient, command: []const u8, setting_admin: bool) ![]u8 {
+        const ledger = @import("schema_validation/ledger.zig");
+        if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
+        if (setting_admin != ledger.requiresAdmissionAuthority(command)) return error.Forbidden;
+        const authority = @import("../system_catalog/setting_authority.zig");
+        return authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+    }
+
+    /// Uses a previously persisted grant without refreshing or rebinding it.
+    /// `delivery` records transport provenance, not metadata acceptance. Only
+    /// an exact durable receipt proves acceptance; absence is still unknown.
+    pub fn submitSchemaValidationWithGrantControlled(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, grant: []const u8, remaining_ms: u32, setting_admin: bool, cancellation: ?*const http_common.RequestCancellation, delivery: *http_common.RequestDeliveryTracker) ![]u8 {
+        return self.submitSchemaValidationGranted(base_uri, command, grant, remaining_ms, setting_admin, cancellation, delivery, true, null);
+    }
+
+    fn submitSchemaValidationGranted(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, grant: []const u8, remaining_ms: u32, setting_admin: bool, cancellation: ?*const http_common.RequestCancellation, delivery: *http_common.RequestDeliveryTracker, verify_grant: bool, submitted: ?*bool) ![]u8 {
+        delivery.markNotSent();
+        const ledger = @import("schema_validation/ledger.zig");
+        const receipts = @import("schema_validation/receipt.zig");
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        if (remaining_ms == 0) return error.Timeout;
+        if (command.len == 0 or command.len > ledger.max_command_bytes) return error.InvalidGenerationPublication;
+        if (setting_admin != ledger.requiresAdmissionAuthority(command)) return error.Forbidden;
+        const authority = @import("../system_catalog/setting_authority.zig");
+        if (verify_grant) {
+            if (grant.len > 256) return error.Forbidden;
+            // Authenticate recovered bytes before allocating/parsing them.
+            try authority.verify(self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), grant);
+        }
+        var parsed = ledger.parseCommand(self.alloc, command) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        defer parsed.deinit();
+        _ = try ledger.commandLookup(parsed.value);
+        const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_schema_validation, command, grant, remaining_ms, cancellation, delivery, 16 * 1024, submitted);
+        defer self.alloc.free(bytes);
+        var observed = std.json.parseFromSlice(receipts.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer observed.deinit();
+        const expected = ledger.commandReceipt(parsed.value, observed.value.head orelse return error.MetadataMutationOutcomeUnknown) catch return error.MetadataMutationOutcomeUnknown;
+        if (!(observed.value.isAcknowledged(expected) catch return error.MetadataMutationOutcomeUnknown)) return error.MetadataMutationOutcomeUnknown;
+        return self.alloc.dupe(u8, bytes) catch return error.MetadataMutationOutcomeUnknown;
+    }
+
+    fn submitQueryPopulationJob(self: *MetadataHttpClient, base_uri: []const u8, request: @import("query_population_job.zig").Request, remaining_ms: u32, setting_admin: bool, control: CatalogControl) ![]u8 {
+        const wire = @import("query_population_job.zig");
+        if (!setting_admin) return error.Forbidden;
+        if (remaining_ms == 0) return error.Timeout;
+        try request.validate(self.alloc);
+        const command = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(command);
+        if (command.len > wire.max_command_bytes) return error.CatalogCommandTooLarge;
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        defer self.alloc.free(grant);
+        var local_delivery: http_common.RequestDeliveryTracker = .{};
+        return self.executeLifecycleSubmission(base_uri, routes.Routes.internal_query_population_job, command, grant, remaining_ms, control.cancellation, &local_delivery, wire.max_response_bytes, control.submitted);
+    }
+
+    fn executeLifecycleSubmission(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, command: []const u8, grant: []const u8, remaining_ms: u32, cancellation: ?*const http_common.RequestCancellation, delivery: *http_common.RequestDeliveryTracker, max_response_bytes: usize, submitted: ?*bool) ![]u8 {
+        const budget_ms = @min(remaining_ms, raft_mutation_forwarding.max_remaining_ms);
+        if (budget_ms == 0) return error.Timeout;
         var possible_submission = false;
         defer if (possible_submission) if (submitted) |observed| {
+            observed.* = true;
+        };
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var remaining_buf: [10]u8 = undefined;
+        const headers = [_]http_common.RequestHeader{
+            .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{budget_ms}) },
+            .{ .name = routes.Routes.raft_mutation_forwards_remaining_header, .value = "0" },
+            .{ .name = routes.Routes.raft_mutation_campaign_allowed_header, .value = "false" },
+            .{ .name = authority.header_name, .value = grant },
+        };
+        possible_submission = true;
+        delivery.markUnknown();
+        var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{
+            .method = .POST,
+            .uri = uri,
+            .headers = &headers,
+            .body = command,
+            .content_type = "application/octet-stream",
+            .timeout_ms = @min(default_request_timeout_ms, budget_ms),
+            .delivery_tracker = delivery,
+            .cancellation = cancellation,
+            .max_response_bytes = max_response_bytes,
+        }, self.internal_service) catch |err| {
+            if (delivery.load() == .not_sent or (delivery.load() == .unknown and err == error.ConnectionRefused)) {
+                possible_submission = false;
+                delivery.markNotSent();
+                return error.RaftMutationRequestNotSent;
+            }
+            return error.MetadataMutationOutcomeUnknown;
+        };
+        defer response.deinit(self.alloc);
+        if (mutationWasNotApplied(response)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
+        const outcome = responseHeader(response, routes.Routes.raft_mutation_outcome_header) orelse {
+            if (response.status == 404 or response.status == 405 or response.status == 426) return error.TableTopologyProtocolUpgradeRequired;
+            return error.MetadataMutationOutcomeUnknown;
+        };
+        if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) {
+            possible_submission = false;
+            if (std.mem.eql(u8, path, routes.Routes.internal_query_population_job)) {
+                if (@import("query_population_job.zig").definiteHttpFailure(response.status, response.body)) |err| return err;
+            }
+            if (std.mem.eql(u8, path, routes.Routes.internal_scope_retirement)) {
+                if (@import("retirement/scope/wire.zig").definiteHttpFailure(response.status, response.body)) |err| return err;
+            }
+            if (@import("schema_validation/read.zig").ownerReadHttpFailure(response.status, response.body)) |err| return err;
+            return error.MetadataMutationOutcomeUnknown;
+        }
+        if (response.status < 200 or response.status >= 300 or !std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return error.MetadataMutationOutcomeUnknown;
+        const content_type = responseHeader(response, "content-type") orelse return error.MetadataMutationOutcomeUnknown;
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, std.mem.sliceTo(content_type, ';'), " \t"), "application/json")) return error.MetadataMutationOutcomeUnknown;
+        if (response.body.len == 0 or response.body.len > max_response_bytes) return error.MetadataMutationOutcomeUnknown;
+        return self.alloc.dupe(u8, response.body) catch return error.MetadataMutationOutcomeUnknown;
+    }
+
+    fn submitScopeRetirementWithControl(self: *MetadataHttpClient, base_uri: []const u8, request: @import("retirement/scope/wire.zig").Request, remaining_ms: u32, setting_admin: bool, control: CatalogControl) ![]u8 {
+        const wire = @import("retirement/scope/wire.zig");
+        if (!setting_admin) return error.Forbidden;
+        if (remaining_ms == 0) return error.Timeout;
+        if (control.cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        const command = try request.encodeAlloc(self.alloc);
+        defer self.alloc.free(command);
+        const group = switch (request.operation) {
+            inline .reserve, .reserve_lost_temporary => |manifest| manifest.metadata_group_id,
+            inline .cancel, .drain, .child_ready, .source_lost, .publish => |progress| progress.lookup.group,
+        };
+        var input = try wire.Input.parse(self.alloc, group, command);
+        defer input.deinit();
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        defer self.alloc.free(grant);
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_scope_retirement, command, grant, remaining_ms, control.cancellation, &delivery, 16384, control.submitted);
+        errdefer self.alloc.free(bytes);
+        var observed = std.json.parseFromSlice(wire.Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer observed.deinit();
+        observed.value.requireFor(input.query) catch return error.MetadataMutationOutcomeUnknown;
+        if (observed.value.outcome == null) return error.MetadataMutationOutcomeUnknown;
+        return bytes;
+    }
+
+    pub fn submitTableRetirementControlled(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, remaining_ms: u32, setting_admin: bool, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        return self.submitTableRetirementWithControl(base_uri, command, remaining_ms, setting_admin, .{ .cancellation = cancellation });
+    }
+    fn submitTableRetirementWithControl(self: *MetadataHttpClient, base_uri: []const u8, command: []const u8, remaining_ms: u32, setting_admin: bool, control: CatalogControl) ![]u8 {
+        const cancellation = control.cancellation;
+        if (!setting_admin) return error.Forbidden;
+        if (remaining_ms == 0) return error.Timeout;
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        var input = try @import("retirement/table/ledger.zig").Input.parse(self.alloc, command);
+        defer input.deinit();
+        const expected = try @import("retirement/table/receipt.zig").Request.fromInput(&input);
+        const authority = @import("../system_catalog/setting_authority.zig");
+        const grant = try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, command, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)));
+        defer self.alloc.free(grant);
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        const bytes = try self.executeLifecycleSubmission(base_uri, routes.Routes.internal_table_retirement, command, grant, remaining_ms, cancellation, &delivery, 32768, control.submitted);
+        errdefer self.alloc.free(bytes);
+        var observed = std.json.parseFromSlice(@import("retirement/table/receipt.zig").Observation, self.alloc, bytes, .{}) catch return error.MetadataMutationOutcomeUnknown;
+        defer observed.deinit();
+        observed.value.requireFor(expected) catch return error.MetadataMutationOutcomeUnknown;
+        if (!observed.value.accepted) return error.MetadataMutationOutcomeUnknown;
+        return bytes;
+    }
+
+    pub fn forwardSystemCatalog(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool) ![]u8 {
+        return self.forwardSystemCatalogWithControl(base_uri, input, forwarding, setting_admin, .{});
+    }
+    pub const CatalogControl = struct {
+        cancellation: ?*const http_common.RequestCancellation = null,
+        submitted: ?*bool = null,
+    };
+    pub fn forwardSystemCatalogControlled(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool, cancellation: ?*const http_common.RequestCancellation) ![]u8 {
+        return self.forwardSystemCatalogWithControl(base_uri, input, forwarding, setting_admin, .{ .cancellation = cancellation });
+    }
+    pub fn forwardSystemCatalogObserved(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool, submitted: ?*bool) ![]u8 {
+        return self.forwardSystemCatalogWithControl(base_uri, input, forwarding, setting_admin, .{ .submitted = submitted });
+    }
+    pub fn forwardSystemCatalogWithControl(self: *MetadataHttpClient, base_uri: []const u8, input: @import("../system_catalog/server_call.zig").Call, forwarding: raft_mutation_forwarding.Context, setting_admin: bool, control: CatalogControl) ![]u8 {
+        const cancellation = control.cancellation;
+        if (input == .query_population_job and input.query_population_job.isMutation()) return self.submitQueryPopulationJob(base_uri, input.query_population_job, forwarding.remaining_ms, setting_admin, control);
+        if (input == .schema_validation_submit) return self.submitSchemaValidationWithControl(base_uri, input.schema_validation_submit, forwarding.remaining_ms, setting_admin, control);
+        if (input == .table_retirement_submit) return self.submitTableRetirementWithControl(base_uri, input.table_retirement_submit, forwarding.remaining_ms, setting_admin, control);
+        if (input == .scope_retirement_submit) return self.submitScopeRetirementWithControl(base_uri, input.scope_retirement_submit, forwarding.remaining_ms, setting_admin, control);
+        if (input.isSchemaValidationCall()) return (try self.readSystemCatalog(base_uri, input, forwarding.remaining_ms, cancellation)).body;
+        if (cancellation) |value| if (value.isCancelled()) return error.Cancelled;
+        var possible_submission = false;
+        defer if (possible_submission) if (control.submitted) |observed| {
             observed.* = true;
         };
         if (input.requiresAdministrativeGrant() != setting_admin) return error.Forbidden;
@@ -1230,7 +1855,7 @@ pub const MetadataHttpClient = struct {
         var remaining_buf: [10]u8 = undefined;
         var forwards_buf: [3]u8 = undefined;
         const authority = @import("../system_catalog/setting_authority.zig");
-        const grant = if (setting_admin) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, .admin, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
+        const grant = if (setting_admin or input.requiresSettingAuthorityReadGrant()) try authority.sign(self.alloc, self.setting_authority_secret orelse return error.SettingAuthorityUnavailable, self.setting_authority_issuer orelse return error.SettingAuthorityUnavailable, if (setting_admin) .admin else .read, body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s))) else null;
         defer if (grant) |value| self.alloc.free(value);
         const headers = [_]http_common.RequestHeader{
             .{ .name = routes.Routes.raft_mutation_remaining_ms_header, .value = try std.fmt.bufPrint(&remaining_buf, "{d}", .{forwarding.remaining_ms}) },
@@ -1240,7 +1865,7 @@ pub const MetadataHttpClient = struct {
         };
         var delivery: http_common.RequestDeliveryTracker = .{};
         possible_submission = true;
-        var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery }, self.internal_service) catch |err| {
+        var response = internal_service_auth.executeRequest(self.alloc, self.executor, .{ .method = .POST, .uri = uri, .headers = &headers, .body = body, .content_type = "application/json", .timeout_ms = @min(default_request_timeout_ms, forwarding.remaining_ms), .delivery_tracker = &delivery, .cancellation = cancellation, .max_response_bytes = catalogResponseLimit(input) }, self.internal_service) catch |err| {
             if (delivery.load() == .not_sent or (delivery.load() == .unknown and err == error.ConnectionRefused)) {
                 possible_submission = false;
                 return error.RaftMutationRequestNotSent;
@@ -1254,8 +1879,32 @@ pub const MetadataHttpClient = struct {
         };
         if (std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_unknown)) return error.MetadataMutationOutcomeUnknown;
         if (response.status >= 200 and response.status < 300 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_committed)) return self.alloc.dupe(u8, response.body);
+        if (response.status == 503 and std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_applied)) {
+            possible_submission = false;
+            return error.MetadataMutationNotApplied;
+        }
         if (!std.mem.eql(u8, outcome, routes.Routes.raft_mutation_outcome_not_proposed)) return error.MetadataMutationOutcomeUnknown;
         possible_submission = false; // Authenticated owner proved non-admission.
+        // Older catalog handlers reported the same definite loss as a 500
+        // with this body and a not-proposed acknowledgement.
+        if (response.status == 500 and std.mem.eql(u8, response.body, "MetadataMutationNotApplied")) return error.MetadataMutationNotApplied;
+        if (input == .policy_definition_mutate or input == .policy_publication_begin or input == .policy_publication_mutate) {
+            // These diagnostics are definite only with the authenticated
+            // not-proposed acknowledgement above. A matching error body on
+            // an ambiguous response must never authorize resubmission.
+            if (response.status == 426 and std.mem.eql(u8, response.body, "RowPolicyUnsupported")) return error.RowPolicyUnsupported;
+            if (response.status == 409 and std.mem.eql(u8, response.body, "RowPolicyCatalogChanged")) return error.RowPolicyCatalogChanged;
+            if (response.status == 400 and std.mem.eql(u8, response.body, "InvalidRowPolicyPublication")) return error.InvalidRowPolicyPublication;
+            if (response.status == 400 and std.mem.eql(u8, response.body, "InvalidRowPolicyRecord")) return error.InvalidRowPolicyRecord;
+        }
+        if (input.isRelationalIndexOwnerCall()) if (@import("relational_index/publication.zig").ownerAckHttpFailure(response.status, response.body)) |err| return err;
+        if (system_catalog.definiteNamingError(response.status, response.body)) |err| return err;
+        if (input == .sql_catalog_mutate and input.sql_catalog_mutate.sql_publication_ddl != null) {
+            if (response.status == 409 and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
+                return error.StoreRootEnrollmentChanged;
+            if (response.status == 503 and std.mem.eql(u8, response.body, "CatalogPublicationProofPending"))
+                return error.CatalogPublicationProofPending;
+        }
         return switch (response.status) {
             400 => if (input == .store_root_enroll and std.mem.eql(u8, response.body, "InvalidStoreRootEnrollment"))
                 error.InvalidStoreRootEnrollment
@@ -1263,17 +1912,24 @@ pub const MetadataHttpClient = struct {
                 error.InvalidCatalogMutation,
             403 => error.Forbidden,
             404 => error.CatalogNotFound,
-            405 => if ((input == .relation_replace or input == .relation_schema_mutate) and std.mem.eql(u8, response.body, "ExtensionOwnedObject"))
+            405 => if ((input == .relation_replace or input == .relation_schema_mutate or input == .relation_description_mutate) and std.mem.eql(u8, response.body, "ExtensionOwnedObject"))
                 error.ExtensionOwnedObject
             else
                 error.TableTopologyProtocolUpgradeRequired,
             409 => if (std.mem.eql(u8, response.body, "ResolverCurationConflict"))
                 error.ResolverCurationConflict
+            else if (std.mem.eql(u8, response.body, "ConstraintRetirementRequired"))
+                error.ConstraintRetirementRequired
+            else if (std.mem.eql(u8, response.body, "TableTransitionActive"))
+                error.TableTransitionActive
             else if ((input == .store_root_enroll or input == .store_root_enrollment_status) and std.mem.eql(u8, response.body, "StoreRootEnrollmentChanged"))
                 error.StoreRootEnrollmentChanged
             else
                 error.CatalogGenerationChanged,
-            413 => error.CatalogCommandTooLarge,
+            413 => if (input == .policy_definition_mutate and std.mem.eql(u8, response.body, "RowPolicyLimitExceeded"))
+                error.RowPolicyLimitExceeded
+            else
+                error.CatalogCommandTooLarge,
             426 => error.TableTopologyProtocolUpgradeRequired,
             503 => error.NotLeader,
             else => error.MetadataMutationOutcomeUnknown,
@@ -1567,24 +2223,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !void {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.replaceTableDefinitionWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn replaceTableDefinitionWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !void {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_suffix, body, budget);
         defer resp.deinit(self.alloc);
         mapResponseStatus(
             resp,
@@ -1618,24 +2267,17 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !?metadata_api.CatalogMutationStamp {
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.internal_tables_prefix,
-            table_name,
-            routes.Routes.internal_table_definition_stamped_suffix,
-        });
-        defer self.alloc.free(path);
-        const uri = try join(self.alloc, base_uri, path);
-        defer self.alloc.free(uri);
-        var resp = self.executeWithRetryPolicy(.{
-            .method = .PUT,
-            .uri = uri,
-            .body = body,
-            .content_type = "application/json",
-            .timeout_ms = default_request_timeout_ms,
-        }, null, .at_most_once) catch |err| switch (err) {
-            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
-            else => return err,
-        };
+        return self.tryReplaceTableDefinitionStampedWithBudget(base_uri, table_name, body, null);
+    }
+
+    pub fn tryReplaceTableDefinitionStampedWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !?metadata_api.CatalogMutationStamp {
+        var resp = try self.requestTableDefinitionReplacement(base_uri, table_name, routes.Routes.internal_table_definition_stamped_suffix, body, budget);
         defer resp.deinit(self.alloc);
         if (resp.status == 404 or resp.status == 405) {
             // Capability handlers reject before mutation admission. The
@@ -1657,6 +2299,36 @@ pub const MetadataHttpClient = struct {
             return error.MetadataMutationOutcomeUnknown;
         defer parsed.deinit();
         return parsed.value;
+    }
+
+    fn requestTableDefinitionReplacement(self: *MetadataHttpClient, base_uri: []const u8, table_name: []const u8, suffix: []const u8, body: []const u8, caller_budget: ?RequestBudget) !http_common.HttpResponse {
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
+            routes.Routes.internal_tables_prefix,
+            table_name,
+            suffix,
+        });
+        defer self.alloc.free(path);
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        const default_clock: RequestBudget = .{ .deadline_ns = 0 };
+        const budget = caller_budget orelse RequestBudget{
+            .deadline_ns = default_clock.nowNs() +| @as(u64, default_request_timeout_ms) * std.time.ns_per_ms,
+        };
+        var response = self.executeWithRetryPolicy(.{
+            .method = .PUT,
+            .uri = uri,
+            .body = body,
+            .content_type = "application/json",
+            .timeout_ms = default_request_timeout_ms,
+        }, budget, .pinned_table_definition) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        if (mutationWasNotApplied(response)) {
+            response.deinit(self.alloc);
+            return error.MetadataMutationNotApplied;
+        }
+        return response;
     }
 
     pub fn restoreTable(
@@ -1707,7 +2379,7 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestWithBody(base_uri, .PUT, path, index_json, error.InvalidCreateIndexRequest, error.TableNotFound, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .PUT, index_json, error.TableNotFound);
     }
 
     pub fn dropIndex(
@@ -1723,7 +2395,28 @@ pub const MetadataHttpClient = struct {
             index_name,
         });
         defer self.alloc.free(path);
-        try self.requestNoBody(base_uri, .DELETE, path, error.IndexNotFound, null, error.TableTransitionActive);
+        try self.requestIndexMutation(base_uri, path, .DELETE, null, error.IndexNotFound);
+    }
+
+    fn requestIndexMutation(self: *MetadataHttpClient, base_uri: []const u8, path: []const u8, method: http_common.Method, body: ?[]const u8, not_found: anyerror) !void {
+        const uri = try join(self.alloc, base_uri, path);
+        defer self.alloc.free(uri);
+        var response = self.executeWithRetryPolicy(.{
+            .method = method,
+            .uri = uri,
+            .body = body orelse "",
+            .content_type = if (body != null) "application/json" else null,
+            .timeout_ms = default_request_timeout_ms,
+        }, null, .at_most_once) catch |err| switch (err) {
+            error.ReallocationOutcomeUnknown => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
+        defer response.deinit(self.alloc);
+        if (mutationWasNotApplied(response)) return error.MetadataMutationNotApplied;
+        mapResponseStatus(response, if (body != null) error.InvalidCreateIndexRequest else null, not_found, error.TableTransitionActive) catch |err| switch (err) {
+            error.UnexpectedHttpStatus => return error.MetadataMutationOutcomeUnknown,
+            else => return err,
+        };
     }
 
     pub fn putArtifactEnrichment(
@@ -1963,8 +2656,10 @@ pub const MetadataHttpClient = struct {
     ) !http_common.HttpResponse {
         var transport_attempt: usize = 0;
         var not_leader_attempt: usize = 0;
+        var previous_not_applied = false;
         while (true) {
-            const controlled_req = try applyRequestBudget(req, budget);
+            const controlled_req = applyRequestBudget(req, budget) catch |err|
+                return if (previous_not_applied) error.MetadataMutationNotApplied else err;
             var resp = internal_service_auth.executeRequest(
                 self.alloc,
                 self.executor,
@@ -2003,26 +2698,36 @@ pub const MetadataHttpClient = struct {
                     return err,
                 else => return err,
             };
+            const not_applied = retry_policy == .pinned_table_definition and mutationWasNotApplied(resp);
             const retryable_authority_response = switch (retry_policy) {
                 .replay_safe => isMetadataNotLeaderResponse(resp),
-                .at_most_once => isMetadataMutationNotAdmittedResponse(resp),
+                .at_most_once, .pinned_table_definition => isMetadataMutationNotAdmittedResponse(resp),
             };
-            if (!retryable_authority_response) return resp;
+            if (!retryable_authority_response and !not_applied) return resp;
             if (not_leader_attempt >= max_metadata_not_leader_retries) {
+                if (not_applied) return resp;
                 resp.deinit(self.alloc);
                 return error.NotLeader;
             }
-            not_leader_attempt += 1;
             const retry_delay_ns = if (retry_policy != .replay_safe)
                 metadataAuthorityRetryDelayNs(resp)
             else
                 0;
+            if (not_applied) {
+                if (budget) |value| {
+                    if (retry_delay_ns >= value.deadline_ns -| value.nowNs()) return resp;
+                }
+                if (controlled_req.cancellation) |signal| {
+                    if (signal.isCancelled()) return resp;
+                }
+            }
+            previous_not_applied = not_applied;
+            not_leader_attempt += 1;
             resp.deinit(self.alloc);
-            if (retry_delay_ns != 0) try waitBeforeMetadataMutationRetry(
-                retry_delay_ns,
-                budget,
-                controlled_req.cancellation,
-            );
+            if (retry_delay_ns != 0) {
+                waitBeforeMetadataMutationRetry(retry_delay_ns, budget, controlled_req.cancellation) catch |err|
+                    return if (not_applied) error.MetadataMutationNotApplied else err;
+            }
         }
     }
 
@@ -2042,12 +2747,28 @@ pub const MetadataHttpClient = struct {
         );
     }
 
+    fn mutationWasNotApplied(resp: http_common.HttpResponse) bool {
+        if (resp.status != 503) return false;
+        var outcome: ?[]const u8 = null;
+        for (resp.headers) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, routes.Routes.raft_mutation_outcome_header)) continue;
+            if (outcome != null) return false;
+            outcome = std.mem.trim(u8, header.value, " \t\r\n");
+        }
+        return std.mem.eql(u8, outcome orelse return false, routes.Routes.raft_mutation_outcome_not_applied);
+    }
+
     fn responseHasHeaderValue(resp: http_common.HttpResponse, name: []const u8, value: []const u8) bool {
         if (resp.status != 503) return false;
         return responseHasHeaderValueAnyStatus(resp, name, value);
     }
 
     fn responseHeader(resp: http_common.HttpResponse, name: []const u8) ?[]const u8 {
+        // Real executors lift standard media into its dedicated response
+        // field; custom executors may retain it in headers instead. Authority
+        // reads must validate either representation, never reject live work
+        // because the test double used a different transport layout.
+        if (std.ascii.eqlIgnoreCase(name, "content-type")) if (resp.content_type) |value| return std.mem.trim(u8, value, " \t\r\n");
         for (resp.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, name))
                 return std.mem.trim(u8, header.value, " \t\r\n");
@@ -2119,6 +2840,12 @@ pub const MetadataHttpClient = struct {
 
     fn mapResponseStatus(resp: http_common.HttpResponse, bad_request_err: ?anyerror, not_found_err: ?anyerror, conflict_err: ?anyerror) !void {
         if (resp.status == 409) {
+            // Domain rejections are definite, not optimistic CAS races. In
+            // particular a privacy caller must not retry the same alias fence
+            // eight times and erase the actionable identity on its public API.
+            inline for (.{ error.IndexReferencedByAlias, error.IndexAliasGraphConflict, error.PrivacyManagedGraph, error.PrivacyUnknownArtifactSource }) |err| {
+                if (std.mem.eql(u8, resp.body, @errorName(err))) return err;
+            }
             for (resp.headers) |header| {
                 if (std.ascii.eqlIgnoreCase(header.name, routes.Routes.table_mutation_error_header) and
                     std.mem.eql(u8, header.value, routes.Routes.table_mutation_error_artifact_dependency))
@@ -2511,11 +3238,13 @@ fn consumerTests() type {
 
         test "metadata route authority client forwards the query and decodes a route plan" {
             const Executor = struct {
+                publication_pending: bool = false,
+
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
                 }
 
-                fn execute(_: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_await_route));
                     _ = req.header(routes.routing_remaining_ms_header) orelse return error.TestExpectedDeadline;
@@ -2524,6 +3253,11 @@ fn consumerTests() type {
                     try std.testing.expectEqualStrings("docs", parsed.value.query.table_name);
                     try std.testing.expectEqual(metadata_api.CatalogRouteSelector.key, parsed.value.query.selector);
                     try std.testing.expectEqualStrings("row-17", parsed.value.query.key);
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    if (self.publication_pending) return .{
+                        .status = 503,
+                        .body = try alloc.dupe(u8, "CatalogPublicationProofPending"),
+                    };
                     return .{
                         .status = 200,
                         .content_type = try alloc.dupe(u8, "application/json"),
@@ -2544,6 +3278,12 @@ fn consumerTests() type {
             defer result.deinit();
             try std.testing.expectEqual(metadata_api.CatalogRouteResolveResult.Disposition.found, result.value.disposition);
             try std.testing.expectEqual(@as(u64, 71), result.value.plan.?.groups[0].group_id);
+            executor.publication_pending = true;
+            try std.testing.expectError(error.CatalogRoutingUnavailable, client.awaitCatalogRoute(
+                "http://127.0.0.1:9000",
+                .{ .query = .{ .table_name = "docs", .selector = .key, .key = "row-17" } },
+                .{ .deadline_ns = platform_time.monotonicNs() + std.time.ns_per_s },
+            ));
         }
 
         test "metadata http client uses the reallocation route and maps upgrade gating" {
@@ -2577,6 +3317,8 @@ fn consumerTests() type {
         test "metadata node registration distinguishes definite decoder preflight from unknown rejection" {
             const ResponseExecutor = struct {
                 status: u16,
+                body: []const u8 = "upgrade required",
+                fail_transport: bool = false,
                 calls: usize = 0,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
@@ -2588,10 +3330,11 @@ fn consumerTests() type {
                     self.calls += 1;
                     try std.testing.expectEqual(http_common.Method.POST, req.method);
                     try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_nodes));
+                    if (self.fail_transport) return error.EndOfStream;
                     return .{
                         .status = self.status,
                         .content_type = try alloc.dupe(u8, "text/plain"),
-                        .body = try alloc.dupe(u8, "upgrade required"),
+                        .body = try alloc.dupe(u8, self.body),
                     };
                 }
             };
@@ -2604,6 +3347,16 @@ fn consumerTests() type {
             client = MetadataHttpClient.init(std.testing.allocator, unknown.executor());
             try std.testing.expectError(error.InvalidNodeRegistrationRequest, client.upsertNode("http://127.0.0.1:9000", "{}"));
             try std.testing.expectEqual(@as(usize, 1), unknown.calls);
+
+            var partial = ResponseExecutor{ .status = 503, .body = "metadata registration outcome unknown" };
+            client = MetadataHttpClient.init(std.testing.allocator, partial.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), partial.calls);
+
+            var interrupted = ResponseExecutor{ .status = 503, .fail_transport = true };
+            client = MetadataHttpClient.init(std.testing.allocator, interrupted.executor());
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.upsertNode("http://127.0.0.1:9000", "{}"));
+            try std.testing.expectEqual(@as(usize, 1), interrupted.calls);
         }
 
         test "store root readiness accepts only authenticated complete decoder proof" {
@@ -2628,11 +3381,12 @@ fn consumerTests() type {
                     };
                 }
             };
-            const cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
-                .{ .status = 200, .body = "{\"activated_version\":17}", .result = true, .err = null },
-                .{ .status = 404, .body = "", .result = false, .err = null },
-                .{ .status = 405, .body = "", .result = false, .err = null },
-                .{ .status = 426, .body = "", .result = false, .err = null },
+            const cases = [_]struct { status: u16, body: []const u8, result: ?u16, err: ?anyerror }{
+                .{ .status = 200, .body = "{\"activated_version\":17}", .result = 17, .err = null },
+                .{ .status = 200, .body = "{\"activated_version\":100}", .result = 100, .err = null },
+                .{ .status = 404, .body = "", .result = 0, .err = null },
+                .{ .status = 405, .body = "", .result = 0, .err = null },
+                .{ .status = 426, .body = "", .result = 0, .err = null },
                 .{ .status = 200, .body = "{\"activated_version\":16}", .result = null, .err = error.InvalidStoreRootReadinessResponse },
                 .{ .status = 200, .body = "not json", .result = null, .err = error.InvalidStoreRootReadinessResponse },
                 .{ .status = 200, .body = "{\"activated_version\":17,\"padding\":\"" ++ (z17RepeatString("x", 1024)) ++ "\"}", .result = null, .err = error.InvalidStoreRootReadinessResponse },
@@ -2642,9 +3396,9 @@ fn consumerTests() type {
                 var executor = ResponseExecutor{ .status = case.status, .body = case.body };
                 var client = MetadataHttpClient.init(std.testing.allocator, executor.executor());
                 if (case.err) |expected| {
-                    try std.testing.expectError(expected, client.storeRootReadiness("http://127.0.0.1:9000"));
+                    try std.testing.expectError(expected, client.storeRootActivatedVersion("http://127.0.0.1:9000"));
                 } else {
-                    try std.testing.expectEqual(case.result.?, try client.storeRootReadiness("http://127.0.0.1:9000"));
+                    try std.testing.expectEqual(case.result.?, try client.storeRootActivatedVersion("http://127.0.0.1:9000"));
                 }
             }
             const signing_cases = [_]struct { status: u16, body: []const u8, result: ?bool, err: ?anyerror }{
@@ -2663,6 +3417,38 @@ fn consumerTests() type {
                 } else {
                     try std.testing.expectEqual(case.result.?, try client.storeRootSigningReadiness("http://127.0.0.1:9000"));
                 }
+            }
+        }
+
+        test "system catalog schema reader readiness client rejects incomplete and ambiguous replies" {
+            const Executor = struct {
+                status: u16,
+                body: []const u8,
+                fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(http_common.Method.POST, request.method);
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_schema_reader_readiness));
+                    try std.testing.expectEqualStrings("", request.body);
+                    return .{ .status = self.status, .content_type = try a.dupe(u8, "application/json"), .body = try a.dupe(u8, self.body) };
+                }
+            };
+            const cases = [_]struct { status: u16, body: []const u8, result: ?bool = null, err: ?anyerror = null }{
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version}), .result = true },
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version + 1}), .result = true },
+                .{ .status = 404, .body = "", .result = false },
+                .{ .status = 405, .body = "", .result = false },
+                .{ .status = 426, .body = "", .result = false },
+                .{ .status = 503, .body = "", .err = error.SchemaReaderReadinessUnavailable },
+                .{ .status = 200, .body = std.fmt.comptimePrint("{{\"activated_version\":{d}}}", .{topology_protocol.schema_reader_capability_version - 1}), .err = error.InvalidSchemaReaderReadinessResponse },
+                .{ .status = 200, .body = "not json", .err = error.InvalidSchemaReaderReadinessResponse },
+                .{ .status = 200, .body = z17RepeatString("x", 1025), .err = error.InvalidSchemaReaderReadinessResponse },
+            };
+            for (cases) |case| {
+                var executor: Executor = .{ .status = case.status, .body = case.body };
+                var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+                if (case.err) |expected| {
+                    try std.testing.expectError(expected, client.schemaReaderReadiness("http://127.0.0.1:9000"));
+                } else try std.testing.expectEqual(case.result.?, try client.schemaReaderReadiness("http://127.0.0.1:9000"));
             }
         }
 
@@ -2753,6 +3539,34 @@ fn consumerTests() type {
                 );
                 try std.testing.expectEqual(@as(usize, 1), executor.attempts);
             }
+        }
+
+        test "metadata changefeed state transport replays fenced reads after transport loss" {
+            const Executor = struct {
+                calls: usize = 0,
+                recover: bool = true,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    if (self.calls == 1 or !self.recover) return error.ConnectionResetByPeer;
+                    return .{ .status = 200, .body = try alloc.dupe(u8, "{}") };
+                }
+            };
+            var executor: Executor = .{};
+            var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            const endpoint = @import("../api/changefeed_metadata.zig").path;
+            const uri = "http://127.0.0.1:9000";
+            var reply = try client.accessFencedCatalog(struct {}, uri, endpoint, 4096, false, null, .{}, .{});
+            reply.deinit();
+            try std.testing.expectEqual(@as(usize, 2), executor.calls);
+
+            executor = .{ .recover = false };
+            try std.testing.expectError(error.ReadUnavailable, client.accessFencedCatalog(struct {}, uri, endpoint, 4096, false, null, .{}, .{}));
+
+            executor = .{};
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessFencedCatalog(struct {}, uri, endpoint, 4096, true, null, .{}, .{}));
+            try std.testing.expectEqual(@as(usize, 1), executor.calls);
         }
 
         test "metadata http client does not replay schema mutations after ambiguous transport failures" {
@@ -3116,7 +3930,7 @@ fn consumerTests() type {
                     const snapshot =
                         \\{"status":{"metadata_group_id":91,"metadata_epoch":3,"metrics":{}},"tables":[],"ranges":[],"stores":[],"placement_intents":[],"split_transitions":[],"merge_transitions":[]}
                     ;
-                    const headers = try alloc.alloc(http_common.Header, 2);
+                    const headers = try alloc.alloc(std.meta.Elem(@TypeOf(@as(http_common.HttpResponse, undefined).headers)), 2);
                     headers[0] = .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Token"), .value = try alloc.dupe(u8, "2") };
                     headers[1] = .{ .name = try alloc.dupe(u8, "X-Antfly-Snapshot-Bytes"), .value = try std.fmt.allocPrint(alloc, "{d}", .{snapshot.len}) };
                     if (self.mode == .cancel) self.cancellation.cancel();
@@ -3517,6 +4331,11 @@ fn consumerTests() type {
                 broad_hint_client.dropTableForwarded("http://127.0.0.1:9000", "docs"),
             );
             try std.testing.expectEqual(@as(usize, 1), broad_hint.attempts);
+            try std.testing.expectError(
+                error.MetadataMutationOutcomeUnknown,
+                broad_hint_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"),
+            );
+            try std.testing.expectEqual(@as(usize, 2), broad_hint.attempts);
 
             var upgrade_gate = RejectingExecutor{
                 .header_name = "Retry-After",
@@ -3576,6 +4395,17 @@ fn consumerTests() type {
                     superseded_client.createTableForwarded("http://127.0.0.1:9000", "docs", "{}"),
                 );
                 try std.testing.expectEqual(@as(usize, 1), superseded.attempts);
+
+                if (status != 200) {
+                    const expected = switch (status) {
+                        409 => error.TableTransitionActive,
+                        503 => error.MetadataMutationNotApplied,
+                        else => error.MetadataMutationOutcomeUnknown,
+                    };
+                    try std.testing.expectError(expected, superseded_client.createIndex("http://127.0.0.1:9000", "docs", "dense", "{}"));
+                    try std.testing.expectError(expected, superseded_client.dropIndex("http://127.0.0.1:9000", "docs", "dense"));
+                    try std.testing.expectEqual(@as(usize, 3), superseded.attempts);
+                }
             }
         }
 
@@ -3642,7 +4472,7 @@ fn consumerTests() type {
 
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    const headers = try alloc.alloc(http_common.Header, 2);
+                    const headers = try alloc.alloc(std.meta.Elem(@TypeOf(@as(http_common.HttpResponse, undefined).headers)), 2);
                     var initialized: usize = 0;
                     errdefer {
                         for (headers[0..initialized]) |*header| header.deinit(alloc);
@@ -4637,6 +5467,669 @@ test "store-root enrollment status is a body-bound admin read and preserves abse
     try std.testing.expectError(error.StoreRootEnrollmentChanged, client.readSystemCatalog("http://metadata.invalid", .{ .store_root_enrollment_status = identity }, 25, null));
 }
 
+test "system catalog index prepare unsupported owner returns after one request" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        calls: usize = 0,
+        status: u16 = 501,
+        body: []const u8 = "UnsupportedNativeIndexOwner",
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("index-authority-test-secret", "index-authority-test");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .relational_index_prepare = .{
+        .guard = .{ .target = .{ .name = "usage_records" }, .logical_table = "usage_records", .owner = .{ .table_id = 7, .schema_version = 1, .schema_digest = @splat(1), .kind = .table }, .incarnation = @splat(1) },
+        .index_name = "expression_unique",
+    } };
+    try std.testing.expectError(error.UnsupportedNativeIndexOwner, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    executor.body = "UnsupportedNativeIndexOwner suffix";
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    executor.body = "UnsupportedNativeIndexOwner";
+    executor.status = 503;
+    try std.testing.expectError(error.NotLeader, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    executor.status = 501;
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
+    try std.testing.expectEqual(@as(usize, 4), executor.calls);
+}
+
+test "system catalog schema validation binary submissions bind raw grants exact receipts and single attempt delivery" {
+    const a = std.testing.allocator;
+    const ledger = @import("schema_validation/ledger.zig");
+    const barriers = @import("schema_validation/publication.zig");
+    const receipts = @import("schema_validation/receipt.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        command: []const u8,
+        body: []const u8,
+        status: u16 = 200,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_committed,
+        media: []const u8 = "application/json",
+        failure: ?anyerror = null,
+        not_sent: bool = false,
+        expected_grant: ?[]const u8 = null,
+        calls: usize = 0,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, req.uri, routes.Routes.internal_schema_validation));
+            try std.testing.expectEqualStrings("application/octet-stream", req.content_type.?);
+            try std.testing.expectEqualSlices(u8, self.command, req.body);
+            try std.testing.expect(req.header(internal_service_auth.header_name) != null);
+            try std.testing.expectEqualStrings("0", req.header(routes.Routes.raft_mutation_forwards_remaining_header).?);
+            try std.testing.expectEqualStrings("false", req.header(routes.Routes.raft_mutation_campaign_allowed_header).?);
+            try std.testing.expectEqual(@as(?usize, 16 * 1024), req.max_response_bytes);
+            if (self.expected_grant) |grant| try std.testing.expectEqualStrings(grant, req.header(authority.header_name).?);
+            try authority.verify("schema-grant-secret", "schema-test", if (ledger.requiresAdmissionAuthority(self.command)) .admin else .read, req.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), req.header(authority.header_name).?);
+            if (self.failure) |err| {
+                if (self.not_sent) req.delivery_tracker.?.markNotSent();
+                return err;
+            }
+            const body = try alloc.dupe(u8, self.body);
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(std.meta.Elem(@TypeOf(@as(http_common.HttpResponse, undefined).headers)), 2);
+            var initialized: usize = 0;
+            errdefer {
+                for (headers[0..initialized]) |header| {
+                    alloc.free(header.name);
+                    alloc.free(header.value);
+                }
+                alloc.free(headers);
+            }
+            for (headers, [_][]const u8{ routes.Routes.raft_mutation_outcome_header, "content-type" }, [_][]const u8{ self.outcome, self.media }) |*header, name, header_value| {
+                const owned_name = try alloc.dupe(u8, name);
+                errdefer alloc.free(owned_name);
+                header.* = .{ .name = owned_name, .value = try alloc.dupe(u8, header_value) };
+                initialized += 1;
+            }
+            return .{ .status = self.status, .body = body, .headers = headers };
+        }
+    };
+    const head: barriers.Head = .{ .metadata_group_id = 21, .metadata_incarnation = @splat('1'), .table_id = 7, .id = @splat(1), .plan_digest = @splat(2), .owner_count = 2 };
+    const terminal = try head.cancel(1, .requested);
+    const lookup = ledger.Lookup.fromHead(head);
+    const value: ledger.Command = .{ .cancel = .{ .decision = .{ .lookup = lookup, .revision = 1 }, .failure = .requested } };
+    const command = try std.json.Stringify.valueAlloc(a, value, .{});
+    defer a.free(command);
+    const expected = try ledger.commandReceipt(value, terminal);
+    const accepted = try std.json.Stringify.valueAlloc(a, receipts.Observation{ .lookup = lookup, .head = terminal, .observed = expected.expected }, .{});
+    defer a.free(accepted);
+    var executor: Executor = .{ .command = command, .body = accepted };
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "schema-test");
+    _ = client.withSettingAuthority("schema-grant-secret", "schema-test");
+    const good = try client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .schema_validation_submit = command }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null);
+    defer a.free(good);
+    try std.testing.expectEqualStrings(accepted, good);
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    try std.testing.expectError(error.Forbidden, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, true, null));
+    try std.testing.expectError(error.Timeout, client.submitSchemaValidationControlled("http://metadata.invalid", command, 0, false, null));
+    try std.testing.expectError(error.InvalidGenerationPublication, client.submitSchemaValidationControlled("http://metadata.invalid", "{}", 25, false, null));
+    var canceled: http_common.RequestCancellation = .{};
+    canceled.cancel();
+    try std.testing.expectError(error.Cancelled, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, &canceled));
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    {
+        const persisted_grant = try client.prepareSchemaValidationGrant(command, false);
+        defer a.free(persisted_grant);
+        executor.expected_grant = persisted_grant;
+        defer executor.expected_grant = null;
+        try std.testing.expectEqual(@as(usize, 1), executor.calls);
+        var delivery: http_common.RequestDeliveryTracker = .{};
+        const exact = try client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", command, persisted_grant, 25, false, null, &delivery);
+        defer a.free(exact);
+        try std.testing.expectEqualStrings(accepted, exact);
+        const sent = executor.calls;
+        const expired_grant = try authority.sign(a, "schema-grant-secret", "schema-test", .read, command, 0);
+        defer a.free(expired_grant);
+        try std.testing.expectError(error.Forbidden, client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", command, expired_grant, 25, false, null, &delivery));
+        try std.testing.expectEqual(http_common.RequestDeliveryTracker.State.not_sent, delivery.load());
+        var different = value;
+        different.cancel.decision.revision += 1;
+        const changed_command = try std.json.Stringify.valueAlloc(a, different, .{});
+        defer a.free(changed_command);
+        try std.testing.expectError(error.Forbidden, client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", changed_command, persisted_grant, 25, false, null, &delivery));
+        try std.testing.expectEqual(http_common.RequestDeliveryTracker.State.not_sent, delivery.load());
+        try std.testing.expectError(error.Forbidden, client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", "{}", persisted_grant, 25, false, null, &delivery));
+        try std.testing.expectEqual(sent, executor.calls); // No renewal/rebind sends.
+        executor.failure = error.ConnectionResetByPeer;
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", command, persisted_grant, 25, false, null, &delivery));
+        try std.testing.expectEqual(http_common.RequestDeliveryTracker.State.unknown, delivery.load());
+        try std.testing.expectEqual(sent + 1, executor.calls); // No hidden replay.
+        executor.not_sent = true;
+        try std.testing.expectError(error.RaftMutationRequestNotSent, client.submitSchemaValidationWithGrantControlled("http://metadata.invalid", command, persisted_grant, 25, false, null, &delivery));
+        try std.testing.expectEqual(http_common.RequestDeliveryTracker.State.not_sent, delivery.load());
+        executor.not_sent = false;
+        executor.failure = null;
+    }
+    for (0..5) |mode| {
+        executor.body = if (mode == 0) "{}" else if (mode == 1) "InvalidGenerationPublication" else accepted;
+        executor.status = if (mode == 1) 400 else 200;
+        executor.outcome = if (mode == 2) routes.Routes.raft_mutation_outcome_unknown else if (mode == 3) routes.Routes.raft_mutation_outcome_not_proposed else routes.Routes.raft_mutation_outcome_committed;
+        executor.media = if (mode == 4) "application/octet-stream" else "application/json";
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    }
+    executor.status = 400;
+    executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    executor.body = "InvalidGenerationPublication";
+    try std.testing.expectError(error.InvalidGenerationPublication, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    executor.body = "InvalidGenerationPublication suffix";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    executor.failure = error.ConnectionResetByPeer;
+    const before = executor.calls;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    try std.testing.expectEqual(before + 1, executor.calls);
+    executor.not_sent = true;
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.submitSchemaValidationControlled("http://metadata.invalid", command, 25, false, null));
+    executor.failure = null;
+    executor.not_sent = false;
+    // Framing contract only: deliberately unsigned preparation fixtures are
+    // not physical admission evidence. ASVI includes non-UTF-8 catalog bytes.
+    var fixture = try @import("schema_validation/plan.zig").test_support.PlanFixture.init(a);
+    defer fixture.deinit();
+    const native = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+    const input = try native.encodeInputs(a, .{ fixture.plan().before.schema_json, fixture.plan().after.schema_json, "\x00\xffcatalog", "[\"id\"]" });
+    defer a.free(input);
+    for (&fixture.intents) |*intent| {
+        intent.binding.inputs = native.hash(input);
+        intent.binding.fence.catalog_digest = native.hash("\x00\xffcatalog");
+    }
+    var prepared = try @import("schema_validation/plan.zig").Prepared.init(a, fixture.plan());
+    defer prepared.deinit();
+    const unsigned: @import("schema_validation/attestation.zig").SignedPreparation = .{
+        .value = .{ .binding = prepared.owners[0].binding, .physical_root_incarnation = prepared.owners[0].physical_root_incarnation, .position = null },
+        .proof = .{
+            .identity = .{ .metadata_incarnation = prepared.head.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = @splat(0) },
+            .reporter_incarnation = 1,
+            .authority = if (prepared.owners[0].binding.authority == .native) .{ .native = @splat(1) } else .{ .raft = 42 },
+            .root_generation = 1,
+            .signature = @splat(0),
+        },
+    };
+    const begin = try ledger.encodeBegin(a, .{ .plan = fixture.plan(), .preparations = &.{ unsigned, unsigned }, .inputs = &.{input} });
+    defer a.free(begin);
+    const admitted = try std.json.Stringify.valueAlloc(a, receipts.Observation{ .lookup = .fromHead(prepared.head), .head = prepared.head, .observed = .admission }, .{});
+    defer a.free(admitted);
+    executor.command = begin;
+    executor.body = admitted;
+    executor.status = 200;
+    executor.outcome = routes.Routes.raft_mutation_outcome_committed;
+    executor.media = "application/json";
+    const result = try client.submitSchemaValidationControlled("http://metadata.invalid", begin, 25, true, null);
+    defer a.free(result);
+    try std.testing.expectEqualStrings(admitted, result);
+}
+
+test "system catalog schema validation client binds exact identity projection frames and negative replies" {
+    const a = std.testing.allocator;
+    const read_contract = @import("schema_validation/read.zig");
+    const plan = @import("schema_validation/plan.zig");
+    const native = @import("antfly_local_sources").storage_db_relational_schema_owner_contract;
+    var fixture = try plan.test_support.PlanFixture.init(a);
+    defer fixture.deinit();
+    const frame = try native.encodeInputs(a, .{ fixture.plan().before.schema_json, fixture.plan().after.schema_json, "fixture-catalog", "[\"id\"]" });
+    defer a.free(frame);
+    for (&fixture.intents) |*intent| {
+        intent.binding.inputs = native.hash(frame);
+        intent.binding.fence.catalog_digest = native.hash("fixture-catalog");
+    }
+    var prepared = try plan.Prepared.init(a, fixture.plan());
+    defer prepared.deinit();
+    const control: read_contract.OwnerControlRead = .{ .head = prepared.head, .owner = prepared.owners[0], .action = .begin, .disposition = .execute };
+    const control_bytes = try std.json.Stringify.valueAlloc(a, control, .{});
+    defer a.free(control_bytes);
+    var request: read_contract.OwnerReadRequest = .{ .lookup = .fromHead(prepared.head), .ordinal = 0 };
+    const Executor = struct {
+        expected: read_contract.OwnerReadRequest,
+        receipt_expected: ?@import("schema_validation/receipt.zig").Request = null,
+        work_expected: ?@import("schema_validation/work.zig").Query = null,
+        body: []const u8,
+        media: ?[]const u8 = null,
+        media_field: bool = false,
+        group: []const u8 = "21",
+        incarnation: []const u8 = "0123456789abcdef0123456789abcdef",
+        status: u16 = 200,
+        calls: usize = 0,
+        lose_reply: bool = false,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expect(req.header(internal_service_auth.header_name) != null);
+            try std.testing.expectEqual(@as(?usize, if (self.work_expected != null) @import("schema_validation/work.zig").max_wire_bytes else if (self.receipt_expected != null) 16 * 1024 else self.expected.responseLimit()), req.max_response_bytes);
+            try std.testing.expectEqualStrings("0", req.header(routes.Routes.raft_mutation_forwards_remaining_header).?);
+            try std.testing.expectEqualStrings("false", req.header(routes.Routes.raft_mutation_campaign_allowed_header).?);
+            const authority = @import("../system_catalog/setting_authority.zig");
+            try authority.verify("schema-grant-secret", "schema-test", .read, req.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), req.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            var parsed = try std.json.parseFromSlice(@import("../system_catalog/server_call.zig").Call, alloc, req.body, .{});
+            defer parsed.deinit();
+            if (self.work_expected) |expected| {
+                try std.testing.expect(parsed.value == .schema_validation_work);
+                try std.testing.expectEqualDeep(expected, parsed.value.schema_validation_work);
+            } else if (self.receipt_expected) |expected| {
+                try std.testing.expect(parsed.value == .schema_validation_receipt_read);
+                try std.testing.expectEqualDeep(expected, parsed.value.schema_validation_receipt_read);
+            } else {
+                try std.testing.expect(parsed.value == .schema_validation_owner_read);
+                try std.testing.expectEqualDeep(self.expected, parsed.value.schema_validation_owner_read);
+            }
+            if (self.lose_reply) return error.ConnectionResetByPeer;
+            const body = try alloc.dupe(u8, self.body);
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http_common.Header, if (self.media_field) 2 else 3);
+            var initialized: usize = 0;
+            errdefer {
+                for (headers[0..initialized]) |header| {
+                    alloc.free(header.name);
+                    alloc.free(header.value);
+                }
+                alloc.free(headers);
+            }
+            const names = [_][]const u8{ "x-antfly-catalog-metadata-group", "x-antfly-catalog-metadata-incarnation", "content-type" };
+            const values = [_][]const u8{ self.group, self.incarnation, self.media orelse if (self.receipt_expected != null or self.work_expected != null) "application/json" else self.expected.contentType() };
+            for (headers, names[0..headers.len], values[0..headers.len]) |*header, name, value| {
+                const owned_name = try alloc.dupe(u8, name);
+                errdefer alloc.free(owned_name);
+                header.* = .{ .name = owned_name, .value = try alloc.dupe(u8, value) };
+                initialized += 1;
+            }
+            const content_type = if (self.media_field) try alloc.dupe(u8, values[2]) else null;
+            return .{ .status = self.status, .body = body, .headers = headers, .content_type = content_type };
+        }
+    };
+    var executor: Executor = .{ .expected = request, .body = control_bytes };
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "schema-test");
+    _ = client.withSettingAuthority("schema-grant-secret", "schema-test");
+    var result = try client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null);
+    defer result.deinit();
+    try std.testing.expectEqualDeep(control, result.value);
+    executor.media_field = true;
+    var field_result = try client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null);
+    defer field_result.deinit();
+    try std.testing.expectEqualDeep(control, field_result.value);
+    executor.group = "22";
+    try std.testing.expectError(error.MetadataGroupMismatch, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.group = "21";
+    executor.incarnation = "11111111111111111111111111111111";
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.incarnation = "0123456789abcdef0123456789abcdef";
+    executor.media = "application/octet-stream";
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.media = null;
+    var foreign = control;
+    foreign.head.id[0] ^= 1;
+    const foreign_bytes = try std.json.Stringify.valueAlloc(a, foreign, .{});
+    defer a.free(foreign_bytes);
+    executor.body = foreign_bytes;
+    try std.testing.expectError(error.GenerationPublicationChanged, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.body = control_bytes;
+    foreign = control;
+    foreign.owner.ordinal = 1;
+    const foreign_owner_bytes = try std.json.Stringify.valueAlloc(a, foreign, .{});
+    defer a.free(foreign_owner_bytes);
+    executor.body = foreign_owner_bytes;
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.body = "{}";
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    executor.body = control_bytes;
+    request.action = .freeze;
+    executor.expected = request;
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerControl("http://metadata.invalid", request, 25, null));
+    request.action = .begin;
+    request.projection = .inputs;
+    executor.expected = request;
+    executor.body = frame;
+    const raw = try client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 25, null);
+    defer a.free(raw);
+    try std.testing.expectEqualSlices(u8, frame, raw);
+    try std.testing.expectError(error.SchemaValidationJobChanged, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, @splat(1), 25, null));
+    const corrupt = try a.dupe(u8, frame);
+    defer a.free(corrupt);
+    corrupt[corrupt.len - 1] ^= 1;
+    executor.body = corrupt;
+    try std.testing.expectError(error.InvalidSchemaValidationJob, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 25, null));
+    executor.body = frame;
+    const forwarded = try client.forwardSystemCatalog("http://metadata.invalid", .{ .schema_validation_owner_read = request }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, true);
+    defer a.free(forwarded);
+    try std.testing.expectEqualSlices(u8, frame, forwarded);
+    const before_invalid = executor.calls;
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, @splat(0), 25, null));
+    try std.testing.expectError(error.Timeout, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 0, null));
+    try std.testing.expectEqual(before_invalid, executor.calls);
+    inline for (.{ error.SchemaValidationJobChanged, error.SchemaValidationPublicationRequired, error.InvalidSchemaValidationJob, error.MetadataReplicationPending, error.MetadataIncarnationMismatch, error.TableTopologyProtocolUpgradeRequired, error.UnsupportedOperation }) |err| {
+        executor.body = @errorName(err);
+        executor.status = system_catalog.httpStatus(err);
+        const calls = executor.calls;
+        try std.testing.expectError(err, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 25, null));
+        try std.testing.expectEqual(calls + 1, executor.calls);
+        executor.status = 418;
+        try std.testing.expectError(error.RemoteUnavailable, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 25, null));
+    }
+    executor.status = 200;
+    executor.body = frame;
+    executor.lose_reply = true;
+    const before_loss = executor.calls;
+    try std.testing.expectError(error.ConnectionResetByPeer, client.readSchemaValidationOwnerInputs("http://metadata.invalid", request, native.hash(frame), 25, null));
+    try std.testing.expectEqual(before_loss + 1, executor.calls);
+    const receipts = @import("schema_validation/receipt.zig");
+    const receipt_request: receipts.Request = .{ .lookup = request.lookup, .expected = .admission };
+    executor.lose_reply = false;
+    executor.receipt_expected = receipt_request;
+    const accepted = try std.json.Stringify.valueAlloc(a, receipts.Observation{ .lookup = request.lookup, .head = prepared.head, .observed = .admission }, .{});
+    defer a.free(accepted);
+    executor.body = accepted;
+    var receipt = try client.readSchemaValidationReceipt("http://metadata.invalid", receipt_request, 25, null);
+    defer receipt.deinit();
+    try std.testing.expect(try receipt.value.isAcknowledged(receipt_request));
+    const absent = try std.json.Stringify.valueAlloc(a, receipts.Observation{ .lookup = request.lookup }, .{});
+    defer a.free(absent);
+    executor.body = absent;
+    var unknown = try client.readSchemaValidationReceipt("http://metadata.invalid", receipt_request, 25, null);
+    defer unknown.deinit();
+    try std.testing.expect(!try unknown.value.isAcknowledged(receipt_request));
+    executor.group = "22";
+    try std.testing.expectError(error.MetadataGroupMismatch, client.readSchemaValidationReceipt("http://metadata.invalid", receipt_request, 25, null));
+    executor.group = "21";
+    executor.body = "{}";
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSchemaValidationReceipt("http://metadata.invalid", receipt_request, 25, null));
+    executor.body = accepted;
+    executor.lose_reply = true;
+    const before_receipt_loss = executor.calls;
+    try std.testing.expectError(error.ConnectionResetByPeer, client.readSchemaValidationReceipt("http://metadata.invalid", receipt_request, 25, null));
+    try std.testing.expectEqual(before_receipt_loss + 1, executor.calls);
+
+    // Restoration must not first ask the departed source for ordinary owner
+    // permission. The historical image lookup returns one coherent current
+    // predecessor, while its raw immutable input stays on the binary path.
+    const attestation = @import("schema_validation/attestation.zig");
+    const root_seed: [32]u8 = @splat(9);
+    const root: @import("antfly_local_sources").storage_db_root_signing_identity.State = .{ .seed = root_seed, .root_incarnation = 7, .public_key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(root_seed)).public_key.toBytes() };
+    const owner = prepared.owners[1];
+    const parent: @import("schema_validation/parent.zig").Request = .{
+        .lookup = request.lookup,
+        .ordinal = owner.ordinal,
+        .revision = prepared.head.revision,
+        .owner_digest = try @import("schema_validation/parent.zig").ownerDigest(owner, prepared.head),
+        .signed = try attestation.SignedSnapshotParent.sign(.{
+            .binding = owner.binding,
+            .origin = .{ .physical_root_incarnation = owner.physical_root_incarnation, .namespace = owner.binding.fence.namespace, .authority = null, .applied = .{ .term = 2, .index = 1 }, .schema_header = null, .transaction_directory = null, .schema_outcomes = null },
+            .stream_digest = @splat(23),
+            .through_index = 3,
+            .completed = .{ .incarnation = 77, .term = 2, .applied_index = 3 },
+        }, .{ .metadata_incarnation = prepared.head.metadata_incarnation, .node_id = 2, .store_id = 3, .root_incarnation = root.root_incarnation, .public_key = root.public_key }, 4, 42, 6, root),
+    };
+    const image = try parent.image();
+    var restoration: read_contract.RestorationControl = .{ .head = prepared.head, .owner = owner, .parent = parent };
+    const restoration_bytes = try std.json.Stringify.valueAlloc(a, restoration, .{});
+    defer a.free(restoration_bytes);
+    executor.lose_reply = false;
+    executor.receipt_expected = null;
+    executor.expected = .{ .lookup = request.lookup, .ordinal = 0, .projection = .parent, .source_image = image };
+    executor.body = restoration_bytes;
+    var restored = try client.readSchemaValidationRestoration("http://metadata.invalid", request.lookup, image, 25, null);
+    defer restored.deinit();
+    try std.testing.expectEqualDeep(restoration, restored.value.?);
+    restoration.owner = prepared.owners[0];
+    const wrong_restoration = try std.json.Stringify.valueAlloc(a, restoration, .{});
+    defer a.free(wrong_restoration);
+    executor.body = wrong_restoration;
+    try std.testing.expectError(error.GenerationPublicationChanged, client.readSchemaValidationRestoration("http://metadata.invalid", request.lookup, image, 25, null));
+    executor.body = "null";
+    var missing_image = try client.readSchemaValidationRestoration("http://metadata.invalid", request.lookup, image, 25, null);
+    defer missing_image.deinit();
+    try std.testing.expect(missing_image.value == null);
+    executor.expected = .{ .lookup = request.lookup, .ordinal = parent.ordinal, .projection = .recovery_inputs, .source_image = image };
+    executor.body = frame;
+    const recovery_input = try client.readSchemaValidationRecoveryInputs("http://metadata.invalid", parent, 25, null);
+    defer a.free(recovery_input);
+    try std.testing.expectEqualSlices(u8, frame, recovery_input);
+    executor.body = corrupt;
+    try std.testing.expectError(error.InvalidSchemaValidationJob, client.readSchemaValidationRecoveryInputs("http://metadata.invalid", parent, 25, null));
+    const fresh = try attestation.SignedPreparation.sign(.{ .binding = owner.binding, .physical_root_incarnation = owner.physical_root_incarnation, .position = .{ .raft = .{ .term = 2, .index = 1 } } }, parent.signed.proof.identity, 5, .{ .raft = 42 }, 6, null, root);
+    executor.expected = .{ .lookup = request.lookup, .ordinal = owner.ordinal, .projection = .inputs, .witness = .{ .preparation = fresh } };
+    executor.body = frame;
+    const resumed_input = try client.readSchemaValidationOwnerInputs("http://metadata.invalid", executor.expected, native.hash(frame), 25, null);
+    defer a.free(resumed_input);
+    try std.testing.expectEqualSlices(u8, frame, resumed_input);
+    var invalid_projection = executor.expected;
+    invalid_projection.projection = .recovery_inputs;
+    invalid_projection.source_image = image;
+    try std.testing.expectError(error.InvalidGenerationPublication, invalid_projection.validate());
+    const address = read_contract.OwnerAddress.fromBinding(owner.binding);
+    const replay_control: read_contract.ReplayControl = .{ .head = prepared.head, .owner = owner };
+    const replay_bytes = try std.json.Stringify.valueAlloc(a, replay_control, .{});
+    defer a.free(replay_bytes);
+    executor.expected = .{ .lookup = request.lookup, .ordinal = 0, .projection = .replay, .source_owner = address };
+    executor.body = replay_bytes;
+    var replay = try client.readSchemaValidationReplay("http://metadata.invalid", request.lookup, address, 25, null);
+    defer replay.deinit();
+    try std.testing.expectEqualDeep(replay_control, replay.value.?);
+    executor.expected = .{ .lookup = request.lookup, .ordinal = owner.ordinal, .projection = .replay_inputs, .source_owner = address };
+    executor.body = frame;
+    const replay_input = try client.readSchemaValidationReplayInputs("http://metadata.invalid", replay_control, 25, null);
+    defer a.free(replay_input);
+    try std.testing.expectEqualSlices(u8, frame, replay_input);
+    executor.body = corrupt;
+    try std.testing.expectError(error.InvalidSchemaValidationJob, client.readSchemaValidationReplayInputs("http://metadata.invalid", replay_control, 25, null));
+    const work = @import("schema_validation/work.zig");
+    const work_query: work.Query = .{ .group = request.lookup.group, .metadata_incarnation = request.lookup.metadata_incarnation };
+    const work_bytes = try std.json.Stringify.valueAlloc(a, work.Page{}, .{});
+    defer a.free(work_bytes);
+    executor.work_expected = work_query;
+    executor.body = work_bytes;
+    var discovered = try client.readSystemCatalog("http://metadata.invalid", .{ .schema_validation_work = work_query }, 25, null);
+    defer discovered.deinit(a);
+    try std.testing.expectEqualSlices(u8, work_bytes, discovered.body);
+    executor.group = "22";
+    try std.testing.expectError(error.MetadataGroupMismatch, client.readSystemCatalog("http://metadata.invalid", .{ .schema_validation_work = work_query }, 25, null));
+    executor.group = "21";
+    executor.incarnation = "11111111111111111111111111111111";
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSystemCatalog("http://metadata.invalid", .{ .schema_validation_work = work_query }, 25, null));
+    executor.incarnation = "0123456789abcdef0123456789abcdef";
+    executor.media = "application/octet-stream";
+    try std.testing.expectError(error.InvalidGenerationPublication, client.readSystemCatalog("http://metadata.invalid", .{ .schema_validation_work = work_query }, 25, null));
+    executor.media = null;
+    executor.lose_reply = true;
+    const before_work_loss = executor.calls;
+    try std.testing.expectError(error.ConnectionResetByPeer, client.readSystemCatalog("http://metadata.invalid", .{ .schema_validation_work = work_query }, 25, null));
+    try std.testing.expectEqual(before_work_loss + 1, executor.calls);
+}
+
+fn catalogResponseLimit(input: @import("../system_catalog/server_call.zig").Call) ?usize {
+    const publication = @import("relational_index/publication.zig");
+    return switch (input) {
+        .restore_coordinator_read, .restore_coordinator_apply => @import("restore_staging.zig").max_encoded_bytes,
+        .restore_worker_apply => |write| if (write.progress_only) 4096 else @import("restore_staging.zig").max_encoded_bytes,
+        .restore_coordinator_progress, .restore_coordinator_receipt, .restore_coordinator_ack => 4096,
+        .backup_cohort_read => @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes,
+        .backup_cohort_first => 2 * @import("antfly_local_sources").metadata_backup_cohort.Job.max_encoded_bytes + 1024,
+        .backup_cohort_write => 16,
+        .sql_index_annotations => @import("antfly_local_sources").system_catalog_domain.object_annotations.max_index_description_bytes,
+        .relational_index_prepare => publication.PrepareCut.max_wire_bytes,
+        .relational_index_status, .relational_index_begin, .relational_index_admission_status => publication.AdmissionStatus.max_wire_bytes,
+        .relational_index_publish_decide, .relational_index_publish_status => publication.DecisionStatus.max_wire_bytes,
+        .relational_index_cancel, .relational_index_cancel_status => publication.CancellationStatus.max_wire_bytes,
+        .relational_index_source_accept, .relational_index_source_accept_status, .relational_index_source_complete => 16 * 1024,
+        .schema_validation_owner_read => |request| request.responseLimit(),
+        .schema_validation_receipt_read => 16 * 1024,
+        .schema_validation_discover => 1024,
+        .schema_validation_work => @import("schema_validation/work.zig").max_wire_bytes,
+        .schema_validation_prepare => @import("schema_validation/admission.zig").max_wire_bytes,
+        .scope_retirement_work => 8192,
+        .store_report_basis => 4096,
+        .quepaxa_replica_admission => @import("initial_placement.zig").Admission.max_wire_bytes,
+        .sql_relation_boot_read => |query| if (query.recovery_capture != null) @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes else 64 * 1024,
+        .sql_relation_boot_submit => 64 * 1024,
+        .sql_publication_capture_work => @import("../system_catalog/replication/installation.zig").max_work_bytes,
+        .sql_graph_preparation_read => @import("../system_catalog/trigger_snapshot.zig").max_snapshot_bytes + 512,
+        .sql_graph_preparation_admit, .sql_graph_preparation_outcome => @import("../system_catalog/sequence_outcomes.zig").max_record_bytes,
+        .sql_relation_lifetime_page => 128 * @import("sql/relation_lifecycle/lifetimes.zig").max_record_bytes,
+        .scope_retirement_prepare, .scope_retirement_manifest => @import("antfly_local_sources").system_catalog_domain.scope_retirement.max_manifest_bytes,
+        .scope_retirement_observation => 16384,
+        .table_retirement_prepare, .table_retirement_effects => @import("retirement/table/manifest.zig").max_bytes,
+        .sql_sequence_snapshot => |request| if (request.prepare_retirement) @import("../system_catalog/sequence_catalog.zig").Snapshot.max_retirement_bytes else null,
+        .schema_validation_status => @import("schema_validation/admission.zig").Status.max_wire_bytes,
+        else => null,
+    };
+}
+
+test "relational index publication ACK client binds read grants and never retries an ambiguous mutation" {
+    const alloc = std.testing.allocator;
+    const publication = @import("relational_index/publication.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        body: []const u8,
+        status: u16 = 200,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_committed,
+        calls: usize = 0,
+        wrong_cluster: bool = false,
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(request.header(internal_service_auth.header_name) != null);
+            var call = try std.json.parseFromSlice(@import("../system_catalog/server_call.zig").Call, a, request.body, .{});
+            defer call.deinit();
+            try authority.verify("index-ack-secret", "index-ack", if (call.value.requiresAdministrativeGrant()) .admin else .read, request.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const mutation = call.value.isMutation();
+            try std.testing.expect(call.value.isRelationalIndexOwnerCall());
+            if (call.value == .relational_index_prepare) try std.testing.expectEqual(@as(?usize, publication.PrepareCut.max_wire_bytes), request.max_response_bytes);
+            if (call.value == .relational_index_status or call.value == .relational_index_begin or call.value == .relational_index_admission_status) try std.testing.expectEqual(@as(?usize, publication.AdmissionStatus.max_wire_bytes), request.max_response_bytes);
+            if (call.value == .relational_index_source_accept_status or call.value == .relational_index_source_accept or call.value == .relational_index_source_complete) try std.testing.expectEqual(@as(?usize, 16 * 1024), request.max_response_bytes);
+            if (call.value == .relational_index_publish_status or call.value == .relational_index_publish_decide) try std.testing.expectEqual(@as(?usize, publication.DecisionStatus.max_wire_bytes), request.max_response_bytes);
+            if (call.value == .relational_index_cancel_status or call.value == .relational_index_cancel) try std.testing.expectEqual(@as(?usize, publication.CancellationStatus.max_wire_bytes), request.max_response_bytes);
+            var response: http_common.HttpResponse = .{ .status = self.status, .body = try a.dupe(u8, self.body) };
+            errdefer response.deinit(a);
+            const headers = try a.alloc(http_common.Header, if (mutation) 1 else 2);
+            var count: usize = 0;
+            errdefer {
+                for (headers[0..count]) |*header| header.deinit(a);
+                a.free(headers);
+            }
+            const names = [_][]const u8{ if (mutation) routes.Routes.raft_mutation_outcome_header else "x-antfly-catalog-metadata-group", "x-antfly-catalog-metadata-incarnation" };
+            const values = [_][]const u8{ if (mutation) self.outcome else "13", if (self.wrong_cluster) "22222222222222222222222222222222" else "11111111111111111111111111111111" };
+            for (headers, 0..) |*header, i| {
+                const name = try a.dupe(u8, names[i]);
+                errdefer a.free(name);
+                header.* = .{ .name = name, .value = try a.dupe(u8, values[i]) };
+                count += 1;
+            }
+            response.headers = headers;
+            return response;
+        }
+    };
+    const request = try publication.testing.fencedAck();
+    const pending = publication.testing.pendingAckStatus(request);
+    const complete = try std.json.Stringify.valueAlloc(alloc, try publication.testing.completeAckStatus(request), .{});
+    defer alloc.free(complete);
+    const absent = try std.json.Stringify.valueAlloc(alloc, pending, .{});
+    defer alloc.free(absent);
+    var executor: Executor = .{ .body = complete };
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("index-ack-secret", "index-ack");
+    _ = client.withInternalServiceAuth("index-ack-service-secret-0123456789", "index-ack");
+    try std.testing.expect(try (try client.relationalIndexOwnerAck("http://metadata.invalid", request, 25)).isAcknowledged(request));
+    executor.body = absent;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.relationalIndexOwnerAck("http://metadata.invalid", request, 25));
+    executor.status = 409;
+    executor.body = "IndexOwnerReceiptChanged";
+    executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.relationalIndexOwnerAck("http://metadata.invalid", request, 25));
+    executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    try std.testing.expectError(error.IndexOwnerReceiptChanged, client.relationalIndexOwnerAck("http://metadata.invalid", request, 25));
+    try std.testing.expectError(error.Timeout, client.relationalIndexOwnerAck("http://metadata.invalid", request, 0));
+    try std.testing.expectEqual(@as(usize, 4), executor.calls);
+    executor.status = 200;
+    executor.body = absent;
+    try std.testing.expect(!try (try client.relationalIndexOwnerAckStatus("http://metadata.invalid", request, 25, null)).isAcknowledged(request));
+    executor.wrong_cluster = true;
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.relationalIndexOwnerAckStatus("http://metadata.invalid", request, 25, null));
+    try std.testing.expectEqual(@as(usize, 6), executor.calls);
+    // Synthetic accepted head qualifies transport ownership and cluster binding,
+    // not delivery authority or a durable metadata acceptance transaction.
+    const journal = @import("relational_index/delivery_journal.zig");
+    var accepted_head: journal.Head = .{ .metadata_incarnation = @splat('1'), .binding_digest = @splat(2), .scope_digest = @splat(3), .ordinal = 1, .rows = 0, .batch_rows = 0, .source_sequence = 4, .batch_digest = @splat(5), .logical_digest = @splat(6), .previous_decision = @splat(0), .decision_digest = @splat(0), .accepted_root = @splat(7), .provenance = @splat(0), .previous_rows = 0, .previous_provenance = @splat(0), .state = .ready };
+    accepted_head.decision_digest = accepted_head.accepted().computedDigest();
+    var provenance = std.crypto.hash.Blake3.init(.{});
+    provenance.update("antfly/private-unique-accepted-provenance/v1");
+    provenance.update(&accepted_head.previous_provenance);
+    provenance.update(&accepted_head.decision_digest);
+    provenance.update(&accepted_head.accepted_root);
+    provenance.final(&accepted_head.provenance);
+    _ = try accepted_head.encode();
+    const query: journal.Query = .{ .table_id = request.table_id, .group_id = request.signed.receipt.owner.group_id, .id = request.signed.receipt.owner.plan_id };
+    const status_bytes = try std.json.Stringify.valueAlloc(alloc, journal.Status{ .query = query, .head = accepted_head }, .{});
+    defer alloc.free(status_bytes);
+    executor.body = status_bytes;
+    executor.wrong_cluster = false;
+    const source_status = try client.relationalIndexSourceAcceptanceStatus("http://metadata.invalid", query, 25, null);
+    try std.testing.expectEqual(accepted_head.decision_digest, source_status.head.?.decision_digest);
+    executor.wrong_cluster = true;
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.relationalIndexSourceAcceptanceStatus("http://metadata.invalid", query, 25, null));
+    var canceled: http_common.RequestCancellation = .{};
+    canceled.cancel();
+    const before = executor.calls;
+    try std.testing.expectError(error.Cancelled, client.acceptRelationalIndexSourceControlled("http://metadata.invalid", undefined, 25, &canceled));
+    try std.testing.expectError(error.Cancelled, client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_source_accept = undefined }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, &canceled));
+    try std.testing.expectError(error.Cancelled, client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_publish_decide = undefined }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, &canceled));
+    try std.testing.expectError(error.Cancelled, client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_publish_status = undefined }, 25, &canceled));
+    try std.testing.expectError(error.Cancelled, client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_admission_status = undefined }, 25, &canceled));
+    try std.testing.expectError(error.Cancelled, client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_cancel_status = undefined }, 25, &canceled));
+    try std.testing.expectError(error.Cancelled, client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_cancel = undefined }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, &canceled));
+    try std.testing.expectEqual(before, executor.calls);
+    executor.wrong_cluster = false;
+    executor.outcome = routes.Routes.raft_mutation_outcome_committed;
+    executor.body = "{}";
+    const decision: publication.DecidePublish = .{ .table_id = request.table_id, .id = request.signed.receipt.owner.plan_id, .expected_revision = 1 };
+    const admission: publication.AdmissionRequest = .{ .table_id = decision.table_id, .id = decision.id, .plan_digest = request.signed.receipt.owner.plan_digest, .metadata_incarnation = @splat('1') };
+    const admission_bytes = try std.json.Stringify.valueAlloc(alloc, publication.AdmissionStatus{ .metadata_incarnation = admission.metadata_incarnation }, .{});
+    defer alloc.free(admission_bytes);
+    executor.body = admission_bytes;
+    const admission_status = try client.relationalIndexAdmissionStatus("http://metadata.invalid", admission, 25, null);
+    try std.testing.expect(!try admission_status.isAdmitted(admission));
+    executor.wrong_cluster = true;
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.relationalIndexAdmissionStatus("http://metadata.invalid", admission, 25, null));
+    executor.wrong_cluster = false;
+    executor.body = "{}";
+    const decision_status = try client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_publish_status = decision }, 25, null);
+    defer decision_status.deinit(alloc);
+    const decision_reply = try client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_publish_decide = decision }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null);
+    defer alloc.free(decision_reply);
+    const cancel: publication.CancelDecision = .{ .table_id = decision.table_id, .id = decision.id, .expected_revision = decision.expected_revision, .failure = .requested };
+    const cancel_status = try client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_cancel_status = cancel }, 25, null);
+    defer cancel_status.deinit(alloc);
+    const cancel_reply = try client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_cancel = cancel }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null);
+    defer alloc.free(cancel_reply);
+    var plan_arena = std.heap.ArenaAllocator.init(alloc);
+    defer plan_arena.deinit();
+    const beginning: publication.BeginRequest = .{ .metadata_incarnation = @splat('1'), .begin = .{ .plan = try publication.testing.plan(plan_arena.allocator()) } };
+    const begin_call: @import("../system_catalog/server_call.zig").Call = .{ .relational_index_begin = beginning };
+    const begin_calls_before = executor.calls;
+    try std.testing.expectError(error.Forbidden, client.forwardSystemCatalogControlled("http://metadata.invalid", begin_call, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null));
+    try std.testing.expectEqual(begin_calls_before, executor.calls);
+    const begin_reply = try client.forwardSystemCatalogControlled("http://metadata.invalid", begin_call, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, true, null);
+    defer alloc.free(begin_reply);
+    const prepare_reply = try client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_prepare = .{ .guard = beginning.begin.plan.table_guard, .index_name = beginning.begin.plan.index_name } }, 25, null);
+    defer prepare_reply.deinit(alloc);
+    const scoped: publication.StatusRequest = .{ .guard = beginning.begin.plan.table_guard, .index_name = beginning.begin.plan.index_name, .admission = admission };
+    executor.body = admission_bytes;
+    try std.testing.expect(!try (try client.relationalIndexStatus("http://metadata.invalid", scoped, 25, null)).isAdmitted(admission));
+    executor.wrong_cluster = true;
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.relationalIndexStatus("http://metadata.invalid", scoped, 25, null));
+    executor.wrong_cluster = false;
+    executor.status = 409;
+    executor.body = "MetadataReplicationPending";
+    executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    try std.testing.expectError(error.MetadataReplicationPending, client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_publish_decide = decision }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null));
+    try std.testing.expectError(error.MetadataReplicationPending, client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_publish_status = decision }, 25, null));
+    try std.testing.expectError(error.MetadataReplicationPending, client.forwardSystemCatalogControlled("http://metadata.invalid", .{ .relational_index_cancel = cancel }, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, false, null));
+    try std.testing.expectError(error.MetadataReplicationPending, client.readSystemCatalog("http://metadata.invalid", .{ .relational_index_cancel_status = cancel }, 25, null));
+}
+
 test "system catalog relation replacement preserves private grants and definitive ownership rejection" {
     const alloc = std.testing.allocator;
     const authority = @import("../system_catalog/setting_authority.zig");
@@ -4682,6 +6175,46 @@ test "system catalog relation replacement preserves private grants and definitiv
     try std.testing.expectEqual(@as(u16, 405), system_catalog.httpStatus(error.ExtensionOwnedObject));
     try std.testing.expectEqual(@as(u16, 426), system_catalog.httpStatus(error.TableTopologyUpgradeRequired));
     try std.testing.expectEqual(@as(u16, 503), system_catalog.httpStatus(error.CatalogPublicationProofPending));
+}
+
+test "SQL view catalog forwarded rejections preserve exact identity without admitting ambiguous outcomes" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_not_proposed,
+        response_status: u16 = 405,
+        response_body: []const u8 = "ExtensionOwnedObject",
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try authority.verify("relation-admin-secret", "relation-admin-issuer", .admin, request.body, @intCast(@divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const body = try a.dupe(u8, self.response_body);
+            errdefer a.free(body);
+            const headers = try a.alloc(http_common.Header, 1);
+            errdefer a.free(headers);
+            const name = try a.dupe(u8, routes.Routes.raft_mutation_outcome_header);
+            errdefer a.free(name);
+            headers[0] = .{ .name = name, .value = try a.dupe(u8, self.outcome) };
+            return .{ .status = self.response_status, .body = body, .headers = headers };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("relation-admin-secret", "relation-admin-issuer");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .sql_view_mutate = .{
+        .expected_revision = 7,
+        .mutation = .{ .target = .{ .table = "v" }, .operation = .{ .drop = .{ .expected = null, .if_exists = false, .cascade = false } } },
+    } };
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true };
+    inline for (.{ error.SqlIndexNotFound, error.SqlConstraintNotFound, error.CatalogGenerationExhausted, error.SqlViewColumnRename, error.SqlViewColumnTypeChanged, error.SqlViewColumnDropped, error.SqlDependentObjectsExist, error.SqlViewCycle, error.SqlProgramLimitExceeded }) |err| {
+        executor.response_status = system_catalog.httpStatus(err);
+        executor.response_body = @errorName(err);
+        executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+        try std.testing.expectError(err, client.forwardSystemCatalog("http://metadata.invalid", call, forwarding, true));
+        for ([_][]const u8{ routes.Routes.raft_mutation_outcome_unknown, routes.Routes.raft_mutation_outcome_committed }) |outcome| {
+            executor.outcome = outcome;
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalog("http://metadata.invalid", call, forwarding, true));
+        }
+    }
 }
 
 test "system catalog policy publication status preserves explicit absence without reclassifying policy conflicts" {
@@ -4759,6 +6292,57 @@ test "system catalog FK decision preserves absent publication for initial-parent
     try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
 }
 
+test "system catalog hidden FK prepare preserves definite naming diagnostics" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        status: u16 = 409,
+        body: []const u8 = "SqlIndexAlreadyExists",
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"));
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("fk-name-test-secret", "fk-name-test");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .fk_initial_create_prepare = .{
+        .namespace_id = 2,
+        .logical_name = "t",
+        .candidate = .{ .table_id = 0, .name = "", .schema_json = "{}" },
+        .generated_constraint_names = &.{"anonymous"},
+    } };
+    try std.testing.expectError(error.SqlIndexAlreadyExists, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    executor.body = "SqlConstraintAlreadyExists";
+    try std.testing.expectError(error.SqlConstraintAlreadyExists, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    try std.testing.expectError(error.CatalogGenerationChanged, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
+    executor.status = 400;
+    executor.body = "ProgramLimitExceeded";
+    try std.testing.expectError(error.ProgramLimitExceeded, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    executor.status = 503;
+    executor.body = "CatalogOccupancyNotReady";
+    try std.testing.expectError(error.CatalogOccupancyNotReady, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    const addition: @import("../system_catalog/server_call.zig").Call = .{ .constraint_name_prepare = .{
+        .guard = .{ .target = .{ .name = "t" }, .logical_table = "t", .owner = .{ .table_id = 7, .schema_version = 1, .schema_digest = @splat(1), .kind = .table }, .incarnation = @splat(1) },
+        .fragment_json = "{}",
+        .generated_name = "anonymous",
+    } };
+    try std.testing.expectError(error.CatalogOccupancyNotReady, client.readSystemCatalog("http://metadata.invalid", addition, 25, null));
+    executor.status = 409;
+    executor.body = "SqlIndexAlreadyExists";
+    try std.testing.expectError(error.SqlIndexAlreadyExists, client.readSystemCatalog("http://metadata.invalid", addition, 25, null));
+    const check: @import("../system_catalog/server_call.zig").Call = .{ .constraint_name_check = .{ .guard = addition.constraint_name_prepare.guard, .schema_json = "{}" } };
+    try std.testing.expectError(error.SqlIndexAlreadyExists, client.readSystemCatalog("http://metadata.invalid", check, 25, null));
+    executor.status = 405;
+    executor.body = "ExtensionOwnedObject";
+    for ([_]@import("../system_catalog/server_call.zig").Call{ call, addition, check }) |request| {
+        try std.testing.expectError(error.ExtensionOwnedObject, client.readSystemCatalog("http://metadata.invalid", request, 25, null));
+    }
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
+    executor.body = "other service rejected this method";
+    try std.testing.expectError(error.RemoteUnavailable, client.readSystemCatalog("http://metadata.invalid", check, 25, null));
+}
+
 test "system catalog initial FK retirement page requires a store-bound transport" {
     const Executor = struct {
         calls: usize = 0,
@@ -4824,11 +6408,145 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     return &result;
 }
 
+test "table retirement manifest HTTP reads bind authority incarnation response limits and typed diagnostics" {
+    const a = std.testing.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        status: u16 = 200,
+        body: []const u8 = "{}",
+        incarnation: []const u8 = "11111111111111111111111111111111",
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"));
+            try std.testing.expectEqual(@as(?usize, @import("retirement/table/manifest.zig").max_bytes), request.max_response_bytes);
+            try authority.verify("retirement-secret", "retirement", .admin, request.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            const headers = try alloc.alloc(http_common.Header, 2);
+            var initialized: usize = 0;
+            errdefer {
+                for (headers[0..initialized]) |*header| header.deinit(alloc);
+                alloc.free(headers);
+            }
+            const names = [_][]const u8{ "x-antfly-catalog-metadata-group", "x-antfly-catalog-metadata-incarnation" };
+            const values = [_][]const u8{ "41", self.incarnation };
+            for (headers, names, values) |*header, name, value| {
+                const owned_name = try alloc.dupe(u8, name);
+                errdefer alloc.free(owned_name);
+                header.* = .{ .name = owned_name, .value = try alloc.dupe(u8, value) };
+                initialized += 1;
+            }
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = headers };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .table_retirement_prepare = .{
+        .target = .{ .name = "roots" },
+        .logical_table = "roots",
+        .owner = .{ .table_id = 7, .schema_version = 1, .schema_digest = @splat(1), .kind = .table },
+        .incarnation = @splat(0x11),
+    } };
+    try std.testing.expectError(error.SettingAuthorityUnavailable, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    try std.testing.expectEqual(@as(usize, 0), executor.calls);
+    _ = client.withSettingAuthority("retirement-secret", "retirement");
+    {
+        var response = try client.readSystemCatalog("http://metadata.invalid", call, 25, null);
+        defer response.deinit(a);
+        try std.testing.expectEqual(@as(u64, 41), response.metadata_group_id);
+    }
+    executor.incarnation = "22222222222222222222222222222222";
+    try std.testing.expectError(error.MetadataIncarnationMismatch, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    inline for (.{ error.CatalogOccupancyNotReady, error.TableTransitionActive, error.SqlProgramLimitExceeded, error.ExtensionOwnedObject }) |err| {
+        executor.status = system_catalog.httpStatus(err);
+        executor.body = @errorName(err);
+        try std.testing.expectError(err, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    }
+    try std.testing.expectEqual(@as(usize, 6), executor.calls);
+}
+
+test "SQL command fence remains bound to the authenticated internal HTTP body" {
+    const a = std.testing.allocator;
+    const calls = @import("../system_catalog/server_call.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const fence: @import("../system_catalog/command_fence.zig").Fence = .{ .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 }, .command = .{ .sequence = 1, .nonce = @splat(3), .executor = @splat(4) }, .principal = @splat(5), .database = 1, .standalone = false };
+    const Executor = struct {
+        expected: @TypeOf(fence),
+        calls: usize = 0,
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"));
+            const now = @as(i64, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            const grant = request.header(authority.header_name) orelse return error.TestUnexpectedResult;
+            try authority.verify("scope-test-secret", "scope-test", .admin, request.body, now, grant);
+            var parsed = try std.json.parseFromSlice(calls.Call, alloc, request.body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualDeep(self.expected, parsed.value.sql_sequence_mutate.admission.command_fence.?);
+            parsed.value.sql_sequence_mutate.admission.command_fence.?.command.executor = @splat(9);
+            const substituted = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+            defer alloc.free(substituted);
+            try std.testing.expectError(error.Forbidden, authority.verify("scope-test-secret", "scope-test", .admin, substituted, now, grant));
+            const headers = try alloc.alloc(http_common.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_committed) };
+            return .{ .status = 200, .body = try alloc.dupe(u8, "{}"), .headers = headers };
+        }
+    };
+    var executor: Executor = .{ .expected = fence };
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("scope-test-secret", "scope-test");
+    const call: calls.Call = .{ .sql_sequence_mutate = .{ .admission = .{ .nonce = @splat(6), .head = 0, .command_fence = fence }, .incarnation = @splat(1), .target = .{ .table = "s" }, .namespace_id = 2, .operation = .{ .create = .{ .options = .{} } } } };
+    const response = try client.forwardSystemCatalog("http://metadata.invalid", call, .{ .remaining_ms = 25, .forwards_remaining = 2, .campaign_allowed = true }, true);
+    defer a.free(response);
+    try std.testing.expectEqualStrings("{}", response);
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+}
+
+test "SQL policy publication HTTP preserves definite native refusal only with nonadmission evidence" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        outcome: ?[]const u8 = routes.Routes.raft_mutation_outcome_not_proposed,
+        calls: usize = 0,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            const headers = try alloc.alloc(http_common.Header, if (self.outcome != null) 1 else 0);
+            errdefer alloc.free(headers);
+            if (self.outcome) |outcome| headers[0] = .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, outcome) };
+            return .{ .status = 426, .headers = headers, .body = try alloc.dupe(u8, "RowPolicyUnsupported") };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("policy-test-secret", "policy-test");
+    const input: @import("../system_catalog/server_call.zig").Call = .{ .policy_publication_begin = .{ .table_id = 7, .enable = true, .expected_revision = 3 } };
+    const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
+    var submitted = false;
+    try std.testing.expectError(error.RowPolicyUnsupported, client.forwardSystemCatalogWithControl("http://owner", input, forwarding, true, .{ .submitted = &submitted }));
+    try std.testing.expect(!submitted);
+    executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogWithControl("http://owner", input, forwarding, true, .{ .submitted = &submitted }));
+    try std.testing.expect(submitted);
+    submitted = false;
+    executor.outcome = routes.Routes.raft_mutation_outcome_committed;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogWithControl("http://owner", input, forwarding, true, .{ .submitted = &submitted }));
+    try std.testing.expect(submitted);
+    submitted = false;
+    executor.outcome = null;
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, client.forwardSystemCatalogWithControl("http://owner", input, forwarding, true, .{ .submitted = &submitted }));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 4), executor.calls);
+}
+
 test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     const a = std.testing.allocator;
     const Executor = struct {
         outcome: []const u8,
         status: u16 = 503,
+        body: []const u8 = "{}",
         disconnected: bool = false,
         fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
             const fixture: *@This() = @ptrCast(@alignCast(ptr));
@@ -4838,7 +6556,7 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
             }
             const headers = try alloc.alloc(http_common.Header, 1);
             headers[0] = .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, fixture.outcome) };
-            return .{ .status = fixture.status, .headers = headers, .body = try alloc.dupe(u8, "{}") };
+            return .{ .status = fixture.status, .headers = headers, .body = try alloc.dupe(u8, fixture.body) };
         }
     };
     var fixture: Executor = .{ .outcome = routes.Routes.raft_mutation_outcome_not_proposed };
@@ -4847,6 +6565,22 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     const forwarding: raft_mutation_forwarding.Context = .{ .remaining_ms = 1000, .forwards_remaining = 0, .campaign_allowed = false };
     var submitted = false;
     try std.testing.expectError(error.NotLeader, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.status = system_catalog.httpStatus(error.ConstraintRetirementRequired);
+    try std.testing.expectEqual(@as(u16, 409), fixture.status);
+    fixture.body = "ConstraintRetirementRequired";
+    const drop: @import("../system_catalog/server_call.zig").Call = .{ .mutate = .{ .mutation = .{ .action = .drop, .kind = .table, .name = "retained" } } };
+    try std.testing.expectError(error.ConstraintRetirementRequired, client.forwardSystemCatalogObserved("http://owner", drop, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.status = 503;
+    fixture.body = "metadata mutation was superseded before application";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_applied;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
+    try std.testing.expect(!submitted);
+    fixture.status = 500;
+    fixture.body = "MetadataMutationNotApplied";
+    fixture.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
     try std.testing.expect(!submitted);
     fixture.outcome = routes.Routes.raft_mutation_outcome_unknown;
     try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted));
@@ -4861,6 +6595,196 @@ test "SQL pgwire native metadata RPC preserves explicit submission evidence" {
     const response = try client.forwardSystemCatalogObserved("http://owner", input, forwarding, false, &submitted);
     defer a.free(response);
     try std.testing.expect(submitted);
+}
+
+test "SQL command fence catalog preparation preserves definite naming diagnostics before submission" {
+    const a = std.testing.allocator;
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        status: u16 = 400,
+        body: []const u8 = "UndefinedColumn",
+        calls: usize = 0,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.POST, request.method);
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/system-catalog"));
+            try authority.verify("prepared-relation-secret", "prepared-relation", .admin, request.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name) orelse return error.TestUnexpectedResult);
+            return .{ .status = self.status, .body = try alloc.dupe(u8, self.body), .headers = &.{} };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("prepared-relation-secret", "prepared-relation");
+    const call: @import("../system_catalog/server_call.zig").Call = .{ .sql_catalog_prepare = .{ .request = .{ .mutation = .{ .kind = .table, .action = .comment, .name = "rows" } }, .nonce = @splat(1) } };
+    inline for (.{ error.UndefinedColumn, error.SqlConstraintNotFound, error.SqlIndexNotFound, error.CatalogGenerationExhausted, error.ExtensionOwnedObject, error.ForeignKeyValidationRequired, error.ConstraintRetirementRequired, error.TableTransitionActive }) |err| {
+        executor.status = system_catalog.httpStatus(err);
+        executor.body = @errorName(err);
+        try std.testing.expectError(err, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    }
+    executor.status = 400;
+    executor.body = "SqlConstraintNotFound";
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    executor.body = "undefinedcolumn";
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", call, 25, null));
+    try std.testing.expectEqual(@as(usize, 10), executor.calls);
+}
+
+test "SQL scope retirement HTTP submission preserves definite conflicts and never replays unknown delivery" {
+    const a = std.testing.allocator;
+    const Executor = struct {
+        calls: usize = 0,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_not_proposed,
+        response_status: u16 = 409,
+        response_body: []const u8 = "ScopeRetirementChanged",
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_scope_retirement));
+            try std.testing.expectEqualStrings("application/octet-stream", request.content_type orelse "");
+            try std.testing.expectEqualStrings("5000", request.header(routes.Routes.raft_mutation_remaining_ms_header).?);
+            try std.testing.expectEqual(@as(?u32, 5000), request.timeout_ms);
+            const body = try alloc.dupe(u8, self.response_body);
+            errdefer alloc.free(body);
+            const headers = try alloc.alloc(http_common.Header, 1);
+            errdefer alloc.free(headers);
+            const name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header);
+            errdefer alloc.free(name);
+            headers[0] = .{ .name = name, .value = try alloc.dupe(u8, self.outcome) };
+            return .{ .status = self.response_status, .body = body, .headers = headers };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    var delivery: http_common.RequestDeliveryTracker = .{};
+    inline for (.{ error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.CatalogGenerationChanged, error.TableTransitionActive, error.SequenceAdmissionConflict }) |err| {
+        executor.response_status = system_catalog.httpStatus(err);
+        executor.response_body = @errorName(err);
+        executor.outcome = routes.Routes.raft_mutation_outcome_not_proposed;
+        const before = executor.calls;
+        try std.testing.expectError(err, client.executeLifecycleSubmission("http://metadata.invalid", routes.Routes.internal_scope_retirement, "scope-command", "grant", 20000, null, &delivery, 16384, null));
+        try std.testing.expectEqual(before + 1, executor.calls);
+        inline for (.{ routes.Routes.raft_mutation_outcome_unknown, routes.Routes.raft_mutation_outcome_committed }) |outcome| {
+            executor.outcome = outcome;
+            const previous = executor.calls;
+            try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.executeLifecycleSubmission("http://metadata.invalid", routes.Routes.internal_scope_retirement, "scope-command", "grant", 20000, null, &delivery, 16384, null));
+            try std.testing.expectEqual(previous + 1, executor.calls);
+        }
+    }
+}
+
+test "SQL scope retirement population HTTP controls never replay unknown delivery and bind exact administrative bodies" {
+    const a = std.testing.allocator;
+    const wire = @import("query_population_job.zig");
+    const authority = @import("../system_catalog/setting_authority.zig");
+    const Executor = struct {
+        calls: usize = 0,
+        mode: enum { lost, not_sent, rejected } = .lost,
+        rejection: anyerror = error.IdempotencyConflict,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_not_proposed,
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, routes.Routes.internal_query_population_job));
+            try std.testing.expectEqualStrings("application/octet-stream", request.content_type.?);
+            try std.testing.expectEqualStrings("0", request.header(routes.Routes.raft_mutation_forwards_remaining_header).?);
+            try std.testing.expectEqualStrings("false", request.header(routes.Routes.raft_mutation_campaign_allowed_header).?);
+            try authority.verify("population-fixture", "cluster-fixture", .admin, request.body, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)), request.header(authority.header_name).?);
+            switch (self.mode) {
+                .lost => return error.Timeout,
+                .not_sent => {
+                    request.delivery_tracker.?.markNotSent();
+                    return error.ConnectionRefused;
+                },
+                .rejected => {
+                    const body = try alloc.dupe(u8, @errorName(self.rejection));
+                    errdefer alloc.free(body);
+                    const headers = try alloc.alloc(http_common.Header, 1);
+                    errdefer alloc.free(headers);
+                    const name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header);
+                    errdefer alloc.free(name);
+                    headers[0] = .{ .name = name, .value = try alloc.dupe(u8, self.outcome) };
+                    return .{ .status = system_catalog.httpStatus(self.rejection), .body = body, .headers = headers };
+                },
+            }
+        }
+    };
+    const ref: wire.Reference = .{ .job_id = try @import("../api/restore_jobs.zig").jobIdForIdempotency(a, "population", "capture"), .namespace = "population", .key = "capture", .fingerprint = &@as([64]u8, @splat('a')), .plan_digest = @splat(1) };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    _ = client.withSettingAuthority("population-fixture", "cluster-fixture");
+    const request: wire.Request = .{ .cancel = ref };
+    var submitted = false;
+    try std.testing.expectError(error.Forbidden, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, false, .{}));
+    try std.testing.expectEqual(@as(usize, 0), executor.calls);
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, true, .{ .submitted = &submitted }));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    submitted = false;
+    executor.mode = .not_sent;
+    try std.testing.expectError(error.RaftMutationRequestNotSent, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, true, .{ .submitted = &submitted }));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.mode = .rejected;
+    try std.testing.expectError(error.IdempotencyConflict, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, true, .{ .submitted = &submitted }));
+    try std.testing.expect(!submitted);
+    try std.testing.expectEqual(@as(usize, 3), executor.calls);
+    executor.rejection = error.StoredDestinationAuthorizationRevoked;
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, true, .{ .submitted = &submitted }));
+    try std.testing.expect(!submitted);
+    executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.submitQueryPopulationJob("http://metadata.invalid", request, 1000, true, .{ .submitted = &submitted }));
+    try std.testing.expect(submitted);
+    try std.testing.expectEqual(@as(usize, 5), executor.calls);
+}
+
+test "metadata changefeed state transport validates replies and never replays uncertain writes" {
+    const a = std.testing.allocator;
+    const feeds = @import("../api/changefeed_metadata.zig");
+    const Executor = struct {
+        calls: usize = 0,
+        lost_reply: bool = false,
+        outcome: []const u8 = routes.Routes.raft_mutation_outcome_committed,
+        body: []const u8 = "{\"version\":1,\"action\":\"mutate\",\"metadata_group_id\":77,\"metadata_incarnation\":\"11111111111111111111111111111111\"}",
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.lost_reply) return error.Timeout;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, feeds.path));
+            try std.testing.expectEqual(feeds.max_wire_bytes, request.max_response_bytes.?);
+            try std.testing.expect(request.header(routes.routing_remaining_ms_header) != null);
+            var parsed = try feeds.parseRequest(alloc, request.body);
+            defer parsed.deinit();
+            const headers = try alloc.alloc(http_common.Header, 1);
+            headers[0] = .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, self.outcome) };
+            return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var executor: Executor = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    const input: feeds.Request = .{ .action = .mutate, .write = "{}", .metadata_group_id = 77, .metadata_incarnation = "11111111111111111111111111111111".* };
+    var reply = try client.accessChangefeedState("http://metadata.invalid", input, .{});
+    reply.deinit();
+    try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    executor.outcome = routes.Routes.raft_mutation_outcome_unknown;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.outcome = routes.Routes.raft_mutation_outcome_committed;
+    executor.body = "{\"version\":1,\"action\":\"authority\",\"metadata_group_id\":77,\"metadata_incarnation\":\"11111111111111111111111111111111\"}";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 3), executor.calls);
+    var authority = try client.accessChangefeedState("http://metadata.invalid", .{ .action = .authority, .metadata_group_id = input.metadata_group_id, .metadata_incarnation = input.metadata_incarnation }, .{});
+    defer authority.deinit();
+    try std.testing.expect(authority.value.authority == null);
+    try std.testing.expectError(error.InvalidChangefeed, client.accessChangefeedState("http://metadata.invalid", .{ .action = .authority, .id = @splat(1), .metadata_group_id = input.metadata_group_id, .metadata_incarnation = input.metadata_incarnation }, .{}));
+    try std.testing.expectEqual(@as(usize, 4), executor.calls);
+    executor.lost_reply = true;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 5), executor.calls);
+    executor.lost_reply = false;
+    executor.outcome = "";
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessChangefeedState("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 6), executor.calls);
 }
 
 test "metadata.lake index owner projection read negotiates older peers without weakening grants" {
@@ -4883,12 +6807,193 @@ test "metadata.lake index owner projection read negotiates older peers without w
     client.setting_authority_issuer = "owner-read-issuer";
     const owner: @import("../system_catalog/server_call.zig").Call = .{ .lake_source_owner_read = 4 };
     try std.testing.expectError(error.UnsupportedOperation, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
+    const lock_types = @import("../system_catalog/lock_authority.zig");
+    const scope: lock_types.Query = .{
+        .incarnation = @splat(1),
+        .standalone = false,
+        .actor = .{ .session_user = .bootstrap, .credential = "" },
+        .database = 7,
+        .backend = .{ .incarnation = @splat(1), .id = @splat(2), .fence = 1 },
+    };
+    var combined = scope;
+    combined.retired_connection = .{ .id = @splat('a'), .node = 1 };
+    try std.testing.expectError(error.UnsupportedOperation, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = combined }, 25, null));
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = scope }, 25, null));
     try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", .snapshot, 25, null));
     executor.body = "InvalidCatalogName";
+    try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = combined }, 25, null));
     try std.testing.expectError(error.InvalidCatalogName, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
     executor.status = 403;
+    try std.testing.expectError(error.Forbidden, client.readSystemCatalog("http://metadata.invalid", .{ .sql_lock_read = combined }, 25, null));
     try std.testing.expectError(error.Forbidden, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
     executor.status = 503;
     executor.body = "NotLeader";
     try std.testing.expectError(error.NotLeader, client.readSystemCatalog("http://metadata.invalid", owner, 25, null));
+}
+
+test "metadata source scope HTTP client requires qualified correlated bounded replies" {
+    const a = std.testing.allocator;
+    const scopes = @import("../api/source_scope_metadata.zig");
+    const Fake = struct {
+        const Mode = enum { good, wrong_query, stale_cut, missing_ack, duplicate_ack, marker, wrong_type, lost };
+        mode: Mode = .good,
+        calls: usize = 0,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.mode == .lost) return error.Timeout;
+            try std.testing.expect(request.header(internal_service_auth.header_name) != null);
+            try std.testing.expect(request.header(routes.routing_remaining_ms_header) != null);
+            try std.testing.expectEqual(@as(?usize, scopes.wire.max_reply_bytes), request.max_response_bytes);
+            const input = try scopes.wire.decodeRequest(alloc, request.body);
+            var reply: scopes.wire.Reply = .{ .version = 1, .request_digest = input.digest(), .snapshot = .{ .cut = .{ .group_id = input.query.metadata_group_id, .incarnation = input.query.metadata_incarnation, .index = input.query.minimum_applied_index }, .spec = .{ .actor_table_id = input.query.actor_table_id, .source_id = input.query.source_id, .generation = 1, .binding = @splat(3), .checkpoint_owner = .{ .metadata_group_id = input.query.metadata_group_id, .metadata_incarnation = input.query.metadata_incarnation, .namespace = @splat(4), .root_generation = 0, .group_id = 17 } }, .phase = .active, .actor_revision = 1, .live_definition = true, .checkpoint_table = "checkpoint" } };
+            if (self.mode == .wrong_query) reply.request_digest[0] ^= 1;
+            if (self.mode == .stale_cut) reply.snapshot.cut.index -= 1;
+            var headers: std.ArrayList(http_common.Header) = .empty;
+            errdefer {
+                for (headers.items) |h| {
+                    alloc.free(h.name);
+                    alloc.free(h.value);
+                }
+                headers.deinit(alloc);
+            }
+            try headers.append(alloc, .{ .name = try alloc.dupe(u8, "Content-Type"), .value = try alloc.dupe(u8, if (self.mode == .wrong_type) "text/plain" else "application/json") });
+            if (self.mode != .missing_ack) try headers.append(alloc, .{ .name = try alloc.dupe(u8, scopes.ack_header), .value = try alloc.dupe(u8, scopes.ack_value) });
+            if (self.mode == .duplicate_ack) try headers.append(alloc, .{ .name = try alloc.dupe(u8, scopes.ack_header), .value = try alloc.dupe(u8, scopes.ack_value) });
+            if (self.mode == .marker) try headers.append(alloc, .{ .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header), .value = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_committed) });
+            const body = try std.json.Stringify.valueAlloc(alloc, reply, .{});
+            errdefer alloc.free(body);
+            return .{ .status = 200, .headers = try headers.toOwnedSlice(alloc), .body = body };
+        }
+    };
+    var fake: Fake = .{};
+    var client = MetadataHttpClient.init(a, .{ .ptr = &fake, .vtable = &.{ .execute = Fake.execute } });
+    const input: scopes.wire.Request = .{ .version = 1, .query = .{ .metadata_group_id = 77, .metadata_incarnation = "11111111111111111111111111111111".*, .actor_table_id = 7, .source_id = @splat(2), .minimum_applied_index = 40 } };
+    try std.testing.expectError(error.Unauthorized, client.captureSourceScope("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    _ = client.withInternalServiceAuth("source-scope-metadata-test-secret-long-enough", "source-scope-metadata-test");
+    var result = try client.captureSourceScope("http://metadata.invalid", input, .{});
+    defer result.deinit(a);
+    try std.testing.expectEqualStrings("checkpoint", result.checkpoint_table);
+    for ([_]Fake.Mode{ .wrong_query, .stale_cut, .missing_ack, .duplicate_ack, .marker, .wrong_type, .lost }) |mode| {
+        fake.mode = mode;
+        const before = fake.calls;
+        try std.testing.expectError(if (mode == .lost) error.ReadUnavailable else error.SourceControlCorrupt, client.captureSourceScope("http://metadata.invalid", input, .{}));
+        try std.testing.expectEqual(before + @as(usize, if (mode == .lost) 2 else 1), fake.calls);
+    }
+}
+
+test "metadata pg publication transport validates confirmed writes without retrying a lost reply" {
+    const a = std.testing.allocator;
+    const publication = @import("pg_publication.zig");
+    const Executor = struct {
+        calls: usize = 0,
+        lost: bool = false,
+        body: []const u8,
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expect(std.mem.endsWith(u8, request.uri, publication.path));
+            if (self.lost) return error.Timeout;
+            const headers = try alloc.alloc(http_common.Header, 1);
+            headers[0] = .{
+                .name = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_header),
+                .value = try alloc.dupe(u8, routes.Routes.raft_mutation_outcome_committed),
+            };
+            return .{ .status = 200, .headers = headers, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    const next: publication.Record = .{ .database = @splat(2), .name = "docs_pub", .owner = @splat(3), .revision = 2, .members = null };
+    const input: publication.Request = .{ .group = 1, .incarnation = @splat(1), .database = next.database, .name = next.name, .write = .{ .expected_revision = 1, .next = next } };
+    var reply_body: publication.Reply = .{ .group = input.group, .incarnation = input.incarnation, .database = input.database, .name = input.name, .record = next };
+    const body = try std.json.Stringify.valueAlloc(a, reply_body, .{});
+    defer a.free(body);
+    var executor: Executor = .{ .body = body };
+    var client = MetadataHttpClient.init(a, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    var result = try client.accessPgPublication("http://metadata.invalid", input, .{});
+    defer result.deinit();
+    try std.testing.expectEqualDeep(next, result.value.record.?);
+    executor.lost = true;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessPgPublication("http://metadata.invalid", input, .{}));
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.lost = false;
+    reply_body.record.?.revision = 3;
+    const stale = try std.json.Stringify.valueAlloc(a, reply_body, .{});
+    defer a.free(stale);
+    executor.body = stale;
+    try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.accessPgPublication("http://metadata.invalid", input, .{}));
+}
+
+test "index alias definition conflicts remain definite across metadata forwarding" {
+    const Executor = struct {
+        calls: usize = 0,
+        body: []const u8 = "IndexReferencedByAlias",
+        fn execute(ptr: *anyopaque, a: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return .{ .status = 409, .body = try a.dupe(u8, self.body) };
+        }
+    };
+    var executor = Executor{};
+    var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+    for ([_][]const u8{ "IndexReferencedByAlias", "IndexAliasGraphConflict" }) |body| {
+        executor.body = body;
+        const before = executor.calls;
+        const expected: anyerror = if (std.mem.eql(u8, body, "IndexReferencedByAlias")) error.IndexReferencedByAlias else error.IndexAliasGraphConflict;
+        try std.testing.expectError(expected, client.replaceTableDefinition("http://metadata.invalid", "docs", "{}"));
+        try std.testing.expectError(expected, client.replaceTableDefinitionStamped("http://metadata.invalid", "docs", "{}"));
+        try std.testing.expectEqual(before + 2, executor.calls);
+    }
+}
+
+test "index alias and table definition replacements retry only proved non-application" {
+    const Reply = struct {
+        const Helpers = @import("../api/http_route_helpers.zig");
+        const Mode = enum { replay, always_loses, no_proof, conflicting_proof, wrong_status };
+        mode: Mode = .replay,
+        calls: usize = 0,
+
+        fn execute(raw: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(.PUT, request.method);
+            try std.testing.expectEqualStrings("pinned-definition", request.body);
+            const name = routes.Routes.raft_mutation_outcome_header;
+            const not_applied = routes.Routes.raft_mutation_outcome_not_applied;
+            if (self.mode == .replay and self.calls == 2) return Helpers.textResponse(alloc, 202,
+                \\{"metadata_group_id":1,"metadata_incarnation":"11111111111111111111111111111111","term":1,"index":42}
+            );
+            return switch (self.mode) {
+                .replay, .always_loses => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = "Retry-After", .value = "0" },
+                }),
+                .no_proof => Helpers.textResponse(alloc, 503, ""),
+                .conflicting_proof => Helpers.textResponseWithHeaders(alloc, 503, "", &.{
+                    .{ .name = name, .value = not_applied },
+                    .{ .name = name, .value = routes.Routes.raft_mutation_outcome_unknown },
+                }),
+                .wrong_status => Helpers.textResponseWithHeaders(alloc, 500, "", &.{.{ .name = name, .value = not_applied }}),
+            };
+        }
+    };
+    const alloc = std.testing.allocator;
+    var executor: Reply = .{};
+    var client = MetadataHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Reply.execute } });
+    const uri = "http://metadata.invalid";
+
+    const stamp = (try client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition")).?;
+    try std.testing.expectEqual(@as(u64, 42), stamp.index);
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor.calls = 0;
+    try client.replaceTableDefinition(uri, "docs", "pinned-definition");
+    try std.testing.expectEqual(@as(usize, 2), executor.calls);
+    executor = .{ .mode = .always_loses };
+    try std.testing.expectError(error.MetadataMutationNotApplied, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+    try std.testing.expectEqual(max_metadata_not_leader_retries + 1, executor.calls);
+    for ([_]Reply.Mode{ .no_proof, .conflicting_proof, .wrong_status }) |mode| {
+        executor = .{ .mode = mode };
+        try std.testing.expectError(error.MetadataMutationOutcomeUnknown, client.tryReplaceTableDefinitionStamped(uri, "docs", "pinned-definition"));
+        try std.testing.expectEqual(@as(usize, 1), executor.calls);
+    }
 }

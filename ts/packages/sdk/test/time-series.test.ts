@@ -24,18 +24,21 @@ const options = {
 describe("time-series query contracts", () => {
   it("builds half-open ranges, composite series and bounded empty buckets", () => {
     const query = seriesQuery({ ...options, dimensions: { device_id: "sensor" } });
-    expect(query.filter_query).toEqual({
-      conjuncts: [
-        {
-          field: "observed_at",
-          start: options.start,
-          end: options.end,
-          inclusive_start: true,
-          inclusive_end: false,
-        },
-        { field: "device_id", equals: "sensor" },
-      ],
+    expect(query.query).toEqual({
+      bool: {
+        filter: [
+          {
+            field: "observed_at",
+            start: options.start,
+            end: options.end,
+            inclusive_start: true,
+            inclusive_end: false,
+          },
+          { field: "device_id", equals: "sensor" },
+        ],
+      },
     });
+    expect(query.filter_query).toBeUndefined();
     expect(query.aggregations?.series.sub_aggregations?.points).toMatchObject({
       fixed_interval: "5m",
       date_bounds: { start: options.start, end: options.end },
@@ -45,7 +48,18 @@ describe("time-series query contracts", () => {
   });
   it("rejects excessive bucket ranges and malformed or overflowing durations", () => {
     expect(fixedDurationNanoseconds("1h30m1ns")).toBe(5400000000001n);
-    for (const value of ["0s", "-1s", "1M", "1.5s", "18446744073709551615w"])
+    expect(fixedDurationNanoseconds("0001us2ms")).toBe(2_001_000n);
+    expect(fixedDurationNanoseconds("18446744073709551615ns")).toBe(18446744073709551615n);
+    for (const value of [
+      "1",
+      "1xs",
+      "18446744073709551615ns1ns",
+      "0s",
+      "-1s",
+      "1M",
+      "1.5s",
+      "18446744073709551615w",
+    ])
       expect(() => fixedDurationNanoseconds(value)).toThrow();
     expect(() => seriesQuery({ ...options, bucket: { every: "1ns" } })).toThrow(/10000/);
     expect(() => seriesQuery({ ...options, end: options.start })).toThrow();
@@ -589,10 +603,14 @@ it("applies explicit SQL zero fill after measurement aggregation", () => {
 
 it("excludes null and missing grouping keys from both SQL scans", () => {
   const sql = seriesSQL({ ...options, groupBy: ["device_id", "region"] }).statement;
-  for (const field of ["device_id", "region"]) {
-    expect(sql).toContain(`NOT is_missing("${field}")`);
-    expect(sql).toContain(`"${field}" IS NOT NULL`);
-    expect(sql).toContain(`"__antfly_series_source"."${field}" IS NOT NULL`);
+  const scopes = sql.split(") SELECT ");
+  expect(scopes).toHaveLength(2);
+  for (const scope of scopes) {
+    for (const field of ["device_id", "region"]) {
+      const column = `"__antfly_series_source"."${field}"`;
+      expect(scope).toContain(`NOT is_missing(${column})`);
+      expect(scope).toContain(`${column} IS NOT NULL`);
+    }
   }
 });
 
@@ -661,7 +679,7 @@ it("returns latest-series results in selection order with bounded concurrency", 
     peak = Math.max(peak, ++active);
     await Promise.resolve();
     active--;
-    return { table: JSON.stringify(request.filter_query) };
+    return { table: JSON.stringify(request.query) };
   });
   const series = Array.from({ length: 20 }, (_, i) => ({ device_id: String(i) }));
   const results = await client.latestSeries({ ...options, series });
@@ -669,7 +687,7 @@ it("returns latest-series results in selection order with bounded concurrency", 
   expect(active).toBe(0);
   for (const [i, result] of results.entries()) {
     expect(result?.table).toBe(
-      JSON.stringify(seriesRead({ ...options, dimensions: series[i] }).filter_query)
+      JSON.stringify(seriesRead({ ...options, dimensions: series[i] }).query)
     );
   }
 });
@@ -739,7 +757,7 @@ describe("time-series empty results and nested SQL", () => {
       `jsonb_extract_path_text("__antfly_series_source"."attrs", 'observed_at')::datetime`
     );
     expect(sql.statement).toContain(
-      `jsonb_extract_path_text("attrs", 'device_id') AS "attrs.device_id"`
+      `jsonb_extract_path_text("__antfly_series_source"."attrs", 'device_id') AS "attrs.device_id"`
     );
     expect(sql.statement).toContain(`"__antfly_series_selected"."attrs.device_id"`);
     expect(sql.statement).toContain(`::double precision`);
@@ -799,4 +817,63 @@ it.each([
     })
   ).rejects.toThrow();
   expect(query).toHaveBeenCalledTimes(4);
+});
+
+it("keeps SQL bucket output distinct from group and measurement names", () => {
+  const grouped = seriesSQL({ ...options, groupBy: ["bucket", "bucket_"] });
+  expect(grouped.statement).toContain('AS "bucket__"');
+  const measured = seriesSQL({
+    ...options,
+    measures: { bucket: { op: "avg", field: "temperature" } },
+  });
+  expect(measured.statement).toContain('AS "bucket_"');
+  expect(measured.statement).toContain('AS "bucket"');
+  const explicit = seriesSQL(options, { bucketAlias: 'time"bin' });
+  expect(explicit.statement).toContain('AS "time""bin"');
+  expect(explicit.parameters).toEqual(seriesSQL(options).parameters);
+  const scoped = seriesSQL(options, { bucketAlias: "__antfly_series_source" });
+  expect(scoped.statement).toContain('AS "__antfly_series_source_"');
+  expect(scoped.statement).toContain('AS "__antfly_series_source"');
+});
+
+it("rejects ambiguous explicit SQL output names before querying", () => {
+  expect(() => seriesSQL(options, { bucketAlias: "" })).toThrow(/nonempty/);
+  expect(() => seriesSQL(options, { bucketAlias: "device_id" })).toThrow(/distinct/);
+  expect(() => seriesSQL(options, { bucketAlias: "temperature" })).toThrow(/distinct/);
+  expect(() => seriesSQL({ ...options, groupBy: ["device_id", "device_id"] })).toThrow(/distinct/);
+  expect(() =>
+    seriesSQL({ ...options, measures: { device_id: { op: "avg", field: "temperature" } } })
+  ).toThrow(/overlaps/);
+});
+
+it("shares executable SQL alias fixtures with native API tests", () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../../../zig/e2e/antfly/fixtures/time-series-sdk-sql-aliases.json",
+        import.meta.url
+      ),
+      "utf8"
+    )
+  );
+  for (const item of fixture.cases)
+    expect(seriesSQL(item.options, item.sqlOptions)).toEqual(item.sql);
+});
+
+it("aliases single-segment remapped groups in the CTE and output", () => {
+  const sql = seriesSQL(options, { fieldPaths: { device_id: ["bucket"] } });
+  expect(sql.statement).toContain(
+    'SELECT "__antfly_series_source"."bucket" AS "device_id", COUNT(*)'
+  );
+  expect(sql.statement).toContain('"__antfly_series_source"."bucket" AS "device_id"');
+  expect(sql.statement).toContain('"__antfly_series_selected"."device_id"');
+});
+
+it("keeps top-series ordering bound to remapped source columns", () => {
+  const sql = seriesSQL(options, {
+    fieldPaths: { device_id: ["__antfly_series_documents"] },
+  });
+  expect(sql.statement).toContain(
+    'ORDER BY COUNT(*) DESC, "__antfly_series_source"."__antfly_series_documents" ASC'
+  );
 });

@@ -23,6 +23,8 @@ pub const autodiff = @import("autodiff.zig");
 pub const grad_check = @import("grad_check.zig");
 pub const optimizers = @import("optimizers.zig");
 pub const lora = @import("lora.zig");
+pub const training = @import("training.zig");
+pub const calls = @import("calls.zig");
 pub const checkpoint = @import("checkpoint.zig");
 
 pub const Shape = shape.Shape;
@@ -34,6 +36,7 @@ pub const NodeId = node.NodeId;
 pub const null_node = node.null_node;
 pub const OpCode = node.OpCode;
 pub const DebertaTrainingAttentionAttrs = node.DebertaTrainingAttentionAttrs;
+pub const RangeTrainingAttentionAttrs = node.RangeTrainingAttentionAttrs;
 pub const ModernBertTrainingAttentionAttrs = node.ModernBertTrainingAttentionAttrs;
 pub const SegmentTrainingAttentionAttrs = node.SegmentTrainingAttentionAttrs;
 pub const Graph = graph.Graph;
@@ -54,4 +57,6 @@ test {
     _ = optimizers;
     _ = lora;
     _ = checkpoint;
+    _ = training;
+    _ = calls;
 }

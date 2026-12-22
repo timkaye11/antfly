@@ -58,9 +58,14 @@ pub const DenseSearchProfile = struct {
     index_lookup_ns: u64 = 0,
     constraint_ns: u64 = 0,
     hbc_search_ns: u64 = 0,
+    hbc_index_search_ns: u64 = 0,
+    hbc_setup_ns: u64 = 0,
+    hbc_root_load_ns: u64 = 0,
+    hbc_rerank_ns: u64 = 0,
     hbc_runtime_txn_ns: u64 = 0,
     hbc_admission_wait_ns: u64 = 0,
     hbc_scan_admission_wait_ns: u64 = 0,
+    hbc_scan_bandwidth_queue_ns: u64 = 0,
     hbc_rerank_admission_wait_ns: u64 = 0,
     hbc_admission_estimated_scan_bytes: u64 = 0,
     hbc_admission_selected_scan_bytes: u64 = 0,
@@ -125,10 +130,15 @@ pub const DenseSearchProfile = struct {
     hbc_leaves_explored: u64 = 0,
     hbc_approx_vectors_scored: u64 = 0,
     hbc_exact_vectors_scored: u64 = 0,
+    hbc_exact_projection_vectors_scored: u64 = 0,
+    hbc_exact_vectors_pruned_by_bound: u64 = 0,
     hbc_leaf_payload_stale: u64 = 0,
     hbc_leaf_payload_missing: u64 = 0,
     hbc_native_leaf_scan_hits: u64 = 0,
+    hbc_native_adjacent_leaf_hints: u64 = 0,
+    hbc_native_adjacent_leaf_hint_bytes: u64 = 0,
     hbc_native_leaf_scan_fallbacks: u64 = 0,
+    hbc_fallback_leaf_score_ns: u64 = 0,
     hbc_subgroup_leaves_scored: u64 = 0,
     hbc_subgroup_vectors_skipped: u64 = 0,
     hbc_subgroup_compact_groups_scored: u64 = 0,
@@ -204,6 +214,15 @@ pub const DenseSearchProfile = struct {
     hbc_rerank_distance_ns: u64 = 0,
     doc_key_resolve_ns: u64 = 0,
     doc_ordinal_lookup_ns: u64 = 0,
+    doc_ordinal_vector_ids: u64 = 0,
+    doc_ordinal_vector_lookup_ns: u64 = 0,
+    doc_ordinal_fallback_ids: u64 = 0,
+    doc_ordinal_fallback_lookup_ns: u64 = 0,
+    db_request_ns: u64 = 0,
+    db_access_wait_ns: u64 = 0,
+    request_prepare_ns: u64 = 0,
+    result_finalize_ns: u64 = 0,
+    projected_document_batches: u64 = 0,
     load_projected_document_ns: u64 = 0,
     postprocess_ns: u64 = 0,
     raw_hit_count: u32 = 0,
@@ -225,6 +244,53 @@ pub fn isDefaultMatchAll(query: types.Query) bool {
         .match_all => true,
         else => false,
     };
+}
+
+/// Whether execution fuses multiple retrieval lanes after normalization.
+pub fn searchRequestRequiresComposedSearch(req: types.SearchRequest) bool {
+    if (req.full_text_queries.len > 0 or req.dense_queries.len > 0 or req.sparse_queries.len > 0 or req.graph_retrievers.len > 0) return true;
+
+    var base_result_sets: u32 = 0;
+    if (req.full_text != null) base_result_sets += 1;
+    if (req.dense != null) base_result_sets += 1;
+    if (req.sparse != null) base_result_sets += 1;
+    switch (req.query) {
+        .dense_knn => base_result_sets += 1,
+        .sparse_knn => base_result_sets += 1,
+        else => {},
+    }
+    return base_result_sets > 1;
+}
+
+/// Canonical single-vector execution shape, shared by admission and execution.
+/// A match-all text sentinel contributes no retrieval lane in this shape.
+pub fn directSingleVectorRequest(req: types.SearchRequest) ?types.SearchRequest {
+    if (req.merge_config != null or req.reranker != null or req.pruner != null) return null;
+    if (req.full_text_queries.len != 0) return null;
+    if (req.full_text) |text| switch (text) {
+        .match_all => {},
+        else => return null,
+    };
+    if (!isDefaultMatchAll(req.query)) return null;
+    if (req.graph_queries.len != 0 or req.graph_metric_queries.len != 0) return null;
+    if (req.dense != null or req.sparse != null) return null;
+    if (req.dense_queries.len == 1 and req.sparse_queries.len == 0) {
+        var next = req;
+        next.index_name = req.dense_queries[0].index_name;
+        next.full_text = null;
+        next.dense = req.dense_queries[0].query;
+        next.dense_queries = &.{};
+        return next;
+    }
+    if (req.sparse_queries.len == 1 and req.dense_queries.len == 0) {
+        var next = req;
+        next.index_name = req.sparse_queries[0].index_name;
+        next.full_text = null;
+        next.sparse = req.sparse_queries[0].query;
+        next.sparse_queries = &.{};
+        return next;
+    }
+    return null;
 }
 
 pub fn requestBindsRootTextIndex(req: types.SearchRequest) bool {
@@ -258,9 +324,20 @@ pub fn pagingPlanInput(req: types.SearchRequest) @import("paging_plan.zig").Inpu
         .offset = req.offset,
         .limit = req.limit,
         .merge_window = if (req.merge_config) |config| config.window_size else null,
-        .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count, .top_n = config.top_n } else null,
+        .reranking = if (req.reranker) |config| .{ .candidate_count = config.candidate_count } else null,
         .has_pruner = req.pruner != null,
     };
+}
+
+/// The candidates each shard returns for a distributed search: the window
+/// of the first coordinator stage (hit evaluation, the graph metric blend, a
+/// model reranker, in the request's order), otherwise the caller's page.
+pub fn distributedShardLimit(req: types.SearchRequest) u32 {
+    // The first rerank stage's window; later stages narrow its output.
+    if (req.rerank_order.retrievalWindow(req)) |window| return window;
+    if (req.search_after.len > 0 or req.search_before.len > 0) return req.limit;
+    const shard_limit = req.limit +| req.offset;
+    return if (shard_limit == 0) req.limit else shard_limit;
 }
 
 pub fn componentPaging(req: types.SearchRequest) ComponentPaging {

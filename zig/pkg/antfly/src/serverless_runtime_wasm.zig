@@ -288,9 +288,17 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         embedding_checkpoints: bool = false,
         embedding_windows: usize = 1,
         enrichment_documents: usize = 1,
+        /// `enrich` runs the table's named enrichments (#1791) instead of
+        /// built-in chunk embeddings.
+        named_enrichment: bool = false,
+        /// The table's index definitions with its reserved `enrichments`
+        /// array (#1791). Writes then accept artifact seeds, and publication
+        /// records the declarations the named stage generates from.
+        indexes_json: []const u8 = "",
         working_set_bytes: usize = 20 * 1024 * 1024,
         filters: []const @import("serverless/query/live_filter.zig").Clause = &.{},
         fresh: bool = false,
+        search_ids_only: bool = false,
         required_visibility: ?[]const u8 = null,
         cursor: ?[]const u8 = null,
         exact_scan: bool = false,
@@ -314,6 +322,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     if (req.limit > 100 or (req.limit == 0 and (req.op == .list or req.op == .search))) return error.QueryCandidateBudgetExceeded;
     const filter = @import("serverless/query/live_filter.zig").Filter{ .alloc = a, .clauses = req.filters };
     try filter.validate();
+    if (req.search_ids_only and (req.op != .search or req.mode != .text or req.filters.len != 0)) return error.InvalidSearchProjection;
     if (req.filters.len != 0 and req.op != .list and req.op != .search) return error.FilterCapabilityUnsupported;
     if (req.cursor != null and req.op != .list and !(req.op == .search and req.mode == .text)) return error.QueryCursorCapabilityUnsupported;
     var host = objects.wasm_host.Host{ .alloc = a, .transfer_allocator = wasm_allocator };
@@ -421,6 +430,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         indexed_wal.max_new_lsn = published_lsn +| 4096;
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
+        const named_declarations = try @import("serverless/catalog/named_enrichments.zig").parseAlloc(arena.allocator(), req.indexes_json);
         const groups = if (req.mutation_groups.len != 0) req.mutation_groups else &[_]MutationGroup{.{ .mutations = req.mutations, .operation_id = req.operation_id orelse return error.InvalidWalOperationId, .timestamp_ns = req.timestamp_ns }};
         if (groups.len > 16) return error.InvalidWalBatch;
         const native_groups = try arena.allocator().alloc(@import("serverless/wal/indexed_object_store.zig").IndexedObjectStore.Group, groups.len);
@@ -429,28 +439,31 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
                 try @import("serverless/api/service.zig").validatePublicMutation(arena.allocator(), mutation);
                 if (mutation.doc_id.len == 0 or mutation.doc_id.len > 256 * 1024) return error.InvalidDocumentMutation;
                 switch (mutation.kind) {
-                    .checkpoint, .enriched => return error.InvalidDocumentMutation,
+                    .checkpoint, .enriched, .prepared, .catalog => return error.InvalidDocumentMutation,
                     .delete => if (mutation.body != null) return error.InvalidDocumentMutation,
-                    .upsert => {
-                        const body = mutation.body orelse return error.InvalidDocumentMutation;
-                        const document = try std.json.parseFromSlice(std.json.Value, arena.allocator(), body, .{});
-                        defer document.deinit();
-                        if (document.value != .object) return error.InvalidDocumentMutation;
-                    },
+                    .upsert => if (mutation.body == null) return error.InvalidDocumentMutation,
                 }
             }
             const payloads = try arena.allocator().alloc([]const u8, group.mutations.len);
             for (group.mutations, payloads) |mutation, *payload| {
                 var normalized = mutation;
                 if (mutation.kind == .upsert) {
-                    var document = try std.json.parseFromSlice(std.json.Value, arena.allocator(), mutation.body.?, .{});
+                    var document = try std.json.parseFromSlice(std.json.Value, arena.allocator(), mutation.body.?, .{ .parse_numbers = false });
                     defer document.deinit();
+                    if (document.value != .object) return error.InvalidDocumentMutation;
                     var changed = false;
                     for ([_][]const u8{ "_enrichment", "chunk_embeddings", "chunk_preview" }) |field| changed = document.value.object.swapRemove(field) or changed;
                     // Public writes cannot carry a stale derived readiness marker
                     // forward after changing content. Internal enrichment appends
                     // use the native conditional WAL path directly.
                     if (changed) normalized.body = try std.json.Stringify.valueAlloc(arena.allocator(), document.value, .{});
+                    // Hosted writes are blind (no prior read): seeds in the
+                    // write are accepted for its input, and outputs it does
+                    // not carry are regenerated by the named stage.
+                    if (named_declarations.configs.len != 0 or document.value.object.contains("_artifacts") or document.value.object.contains("_chunks") or document.value.object.contains("_seed_conflict")) {
+                        const accepted = try @import("serverless/enrichment/named_outputs.zig").acceptAlloc(arena.allocator(), named_declarations, mutation.doc_id, null, normalized.body.?, .keep);
+                        normalized.body = accepted.body;
+                    }
                 }
                 payload.* = try @import("serverless/api/codec.zig").encodeMutationAlloc(arena.allocator(), normalized);
             }
@@ -489,7 +502,9 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     }
 
     if (req.op == .enrich) {
-        if (!req.enrichment or req.embedding_dimensions == 0 or req.embedding_dimensions > 1536) return error.HostedEnrichmentNotConfigured;
+        // Named enrichments need no embedding model unless they declare one
+        // (their embedding outputs then stay pending).
+        if ((!req.enrichment and !req.named_enrichment) or req.embedding_dimensions == 0 or req.embedding_dimensions > 1536) return error.HostedEnrichmentNotConfigured;
         var enricher = @import("serverless/enrichment/worker.zig").SparseEnricher.init(a, &artifacts, &manifests, &progress, &wal);
         defer enricher.deinit();
         if (req.embedding_windows == 0 or req.embedding_windows > 8 or req.embedding_identity.len > 1024) return error.InvalidEnrichmentBudget;
@@ -506,7 +521,19 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         };
         try enricher.setChunkEmbedder(.{ .ptr = &context, .dense_embed_fn = @import("serverless/hosted_embedding.zig").Dense.embed, .dense_embed_batch_fn = @import("serverless/hosted_embedding.zig").Dense.batch }, "cloudflare", req.embedding_dimensions);
         if (req.enrichment_documents == 0 or req.enrichment_documents > 4) return error.InvalidEnrichmentBudget;
-        const stats = enricher.runNamespaceWithConfigUntil(req.namespace, .{
+        var hosted_named = @import("serverless/hosted_named_producers.zig").Hosted{ .embedding = &context, .default_dims = req.embedding_dimensions };
+        if (req.named_enrichment) enricher.named_producers = hosted_named.producers();
+        const stats = (if (req.named_enrichment) enricher.runNamespaceWithConfigUntil(req.namespace, .{
+            .batch_size = req.enrichment_documents,
+            .scan_batch_size = 32,
+            .max_source_read_bytes = 4 * 1024 * 1024,
+            .stage = .named,
+            .pipeline_version = @import("serverless/enrichment/worker.zig").named_enrichment_version,
+            .model_preference = .prefer_model,
+            // A failing producer skips the document until a later cycle.
+            .failure_policy = .skip_document,
+            .cancellation = cancellation,
+        }, .{ .io = host_io, .cooperative = cancellation }) else enricher.runNamespaceWithConfigUntil(req.namespace, .{
             .batch_size = if (req.embedding_checkpoints) 1 else req.enrichment_documents,
             .scan_batch_size = 32,
             .max_source_read_bytes = 4 * 1024 * 1024,
@@ -514,11 +541,13 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
             .model_preference = .require_model,
             .failure_policy = .fail_stage,
             .cancellation = cancellation,
-        }, .{ .io = host_io, .cooperative = cancellation }) catch |err| switch (err) {
+        }, .{ .io = host_io, .cooperative = cancellation })) catch |err| switch (err) {
+            // A table without named enrichments has no named stage.
+            error.EnrichmentPolicyChanged => if (req.named_enrichment) return std.json.Stringify.valueAlloc(a, .{ .yielded = false, .wal_appends = @as(usize, 0), .idle_namespaces = @as(usize, 1) }, .{}) else return err,
             error.HostedEmbeddingYield => return std.json.Stringify.valueAlloc(a, .{ .yielded = true, .wal_appends = @as(usize, 0), .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{}),
             else => return err,
         };
-        return std.json.Stringify.valueAlloc(a, .{ .yielded = false, .wal_appends = stats.wal_appends, .enriched_documents = stats.enriched_documents, .enriched_namespaces = stats.enriched_namespaces, .model_documents = stats.model_documents, .fallback_documents = stats.fallback_documents, .failed_documents = stats.failed_documents, .stage_failures = stats.stage_failures, .idle_namespaces = stats.idle_namespaces, .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{});
+        return std.json.Stringify.valueAlloc(a, .{ .yielded = false, .scan_has_more = stats.scan_has_more, .wal_appends = stats.wal_appends, .enriched_documents = stats.enriched_documents, .enriched_namespaces = stats.enriched_namespaces, .model_documents = stats.model_documents, .fallback_documents = stats.fallback_documents, .failed_documents = stats.failed_documents, .stage_failures = stats.stage_failures, .idle_namespaces = stats.idle_namespaces, .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{});
     }
     if (req.op == .compact) {
         const work = @import("serverless/build/work_lease.zig");
@@ -561,7 +590,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
             .ttl_ns = 30 * std.time.ns_per_s,
         } else null;
         if (req.publication_continuations) {
-            if (try (@import("serverless/hosted_publication_plan.zig").Context{ .alloc = a, .registry = publication_registry, .manifests = &manifests, .progress = &progress, .wal = &wal, .io = host_io, .cancellation = .{ .io = host_io, .cooperative = cancellation }, .policy = .{ .chunk_embeddings_enabled = req.enrichment, .chunk_embeddings_model_preference = .require_model }, .force = req.publication_continuation_force, .adaptive_slices = req.publication_adaptive_slices, .max_posting_units = req.publication_max_units, .prepare_slices = req.publication_prepared_slices, .deferred_wal_maintenance = req.wal_deferred_indexes, .prepared_lease = if (held) |*value| value else null, .batch_probe_records = if (req.publication_batch_probe) @min(64, @max(1, req.publication_records)) else null }).run(req.publication_action, req.publication_job_id, req.publication_units)) |result| return result;
+            if (try (@import("serverless/hosted_publication_plan.zig").Context{ .alloc = a, .registry = publication_registry, .manifests = &manifests, .progress = &progress, .wal = &wal, .io = host_io, .cancellation = .{ .io = host_io, .cooperative = cancellation }, .policy = .{ .chunk_embeddings_enabled = req.enrichment, .chunk_embeddings_model_preference = .require_model }, .indexes_json = req.indexes_json, .force = req.publication_continuation_force, .adaptive_slices = req.publication_adaptive_slices, .max_posting_units = req.publication_max_units, .prepare_slices = req.publication_prepared_slices, .deferred_wal_maintenance = req.wal_deferred_indexes, .prepared_lease = if (held) |*value| value else null, .batch_probe_records = if (req.publication_batch_probe) @min(64, @max(1, req.publication_records)) else null }).run(req.publication_action, req.publication_job_id, req.publication_units)) |result| return result;
             if (req.publication_batch_probe) return error.PublicationNeedsPreparedBatch;
         }
         var builder = @import("serverless/build/builder.zig").Builder.init(a, &artifacts, &manifests, &progress, &wal);
@@ -576,7 +605,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         var result = try builder.publishNamespaceWithMetricAndPlanGuardedUntil(req.namespace, .cosine, .{ .targets = .{
             .published_search_sources = @import("serverless/search_sources.zig").defaultPublishedSearchSources(),
             .include_graph = false,
-        }, .policy = .{ .chunk_embeddings_enabled = req.enrichment, .chunk_embeddings_model_preference = .require_model } }, if (held) |*lease| lease.guard() else null, if (held) |*lease| lease.cancellation(.{ .io = host_io, .cooperative = cancellation }) else .{ .io = host_io, .cooperative = cancellation });
+        }, .policy = .{ .chunk_embeddings_enabled = req.enrichment, .chunk_embeddings_model_preference = .require_model }, .table_definition = .{ .indexes_json = @constCast(req.indexes_json) } }, if (held) |*lease| lease.guard() else null, if (held) |*lease| lease.cancellation(.{ .io = host_io, .cooperative = cancellation }) else .{ .io = host_io, .cooperative = cancellation });
         defer result.deinit(a);
         const version = try std.fmt.allocPrint(a, "{d}", .{result.version});
         defer a.free(version);
@@ -609,9 +638,12 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         defer session.deinit();
         const published_lsn = try std.fmt.allocPrint(a, "{d}", .{session.manifest.wal_end_lsn});
         defer a.free(published_lsn);
-        const pending = try std.fmt.allocPrint(a, "{d}", .{try pendingEmbeddings(a, &session)});
+        const counts = try pendingEmbeddings(a, &session);
+        const pending = try std.fmt.allocPrint(a, "{d}", .{counts.embeddings});
         defer a.free(pending);
-        return std.json.Stringify.valueAlloc(a, .{ .published = true, .published_lsn = published_lsn, .pending_embeddings = pending, .visibility = @import("serverless/visibility.zig").Token.init(req.namespace, latest).encode() }, .{});
+        const pending_named = try std.fmt.allocPrint(a, "{d}", .{counts.named});
+        defer a.free(pending_named);
+        return std.json.Stringify.valueAlloc(a, .{ .published = true, .published_lsn = published_lsn, .pending_embeddings = pending, .pending_named = pending_named, .visibility = @import("serverless/visibility.zig").Token.init(req.namespace, latest).encode() }, .{});
     }
     if (req.op == .search and req.mode != .text) {
         if (req.filters.len != 0) return error.FreshQueryCapabilityUnsupported;
@@ -629,7 +661,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
             try required.require(req.namespace, session.manifest.wal_end_lsn);
         }
         if (req.fresh and try wal.latestLsn(req.namespace) != session.manifest.wal_end_lsn) return error.IndexPublicationPending;
-        const pending = try pendingEmbeddings(a, &session);
+        const pending = (try pendingEmbeddings(a, &session)).embeddings;
         if ((req.fresh or req.required_visibility != null) and pending != 0) return error.EmbeddingPending;
         if (req.exact_scan) {
             if (req.exact_records == 0 or req.exact_records > 512) return error.QueryCandidateBudgetExceeded;
@@ -644,9 +676,15 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         defer @import("serverless/query/request.zig").freeHits(a, hits);
         return std.json.Stringify.valueAlloc(a, .{ .hits = hits, .visibility = visibility.Token.init(req.namespace, session.manifest.wal_end_lsn).encode(), .embeddings_ready = pending == 0 }, .{});
     }
-    if (req.op == .lookup or req.op == .list or req.op == .count or (req.op == .search and (req.fresh or req.required_visibility != null or req.filters.len != 0 or req.cursor != null))) {
+    if (req.op == .lookup or req.op == .list or req.op == .count or (req.op == .search and (req.fresh or req.search_ids_only or req.required_visibility != null or req.filters.len != 0 or req.cursor != null))) {
         const visibility = @import("serverless/visibility.zig");
-        const query_identity = try std.json.Stringify.valueAlloc(a, .{ .op = req.op, .limit = req.limit, .filters = req.filters, .text = req.text }, .{});
+        const query_identity = try std.json.Stringify.valueAlloc(a, .{
+            .op = req.op,
+            .limit = req.limit,
+            .filters = req.filters,
+            .text = req.text,
+            .search_ids_only = if (req.search_ids_only) @as(?bool, true) else null,
+        }, .{ .emit_null_optional_fields = false });
         defer a.free(query_identity);
         const query_hash = visibility.Token.init(query_identity, 0).scope;
         const cursor = if (req.cursor) |text| try visibility.Cursor.decode(text, a, req.namespace, query_hash) else null;
@@ -702,7 +740,13 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         defer live.deinit();
         if (req.op == .search) {
             const after: ?@import("serverless/query/live_session.zig").Session.RankPosition = if (cursor) |value| .{ .score = value.cursor.rank_score orelse return error.InvalidQueryCursor, .id = value.cursor.after } else null;
-            const hits = if (req.filters.len == 0 and after == null) try live.searchTextAlloc(.{ .text = req.text, .limit = req.limit }, 1024 * 1024) else try live.searchTextPageAlloc(.{ .text = req.text, .limit = req.limit }, 1024 * 1024, filter, after);
+            const query = @import("serverless/query/request.zig").QueryRequest{ .text = req.text, .limit = req.limit };
+            const hits = if (req.search_ids_only)
+                try live.searchTextIdsAlloc(query, 1024 * 1024, after)
+            else if (req.filters.len == 0 and after == null)
+                try live.searchTextAlloc(query, 1024 * 1024)
+            else
+                try live.searchTextPageAlloc(query, 1024 * 1024, filter, after);
             defer @import("serverless/query/request.zig").freeHits(a, hits);
             const next_cursor = if (hits.len == req.limit) try (visibility.Cursor{ .scope = live.view.token.scope, .query = query_hash, .generation = live.generation(), .cutoff = live.view.token.lsn, .after = hits[hits.len - 1].doc_id, .rank_score = hits[hits.len - 1].score }).encode(a) else null;
             defer if (next_cursor) |value| a.free(value);
@@ -788,9 +832,10 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(a, .{ .hits = hits }, .{});
 }
 
-fn pendingEmbeddings(a: std.mem.Allocator, session: *@import("serverless/query/runtime.zig").QuerySession) !u64 {
+/// Pending built-in chunk embeddings and documents awaiting named outputs.
+fn pendingEmbeddings(a: std.mem.Allocator, session: *@import("serverless/query/runtime.zig").QuerySession) !struct { embeddings: u64, named: u64 } {
     var remaining: u64 = 4 * 1024 * 1024;
     const reader = (try @import("serverless/query/document_facts_reader.zig").Reader.create(a, session, &remaining)) orelse return error.HostedDocumentFactsRequired;
     defer reader.destroy();
-    return reader.root.counts[5];
+    return .{ .embeddings = reader.root.counts[5], .named = if (reader.root.named_format) reader.root.named_pending_count else 0 };
 }

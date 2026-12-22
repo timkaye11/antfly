@@ -123,13 +123,17 @@ pub const OwnedLookupOptions = struct {
     relational_activation_json: []const u8 = "",
     relational_index_status_json: []const u8 = "",
     group_source_query_json: []const u8 = "",
+    sql_lock_query_json: []const u8 = "",
     relational_topology_json: []const u8 = "",
+    /// Private `_seed_plan=true`: the POST body is a seed planning request.
+    seed_plan_body: bool = false,
     opts: @import("antfly_local_sources").storage_db_types.LookupOptions = .{},
 
     pub fn deinit(self: *OwnedLookupOptions, alloc: std.mem.Allocator) void {
         if (self.relational_integrity_jobs_json.len != 0) alloc.free(self.relational_integrity_jobs_json);
         if (self.relational_activation_json.len != 0) alloc.free(self.relational_activation_json);
         if (self.group_source_query_json.len != 0) alloc.free(self.group_source_query_json);
+        if (self.sql_lock_query_json.len != 0) alloc.free(self.sql_lock_query_json);
         if (self.relational_index_status_json.len != 0) alloc.free(self.relational_index_status_json);
         if (self.relational_topology_json.len != 0) alloc.free(self.relational_topology_json);
         for (self.fields) |field| alloc.free(field);
@@ -159,11 +163,19 @@ pub const OwnedScanKeysRequest = struct {
 
 pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLookupOptions {
     if (query.len == 0) return .{};
+    // `artifact_view=seed` renders selected `_artifacts`/`_chunks` in their
+    // seed write shapes; any other value is rejected rather than ignored.
+    var artifact_view: @import("antfly_local_sources").storage_db_types.ArtifactView = .descriptive;
+    var views = std.mem.splitScalar(u8, query, '&');
+    while (views.next()) |part| {
+        if (!std.mem.startsWith(u8, part, "artifact_view=")) continue;
+        artifact_view = @import("antfly_local_sources").storage_db_types.ArtifactView.parse(part["artifact_view=".len..]) orelse return error.InvalidQueryRequest;
+    }
     var it = std.mem.splitScalar(u8, query, '&');
     while (it.next()) |part| {
         if (!std.mem.startsWith(u8, part, "fields=")) continue;
         const raw_fields = part["fields=".len..];
-        if (raw_fields.len == 0) return .{};
+        if (raw_fields.len == 0) return .{ .opts = .{ .artifact_view = artifact_view } };
         const decoded_fields = try decodePercentEncodedPathComponentAlloc(alloc, raw_fields);
         defer alloc.free(decoded_fields);
         var field_count: usize = 1;
@@ -186,10 +198,23 @@ pub fn parseLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLoo
             .opts = .{
                 .fields = fields,
                 .include_all_fields = false,
+                .artifact_view = artifact_view,
             },
         };
     }
-    return .{};
+    return .{ .opts = .{ .artifact_view = artifact_view } };
+}
+
+test "lookup options parse the artifact seed view" {
+    const alloc = std.testing.allocator;
+    var seed = try parseLookupOptions(alloc, "fields=_artifacts%2C_chunks&artifact_view=seed");
+    defer seed.deinit(alloc);
+    try std.testing.expectEqual(@import("antfly_local_sources").storage_db_types.ArtifactView.seed, seed.opts.artifact_view);
+    try std.testing.expectEqual(@as(usize, 2), seed.opts.fields.len);
+    var plain = try parseLookupOptions(alloc, "fields=title");
+    defer plain.deinit(alloc);
+    try std.testing.expectEqual(@import("antfly_local_sources").storage_db_types.ArtifactView.descriptive, plain.opts.artifact_view);
+    try std.testing.expectError(error.InvalidQueryRequest, parseLookupOptions(alloc, "fields=_artifacts&artifact_view=raw"));
 }
 
 pub fn parseInternalLookupOptions(alloc: std.mem.Allocator, query: []const u8) !OwnedLookupOptions {
@@ -202,6 +227,9 @@ pub fn parseInternalLookupOptions(alloc: std.mem.Allocator, query: []const u8) !
             if (seen or !std.mem.eql(u8, part, "_relational_integrity_catalog=true")) return error.InvalidQueryRequest;
             seen = true;
             result.opts.relational_integrity_catalog = true;
+        } else if (std.mem.startsWith(u8, part, "_json_null_fields=")) {
+            if (result.opts.include_json_null_fields or !std.mem.eql(u8, part, "_json_null_fields=true")) return error.InvalidQueryRequest;
+            result.opts.include_json_null_fields = true;
         } else if (std.mem.startsWith(u8, part, "_privacy_policy_version=")) {
             if (result.opts.privacy_policy_version != null) return error.InvalidQueryRequest;
             const value = part["_privacy_policy_version=".len..];
@@ -234,6 +262,12 @@ pub fn parseInternalLookupOptions(alloc: std.mem.Allocator, query: []const u8) !
             result.group_source_query_json = try decodePercentEncodedPathComponentAlloc(alloc, part["_group_source=".len..]);
             if (result.group_source_query_json.len == 0 or result.group_source_query_json.len > 65536) return error.InvalidQueryRequest;
             result.opts.group_source_query_json = result.group_source_query_json;
+        } else if (std.mem.startsWith(u8, part, "_sql_lock=")) {
+            if (seen) return error.InvalidQueryRequest;
+            seen = true;
+            result.sql_lock_query_json = try decodePercentEncodedPathComponentAlloc(alloc, part["_sql_lock=".len..]);
+            if (result.sql_lock_query_json.len == 0 or result.sql_lock_query_json.len > 32768) return error.InvalidQueryRequest;
+            result.opts.sql_lock_query_json = result.sql_lock_query_json;
         } else if (std.mem.startsWith(u8, part, "_relational_index_status=")) {
             if (seen) return error.InvalidQueryRequest;
             seen = true;
@@ -250,8 +284,13 @@ pub fn parseInternalLookupOptions(alloc: std.mem.Allocator, query: []const u8) !
             if (seen) return error.InvalidQueryRequest;
             seen = true;
             result.relational_topology_json = try decodePercentEncodedPathComponentAlloc(alloc, part["_relational_topology=".len..]);
-            if (result.relational_topology_json.len == 0 or result.relational_topology_json.len > 4096) return error.InvalidQueryRequest;
+            const dag_activation = @import("antfly_local_sources").storage_db_dag_activation_contract;
+            const max_topology_bytes = if (dag_activation.isLookupControl(result.relational_topology_json)) dag_activation.max_lookup_control_bytes else 4096;
+            if (result.relational_topology_json.len == 0 or result.relational_topology_json.len > max_topology_bytes) return error.InvalidQueryRequest;
             result.opts.relational_topology_json = result.relational_topology_json;
+        } else if (std.mem.startsWith(u8, part, "_seed_plan=")) {
+            if (result.seed_plan_body or !std.mem.eql(u8, part, "_seed_plan=true")) return error.InvalidQueryRequest;
+            result.seed_plan_body = true;
         } else if (std.mem.startsWith(u8, part, "_restore_staging_scope=")) {
             if (result.opts.restore_staging_scope != null) return error.InvalidQueryRequest;
             const hex = part["_restore_staging_scope=".len..];
@@ -282,6 +321,14 @@ test "relational row query control modes require authenticated internal parsing"
     defer public_primary.deinit(alloc);
     try std.testing.expect(!public_primary.opts.include_primary_digest);
     try std.testing.expectError(error.InvalidQueryRequest, parseInternalLookupOptions(alloc, "_primary_digest=true&_primary_digest=true"));
+    var typed = try parseInternalLookupOptions(alloc, "_json_null_fields=true");
+    defer typed.deinit(alloc);
+    try std.testing.expect(typed.opts.include_json_null_fields);
+    var public_typed = try parseLookupOptions(alloc, "_json_null_fields=true");
+    defer public_typed.deinit(alloc);
+    try std.testing.expect(!public_typed.opts.include_json_null_fields);
+    try std.testing.expectError(error.InvalidQueryRequest, parseInternalLookupOptions(alloc, "_json_null_fields=true&_json_null_fields=true"));
+    try std.testing.expectError(error.InvalidQueryRequest, parseInternalLookupOptions(alloc, "_json_null_fields=false"));
     const query = "_relational_activation=%7B%22mode%22%3A%22status%22%7D";
     var internal = try parseInternalLookupOptions(alloc, query);
     defer internal.deinit(alloc);
@@ -570,6 +617,10 @@ fn parseScanKeysRequestImpl(alloc: std.mem.Allocator, body: []const u8, allow_in
             .resume_from_key = private_scan.resuming,
             .include_content_hashes = include_content_hashes,
             .relational_query_json = relational_query_json,
+            .artifact_view = if (parsed.value.artifact_view) |view| switch (view) {
+                .descriptive => .descriptive,
+                .seed => .seed,
+            } else .descriptive,
         },
     };
 }

@@ -45,6 +45,7 @@ pub fn Cursor(comptime Txn: type) type {
         legacy_prefix: []const u8 = "",
         head_prefix: []const u8 = "",
         head_kind_offset: usize = 0,
+        single_stream: bool = false,
         legacy_cursor: ?Txn.CursorAdapter = null,
         head_cursor: ?Txn.CursorAdapter = null,
         legacy: ?Entry = null,
@@ -55,32 +56,52 @@ pub fn Cursor(comptime Txn: type) type {
         last_from_head: ?bool = null,
 
         pub fn open(alloc: std.mem.Allocator, txn: *Txn, document: []const u8) !Self {
-            return openScoped(alloc, txn, document, null);
+            return openScoped(alloc, txn, document, null, null);
         }
 
         /// Index consumers seek directly into their producer's streams rather
         /// than decoding unrelated output sets and filtering their members.
         pub fn openNamed(alloc: std.mem.Allocator, txn: *Txn, document: []const u8, producer: []const u8) !Self {
-            return openScoped(alloc, txn, document, producer);
+            return openScoped(alloc, txn, document, producer, null);
         }
 
-        fn openScoped(alloc: std.mem.Allocator, txn: *Txn, document: []const u8, producer: ?[]const u8) !Self {
-            var self: Self = .{ .alloc = alloc, .txn = txn };
+        /// A null unit selects only the producer's document-level chunks.
+        pub fn openStream(alloc: std.mem.Allocator, txn: *Txn, document: []const u8, producer: []const u8, unit: ?[]const u8) !Self {
+            return openScoped(alloc, txn, document, producer, .{ .unit = unit });
+        }
+
+        const Stream = struct { unit: ?[]const u8 };
+        fn openScoped(alloc: std.mem.Allocator, txn: *Txn, document: []const u8, producer: ?[]const u8, stream: ?Stream) !Self {
+            var self: Self = .{ .alloc = alloc, .txn = txn, .single_stream = stream != null };
             errdefer self.close();
+            var suffix: std.ArrayList(u8) = .empty;
+            defer suffix.deinit(alloc);
+            if (stream) |scope| if (scope.unit) |unit| {
+                try suffix.append(alloc, keys.document_unit_record_kind);
+                try keys.appendEncodedComponent(&suffix, alloc, unit);
+            };
             self.legacy_prefix = if (producer) |name|
                 try keys.artifactNamedPrefixAlloc(alloc, document, "chunk", name)
             else
                 try keys.artifactTypePrefixAlloc(alloc, document, "chunk");
+            if (suffix.items.len != 0) {
+                const scoped = try std.mem.concat(alloc, u8, &.{ self.legacy_prefix, suffix.items });
+                alloc.free(self.legacy_prefix);
+                self.legacy_prefix = scoped;
+            }
             var prefix: std.ArrayListUnmanaged(u8) = .empty;
             defer prefix.deinit(alloc);
             try keys.appendDocumentPrefix(&prefix, alloc, document);
             self.head_kind_offset = prefix.items.len;
             try prefix.append(alloc, keys.producer_generation_head_kind);
             if (producer) |name| try keys.appendEncodedComponent(&prefix, alloc, name);
+            try prefix.appendSlice(alloc, suffix.items);
             self.head_prefix = try prefix.toOwnedSlice(alloc);
             self.legacy_cursor = try txn.openPhysicalCursorAdapter();
             self.head_cursor = try txn.openPhysicalCursorAdapter();
-            self.legacy = self.inLegacyRange(try self.legacy_cursor.?.seekAtOrAfter(self.legacy_prefix));
+            const lower = if (self.single_stream) try std.mem.concat(alloc, u8, &.{ self.legacy_prefix, &.{keys.chunk_record_kind} }) else self.legacy_prefix;
+            defer if (self.single_stream) alloc.free(lower);
+            self.legacy = self.inLegacyRange(try self.legacy_cursor.?.seekAtOrAfter(lower));
             try self.loadHead(try self.head_cursor.?.seekAtOrAfter(self.head_prefix));
             return self;
         }
@@ -105,13 +126,15 @@ pub fn Cursor(comptime Txn: type) type {
 
         fn inLegacyRange(self: *const Self, entry: ?Entry) ?Entry {
             const row = entry orelse return null;
-            return if (std.mem.startsWith(u8, row.key, self.legacy_prefix)) row else null;
+            if (!std.mem.startsWith(u8, row.key, self.legacy_prefix)) return null;
+            if (self.single_stream and (row.key.len <= self.legacy_prefix.len or row.key[self.legacy_prefix.len] != keys.chunk_record_kind)) return null;
+            return row;
         }
 
         fn loadHead(self: *Self, entry: ?Entry) !void {
             self.clearHead();
             const row = entry orelse return;
-            if (!std.mem.startsWith(u8, row.key, self.head_prefix)) return;
+            if (!std.mem.startsWith(u8, row.key, self.head_prefix) or (self.single_stream and row.key.len != self.head_prefix.len)) return;
             const scope = try self.alloc.dupe(u8, row.key);
             defer self.alloc.free(scope);
             scope[self.head_kind_offset] = keys.producer_stream_manifest_kind;
@@ -219,6 +242,24 @@ pub fn Cursor(comptime Txn: type) type {
             };
         }
 
+        pub fn nextControlled(self: *Self, control: @import("../../search/execution_control.zig").ExecutionControl) !?Entry {
+            while (true) {
+                try control.check();
+                var budget: Budget = .{ .deadline_ns = control.deadline_ns };
+                switch (try self.poll(&budget)) {
+                    .row => |row| {
+                        try control.check();
+                        return row;
+                    },
+                    .yielded => continue,
+                    .end => {
+                        try control.check();
+                        return null;
+                    },
+                }
+            }
+        }
+
         pub fn poll(self: *Self, budget: *Budget) !Step {
             self.last_from_head = null;
             while (true) {
@@ -303,4 +344,50 @@ test "ordered artifact inventory empty generation skips legacy scope with one se
     try std.testing.expect((try cursor.next()) == null);
     try std.testing.expectEqual(@as(usize, 2), txn.legacy_seeks);
     try std.testing.expectEqual(@as(usize, 1), txn.head_nexts);
+}
+
+test "optional numeric range controlled chunk cursor yields across skipped records" {
+    const alloc = std.testing.allocator;
+    const Txn = struct {
+        skipped: usize = 0,
+        checks: usize = 0,
+        prefix: []const u8,
+        const Owner = @This();
+
+        fn canceled(raw: *const anyopaque) bool {
+            const self: *Owner = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            return self.checks >= 2;
+        }
+
+        pub const CursorAdapter = struct {
+            txn: *Owner,
+            pub fn close(_: *@This()) void {}
+            pub fn next(self: *@This()) !?Entry {
+                self.txn.skipped += 1;
+                if (self.txn.skipped == 512) return null;
+                return .{ .key = self.txn.prefix, .value = "" };
+            }
+            pub fn seekAtOrAfter(_: *@This(), _: []const u8) !?Entry {
+                return null;
+            }
+        };
+        pub fn openPhysicalCursorAdapter(self: *Owner) !CursorAdapter {
+            return .{ .txn = self };
+        }
+    };
+    const prefix = try keys.artifactNamedPrefixAlloc(alloc, "doc", "chunk", "chunks");
+    var txn: Txn = .{ .prefix = prefix };
+    var cursor: Cursor(Txn) = .{
+        .alloc = alloc,
+        .txn = &txn,
+        .legacy_prefix = prefix,
+        .legacy_cursor = .{ .txn = &txn },
+        .legacy = .{ .key = prefix, .value = "" },
+    };
+    defer cursor.close();
+    try std.testing.expectError(error.Canceled, cursor.nextControlled(.{
+        .cancellation = .{ .ptr = &txn, .is_cancelled_fn = Txn.canceled },
+    }));
+    try std.testing.expect(txn.skipped > 0 and txn.skipped < 512);
 }

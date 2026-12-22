@@ -18,9 +18,9 @@ const document_mapper = @import("antfly_local_sources").storage_db_document_mapp
 
 pub const cluster = @import("cluster.zig");
 pub const operation = @import("antfly_local_sources").api_operation;
-const sql_execution = @import("sql_execution.zig");
-const sql_pgwire = @import("sql_pgwire.zig");
-const sql_session = @import("sql_session.zig");
+const sql_execution = @import("sql/execution/execution.zig");
+const sql_pgwire = @import("sql/transport/pgwire.zig");
+const sql_session = @import("sql/session/session.zig");
 pub const probe_operations = @import("probe_operations.zig");
 pub const storage_maintenance_operations = @import("storage_maintenance_operations.zig");
 pub const batch = @import("antfly_local_sources").api_batch;
@@ -28,6 +28,10 @@ pub const backups = @import("backups.zig");
 pub const restore_owner = @import("restore_owner.zig");
 pub const restore_parent_activation = @import("restore_parent_activation.zig");
 pub const relational_fk_generation_publication = @import("relational_fk_generation_publication.zig");
+pub const relational_index_owner_execution = @import("relational_index/owner_execution.zig");
+pub const schema_validation_preparation = @import("schema_validation/preparation.zig");
+pub const table_retirement_preparation = @import("table_retirement_preparation.zig");
+pub const native_relation_maintenance = @import("native_relation_maintenance.zig");
 pub const row_policy_install = @import("row_policy_install.zig");
 pub const row_policy_publication_coordinator = @import("row_policy_publication_coordinator.zig");
 pub const fk_generation_publication_coordinator = @import("fk_generation_publication_coordinator.zig");
@@ -36,6 +40,7 @@ pub const query = @import("antfly_local_sources").api_query;
 pub const query_contract = @import("antfly_local_sources").api_query_contract;
 pub const runtime_status = @import("antfly_local_sources").api_runtime_status;
 pub const cluster_api_http = @import("cluster_api_http.zig");
+pub const agent_context = @import("agent_context.zig");
 pub const retrieval_agent = @import("retrieval_agent.zig");
 pub const research_agent = @import("research_agent.zig");
 pub const research_jobs = @import("research_jobs.zig");
@@ -59,6 +64,7 @@ pub const relational_contract = @import("relational_contract.zig");
 pub const table_contract = @import("table_contract.zig");
 pub const indexes = @import("indexes.zig");
 const openapi_contract = @import("openapi_contract.zig");
+pub const internal_service_auth = @import("internal_service_auth.zig");
 pub const http_routes = @import("http_routes.zig");
 pub const internal_batch_forwarding = @import("internal_batch_forwarding.zig");
 pub const raft_mutation_forwarding = @import("raft_mutation_forwarding.zig");
@@ -68,6 +74,7 @@ pub const table_writes = @import("antfly_source_root").antfly_sources.table_writ
 pub const kernel_owner_source = @import("kernel_owner_source.zig");
 pub const storage_maintenance_source = @import("storage_maintenance_source.zig");
 pub const distributed_candidate_source = @import("distributed_candidate_source.zig");
+pub const context_host = @import("context_host.zig");
 pub const distributed_entity_sink = @import("distributed_entity_sink.zig");
 pub const join_planning = @import("join_planning.zig");
 pub const distributed_join = @import("distributed_join.zig");
@@ -242,17 +249,27 @@ test "join inequality: incomparable types return 0" {
 }
 
 test "api module compiles" {
-    _ = @import("sql_catalog_campaign_test.zig");
+    _ = @import("sql/session/session_overlay.zig");
+    _ = @import("relational_integrity_errors.zig");
+    _ = @import("sql/testing/catalog_campaign_test.zig");
+    _ = @import("sql/testing/name_resolution_test.zig");
+    _ = @import("sql/testing/document_root_test.zig");
+    _ = @import("sql/testing/conflict_scope_test.zig");
+    _ = @import("sql/testing/join_campaign_test.zig");
+    _ = @import("sql/testing/text_campaign_test.zig");
+    _ = @import("sql/testing/array_expansion_test.zig");
+    _ = @import("sql/testing/array_mutation_test.zig");
     _ = @import("online_merge_io.zig");
-    _ = @import("sql_truncate.zig");
-    _ = @import("sql_policy_ddl.zig");
+    _ = @import("sql/catalog/truncate.zig");
+    _ = @import("sql/catalog/policy_ddl.zig");
     _ = sql_execution;
-    _ = @import("sql_schema_cache.zig");
+    _ = @import("sql/execution/schema_cache.zig");
+    _ = @import("sql/execution/retained_snapshot.zig");
     _ = sql_pgwire;
     _ = sql_session;
-    _ = @import("sql_prepared.zig");
-    _ = @import("sql_connection_record.zig");
-    _ = @import("sql_connections.zig");
+    _ = @import("sql/session/prepared.zig");
+    _ = @import("sql/session/connection_record.zig");
+    _ = @import("sql/session/connections.zig");
     _ = cluster;
     _ = batch;
     _ = backups;
@@ -260,6 +277,7 @@ test "api module compiles" {
     _ = query;
     _ = query_contract;
     _ = cluster_api_http;
+    _ = agent_context;
     _ = retrieval_agent;
     _ = research_agent;
     _ = research_jobs;
@@ -290,6 +308,7 @@ test "api module compiles" {
     _ = table_reads;
     _ = table_writes;
     _ = distributed_candidate_source;
+    _ = context_host;
     _ = distributed_entity_sink;
     _ = distributed_join;
     _ = distributed_graph;
@@ -300,6 +319,7 @@ test "api module compiles" {
     _ = kernel_bridge;
     _ = http_client;
     _ = httpx_handler;
+    _ = @import("index_aliases.zig");
     _ = store_root_enrollment_http;
     _ = connections;
     _ = ClusterHealth;
@@ -482,7 +502,7 @@ test "api public table query rejects only top-level internal fields" {
         \\{"embeddings":{"dense_idx":"AACAPwAAAEAAAEBA"},"indexes":["dense_idx"],"allow_doc_identity_reassignment":true}
     ));
     var hierarchy_query = try query_contract.parseQueryRequest(alloc, null, "docs",
-        \\{"full_text_search":{"match":"needle","field":"content"},"hierarchy":{"return_level":"source","include":["unit","chunk"],"max_children_per_parent":2}}
+        \\{"full_text_search":{"match":"needle","field":"content"},"fields":[],"hierarchy":{"group_by":{"level":"source","matches":{"fields":[],"limit":2}},"ancestors":{"unit":{"fields":[]}}}}
     );
     defer hierarchy_query.deinit(alloc);
     try std.testing.expectEqual(@as(@TypeOf(hierarchy_query.req.return_mode), .parent_with_chunks), hierarchy_query.req.return_mode);
@@ -541,4 +561,8 @@ test "api query contract tensor program envelope preserves dictionary identity" 
     try std.testing.expectEqual(@as(usize, 2), view.program.outputs.len);
     try std.testing.expectEqual(@as(?usize, 0), view.program.outputs[0].input);
     try std.testing.expectEqual(@as(?usize, 0), view.program.outputs[1].step);
+}
+
+comptime {
+    if (@import("builtin").is_test) _ = @import("sql/testing/text_campaign_test.zig");
 }

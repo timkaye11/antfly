@@ -50,7 +50,7 @@ const state = (error: unknown): unknown =>
 export interface MigrationClaimStore {
   ensure(db: Kysely<unknown>): Promise<void>;
   read(db: Kysely<unknown>): Promise<AntflyMigrationClaim | null>;
-  insert(db: Kysely<unknown>, claim: AntflyMigrationClaim): Promise<void>;
+  insert(db: Kysely<unknown>, claim: AntflyMigrationClaim): Promise<boolean>;
   remove(db: Kysely<unknown>, ownerToken: string): Promise<boolean>;
 }
 
@@ -105,8 +105,20 @@ function claimStore(namespace: string): MigrationClaimStore {
       return claim;
     },
     async insert(db, claim) {
-      await sql`INSERT INTO ${sql.table(tableName)} (_id, owner_token, owner_label, acquired_at)
-      VALUES (${CLAIM_KEY}, ${claim.ownerToken}, ${claim.owner}, ${claim.acquiredAt})`.execute(db);
+      return db.transaction().execute(async (trx) => {
+        // Serialize the brief claim insertion across independent migration runners.
+        // The durable row continues to protect the migration after this transaction.
+        const lock = await sql<{
+          acquired: boolean;
+        }>`SELECT pg_try_advisory_xact_lock(1095652428, 1296648018) AS acquired`.execute(trx);
+        if (!lock.rows[0]?.acquired) return false;
+        const result = await sql<{
+          owner_token: string;
+        }>`INSERT INTO ${sql.table(tableName)} (_id, owner_token, owner_label, acquired_at)
+          VALUES (${CLAIM_KEY}, ${claim.ownerToken}, ${claim.owner}, ${claim.acquiredAt})
+          ON CONFLICT (_id) DO NOTHING RETURNING owner_token`.execute(trx);
+        return result.rows.length === 1;
+      });
     },
     async remove(db, ownerToken) {
       const result =
@@ -152,16 +164,23 @@ export function persistentMigrationLock(
           );
         }
       }
+      let rejected = false;
+      let writeError: unknown;
+      // Observe occupied claims without issuing a conflicting write. Only the
+      // atomic INSERT following a vacant read can establish ownership.
+      let attemptInsert = false;
       for (;;) {
-        let rejected = false;
-        let writeError: unknown;
-        try {
-          await storage.insert(db, claim);
-        } catch (error) {
-          // Unique conflicts and serialization failures guarantee no commit.
-          // Reconcile the token before retrying this internal claim statement.
-          rejected = ["23505", "40001", "53300"].includes(String(state(error)));
-          writeError = error;
+        if (attemptInsert) {
+          rejected = false;
+          writeError = undefined;
+          try {
+            rejected = !(await storage.insert(db, claim));
+          } catch (error) {
+            // Unique conflicts and serialization failures guarantee no commit.
+            // Reconcile the token before retrying this internal claim statement.
+            rejected = ["23505", "40001", "53300"].includes(String(state(error)));
+            writeError = error;
+          }
         }
         let observed: AntflyMigrationClaim | null;
         try {
@@ -182,6 +201,7 @@ export function persistentMigrationLock(
             }
           }
         } catch (error) {
+          if (!attemptInsert) throw error;
           throw new AntflyMigrationLockError(
             "ANTFLY_MIGRATION_LOCK_UNKNOWN",
             "Migration claim ownership could not be confirmed; no migration was started",
@@ -189,11 +209,15 @@ export function persistentMigrationLock(
             { writeError, readError: error }
           );
         }
-        if (observed?.ownerToken === claim.ownerToken) {
+        if (attemptInsert && observed?.ownerToken === claim.ownerToken) {
           held.set(db, claim);
           return;
         }
-        if (!rejected) {
+        if (!attemptInsert && observed === null) {
+          attemptInsert = true;
+          continue;
+        }
+        if (attemptInsert && !rejected) {
           throw new AntflyMigrationLockError(
             "ANTFLY_MIGRATION_LOCK_UNKNOWN",
             "Migration claim was not confirmed; reconcile this owner token before recovery",
@@ -208,6 +232,10 @@ export function persistentMigrationLock(
             observed
           );
         }
+        // A rejected contender must not repeatedly enter write admission while
+        // the owner performs DDL. Poll ownership using reads; the next INSERT
+        // still atomically arbitrates races after observing a vacant claim.
+        attemptInsert = observed === null;
         await new Promise((resolve) =>
           setTimeout(resolve, Math.min(100, Math.max(1, deadline - performance.now())))
         );
@@ -218,24 +246,39 @@ export function persistentMigrationLock(
       // Kysely calls release even when acquire fails. Never remove an
       // unconfirmed claim, including one whose INSERT might still commit.
       if (!claim) return;
-      try {
-        if (!(await storage.remove(db, claim.ownerToken))) {
+      // A zero acquisition timeout means fail fast on an occupied lock.
+      // Releasing a claim we already own still needs a reconciliation window.
+      const deadline = performance.now() + 30_000;
+      for (;;) {
+        try {
+          if (!(await storage.remove(db, claim.ownerToken))) {
+            held.delete(db);
+            throw new AntflyMigrationLockError(
+              "ANTFLY_MIGRATION_LOCK_LOST",
+              "Migration claim ownership changed before release",
+              claim
+            );
+          }
           held.delete(db);
+          return;
+        } catch (error) {
+          if (error instanceof AntflyMigrationLockError) throw error;
+          // These SQLSTATEs guarantee the conditional DELETE did not commit.
+          // Retain the same owner token and retry only this internal release;
+          // uncertain writes and application migrations are never replayed.
+          if (["40001", "53300"].includes(String(state(error))) && performance.now() < deadline) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, Math.min(100, Math.max(1, deadline - performance.now())))
+            );
+            continue;
+          }
           throw new AntflyMigrationLockError(
-            "ANTFLY_MIGRATION_LOCK_LOST",
-            "Migration claim ownership changed before release",
-            claim
+            "ANTFLY_MIGRATION_LOCK_UNKNOWN",
+            "Migration claim release was not confirmed; do not replay migrations",
+            claim,
+            error
           );
         }
-        held.delete(db);
-      } catch (error) {
-        if (error instanceof AntflyMigrationLockError) throw error;
-        throw new AntflyMigrationLockError(
-          "ANTFLY_MIGRATION_LOCK_UNKNOWN",
-          "Migration claim release was not confirmed; do not replay migrations",
-          claim,
-          error
-        );
       }
     },
   };

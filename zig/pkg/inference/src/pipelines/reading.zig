@@ -26,7 +26,11 @@
 //   - tokenizer.json
 //   - config.json (model_type: florence2, etc.)
 
+const compute_provider = @import("../backends/compute_provider.zig");
 const std = @import("std");
+const cached_decoder = @import("../execution/cached_decoder.zig");
+const stage_runtime = @import("../execution/encoder_decoder_runtime.zig");
+const decoder_stage = @import("../execution/decoder_stage.zig");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const reader_config = @import("antfly_reader_config");
@@ -37,10 +41,12 @@ const session_mod = @import("../backends/session.zig");
 const ops = @import("../ops/ops.zig");
 const tokenizer_mod = @import("inference_tokenizer");
 const image = @import("image.zig");
+const admission_memory = @import("../runtime/tier/memory.zig");
 const antfly_image = @import("antfly_image");
 
 const CT = ops.CT;
 const ComputeBackend = ops.ComputeBackend;
+const FlorenceDecoder = cached_decoder.CachedDecoder(florence_arch);
 
 pub const ReadTelemetry = struct {
     resident_decoder: bool = false,
@@ -52,6 +58,14 @@ pub const ReadTelemetry = struct {
     cuda_graph_capture_steps: usize = 0,
     cuda_graph_replay_steps: usize = 0,
     generated_tokens: ?usize = null,
+    /// Actual successful private Frame dispatches/steps, copied before death.
+    /// Encoder, ordinary vocabulary head, quota and total/peak work are excluded.
+    native_decoder_program: ?struct {
+        scope: enum { florence_single_token_decoder_frame } = .florence_single_token_decoder_frame,
+        outcome: enum { interval_returned, interval_unwound },
+        successful_dispatches: u64,
+        completed_steps: usize,
+    } = null,
 };
 
 threadlocal var last_read_telemetry: ReadTelemetry = .{};
@@ -92,7 +106,33 @@ pub const ReadResult = struct {
     text: []const u8,
     allocator: std.mem.Allocator,
 
+    storage: ?*@import("preprocessing_memory.zig").Owned = null,
+
+    /// Move admitted text into the document owner without overlapping payloads.
+    /// Keep the allocation base when trimming so the destination can free it.
+    /// Unowned native results retain the caller's copy-based fallback.
+    pub fn takeTrimmedTextInto(self: *ReadResult, target: *@import("preprocessing_memory.zig").Scope) !?[]u8 {
+        const storage = self.storage orelse return null;
+        const trimmed = std.mem.trim(u8, self.text, " \t\r\n");
+        if (trimmed.len == 0) {
+            self.allocator.free(self.text);
+            self.text = &.{};
+            return @constCast(self.text);
+        }
+        try target.absorb(&storage.scope);
+        const text = @constCast(self.text)[0..trimmed.len];
+        std.mem.copyForwards(u8, text, trimmed);
+        self.text = &.{};
+        return text;
+    }
+
     pub fn deinit(self: *ReadResult) void {
+        if (self.storage) |storage| {
+            @import("preprocessing_memory.zig").Owned.release(storage);
+            self.storage = null;
+            self.text = &.{};
+            return;
+        }
         self.allocator.free(self.text);
     }
 };
@@ -124,6 +164,7 @@ const PreprocessScratchAdmission = struct {
     allocator: std.mem.Allocator,
     session: backends.Session,
     permits: std.ArrayListUnmanaged(session_mod.RunPermit) = .empty,
+    parent: ?*const @import("preprocessing_memory.zig").Scope = null,
 
     fn descriptor(self: *@This()) image.ScratchAdmission {
         return .{ .context = self, .grow = growOpaque };
@@ -134,7 +175,8 @@ const PreprocessScratchAdmission = struct {
         if (target_bytes < current_bytes) return error.InvalidBatchPreprocessOptions;
         const additional = target_bytes - current_bytes;
         if (additional == 0) return;
-        var permit = try self.session.admitHostPreprocess(additional);
+        const inherited = if (self.parent) |parent| try parent.ownedHostBytesFor(self.session) else 0;
+        var permit = try self.session.admitHostPreprocessOwned(additional, try std.math.add(usize, current_bytes, inherited));
         errdefer permit.deinit();
         try self.permits.append(self.allocator, permit);
     }
@@ -147,6 +189,8 @@ const PreprocessScratchAdmission = struct {
 };
 
 pub const ReadingPipeline = struct {
+    preparation_owner: ?*const @import("../backends/admitted_allocator.zig").AdmittedAllocator = null,
+    preparation_parent: ?*const @import("preprocessing_memory.zig").Scope = null,
     allocator: std.mem.Allocator,
     vision_encoder: backends.Session,
     decoder: backends.Session,
@@ -158,51 +202,56 @@ pub const ReadingPipeline = struct {
     /// Borrowed from the pinned model generation for the complete read.
     native_execution_lane: ?*@import("../execution_control.zig").ExecutionLane = null,
 
-    fn admitPreprocessPixels(self: *ReadingPipeline, count: usize) !?session_mod.RunPermit {
-        if (self.native_execution_lane == null) return null;
-        return try self.vision_encoder.admitHostPreprocess(std.math.mul(usize, count, @sizeOf(f32)) catch return error.InvalidInputShape);
+    fn preparationScope(self: *ReadingPipeline) @import("preprocessing_memory.zig").Scope {
+        var scope = @import("preprocessing_memory.zig").Scope.child(self.allocator, self.vision_encoder.withAdmissionControl(self.execution_control), self.preparation_parent);
+        if (self.preparation_parent == null) scope.owner.parent = self.preparation_owner;
+        return scope;
     }
 
     fn preprocessOptions(self: *ReadingPipeline, scratch: *PreprocessScratchAdmission) image.BatchPreprocessOptions {
         return .{
             .io = self.config.preprocess_io,
             .control = self.imageWorkControl(),
-            .scratch_admission = if (self.native_execution_lane != null) scratch.descriptor() else null,
+            .scratch_admission = scratch.descriptor(),
         };
     }
 
-    fn preprocessEncodedBatchInto(self: *ReadingPipeline, pixels: []f32, images: []const []const u8) !void {
-        var scratch = PreprocessScratchAdmission{ .allocator = self.allocator, .session = self.vision_encoder };
+    fn preprocessEncodedBatchInto(self: *ReadingPipeline, pixels: []f32, images: []const []const u8, parent: *const @import("preprocessing_memory.zig").Scope) !void {
+        var capture = admission_memory.AdmissionFailure.Capture.init(if (self.vision_encoder.run_admission) |admission| admission.failure else null);
+        var scratch = PreprocessScratchAdmission{ .allocator = self.allocator, .session = self.vision_encoder.withAdmissionFailure(capture.sink()), .parent = parent };
         defer scratch.deinit();
-        try image.preprocessBatchIntoBounded(pixels, images, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch));
+        image.preprocessBatchIntoBounded(pixels, images, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch)) catch |err| {
+            capture.publish(err);
+            return err;
+        };
     }
 
-    fn preprocessRasterBatchInto(self: *ReadingPipeline, pixels: []f32, rasters: []const antfly_image.BorrowedRasterAttachment) !void {
-        var scratch = PreprocessScratchAdmission{ .allocator = self.allocator, .session = self.vision_encoder };
+    fn preprocessRasterBatchInto(self: *ReadingPipeline, pixels: []f32, rasters: []const antfly_image.BorrowedRasterAttachment, parent: *const @import("preprocessing_memory.zig").Scope) !void {
+        var capture = admission_memory.AdmissionFailure.Capture.init(if (self.vision_encoder.run_admission) |admission| admission.failure else null);
+        var scratch = PreprocessScratchAdmission{ .allocator = self.allocator, .session = self.vision_encoder.withAdmissionFailure(capture.sink()), .parent = parent };
         defer scratch.deinit();
-        try image.preprocessBorrowedRasterBatchIntoWithOptions(self.allocator, pixels, rasters, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch));
+        image.preprocessBorrowedRasterBatchIntoWithOptions(self.allocator, pixels, rasters, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch)) catch |err| {
+            capture.publish(err);
+            return err;
+        };
     }
 
     fn readBoundedNativeImage(self: *ReadingPipeline, bytes: []const u8) !ReadResult {
         const side = std.math.mul(usize, self.config.image_size, self.config.image_size) catch return error.InvalidInputShape;
         const count = std.math.mul(usize, side, 3) catch return error.InvalidInputShape;
-        var permit = try self.admitPreprocessPixels(count);
-        defer if (permit) |*owned| owned.deinit();
-        const pixels = try self.allocator.alloc(f32, count);
-        defer self.allocator.free(pixels);
-        try self.preprocessEncodedBatchInto(pixels, &.{bytes});
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const pixels = work.alloc(f32, count) catch |err| return preparation.failure(err);
+        defer work.free(pixels);
+        try preparation.trim();
+        try self.preprocessEncodedBatchInto(pixels, &.{bytes}, &preparation);
         if (self.execution_control) |control| try control.check();
-        return self.readPixelValues(pixels);
+        return self.readPixelValues(pixels, &preparation);
     }
 
     fn imageWorkControl(self: *ReadingPipeline) antfly_image.work_control.Control {
         return if (self.execution_control) |*control| control.imageWorkControl() else .{};
-    }
-
-    fn preprocessDecoded(self: *ReadingPipeline, decoded: image.Image) ![]f32 {
-        const scope = antfly_image.work_control.Scope.enter(self.imageWorkControl());
-        defer scope.deinit();
-        return image.preprocessDecodedWithResample(self.allocator, decoded, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample);
     }
 
     pub fn init(
@@ -263,33 +312,20 @@ pub const ReadingPipeline = struct {
         active_read_profile_source_fingerprint = self.config.source_fingerprint;
         defer active_read_profile_source_fingerprint = previous_source_fingerprint;
         resetLastReadTelemetry();
-        if (self.native_execution_lane != null) return self.readBoundedNativeImage(image_data);
-        const allocator = self.allocator;
-        const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
-        if (debug_cuda_session) std.log.info("reading: decode start bytes={d}", .{image_data.len});
-        const decode_start = nowNs();
-        const decoded = blk: {
-            const scope = antfly_image.work_control.Scope.enter(self.imageWorkControl());
-            defer scope.deinit();
-            break :blk try image.decode(allocator, image_data);
-        };
-        logReadProfile("decode", decode_start);
-        if (debug_cuda_session) std.log.info("reading: decode done", .{});
-        defer decoded.deinit(allocator);
-
-        if (expectsFlattenedPatches(self.vision_encoder)) {
-            if (debug_cuda_session) std.log.info("reading: pix2struct path", .{});
-            return self.readPix2StructDecoded(decoded);
-        }
-
-        const img_size: u32 = @intCast(self.config.image_size);
-        if (debug_cuda_session) std.log.info("reading: preprocess start image_size={d}", .{img_size});
-        const preprocess_start = nowNs();
-        const pixel_values = try self.preprocessDecoded(decoded);
-        logReadProfile("preprocess", preprocess_start);
-        if (debug_cuda_session) std.log.info("reading: preprocess done pixels={d}", .{pixel_values.len});
-        defer allocator.free(pixel_values);
-        return self.readPixelValues(pixel_values);
+        // Memory ownership is independent of the optional GPU execution lane.
+        // Ordinary encoder/decoder readers use the same bounded codec path.
+        if (!expectsFlattenedPatches(self.vision_encoder)) return self.readBoundedNativeImage(image_data);
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const scope = antfly_image.work_control.Scope.enter(self.imageWorkControl());
+        defer scope.deinit();
+        const decoded = image.decode(work, image_data) catch |err| return preparation.failure(err);
+        defer decoded.deinit(work);
+        try preparation.trim();
+        var execution = self.*;
+        execution.preparation_parent = &preparation;
+        return execution.readPix2StructDecoded(decoded);
     }
 
     /// Read text from a homogeneous image batch. Unsupported model families fall
@@ -460,12 +496,14 @@ pub const ReadingPipeline = struct {
         const per_image_side = std.math.mul(usize, img_size, img_size) catch
             return error.InvalidInputShape;
         const count = std.math.mul(usize, per_image_side, 3) catch return error.InvalidInputShape;
-        var host_pixels = try self.admitPreprocessPixels(count);
-        defer if (host_pixels) |*permit| permit.deinit();
-        const pixel_values = try self.allocator.alloc(f32, count);
-        defer self.allocator.free(pixel_values);
-        try self.preprocessRasterBatchInto(pixel_values, &.{raster});
-        return self.readPixelValues(pixel_values);
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const pixel_values = work.alloc(f32, count) catch |err| return preparation.failure(err);
+        defer work.free(pixel_values);
+        try preparation.trim();
+        try self.preprocessRasterBatchInto(pixel_values, &.{raster}, &preparation);
+        return self.readPixelValues(pixel_values, &preparation);
     }
 
     fn readBorrowedRasterBatchNativeChunked(
@@ -517,16 +555,19 @@ pub const ReadingPipeline = struct {
         const per_image_side = std.math.mul(usize, ts, ts) catch return error.InvalidInputShape;
         const per_image = std.math.mul(usize, 3, per_image_side) catch return error.InvalidInputShape;
         const pixel_count = std.math.mul(usize, batch, per_image) catch return error.InvalidInputShape;
-        var host_pixels = try self.admitPreprocessPixels(pixel_count);
-        defer if (host_pixels) |*permit| permit.deinit();
-        const pixel_values = try self.allocator.alloc(f32, pixel_count);
-        defer self.allocator.free(pixel_values);
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const pixel_values = work.alloc(f32, pixel_count) catch |err| return preparation.failure(err);
+        defer work.free(pixel_values);
+        try preparation.trim();
         resetLastReadTelemetry();
-        try self.preprocessRasterBatchInto(pixel_values, rasters);
+        try self.preprocessRasterBatchInto(pixel_values, rasters, &preparation);
         return self.readBatchNativeFlorencePixels(
             pixel_values,
             batch,
             florence_cfg,
+            &preparation,
             platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION"),
         );
     }
@@ -549,7 +590,7 @@ pub const ReadingPipeline = struct {
 
     fn florenceIncrementalRetryEligible(self: *ReadingPipeline, err: anyerror) bool {
         if (session_factory.getFlorenceConfig(self.vision_encoder) == null or nativeFlorenceReadBatchSize() <= 1) return false;
-        return florenceIncrementalAdmissionRetryEligible(self.vision_encoder.backend(), florenceKvCacheDisabled(), err);
+        return (FlorenceDecoder.AdmissionPolicy{ .cache_disabled = florenceKvCacheDisabled() }).canRetryIncrementally(self.vision_encoder.backend(), err);
     }
 
     fn readBatchNativeFlorenceChunked(self: *ReadingPipeline, image_datas: []const []const u8) ![]ReadResult {
@@ -605,19 +646,22 @@ pub const ReadingPipeline = struct {
         const per_image_side = std.math.mul(usize, ts, ts) catch return error.InvalidInputShape;
         const per_image = std.math.mul(usize, 3, per_image_side) catch return error.InvalidInputShape;
         const pixel_count = std.math.mul(usize, batch, per_image) catch return error.InvalidInputShape;
-        var host_pixels = try self.admitPreprocessPixels(pixel_count);
-        defer if (host_pixels) |*permit| permit.deinit();
-        const pixel_values = try allocator.alloc(f32, pixel_count);
-        defer allocator.free(pixel_values);
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const pixel_values = work.alloc(f32, pixel_count) catch |err| return preparation.failure(err);
+        defer work.free(pixel_values);
+        try preparation.trim();
 
         if (self.execution_control) |control| try control.check();
-        try self.preprocessEncodedBatchInto(pixel_values, image_datas);
+        try self.preprocessEncodedBatchInto(pixel_values, image_datas, &preparation);
         if (self.execution_control) |control| try control.check();
 
         return self.readBatchNativeFlorencePixels(
             pixel_values,
             batch,
             florence_cfg,
+            &preparation,
             debug_cuda_session,
         );
     }
@@ -627,67 +671,70 @@ pub const ReadingPipeline = struct {
         pixel_values: []const f32,
         batch: usize,
         florence_cfg: florence_arch.Config,
+        preparation: *@import("preprocessing_memory.zig").Scope,
         debug_cuda_session: bool,
     ) ![]ReadResult {
         defer if (platform.env.getenvBool("ANTFLY_FLORENCE2_TRACE_NO_REPEAT_ARGMAX"))
             std.debug.print("FLORENCE2 batch_items={d}\n", .{batch});
-        const lane: ?@import("../execution_control.zig").ExecutionLane.Lease =
-            if (self.native_execution_lane) |owner|
-                try owner.acquire(self.execution_control orelse .{ .io = self.config.preprocess_io })
-            else
-                null;
-        defer if (lane) |lease| lease.release();
         const allocator = self.allocator;
         var run_permit: ?session_mod.RunPermit = null;
         defer if (run_permit) |*permit| permit.deinit();
 
+        const work = try preparation.allocator();
         const prompt_text = self.config.prompt orelse "<OCR>";
-        const prompt_i32 = try buildFlorencePromptIds(
-            allocator,
+        const prompt_i32 = buildFlorencePromptIds(
+            work,
             self.tokenizer,
             florence_cfg,
             prompt_text,
-        );
-        defer allocator.free(prompt_i32);
+        ) catch |err| return preparation.failure(err);
+        defer work.free(prompt_i32);
 
         const prompt_len = prompt_i32.len;
         const prompt_total = std.math.mul(usize, batch, prompt_len) catch return error.InvalidInputShape;
-        const prompt_i64 = try allocator.alloc(i64, prompt_total);
-        defer allocator.free(prompt_i64);
+        const prompt_i64 = work.alloc(i64, prompt_total) catch |err| return preparation.failure(err);
+        defer work.free(prompt_i64);
         for (0..batch) |b| {
             for (prompt_i32, 0..) |id, i| prompt_i64[b * prompt_len + i] = id;
         }
 
         // Direct compute bypasses Session.run, so retain its admission permit
         // through both encoder/decoder execution and backend cleanup.
-        var incremental_admission = cudaFlorenceIncrementalAdmissionEligible(self.vision_encoder.backend(), florenceKvCacheDisabled());
-        run_permit = self.vision_encoder.admit(try nativeFlorenceRunRequestWithLogitMode(
-            florence_cfg,
-            batch,
-            pixel_values.len,
-            prompt_i32.len,
-            self.config.max_length,
-            incremental_admission,
-        )) catch |err| permit: {
-            // The full-prefix envelope only funds a fallback the KV-cached
-            // decoder rarely needs. If it can never fit the run budget, admit
-            // the incremental envelope and give up that fallback for this run.
-            if (incremental_admission or !florenceIncrementalAdmissionRetryEligible(self.vision_encoder.backend(), florenceKvCacheDisabled(), err)) return err;
-            incremental_admission = true;
-            break :permit try self.vision_encoder.admit(try nativeFlorenceRunRequestWithLogitMode(
-                florence_cfg,
-                batch,
-                pixel_values.len,
-                prompt_i32.len,
-                self.config.max_length,
-                true,
-            ));
-        };
+        const admitted = try FlorenceDecoder.admitBatchedRun(preparation, self.vision_encoder.withAdmissionControl(self.execution_control), florence_cfg, .{
+            .batch = batch,
+            .pixel_count = pixel_values.len,
+            .prompt_length = prompt_i32.len,
+            .max_length = self.config.max_length,
+        }, .{
+            .cache_disabled = florenceKvCacheDisabled(),
+            .prefer_cuda_incremental = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_INCREMENTAL_ADMISSION"),
+        });
+        run_permit = admitted.permit;
+        const incremental_admission = admitted.storage == .incremental;
         if (incremental_admission and platform.env.getenvBool("ANTFLY_FLORENCE2_TRACE_NO_REPEAT_ARGMAX"))
             std.debug.print("FLORENCE2 cuda_incremental_admission_items={d}\n", .{batch});
 
-        var managed = try session_factory.getComputeBackendWithControl(self.vision_encoder, allocator, self.execution_control);
-        defer managed.deinit();
+        const PreparedOcrRequest = if (build_options.enable_cuda) @import("../execution/architecture_session.zig").PreparedComputeAdmission.LockedRequest else struct {};
+        var prepared_ocr: ?*PreparedOcrRequest = null;
+        if (comptime build_options.enable_cuda) if (run_permit.?.lease) |*primary| {
+            prepared_ocr = try PreparedOcrRequest.acquireAfterAdmissionWithUploadBytes(self.vision_encoder, primary, try std.math.mul(usize, pixel_values.len, @sizeOf(f32)), null, self.native_execution_lane, self.execution_control orelse .{ .io = self.config.preprocess_io });
+        };
+        defer if (comptime build_options.enable_cuda) if (prepared_ocr) |prepared| prepared.deinit();
+        const lane: ?@import("../execution_control.zig").ExecutionLane.Lease =
+            if (prepared_ocr == null) (if (self.native_execution_lane) |owner|
+                try owner.acquire(self.execution_control orelse .{ .io = self.config.preprocess_io })
+            else
+                null) else null;
+        defer if (lane) |lease| lease.release();
+        var managed = if (comptime build_options.enable_cuda) blk: {
+            if (prepared_ocr) |prepared| break :blk try prepared.acquireManaged(allocator, self.execution_control);
+            break :blk try compute_provider.acquireWithControl(self.vision_encoder, allocator, self.execution_control);
+        } else try compute_provider.acquireWithControl(self.vision_encoder, allocator, self.execution_control);
+        defer {
+            if (comptime build_options.enable_cuda) {
+                if (prepared_ocr) |prepared| prepared.closeManaged(&managed) else managed.deinit();
+            } else managed.deinit();
+        }
         const cb = &managed.backend;
 
         if (debug_cuda_session) std.log.info("reading: native florence batch encoder start batch={d}", .{batch});
@@ -782,13 +829,10 @@ pub const ReadingPipeline = struct {
         }
 
         const cache_start = nowNs();
-        var cache = try florence_arch.buildDecoderIncrementalCache(cb, allocator, florence_cfg, encoder_hidden, batch, enc_seq_len, max_len);
-        defer cache.deinit(cb, allocator);
-        last_read_telemetry.kv_cache_mode = if (cache.self.preallocated) "batched_preallocated" else "batched_concat";
+        var decoder = try FlorenceDecoder.init(.{ .allocator = allocator, .backend = cb, .model = &florence_cfg, .control = self.execution_control }, .batched, encoder_hidden, batch, enc_seq_len, max_len);
+        defer decoder.deinit();
+        last_read_telemetry.kv_cache_mode = if (decoder.preallocated()) "batched_preallocated" else "batched_concat";
         logReadProfile("batch_florence_decoder_kv_cache_build", cache_start);
-
-        var hidden_opt: ?CT = null;
-        defer if (hidden_opt) |hidden| cb.free(hidden);
 
         const step_tokens = try allocator.alloc(i64, batch);
         defer allocator.free(step_tokens);
@@ -802,7 +846,6 @@ pub const ReadingPipeline = struct {
         defer allocator.free(retained_cache_rows);
         for (active_rows, 0..) |*row, index| row.* = index;
         var active_count = batch;
-        var row_compaction_supported = true;
         // An unmasked device winner is also the masked winner when the
         // page's no-repeat policy allows that token. Only rejected winners
         // need the existing full-logits host selection path.
@@ -815,19 +858,13 @@ pub const ReadingPipeline = struct {
             checked_no_repeat_argmax and self.config.no_repeat_ngram_size > 0 and
                 @import("../backends/metal_runtime.zig").appleSimdgroupDeviceDefault() and
                 platform.env.getenvBoolDefault("ANTFLY_FLORENCE2_SINGLE_FRAME", true) and
-                !platform.env.getenvBool("TERMITE_FLORENCE2_METAL_DISABLE_FRAMES") and
-                !platform.env.getenvBool("TERMITE_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") and
+                !platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_DISABLE_FRAMES") and
+                !platform.env.getenvBool("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") and
                 !readProfileEnabled() and !florenceDebugStats()
         else
             false;
-        var owns_step_frame = false;
-        defer if (owns_step_frame) cb.decoderRuntimeCancelFrame() catch {};
-        var step_frame_start: u64 = 0;
-        var frame_topology_mismatches: usize = 0;
-        var single_frame_steps: usize = 0;
-        var frame_api_fallbacks: usize = 0;
         defer if (self.config.no_repeat_ngram_size > 0 and platform.env.getenvBool("ANTFLY_FLORENCE2_TRACE_NO_REPEAT_ARGMAX")) {
-            std.debug.print("FLORENCE2 single_frame_enabled={d} single_frame_steps={d} frame_api_fallbacks={d} frame_topology_mismatches={d}\n", .{ @intFromBool(single_frame), single_frame_steps, frame_api_fallbacks, frame_topology_mismatches });
+            std.debug.print("FLORENCE2 single_frame_enabled={d} single_frame_steps={d} frame_api_fallbacks={d} frame_topology_mismatches={d}\n", .{ @intFromBool(single_frame), decoder.frame_stats.consumed_steps, decoder.frame_stats.api_fallbacks, decoder.frame_stats.topology_mismatches });
         };
         var no_repeat_device_accepts: usize = 0;
         var no_repeat_cpu_fallbacks: usize = 0;
@@ -849,24 +886,9 @@ pub const ReadingPipeline = struct {
             if (self.execution_control) |control| try control.update(.executing, idx, max_len);
             for (0..batch) |b| step_tokens[b] = dec_ids[b * max_len + idx];
             const prefix_step_start = nowNs();
-            // Warm the first decoder step normally. A final forced prefix
-            // token can then share a frame with its first generated token.
-            if (idx > 0 and idx + 1 == dec_len) {
-                owns_step_frame = try beginFlorenceStepFrame(cb, single_frame);
-                if (owns_step_frame) step_frame_start = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
-            }
-            const hidden = try florence_arch.decoderForwardIncrementalBatchStepFinalHiddenTensor(
-                cb,
-                allocator,
-                florence_cfg,
-                step_tokens,
-                &cache,
-            );
-            if (idx + 1 == dec_len) {
-                hidden_opt = hidden;
-            } else {
-                cb.free(hidden);
-            }
+            // Only the final forced prefix token may share its frame with
+            // the first generated head; the owner keeps it through reduction.
+            try decoder.step(step_tokens, single_frame and idx > 0 and idx + 1 == dec_len);
             logReadProfileStep("batch_florence_decoder_kv_prefix_step", idx + 1, idx + 1, nowNs() - prefix_step_start);
         }
 
@@ -876,24 +898,10 @@ pub const ReadingPipeline = struct {
         while (dec_len < max_len and finished_count < batch) {
             if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
             {
-                const hidden = hidden_opt orelse return error.InvalidInputShape;
-                hidden_opt = null;
-                var hidden_live = true;
-                errdefer if (hidden_live) cb.free(hidden);
-
                 var selected_on_device = false;
                 if (fused_lm_head_allowed) {
-                    if (try florence_arch.decoderFusedTokensFromFinalHiddenTensor(
-                        cb,
-                        allocator,
-                        florence_cfg,
-                        hidden,
-                        active_count,
-                        &.{},
-                    )) |selected_tokens| {
+                    if (try decoder.fusedTokens(&.{})) |selected_tokens| {
                         defer allocator.free(selected_tokens);
-                        cb.free(hidden);
-                        hidden_live = false;
                         finished_count += try applyFlorenceBatchSelectedTokensActive(
                             dec_ids,
                             max_len,
@@ -921,30 +929,10 @@ pub const ReadingPipeline = struct {
                     }
                 }
                 if (!selected_on_device) {
-                    const logits_tensor = try florence_arch.decoderLmHeadLogitsRowsFromFinalHiddenTensor(
-                        cb,
-                        allocator,
-                        florence_cfg,
-                        hidden,
-                        active_count,
-                    );
-                    hidden_live = false;
+                    const logits_tensor = try decoder.projectRows();
                     defer cb.free(logits_tensor);
                     if (self.config.no_repeat_ngram_size == 0 or checked_no_repeat_argmax) {
-                        const prior_frame_steps = single_frame_steps;
-                        const selected = try florenceStepArgmaxRows(
-                            cb,
-                            logits_tensor,
-                            active_count,
-                            florence_cfg.vocab_size,
-                            allocator,
-                            &owns_step_frame,
-                            &single_frame_steps,
-                            &frame_api_fallbacks,
-                        );
-                        if (single_frame_steps > prior_frame_steps and
-                            cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits -| step_frame_start != 1)
-                            frame_topology_mismatches += 1;
+                        const selected = try decoder.argmaxRows(logits_tensor);
                         if (selected) |selected_tokens| {
                             defer allocator.free(selected_tokens);
                             if (florenceBatchArgmaxAllowedByNoRepeat(dec_ids, max_len, dec_len, active_rows[0..active_count], selected_tokens, self.config.no_repeat_ngram_size)) {
@@ -997,7 +985,7 @@ pub const ReadingPipeline = struct {
             dec_len += 1;
             decoder_steps += 1;
             if (dec_len < max_len and finished_count < batch) {
-                if (row_compaction_supported) {
+                if (decoder.compaction_supported) {
                     var next_active_count: usize = 0;
                     for (active_rows[0..active_count], 0..) |original_row, cache_row| {
                         if (finished[original_row]) continue;
@@ -1007,31 +995,15 @@ pub const ReadingPipeline = struct {
                         next_active_count += 1;
                     }
                     if (next_active_count < active_count) {
-                        if (try florence_arch.compactDecoderIncrementalCache(
-                            cb,
-                            allocator,
-                            florence_cfg,
-                            &cache,
-                            retained_cache_rows[0..next_active_count],
-                        )) {
+                        if (try decoder.compactRows(retained_cache_rows[0..next_active_count])) {
                             @memcpy(active_rows[0..next_active_count], next_active_rows[0..next_active_count]);
                             @memcpy(step_tokens[0..next_active_count], next_step_tokens[0..next_active_count]);
                             active_count = next_active_count;
-                        } else {
-                            row_compaction_supported = false;
                         }
                     }
                 }
                 const decoder_run_start = nowNs();
-                owns_step_frame = try beginFlorenceStepFrame(cb, single_frame);
-                if (owns_step_frame) step_frame_start = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
-                hidden_opt = try florence_arch.decoderForwardIncrementalBatchStepFinalHiddenTensor(
-                    cb,
-                    allocator,
-                    florence_cfg,
-                    step_tokens[0..active_count],
-                    &cache,
-                );
+                try decoder.step(step_tokens[0..active_count], single_frame);
                 const decoder_run_ns = nowNs() - decoder_run_start;
                 decoder_run_total_ns += decoder_run_ns;
                 logReadProfileStep("batch_florence_decoder_kv_step", decoder_steps, dec_len, decoder_run_ns);
@@ -1105,32 +1077,25 @@ pub const ReadingPipeline = struct {
         var decoder_run_total_ns: u64 = 0;
         var decoder_steps: usize = 0;
         var finished_count: usize = 0;
+        var decoder = FlorenceDecoder.FullPrefix{
+            .context = .{ .allocator = allocator, .backend = cb, .model = &florence_cfg, .control = self.execution_control },
+            .encoder_hidden = encoder_hidden,
+            .encoder_mask = encoder_attention_mask,
+            .batch = batch,
+            .encoder_length = enc_seq_len,
+        };
+        defer decoder.deinit();
         while (dec_len < max_len and finished_count < batch) {
             if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
             {
-                const decoder_input_ids = try compactDecoderInputIds(allocator, dec_ids, batch, max_len, dec_len);
-                defer allocator.free(decoder_input_ids);
-
                 const decoder_run_start = nowNs();
-                const logits = try florence_arch.decoderForward(
-                    cb,
-                    allocator,
-                    florence_cfg,
-                    decoder_input_ids,
-                    encoder_hidden,
-                    encoder_attention_mask,
-                    batch,
-                    dec_len,
-                    enc_seq_len,
-                );
+                const step = try decoder.stepHostStrided(dec_ids, max_len, dec_len);
                 const decoder_run_ns = nowNs() - decoder_run_start;
                 decoder_run_total_ns += decoder_run_ns;
                 decoder_steps += 1;
                 logReadProfileStep("batch_decoder_run", decoder_steps, dec_len, decoder_run_ns);
-                defer allocator.free(logits);
+                defer allocator.free(step.logits);
 
-                const logits_row_stride = std.math.mul(usize, dec_len, florence_cfg.vocab_size) catch return error.InvalidInputShape;
-                const logits_tail_offset = std.math.mul(usize, dec_len - 1, florence_cfg.vocab_size) catch return error.InvalidInputShape;
                 finished_count += try applyFlorenceBatchGreedyStep(
                     dec_ids,
                     batch,
@@ -1138,9 +1103,9 @@ pub const ReadingPipeline = struct {
                     dec_len,
                     finished,
                     lengths,
-                    logits,
-                    logits_row_stride,
-                    logits_tail_offset,
+                    step.logits,
+                    step.row_stride,
+                    step.tail_offset,
                     florence_cfg.vocab_size,
                     self.config.eos_token_id,
                     self.config.pad_token_id,
@@ -1172,37 +1137,29 @@ pub const ReadingPipeline = struct {
 
     fn readDecodedImpl(self: *ReadingPipeline, img: image.Image) !ReadResult {
         resetLastReadTelemetry();
-        if (expectsFlattenedPatches(self.vision_encoder)) {
-            return self.readPix2StructDecoded(img);
-        }
-
+        if (expectsFlattenedPatches(self.vision_encoder)) return self.readPix2StructDecoded(img);
         const allocator = self.allocator;
-        if (self.native_execution_lane != null) {
-            const side = std.math.mul(usize, self.config.image_size, self.config.image_size) catch return error.InvalidInputShape;
-            const count = std.math.mul(usize, side, 3) catch return error.InvalidInputShape;
-            var permit = try self.admitPreprocessPixels(count);
-            defer if (permit) |*owned| owned.deinit();
-            const pixels = try allocator.alloc(f32, count);
-            defer allocator.free(pixels);
-            {
-                var scratch = PreprocessScratchAdmission{ .allocator = allocator, .session = self.vision_encoder };
-                defer scratch.deinit();
-                try image.preprocessDecodedWithResampleIntoBounded(allocator, img, pixels, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch));
-            }
-            return self.readPixelValues(pixels);
+        const side = std.math.mul(usize, self.config.image_size, self.config.image_size) catch return error.InvalidInputShape;
+        const count = std.math.mul(usize, side, 3) catch return error.InvalidInputShape;
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const pixels = work.alloc(f32, count) catch |err| return preparation.failure(err);
+        defer work.free(pixels);
+        try preparation.trim();
+        {
+            var capture = admission_memory.AdmissionFailure.Capture.init(if (self.vision_encoder.run_admission) |admission| admission.failure else null);
+            var scratch = PreprocessScratchAdmission{ .allocator = allocator, .session = self.vision_encoder.withAdmissionFailure(capture.sink()), .parent = &preparation };
+            defer scratch.deinit();
+            image.preprocessDecodedWithResampleIntoBounded(allocator, img, pixels, @intCast(self.config.image_size), self.config.image_mean, self.config.image_std, self.config.resample, self.preprocessOptions(&scratch)) catch |err| {
+                capture.publish(err);
+                return err;
+            };
         }
-        const pixel_values = try self.preprocessDecoded(img);
-        defer allocator.free(pixel_values);
-        return self.readPixelValues(pixel_values);
+        return self.readPixelValues(pixels, &preparation);
     }
 
-    fn readPixelValues(self: *ReadingPipeline, pixel_values: []const f32) !ReadResult {
-        const lane: ?@import("../execution_control.zig").ExecutionLane.Lease =
-            if (self.native_execution_lane) |owner|
-                try owner.acquire(self.execution_control orelse .{ .io = self.config.preprocess_io })
-            else
-                null;
-        defer if (lane) |lease| lease.release();
+    fn readPixelValues(self: *ReadingPipeline, pixel_values: []const f32, preparation: *@import("preprocessing_memory.zig").Scope) !ReadResult {
         const allocator = self.allocator;
         const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
         const img_size: u32 = @intCast(self.config.image_size);
@@ -1210,52 +1167,63 @@ pub const ReadingPipeline = struct {
         // 1. Preprocess image: decode/resize/normalize → [1, 3, H, W] f32
         // 2. Run vision encoder
         const img_sz: i64 = @intCast(img_size);
-        if (try self.readPixelValuesFlorenceResident(pixel_values)) |result| return result;
+        if (try self.readPixelValuesFlorenceResident(pixel_values, preparation)) |result| return result;
+        const lane: ?@import("../execution_control.zig").ExecutionLane.Lease =
+            if (self.native_execution_lane) |owner|
+                try owner.acquire(self.execution_control orelse .{ .io = self.config.preprocess_io })
+            else
+                null;
+        defer if (lane) |lease| lease.release();
 
         const pv_shape = [_]i64{ 1, 3, img_sz, img_sz };
         if (debug_cuda_session) std.log.info("reading: pixel tensor init start", .{});
-        var pv_tensor = try backends.Tensor.initFloat32(allocator, "pixel_values", &pv_shape, pixel_values);
+        var pv_tensor = try preparation.tensor(f32, "pixel_values", &pv_shape, pixel_values);
         if (debug_cuda_session) std.log.info("reading: pixel tensor init done", .{});
         defer pv_tensor.deinit();
 
-        const encoder_outputs = if (session_factory.getFlorenceConfig(self.vision_encoder)) |florence_cfg| blk: {
+        var encoder_outputs: stage_runtime.EncoderOutputs = if (session_factory.getFlorenceConfig(self.vision_encoder)) |florence_cfg| blk: {
             const prompt_text = self.config.prompt orelse "<OCR>";
-            const prompt_i32 = try buildFlorencePromptIds(
-                allocator,
+            const work = try preparation.allocator();
+            const prompt_i32 = buildFlorencePromptIds(
+                work,
                 self.tokenizer,
                 florence_cfg,
                 prompt_text,
-            );
-            defer allocator.free(prompt_i32);
+            ) catch |err| return preparation.failure(err);
+            defer work.free(prompt_i32);
 
-            break :blk try runFlorenceVisionEncoder(
+            break :blk .{ .host = try runFlorenceVisionEncoder(
                 self.vision_encoder,
                 allocator,
                 pv_tensor,
                 prompt_i32,
                 self.execution_control,
-            );
+                preparation,
+            ) };
         } else blk: {
             if (self.execution_control) |control| try control.update(.executing, 0, 1);
-            const outputs = try self.vision_encoder.runWithControl(&.{pv_tensor}, allocator, self.execution_control);
+            const outputs = try self.encodePreparedForFinalRow(&.{pv_tensor}, preparation);
             break :blk outputs;
         };
-        if (debug_cuda_session) std.log.info("reading: vision encoder run done outputs={d}", .{encoder_outputs.len});
-        defer {
-            for (encoder_outputs) |*t| {
-                var mt = t.*;
-                mt.deinit();
-            }
-            allocator.free(encoder_outputs);
+        defer encoder_outputs.deinit(allocator);
+        if (encoder_outputs == .host) {
+            if (encoder_outputs.host.len == 0) return error.NoEncoderOutput;
+            if (debug_cuda_session) std.log.info("reading: vision encoder run done outputs={d}", .{encoder_outputs.host.len});
+            logTensorStatsF32("encoder_hidden(session)", encoder_outputs.host[0].asFloat32());
         }
-
-        if (encoder_outputs.len == 0) return error.NoEncoderOutput;
-        logTensorStatsF32("encoder_hidden(session)", encoder_outputs[0].asFloat32());
         if (debug_cuda_session) std.log.info("reading: decode from encoder outputs start", .{});
         const decode_start = nowNs();
-        const result = try self.decodeFromEncoderOutputs(encoder_outputs, null);
+        const result = try self.decodeFromEncoderOutputs(&encoder_outputs, null, preparation);
         logReadProfile("decode_from_encoder", decode_start);
         return result;
+    }
+
+    fn encodePreparedForFinalRow(self: *ReadingPipeline, inputs: []const backends.Tensor, preparation: *@import("preprocessing_memory.zig").Scope) !stage_runtime.EncoderOutputs {
+        const encoder = self.vision_encoder.withAdmissionControl(self.execution_control);
+        var permit = try preparation.admitRun(encoder, try encoder.planRun(inputs, null));
+        defer permit.deinit();
+        try stage_runtime.prepareEncoderPermit(encoder, self.decoder, null, self.execution_control, .vocabulary_row, &permit);
+        return stage_runtime.encodeForFinalRowWithPermit(self.allocator, encoder, self.decoder, inputs, null, self.execution_control, &permit);
     }
 
     fn runFlorenceVisionEncoder(
@@ -1264,173 +1232,23 @@ pub const ReadingPipeline = struct {
         pixel_tensor: backends.Tensor,
         prompt_ids: []const i32,
         execution_control: ?@import("../execution_control.zig").InferenceExecutionControl,
+        parent: ?*const @import("preprocessing_memory.zig").Scope,
     ) ![]backends.Tensor {
-        const prompt_i64 = try allocator.alloc(i64, prompt_ids.len);
-        defer allocator.free(prompt_i64);
+        var preparation = @import("preprocessing_memory.zig").Scope.child(allocator, vision_encoder.withAdmissionControl(execution_control), parent);
+        defer preparation.deinit();
+        const work = try preparation.allocator();
+        const prompt_i64 = work.alloc(i64, prompt_ids.len) catch |err| return preparation.failure(err);
+        defer work.free(prompt_i64);
         for (prompt_ids, 0..) |id, i| prompt_i64[i] = id;
 
         const prompt_shape = [_]i64{ 1, @intCast(prompt_ids.len) };
-        var prompt_tensor = try backends.Tensor.initInt64(
-            allocator,
-            "input_ids",
-            &prompt_shape,
-            prompt_i64,
-        );
+        var prompt_tensor = try preparation.tensor(i64, "input_ids", &prompt_shape, prompt_i64);
         defer prompt_tensor.deinit();
 
-        return vision_encoder.runWithControl(&.{ pixel_tensor, prompt_tensor }, allocator, execution_control);
+        return preparation.run(vision_encoder, &.{ pixel_tensor, prompt_tensor }, allocator, execution_control);
     }
 
-    fn readNativeFlorencePixelValues(self: *ReadingPipeline, pixel_values: []const f32, florence_cfg: florence_arch.Config) !ReadResult {
-        const allocator = self.allocator;
-        var run_permit: ?session_mod.RunPermit = null;
-        defer if (run_permit) |*permit| permit.deinit();
-        const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
-        const prompt_text = self.config.prompt orelse "<OCR>";
-        if (debug_cuda_session) std.log.info("reading: native florence prompt ids start prompt={s}", .{prompt_text});
-        const prompt_i32 = try buildFlorencePromptIds(
-            allocator,
-            self.tokenizer,
-            florence_cfg,
-            prompt_text,
-        );
-        if (debug_cuda_session) std.log.info("reading: native florence prompt ids done len={d}", .{prompt_i32.len});
-        defer allocator.free(prompt_i32);
-
-        const prompt_i64 = try allocator.alloc(i64, prompt_i32.len);
-        defer allocator.free(prompt_i64);
-        for (prompt_i32, 0..) |id, i| prompt_i64[i] = id;
-
-        // Direct compute bypasses Session.run, so retain its admission permit
-        // through both encoder/decoder execution and backend cleanup.
-        run_permit = try self.vision_encoder.admit(try nativeFlorenceRunRequest(
-            florence_cfg,
-            1,
-            pixel_values.len,
-            prompt_i32.len,
-            self.config.max_length,
-        ));
-
-        var managed = try session_factory.getComputeBackendWithControl(self.vision_encoder, allocator, self.execution_control);
-        defer managed.deinit();
-        const cb = &managed.backend;
-
-        if (debug_cuda_session) std.log.info("reading: native florence encoder tensor run start", .{});
-        const encoder_start = nowNs();
-        const encoder = try florence_arch.encoderForwardTensor(
-            cb,
-            allocator,
-            florence_cfg,
-            pixel_values,
-            1,
-            prompt_i64,
-            prompt_i64.len,
-        );
-        logReadProfile("encoder", encoder_start);
-        if (debug_cuda_session) std.log.info("reading: native florence encoder tensor run done seq={d}", .{encoder.seq_len});
-        defer cb.free(encoder.hidden);
-
-        const decode_start = nowNs();
-        const result = try self.decodeNativeFlorenceFromEncoder(cb, florence_cfg, encoder.hidden, encoder.seq_len);
-        logReadProfile("decode_from_encoder", decode_start);
-        return result;
-    }
-
-    fn decodeNativeFlorenceFromEncoder(
-        self: *ReadingPipeline,
-        cb: *const ComputeBackend,
-        florence_cfg: florence_arch.Config,
-        encoder_hidden: CT,
-        enc_seq_len: usize,
-    ) !ReadResult {
-        const allocator = self.allocator;
-        const encoder_attention_mask = try allocator.alloc(i64, enc_seq_len);
-        defer allocator.free(encoder_attention_mask);
-        @memset(encoder_attention_mask, 1);
-
-        const max_len = self.config.max_length;
-        if (max_len == 0) return .{ .text = try allocator.dupe(u8, ""), .allocator = allocator, .completion = .length, .completion_tokens = 0 };
-        var dec_ids = try allocator.alloc(i64, max_len);
-        defer allocator.free(dec_ids);
-        dec_ids[0] = self.config.decoder_start_token_id;
-        var dec_len: usize = 1;
-        if (self.config.forced_bos_token_id) |forced_bos| {
-            if (max_len > 1) {
-                dec_ids[1] = forced_bos;
-                dec_len = 2;
-            }
-        }
-
-        var cross_cache: ?florence_arch.DecoderCrossCache = null;
-        defer {
-            if (cross_cache) |*cache| cache.deinit(cb, allocator);
-        }
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_CROSS_KV_CACHE")) {
-            const cache_start = nowNs();
-            cross_cache = try florence_arch.buildDecoderCrossCache(cb, allocator, florence_cfg, encoder_hidden, 1, enc_seq_len);
-            logReadProfile("decoder_cross_cache", cache_start);
-        }
-
-        const decode_loop_start = nowNs();
-        var decoder_run_total_ns: u64 = 0;
-        var decoder_steps: usize = 0;
-        while (dec_len < max_len) {
-            if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
-            const decoder_run_start = nowNs();
-            const logits = if (cross_cache) |*cache|
-                try florence_arch.decoderForwardCached(
-                    cb,
-                    allocator,
-                    florence_cfg,
-                    dec_ids[0..dec_len],
-                    encoder_attention_mask,
-                    1,
-                    dec_len,
-                    enc_seq_len,
-                    cache,
-                )
-            else
-                try florence_arch.decoderForward(
-                    cb,
-                    allocator,
-                    florence_cfg,
-                    dec_ids[0..dec_len],
-                    encoder_hidden,
-                    encoder_attention_mask,
-                    1,
-                    dec_len,
-                    enc_seq_len,
-                );
-            const decoder_run_ns = nowNs() - decoder_run_start;
-            decoder_run_total_ns += decoder_run_ns;
-            decoder_steps += 1;
-            logReadProfileStep("decoder_run", decoder_steps, dec_len, decoder_run_ns);
-            defer allocator.free(logits);
-
-            const vocab_size = florence_cfg.vocab_size;
-            const last_logits = logits[(dec_len - 1) * vocab_size ..][0..vocab_size];
-            const best_id = selectGreedyToken(last_logits, dec_ids[0..dec_len], self.config.no_repeat_ngram_size);
-            if (@as(i32, @intCast(best_id)) == self.config.eos_token_id) break;
-
-            dec_ids[dec_len] = @intCast(best_id);
-            dec_len += 1;
-        }
-        logReadProfileStep("decoder_total", decoder_steps, dec_len, nowNs() - decode_loop_start);
-        logReadProfileStep("decoder_run_total", decoder_steps, dec_len, decoder_run_total_ns);
-
-        const prefix_len: usize = if (self.config.forced_bos_token_id != null and dec_len > 1) 2 else 1;
-        const text_len = if (dec_len > prefix_len) dec_len - prefix_len else 0;
-        const token_ids = try allocator.alloc(i32, text_len);
-        defer allocator.free(token_ids);
-        for (0..text_len) |i| token_ids[i] = @intCast(dec_ids[prefix_len + i]);
-
-        const text = try self.tokenizer.decode(allocator, token_ids);
-        const cleaned = try cleanupPureText(allocator, text);
-        allocator.free(text);
-        return .{ .text = cleaned, .allocator = allocator, .completion = if (dec_len >= self.config.max_length) .length else .complete, .completion_tokens = text_len };
-    }
-
-    fn readPixelValuesFlorenceResident(self: *ReadingPipeline, pixel_values: []const f32) !?ReadResult {
+    fn readPixelValuesFlorenceResident(self: *ReadingPipeline, pixel_values: []const f32, preparation: *@import("preprocessing_memory.zig").Scope) !?ReadResult {
         const backend = self.vision_encoder.backend();
         if (backend != .native and backend != .metal and backend != .cuda) return null;
         if (self.vision_encoder.vtable != self.decoder.vtable or self.vision_encoder.ptr != self.decoder.ptr) return null;
@@ -1441,32 +1259,100 @@ pub const ReadingPipeline = struct {
         var run_permit: ?session_mod.RunPermit = null;
         defer if (run_permit) |*permit| permit.deinit();
 
+        const work = try preparation.allocator();
         const prompt_text = self.config.prompt orelse "<OCR>";
-        const prompt_i32 = try buildFlorencePromptIds(
-            allocator,
+        const prompt_i32 = buildFlorencePromptIds(
+            work,
             self.tokenizer,
             florence_cfg,
             prompt_text,
-        );
-        defer allocator.free(prompt_i32);
+        ) catch |err| return preparation.failure(err);
+        defer work.free(prompt_i32);
 
-        const prompt_i64 = try allocator.alloc(i64, prompt_i32.len);
-        defer allocator.free(prompt_i64);
+        const prompt_i64 = work.alloc(i64, prompt_i32.len) catch |err| return preparation.failure(err);
+        defer work.free(prompt_i64);
         for (prompt_i32, 0..) |id, i| prompt_i64[i] = id;
 
         // Direct compute bypasses Session.run, so retain its admission permit
         // through both encoder/decoder execution and backend cleanup.
-        run_permit = try self.vision_encoder.admit(try nativeFlorenceRunRequest(
+        run_permit = try preparation.admitInputRun(self.vision_encoder.withAdmissionControl(self.execution_control), try FlorenceDecoder.planRun(
             florence_cfg,
             1,
             pixel_values.len,
             prompt_i32.len,
             self.config.max_length,
+            .full_prefix,
         ));
 
-        var managed = try session_factory.getComputeBackendWithControl(self.vision_encoder, allocator, self.execution_control);
-        defer managed.deinit();
-        const cb = &managed.backend;
+        if (backend == .native and !florenceKvCacheDisabled() and self.config.max_length > 0) {
+            var source = session_mod.PreparedSource{};
+            defer source.deinit();
+            const rows = try florence_arch.encoderSequenceLength(florence_cfg, prompt_i64.len);
+            if (try @import("../execution/architecture_session.zig").prepareColdNativeFlorenceWithHostFloor(self.vision_encoder, allocator, self.execution_control, florence_cfg, rows, self.config.max_length, &run_permit.?, try preparation.ownedHostBytesFor(self.vision_encoder))) |cold| {
+                // Frame/provider work retires under actual B; Model/lane then
+                // leave before AA/cache callbacks, and B drains only afterbody.
+                defer {
+                    const epoch = source.epoch();
+                    if (epoch) |current| cold.retirePhysical(.{ .boundary = current });
+                    source.finishInputLifetime();
+                    cold.destroyOutsideExecution(epoch);
+                }
+                const token_rows = cold.program.?.token_rows;
+                const initial_token = self.config.decoder_start_token_id;
+                const first_supported = initial_token >= 0 and @as(u64, @intCast(initial_token)) < token_rows;
+                const forced_supported = if (self.config.forced_bos_token_id) |token| self.config.max_length <= 1 or (token >= 0 and @as(u64, @intCast(token)) < token_rows) else true;
+                if (first_supported and forced_supported and try source.initOwningSynchronousTaskPermitWithHostStorage(&run_permit.?, &preparation.owner, allocator, self.execution_control)) {
+                    try cold.finishConstructionBeforeExecution(&source);
+                    try source.bindExecutionLaneBeforeExecution(self.native_execution_lane, false);
+                    try source.enter();
+                    const permit = try cold.bindSource(&source);
+                    var invocation = @import("../execution/invocation_context.zig").Context{ .cleanup = .{ .boundary = source.epoch().? }, .native_weights = permit.native_weights };
+                    var receiving = cold.backend().*;
+                    receiving.call_context = &invocation;
+                    var completed = false;
+                    defer {
+                        const program = cold.program.?;
+                        const dispatches = program.schedule.?.frame.?.stats.dispatches;
+                        if (dispatches != 0) last_read_telemetry.native_decoder_program = .{
+                            .outcome = if (completed) .interval_returned else .interval_unwound,
+                            .successful_dispatches = dispatches,
+                            .completed_steps = program.completed_steps,
+                        };
+                    }
+                    const result = try self.readFlorenceWithBackend(&receiving, florence_cfg, pixel_values, prompt_i64, cold.program.?, &invocation);
+                    completed = result != null;
+                    return result;
+                }
+            }
+        }
+
+        const PreparedOcrRequest = if (build_options.enable_cuda) @import("../execution/architecture_session.zig").PreparedComputeAdmission.LockedRequest else struct {};
+        var prepared_ocr: ?*PreparedOcrRequest = null;
+        if (comptime build_options.enable_cuda) if (run_permit.?.lease) |*primary| {
+            prepared_ocr = try PreparedOcrRequest.acquireAfterAdmissionWithUploadBytes(self.vision_encoder, primary, try std.math.mul(usize, pixel_values.len, @sizeOf(f32)), null, self.native_execution_lane, self.execution_control orelse .{ .io = self.config.preprocess_io });
+        };
+        defer if (comptime build_options.enable_cuda) if (prepared_ocr) |prepared| prepared.deinit();
+        const lane: ?@import("../execution_control.zig").ExecutionLane.Lease =
+            if (prepared_ocr == null) (if (self.native_execution_lane) |owner|
+                try owner.acquire(self.execution_control orelse .{ .io = self.config.preprocess_io })
+            else
+                null) else null;
+        defer if (lane) |lease| lease.release();
+        var managed = if (comptime build_options.enable_cuda) blk: {
+            if (prepared_ocr) |prepared| break :blk try prepared.acquireManaged(allocator, self.execution_control);
+            break :blk try compute_provider.acquireWithControl(self.vision_encoder, allocator, self.execution_control);
+        } else try compute_provider.acquireWithControl(self.vision_encoder, allocator, self.execution_control);
+        defer {
+            if (comptime build_options.enable_cuda) {
+                if (prepared_ocr) |prepared| prepared.closeManaged(&managed) else managed.deinit();
+            } else managed.deinit();
+        }
+        return self.readFlorenceWithBackend(&managed.backend, florence_cfg, pixel_values, prompt_i64, null, null);
+    }
+
+    fn readFlorenceWithBackend(self: *ReadingPipeline, cb: *const ComputeBackend, florence_cfg: florence_arch.Config, pixel_values: []const f32, prompt_i64: []const i64, prepared: ?*florence_arch.PreparedSingleToken, receiving: ?*@import("../execution/invocation_context.zig").Context) !?ReadResult {
+        const allocator = self.allocator;
+        const backend = self.vision_encoder.backend();
 
         const encoder = (try session_factory.runFlorenceEncoderResident(
             self.vision_encoder,
@@ -1478,6 +1364,12 @@ pub const ReadingPipeline = struct {
             prompt_i64.len,
         )) orelse return null;
         defer cb.free(encoder.hidden);
+        if (prepared) |program| {
+            const invocation = receiving orelse return error.MissingFlorenceSource;
+            invocation.native_weights = null;
+            try program.initializeCross(encoder.hidden, encoder.seq_len, self.execution_control);
+            try program.beginExecution(invocation.cleanup);
+        }
 
         if (florenceDebugStats()) {
             const hidden_host = try cb.toFloat32(encoder.hidden, allocator);
@@ -1510,6 +1402,13 @@ pub const ReadingPipeline = struct {
             last_read_telemetry.cuda_graph_replay = false;
             last_read_telemetry.cuda_graph_fallback_reason = if (florenceCudaGraphEnabled()) null else "florence_graph_disabled";
             const decode_start = nowNs();
+            if (prepared) |program| {
+                var decoder = PreparedFlorenceDecoder{
+                    .context = .{ .allocator = allocator, .backend = cb, .model = &florence_cfg, .control = self.execution_control, .profile_stages = readProfileEnabled(), .replay_key = "florence.lm_head_argmax", .replay_input_label = "florence.lm_head_input", .unsupported_suppression = error.UnsupportedFlorence2NoRepeatMetal },
+                    .program = program,
+                };
+                return try self.decodeFlorenceIncrementalLoop(cb, florence_cfg, dec_ids, dec_len, &decoder);
+            }
             const result = self.decodeFlorenceResidentIncremental(
                 cb,
                 florence_cfg,
@@ -1529,20 +1428,18 @@ pub const ReadingPipeline = struct {
             }
         }
 
+        const decoder = FlorenceDecoder.FullPrefix{
+            .context = .{ .allocator = allocator, .backend = cb, .model = &florence_cfg, .control = self.execution_control, .unsupported_suppression = error.UnsupportedFlorence2NoRepeatMetal },
+            .encoder_hidden = encoder.hidden,
+            .encoder_mask = encoder_attention_mask,
+            .batch = 1,
+            .encoder_length = encoder.seq_len,
+        };
         while (dec_len < max_len) {
             if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
-            const logits = (try session_factory.runFlorenceDecoderResident(
-                self.decoder,
-                cb,
-                allocator,
-                dec_ids[0..dec_len],
-                encoder.hidden,
-                encoder_attention_mask,
-                1,
-                dec_len,
-                encoder.seq_len,
-            )) orelse return null;
-            defer cb.free(logits);
+            var output = try decoder.stepResident(dec_ids[0..dec_len], dec_len);
+            defer output.deinit();
+            const logits = output.logits;
 
             if (florenceDebugStats() and dec_len <= 5) {
                 const logits_host = try cb.toFloat32(logits, allocator);
@@ -1558,25 +1455,7 @@ pub const ReadingPipeline = struct {
             );
             defer allocator.free(suppress_tokens);
 
-            const best_id = if (suppress_tokens.len == 0) blk: {
-                break :blk (try cb.argmaxLastRow(logits, dec_len, florence_cfg.vocab_size)) orelse return error.UnsupportedOperation;
-            } else blk: {
-                if (try cb.argmaxRowsSuppress(logits, dec_len - 1, 1, florence_cfg.vocab_size, suppress_tokens, allocator)) |tokens| {
-                    defer allocator.free(tokens);
-                    if (tokens.len != 1) return error.InvalidTensorShape;
-                    break :blk tokens[0];
-                }
-
-                if (try cb.argmaxLastRowSuppressTensor(logits, dec_len, florence_cfg.vocab_size, suppress_tokens)) |token_tensor| {
-                    defer cb.free(token_tensor);
-                    const token_ids = try cb.toFloat32(token_tensor, allocator);
-                    defer allocator.free(token_ids);
-                    if (token_ids.len != 1 or token_ids[0] < 0) return error.InvalidTensorShape;
-                    break :blk @as(u32, @intFromFloat(token_ids[0]));
-                }
-
-                return error.UnsupportedFlorence2NoRepeatMetal;
-            };
+            const best_id = try output.greedyToken(suppress_tokens);
             if (@as(i32, @intCast(best_id)) == self.config.eos_token_id) break;
 
             dec_ids[dec_len] = @intCast(best_id);
@@ -1600,11 +1479,37 @@ pub const ReadingPipeline = struct {
         if (initial_len == 0 or initial_len > max_len or dec_ids.len < max_len) return error.InvalidInputShape;
 
         const cache_start = nowNs();
-        var cache = try florence_arch.buildDecoderIncrementalCache(cb, allocator, florence_cfg, encoder_hidden, 1, enc_seq_len, max_len);
-        defer cache.deinit(cb, allocator);
-        last_read_telemetry.kv_cache_mode = if (cache.self.preallocated) "preallocated" else "concat";
+        var decoder = try FlorenceDecoder.init(.{ .allocator = allocator, .backend = cb, .model = &florence_cfg, .control = self.execution_control, .profile_stages = readProfileEnabled(), .replay_key = "florence.lm_head_argmax", .replay_input_label = "florence.lm_head_input", .unsupported_suppression = error.UnsupportedFlorence2NoRepeatMetal }, .scalar, encoder_hidden, 1, enc_seq_len, max_len);
+        defer decoder.deinit();
+        last_read_telemetry.kv_cache_mode = if (decoder.preallocated()) "preallocated" else "concat";
         logReadProfile("florence_decoder_kv_cache_build", cache_start);
 
+        return self.decodeFlorenceIncrementalLoop(cb, florence_cfg, dec_ids, initial_len, &decoder);
+    }
+
+    const PreparedFlorenceDecoder = struct {
+        context: FlorenceDecoder.Context,
+        program: *florence_arch.PreparedSingleToken,
+        hidden: ?CT = null,
+        head_events: FlorenceDecoder.HeadEvents = .{},
+        fn step(self: *@This(), tokens: []const i64, want_logits: bool) !void {
+            if (tokens.len != 1 or want_logits) return error.UnsupportedDenseSchedule;
+            self.hidden = null;
+            self.hidden = try self.program.stepWithControl(tokens[0], self.context.control);
+        }
+        fn selectScalar(self: *@This(), suppressed: []const i32, fused: bool, graph: bool) !u32 {
+            self.head_events = .{};
+            const hidden = self.hidden orelse return error.MissingDecoderHidden;
+            self.hidden = null;
+            // This private decoder and its receiving B retain the Frame row
+            // until the synchronous original scalar head returns or unwinds.
+            return FlorenceDecoder.selectBorrowedHidden(self.context, hidden, &self.head_events, suppressed, fused, graph);
+        }
+    };
+
+    fn decodeFlorenceIncrementalLoop(self: *ReadingPipeline, cb: *const ComputeBackend, florence_cfg: florence_arch.Config, dec_ids: []i64, initial_len: usize, decoder: anytype) !ReadResult {
+        const allocator = self.allocator;
+        const max_len = self.config.max_length;
         const bias_check_start = nowNs();
         const fused_lm_head_allowed = try self.florenceFinalLogitsBiasIsZero(cb, florence_cfg.vocab_size);
         logReadProfile("florence_decoder_final_logits_bias_check", bias_check_start);
@@ -1612,25 +1517,11 @@ pub const ReadingPipeline = struct {
             last_read_telemetry.lm_head_path = "full_logits_bias";
         }
 
-        var hidden_opt: ?CT = null;
-        defer if (hidden_opt) |hidden| cb.free(hidden);
-
         var dec_len = initial_len;
         for (0..dec_len) |idx| {
             if (self.execution_control) |control| try control.update(.executing, idx, max_len);
             const prefix_step_start = nowNs();
-            const hidden = try florence_arch.decoderForwardIncrementalStepFinalHiddenTensor(
-                cb,
-                allocator,
-                florence_cfg,
-                dec_ids[idx],
-                &cache,
-            );
-            if (idx + 1 == dec_len) {
-                hidden_opt = hidden;
-            } else {
-                cb.free(hidden);
-            }
+            try decoder.step(&.{dec_ids[idx]}, false);
             logReadProfileStep("florence_decoder_kv_prefix_step", idx + 1, idx + 1, nowNs() - prefix_step_start);
         }
 
@@ -1638,10 +1529,6 @@ pub const ReadingPipeline = struct {
         var decoder_steps: usize = 0;
         while (dec_len < max_len) {
             if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
-            var hidden = hidden_opt orelse return error.InvalidInputShape;
-            hidden_opt = null;
-            var hidden_live = true;
-            errdefer if (hidden_live) cb.free(hidden);
             decoder_steps += 1;
 
             const suppress_tokens = try buildNoRepeatSuppressTokens(
@@ -1652,14 +1539,10 @@ pub const ReadingPipeline = struct {
             var suppress_tokens_live = true;
             errdefer if (suppress_tokens_live) allocator.free(suppress_tokens);
 
-            const best_id = try self.selectFlorenceTokenFromFinalHidden(
-                cb,
-                florence_cfg,
-                &hidden,
-                &hidden_live,
-                suppress_tokens,
-                fused_lm_head_allowed,
-            );
+            const best_id = blk: {
+                defer recordCachedDecoderHeadEvents(decoder.head_events);
+                break :blk try decoder.selectScalar(suppress_tokens, fused_lm_head_allowed, florenceCudaGraphEnabled());
+            };
             allocator.free(suppress_tokens);
             suppress_tokens_live = false;
 
@@ -1669,13 +1552,7 @@ pub const ReadingPipeline = struct {
             dec_len += 1;
             if (dec_len < max_len) {
                 const decoder_run_start = nowNs();
-                hidden_opt = try florence_arch.decoderForwardIncrementalStepFinalHiddenTensor(
-                    cb,
-                    allocator,
-                    florence_cfg,
-                    dec_ids[dec_len - 1],
-                    &cache,
-                );
+                try decoder.step(&.{dec_ids[dec_len - 1]}, false);
                 const decoder_run_ns = nowNs() - decoder_run_start;
                 decoder_run_total_ns += decoder_run_ns;
                 logReadProfileStep("florence_decoder_kv_step", decoder_steps, dec_len, decoder_run_ns);
@@ -1689,101 +1566,11 @@ pub const ReadingPipeline = struct {
         return result;
     }
 
-    fn selectFlorenceTokenFromFinalHidden(
-        self: *ReadingPipeline,
-        cb: *const ComputeBackend,
-        florence_cfg: florence_arch.Config,
-        hidden: *CT,
-        hidden_live: *bool,
-        suppress_tokens: []const i32,
-        fused_lm_head_allowed: bool,
-    ) !u32 {
-        const allocator = self.allocator;
-
-        if (fused_lm_head_allowed) {
-            var capture_graph = false;
-            errdefer if (capture_graph) cb.debugCudaGraphCaptureEnd(false) catch {};
-            if (florenceCudaGraphEnabled()) {
-                if (suppress_tokens.len == 0) {
-                    if (try cb.debugCudaGraphPrepareGreedyTokenReplayInput("florence.lm_head_argmax", hidden.*, 0)) |prepared| {
-                        cb.free(hidden.*);
-                        hidden.* = prepared;
-                        hidden_live.* = true;
-                        _ = try cb.debugCudaGraphPrepareDecodeScalars(0, 0, 0, 0, 0);
-                        if (try cb.debugCudaGraphReplayFinalHidden(hidden.*)) |token_tensor| {
-                            defer cb.free(token_tensor);
-                            cb.free(hidden.*);
-                            hidden_live.* = false;
-                            last_read_telemetry.cuda_graph_replay = true;
-                            last_read_telemetry.cuda_graph_replay_steps += 1;
-                            last_read_telemetry.lm_head_path = "fused_argmax_graph";
-                            return try tokenTensorToU32(cb, allocator, token_tensor);
-                        }
-                        capture_graph = try cb.debugCudaGraphCaptureBegin("florence.lm_head_argmax");
-                        if (capture_graph) {
-                            try cb.debugCudaTraceTensor("florence.lm_head_input", hidden.*);
-                            try cb.debugCudaGraphRegisterFinalHiddenReplayInput(hidden.*);
-                        } else if (last_read_telemetry.cuda_graph_fallback_reason == null) {
-                            last_read_telemetry.cuda_graph_fallback_reason = "florence_graph_capture_unavailable";
-                        }
-                    } else if (last_read_telemetry.cuda_graph_fallback_reason == null) {
-                        last_read_telemetry.cuda_graph_fallback_reason = "florence_graph_prepare_unavailable";
-                    }
-                } else if (last_read_telemetry.cuda_graph_fallback_reason == null) {
-                    last_read_telemetry.cuda_graph_fallback_reason = "florence_graph_suppress_tokens_dynamic";
-                }
-            }
-            const fused_start = nowNs();
-            if (try florence_arch.decoderFusedTokenFromFinalHiddenTensor(cb, florence_cfg, hidden.*, suppress_tokens)) |token_tensor| {
-                logReadProfile("florence_decoder_lm_head_fused_argmax", fused_start);
-                defer cb.free(token_tensor);
-                if (capture_graph) {
-                    try cb.debugCudaGraphRegisterFinalHiddenReplayBoundary(hidden.*, token_tensor);
-                    try cb.debugCudaGraphCaptureEnd(true);
-                    last_read_telemetry.cuda_graph_capture_steps += 1;
-                    capture_graph = false;
-                }
-                cb.free(hidden.*);
-                hidden_live.* = false;
-                if (last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = "fused_argmax";
-                return try tokenTensorToU32(cb, allocator, token_tensor);
-            }
-            logReadProfile("florence_decoder_lm_head_fused_unavailable", fused_start);
-            if (capture_graph) {
-                try cb.debugCudaGraphCaptureEnd(false);
-                capture_graph = false;
-            }
-            if (last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = "full_logits_fused_unavailable";
-        }
-
-        const logits = try florence_arch.decoderLmHeadLogitsFromFinalHiddenTensor(cb, allocator, florence_cfg, hidden.*);
-        hidden_live.* = false;
-        defer cb.free(logits);
-
-        if (suppress_tokens.len == 0) {
-            if (last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = "full_logits";
-            const token = (try cb.argmaxLastRow(logits, 1, florence_cfg.vocab_size)) orelse return error.UnsupportedOperation;
-            return token;
-        }
-
-        if (try cb.argmaxRowsSuppress(logits, 0, 1, florence_cfg.vocab_size, suppress_tokens, allocator)) |tokens| {
-            defer allocator.free(tokens);
-            if (tokens.len != 1) return error.InvalidTensorShape;
-            if (last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = "full_logits";
-            return tokens[0];
-        }
-
-        if (try cb.argmaxLastRowSuppressTensor(logits, 1, florence_cfg.vocab_size, suppress_tokens)) |token_tensor| {
-            defer cb.free(token_tensor);
-            if (last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = "full_logits";
-            return try tokenTensorToU32(cb, allocator, token_tensor);
-        }
-
-        return error.UnsupportedFlorence2NoRepeatMetal;
-    }
-
     fn readPix2StructDecoded(self: *ReadingPipeline, img: image.Image) !ReadResult {
         const allocator = self.allocator;
+        var preparation = self.preparationScope();
+        defer preparation.deinit();
+        const work = try preparation.allocator();
         const patch_height = if (self.config.pix2struct_patch_height > 0) self.config.pix2struct_patch_height else 16;
         const patch_width = if (self.config.pix2struct_patch_width > 0) self.config.pix2struct_patch_width else 16;
         const max_patches = if (self.config.pix2struct_max_patches > 0) self.config.pix2struct_max_patches else 2048;
@@ -1791,25 +1578,26 @@ pub const ReadingPipeline = struct {
         var patches = blk: {
             const scope = antfly_image.work_control.Scope.enter(self.imageWorkControl());
             defer scope.deinit();
-            break :blk try image.preprocessDecodedPix2Struct(
-                allocator,
+            break :blk image.preprocessDecodedPix2Struct(
+                work,
                 img,
                 patch_height,
                 patch_width,
                 max_patches,
                 self.config.pix2struct_do_normalize,
                 self.config.resample,
-            );
+            ) catch |err| return preparation.failure(err);
         };
         defer patches.deinit();
+        try preparation.trim();
 
         const feature_depth = 2 + patch_height * patch_width * 3;
         const patch_shape = [_]i64{ 1, @intCast(max_patches), @intCast(feature_depth) };
-        var patch_tensor = try backends.Tensor.initFloat32(allocator, "flattened_patches", &patch_shape, patches.flattened_patches);
+        var patch_tensor = try preparation.tensor(f32, "flattened_patches", &patch_shape, patches.flattened_patches);
         defer patch_tensor.deinit();
 
         const mask_shape = [_]i64{ 1, @intCast(max_patches) };
-        var mask_tensor = try backends.Tensor.initInt64(allocator, "attention_mask", &mask_shape, patches.attention_mask);
+        var mask_tensor = try preparation.tensor(i64, "attention_mask", &mask_shape, patches.attention_mask);
         defer mask_tensor.deinit();
 
         const inputs = if (hasInput(self.vision_encoder, "attention_mask"))
@@ -1817,36 +1605,46 @@ pub const ReadingPipeline = struct {
         else
             &[_]backends.Tensor{patch_tensor};
 
-        const encoder_outputs = try self.vision_encoder.runWithControl(inputs, allocator, self.execution_control);
-        defer {
-            for (encoder_outputs) |*t| {
-                var mt = t.*;
-                mt.deinit();
-            }
-            allocator.free(encoder_outputs);
-        }
-        if (encoder_outputs.len == 0) return error.NoEncoderOutput;
-
-        return self.decodeFromEncoderOutputs(encoder_outputs, patches.attention_mask);
+        var encoder_outputs = try self.encodePreparedForFinalRow(inputs, &preparation);
+        defer encoder_outputs.deinit(allocator);
+        return self.decodeFromEncoderOutputs(&encoder_outputs, patches.attention_mask, &preparation);
     }
 
     fn decodeFromEncoderOutputs(
         self: *ReadingPipeline,
-        encoder_outputs: []const backends.Tensor,
+        encoder_outputs: *const stage_runtime.EncoderOutputs,
         encoder_attention_mask_opt: ?[]const i64,
+        parent: *const @import("preprocessing_memory.zig").Scope,
     ) !ReadResult {
-        const allocator = self.allocator;
-        const encoder_hidden = &encoder_outputs[0];
+        const Owned = @import("preprocessing_memory.zig").Owned;
+        const owned = try Owned.create(self.allocator, self.decoder.withAdmissionControl(self.execution_control), parent, self.preparation_owner);
+        errdefer Owned.release(owned);
+        owned.scope.required_host_bytes = try std.math.add(usize, owned.scope.required_host_bytes, if (encoder_outputs.* == .host) try self.decoder.outputHostResidency(encoder_outputs.host) else 0);
+        var result = self.decodeFromEncoderOutputsPrepared(encoder_outputs, encoder_attention_mask_opt, &owned.scope) catch |err| return owned.scope.failure(err);
+        try owned.publish();
+        result.storage = owned;
+        return result;
+    }
 
-        const enc_seq_len: usize = if (encoder_hidden.shape.len >= 2) @intCast(encoder_hidden.shape[1]) else 1;
+    fn decodeFromEncoderOutputsPrepared(
+        self: *ReadingPipeline,
+        encoder_outputs: *const stage_runtime.EncoderOutputs,
+        encoder_attention_mask_opt: ?[]const i64,
+        preparation: *@import("preprocessing_memory.zig").Scope,
+    ) !ReadResult {
+        const allocator = try preparation.allocator();
+        const enc_seq_len: usize = switch (encoder_outputs.*) {
+            .host => |outputs| if (outputs.len != 0) (if (outputs[0].shape.len >= 2) @intCast(outputs[0].shape[1]) else 1) else return error.NoEncoderOutput,
+            .resident => |value| @intCast(value.shape[1]),
+        };
         const encoder_attention_mask = if (encoder_attention_mask_opt) |mask|
-            mask
+            try allocator.dupe(i64, mask)
         else blk: {
             const all_ones = try allocator.alloc(i64, enc_seq_len);
             @memset(all_ones, 1);
             break :blk all_ones;
         };
-        defer if (encoder_attention_mask_opt == null) allocator.free(encoder_attention_mask);
+        defer allocator.free(encoder_attention_mask);
 
         // 3. Autoregressive decode
         const max_len = self.config.max_length;
@@ -1862,79 +1660,40 @@ pub const ReadingPipeline = struct {
             }
         }
 
+        var numerical = try decoder_stage.Decoder.initWithOptions(allocator, self.decoder, encoder_outputs, enc_seq_len, encoder_attention_mask, stage_runtime.outputVocabulary(self.decoder) orelse 0, self.execution_control, .{ .allow_native = false, .allow_merged = false, .output_rows = .full_prefix });
+        defer numerical.deinit();
+        const GreedyPolicy = struct {
+            prefix: []const i64,
+            no_repeat: usize,
+
+            fn accepts(raw: *const anyopaque, token: u32) bool {
+                const self_policy: *const @This() = @ptrCast(@alignCast(raw));
+                return !wouldRepeatNgram(self_policy.prefix, @intCast(token), self_policy.no_repeat);
+            }
+        };
         const decode_loop_start = nowNs();
         var decoder_run_total_ns: u64 = 0;
         var decoder_steps: usize = 0;
         while (dec_len < max_len) {
-            // Build decoder input tensors
-            const dec_seq: i64 = @intCast(dec_len);
-            const dec_shape = [_]i64{ 1, dec_seq };
-
-            var decoder_inputs = std.ArrayListUnmanaged(backends.Tensor).empty;
-            defer {
-                for (decoder_inputs.items) |*tensor| tensor.deinit();
-                decoder_inputs.deinit(allocator);
-            }
-
-            try decoder_inputs.append(
-                allocator,
-                try backends.Tensor.initInt64(allocator, "input_ids", &dec_shape, dec_ids[0..dec_len]),
-            );
-
-            if (hasInput(self.decoder, "encoder_attention_mask")) {
-                const enc_mask_shape = [_]i64{ 1, @intCast(enc_seq_len) };
-                try decoder_inputs.append(
-                    allocator,
-                    try backends.Tensor.initInt64(allocator, "encoder_attention_mask", &enc_mask_shape, encoder_attention_mask),
-                );
-            }
-            if (hasInput(self.decoder, "decoder_attention_mask")) {
-                const dec_mask = try allocator.alloc(i64, dec_len);
-                defer allocator.free(dec_mask);
-                @memset(dec_mask, 1);
-                try decoder_inputs.append(
-                    allocator,
-                    try backends.Tensor.initInt64(allocator, "decoder_attention_mask", &dec_shape, dec_mask),
-                );
-            }
-
-            const enc_hidden = encoder_outputs[0].borrowedView("encoder_hidden_states");
-            try decoder_inputs.append(allocator, enc_hidden);
-
             const decoder_run_start = nowNs();
             if (self.execution_control) |control| try control.update(.executing, @intCast(dec_len), @intCast(max_len));
-            const dec_outputs = try self.decoder.runWithControl(
-                decoder_inputs.items,
-                allocator,
-                self.execution_control,
-            );
+            const prefix = dec_ids[0..dec_len];
+            const policy = GreedyPolicy{ .prefix = prefix, .no_repeat = self.config.no_repeat_ngram_size };
+            const needs_debug_logits = decoder_steps < 4 and florenceDebugStats();
+            var row = try numerical.stepFullPrefixSelecting(prefix, null, if (needs_debug_logits) null else .{
+                .context = &policy,
+                .accepts = GreedyPolicy.accepts,
+            });
+            defer row.deinit();
             const decoder_run_ns = nowNs() - decoder_run_start;
             decoder_run_total_ns += decoder_run_ns;
             decoder_steps += 1;
             logReadProfileStep("decoder_run", decoder_steps, dec_len, decoder_run_ns);
-            defer {
-                for (dec_outputs) |*t| {
-                    var mt = t.*;
-                    mt.deinit();
-                }
-                allocator.free(dec_outputs);
-            }
-
-            if (dec_outputs.len == 0) return error.NoDecoderOutput;
-
-            // Get logits for last position
-            const logits = dec_outputs[0].asFloat32();
-            const vocab_size = if (dec_outputs[0].shape.len >= 3)
-                @as(usize, @intCast(dec_outputs[0].shape[2]))
-            else
-                return error.InvalidLogitsShape;
-
-            // Last position logits
-            const last_logits = logits[(dec_len - 1) * vocab_size ..][0..vocab_size];
+            const last_logits = row.logits;
             if (decoder_steps <= 4) logTopLogits("logits(session)", decoder_steps, last_logits);
 
             // Greedy: argmax
-            const best_id = selectGreedyToken(last_logits, dec_ids[0..dec_len], self.config.no_repeat_ngram_size);
+            const best_id: usize = row.token orelse selectGreedyToken(last_logits, prefix, self.config.no_repeat_ngram_size);
 
             // Check for EOS
             if (@as(i32, @intCast(best_id)) == self.config.eos_token_id) break;
@@ -1945,7 +1704,9 @@ pub const ReadingPipeline = struct {
         logReadProfileStep("decoder_total", decoder_steps, dec_len, nowNs() - decode_loop_start);
         logReadProfileStep("decoder_run_total", decoder_steps, dec_len, decoder_run_total_ns);
 
-        return try self.decodeGeneratedIds(dec_ids[0..dec_len], dec_len);
+        var output = self.*;
+        output.allocator = allocator;
+        return try output.decodeGeneratedIds(dec_ids[0..dec_len], dec_len);
     }
 
     fn decodeGeneratedIds(self: *ReadingPipeline, dec_ids: []const i64, dec_len: usize) !ReadResult {
@@ -1975,103 +1736,8 @@ pub const ReadingPipeline = struct {
     }
 };
 
-/// Reserve the complete native reader invocation, including the encoder
-/// output, full-prefix decoder fallback, and self/cross KV retained across steps.
-/// Use checked scalar geometry before constructing any compute backend.
-fn nativeFlorenceRunRequest(
-    cfg: florence_arch.Config,
-    batch: usize,
-    pixel_count: usize,
-    prompt_length: usize,
-    max_length: usize,
-) !session_mod.RunRequest {
-    return nativeFlorenceRunRequestWithLogitMode(cfg, batch, pixel_count, prompt_length, max_length, false);
-}
-
-fn cudaFlorenceIncrementalAdmissionEligible(backend: backends.BackendType, cache_disabled: bool) bool {
-    return backend == .cuda and !cache_disabled and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_INCREMENTAL_ADMISSION");
-}
-
-/// A full-prefix admission that can never fit may retry with the incremental
-/// envelope on backends whose default batched decoder uses a KV cache.
-fn florenceIncrementalAdmissionRetryEligible(backend: backends.BackendType, cache_disabled: bool, err: anyerror) bool {
-    return err == error.ResourceLimitExceeded and !cache_disabled and
-        (backend == .native or backend == .cuda or backend == .metal);
-}
-
 fn florenceIncrementalFallbackAdmitted(backend: backends.BackendType, incremental_admission: bool, err: anyerror) bool {
     return !incremental_admission and shouldFallbackFlorenceIncremental(backend, err);
-}
-
-/// Cached batched decoding materializes [active_rows, vocab] logits for one
-/// step. KV capacity and encoder geometry still cover the complete invocation.
-/// Callers selecting this envelope must unwind before full-prefix fallback.
-fn nativeFlorenceRunRequestWithLogitMode(
-    cfg: florence_arch.Config,
-    batch: usize,
-    pixel_count: usize,
-    prompt_length: usize,
-    max_length: usize,
-    incremental: bool,
-) !session_mod.RunRequest {
-    const Checked = struct {
-        fn add(a: usize, b: usize) !usize {
-            return std.math.add(usize, a, b) catch error.ResourceLimitExceeded;
-        }
-        fn mul(a: usize, b: usize) !usize {
-            return std.math.mul(usize, a, b) catch error.ResourceLimitExceeded;
-        }
-    };
-    if (batch == 0) return error.InvalidInputShape;
-    var side: usize = cfg.image_size;
-    for (cfg.patch_size, cfg.patch_stride, cfg.patch_padding) |patch, stride, padding| {
-        if (stride == 0) return error.InvalidInputShape;
-        const padded = try Checked.add(side, try Checked.mul(padding, 2));
-        if (padded < patch) return error.InvalidInputShape;
-        side = try Checked.add((padded - patch) / stride, 1);
-    }
-    if (cfg.image_feature_source_count > cfg.image_feature_sources.len) return error.InvalidInputShape;
-    const spatial_tokens = try Checked.mul(side, side);
-    var image_tokens: usize = 0;
-    for (cfg.image_feature_sources[0..cfg.image_feature_source_count]) |source| {
-        image_tokens = try Checked.add(image_tokens, switch (source) {
-            .spatial_avg_pool => 1,
-            .temporal_avg_pool, .last_frame => spatial_tokens,
-        });
-    }
-    const encoder_length = try Checked.add(image_tokens, prompt_length);
-    const decoder_length = @max(max_length, 1);
-    const encoder_bytes = try Checked.mul(try Checked.mul(batch, encoder_length), try Checked.mul(cfg.d_model, @sizeOf(f32)));
-    const logits_bytes = try Checked.mul(try Checked.mul(batch, if (incremental) @as(usize, 1) else decoder_length), try Checked.mul(cfg.vocab_size, @sizeOf(f32)));
-    const cache_length = try Checked.add(encoder_length, decoder_length);
-    const kv_bytes = try Checked.mul(try Checked.mul(batch, cache_length), try Checked.mul(cfg.decoder_layers, try Checked.mul(cfg.d_model, 2 * @sizeOf(f32))));
-    const prompt_bytes = try Checked.mul(prompt_length, try Checked.add(try Checked.mul(batch, @sizeOf(i64)), @sizeOf(i32)));
-    return .{
-        .batch = batch,
-        .sequence = @max(encoder_length, decoder_length),
-        .input_bytes = try Checked.add(try Checked.mul(pixel_count, @sizeOf(f32)), prompt_bytes),
-        .output_bytes = try Checked.add(try Checked.add(encoder_bytes, logits_bytes), kv_bytes),
-        .output_kv_bytes = kv_bytes,
-    };
-}
-
-fn compactDecoderInputIds(
-    allocator: std.mem.Allocator,
-    dec_ids: []const i64,
-    batch: usize,
-    max_len: usize,
-    dec_len: usize,
-) ![]i64 {
-    const total = std.math.mul(usize, batch, dec_len) catch return error.InvalidInputShape;
-    const out = try allocator.alloc(i64, total);
-    errdefer allocator.free(out);
-    for (0..batch) |b| {
-        const dst = std.math.mul(usize, b, dec_len) catch return error.InvalidInputShape;
-        const src = std.math.mul(usize, b, max_len) catch return error.InvalidInputShape;
-        @memcpy(out[dst..][0..dec_len], dec_ids[src..][0..dec_len]);
-    }
-    return out;
 }
 
 /// Effective native reader microbatch ceiling for this process. Capability
@@ -2173,21 +1839,38 @@ fn florenceCudaGraphEnabled() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_CUDA_GRAPH");
 }
 
-fn tokenTensorToU32(cb: *const ComputeBackend, allocator: std.mem.Allocator, token_tensor: CT) !u32 {
-    const download_start = nowNs();
-    const token_ids = try cb.toFloat32(token_tensor, allocator);
-    logReadProfile("florence_decoder_token_download", download_start);
-    defer allocator.free(token_ids);
-    if (token_ids.len != 1 or token_ids[0] < 0) return error.InvalidTensorShape;
-    return @as(u32, @intFromFloat(token_ids[0]));
+fn recordCachedDecoderHeadEvents(events: FlorenceDecoder.HeadEvents) void {
+    if (events.cuda_graph_replay) last_read_telemetry.cuda_graph_replay = true;
+    last_read_telemetry.cuda_graph_replay_steps += events.cuda_graph_replay_steps;
+    last_read_telemetry.cuda_graph_capture_steps += events.cuda_graph_capture_steps;
+    if (events.lm_head_path) |path| {
+        if (events.cuda_graph_replay or last_read_telemetry.lm_head_path == null) last_read_telemetry.lm_head_path = path;
+    }
+    if (last_read_telemetry.cuda_graph_fallback_reason == null) {
+        if (events.cuda_graph_fallback_reason) |reason| last_read_telemetry.cuda_graph_fallback_reason = switch (reason) {
+            .capture_unavailable => "florence_graph_capture_unavailable",
+            .prepare_unavailable => "florence_graph_prepare_unavailable",
+            .dynamic_suppression => "florence_graph_suppress_tokens_dynamic",
+        };
+    }
+    for (events.timings[0..events.timing_count]) |timing| logReadProfileElapsed(switch (timing.stage) {
+        .fused_argmax => "florence_decoder_lm_head_fused_argmax",
+        .fused_unavailable => "florence_decoder_lm_head_fused_unavailable",
+        .token_download => "florence_decoder_token_download",
+    }, timing.elapsed_ns);
 }
 
 fn logReadProfile(phase: []const u8, start_ns: u64) void {
     if (!readProfileEnabled()) return;
+    logReadProfileElapsed(phase, nowNs() - start_ns);
+}
+
+fn logReadProfileElapsed(phase: []const u8, elapsed_ns: u64) void {
+    if (!readProfileEnabled()) return;
     if (active_read_profile_source_fingerprint) |source_fingerprint| {
-        std.log.info("read-profile source_fingerprint={s} phase={s} elapsed_ms={d:.3}", .{ source_fingerprint, phase, nsToMs(nowNs() - start_ns) });
+        std.log.info("read-profile source_fingerprint={s} phase={s} elapsed_ms={d:.3}", .{ source_fingerprint, phase, nsToMs(elapsed_ns) });
     } else {
-        std.log.info("read-profile phase={s} elapsed_ms={d:.3}", .{ phase, nsToMs(nowNs() - start_ns) });
+        std.log.info("read-profile phase={s} elapsed_ms={d:.3}", .{ phase, nsToMs(elapsed_ns) });
     }
 }
 
@@ -2315,10 +1998,10 @@ fn normalizeFlorencePrompt(prompt: []const u8) []const u8 {
 }
 
 test "Florence retries an unfittable full-prefix admission only with a KV-cached decoder" {
-    try std.testing.expect(florenceIncrementalAdmissionRetryEligible(.metal, false, error.ResourceLimitExceeded));
-    try std.testing.expect(florenceIncrementalAdmissionRetryEligible(.native, false, error.ResourceLimitExceeded));
-    try std.testing.expect(!florenceIncrementalAdmissionRetryEligible(.metal, true, error.ResourceLimitExceeded));
-    try std.testing.expect(!florenceIncrementalAdmissionRetryEligible(.metal, false, error.ResourceTemporarilyUnavailable));
+    try std.testing.expect((FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false }).canRetryIncrementally(.metal, error.ResourceLimitExceeded));
+    try std.testing.expect((FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false }).canRetryIncrementally(.native, error.ResourceLimitExceeded));
+    try std.testing.expect(!(FlorenceDecoder.AdmissionPolicy{ .cache_disabled = true }).canRetryIncrementally(.metal, error.ResourceLimitExceeded));
+    try std.testing.expect(!(FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false }).canRetryIncrementally(.metal, error.ResourceTemporarilyUnavailable));
     // The incremental envelope admits one logits row per step, so it fits
     // where the full-prefix one cannot.
     const cfg = florence_arch.Config{
@@ -2330,9 +2013,37 @@ test "Florence retries an unfittable full-prefix admission only with a KV-cached
         .vocab_size = 8,
         .decoder_layers = 2,
     };
-    const full = try nativeFlorenceRunRequestWithLogitMode(cfg, 1, 384, 3, 1024, false);
-    const incremental = try nativeFlorenceRunRequestWithLogitMode(cfg, 1, 384, 3, 1024, true);
+    const full = try FlorenceDecoder.planRun(cfg, 1, 384, 3, 1024, .full_prefix);
+    const incremental = try FlorenceDecoder.planRun(cfg, 1, 384, 3, 1024, .incremental);
     try std.testing.expect(incremental.output_bytes.? < full.output_bytes.?);
+
+    const Probe = struct {
+        denial: anyerror,
+        submissions: [2]session_mod.RunRequest = undefined,
+        count: usize = 0,
+
+        pub fn admitInputRun(self: *@This(), session: backends.Session, request: session_mod.RunRequest) !session_mod.RunPermit {
+            self.submissions[self.count] = request;
+            self.count += 1;
+            if (self.count == 1) return self.denial;
+            return session.admit(request);
+        }
+    };
+    var fake = AdmissionDenyingFlorenceSession{};
+    const geometry: FlorenceDecoder.AdmissionGeometry = .{ .batch = 1, .pixel_count = 384, .prompt_length = 3, .max_length = 1024 };
+    var probe = Probe{ .denial = error.ResourceLimitExceeded };
+    const admitted = try FlorenceDecoder.admitBatchedRun(&probe, fake.session(), cfg, geometry, .{ .cache_disabled = false });
+    var permit = admitted.permit;
+    defer permit.deinit();
+    try std.testing.expectEqual(FlorenceDecoder.LogitStorage.incremental, admitted.storage);
+    try std.testing.expectEqual(@as(usize, 2), probe.count);
+    try std.testing.expectEqualDeep(full, probe.submissions[0]);
+    try std.testing.expectEqualDeep(incremental, probe.submissions[1]);
+    try std.testing.expect(!fake.run_called);
+
+    probe = .{ .denial = error.ResourceTemporarilyUnavailable };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, FlorenceDecoder.admitBatchedRun(&probe, fake.session(), cfg, geometry, .{ .cache_disabled = false }));
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
 }
 
 test "Florence defaults an empty read prompt to OCR" {
@@ -2673,54 +2384,8 @@ test "Florence compacted active rows preserve original result identity" {
 
 /// The caller cancels an owned frame on every exit before its page/cache
 /// storage retires. Existing outer frames retain their original ownership.
-fn beginFlorenceStepFrame(cb: *const ComputeBackend, enabled: bool) !bool {
-    if (!enabled or cb.kind() != .metal or cb.decoderRuntimeHasActiveFrame()) return false;
-    if (!try cb.decoderRuntimeBeginFrame()) return false;
-    errdefer cb.decoderRuntimeCancelFrame() catch {};
-    try cb.decoderRuntimeSetActiveFrameRegime(.decode);
-    if (!try cb.decoderRuntimeBeginPlannedComputeScope()) {
-        try cb.decoderRuntimeCancelFrame();
-        return false;
-    }
-    return true;
-}
-
-fn florenceStepArgmaxRows(
-    cb: *const ComputeBackend,
-    logits: CT,
-    rows: usize,
-    vocab: usize,
-    allocator: std.mem.Allocator,
-    owns_frame: *bool,
-    steps: *usize,
-    fallbacks: *usize,
-) !?[]u32 {
-    if (owns_frame.*) {
-        // A dense implementation may close its encoder while retaining the
-        // frame. Reopen the scope so argmax consumes this same command buffer.
-        _ = try cb.decoderRuntimeBeginPlannedComputeScope();
-        if (try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, rows, vocab, &.{}, allocator)) |selected| {
-            // This API completes the frame before returning CPU token ids.
-            if (cb.decoderRuntimeHasActiveFrame()) {
-                allocator.free(selected);
-                return error.FlorenceArgmaxFrameNotConsumed;
-            }
-            owns_frame.* = false;
-            steps.* += 1;
-            return selected;
-        }
-        // Missing/unsupported consuming APIs keep the regular selection path.
-        // Drain the producer before that path can inspect or download logits.
-        if (!cb.decoderRuntimeHasActiveFrame()) {
-            owns_frame.* = false;
-            return error.FlorenceArgmaxFrameFailed;
-        }
-        try cb.decoderRuntimeSubmitAndWaitFrame();
-        owns_frame.* = false;
-        fallbacks.* += 1;
-    }
-    return cb.argmaxRows(logits, 0, rows, vocab, allocator);
-}
+const beginFlorenceStepFrame = cached_decoder.beginStepFrame;
+const florenceStepArgmaxRows = cached_decoder.stepArgmaxRows;
 
 /// Validate each device winner against its original page history. Active
 /// decoder/cache rows may have been compacted or reordered after earlier EOS.
@@ -2819,8 +2484,8 @@ test "Florence checked no-repeat argmax keeps logits on Metal and preserves fall
                         const zero_device = (try cb.ensureDeviceResident(zero_host)) orelse return error.DeviceLogitsUnavailable;
                         defer cb.free(zero_device);
                         var owns_frame = try beginFlorenceStepFrame(&cb, frame_mode);
-                        defer if (owns_frame) cb.decoderRuntimeCancelFrame() catch {};
-                        try std.testing.expectEqual(frame_mode, owns_frame);
+                        defer if (owns_frame) |*frame| frame.deinit();
+                        try std.testing.expectEqual(frame_mode, owns_frame != null);
                         const produced = if (frame_mode) blk: {
                             const intermediate = try cb.add(device, zero_device);
                             defer cb.free(intermediate);
@@ -2831,7 +2496,7 @@ test "Florence checked no-repeat argmax keeps logits on Metal and preserves fall
                         var frame_steps: usize = 0;
                         var frame_fallbacks: usize = 0;
                         const selected = (try florenceStepArgmaxRows(&cb, produced, 2, vocab, allocator, &owns_frame, &frame_steps, &frame_fallbacks)) orelse return error.DeviceArgmaxUnavailable;
-                        try std.testing.expect(!owns_frame and !cb.decoderRuntimeHasActiveFrame());
+                        try std.testing.expect(owns_frame == null and !cb.decoderRuntimeHasActiveFrame());
                         try std.testing.expectEqual(@as(usize, @intFromBool(frame_mode)), frame_steps);
                         try std.testing.expectEqual(@as(usize, 0), frame_fallbacks);
                         defer allocator.free(selected);
@@ -2886,11 +2551,11 @@ test "Florence step frame drains unsupported consumers and cancels failed token 
                 }
             };
             var fallback_table = cb.vtable.*;
-            fallback_table.decoderRuntimeArgmaxRowsSuppress = null;
+            fallback_table.regions.decoder.argmaxRowsSuppress = null;
             var fallback_cb = cb;
             fallback_cb.vtable = &fallback_table;
             var owns = try beginFlorenceStepFrame(&fallback_cb, true);
-            defer if (owns) cb.decoderRuntimeCancelFrame() catch {};
+            defer if (owns) |*frame| frame.deinit();
             const produced = try cb.add(device, device);
             defer cb.free(produced);
             var steps: usize = 0;
@@ -2898,30 +2563,30 @@ test "Florence step frame drains unsupported consumers and cancels failed token 
             const selected = (try florenceStepArgmaxRows(&fallback_cb, produced, 2, 4, allocator, &owns, &steps, &fallbacks)).?;
             defer allocator.free(selected);
             try std.testing.expectEqualSlices(u32, &.{ 1, 0 }, selected);
-            try std.testing.expect(!owns and !cb.decoderRuntimeHasActiveFrame());
+            try std.testing.expect(owns == null and !cb.decoderRuntimeHasActiveFrame());
             try std.testing.expectEqual(@as(usize, 0), steps);
             try std.testing.expectEqual(@as(usize, 1), fallbacks);
             {
                 var failed_frame = try beginFlorenceStepFrame(&cb, true);
-                defer if (failed_frame) cb.decoderRuntimeCancelFrame() catch {};
+                defer if (failed_frame) |*frame| frame.deinit();
                 const pending = try cb.add(device, device);
                 defer cb.free(pending);
                 try std.testing.expectError(error.OutOfMemory, florenceStepArgmaxRows(&cb, pending, 2, 4, std.testing.failing_allocator, &failed_frame, &steps, &fallbacks));
-                try std.testing.expect(failed_frame and cb.decoderRuntimeHasActiveFrame());
+                try std.testing.expect(failed_frame != null and cb.decoderRuntimeHasActiveFrame());
             }
             try std.testing.expect(!cb.decoderRuntimeHasActiveFrame());
             var lost_context = LostResult{ .base = cb };
             var lost_table = cb.vtable.*;
-            lost_table.decoderRuntimeArgmaxRowsSuppress = LostResult.consume;
-            lost_table.decoderRuntimeHasActiveFrame = LostResult.active;
-            lost_table.decoderRuntimeBeginPlannedComputeScope = LostResult.scope;
+            lost_table.regions.decoder.argmaxRowsSuppress = LostResult.consume;
+            lost_table.regions.commands.hasActiveFrame = LostResult.active;
+            lost_table.regions.decoder.beginPlannedComputeScope = LostResult.scope;
             const lost_cb = ComputeBackend{ .ptr = &lost_context, .vtable = &lost_table };
             var lost_frame = try beginFlorenceStepFrame(&cb, true);
-            defer if (lost_frame) cb.decoderRuntimeCancelFrame() catch {};
+            defer if (lost_frame) |*frame| frame.deinit();
             const lost_logits = try cb.add(device, device);
             defer cb.free(lost_logits);
             try std.testing.expectError(error.FlorenceArgmaxFrameFailed, florenceStepArgmaxRows(&lost_cb, lost_logits, 2, 4, allocator, &lost_frame, &steps, &fallbacks));
-            try std.testing.expect(!lost_frame and !cb.decoderRuntimeHasActiveFrame());
+            try std.testing.expect(lost_frame == null and !cb.decoderRuntimeHasActiveFrame());
         }
     };
     const fixture = @import("../ops/media_residency_test.zig");
@@ -3058,6 +2723,8 @@ const AdmissionDenyingFlorenceSession = struct {
 
 test "reading entry points and batch publication honor execution control" {
     var pipeline: ReadingPipeline = undefined;
+    pipeline.preparation_parent = null;
+    pipeline.preparation_owner = null;
     pipeline.native_execution_lane = null;
     pipeline.allocator = std.testing.allocator;
     pipeline.execution_control = .{ .deadline_ns = 0 };
@@ -3091,6 +2758,8 @@ test "reading cancellation interrupts encoded decode and borrowed raster preproc
     };
     var probe = Probe{};
     var pipeline: ReadingPipeline = undefined;
+    pipeline.preparation_parent = null;
+    pipeline.preparation_owner = null;
     pipeline.native_execution_lane = null;
     pipeline.allocator = std.testing.allocator;
     pipeline.config = .{ .image_size = 16 };
@@ -3098,8 +2767,21 @@ test "reading cancellation interrupts encoded decode and borrowed raster preproc
     const rgba = @as([(32 * 32 * 4)]u8, @splat(127));
     const png = try antfly_image.png.encodeRgba(std.testing.allocator, 32, 32, &rgba);
     defer std.testing.allocator.free(png);
-    // Backend fields intentionally remain undefined: cancellation must stop
-    // inside preprocessing, before any model/session is consulted.
+    const MetadataOnly = struct {
+        fn info(_: *anyopaque) []const backends.TensorInfo {
+            return &.{};
+        }
+        fn run(_: *anyopaque, _: []const backends.Tensor, _: std.mem.Allocator) ![]backends.Tensor {
+            return error.UnexpectedModelExecution;
+        }
+        fn backend(_: *anyopaque) backends.BackendType {
+            return .native;
+        }
+        fn close(_: *anyopaque) void {}
+    };
+    // Preparation may inspect admission and input metadata, but cancellation
+    // must stop inside the codec before a model forward or decoder is touched.
+    pipeline.vision_encoder = .{ .ptr = undefined, .vtable = &.{ .run = MetadataOnly.run, .inputInfo = MetadataOnly.info, .outputInfo = MetadataOnly.info, .backend = MetadataOnly.backend, .close = MetadataOnly.close } };
     try std.testing.expectError(error.Cancelled, pipeline.read(png));
     try std.testing.expectEqual(@as(usize, 3), probe.checks);
     probe.checks = 0;
@@ -3126,6 +2808,7 @@ test "Florence prompt tensor cleanup survives encoder admission denial" {
             allocator,
             pixel_tensor,
             &.{ 11, 22, 33 },
+            null,
             null,
         ),
     );
@@ -3205,16 +2888,16 @@ test "native Florence admission covers batched encoder logits and retained KV" {
         .vocab_size = 8,
         .decoder_layers = 2,
     };
-    const request = try nativeFlorenceRunRequest(cfg, 2, 384, 3, 6);
+    const request = try FlorenceDecoder.planRun(cfg, 2, 384, 3, 6, .full_prefix);
     try std.testing.expectEqual(@as(usize, 8), request.sequence);
     try std.testing.expectEqual(@as(usize, 1596), request.input_bytes);
     try std.testing.expectEqual(@as(usize, 1792), request.output_kv_bytes);
     try std.testing.expectEqual(@as(usize, 2432), request.output_bytes.?);
-    try std.testing.expectError(error.ResourceLimitExceeded, nativeFlorenceRunRequest(cfg, 2, std.math.maxInt(usize), 3, 6));
-    try std.testing.expectError(error.ResourceLimitExceeded, nativeFlorenceRunRequest(cfg, 2, 384, 3, std.math.maxInt(usize)));
+    try std.testing.expectError(error.ResourceLimitExceeded, FlorenceDecoder.planRun(cfg, 2, std.math.maxInt(usize), 3, 6, .full_prefix));
+    try std.testing.expectError(error.ResourceLimitExceeded, FlorenceDecoder.planRun(cfg, 2, 384, 3, std.math.maxInt(usize), .full_prefix));
     var invalid = cfg;
     invalid.patch_stride[1] = 0;
-    try std.testing.expectError(error.InvalidInputShape, nativeFlorenceRunRequest(invalid, 2, 384, 3, 6));
+    try std.testing.expectError(error.InvalidInputShape, FlorenceDecoder.planRun(invalid, 2, 384, 3, 6, .full_prefix));
 }
 
 test "native Florence direct admission denies before execution and recovers without leaked leases" {
@@ -3232,7 +2915,7 @@ test "native Florence direct admission denies before execution and recovers with
             .static_workspace_bytes = 4096,
             .check_live_memory = false,
         };
-        const request = try nativeFlorenceRunRequest(.{}, 1, 3 * 768 * 768, 3, 1);
+        const request = try FlorenceDecoder.planRun(.{}, 1, 3 * 768 * 768, 3, 1, .full_prefix);
         for (0..3) |_| {
             try std.testing.expectError(error.ResourceTemporarilyUnavailable, session.admit(request));
             try std.testing.expect(std.meta.eql(memory.AdmissionAmounts{}, controller.admitted));
@@ -3250,13 +2933,16 @@ test "Florence preprocess output admission precedes allocation and unwinds alloc
     const memory = @import("../runtime/tier/memory.zig");
     var controller = memory.AdmissionController{};
     defer controller.deinit();
-    controller.configureForcedRunDenialsForTesting(1);
+    // An allocation owner tries its growth quantum, then the exact minimum.
+    controller.configureForcedRunDenialsForTesting(2);
     var fake = AdmissionDenyingFlorenceSession{};
     var session = fake.session();
     session.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{}, .static_workspace_bytes = 0, .check_live_memory = false };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var lane = @import("../execution_control.zig").ExecutionLane{};
     var pipeline: ReadingPipeline = undefined;
+    pipeline.preparation_parent = null;
+    pipeline.preparation_owner = null;
     pipeline.allocator = failing.allocator();
     pipeline.vision_encoder = session;
     pipeline.config = .{ .image_size = 8 };
@@ -3315,6 +3001,8 @@ test "Florence queued prepared encoded raster and decoded pixels release admissi
         defer owner.release();
         var cancelled = std.atomic.Value(bool).init(false);
         var pipeline: ReadingPipeline = undefined;
+        pipeline.preparation_parent = null;
+        pipeline.preparation_owner = null;
         pipeline.allocator = std.testing.allocator;
         pipeline.vision_encoder = session;
         pipeline.config = .{ .image_size = 4, .resample = .pillow_bicubic };
@@ -3324,8 +3012,10 @@ test "Florence queued prepared encoded raster and decoded pixels release admissi
         defer _ = waiting.cancel(std.testing.io) catch {};
         defer cancelled.store(true, .release);
         try Worker.awaitParked(&lane);
-        // Codec/resampler slabs have retired; only the queued output remains.
-        try std.testing.expectEqual(@as(usize, 3 * 4 * 4 * @sizeOf(f32)), controller.admitted.host_scratch_bytes);
+        // Codec/resampler slabs have retired; retain the queued pixels and
+        // bounded allocation bookkeeping, rather than an idle codec quantum.
+        try std.testing.expect(controller.admitted.host_scratch_bytes >= 3 * 4 * 4 * @sizeOf(f32));
+        try std.testing.expect(controller.admitted.host_scratch_bytes < 4096);
         try std.testing.expect(!fake.run_called);
         cancelled.store(true, .release);
         try std.testing.expectError(error.Cancelled, waiting.await(std.testing.io));
@@ -3381,7 +3071,10 @@ test "LightOnOCR3 CUDA Florence checked argmax preserves no-repeat policy withou
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
-    var compute = try cuda.CudaCompute.init(a);
+    var compute = cuda.CudaCompute.init(a) catch |err| switch (@as(anyerror, err)) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
     defer compute.deinit();
     const cb = compute.computeBackend();
     const ids = [_]i64{ 1, 2, 3, 1, 2, 0, 7, 8, 9, 7, 8, 0, 4, 5, 6, 4, 5, 0 };
@@ -3423,15 +3116,15 @@ test "LightOnOCR3 CUDA Florence incremental admission preserves complete KV capa
         .vocab_size = 8,
         .decoder_layers = 2,
     };
-    const full = try nativeFlorenceRunRequest(cfg, 2, 384, 3, 6);
-    const incremental = try nativeFlorenceRunRequestWithLogitMode(cfg, 2, 384, 3, 6, true);
+    const full = try FlorenceDecoder.planRun(cfg, 2, 384, 3, 6, .full_prefix);
+    const incremental = try FlorenceDecoder.planRun(cfg, 2, 384, 3, 6, .incremental);
     try std.testing.expectEqual(@as(usize, 2112), incremental.output_bytes.?);
     try std.testing.expectEqual(full.input_bytes, incremental.input_bytes);
     try std.testing.expectEqual(full.output_kv_bytes, incremental.output_kv_bytes);
     try std.testing.expectEqual(full.sequence, incremental.sequence);
-    try std.testing.expect(!cudaFlorenceIncrementalAdmissionEligible(.metal, false));
-    try std.testing.expect(!cudaFlorenceIncrementalAdmissionEligible(.native, false));
-    try std.testing.expect(!cudaFlorenceIncrementalAdmissionEligible(.cuda, true));
+    try std.testing.expect((FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false, .prefer_cuda_incremental = true }).initialStorage(.metal) == .full_prefix);
+    try std.testing.expect((FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false, .prefer_cuda_incremental = true }).initialStorage(.native) == .full_prefix);
+    try std.testing.expect((FlorenceDecoder.AdmissionPolicy{ .cache_disabled = true, .prefer_cuda_incremental = true }).initialStorage(.cuda) == .full_prefix);
     try std.testing.expect(!florenceIncrementalFallbackAdmitted(.cuda, true, error.UnsupportedOperation));
     try std.testing.expect(!florenceIncrementalFallbackAdmitted(.cuda, true, error.UnsupportedShape));
     try std.testing.expect(florenceIncrementalFallbackAdmitted(.cuda, false, error.UnsupportedOperation));
@@ -3458,4 +3151,465 @@ test "LightOnOCR3 CUDA Florence incremental admission preserves complete KV capa
     live = false;
     try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
     try std.testing.expect(!probe.run_called);
+}
+
+test "reading default imported stages keep encoder resident and preserve host reference output" {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const imported = @import("../backends/imported_onnx_session.zig");
+    const fixture = @import("../execution/testing/encoder_decoder.zig");
+    const audit_mod = @import("../execution/transfer_audit.zig");
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    try fixture.writeConfigured(a, temp.dir, "encoder.onnx", true, .{ .reading_pair = true });
+    try fixture.writeConfigured(a, temp.dir, "decoder.onnx", false, .{ .reading_pair = true, .decoder_masks = true });
+    const encoder_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "encoder.onnx" });
+    defer a.free(encoder_path);
+    const decoder_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "decoder.onnx" });
+    defer a.free(decoder_path);
+    const tokenizer_data =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"[UNK]":0,"one":1,"two":2},"merges":[],"unk_token":"[UNK]"}}
+    ;
+    const hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(a, tokenizer_data);
+    const tokenizer = hf.tokenizer();
+    defer hf.deinitSelf();
+    var pixels = [_]u8{ 255, 0, 0, 255 };
+    for ([_]backends.BackendType{ .native, .metal, .cuda }) |kind| {
+        if (kind == .metal) {
+            if (comptime !build_options.enable_metal) continue;
+            if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) continue;
+        }
+        if (kind == .cuda and comptime !build_options.enable_cuda) continue;
+        const encoder = imported.createSessionWithOptions(a, encoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred }) catch |err| switch (err) {
+            error.CudaUnavailable, error.NoCudaDevices => continue,
+            else => return err,
+        };
+        defer encoder.close();
+        const shared_decoder = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred, .shared_backend_ctx = encoder.shared_compute_context });
+        defer shared_decoder.close();
+        const reference_decoder = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred });
+        defer reference_decoder.close();
+        try std.testing.expectEqual(.resident_pair, stage_runtime.residentPairPlacement(encoder, shared_decoder, true));
+        const independent = stage_runtime.residentPairPlacement(encoder, reference_decoder, true);
+        try std.testing.expectEqual(.resident_pair, independent);
+        const config = ReadConfig{ .image_size = 1, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 }, .max_length = 2, .decoder_start_token_id = 0, .eos_token_id = 1 };
+        var candidate = ReadingPipeline.init(a, encoder, shared_decoder, tokenizer, config, null);
+        var reference = ReadingPipeline.init(a, encoder, reference_decoder, tokenizer, config, null);
+        var candidate_audit = audit_mod.Audit{};
+        const actual = blk: {
+            try audit_mod.begin(&candidate_audit);
+            defer audit_mod.end();
+            break :blk try candidate.readDecoded(.{ .data = &pixels, .width = 1, .height = 1, .channels = 4 });
+        };
+        var owned_actual = actual;
+        defer owned_actual.deinit();
+        var reference_audit = audit_mod.Audit{};
+        const expected = blk: {
+            try audit_mod.begin(&reference_audit);
+            defer audit_mod.end();
+            // Request host encoder output explicitly while preserving the
+            // original session's provider and retirement identity.
+            var preparation = reference.preparationScope();
+            defer preparation.deinit();
+            const work = try preparation.allocator();
+            const normalized_pixels = try work.dupe(f32, &.{ 1, 0, 0 });
+            defer work.free(normalized_pixels);
+            var tensor = try preparation.tensor(f32, "pixel_values", &.{ 1, 3, 1, 1 }, normalized_pixels);
+            defer tensor.deinit();
+            var encoder_outputs: stage_runtime.EncoderOutputs = .{
+                .host = try preparation.run(encoder, &.{tensor}, a, null),
+            };
+            defer encoder_outputs.deinit(a);
+            break :blk try reference.decodeFromEncoderOutputs(&encoder_outputs, null, &preparation);
+        };
+        var owned_expected = expected;
+        defer owned_expected.deinit();
+        try std.testing.expectEqualStrings(expected.text, actual.text);
+        try std.testing.expectEqual(expected.completion, actual.completion);
+        try std.testing.expectEqual(expected.completion_tokens, actual.completion_tokens);
+        try std.testing.expectEqualStrings("", actual.text);
+        if (kind != .native) {
+            try std.testing.expectEqual(@as(u64, @sizeOf(u32)), candidate_audit.download_bytes);
+            try std.testing.expect(reference_audit.download_bytes > candidate_audit.download_bytes);
+        }
+        const Cancel = struct {
+            fn check(_: ?*anyopaque) !void {
+                return error.Cancelled;
+            }
+        };
+        candidate.execution_control = .{ .check_fn = Cancel.check };
+        try std.testing.expectError(error.Cancelled, candidate.readDecoded(.{ .data = &pixels, .width = 1, .height = 1, .channels = 4 }));
+    }
+}
+
+fn nativeFlorencePublicScheduleCase(a: std.mem.Allocator, cold_only: bool, tight: bool) !void {
+    if (comptime !build_options.enable_native) return error.SkipZigTest;
+    const architecture = @import("../execution/architecture_session.zig");
+    const Fixture = architecture.FlorenceScheduleTesting;
+    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
+    defer domain.release();
+    defer std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot()) catch @panic("public Florence quota leaked");
+    var session = try Fixture.session(std.testing.allocator);
+    defer session.close();
+    const original = try Fixture.session(std.testing.allocator);
+    defer original.close();
+    const ResourceTrace = struct {
+        gate: ?*std.atomic.Mutex = null,
+        next: usize = 0,
+        released_under_gate: bool = false,
+        fn reserve(raw: *anyopaque, _: @import("../runtime/tier/memory.zig").AdmissionAmounts) @import("../runtime/tier/memory.zig").AdmissionResourceError!usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.next += 1;
+            return self.next;
+        }
+        fn retain(_: *anyopaque, _: usize, _: @import("../runtime/tier/memory.zig").AdmissionAmounts) @import("../runtime/tier/memory.zig").AdmissionResourceError!void {}
+        fn release(raw: *anyopaque, _: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.gate) |gate| {
+                if (gate.tryLock()) gate.unlock() else self.released_under_gate = true;
+            }
+        }
+    };
+    var resources = ResourceTrace{ .gate = session.execution_gate };
+    defer resources.gate = null; // later Model.close owns/frees the gate itself
+    defer std.testing.expect(!resources.released_under_gate) catch @panic("Florence refunded resources under Model gate");
+    try domain.controller.configureResourceBudget(.{ .context = &resources, .try_reserve = ResourceTrace.reserve, .retain = ResourceTrace.retain, .release = ResourceTrace.release });
+    var scheduler = @import("../runtime/embedding_scheduler.zig").Scheduler{};
+    session.cohort_scheduler = &scheduler;
+    session.model_lifetime.?.admission_domain = domain.pin();
+    session.run_admission = .{ .controller = &domain.controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 128 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
+    const tokenizer_data =
+        \\{"version":"1.0","model":{"type":"BPE","vocab":{"[UNK]":0,"one":1,"two":2},"merges":[],"unk_token":"[UNK]"}}
+    ;
+    const hf = try tokenizer_mod.hf.HfTokenizer.loadFromBytes(std.testing.allocator, tokenizer_data);
+    defer hf.deinitSelf();
+    const cfg = ReadConfig{ .image_size = 2, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 }, .prompt = "one", .max_length = 4, .decoder_start_token_id = 0, .eos_token_id = 7, .no_repeat_ngram_size = 2 };
+    var lane = @import("../execution_control.zig").ExecutionLane{};
+    var candidate = ReadingPipeline.init(a, session, session, hf.tokenizer(), cfg, null);
+    candidate.native_execution_lane = if (tight) null else &lane;
+    candidate.execution_control = .{ .native_call_policy = .in_process };
+    var reference = ReadingPipeline.init(std.testing.allocator, original, original, hf.tokenizer(), cfg, null);
+    reference.execution_control = .{ .native_call_policy = .in_process };
+    var pixels = [_]u8{ 255, 0, 20, 255, 50, 80, 110, 255, 5, 150, 40, 255, 10, 20, 200, 255 };
+    const img = image.Image{ .data = &pixels, .width = 2, .height = 2, .channels = 4 };
+    var expected = try reference.readDecoded(img);
+    defer expected.deinit();
+    try std.testing.expect(lastReadTelemetry().native_decoder_program == null);
+    if (tight) {
+        // Measure the actual base floor, including the live allocation headers
+        // produced by the public preparation path.
+        const prompt = try buildFlorencePromptIds(a, hf.tokenizer(), Fixture.config, "one");
+        defer a.free(prompt);
+        var request = try FlorenceDecoder.planRun(Fixture.config, 1, 12, prompt.len, cfg.max_length, .full_prefix);
+        request.pre_admitted_host_bytes = request.input_bytes;
+        const base = try session.run_admission.?.estimateRequest(request, session.outputInfo());
+        candidate.vision_encoder.run_admission.?.limits.host_limit_bytes = base.hostTotalBytes();
+        var failure = admission_memory.AdmissionFailure{};
+        candidate.execution_control.?.admission_failure = &failure;
+        try std.testing.expectError(error.ResourceLimitExceeded, candidate.readDecoded(img));
+        candidate.execution_control.?.admission_failure = null;
+        const floor = failure.snapshot() orelse return error.MissingFlorenceAdmissionFloor;
+        try std.testing.expectEqual(.host, floor.limit);
+        try std.testing.expectEqual(base.hostTotalBytes(), floor.limit_bytes);
+        try std.testing.expect(floor.requested_bytes > base.hostTotalBytes() + request.input_bytes);
+        candidate.vision_encoder.run_admission.?.limits.host_limit_bytes = floor.requested_bytes;
+        candidate.decoder.run_admission.?.limits.host_limit_bytes = floor.requested_bytes;
+    }
+    if (cold_only) {
+        const CancelAtModel = struct {
+            gate: *std.atomic.Mutex,
+            fn check(raw: ?*anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw.?));
+                if (self.gate.tryLock()) self.gate.unlock() else return error.Cancelled;
+            }
+        };
+        var cancel = CancelAtModel{ .gate = session.execution_gate.? };
+        candidate.execution_control = .{ .ptr = &cancel, .check_fn = CancelAtModel.check, .native_call_policy = .in_process };
+        var unexpected = candidate.readDecoded(img) catch |err| switch (err) {
+            error.Cancelled => {
+                try std.testing.expect(lastReadTelemetry().native_decoder_program == null);
+                return;
+            },
+            else => return err,
+        };
+        unexpected.deinit();
+        return error.ExpectedFlorenceReceivingCancellation;
+    }
+    var first = try candidate.readDecoded(img);
+    defer first.deinit();
+    if (tight) {
+        try std.testing.expect(lastReadTelemetry().native_decoder_program == null);
+        try std.testing.expectEqual(@as(u64, 0), Fixture.cacheStats(session).builds);
+        try std.testing.expectEqualStrings(expected.text, first.text);
+        try std.testing.expectEqual(expected.completion, first.completion);
+        try std.testing.expectEqual(expected.completion_tokens, first.completion_tokens);
+        try std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
+        return;
+    }
+    const first_program = lastReadTelemetry().native_decoder_program orelse return error.MissingExecutedFlorenceProgram;
+    try std.testing.expect(first_program.successful_dispatches > @as(u64, @intCast(first_program.completed_steps)) and first_program.completed_steps > 0);
+    try std.testing.expectEqual(.interval_returned, first_program.outcome);
+    try std.testing.expectEqualStrings(expected.text, first.text);
+    try std.testing.expectEqual(expected.completion, first.completion);
+    try std.testing.expectEqual(expected.completion_tokens, first.completion_tokens);
+    try std.testing.expect(Fixture.cacheStats(session).builds == 1);
+    const saved = try std.testing.allocator.dupe(u8, first.text);
+    defer std.testing.allocator.free(saved);
+    var second = try candidate.readDecoded(img);
+    defer second.deinit();
+    const second_program = lastReadTelemetry().native_decoder_program orelse return error.MissingExecutedFlorenceProgram;
+    try std.testing.expectEqual(first_program, second_program);
+    try std.testing.expectEqualStrings(expected.text, second.text);
+    try std.testing.expectEqualSlices(u8, saved, first.text);
+    try std.testing.expect(Fixture.cacheStats(session).hits > 0);
+    const CancelAtSampling = struct {
+        cancelled: bool = false,
+        fn check(raw: ?*anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.cancelled) return error.Cancelled;
+        }
+        fn update(raw: ?*anyopaque, progress: @import("../execution_control.zig").Progress) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (progress.phase == .executing and progress.completed == 1 and progress.total == 4) self.cancelled = true;
+        }
+    };
+    var cancel = CancelAtSampling{};
+    candidate.execution_control = .{ .ptr = &cancel, .check_fn = CancelAtSampling.check, .progress = .{ .ptr = &cancel, .update_fn = CancelAtSampling.update }, .native_call_policy = .in_process };
+    var unexpected = candidate.readDecoded(img) catch |err| switch (err) {
+        error.Cancelled => {
+            const partial = lastReadTelemetry().native_decoder_program orelse return error.MissingPartialFlorenceExecution;
+            try std.testing.expectEqual(.interval_unwound, partial.outcome);
+            try std.testing.expectEqual(@as(usize, 1), partial.completed_steps);
+            try std.testing.expect(partial.successful_dispatches > 0);
+            try std.testing.expectEqualSlices(u8, saved, first.text);
+            return;
+        },
+        else => return err,
+    };
+    unexpected.deinit();
+    return error.ExpectedFlorenceSamplingCancellation;
+}
+
+test "public Native Florence reading installs cold Source schedule and reuses admitted pure Definition with original token policy" {
+    try nativeFlorencePublicScheduleCase(std.testing.allocator, false, false);
+}
+test "public Native Florence complete cold and Source handoff OOM cancellation preserve full admission before encoder" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, nativeFlorencePublicScheduleCase, .{ true, false });
+}
+
+test "public Native Florence exact original full floor declines optional cold metadata before encoder and preserves compatibility" {
+    try nativeFlorencePublicScheduleCase(std.testing.allocator, false, true);
+}
+
+test "reading legacy and flattened image preparation denies before backing allocation" {
+    const Fake = struct {
+        flattened: bool,
+        fn info(raw: *anyopaque) []const backends.TensorInfo {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return if (self.flattened) &.{.{ .name = "flattened_patches", .dtype = .f32, .shape = &.{ 1, 1, 1 } }} else &.{.{ .name = "pixel_values", .dtype = .f32, .shape = &.{ 1, 3, 2, 2 } }};
+        }
+    };
+    for ([_]bool{ false, true }) |flattened| {
+        var fake = Fake{ .flattened = flattened };
+        var table: backends.Session.VTable = undefined;
+        table.inputInfo = Fake.info;
+        var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
+        const session = backends.Session{ .ptr = &fake, .vtable = &table, .run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1, .scratch_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false } };
+        var pipeline = ReadingPipeline.init(std.testing.failing_allocator, session, undefined, undefined, .{ .image_size = 2 }, null);
+        try std.testing.expectError(error.ResourceLimitExceeded, pipeline.read(@import("antfly_documents").fixtures.get("one-pixel.png")));
+        try std.testing.expectEqual(@as(usize, 0), controller.snapshot().hostTotalBytes());
+    }
+}
+
+test "reading codec growth includes pixels and earlier slab capacity in feasibility" {
+    const Scope = @import("preprocessing_memory.zig").Scope;
+    for ([_]bool{ false, true }) |contended| {
+        var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
+        const session = backends.Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = if (contended) 80 * 1024 else 40 * 1024, .scratch_limit_bytes = if (contended) 80 * 1024 else 40 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false } };
+        var pixels = Scope.child(std.testing.allocator, session, null);
+        defer pixels.deinit();
+        const a = try pixels.allocator();
+        _ = try a.alloc(u8, 20 * 1024);
+        try pixels.trim();
+        var peer = try session.admitHostPreprocess(if (contended) 24 * 1024 else 0);
+        defer peer.deinit();
+        var scratch = PreprocessScratchAdmission{ .allocator = std.testing.allocator, .session = session, .parent = &pixels };
+        defer scratch.deinit();
+        try PreprocessScratchAdmission.growOpaque(&scratch, 0, 16 * 1024);
+        try std.testing.expectError(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, PreprocessScratchAdmission.growOpaque(&scratch, 16 * 1024, if (contended) 40 * 1024 else 24 * 1024));
+    }
+}
+
+test "reading codec forecast fallback clears speculative policy diagnostics" {
+    const Scope = @import("preprocessing_memory.zig").Scope;
+    var controller = admission_memory.AdmissionController{};
+    var failure = admission_memory.AdmissionFailure{};
+    const session = backends.Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{
+        .controller = &controller,
+        .backend_class = .cpu,
+        .limits = .{ .host_limit_bytes = 32 * 1024, .scratch_limit_bytes = 32 * 1024 },
+        .static_workspace_bytes = 0,
+        .check_live_memory = false,
+        .failure = &failure,
+    } };
+    var pipeline = ReadingPipeline.init(std.testing.allocator, session, undefined, undefined, .{ .image_size = 8, .resample = .pillow_bicubic }, null);
+    var parent = Scope.child(std.testing.allocator, session, null);
+    defer parent.deinit();
+    const a = try parent.allocator();
+    const pixels = try a.alloc(f32, 3 * 8 * 8);
+    defer a.free(pixels);
+    try parent.trim();
+    // The 64 KiB forecast fails, but actual codec demand fits with the pixels.
+    try pipeline.preprocessEncodedBatchInto(pixels, &.{@import("antfly_documents").fixtures.get("one-pixel.png")}, &parent);
+    try std.testing.expect(failure.snapshot() == null);
+    var rgba = [_]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+    try pipeline.preprocessRasterBatchInto(pixels, &.{.{ .bytes = &rgba, .width = 2, .height = 2, .stride_bytes = 8 }}, &parent);
+    try std.testing.expect(failure.snapshot() == null);
+    // Only the parent pixels remain after codec permits are retired.
+    try std.testing.expectEqual(try parent.ownedHostBytesFor(session), controller.snapshot().hostTotalBytes());
+}
+
+test "reading decoder preparation is admitted before dispatch and cleans partial buffers" {
+    var controller = admission_memory.AdmissionController{};
+    const session = backends.Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 64 * 1024, .scratch_limit_bytes = 64 * 1024 }, .static_workspace_bytes = 1, .check_live_memory = false } };
+    var pipeline = ReadingPipeline.init(std.testing.allocator, session, session, undefined, .{ .max_length = 8192 }, null);
+    var parent = @import("preprocessing_memory.zig").Scope.child(std.testing.allocator, session, null);
+    defer parent.deinit();
+    const values = try std.testing.allocator.alloc(f32, 4096);
+    defer std.testing.allocator.free(values);
+    var output = try backends.Tensor.initFloat32(std.testing.allocator, "encoder_hidden", &.{ 1, 4096, 1 }, values);
+    defer output.deinit();
+    try std.testing.expectError(error.ResourceLimitExceeded, pipeline.decodeFromEncoderOutputs(&stage_runtime.EncoderOutputs{ .host = @constCast(&[_]backends.Tensor{output}) }, null, &parent));
+    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().hostTotalBytes());
+}
+
+fn checkPreparedDecoder(a: std.mem.Allocator) !void {
+    const Fixture = struct {
+        calls: usize = 0,
+        fn info(_: *anyopaque) []const backends.TensorInfo {
+            return &.{
+                .{ .name = "encoder_attention_mask", .dtype = .i64, .shape = &.{ 1, 2 } },
+                .{ .name = "decoder_attention_mask", .dtype = .i64, .shape = &.{ 1, -1 } },
+                .{ .name = "input_ids", .dtype = .i64, .shape = &.{ 1, -1 } },
+                .{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 1, 2, 1 } },
+            };
+        }
+        fn out(_: *anyopaque) []const backends.TensorInfo {
+            return &.{.{ .name = "logits", .dtype = .f32, .shape = &.{ 1, -1, 3 } }};
+        }
+        fn run(raw: *anyopaque, inputs: []const backends.Tensor, heap: std.mem.Allocator) ![]backends.Tensor {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(@as(usize, 4), inputs.len);
+            try std.testing.expectEqualStrings("encoder_attention_mask", inputs[0].name);
+            try std.testing.expectEqualSlices(i64, &.{ 1, 1 }, inputs[0].asInt64());
+            try std.testing.expectEqualStrings("decoder_attention_mask", inputs[1].name);
+            try std.testing.expectEqualStrings("input_ids", inputs[2].name);
+            try std.testing.expectEqualStrings("encoder_hidden_states", inputs[3].name);
+            try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, inputs[3].asFloat32());
+            const ids = inputs[2].asInt64();
+            try std.testing.expectEqualSlices(i64, if (self.calls == 1) &.{0} else &.{ 0, 1 }, ids);
+            try std.testing.expectEqual(ids.len, inputs[1].asInt64().len);
+            for (inputs[1].asInt64()) |value| try std.testing.expectEqual(@as(i64, 1), value);
+            const n = inputs[2].shape[1];
+            const values = try heap.alloc(f32, @as(usize, @intCast(n)) * 3);
+            defer heap.free(values);
+            @memset(values, 0);
+            values[values.len - 3 + @as(usize, if (n == 1) 1 else 2)] = 1;
+            const output = try heap.alloc(backends.Tensor, 1);
+            errdefer heap.free(output);
+            output[0] = try backends.Tensor.initFloat32(heap, "logits", &.{ 1, n, 3 }, values);
+            return output;
+        }
+        fn backend(_: *anyopaque) backends.BackendType {
+            return .native;
+        }
+        fn close(_: *anyopaque) void {}
+        fn decode(_: *anyopaque, heap: std.mem.Allocator, ids: []const i32) ![]u8 {
+            try std.testing.expectEqualSlices(i32, &.{1}, ids);
+            return heap.dupe(u8, "hello");
+        }
+    };
+    var fixture = Fixture{};
+    var controller = admission_memory.AdmissionController{};
+    defer std.debug.assert(controller.snapshot().hostTotalBytes() == 0);
+    const session = backends.Session{ .ptr = &fixture, .vtable = &.{ .run = Fixture.run, .inputInfo = Fixture.info, .outputInfo = Fixture.out, .backend = Fixture.backend, .close = Fixture.close }, .run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1024 * 1024, .scratch_limit_bytes = 1024 * 1024 }, .static_workspace_bytes = 4096, .check_live_memory = false } };
+    var tokenizer_table: tokenizer_mod.Tokenizer.VTable = undefined;
+    tokenizer_table.decode = Fixture.decode;
+    var pipeline = ReadingPipeline.init(a, session, session, .{ .ptr = undefined, .vtable = &tokenizer_table }, .{ .max_length = 4, .decoder_start_token_id = 0 }, null);
+    var parent = @import("preprocessing_memory.zig").Scope.child(a, session, null);
+    defer parent.deinit();
+    var encoder = try backends.Tensor.initFloat32(a, "encoder_hidden_states", &.{ 1, 2, 1 }, &.{ 1, 2 });
+    defer encoder.deinit();
+    var result = try pipeline.decodeFromEncoderOutputs(&stage_runtime.EncoderOutputs{ .host = @constCast(&[_]backends.Tensor{encoder}) }, null, &parent);
+    defer result.deinit();
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+    try std.testing.expectEqualStrings("hello", result.text);
+    try std.testing.expect(result.storage != null);
+}
+
+test "reading prepared decoder executes masks and tokens with owned output and complete rollback" {
+    try checkPreparedDecoder(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkPreparedDecoder, .{});
+}
+
+fn checkReadingTextTransfer(allocator: std.mem.Allocator) !void {
+    const memory = @import("preprocessing_memory.zig");
+    for ([_]bool{ false, true }) |admitted| {
+        for ([_][]const u8{ " \ttext\r\n", " \r\n", "" }) |input| {
+            var controller = admission_memory.AdmissionController{};
+            const session = backends.Session{ .ptr = undefined, .vtable = undefined, .run_admission = if (admitted) .{ .controller = &controller, .backend_class = .cpu, .limits = .{}, .static_workspace_bytes = 0, .check_live_memory = false } else null };
+            var target = memory.Scope.child(allocator, session, null);
+            defer target.deinit();
+            const earlier = try (try target.allocator()).dupe(u8, "earlier document text");
+            try target.trim();
+            const owned = try memory.Owned.create(allocator, session, null, null);
+            var result = ReadResult{ .allocator = try owned.scope.allocator(), .storage = owned, .text = &.{} };
+            var result_live = true;
+            defer if (result_live) result.deinit();
+            result.text = try result.allocator.dupe(u8, input);
+            const expected = std.mem.trim(u8, input, " \t\r\n");
+            const original = result.text.ptr;
+            try owned.publish();
+            const before = controller.snapshot().host_scratch_bytes;
+            const text = (try result.takeTrimmedTextInto(&target)).?;
+            if (expected.len > 0) try std.testing.expectEqual(original, text.ptr);
+            try std.testing.expectEqualStrings(expected, text);
+            try std.testing.expect(controller.snapshot().host_scratch_bytes <= before);
+            if (expected.len > 0) try std.testing.expectEqual(before, controller.snapshot().host_scratch_bytes);
+            // Destroy the old frame before using or freeing the moved allocation.
+            result.deinit();
+            result_live = false;
+            try std.testing.expectEqualStrings(expected, text);
+            (try target.allocator()).free(text);
+            try std.testing.expectEqualStrings("earlier document text", earlier);
+            (try target.allocator()).free(earlier);
+            try target.trim();
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().hostTotalBytes());
+        }
+    }
+}
+
+test "reading owned text transfers without copying and survives source teardown" {
+    try checkReadingTextTransfer(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkReadingTextTransfer, .{});
+}
+
+test "reading text transfer rejects a different process ledger without changing source" {
+    const memory = @import("preprocessing_memory.zig");
+    var controllers = [_]admission_memory.AdmissionController{ .{}, .{} };
+    const session = backends.Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{ .controller = &controllers[0], .backend_class = .cpu, .limits = .{}, .static_workspace_bytes = 0, .check_live_memory = false } };
+    var target = memory.Scope.child(std.testing.allocator, session, null);
+    defer target.deinit();
+    const owned = try memory.Owned.create(std.testing.allocator, session, null, null);
+    var result = ReadResult{ .allocator = try owned.scope.allocator(), .storage = owned, .text = &.{} };
+    defer result.deinit();
+    result.text = try result.allocator.dupe(u8, " text ");
+    try owned.publish();
+    target.owner.session.?.run_admission.?.controller = &controllers[1];
+    const before = controllers[0].snapshot();
+    try std.testing.expectError(error.InvalidAdmissionLeaseReduction, result.takeTrimmedTextInto(&target));
+    try std.testing.expectEqualStrings(" text ", result.text);
+    try std.testing.expectEqualDeep(before, controllers[0].snapshot());
+    try std.testing.expectEqual(@as(usize, 0), controllers[1].snapshot().hostTotalBytes());
 }

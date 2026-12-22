@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -39,7 +40,20 @@ type Backend interface {
 	CancelRun(context.Context, string, string) (Run, error)
 }
 
-// ProcessingBackend is optional for older runtimes implementing acquisition only.
+// RankedService is optional for older runtimes implementing acquisition only.
+type RankedService interface {
+	RankedCatalog(context.Context, int, string) (RankedCatalog, error)
+	RankedSearch(context.Context, RankedRequest) (RankedResponse, error)
+}
+type InferenceBackend interface {
+	ManageInference(context.Context, *InferenceChange) (InferenceSettings, error)
+}
+type RankedBackend interface{ Federation() RankedService }
+
+type KnowledgeBackend interface {
+	QueryKnowledge(context.Context, string, KnowledgeRequest) (json.RawMessage, error)
+}
+
 type ProcessingBackend interface {
 	PreviewProcessing(context.Context, string, ProcessingPreset) (ProcessingPreview, error)
 	ProcessingJob(context.Context, string, ProcessingJobRequest) (map[string]any, error)
@@ -70,6 +84,7 @@ func Decode(w http.ResponseWriter, r *http.Request, value any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	d := json.NewDecoder(r.Body)
 	d.DisallowUnknownFields()
+	d.UseNumber()
 	if d.Decode(value) != nil || d.Decode(new(any)) != io.EOF {
 		return Failure(400, "invalid_request")
 	}
@@ -102,6 +117,56 @@ func page(r *http.Request) (int, string, error) {
 	return limit, cursor, nil
 }
 
+// sourcePrecondition accepts one strong entity tag or a bare revision.
+func sourcePrecondition(values []string) (string, error) {
+	if len(values) != 1 {
+		return "", Failure(400, "invalid_precondition")
+	}
+	revision := strings.TrimSpace(values[0])
+	if strings.HasPrefix(revision, "W/") || revision == "*" {
+		return "", Failure(400, "invalid_precondition")
+	}
+	if len(revision) >= 2 && revision[0] == '"' && revision[len(revision)-1] == '"' {
+		revision = revision[1 : len(revision)-1]
+	}
+	if revision == "" || strings.ContainsAny(revision, "\", \t\r\n") {
+		return "", Failure(400, "invalid_precondition")
+	}
+	return revision, nil
+}
+
+// putSourceConditionally applies at most one of If-Match (revision) or
+// If-None-Match: * (create-only). Malformed preconditions are rejected before
+// the backend's precondition support is checked.
+func putSourceConditionally(ctx context.Context, b Backend, source Source, h http.Header) (Source, error) {
+	ifMatch, ifNoneMatch := h.Values("If-Match"), h.Values("If-None-Match")
+	switch {
+	case ifMatch != nil && ifNoneMatch != nil:
+		return Source{}, Failure(400, "invalid_precondition")
+	case ifMatch == nil && ifNoneMatch == nil:
+		return b.PutSource(ctx, source)
+	}
+	var revision string
+	if ifNoneMatch != nil {
+		if len(ifNoneMatch) != 1 || strings.TrimSpace(ifNoneMatch[0]) != "*" {
+			return Source{}, Failure(400, "invalid_precondition")
+		}
+	} else {
+		var err error
+		if revision, err = sourcePrecondition(ifMatch); err != nil {
+			return Source{}, err
+		}
+	}
+	backend, ok := b.(PreconditionBackend)
+	if !ok {
+		return Source{}, Failure(501, "revision_preconditions_unsupported")
+	}
+	if ifNoneMatch != nil {
+		return backend.PutSourceIfAbsent(ctx, source)
+	}
+	return backend.PutSourceIfMatch(ctx, source, revision)
+}
+
 // Handler expects a base-relative path. The caller mounts and authenticates it.
 // Route validation and JSON/error semantics are shared by both hosting runtimes.
 func Handler(b Backend) http.Handler {
@@ -111,8 +176,49 @@ func Handler(b Backend) http.Handler {
 		var err error
 		status := 200
 		switch {
+		case r.URL.Path == "/inference" && (r.Method == "GET" || r.Method == "POST"):
+			backend, ok := b.(InferenceBackend)
+			if !ok {
+				err = Failure(501, "inference_unsupported")
+				break
+			}
+			var change *InferenceChange
+			if r.Method == "POST" {
+				change = new(InferenceChange)
+				if err = Decode(w, r, change); err != nil {
+					break
+				}
+				if change.Action == "" {
+					err = Failure(400, "missing_action")
+					break
+				}
+			}
+			result, err = backend.ManageInference(r.Context(), change)
 		case r.URL.Path == "/capabilities" && r.Method == http.MethodGet:
 			result, err = b.Capabilities(r.Context())
+		case r.URL.Path == "/search/catalog" && r.Method == http.MethodGet, r.URL.Path == "/search" && r.Method == http.MethodPost:
+			backend, ok := b.(RankedBackend)
+			if !ok {
+				err = Failure(501, "federation_unsupported")
+				break
+			}
+			if r.Method == http.MethodGet {
+				n, c, e := page(r)
+				if e != nil {
+					err = e
+					break
+				}
+				result, err = backend.Federation().RankedCatalog(r.Context(), n, c)
+			} else {
+				var input RankedRequest
+				if err = Decode(w, r, &input); err == nil {
+					response, searchErr := backend.Federation().RankedSearch(r.Context(), input)
+					result, err = response, searchErr
+					if err != nil && len(response.Outcomes) == 1 && response.Outcomes[0].RetryAfter > 0 {
+						w.Header().Set("Retry-After", strconv.Itoa(response.Outcomes[0].RetryAfter))
+					}
+				}
+			}
 		case r.URL.Path == "/sources" && r.Method == http.MethodGet:
 			n, c, e := page(r)
 			if e != nil {
@@ -123,10 +229,31 @@ func Handler(b Backend) http.Handler {
 		case len(parts) >= 2 && parts[0] == "sources" && validID(parts[1]):
 			id := parts[1]
 			switch {
+			case len(parts) == 3 && parts[2] == "knowledge-query" && r.Method == http.MethodPost:
+				backend, ok := b.(KnowledgeBackend)
+				if !ok {
+					err = Failure(501, "knowledge_unsupported")
+					break
+				}
+				var input KnowledgeRequest
+				if err = Decode(w, r, &input); err == nil {
+					result, err = backend.QueryKnowledge(r.Context(), id, input)
+				}
 			case len(parts) == 2:
 				switch r.Method {
 				case http.MethodGet:
-					result, err = b.GetSource(r.Context(), id)
+					switch view := r.URL.Query().Get("view"); view {
+					case "", "full":
+						result, err = b.GetSource(r.Context(), id)
+					case "declaration":
+						if declarations, ok := b.(DeclarationBackend); ok {
+							result, err = declarations.GetSourceDeclaration(r.Context(), id)
+						} else {
+							result, err = b.GetSource(r.Context(), id)
+						}
+					default:
+						err = Failure(400, "invalid_source_view")
+					}
 				case http.MethodPut:
 					var source Source
 					if err = Decode(w, r, &source); err != nil {
@@ -136,7 +263,18 @@ func Handler(b Backend) http.Handler {
 						err = Failure(400, "invalid_source")
 						break
 					}
-					result, err = b.PutSource(r.Context(), source)
+					for _, key := range ReservedSourceConfigFields() {
+						if _, exists := source.Config[key]; exists {
+							err = Failure(400, "reserved_source_config_field")
+							break
+						}
+					}
+					if err != nil {
+						break
+					}
+					source.Revision = ""
+					source.ReconciliationStatus = nil
+					result, err = putSourceConditionally(r.Context(), b, source, r.Header)
 				case http.MethodDelete:
 					purge := r.URL.Query().Get("purge")
 					if purge != "" && purge != "true" && purge != "false" {
@@ -210,6 +348,19 @@ func Handler(b Backend) http.Handler {
 			WriteError(w, err)
 			return
 		}
+		switch value := result.(type) {
+		case Source:
+			value.Revision = SourceRevision(value)
+			w.Header().Set("ETag", strconv.Quote(value.Revision))
+			result = value
+		case SourcePage:
+			// The backend may retain its page; only mutate handler-owned sources.
+			value.Data = slices.Clone(value.Data)
+			for i := range value.Data {
+				value.Data[i].Revision = SourceRevision(value.Data[i])
+			}
+			result = value
+		}
 		WriteJSON(w, status, result)
 	})
 }
@@ -222,6 +373,8 @@ const SourcePageBudget = MaxResponseBytes - 1024
 // SourceBytes measures the actual wire representation, including JSON escaping.
 // Runtime adapters enforce the same budget before materializing a large page.
 func SourceBytes(source Source) (int, error) {
+	// Include the handler-owned fields before enforcing the transport budget.
+	source.Revision = SourceRevision(source)
 	raw, err := json.Marshal(source)
 	if err != nil {
 		return 0, err

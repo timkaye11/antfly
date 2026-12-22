@@ -34,6 +34,31 @@ pub fn runFromIterator(init: std.process.Init, iterator: *std.process.Args.Itera
         printUsage();
         return;
     }
+    if (std.mem.eql(u8, kind, "recover-vector-block")) {
+        const damaged = iterator.next() orelse return error.InvalidArguments;
+        const references = iterator.next() orelse return error.InvalidArguments;
+        const donors = iterator.next() orelse return error.InvalidArguments;
+        const output = iterator.next() orelse return error.InvalidArguments;
+        if (iterator.next() != null) return error.InvalidArguments;
+        const recovery = @import("antfly_local_sources").storage_vector_block_store.recovery;
+        const repaired = try recovery.recover(init.gpa, init.io, damaged, references, donors, output);
+        std.debug.print("Recovered {d} authenticated source vectors. Output: {s}\n", .{ repaired, output });
+        return;
+    }
+    if (std.mem.eql(u8, kind, "provision-pgwire-spool")) {
+        const directory = iterator.next() orelse return error.InvalidArguments;
+        if (!std.fs.path.isAbsolute(directory) or iterator.next() != null) return error.InvalidArguments;
+        const volume = try std.Io.Dir.cwd().openDir(init.io, directory, .{ .follow_symlinks = false });
+        volume.close(init.io);
+        var files = try @import("../serverless/artifacts/fs_store.zig").FsStore.initExisting(init.gpa, directory);
+        defer files.deinit();
+        const store = try files.spoolArtifactStore(.{});
+        var buffer: [128]u8 = undefined;
+        var stdout = std.Io.File.stdout().writer(init.io, &buffer);
+        try stdout.interface.print("{s}\n", .{std.fmt.bytesToHex(&store.namespace_identity.?, .lower)});
+        try stdout.interface.flush();
+        return;
+    }
     if (!std.mem.eql(u8, kind, "migrate")) return error.InvalidArguments;
     const alloc = init.arena.allocator();
     var arguments: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -166,6 +191,8 @@ fn printProgress(_: ?*anyopaque, raw: []const u8) !void {
 }
 
 fn printUsage() void {
+    std.debug.print("Usage: antfly storage recover-vector-block <damaged.afvb> <vector-blocks-dir> <source-vectors-dir> <new-output-file>\n", .{});
+    std.debug.print("Usage: antfly storage provision-pgwire-spool <absolute-directory>\n", .{});
     std.debug.print(
         \\usage: antfly storage migrate --table NAME --to vector-store --job ID [options]
         \\

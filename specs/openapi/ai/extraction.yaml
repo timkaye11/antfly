@@ -6,6 +6,24 @@ info:
 paths: {}
 components:
   schemas:
+    AudioDiarizationOptions:
+      type: object
+      additionalProperties: false
+      description: "Speaker diarization of a recording: SPEAKER_00, ... in order of first appearance, at most 8, with overlapping speech reported. Present (even empty) enables it."
+      properties:
+        model:
+          type: string
+          minLength: 1
+          description: "Diarization model registry reference. Defaults to nvidia/Nemotron-3-Diarization."
+        model_identity:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: "Optional SHA-256 pin of the diarization model revision."
+        max_speakers:
+          type: integer
+          minimum: 1
+          maximum: 8
+          description: "Speakers reported, at most the model's limit (8). Voices beyond the limit are left unlabelled."
     ExtractionProvider:
       type: string
       enum:
@@ -294,6 +312,11 @@ components:
             - str
             - list
             x-go-type-skip-optional-pointer: false
+          require_literal:
+            type: boolean
+            default: false
+            description: Only admit choices mentioned literally in the input for GLiNER boundary extraction. Requires choices or enum.
+            x-go-type-skip-optional-pointer: false
           choices:
             type: array
             minItems: 2
@@ -553,7 +576,7 @@ components:
     AudioReadOptions:
       type: object
       additionalProperties: false
-      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language, timestamps and diarization requests. No backend is substituted to satisfy an option.
+      description: Recognition options, checked against every selected backend and fallback before inference. Whisper supports all options and pause-aware windowing of long recordings. Gemma supports transcription up to 30 seconds and rejects language and timestamps; diarization labels its phrases as a whole. No backend is substituted to satisfy an option.
       properties:
         language:
           type: string
@@ -564,9 +587,9 @@ components:
           x-go-type-skip-optional-pointer: false
           description: Request phrase timestamps in milliseconds relative to the original source recording. Defaults to false. Does not imply word alignment.
         diarization:
-          type: boolean
           x-go-type-skip-optional-pointer: false
-          description: Request speaker labels and temporal segments. Defaults to false. Whisper requires the local speaker embedding model; unavailable models cause an explicit error. Implies timestamp decoding.
+          description: Request speaker labels (SPEAKER_00, ... in order of first appearance) from the local diarizer, independent of the recognizer. Present (even empty) enables it; implies timestamp decoding. Overlapping speech is reported per segment. At most 8 speakers are separated. A missing diarization model is an explicit error.
+          $ref: '#/components/schemas/AudioDiarizationOptions'
     ExtractionRequest:
       type: object
       description: Atomic extraction request. Supply exactly one of inputs, documents or read_artifact. Every input is validated before inference; failures return no partial data.
@@ -605,6 +628,15 @@ components:
           $ref: '#/components/schemas/ExtractionSchema'
         options:
           $ref: '#/components/schemas/ExtractionOptions'
+        read_cache_dtype:
+          type: string
+          enum: [f16, polar4, turbo3]
+          description: |
+            Optional attention cache format for the native LightOnOCR-3 reader
+            used by the documents input. The experimental polar4 and turbo3
+            formats require supported CUDA attention geometry. Applies to OCR
+            performed for this request. Existing read artifacts reuse their
+            published text and do not accept this option.
     ExtractionEntity:
       type: object
       required:
@@ -688,10 +720,48 @@ components:
         score:
           type: number
           format: float
+    ExtractionModelAttribution:
+      type: object
+      required: [alias, provider, model]
+      properties:
+        alias:
+          type: string
+          description: Model selector configured for the producing or verifying leaf.
+        provider:
+          type: string
+        model:
+          type: string
+          description: Concrete model and variant when verified or reported by the execution owner.
+        revision:
+          type: string
+        revision_source:
+          type: string
+          enum: [configured, verified_installation, user_declared]
+        identity:
+          type: string
+          description: Model configuration fingerprint captured for the execution.
+    ExtractionProvenance:
+      type: object
+      required: [version, producer]
+      properties:
+        version:
+          type: integer
+          enum: [1]
+        producer:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+        verifiers:
+          type: array
+          maxItems: 16
+          items:
+            $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Independent models that corroborated the accepted result.
     ExtractionObject:
       type: object
       properties:
         model: { type: string }
+        extraction_provenance:
+          $ref: '#/components/schemas/ExtractionProvenance'
+          description: Model attribution for the accepted extraction row and its fields.
         probability_source:
           type: string
           enum: [token_logprobs, verdict]
@@ -753,6 +823,9 @@ components:
           - extraction
         model:
           type: string
+        model_attribution:
+          $ref: '#/components/schemas/ExtractionModelAttribution'
+          description: Shared producing model for direct extraction rows without per-row provenance.
         schema_version:
           allOf:
           - $ref: '#/components/schemas/ExtractionSchemaVersion'

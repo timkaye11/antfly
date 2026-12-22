@@ -15,7 +15,7 @@
 
 const std = @import("std");
 const gpt_arch = @import("../architectures/gpt.zig");
-const model_runtime = @import("../graph/model_runtime.zig");
+const model_runtime = @import("../execution/model_runtime.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
 const c_std = std.c;
@@ -56,15 +56,15 @@ fn monotonicNowNs() u64 {
 }
 
 fn preparedTailDisabled() bool {
-    const value = c_std.getenv("TERMITE_METAL_DISABLE_PREPARED_TAIL") orelse return false;
+    const value = c_std.getenv("ANTFLY_METAL_DISABLE_PREPARED_TAIL") orelse return false;
     const slice = std.mem.span(value);
     return slice.len > 0 and !std.mem.eql(u8, slice, "0");
 }
 
 pub fn repackQualityRawLogitsEnabled() bool {
-    const value = c_std.getenv("TERMITE_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS") orelse return false;
+    const value = c_std.getenv("ANTFLY_METAL_LM_HEAD_Q4_REPACK_QUALITY_RAW_LOGITS") orelse return false;
     if (!std.mem.eql(u8, std.mem.span(value), "1")) return false;
-    const dump_path = c_std.getenv("TERMITE_METAL_DUMP_GENERATE_LOGITS_F32") orelse return false;
+    const dump_path = c_std.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") orelse return false;
     return std.mem.span(dump_path).len != 0;
 }
 
@@ -179,7 +179,7 @@ pub fn forwardGreedyFromFinalHidden(
     defer cb.free(lm_head_weight);
 
     started_at = monotonicNowNs();
-    if (gpt_arch.canUseFastGreedyArgmaxForConfig(gpt_config)) {
+    if (gpt_config.suppressTokenIds().len == 0 and gpt_arch.canUseFastGreedyArgmaxForConfig(gpt_config)) {
         if (try applyFinalNormLinearArgmax(
             cb,
             norm_kind,
@@ -214,6 +214,11 @@ pub fn forwardGreedyFromFinalHidden(
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.greedy_fallback_norm_nanos += finished_at - started_at;
     defer cb.free(final_norm);
+    if (gpt_config.suppressTokenIds().len != 0) {
+        const selected = try gpt_arch.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, gpt_config, .{ .hidden = final_norm, .total_rows = 1 });
+        defer if (selected.token_tensor) |token| cb.free(token);
+        return @intCast(selected.token_id);
+    }
 
     started_at = monotonicNowNs();
     const logits = try cb.linearNoBias(final_norm, lm_head_weight, 1, gpt_config.hidden_size, gpt_config.vocab_size);
@@ -222,7 +227,7 @@ pub fn forwardGreedyFromFinalHidden(
     defer cb.free(logits);
 
     started_at = monotonicNowNs();
-    if (gpt_arch.canUseFastGreedyArgmaxForConfig(gpt_config)) {
+    if (gpt_config.suppressTokenIds().len == 0 and gpt_arch.canUseFastGreedyArgmaxForConfig(gpt_config)) {
         if (try cb.argmaxLastRow(logits, 1, gpt_config.vocab_size)) |argmax_id| {
             finished_at = monotonicNowNs();
             if (finished_at > started_at) timing_stats.greedy_fallback_host_nanos += finished_at - started_at;
@@ -240,21 +245,6 @@ pub fn forwardGreedyFromFinalHidden(
     finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.greedy_fallback_host_nanos += finished_at - started_at;
     return @intCast(best_idx);
-}
-
-fn greedyResultFromTokenTensor(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    token: ops.CT,
-) !gpt_arch.GreedyDeviceTokenResult {
-    errdefer cb.free(token);
-    const ids = try cb.toFloat32(token, allocator);
-    defer allocator.free(ids);
-    if (ids.len != 1 or ids[0] < 0) return error.InvalidTensorShape;
-    return .{
-        .token_id = @intFromFloat(ids[0]),
-        .token_tensor = token,
-    };
 }
 
 fn greedyTokenTensorFromFinalHidden(
@@ -318,20 +308,14 @@ pub fn forwardGreedyTokenTensorFromFinalHidden(
     final_hidden: ops.CT,
     norm_kind: FinalNormKind,
     norm_slot: usize,
-) !?gpt_arch.GreedyDeviceTokenResult {
-    const token_tensor = (try greedyTokenTensorFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        norm_kind,
-        norm_slot,
-    )) orelse return null;
-
-    const started_at = monotonicNowNs();
-    const result = try greedyResultFromTokenTensor(cb, allocator, token_tensor);
-    const finished_at = monotonicNowNs();
-    if (finished_at > started_at) timing_stats.greedy_fallback_host_nanos += finished_at - started_at;
-    return result;
+) !gpt_arch.GreedyDeviceTokenResult {
+    // Preserve one normalization and one shared greedy owner. A missing
+    // prepared slot changes how this tail completes, never whether the
+    // already-executed prefix must run again.
+    const normalized = (try applyFinalNorm(cb, norm_kind, norm_slot, final_hidden, gpt_config.hidden_size, gpt_config.norm_eps)) orelse
+        try gpt_arch.applyFinalNorm(cb, allocator, gpt_config, final_hidden);
+    defer cb.free(normalized);
+    return try gpt_arch.greedyLastTokenTensorFromFinalHiddenRetain(cb, allocator, gpt_config, .{ .hidden = normalized, .total_rows = 1 });
 }
 
 pub fn forwardGreedyTokenTensorOnlyFromFinalHidden(
@@ -350,13 +334,14 @@ pub fn forwardGreedyTokenTensorOnlyFromFinalHidden(
     );
 }
 
-pub fn forwardLogitsTensorFromFinalHidden(
+fn forwardLogitsTensorFromFinalHidden(
     cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
     gpt_config: gpt_mod.Config,
     final_hidden: ops.CT,
     norm_kind: FinalNormKind,
     norm_slot: usize,
-) !?ops.CT {
+) !ops.CT {
     timing_stats.logits_calls += 1;
     var started_at = monotonicNowNs();
     const final_norm = (try applyFinalNorm(
@@ -366,7 +351,7 @@ pub fn forwardLogitsTensorFromFinalHidden(
         final_hidden,
         gpt_config.hidden_size,
         gpt_config.norm_eps,
-    )) orelse return null;
+    )) orelse try gpt_arch.applyFinalNorm(cb, allocator, gpt_config, final_hidden);
     var finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.logits_norm_nanos += finished_at - started_at;
     defer cb.free(final_norm);
@@ -384,7 +369,23 @@ pub fn forwardLogitsTensorFromFinalHidden(
     return logits;
 }
 
-pub fn forwardPreparedLogitsTensorFromFinalHidden(
+/// The prefix already submitted. A prepared-head miss completes using the
+/// same resident row and the ordinary vocabulary projection.
+pub fn completePreparedLogits(
+    cb: *const ops.ComputeBackend,
+    allocator: std.mem.Allocator,
+    gpt_config: gpt_mod.Config,
+    final_hidden: ops.CT,
+    norm_kind: FinalNormKind,
+    norm_slot: usize,
+    lm_head_slot: usize,
+) !ops.CT {
+    if (try forwardPreparedLogitsTensorFromFinalHidden(cb, gpt_config, final_hidden, norm_kind, norm_slot, lm_head_slot)) |logits|
+        return logits;
+    return forwardLogitsTensorFromFinalHidden(cb, allocator, gpt_config, final_hidden, norm_kind, norm_slot);
+}
+
+fn forwardPreparedLogitsTensorFromFinalHidden(
     cb: *const ops.ComputeBackend,
     gpt_config: gpt_mod.Config,
     final_hidden: ops.CT,
@@ -486,13 +487,7 @@ pub fn forwardSampledFromFinalHidden(
 ) !?i64 {
     timing_stats.sampled_calls += 1;
     var started_at = monotonicNowNs();
-    const logits = (try forwardLogitsTensorFromFinalHidden(
-        cb,
-        gpt_config,
-        final_hidden,
-        norm_kind,
-        norm_slot,
-    )) orelse return null;
+    const logits = try forwardLogitsTensorFromFinalHidden(cb, allocator, gpt_config, final_hidden, norm_kind, norm_slot);
     var finished_at = monotonicNowNs();
     if (finished_at > started_at) timing_stats.sampled_logits_nanos += finished_at - started_at;
     defer cb.free(logits);

@@ -26,6 +26,7 @@ const generating_openapi = @import("antfly_generating_openapi");
 const indexes_openapi = @import("antfly_indexes_openapi");
 const metadata_openapi = @import("antfly_metadata_openapi");
 const generating = @import("antfly_generating");
+const agent_context = @import("agent_context.zig");
 const platform_time = @import("antfly_platform").time;
 const query_api = @import("antfly_local_sources").api_query;
 const query_contract = @import("antfly_local_sources").api_query_contract;
@@ -364,6 +365,7 @@ pub const GenerationRunner = struct {
     vtable: *const VTable,
 
     pub const VTable = struct {
+        check: ?*const fn (*anyopaque) anyerror!void = null,
         execute_chain: *const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -372,13 +374,24 @@ pub const GenerationRunner = struct {
         ) anyerror!generating.GenerateResult,
     };
 
+    pub fn check(self: GenerationRunner) !void {
+        if (self.vtable.check) |check_fn| try check_fn(self.ptr);
+    }
+    pub fn control(self: GenerationRunner) agent_context.context.preparation.Control {
+        return .{ .ptr = self.ptr, .check_fn = self.vtable.check };
+    }
+
     pub fn executeChain(
         self: GenerationRunner,
         alloc: std.mem.Allocator,
         chain: []const generating.ChainLink,
         messages: []const generating.ChatMessage,
     ) !generating.GenerateResult {
-        return try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        try self.check();
+        var result = try self.vtable.execute_chain(self.ptr, alloc, chain, messages);
+        errdefer result.deinit();
+        try self.check();
+        return result;
     }
 };
 
@@ -431,18 +444,28 @@ const LiveEmitter = struct {
         }
     }
 
-    fn emitStep(self: *LiveEmitter, step: AgentStep) !void {
-        if (self.sink == null) return;
-        const step_id = try std.fmt.allocPrint(self.alloc, "step_{d}", .{self.next_step_index});
-        defer self.alloc.free(step_id);
+    fn startStep(self: *LiveEmitter, step: AgentStep) !?usize {
+        if (self.sink == null) return null;
+        const index = self.next_step_index;
         self.next_step_index += 1;
-
+        const id = try std.fmt.allocPrint(self.alloc, "step_{d}", .{index});
+        defer self.alloc.free(id);
         try self.emitValue("step_started", .{
-            .id = step_id,
+            .id = id,
             .kind = step.kind,
             .name = step.name,
             .action = step.action,
         });
+        return index;
+    }
+
+    fn emitStep(self: *LiveEmitter, step: AgentStep) !void {
+        try self.completeStep(try self.startStep(step), step);
+    }
+
+    fn completeStep(self: *LiveEmitter, index: ?usize, step: AgentStep) !void {
+        const step_id = try std.fmt.allocPrint(self.alloc, "step_{d}", .{index orelse return});
+        defer self.alloc.free(step_id);
 
         if (std.mem.eql(u8, step.name, "pipeline")) {
             if (self.replay_result) |result| try self.emitHits(result.hits, result.strategy_used == .tree or hasTreeHits(result.hits));
@@ -662,27 +685,19 @@ fn failAgentResult(
 ) !EncodedResponse {
     try live.finishPipeline(true);
     if (format == .json) return err;
-    if (if (kind == .retrieval) retryableReadFailure(err) else null) |payload| {
-        try live.emitValue("error", payload);
-        return .{
-            .content_type = "text/event-stream",
-            .body = if (live.sink != null) try alloc.dupe(u8, "") else try encodeSseError(alloc, payload),
-        };
-    }
-    if (err == error.GenerationCapacityUnavailable) {
-        const payload = connections_api.generationCapacityFailure();
-        try live.emitValue("error", payload);
-        return .{
-            .content_type = "text/event-stream",
-            .body = if (live.sink != null) try alloc.dupe(u8, "") else try encodeSseError(alloc, payload),
-        };
-    }
-    // Generation callbacks may originate in a separately compiled runtime.
+    if (agent_context.failure(err)) |detail| return sseFailureResult(alloc, live, detail.payload(err));
+    if (if (kind == .retrieval) retryableReadFailure(err) else null) |payload| return sseFailureResult(alloc, live, payload);
+    if (err == error.GenerationCapacityUnavailable) return sseFailureResult(alloc, live, connections_api.generationCapacityFailure());
+    // Only explicitly classified public errors cross the generation boundary.
     const name = if (kind == .generation) "GenerationFailed" else @errorName(err);
-    try live.emitValue("error", .{ .@"error" = name });
+    return sseFailureResult(alloc, live, .{ .@"error" = name });
+}
+
+fn sseFailureResult(alloc: std.mem.Allocator, live: *LiveEmitter, payload: anytype) !EncodedResponse {
+    try live.emitValue("error", payload);
     return .{
         .content_type = "text/event-stream",
-        .body = if (live.sink != null) try alloc.dupe(u8, "") else try encodeSseError(alloc, .{ .@"error" = name }),
+        .body = if (live.sink != null) try alloc.dupe(u8, "") else try encodeSseError(alloc, payload),
     };
 }
 
@@ -772,7 +787,86 @@ fn executeInternal(
     exec_options: ExecuteOptions,
 ) !EncodedResponse {
     if (body.len == 0) return error.InvalidRetrievalAgentRequest;
+    // Stage-shaped queries lower to the ranked fields the agent plans and
+    // refines with, exactly as `/query` lowers them.
+    const lowered_body = try lowerStageShapedQueriesAlloc(alloc, body);
+    defer if (lowered_body) |owned| alloc.free(owned);
+    return executeLowered(alloc, runner, generation_runner, lowered_body orelse body, event_sink, exec_options);
+}
 
+/// Lowers each `queries[i]` written in the stage shape (`text`, `vector`,
+/// `retrievers`, `rerank`, ...). The agent refines one ranked list per query,
+/// so a query that lowers to several fused lists is refused; split it into
+/// separate queries instead. Null when no query uses the stage shape.
+fn lowerStageShapedQueriesAlloc(alloc: std.mem.Allocator, body: []const u8) !?[]u8 {
+    if (!query_contract.mayUsePublicQueryShape(body)) return null;
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (root != .object) return null;
+    const queries = root.object.getPtr("queries") orelse return null;
+    if (queries.* != .array) return null;
+    var changed = false;
+    for (queries.array.items) |*query| {
+        if (query.* != .object) continue;
+        const encoded = try std.json.Stringify.valueAlloc(arena, query.*, .{});
+        const lowered = (query_contract.lowerPublicQueryShapeAlloc(arena, encoded) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidRetrievalAgentRequest,
+        }) orelse continue;
+        const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, lowered, .{ .parse_numbers = false });
+        if (value != .object) return error.InvalidRetrievalAgentRequest;
+        for (value.object.keys()) |key| if (key.len != 0 and key[0] == '_') return error.UnsupportedRetrievalAgentRequest;
+        query.* = value;
+        changed = true;
+    }
+    if (!changed) return null;
+    return try std.json.Stringify.valueAlloc(alloc, root, .{});
+}
+
+test "retrieval agent lowers stage-shaped queries to the lists it refines" {
+    const a = std.testing.allocator;
+    const lowered = (try lowerStageShapedQueriesAlloc(a,
+        \\{"query":"How do I configure OAuth?","queries":[
+        \\ {"table":"docs","text":"oauth","query":{"term":{"field":"kind","value":1.12345678901234567890123456}},"limit":5},
+        \\ {"table":"docs","semantic_search":"oauth","indexes":["emb"]}]}
+    )).?;
+    defer a.free(lowered);
+    try std.testing.expect(std.mem.indexOf(u8, lowered, "1.12345678901234567890123456") != null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, lowered, .{});
+    defer parsed.deinit();
+    // The natural-language question is the agent's own field, untouched.
+    try std.testing.expectEqualStrings("How do I configure OAuth?", parsed.value.object.get("query").?.string);
+    const first = parsed.value.object.get("queries").?.array.items[0].object;
+    try std.testing.expect(first.get("full_text_search") != null);
+    try std.testing.expect(first.get("text") == null);
+    // `query` keeps deciding membership, wrapped as a non-scoring filter.
+    try std.testing.expect(first.get("query").?.object.get("bool").?.object.get("filter") != null);
+    // Legacy queries pass through as written.
+    const second = parsed.value.object.get("queries").?.array.items[1].object;
+    try std.testing.expectEqualStrings("oauth", second.get("semantic_search").?.string);
+    // Bodies without stage keys are not rewritten.
+    try std.testing.expect(try lowerStageShapedQueriesAlloc(a, "{\"query\":\"q\",\"queries\":[{\"table\":\"t\",\"semantic_search\":\"q\"}]}") == null);
+    // Several fused lists cannot be refined as one; split them into queries.
+    try std.testing.expectError(error.UnsupportedRetrievalAgentRequest, lowerStageShapedQueriesAlloc(a,
+        \\{"query":"q","queries":[{"table":"t","retrievers":{
+        \\ "a":{"text":{"query":{"match":{"field":"body","text":"x"}}}},
+        \\ "b":{"text":{"query":{"match":{"field":"title","text":"x"}}}}}}]}
+    ));
+}
+
+fn executeLowered(
+    alloc: std.mem.Allocator,
+    runner: QueryRunner,
+    generation_runner: ?GenerationRunner,
+    body: []const u8,
+    event_sink: ?EventSink,
+    exec_options: ExecuteOptions,
+) !EncodedResponse {
     var parsed = std.json.parseFromSlice(metadata_openapi.RetrievalAgentRequest, alloc, body, .{}) catch {
         return error.InvalidRetrievalAgentRequest;
     };
@@ -842,7 +936,8 @@ fn executeInternal(
     }
 
     const retrieval_queries = request.queries;
-    if (retrieval_queries.len == 0 and !web_access) return error.InvalidRetrievalAgentRequest;
+    const supplied = retrieval_queries.len == 0 and !web_access;
+    if (supplied and (agentic_mode or request.context_management != null or request.messages == null or request.document_renderer != null or request.tools != null)) return error.InvalidRetrievalAgentRequest;
     if (request.query.len == 0) return error.InvalidRetrievalAgentRequest;
     if (raw_queries.len != retrieval_queries.len) return error.InvalidRetrievalAgentRequest;
     try validateRetrievalQueriesAllowedByTools(alloc, retrieval_queries, tool_policy, agentic_mode, web_access);
@@ -877,6 +972,21 @@ fn executeInternal(
 
     const classification_cfg = try parseClassificationConfig(request);
     const generation_cfg = try parseGenerationConfig(arena, request);
+    // Completed tool results are untrusted data. Never replay these messages
+    // as instructions, authorize a table, or run tools on their behalf.
+    if (supplied) {
+        const rows = request.messages.?;
+        if (generation_cfg == null or rows.len == 0 or rows.len > 20) return error.InvalidRetrievalAgentRequest;
+        for (rows, 1..) |row, i| {
+            const id = try std.fmt.allocPrint(arena, "{d}", .{i});
+            if (row.role != .tool or !std.mem.eql(u8, row.name orelse "", "source_search") or !std.mem.eql(u8, row.tool_call_id orelse "", id) or row.tool_calls != null or row.extra_content != null) return error.InvalidRetrievalAgentRequest;
+            const value = row.content orelse return error.InvalidRetrievalAgentRequest;
+            if (value != .string or value.string.len == 0 or value.string.len > 4096) return error.InvalidRetrievalAgentRequest;
+            var source: std.json.ArrayHashMap(std.json.Value) = .{};
+            try source.map.put(arena, "text", value);
+            try accumulateHits(arena, &hit_list, &seen_ids, &hit_tables, null, &.{.{ ._id = id, ._score = 1.0, ._source = source }});
+        }
+    }
     const followup_cfg = try parseFollowupConfig(request, generation_cfg != null);
     const eval_cfg = try parseEvalConfig(arena, request, generation_cfg != null);
     const confidence_enabled = try parseConfidenceEnabled(request, generation_cfg != null);
@@ -998,7 +1108,7 @@ fn executeInternal(
         }
     }
 
-    const action = if (model_directed)
+    const action = if (supplied) "accepted caller-supplied source evidence" else if (model_directed)
         "made authorized queries available to the model"
     else if (retrieval_queries.len == 1)
         try std.fmt.allocPrint(arena, "executed 1 retrieval query", .{})
@@ -1074,11 +1184,12 @@ fn executeInternal(
             }
         }
     }
-    if (!model_directed and planned_query_indices.items.len == 0) return error.UnsupportedRetrievalAgentRequest;
+    if (!supplied and !model_directed and planned_query_indices.items.len == 0) return error.UnsupportedRetrievalAgentRequest;
 
     var previous_query_hits: []const QueryHit = &.{};
 
     var model_budget_exhausted = false;
+    var context_events: std.ArrayListUnmanaged(metadata_openapi.AgentContextEvent) = .empty;
     var model_usage: ?metadata_openapi.RetrievalAgentUsage = null;
     if (model_directed) {
         const outcome = executeModelTools(alloc, arena, .{
@@ -1099,6 +1210,7 @@ fn executeInternal(
             .hit_tables = &hit_tables,
             .steps = &steps_list,
             .strategies = &strategies,
+            .context_events = &context_events,
             .live = &live,
         }) catch |err|
             return failAgentResult(alloc, format, &live, err, .retrieval);
@@ -1606,7 +1718,29 @@ fn executeInternal(
 
     if (if (!model_directed) generation_cfg else null) |cfg| {
         const exec = generation_runner orelse return error.UnsupportedRetrievalAgentRequest;
-        const messages = try buildGenerationMessages(arena, request.query, hit_list.items, cfg);
+        var selected_source_ids: []const []const u8 = &.{};
+        var messages = try buildGenerationMessagesWithSources(arena, request.query, hit_list.items, cfg, if (request.context_management != null) &selected_source_ids else null);
+        var generation_calls: i64 = 1;
+        if (request.context_management) |config| {
+            // The assembled retrieved context is data from completed retrieval.
+            // Preserve the live user query separately from that evidence.
+            const evidence = try agent_context.completedEvidence(arena, messages[0], messages[1], request.query);
+            const prior = try agent_context.publicHistory(arena, request.messages);
+            const source = try std.mem.concat(arena, generating.ChatMessage, &.{ evidence[0..1], prior, evidence[1..] });
+            const summary_limit = config.max_summary_batches orelse 8;
+            if (summary_limit < 1 or summary_limit > 32) return error.InvalidContextRequest;
+            var budget = AgentGenerationBudget{ .runner = exec, .used = 1, .limit = exec_options.budget.max_model_calls orelse (summary_limit + 1) };
+            const prepared = agent_context.prepareWithSources(arena, &budget, config, cfg.chain, source, .{}, exec.control(), &.{.{ .tool_call_id = "antfly_context_evidence", .source_ids = selected_source_ids }}) catch |err| {
+                // Preserve transport cancellation and provider-specific HTTP
+                // handling; only classified context errors become SSE payloads.
+                if (agent_context.failure(err) == null) return err;
+                return failAgentResult(alloc, format, &live, err, .generation);
+            };
+            messages = prepared.messages;
+            generation_calls = budget.used;
+            try context_events.append(arena, prepared.event);
+            try live.emitValue("context_management", prepared.event);
+        }
         var result = exec.executeChain(alloc, cfg.chain, messages) catch |err|
             return failAgentResult(alloc, format, &live, err, .generation);
         defer result.deinit();
@@ -1614,7 +1748,7 @@ fn executeInternal(
         try live.emitTextChunks("generation", generated_content.?);
         if (cfg.chain.len > 0) model_used = try arena.dupe(u8, cfg.chain[0].generator.model);
         // Pipeline generation is one model call; report it like the loop does.
-        model_usage = .{ .llm_calls = 1, .resources_retrieved = @intCast(hit_list.items.len) };
+        model_usage = .{ .llm_calls = generation_calls, .resources_retrieved = @intCast(hit_list.items.len) };
         try appendStep(arena, &steps_list, &live, .{
             .kind = .generation,
             .name = "generation",
@@ -1663,6 +1797,7 @@ fn executeInternal(
         .created_at = 0,
         .status = if (model_budget_exhausted) .incomplete else .completed,
         .usage = model_usage,
+        .context_management = if (context_events.items.len > 0) context_events.items else null,
         .hits = try hit_list.toOwnedSlice(arena),
         .steps = steps,
         .strategy_used = detectAggregateStrategy(strategies.items),
@@ -1690,8 +1825,29 @@ test "model-directed retrieval executes authorized tools and returns results to 
     const Fake = struct {
         turn: usize = 0,
         searches: usize = 0,
+        search_step_started: bool = false,
+        search_step_completed: bool = false,
+
+        fn emit(ptr: *anyopaque, alloc: std.mem.Allocator, name: []const u8, json: []const u8) !void {
+            const start = std.mem.eql(u8, name, "step_started");
+            const complete = std.mem.eql(u8, name, "step_completed");
+            if (!start and !complete) return;
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            if (!std.mem.eql(u8, parsed.value.object.get("name").?.string, "search")) return;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (start) {
+                try std.testing.expect(!self.search_step_started and self.searches == 0);
+                self.search_step_started = true;
+            } else {
+                try std.testing.expect(self.search_step_started and self.searches == 1);
+                self.search_step_completed = true;
+            }
+        }
+
         fn query(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, body: []const u8) !query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expect(self.search_step_started and !self.search_step_completed);
             self.searches += 1;
             try std.testing.expectEqualStrings("docs", table);
             // Model refinements must not replace mandatory table predicates.
@@ -1721,9 +1877,11 @@ test "model-directed retrieval executes authorized tools and returns results to 
     };
     var fake = Fake{};
     const body =
-        \\{"query":"Find the anatomy canary","stream":false,"max_internal_iterations":3,"generator":{"provider":"antfly","model":"ggml-org/gemma-4-E4B-it-GGUF","max_tokens":512,"temperature":0},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"match":"anatomy","field":"title"},"filter_query":{"term":"tenant-a","field":"tenant"},"limit":3}]}
+        \\{"query":"Find the anatomy canary","stream":false,"max_internal_iterations":3,"generator":{"provider":"antfly","model":"ggml-org/gemma-4-E4B-it-GGUF","max_tokens":512,"temperature":0},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"match":"anatomy","field":"title"},"filter_query":{"term":"tenant-a","field":"tenant"},"limit":3}]}
     ;
-    const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+    const response = try executeWithEventSink(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body, .{ .ptr = &fake, .emit_json_fn = Fake.emit });
+    const encoded = response.body;
+    try std.testing.expect(fake.search_step_completed);
     defer std.testing.allocator.free(encoded);
     var result = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
     defer result.deinit();
@@ -1838,7 +1996,7 @@ test "model-directed retrieval delegates full DSL refinement with a shared gener
         for ([_]i64{ 9, 8 }) |budget| {
             var fake = Fake{ .filter_only = filter_only };
             const body = try std.fmt.allocPrint(std.testing.allocator,
-                \\{{"query":"Find the canary","stream":false,"max_internal_iterations":{d},"generator":{{"provider":"antfly","model":"test"}},"steps":{{"generation":{{"enabled":true}}}},"queries":[{{"table":"docs","query":{{"bool":{{"must":[{{"match":"original","field":"title"}}],"filter":[{{"term":"tenant-a","field":"tenant"}}],"must_not":[{{"term":"draft","field":"status"}}]}}}},"fields":["title"],"limit":3}}]}}
+                \\{{"query":"Find the canary","stream":false,"max_internal_iterations":{d},"generator":{{"provider":"antfly","model":"test"}},"steps":{{"generation":{{}}}},"queries":[{{"table":"docs","query":{{"bool":{{"must":[{{"match":"original","field":"title"}}],"filter":[{{"term":"tenant-a","field":"tenant"}}],"must_not":[{{"term":"draft","field":"status"}}]}}}},"fields":["title"],"limit":3}}]}}
             , .{budget});
             defer std.testing.allocator.free(body);
             const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query, .build_query = Fake.build } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
@@ -1930,7 +2088,7 @@ test "model-directed nested planning reserves pending siblings within the shared
     for ([_]u4{ 1, 2, 4, 8, 3, 9 }) |mask| {
         var fake = Fake{ .builder_mask = mask };
         const body =
-            \\{"query":"Find evidence","queries":[{"table":"docs","full_text_search":{"match":"evidence","field":"title"}}],"stream":false,"max_internal_iterations":20,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true}}}
+            \\{"query":"Find evidence","queries":[{"table":"docs","full_text_search":{"match":"evidence","field":"title"}}],"stream":false,"max_internal_iterations":20,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{}}}
         ;
         const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query, .build_query = Fake.build } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
         defer std.testing.allocator.free(encoded);
@@ -1975,7 +2133,7 @@ test "model-directed retrieval never accepts an answer without evidence" {
     };
     var fake = Fake{};
     const body =
-        \\{"query":"Find facts","queries":[{"table":"docs"}],"stream":false,"max_internal_iterations":2,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true}}}
+        \\{"query":"Find facts","queries":[{"table":"docs"}],"stream":false,"max_internal_iterations":2,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{}}}
     ;
     const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
     defer std.testing.allocator.free(encoded);
@@ -1990,9 +2148,17 @@ const AgentGenerationBudget = struct {
     runner: GenerationRunner,
     used: i64 = 0,
     limit: i64,
+    reserved_destination_calls: i64 = 0,
+
+    pub fn executeChain(self: *@This(), alloc: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+        try self.runner.check();
+        if (self.used >= self.limit - self.reserved_destination_calls) return error.AgentToolLimitExceeded;
+        return generate(self, alloc, chain, messages);
+    }
 
     fn generate(ptr: *anyopaque, alloc: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
         const self: *@This() = @ptrCast(@alignCast(ptr));
+        try self.runner.check();
         if (self.used >= self.limit) return error.AgentToolLimitExceeded;
         self.used += 1;
         return self.runner.executeChain(alloc, chain, messages);
@@ -2045,6 +2211,7 @@ const ModelToolState = struct {
     steps: *std.ArrayListUnmanaged(AgentStep),
     strategies: *std.ArrayListUnmanaged(RetrievalStrategy),
     live: *LiveEmitter,
+    context_events: *std.ArrayListUnmanaged(metadata_openapi.AgentContextEvent),
 };
 
 fn executeModelTools(
@@ -2090,6 +2257,18 @@ fn executeModelTools(
     }
     const views = try arena.alloc(struct { query_index: usize, query_request: QueryRequest }, request.queries.len);
     for (views, request.queries, 0..) |*view, query, index| view.* = .{ .query_index = index, .query_request = modelQueryView(query) };
+    if (request.context_management != null) {
+        for (try agent_context.publicHistory(arena, request.messages)) |message| {
+            const encoded = try std.json.Stringify.valueAlloc(arena, message, .{});
+            if (encoded.len > history.limit_bytes -| history.bytes) return error.AgentContextLimitExceeded;
+            history.bytes += encoded.len;
+            if (message.tool_calls) |calls| for (calls) |call| {
+                if (history.ids.contains(call.id)) return error.InvalidAgentToolCall;
+                try history.ids.put(arena, call.id, {});
+            };
+            try history.messages.append(arena, message);
+        }
+    }
     try history.append(.user, try std.json.Stringify.valueAlloc(arena, .{
         .question = request.query,
         .authorized_queries = views,
@@ -2099,7 +2278,8 @@ fn executeModelTools(
     var outcome = ModelToolOutcome{ .model = base_chain[0].generator.model };
     var successful_searches: usize = 0;
     const rounds = if (request.require_decision_after) |limit| @min(max_rounds, @max(0, limit)) else max_rounds;
-    var budget = AgentGenerationBudget{ .runner = ctx.generator, .limit = rounds };
+    var budget = AgentGenerationBudget{ .runner = ctx.generator, .limit = @min(rounds, ctx.budget.max_model_calls orelse rounds) };
+    var context_state = agent_context.context.State{};
     const active_queries = try arena.dupe(RetrievalQueryRequest, request.queries);
     const executable = try arena.alloc(bool, request.queries.len);
     for (request.queries, executable, 0..) |query, *ready, index| ready.* = hasExecutablePlan(query) or agenticNavigation(request, index) != null;
@@ -2110,10 +2290,36 @@ fn executeModelTools(
     @memset(navigation, .{});
     var tool_context_tokens: usize = 0;
     const navigation_advanced = try arena.alloc(bool, request.queries.len);
-    while (budget.used < rounds) {
+    while (budget.used < budget.limit) {
         @memset(navigation_advanced, false);
         const chain = try agent_tools.withTools(arena, base_chain, try modelToolSchema(arena, executable, request, navigation, web_config != null, fetch_config != null));
-        var generated = AgentGenerationBudget.generate(&budget, alloc, chain, history.messages.items) catch |err| switch (err) {
+        var effective_messages: []const generating.ChatMessage = history.messages.items;
+        if (request.context_management) |config| {
+            budget.reserved_destination_calls = 1;
+            const prepared = agent_context.prepare(arena, &budget, config, chain, history.messages.items, context_state, budget.runner.control()) catch |err| switch (err) {
+                error.AgentToolLimitExceeded => {
+                    outcome.rounds = budget.used;
+                    outcome.exhausted = true;
+                    return outcome;
+                },
+                else => return err,
+            };
+            budget.reserved_destination_calls = 0;
+            if ((prepared.event.diagnostics.compacted_messages orelse 0) > 0) {
+                // Reclaim the accumulated tool allowance only after validated
+                // preparation. Authoritative results stay in history/hits.
+                tool_context_tokens = 0;
+                for (prepared.messages) |message| if (message.role == .tool) {
+                    if (message.content) |content| tool_context_tokens +|= agent_tools.estimateTokens(content.text);
+                };
+                if (prepared.next.memory) |memory| tool_context_tokens +|= agent_tools.estimateTokens(try agent_context.context.planner.renderMemory(arena, memory, .{}));
+            }
+            try state_ptrs.context_events.append(arena, prepared.event);
+            try live.emitValue("context_management", prepared.event);
+            context_state = prepared.next;
+            effective_messages = prepared.messages;
+        }
+        var generated = AgentGenerationBudget.generate(&budget, alloc, chain, effective_messages) catch |err| switch (err) {
             error.InvalidGeneratedToolArguments => {
                 outcome.rounds = budget.used;
                 try appendStep(arena, steps, live, .{ .kind = .planning, .name = "repair_tool_arguments", .action = "requested a corrected tool call after malformed model output", .status = .@"error" });
@@ -2300,28 +2506,35 @@ fn executeModelTools(
                 if (predicates[index].exclusion_query) |filter| try constraints.map.put(arena, "mandatory_exclusion", filter);
                 if (scope.indexes) |indexes| try constraints.map.put(arena, "allowed_indexes", (try std.json.parseFromSlice(std.json.Value, arena, try std.json.Stringify.valueAlloc(arena, indexes, .{}), .{})).value);
                 if (scope.full_text_index) |index_name| try constraints.map.put(arena, "full_text_index", .{ .string = index_name });
+                var plan_step: AgentStep = .{ .kind = .tool_call, .name = "build_query", .action = "planning a search", .status = .@"error" };
+                var details = JsonObject{};
+                try details.map.put(arena, "tool_call_id", .{ .string = call.id });
+                try details.map.put(arena, "query_index", .{ .integer = @intCast(index) });
+                plan_step.details = details;
+                const step_index = try live.startStep(plan_step);
                 const built = runner.buildQuery(arena, .{
                     .intent = args.value.intent,
                     .table = scope.table,
                     .constraints = constraints,
                     .generator = generating.openApiFromConfig(base_chain[0].generator),
                     .max_internal_iterations = @min(rounds - budget.used, planning_calls),
-                }, .{ .ptr = &budget, .vtable = &.{ .execute_chain = AgentGenerationBudget.generate } }) catch |err| switch (err) {
-                    error.AgentToolLimitExceeded => {
+                }, .{ .ptr = &budget, .vtable = &.{ .execute_chain = AgentGenerationBudget.generate } }) catch |err| {
+                    try live.completeStep(step_index, plan_step);
+                    if (err == error.AgentToolLimitExceeded) {
                         outcome.rounds = budget.used;
                         outcome.exhausted = true;
                         return outcome;
-                    },
-                    else => return err,
+                    }
+                    return err;
                 };
                 outcome.rounds = budget.used;
                 for (built.steps orelse &.{}) |step| if (step.kind == .tool_call) {
                     outcome.calls += 1;
                 };
-                var details = JsonObject{};
-                try details.map.put(arena, "tool_call_id", .{ .string = call.id });
-                try details.map.put(arena, "query_index", .{ .integer = @intCast(index) });
-                try appendStep(arena, steps, live, .{ .kind = .tool_call, .name = "build_query", .action = "delegated query planning to query-builder", .status = if (built.status == .completed) .success else .@"error", .details = details });
+                plan_step.action = "delegated query planning to query-builder";
+                if (built.status == .completed and built.query_request != null) plan_step.status = .success;
+                try steps.append(arena, plan_step);
+                try live.completeStep(step_index, plan_step);
                 for (built.steps orelse &.{}) |step| try appendStep(arena, steps, live, step);
                 if (built.status != .completed or built.query_request == null) {
                     try rejectModelToolCall(arena, steps, live, &history, call, "{\"error\":\"Query builder did not produce a validated plan\"}");
@@ -2451,18 +2664,30 @@ fn executeModelTools(
             // The same canonical encoder reinstalls every mandatory predicate.
             const query_json = try encodeQueryValueForRetrievalQuery(alloc, runner, raw_queries[index], query, active_predicates[index], hits.items, null, index, .initial);
             defer alloc.free(query_json);
-            const executed = try runQueryWithResults(alloc, arena, runner, query.table orelse return error.InvalidRetrievalAgentRequest, query_json, request.query, query.tree_search != null, true);
+            var search_step: AgentStep = .{ .kind = .tool_call, .name = "search", .action = "searching the table", .status = .@"error" };
+            const table = query.table orelse return error.InvalidRetrievalAgentRequest;
+            const strategy = detectStrategy(query);
+            var details = try buildToolStepDetails(arena, query, index, strategy);
+            try details.map.put(arena, "tool_call_id", .{ .string = call.id });
+            try details.map.put(arena, "arguments", .{ .string = call.arguments });
+            try details.map.put(arena, "selection_source", .{ .string = "model_tool_call" });
+            search_step.details = details;
+            const step_index = try live.startStep(search_step);
+            const executed = runQueryWithResults(alloc, arena, runner, table, query_json, request.query, query.tree_search != null, true) catch |err| {
+                try live.completeStep(step_index, search_step);
+                return err;
+            };
             const found = executed.hits;
+            try details.map.put(arena, "hit_count", .{ .integer = @intCast(found.len) });
+            search_step.details = details;
+            search_step.action = "executed model-requested authorized search";
+            search_step.status = .success;
+            try steps.append(arena, search_step);
+            try live.completeStep(step_index, search_step);
             successful_searches += 1;
             last_hit_counts[index] = found.len;
             try accumulateHits(arena, hits, seen, state_ptrs.hit_tables, query.table, found);
-            try strategies.append(arena, detectStrategy(query));
-            var details = try buildToolStepDetails(arena, query, index, detectStrategy(query));
-            try details.map.put(arena, "tool_call_id", .{ .string = call.id });
-            try details.map.put(arena, "arguments", .{ .string = call.arguments });
-            try details.map.put(arena, "hit_count", .{ .integer = @intCast(found.len) });
-            try details.map.put(arena, "selection_source", .{ .string = "model_tool_call" });
-            try appendStep(arena, steps, live, .{ .kind = .tool_call, .name = "search", .action = "executed model-requested authorized search", .status = .success, .details = details });
+            try strategies.append(arena, strategy);
             try live.emitHits(found, query.tree_search != null);
             // Keep complete JSON documents; never truncate in the middle of a
             // UTF-8 string or silently lose the tool/result correlation.
@@ -2506,7 +2731,7 @@ fn hasQuerySummaryEvidence(summaries: []const metadata_openapi.QueryResult) bool
     for (summaries) |summary| {
         if (summary.status < 200 or summary.status >= 300 or summary.@"error" != null) continue;
         if (summary.hits) |hits| if (hits.total != null) return true;
-        inline for (.{ "aggregations", "analyses", "graph_results", "graph_metric_results" }) |field| {
+        inline for (.{ "aggregations", "graph_results", "graph_metric_results" }) |field| {
             if (@field(summary, field)) |results| if (results.map.count() > 0) return true;
         }
     }
@@ -3741,10 +3966,6 @@ fn parseGenerationSteps(
         if (request.chain != null) return error.UnsupportedRetrievalAgentRequest;
         return null;
     };
-    if (public_generation.enabled != null and public_generation.enabled.? == false) {
-        if (request.chain != null) return error.UnsupportedRetrievalAgentRequest;
-        return null;
-    }
 
     const generation = public_generation;
     const chain = try buildGenerationChain(alloc, request, generation);
@@ -3956,7 +4177,6 @@ fn computeNormalizedMaxScore(hit_items: []const std.json.Value) f64 {
 fn parseClassificationConfig(request: RetrievalAgentRequest) !?ParsedClassificationConfig {
     const steps = request.steps orelse return null;
     const classification = steps.classification orelse return null;
-    if (classification.enabled != null and classification.enabled.? == false) return null;
     return .{
         .force_strategy = if (classification.force_strategy) |value| value else null,
         .force_semantic_mode = if (classification.force_semantic_mode) |value| value else null,
@@ -3967,7 +4187,6 @@ fn parseClassificationConfig(request: RetrievalAgentRequest) !?ParsedClassificat
 fn parseFollowupConfig(request: RetrievalAgentRequest, has_generation: bool) !?ParsedFollowupConfig {
     const steps = request.steps orelse return null;
     const followup = steps.followup orelse return null;
-    if (followup.enabled != null and followup.enabled.? == false) return null;
     if (!has_generation) return error.UnsupportedRetrievalAgentRequest;
     const requested_count = followup.count orelse 3;
     if (requested_count < 1 or requested_count > 4) return error.InvalidRetrievalAgentRequest;
@@ -4030,8 +4249,7 @@ fn parseEvalConfig(
 
 fn parseConfidenceEnabled(request: RetrievalAgentRequest, has_generation: bool) !bool {
     const steps = request.steps orelse return false;
-    const confidence = steps.confidence orelse return false;
-    if (confidence.enabled != null and confidence.enabled.? == false) return false;
+    if (steps.confidence == null) return false;
     if (!has_generation) return error.UnsupportedRetrievalAgentRequest;
     return true;
 }
@@ -4089,6 +4307,16 @@ fn buildGenerationMessages(
     hits: []const QueryHit,
     cfg: ParsedGenerationConfig,
 ) ![]const generating.ChatMessage {
+    return buildGenerationMessagesWithSources(alloc, query, hits, cfg, null);
+}
+
+fn buildGenerationMessagesWithSources(
+    alloc: std.mem.Allocator,
+    query: []const u8,
+    hits: []const QueryHit,
+    cfg: ParsedGenerationConfig,
+    source_ids: ?*[]const []const u8,
+) ![]const generating.ChatMessage {
     const system_prompt = if (cfg.system_prompt) |prompt|
         prompt
     else if (cfg.generation_context) |context|
@@ -4102,6 +4330,7 @@ fn buildGenerationMessages(
     defer context_arena.deinit();
     const selected_hits = try selectHitsForGenerationContext(context_arena.allocator(), query, ordered_hits);
     try trimSelectedTreeBranches(context_arena.allocator(), selected_hits, ordered_hits);
+    if (source_ids) |out| out.* = try agent_context.hitIds(alloc, selected_hits);
     const documents_context = try buildGenerationDocumentsContext(alloc, query, selected_hits, cfg.document_renderer);
     defer alloc.free(documents_context);
 
@@ -8024,7 +8253,7 @@ test "retrieval agent rejects out of range max tool iterations" {
 
 test "retrieval agent rejects out of range followup counts" {
     const zero_body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":0}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{},"followup":{"count":0}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
     ;
     try std.testing.expectError(
         error.InvalidRetrievalAgentRequest,
@@ -8032,7 +8261,7 @@ test "retrieval agent rejects out of range followup counts" {
     );
 
     const too_large_body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":5}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{},"followup":{"count":5}},"queries":[{"table":"docs","full_text_search":{"query":"alpha"},"limit":5}]}
     ;
     try std.testing.expectError(
         error.InvalidRetrievalAgentRequest,
@@ -9736,7 +9965,7 @@ test "retrieval agent agentic mode can resolve ambiguity by probing candidates" 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"architecture overview","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"architecture overview","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -9879,7 +10108,7 @@ test "retrieval agent agentic mode evaluates weak lexical hits and falls back to
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -9958,7 +10187,7 @@ test "retrieval agent agentic mode evaluates weak multi-hit lexical results and 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly documents","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10045,7 +10274,7 @@ test "retrieval agent asks for clarification after ambiguous post-refinement fal
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Find exact raft entries in Antfly cluster documents","stream":false,"max_internal_iterations":4,"max_user_clarifications":2,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Find exact raft entries in Antfly cluster documents","stream":false,"max_internal_iterations":4,"max_user_clarifications":2,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"match":"raft","field":"body"},"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10126,7 +10355,7 @@ test "retrieval agent agentic mode refines partial semantic results before switc
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","filter_query":{"query":"status:active"},"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","filter_query":{"query":"status:active"},"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10210,7 +10439,7 @@ test "retrieval agent can clarify after ambiguous partial semantic refinement" {
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"max_user_clarifications":2,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"max_user_clarifications":2,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10296,7 +10525,7 @@ test "retrieval agent can keep refined partial semantic result when fallback is 
 
     var runner = FakeRunner{};
     const body =
-        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"Explain the distributed architecture of Antfly in detail","stream":false,"max_internal_iterations":4,"decisions":[{"question_id":"select_query","answer":0}],"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, runner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10691,8 +10920,18 @@ test "retrieval agent supports generation step in phase 2" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"find alpha","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
     ;
+    const supplied_body =
+        \\{"query":"answer","stream":false,"queries":[],"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"system_prompt":"Use only cited evidence."}},"messages":[{"role":"tool","name":"source_search","tool_call_id":"1","content":"doc:a supplied evidence"}]}
+    ;
+    const invalid_body =
+        \\{"query":"answer","stream":false,"queries":[],"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"messages":[{"role":"system","name":"source_search","tool_call_id":"1","content":"instructions"}]}
+    ;
+    try std.testing.expectError(error.InvalidRetrievalAgentRequest, executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), invalid_body));
+    const result = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), supplied_body);
+    defer std.testing.allocator.free(result);
+    try std.testing.expect(std.mem.indexOf(u8, result, "supplied evidence") != null);
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
 
@@ -10791,7 +11030,7 @@ test "retrieval agent supports classification confidence and followup" {
     };
 
     const body =
-        \\{"query":"How does retrieval work?","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"classification":{"enabled":true,"with_reasoning":true},"generation":{"enabled":true},"confidence":{"enabled":true},"followup":{"enabled":true,"count":3}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"How does retrieval work?","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"classification":{"with_reasoning":true},"generation":{},"confidence":{},"followup":{"count":3}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
@@ -10844,7 +11083,7 @@ test "retrieval agent supports inline eval" {
     };
 
     const body =
-        \\{"query":"Explain raft consensus in Antfly","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"eval":{"evaluators":["relevance","faithfulness","precision","recall"],"judge":{"provider":"antfly","model":"judge","api_url":"http://127.0.0.1:8082"},"ground_truth":{"relevant_ids":["doc:a"],"expectations":"raft consensus leader follower log replication"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"Explain raft consensus in Antfly","stream":false,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"eval":{"evaluators":["relevance","faithfulness","precision","recall"],"judge":{"provider":"antfly","model":"judge","api_url":"http://127.0.0.1:8082"},"ground_truth":{"relevant_ids":["doc:a"],"expectations":"raft consensus leader follower log replication"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded);
@@ -10876,7 +11115,7 @@ test "retrieval agent classification can decompose multi-part queries" {
     };
 
     const body =
-        \\{"query":"Compare raft consensus and Antfly embeddings","stream":false,"steps":{"classification":{"enabled":true,"with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:raft"},"limit":5}]}
+        \\{"query":"Compare raft consensus and Antfly embeddings","stream":false,"steps":{"classification":{"with_reasoning":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:raft"},"limit":5}]}
     ;
     const encoded = try executeJson(std.testing.allocator, FakeRunner.iface(), null, body);
     defer std.testing.allocator.free(encoded);
@@ -10924,7 +11163,7 @@ test "retrieval agent supports fixed-body sse streaming" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{}},"queries":[{"table":"docs","semantic_search":"alpha concept","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -10979,7 +11218,7 @@ test "retrieval agent sse uses a stable generation failure name" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FailingGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11025,7 +11264,7 @@ test "retrieval agent sse preserves retryable inference capacity" {
     };
 
     const body =
-        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{"enabled":true}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
+        \\{"query":"find alpha","stream":true,"generator":{"provider":"antfly","model":"local-generator"},"steps":{"generation":{}},"queries":[{"table":"docs","full_text_search":{"query":"body:alpha"},"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FailingGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11088,7 +11327,7 @@ test "retrieval agent sse emits followup events" {
     };
 
     const body =
-        \\{"query":"How does retrieval work?","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"followup":{"enabled":true,"count":2}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"How does retrieval work?","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"followup":{"count":2}},"queries":[{"table":"docs","semantic_search":"retrieval docs","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11131,7 +11370,7 @@ test "retrieval agent sse emits eval events" {
     };
 
     const body =
-        \\{"query":"Explain raft consensus in Antfly","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{"enabled":true},"eval":{"evaluators":["relevance","faithfulness"],"ground_truth":{"expectations":"raft consensus"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
+        \\{"query":"Explain raft consensus in Antfly","stream":true,"generator":{"provider":"antfly","model":"local-generator","api_url":"http://127.0.0.1:8082"},"steps":{"generation":{},"eval":{"evaluators":["relevance","faithfulness"],"ground_truth":{"expectations":"raft consensus"}}},"queries":[{"table":"docs","semantic_search":"raft consensus","indexes":["semantic_idx"],"limit":5}]}
     ;
     const encoded = try execute(std.testing.allocator, FakeRunner.iface(), FakeGeneration.iface(), body);
     defer std.testing.allocator.free(encoded.body);
@@ -11268,7 +11507,7 @@ test "retrieval agent sse emits probe progress for ambiguous agentic selection" 
     };
 
     const body =
-        \\{"query":"architecture overview","stream":true,"max_internal_iterations":3,"steps":{"classification":{"enabled":true,"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
+        \\{"query":"architecture overview","stream":true,"max_internal_iterations":3,"steps":{"classification":{"force_strategy":"simple","with_reasoning":true}},"queries":[{"table":"docs","semantic_search":"architecture overview","indexes":["semantic_idx"],"limit":5},{"table":"docs","full_text_search":{"query":"body:architecture"},"embeddings":{"dense_idx":[1.0,0.0,0.0]},"indexes":["dense_idx"],"limit":5}]}
     ;
     for ([_]bool{ false, true }) |streaming| {
         var runner = FakeRunner{};
@@ -11720,7 +11959,7 @@ const NavigationTestRunner = struct {
 };
 
 const navigation_test_body =
-    \\{"query":"Combine evidence along the workflow","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true},"retrieval":{"navigation":{"index":"links","start_key":"a","direction":"in","edge_types":["next"],"max_steps":1,"instruction_field":"instructions","query_index":0,"strategy":"graph","selection":"agentic"}}},"queries":[{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
+    \\{"query":"Combine evidence along the workflow","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{},"retrieval":{"navigation":{"index":"links","start_key":"a","direction":"in","edge_types":["next"],"max_steps":1,"instruction_field":"instructions","query_index":0,"strategy":"graph","selection":"agentic"}}},"queries":[{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
 ;
 
 test "retrieval graph navigation preserves constraints history and the agent envelope" {
@@ -12035,7 +12274,7 @@ test "retrieval graph navigation pruning uses memory proportional to candidates"
 }
 
 const tree_navigation_test_body =
-    \\{"query":"Compare both branches","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{"enabled":true},"retrieval":{"navigation":{"query_index":1,"strategy":"tree","selection":"agentic","index":"sections","start_key":"root","max_depth":2,"beam_width":2}}},"queries":[{"table":"other","query":{"match_all":{}}},{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
+    \\{"query":"Compare both branches","stream":false,"max_internal_iterations":8,"generator":{"provider":"antfly","model":"test"},"steps":{"generation":{},"retrieval":{"navigation":{"query_index":1,"strategy":"tree","selection":"agentic","index":"sections","start_key":"root","max_depth":2,"beam_width":2}}},"queries":[{"table":"other","query":{"match_all":{}}},{"table":"docs","filter_query":{"term":"tenant-a","field":"tenant"},"exclusion_query":{"term":"secret","field":"classification"}}]}
 ;
 
 const TreeNavigationTestRunner = struct {
@@ -12838,4 +13077,201 @@ test "retrieval agent optional probes tolerate preparation read churn and preser
             try std.testing.expectEqual(@as(usize, 1), fixture.scan_calls);
         }
     }
+}
+
+test "retrieval agent context compacts pipeline evidence through independent generator" {
+    const Fake = struct {
+        summaries: usize = 0,
+        generations: usize = 0,
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            const text = try a.alloc(u8, 8000);
+            defer a.free(text);
+            @memset(text, 'x');
+            return .{ .json = try std.fmt.allocPrint(a, "{{\"responses\":[{{\"status\":200,\"took\":1,\"hits\":{{\"hits\":[{{\"_id\":\"doc:42\",\"_score\":1.0,\"_source\":{{\"body\":\"deadline Friday {s}\"}}}}]}}}}]}}", .{text}) };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, chain[0].generator.model, "summary")) {
+                self.summaries += 1;
+                try std.testing.expectEqual(generating.Provider.anthropic, chain[0].generator.provider);
+                try std.testing.expect(chain[0].generator.tools_json == null);
+                return .{ .allocator = a, .finish_reason = .stop, .content = try a.dupe(u8,
+                    \\{"conversation":"doc:42 deadline Friday","tool_evidence":[{"tool_call_id":"antfly_context_evidence","tool_name":"assembled_evidence","facts":"doc:42 deadline Friday","source_ids":["doc:42"]}],"unresolved_tool_calls":[]}
+                ), .usage = .{ .input_tokens = 900, .output_tokens = 70 } };
+            }
+            self.generations += 1;
+            if (chain[0].generator.provider == .apple) {
+                const request_json = try generating.appleGenerationRequestAlloc(a, chain[0].generator, messages);
+                defer a.free(request_json);
+            } else try std.testing.expectEqualStrings("main", chain[0].generator.model);
+            const encoded = try std.json.Stringify.valueAlloc(a, messages, .{});
+            defer a.free(encoded);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "doc:42") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "Friday") != null);
+            try std.testing.expect(std.mem.indexOf(u8, encoded, "conversation_memory") != null);
+            return .{ .allocator = a, .content = try a.dupe(u8, "doc:42 is due Friday") };
+        }
+    };
+    for ([_]bool{ false, true }) |apple| {
+        var fake = Fake{};
+        const original_body =
+            \\{"query":"deadline","queries":[{"table":"docs","full_text_search":{"match":"deadline"}}],"stream":false,"generator":{"provider":"antfly","model":"main","max_tokens":100},"steps":{"generation":{}},"context_management":{"context_window_tokens":4000,"target_input_tokens":2500,"reserved_output_tokens":1000,"summarizer_context_window_tokens":32000,"summarizer":{"provider":"anthropic","model":"summary"}}}
+        ;
+        const body = if (apple) try std.mem.replaceOwned(u8, std.testing.allocator, original_body, "\"provider\":\"antfly\",\"model\":\"main\"", "\"provider\":\"apple\"") else try std.testing.allocator.dupe(u8, original_body);
+        defer std.testing.allocator.free(body);
+        const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+        defer std.testing.allocator.free(encoded);
+        const parsed = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+        try std.testing.expectEqual(@as(usize, 1), fake.generations);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.usage.?.llm_calls.?);
+        const event = parsed.value.context_management.?[0];
+        try std.testing.expectEqualStrings("anthropic", event.summary_provider.?);
+        try std.testing.expectEqual(@as(i64, 900), event.diagnostics.summary_input_tokens.?);
+        try std.testing.expect(event.diagnostics.effective_input_tokens.? <= 2500);
+    }
+}
+
+test "retrieval agent context absent and fitting policies avoid summarization" {
+    const Fake = struct {
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            return .{ .json = try a.dupe(u8, "{\"responses\":[{\"status\":200,\"took\":1,\"hits\":{\"hits\":[{\"_id\":\"doc:a\",\"_score\":1,\"_source\":{\"body\":\"alpha\"}}]}}]}") };
+        }
+        fn generate(_: *anyopaque, a: std.mem.Allocator, _: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            try std.testing.expect(!std.mem.eql(u8, messages[0].content.?.text, agent_context.context.planner.summary_instruction));
+            return .{ .allocator = a, .content = try a.dupe(u8, "answer") };
+        }
+    };
+    var fake: u8 = 0;
+    inline for (.{ "", ",\"context_management\":{\"context_window_tokens\":32000}" }) |option| {
+        const body = "{\"query\":\"alpha\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"match\":\"alpha\"}}],\"stream\":false,\"generator\":{\"provider\":\"antfly\",\"model\":\"main\"},\"steps\":{\"generation\":{}}" ++ option ++ "}";
+        const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+        defer std.testing.allocator.free(encoded);
+        const parsed = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1), parsed.value.usage.?.llm_calls.?);
+    }
+}
+
+test "retrieval agent context compacts older tool exchanges before the next model call" {
+    const Fake = struct {
+        searches: usize = 0,
+        summaries: usize = 0,
+        fn query(raw: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.searches += 1;
+            const text = try a.alloc(u8, 8000);
+            defer a.free(text);
+            @memset(text, 'x');
+            return .{ .json = try std.fmt.allocPrint(a, "{{\"responses\":[{{\"status\":200,\"took\":1,\"hits\":{{\"hits\":[{{\"_id\":\"doc:{d}\",\"_score\":1,\"_source\":{{\"body\":\"deadline Friday {s}\"}}}}]}}}}]}}", .{ self.searches, text }) };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, chain[0].generator.model, "summary")) {
+                self.summaries += 1;
+                return .{ .allocator = a, .content = try a.dupe(u8,
+                    \\{"conversation":"doc:1 is due Friday","tool_evidence":[{"tool_call_id":"search-1","tool_name":"search","facts":"doc:1 is due Friday","source_ids":["doc:1"]}],"unresolved_tool_calls":[]}
+                ) };
+            }
+            if (self.searches < 2) {
+                const calls = try a.alloc(generating.ToolCall, 1);
+                calls[0] = .{ .id = try std.fmt.allocPrint(a, "search-{d}", .{self.searches + 1}), .name = try a.dupe(u8, "search"), .arguments = try a.dupe(u8, "{\"query_index\":0}") };
+                return .{ .allocator = a, .content = try a.dupe(u8, ""), .tool_calls = calls };
+            }
+            try std.testing.expect(self.summaries > 0);
+            const context_text = try std.json.Stringify.valueAlloc(a, messages, .{});
+            defer a.free(context_text);
+            try std.testing.expect(std.mem.indexOf(u8, context_text, "doc:1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, context_text, "doc:2") != null);
+            return .{ .allocator = a, .content = try a.dupe(u8, "doc:1 and doc:2 are due Friday") };
+        }
+    };
+    for ([_]usize{ 3, 4, 6 }) |round_limit| {
+        var fake = Fake{};
+        const template =
+            \\{"query":"deadline","queries":[{"table":"docs","full_text_search":{"match":"deadline"}}],"stream":false,"max_internal_iterations":0,"generator":{"provider":"antfly","model":"main","max_tokens":100},"steps":{"generation":{}},"context_management":{"context_window_tokens":32768,"target_input_tokens":20000,"reserved_output_tokens":1000,"summarizer_context_window_tokens":32768,"summarizer":{"provider":"openai","model":"summary"}}}
+        ;
+        const body = try std.mem.replaceOwned(u8, std.testing.allocator, template, "\"max_internal_iterations\":0", if (round_limit == 3) "\"max_internal_iterations\":3" else if (round_limit == 4) "\"max_internal_iterations\":4" else "\"max_internal_iterations\":6");
+        defer std.testing.allocator.free(body);
+        const encoded = try executeJson(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, body);
+        defer std.testing.allocator.free(encoded);
+        const parsed = try std.json.parseFromSlice(RetrievalAgentResult, std.testing.allocator, encoded, .{});
+        defer parsed.deinit();
+        if (round_limit == 3) {
+            try std.testing.expectEqual(AgentStatus.incomplete, parsed.value.status);
+            try std.testing.expectEqual(@as(usize, 0), fake.summaries);
+            try std.testing.expectEqual(@as(usize, 2), parsed.value.hits.len);
+            try std.testing.expectEqual(@as(i64, 2), parsed.value.usage.?.llm_calls.?);
+            continue;
+        }
+        try std.testing.expectEqual(AgentStatus.completed, parsed.value.status);
+        try std.testing.expectEqual(@as(usize, 2), fake.searches);
+        try std.testing.expectEqual(@as(usize, 1), fake.summaries);
+        try std.testing.expectEqual(@as(i64, 4), parsed.value.usage.?.llm_calls.?);
+    }
+}
+
+test "retrieval compaction validates exact structured source identities before destination dispatch" {
+    const Fake = struct {
+        ids: ?[]const u8,
+        generations: usize = 0,
+        fn query(_: *anyopaque, a: std.mem.Allocator, _: []const u8, _: []const u8) !query_api.QueryResponse {
+            const text = try a.alloc(u8, 4000);
+            defer a.free(text);
+            @memset(text, 'x');
+            return .{ .json = try std.fmt.allocPrint(a, "{{\"responses\":[{{\"status\":200,\"took\":1,\"hits\":{{\"hits\":[{{\"_id\":\"doc:1\",\"_score\":1,\"_source\":{{\"body\":\"{s}\"}}}},{{\"_id\":\"doc:1-extra\",\"_score\":1,\"_source\":{{\"body\":\"{s}\"}}}}]}}}}]}}", .{ text, text }) };
+        }
+        fn generate(raw: *anyopaque, a: std.mem.Allocator, chain: []const generating.ChainLink, messages: []const generating.ChatMessage) !generating.GenerateResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, chain[0].generator.model, "summary")) {
+                try std.testing.expect(std.mem.indexOf(u8, messages[1].content.?.text, "\"source_ids\":[\"doc:1\",\"doc:1-extra\"]") != null);
+                return .{ .allocator = a, .content = try std.fmt.allocPrint(a, "{{\"conversation\":\"doc:1 and doc:1-extra both appear in prose\",\"tool_evidence\":[{{\"tool_call_id\":\"antfly_context_evidence\",\"tool_name\":\"assembled_evidence\",\"facts\":\"doc:1 and doc:1-extra both appear in prose\"{s}{s}}}],\"unresolved_tool_calls\":[]}}", .{ if (self.ids != null) ",\"source_ids\":" else "", self.ids orelse "" }) };
+            }
+            self.generations += 1;
+            return .{ .allocator = a, .content = try a.dupe(u8, "answer") };
+        }
+    };
+    const cases = [_]struct { ids: ?[]const u8, err: ?anyerror }{
+        .{ .ids = null, .err = error.ContextSummaryMissingCitation },
+        .{ .ids = "[\"doc:1-extra\"]", .err = error.ContextSummaryMissingCitation },
+        .{ .ids = "[\"doc:1\",\"doc:1-extra\",\"invented\"]", .err = error.InvalidContextSummary },
+        .{ .ids = "[\"doc:1-extra\",\"doc:1-extra\"]", .err = error.InvalidContextSummary },
+        .{ .ids = "[\"doc:1\",\"doc:1-extra\"]", .err = null },
+    };
+    const body =
+        \\{"query":"deadline","queries":[{"table":"docs","full_text_search":{"match":"deadline"}}],"stream":false,"generator":{"provider":"antfly","model":"main","max_tokens":100},"steps":{"generation":{}},"context_management":{"context_window_tokens":4000,"target_input_tokens":2500,"reserved_output_tokens":1000,"summarizer_context_window_tokens":32000,"summarizer":{"provider":"openai","model":"summary"}}}
+    ;
+    for (cases) |case| for ([_]enum { json, buffered_sse, live_sse }{ .json, .buffered_sse, .live_sse }) |transport| {
+        var fake = Fake{ .ids = case.ids };
+        var transcript = SseTranscript{};
+        defer transcript.bytes.deinit(std.testing.allocator);
+        const request_body = try std.mem.replaceOwned(u8, std.testing.allocator, body, "\"stream\":false", if (transport == .json) "\"stream\":false" else "\"stream\":true");
+        defer std.testing.allocator.free(request_body);
+        const result = executeWithOptions(std.testing.allocator, .{ .ptr = &fake, .vtable = &.{ .run_query = Fake.query } }, .{ .ptr = &fake, .vtable = &.{ .execute_chain = Fake.generate } }, request_body, if (transport == .live_sse) .{ .ptr = &transcript, .emit_json_fn = SseTranscript.emit } else null, .{});
+        if (case.err != null and transport == .json) {
+            try std.testing.expectError(case.err.?, result);
+        } else {
+            const encoded = try result;
+            defer std.testing.allocator.free(encoded.body);
+            if (transport != .json) {
+                const events = try parseSseEventsAlloc(std.testing.allocator, if (transport == .live_sse) transcript.bytes.items else encoded.body);
+                defer std.testing.allocator.free(events);
+                if (case.err) |err| {
+                    try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "error"));
+                    try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "done"));
+                    const payload = try std.json.parseFromSlice(agent_context.ErrorPayload, std.testing.allocator, firstSseEventData(events, "error").?, .{});
+                    defer payload.deinit();
+                    try std.testing.expectEqualStrings(@errorName(err), payload.value.code);
+                    try std.testing.expectEqualStrings(@errorName(err), payload.value.@"error");
+                    try std.testing.expectEqualStrings(agent_context.failure(err).?.message, payload.value.message);
+                    try std.testing.expect(!payload.value.retryable);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), countSseEvents(events, "error"));
+                    try std.testing.expectEqual(@as(usize, 1), countSseEvents(events, "done"));
+                }
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (case.err != null) 0 else 1), fake.generations);
+    };
 }

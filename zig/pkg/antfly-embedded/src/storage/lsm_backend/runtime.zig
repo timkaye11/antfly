@@ -1037,6 +1037,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             namespace_name: ?[]const u8,
             key: []const u8,
             value: []const u8,
+            logical_value_len: ?usize = null,
             tombstone: bool,
         };
         const cursor_storage_alignment = @max(
@@ -1088,6 +1089,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         backend_locked: bool = false,
         record_scan_value_stats: bool = true,
         keys_only: bool = false,
+        last_value_len: usize = 0,
         bounded_run_block_residency: bool = false,
         resident_run_source: ?usize = null,
 
@@ -1276,9 +1278,20 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         }
 
         pub fn setKeysOnly(self: *@This()) void {
+            // The remote cursor repeats its mode on every operation. Only
+            // the initial selection must precede cursor positioning.
+            if (self.keys_only) return;
             self.keys_only = true;
             self.record_scan_value_stats = false;
             self.boundPersistedRunBlockResidency();
+        }
+
+        pub fn setLengthOnly(self: *@This()) void {
+            self.setKeysOnly();
+        }
+
+        pub fn lastValueLen(self: *const @This()) usize {
+            return self.last_value_len;
         }
 
         pub fn close(self: *@This()) void {
@@ -1334,13 +1347,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         pub fn last(self: *@This()) !?backend_adapter.Entry {
             const entry = try self.findLast();
-            if (entry) |e| {
-                try self.initForwardPositions(e.key, true);
-                self.current_key = e.key;
-            } else {
-                self.current_key = null;
-            }
-            return entry;
+            return self.positionAtReverseMatch(entry);
         }
 
         pub fn next(self: *@This()) !?backend_adapter.Entry {
@@ -1354,13 +1361,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         pub fn prev(self: *@This()) !?backend_adapter.Entry {
             const key = self.current_key orelse return null;
             const entry = try self.findAtOrBefore(key, false);
-            if (entry) |e| {
-                try self.initForwardPositions(e.key, true);
-                self.current_key = e.key;
-            } else {
-                self.current_key = null;
-            }
-            return entry;
+            return self.positionAtReverseMatch(entry);
         }
 
         pub fn seekAtOrAfter(self: *@This(), key: []const u8) !?backend_adapter.Entry {
@@ -1399,13 +1400,18 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         pub fn seekAtOrBefore(self: *@This(), key: []const u8) !?backend_adapter.Entry {
             const entry = try self.findAtOrBefore(key, true);
-            if (entry) |e| {
-                try self.initForwardPositions(e.key, true);
-                self.current_key = e.key;
-            } else {
-                self.current_key = null;
-            }
-            return entry;
+            return self.positionAtReverseMatch(entry);
+        }
+
+        fn positionAtReverseMatch(self: *@This(), entry: ?backend_adapter.Entry) !?backend_adapter.Entry {
+            self.current_key = null;
+            const match = entry orelse return null;
+            // Repositioning may release the block or key copy found by
+            // the backward search. Return the forward heap's fresh view.
+            try self.initForwardPositions(match.key, true);
+            const positioned = try self.selectVisibleForward();
+            self.current_key = if (positioned) |found| found.key else null;
+            return positioned;
         }
 
         fn initForwardPositions(self: *@This(), target: []const u8, inclusive: bool) !void {
@@ -1430,11 +1436,12 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                     self.current_visible_source = null;
                     return null;
                 }
-                try self.makeRunSourceResident(winner_source);
+                if (!self.keys_only) try self.makeRunSourceResident(winner_source);
                 const entry = self.source_entries[winner_source].?;
                 if (!entry.tombstone) {
                     self.current_visible_source = winner_source;
                     self.recordVisibleValueStat(winner_source);
+                    self.last_value_len = entry.logical_value_len orelse entry.value.len;
                     return .{ .key = entry.key, .value = if (self.keys_only) "" else entry.value };
                 }
                 self.current_visible_source = null;
@@ -1597,6 +1604,15 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
 
         fn advanceForwardSourcesAtKey(self: *@This(), key: []const u8) !void {
             const match_count = self.collectForwardHeapSourcesAtKey(key);
+            if (self.keys_only and match_count != 0) {
+                // Keep the winner's next block resident once advancement
+                // actually needs it. Selecting a spilled key needs no read.
+                const winner = self.advance_sources[0];
+                if (self.isPersistedRunSource(winner) and self.resident_run_source != winner) {
+                    if (self.resident_run_source) |resident| try self.spillRunSource(resident);
+                    self.resident_run_source = winner;
+                }
+            }
             for (self.advance_sources[0..match_count]) |source_index| {
                 const idx = self.positions[source_index] orelse continue;
                 try self.advanceSource(source_index, idx);
@@ -1666,7 +1682,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         fn selectSpanRun(self: *@This(), source_index: usize, run_index: usize) void {
             const span = &self.run_spans[source_index];
             if (span.current == run_index) return;
-            self.clearSourceBlock(source_index);
+            self.resetRunSourceResidency(source_index);
             self.clearSourceRunLease(source_index);
             if (self.source_table_index_handles[source_index]) |*handle| handle.release();
             self.source_table_index_handles[source_index] = null;
@@ -1822,7 +1838,11 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 if (self.positions[source_index] == null) {
                     self.clearSourceBlock(source_index);
                 } else if (self.bounded_run_block_residency) {
-                    try self.spillRunSource(source_index);
+                    if (self.keys_only and self.resident_run_source == null) {
+                        self.resident_run_source = source_index;
+                    } else {
+                        try self.spillRunSource(source_index);
+                    }
                 }
                 return;
             }
@@ -1899,9 +1919,9 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                     try self.sourceEntryAt(source_index, idx)
                 else
                     null;
+                self.clearSourceKeyCopy(source_index);
                 if (self.positions[source_index] == null) {
                     self.clearSourceBlock(source_index);
-                    self.clearSourceKeyCopy(source_index);
                     if (self.resident_run_source == source_index) self.resident_run_source = null;
                 } else if (self.bounded_run_block_residency and self.resident_run_source != source_index) {
                     try self.spillRunSource(source_index);
@@ -2046,12 +2066,14 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             } else if (self.mutable.findIndex(self.namespace, key)) |idx| {
                 const entry = self.mutable.entryAt(idx);
                 if (entry.tombstone) return null;
+                self.last_value_len = entry.value.len;
                 return .{ .key = entry.key, .value = if (self.keys_only) "" else entry.value };
             }
             for (self.immutable_memtables) |state| {
                 if (state.findIndex(self.namespace, key)) |idx| {
                     const entry = state.entryAt(idx);
                     if (entry.tombstone) return null;
+                    self.last_value_len = entry.value.len;
                     return .{ .key = entry.key, .value = if (self.keys_only) "" else entry.value };
                 }
             }
@@ -2060,6 +2082,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 const entry = self.source_entries[source_index] orelse continue;
                 if (!std.mem.eql(u8, entry.key, key)) continue;
                 if (entry.tombstone) return null;
+                self.last_value_len = entry.logical_value_len orelse entry.value.len;
                 return .{ .key = entry.key, .value = if (self.keys_only) "" else entry.value };
             }
             return null;
@@ -2147,6 +2170,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 .namespace_name = copied_namespace,
                 .key = copied_key,
                 .value = copied_value,
+                .logical_value_len = entry.value.len,
                 .tombstone = entry.tombstone,
             };
         }
@@ -2211,6 +2235,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
             const idx = self.mutable.findIndex(self.namespace, key) orelse return .absent;
             const entry = self.mutable.entryAt(idx);
             if (entry.tombstone) return .tombstone;
+            self.last_value_len = entry.value.len;
             const value_len = if (self.keys_only) @as(usize, 0) else entry.value.len;
             const bytes = try self.backend.allocator.alloc(u8, entry.key.len + value_len);
             errdefer self.backend.allocator.free(bytes);
@@ -2249,9 +2274,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
         fn isPersistedRunSource(self: *const @This(), source_index: usize) bool {
             const offset = self.runSourceOffset();
             if (source_index < offset) return false;
-            const run_index = source_index - offset;
-            if (run_index >= self.runs.len) return false;
-            const run = self.runs[run_index];
+            const run = self.run_spans[source_index].descriptor orelse return false;
             return run.state == null and run.path != null;
         }
 
@@ -2269,6 +2292,7 @@ pub fn MergeCursor(comptime BackendType: type, comptime MutableType: type) type 
                 .namespace_name = self.namespace.name,
                 .key = key,
                 .value = &.{},
+                .logical_value_len = entry.logical_value_len orelse entry.value.len,
                 .tombstone = entry.tombstone,
             };
             self.clearSourceBlock(source_index);
@@ -2852,10 +2876,35 @@ const RunBatchIndexState = struct {
 
 const RunBatchIndexHandles = struct {
     allocator: Allocator,
+    // A transient sorted batch may read hundreds of adjacent keys without
+    // admitting blocks to the shared cache. Keep at most one decoded block
+    // for the batch and leave isolated lookups on the direct prefix path.
+    local_run: ?*const Run = null,
+    local_block_index: usize = 0,
+    local_block: ?*SharedBytes = null,
+
     items: std.ArrayListUnmanaged(RunBatchIndexState) = .empty,
     by_run: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
+    fn repeatLocalBlock(self: *@This(), backend: anytype, run: *Run, index: *const lsm_table_file.TableIndex, block_index: usize, backend_locked: bool) !?*SharedBytes {
+        if (self.local_run != run or self.local_block_index != block_index) {
+            if (self.local_block) |old| old.release();
+            self.local_block = null;
+            self.local_run = run;
+            self.local_block_index = block_index;
+            return null;
+        }
+        if (self.local_block == null) {
+            self.local_block = loadLocalBlockLease(backend, run, index, index.blockWindow(block_index), backend_locked, false) catch |err| switch (err) {
+                error.ResourceBudgetExceeded => return null,
+                else => return err,
+            };
+        }
+        return self.local_block;
+    }
+
     pub fn deinit(self: *@This()) void {
+        if (self.local_block) |block| block.release();
         for (self.items.items) |*item| item.deinit();
         self.items.deinit(self.allocator);
         self.by_run.deinit(self.allocator);
@@ -3217,7 +3266,7 @@ fn readManyCurrentSortedPointByRunLocked(
                         continue;
                     }
                     break :blk located.entry.value;
-                } else getFromRunWithLocalIndex(backend, run, held_blocks, held_values, allocator, namespace, keys[key_index], true) catch |err| switch (err) {
+                } else getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, allocator, namespace, keys[key_index], true, &batch_indexes) catch |err| switch (err) {
                     error.NotFound => {
                         resolved[key_index] = true;
                         result.misses += 1;
@@ -3976,19 +4025,33 @@ pub fn BoundProbeTxn(comptime BackendType: type) type {
 
         pub fn abort(self: *@This()) void {
             const backend = self.backend;
+            self.releaseResults();
             self.batch_scratch.deinit(self.metadata_allocator);
-            for (self.held_layouts.items) |*layout| layout.deinitAfterUnlockedRead();
             self.held_layouts.deinit(self.metadata_allocator);
-            releaseHeldValues(&self.leased_values, backend.allocator);
-            for (self.leased_entries.items) |*entry| entry.deinit(self.allocator);
+            self.leased_values.deinit(backend.allocator);
             self.leased_entries.deinit(self.metadata_allocator);
-            releaseHeldBlocks(&self.held_blocks, backend.allocator);
-            releaseHeldValues(&self.held_values, self.allocator);
+            self.held_blocks.deinit(backend.allocator);
+            self.held_values.deinit(self.allocator);
             const locked = lockBackend(BackendType, backend);
             defer unlockBackend(BackendType, backend, locked);
             if (self.read_view) |view| view.release(backend);
             releaseReadReader(BackendType, backend, .probe_txn);
             self.* = undefined;
+        }
+
+        pub fn releaseResults(self: *@This()) void {
+            self.read_hint = null;
+            self.last_l0_group_index = null;
+            for (self.held_layouts.items) |*layout| layout.deinitAfterUnlockedRead();
+            self.held_layouts.clearRetainingCapacity();
+            for (self.leased_values.items) |value| self.backend.allocator.free(value);
+            self.leased_values.clearRetainingCapacity();
+            for (self.leased_entries.items) |*entry| entry.deinit(self.allocator);
+            self.leased_entries.clearRetainingCapacity();
+            for (self.held_blocks.items) |*block| block.release();
+            self.held_blocks.clearRetainingCapacity();
+            for (self.held_values.items) |value| self.allocator.free(value);
+            self.held_values.clearRetainingCapacity();
         }
 
         fn ownValue(self: *@This(), value: []const u8) ![]const u8 {
@@ -4862,7 +4925,9 @@ pub fn BoundWriteTxn(comptime BackendType: type) type {
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
+                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
                     try self.backend.maybeFlushMutable();
+                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
                 }
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
@@ -6129,7 +6194,8 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
             group_largest_key,
         )) {
             std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
-            try groups.append(allocator, .{
+            try groups.ensureUnusedCapacity(allocator, 1);
+            groups.appendAssumeCapacity(.{
                 .smallest_namespace_name = group_smallest_namespace_name,
                 .smallest_key = group_smallest_key,
                 .largest_namespace_name = group_largest_namespace_name,
@@ -6155,7 +6221,8 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
     }
 
     std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
-    try groups.append(allocator, .{
+    try groups.ensureUnusedCapacity(allocator, 1);
+    groups.appendAssumeCapacity(.{
         .smallest_namespace_name = group_smallest_namespace_name,
         .smallest_key = group_smallest_key,
         .largest_namespace_name = group_largest_namespace_name,
@@ -6336,7 +6403,7 @@ fn readPointRunCandidate(
         };
         return located.entry.value;
     }
-    if (try getFromRunWithLocalIndex(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked)) |value| {
+    if (try getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, batch_run_indexes)) |value| {
         read_hint.* = null;
         return value;
     }
@@ -6940,6 +7007,7 @@ fn prepareAsyncPointBlockRead(
     }
 
     backend.recordSharedBlockCacheMiss();
+    @import("../projection_trace.zig").request("async", path, absolute_offset, physical_len);
     var future = try backend.storage.?.beginReadFileRangeAllocWithRuntime(backend.options.read_runtime, cache.valueAllocator(), path, absolute_offset, physical_len);
     errdefer future.cancel();
     return .{
@@ -7639,7 +7707,7 @@ fn getFromRunIndices(
                 };
                 return located.entry.value;
             }
-            if (try getFromRunWithLocalIndex(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked)) |value| {
+            if (try getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, batch_run_indexes)) |value| {
                 read_hint.* = null;
                 return value;
             }
@@ -7802,7 +7870,14 @@ fn loadRunTableIndexWithStats(backend: anytype, allocator: Allocator, path: []co
 
 fn loadRunTableBlockWithStats(backend: anytype, allocator: Allocator, path: []const u8, absolute_offset: u64, len: usize) ![]u8 {
     const start_ns = backend.readStatsNowNs();
-    const loaded = if (@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc")) backend.readRunRangeAlloc(allocator, path, absolute_offset, len) else backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len);
+    @import("../projection_trace.zig").request("sync", path, absolute_offset, len);
+    const ranges = @import("../projection_ranges.zig");
+    const loaded = if (!@hasDecl(@TypeOf(backend.*), "readRunRangeAlloc"))
+        backend.storage.?.readFileRangeAlloc(allocator, path, absolute_offset, len)
+    else if (ranges.supported)
+        ranges.read(backend, allocator, path, absolute_offset, len)
+    else
+        backend.readRunRangeAlloc(allocator, path, absolute_offset, len);
     const elapsed_ns = backend.readStatsElapsedNs(start_ns);
     if (loaded) |bytes| backend.recordTableBlockLoad(bytes.len, elapsed_ns) else |_| backend.recordTableBlockLoad(len, elapsed_ns);
     return try loaded;
@@ -8209,6 +8284,7 @@ fn findExactEntryInCachedBlocksWithLifetime(
     lifetime: PointResultLifetime,
 ) !?BlockLocatedEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -8264,6 +8340,7 @@ fn findExactEntryInBatchBlocks(
     key: []const u8,
 ) !?LocatedTableEntry {
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
     const block_index = index.findBlockIndex(namespace.name, key) orelse return null;
     const block = index.blocks[block_index];
     if (!block.mayContainKeyByBounds(namespace.name, key)) return null;
@@ -8959,8 +9036,42 @@ fn getFromRunWithLocalIndex(
     key: []const u8,
     backend_locked: bool,
 ) !?[]const u8 {
+    return getFromRunWithLocalIndexForBatch(backend, run, held_blocks, held_values, value_allocator, namespace, key, backend_locked, null);
+}
+
+fn getFromRunWithLocalIndexForBatch(
+    backend: anytype,
+    run: *Run,
+    held_blocks: ?*std.ArrayListUnmanaged(BlockPin),
+    held_values: *PointResultValues,
+    value_allocator: Allocator,
+    namespace: backend_types.Namespace,
+    key: []const u8,
+    backend_locked: bool,
+    batch: ?*RunBatchIndexHandles,
+) !?[]const u8 {
     const index = try indexForRunNoCacheMaybeLocked(backend, run, backend_locked);
     try requireTableBlocks(index);
+    @import("../projection_ranges.zig").observe(backend, run, index, namespace.name);
+    if (comptime @hasField(@TypeOf(backend.*), "local_reader")) {
+        if (batch != null and (!namespace.retainDataBlocks() or !localBlockCacheEnabled(backend))) {
+            const bi = index.findBlockIndex(namespace.name, key) orelse return null;
+            const meta = index.blocks[bi];
+            if (!meta.mayContainKeyByBounds(namespace.name, key)) return null;
+            if (!meta.maybeContains(namespace.name, key)) {
+                backend.recordBloomNegative();
+                return null;
+            }
+            const compression = index.blockWindow(bi).compression;
+            if (compression == .prefix or compression == .prefix_snappy) {
+                if (try batch.?.repeatLocalBlock(backend, run, index, bi, backend_locked)) |block| {
+                    const found = try lsm_table_file.findExactEntryInBlock(index, block.bytes, bi, namespace.name, key) orelse return null;
+                    if (found.entry.tombstone) return error.NotFound;
+                    return try copyPointValue(backend, value_allocator, held_values, found.entry.value);
+                }
+            }
+        }
+    }
     const loaded = try findExactEntryWithLocalIndexBlockMetaMaybeLockedWithOutput(backend, run, index, namespace, key, backend_locked, .{ .allocator = value_allocator, .held = held_values }) orelse return null;
     var transferred = false;
     defer if (!transferred) loaded.deinit(backend.allocator);
@@ -9393,7 +9504,9 @@ pub fn NamespaceWriteTxn(comptime BackendType: type) type {
                 if (mutated or direct_ingested_bulk_appends) notePotentialMaintenanceDebtLocked(self.backend);
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
                 if (!self.batch_options.defer_commit_flush) {
+                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush");
                     try self.backend.maybeFlushMutable();
+                    @import("../db/write_stall_trace.zig").sourcePhase("lsm_commit_flush_done");
                 }
                 if (@hasDecl(BackendType, "syncTrackedInMemoryStateUsageCurrentLocked")) self.backend.syncTrackedInMemoryStateUsageCurrentLocked();
             } else {
@@ -10040,6 +10153,7 @@ test "lsm bounded merge cursor spills inactive persisted block" {
     cursor.boundPersistedRunBlockResidency();
 
     const run_source = cursor.runSourceOffset();
+    _ = try cursor.runForSource(run_source);
     cursor.positions[run_source] = 0;
     cursor.source_entries[run_source] = .{
         .namespace_name = "docs",
@@ -10060,6 +10174,7 @@ test "lsm bounded merge cursor spills inactive persisted block" {
     try std.testing.expectEqual(@as(?usize, null), cursor.source_block_indices[run_source]);
     try std.testing.expectEqualStrings("replay:1", cursor.source_key_copies[run_source].?);
     try std.testing.expectEqual(@as(usize, 0), cursor.source_entries[run_source].?.value.len);
+    try std.testing.expectEqual(@as(?usize, "payload".len), cursor.source_entries[run_source].?.logical_value_len);
 }
 
 test "graph metric batch presence uses directory backed runs without a flat projection" {
@@ -10658,6 +10773,15 @@ test "lsm cold optimization mixed batch owns immutable values before releasing i
     try probe.getManySorted(&.{ "a", "missing" }, &values);
     try std.testing.expectEqualStrings("new", values[0].?);
     try std.testing.expectEqualStrings(&original, saved);
+
+    // Retire both batches while leaving the probe usable for the next batch.
+    try std.testing.expect(probe.held_values.items.len > 1);
+    probe.releaseResults();
+    try std.testing.expectEqual(@as(usize, 0), probe.held_values.items.len);
+    try std.testing.expectEqual(@as(usize, 0), probe.held_blocks.items.len);
+    try probe.getManySorted(&.{ "a", "missing" }, &values);
+    try std.testing.expectEqualStrings("new", values[0].?);
+    try std.testing.expect(values[1] == null);
 }
 
 test "lsm remaining wins writer cursors pin base and promoted overlay roots" {
@@ -10757,7 +10881,14 @@ test "lsm remaining wins run handle lookup scales and unwinds allocation failure
     defer warm.release();
     const Fixture = struct {
         fn run(alloc: Allocator, b: *B, r: *Run) !void {
-            var indexes = RunBatchIndexHandles{ .allocator = alloc };
+            // OS-dependent in-place growth changes the allocation count across
+            // fault-injection trials. Exercise every growth allocation through
+            // allocate/copy, as other exhaustive storage fixtures do.
+            var vtable = alloc.vtable.*;
+            vtable.resize = Allocator.noResize;
+            vtable.remap = Allocator.noRemap;
+            const deterministic: Allocator = .{ .ptr = alloc.ptr, .vtable = &vtable };
+            var indexes = RunBatchIndexHandles{ .allocator = deterministic };
             defer indexes.deinit();
             for (0..8) |i| _ = try indexes.state(b, r, i);
             for (0..8) |i| try std.testing.expectEqual(i, (try indexes.state(b, r, i)).run_index);
@@ -12704,6 +12835,9 @@ test "lsm async reuse ordinary probes own one copy without retaining blocks" {
         try std.testing.expectEqual(@as(usize, 0), lease.leased_values.items.len);
         for (0..run_store.count(&backend)) |i| cache.invalidatePath(run_store.at(&backend, i).path.?);
         try std.testing.expectEqualStrings("v", borrowed);
+        lease.releaseResults();
+        try std.testing.expectEqual(@as(usize, 0), lease.held_blocks.items.len);
+        try std.testing.expectEqualStrings("v", try lease.getLeased(&keys[0]));
     }
 }
 
@@ -13242,6 +13376,66 @@ test "lsm presence probes avoid value copies across source tiers (#1095)" {
     }
 }
 
+test "lsm length-only forward cursor uses spilled lengths and retains the advancing block" {
+    const Backend = @import("../lsm_backend.zig").Backend;
+    const a = std.testing.allocator;
+    var storage = storage_io.MemoryStorage.init(a);
+    defer storage.deinit();
+    var backend = try Backend.open(a, "/length-only", .{ .storage = storage.storage(), .flush_threshold = 1 });
+    defer backend.close();
+    var store = try backend.runtimeStore(a, .{});
+    defer store.deinit();
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        try write.put("b", "bb");
+        try write.put("d", "dddd");
+        try write.put("e", "eeeee");
+        try write.commit();
+    }
+    {
+        var write = try store.beginWrite();
+        errdefer write.abort();
+        try write.put("a", "a");
+        try write.put("b", "new");
+        try write.put("c", "");
+        try write.commit();
+    }
+
+    while (try backend.runMaintenanceStep()) {}
+    try std.testing.expectEqual(@as(usize, 2), backend.runs.count());
+
+    var read = try store.beginRead();
+    defer read.abort();
+    var cursor = try read.openCursor();
+    defer cursor.close();
+    cursor.setLengthOnly();
+    var entry = try cursor.first();
+    for ([_][]const u8{ "a", "b", "c", "d", "e" }, [_]usize{ 1, 3, 0, 4, 5 }) |key, length| {
+        try std.testing.expectEqualStrings(key, entry.?.key);
+        try std.testing.expectEqualStrings("", entry.?.value);
+        try std.testing.expectEqual(length, cursor.valueLen(entry.?));
+        const loads_before = backend.snapshotReadStats().cursor_block_loads;
+        entry = try cursor.next();
+        if (std.mem.eql(u8, key, "a") or std.mem.eql(u8, key, "e"))
+            try std.testing.expectEqual(loads_before, backend.snapshotReadStats().cursor_block_loads);
+    }
+    try std.testing.expect(entry == null);
+
+    entry = try cursor.last();
+    for ([_][]const u8{ "e", "d", "c", "b", "a" }, [_]usize{ 5, 4, 0, 3, 1 }) |key, length| {
+        try std.testing.expectEqualStrings(key, entry.?.key);
+        try std.testing.expectEqualStrings("", entry.?.value);
+        try std.testing.expectEqual(length, cursor.valueLen(entry.?));
+        entry = try cursor.prev();
+    }
+    try std.testing.expect(entry == null);
+    const at = (try cursor.seekAtOrBefore("d")).?;
+    try std.testing.expectEqualStrings("d", at.key);
+    try std.testing.expectEqual(@as(usize, 4), cursor.valueLen(at));
+    try std.testing.expectEqualStrings("e", (try cursor.next()).?.key);
+}
+
 test "public graph metric borrowed wire LSM write presence and key cursor preserve snapshots" {
     const Backend = @import("../lsm_backend.zig").Backend;
     const a = std.testing.allocator;
@@ -13288,9 +13482,27 @@ test "public graph metric borrowed wire LSM write presence and key cursor preser
         }
     };
     try Check.entry(try cursor.first(), "a");
+    cursor.setKeysOnly();
     try Check.entry(try cursor.next(), "c");
     try Check.entry(try cursor.last(), "c");
     try Check.entry(try cursor.prev(), "a");
     try Check.entry(try cursor.seekAtOrBefore("b"), "a");
     try std.testing.expectEqualStrings("old", try pinned.get("a"));
+}
+
+test "lsm run group construction transfers every index slice on allocation failure" {
+    const Fixture = struct {
+        fn run(a: Allocator) !void {
+            var runs: [3]Run = undefined;
+            for (&runs, [_][]const u8{ "a", "a", "z" }, 0..) |*entry, key, i| {
+                entry.* = .{ .id = i + 1, .level = 0, .size_bytes = 0, .entry_count = 1, .smallest_key = @constCast(key), .largest_key = @constCast(key), .smallest_namespace_name = null, .largest_namespace_name = null, .bloom_filter = null, .path = null, .state = null };
+            }
+            const groups = try buildRunGroups(a, &runs);
+            defer deinitRunGroups(a, groups);
+            try std.testing.expectEqual(@as(usize, 2), groups.len);
+            try std.testing.expectEqualSlices(usize, &.{ 0, 1 }, groups[0].run_indices);
+            try std.testing.expectEqualSlices(usize, &.{2}, groups[1].run_indices);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Fixture.run, .{});
 }

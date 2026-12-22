@@ -36,14 +36,12 @@ const supports_posix_fd_cache = supports_native_storage and
 // with workload and recovery tests. Native positional reads also use the fd
 // cache directly, so switching std.Io alone would not convert every read path.
 const supports_evented_runtime = false;
-// Standalone NativeStorage values used by focused tools/tests have no
-// BackendRuntime handle, so keep their local cache conservative. Production
-// runtimes inject handles to the single RLIMIT-derived process pool.
+// When the platform cannot report RLIMIT_NOFILE, use a conservative budget.
 const fallback_cached_native_fds: usize = 64;
 const unlimited_fd_admission_capacity: usize = 1024;
 const fd_cache_shard_count: usize = if (builtin.os.tag == .freestanding) 1 else 16;
 const max_posix_io_chunk: usize = 64 * 1024 * 1024;
-const cold_atomic_writeback_chunk: usize = 64 * 1024 * 1024;
+const atomic_writeback_chunk: usize = 64 * 1024 * 1024;
 
 pub const RuntimeKind = enum {
     threaded,
@@ -56,6 +54,7 @@ pub const NativeStorageStats = struct {
     fd_persistent_descriptors: usize = 0,
     fd_admission_capacity: usize = 0,
     fd_persistent_reserve: usize = 0,
+    fd_mapping_reserve: usize = 0,
     fd_admission_waiters: usize = 0,
     fd_admission_waits: u64 = 0,
     fd_persistent_admission_failures: u64 = 0,
@@ -98,11 +97,17 @@ pub const AtomicWriteSink = struct {
         crc32_range: *const fn (*anyopaque, usize, usize) anyerror!u32,
         set_cache_intent: ?*const fn (*anyopaque, AtomicWriteCacheIntent) void = null,
         finish: *const fn (*anyopaque) anyerror!void,
+        /// Sync the file and rename it. The caller must sync the shared parent
+        /// before publishing any reference to this file. Consumes the sink.
+        finish_before_parent_sync: ?*const fn (*anyopaque) anyerror!void = null,
         /// Consumes the writer on success AND failure, like finish. The
         /// returned read-only mapping owns its inode independently of storage.
         finish_source: ?*const fn (*anyopaque) anyerror!@import("../../segment_source.zig").Source = null,
         finish_mapped: ?*const fn (*anyopaque) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         abort: *const fn (*anyopaque) void,
+        /// Begin syncing the completed inode. Only finishBeforeParentSync or
+        /// abort may follow. Both join the sync and consume the sink.
+        start_file_sync: ?*const fn (*anyopaque) void = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
@@ -156,6 +161,22 @@ pub const AtomicWriteSink = struct {
         try BoundaryAbi.call("finish", self.boundary_dispatch, self.vtable.finish, .{self.ptr});
     }
 
+    pub fn startFileSync(self: *AtomicWriteSink) !void {
+        const start = self.vtable.start_file_sync.?;
+        try BoundaryAbi.call("start_file_sync", self.boundary_dispatch, start, .{self.ptr});
+    }
+
+    /// Returns true if the caller still owes a parent-directory sync. Sinks
+    /// without this capability complete their usual durable publication.
+    pub fn finishBeforeParentSync(self: *AtomicWriteSink) !bool {
+        if (self.vtable.finish_before_parent_sync) |finish_deferred| {
+            try BoundaryAbi.call("finish_before_parent_sync", self.boundary_dispatch, finish_deferred, .{self.ptr});
+            return true;
+        }
+        try self.finish();
+        return false;
+    }
+
     /// Discard all bytes and remove any temporary object.
     /// Consumes the sink.
     pub fn abort(self: *AtomicWriteSink) void {
@@ -166,6 +187,9 @@ pub const AtomicWriteSink = struct {
 pub const AtomicWriteCacheIntent = enum {
     normal,
     cold_sequential,
+    /// Bound dirty output during a sequential build. Keep clean file pages
+    /// available to serving readers without populating backend-managed caches.
+    cached_sequential,
 };
 
 /// Keep the public storage hint independent of Zig's OS-specific constant
@@ -174,7 +198,7 @@ pub const AtomicWriteCacheIntent = enum {
 fn linuxWriteCacheAdvice(intent: AtomicWriteCacheIntent) usize {
     return switch (intent) {
         .normal => std.os.linux.POSIX_FADV.NORMAL,
-        .cold_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
+        .cold_sequential, .cached_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
     };
 }
 
@@ -187,6 +211,7 @@ test "Linux write cache advice preserves the fadvise ABI" {
         @as(usize, std.os.linux.POSIX_FADV.SEQUENTIAL),
         linuxWriteCacheAdvice(.cold_sequential),
     );
+    try std.testing.expectEqual(linuxWriteCacheAdvice(.cold_sequential), linuxWriteCacheAdvice(.cached_sequential));
 }
 
 /// A file lease for one-pass maintenance reads. Native implementations use a
@@ -274,28 +299,32 @@ pub const RangeReadFuture = struct {
     }
 };
 
-pub const ReadRuntime = if (builtin.os.tag == .freestanding)
-    struct {
-        pub fn getIo(_: *const ReadRuntime) ?std.Io {
-            return null;
-        }
-
-        pub fn init(_: anytype) ReadRuntime {
-            return .{};
-        }
+// Each variant is a named declaration: a struct literal inside the `if`
+// would be anonymous (`ReadRuntime__struct_<N>`), and its per-compilation
+// name would break native ABI layout ids of signatures that take it.
+const FreestandingReadRuntime = struct {
+    pub fn getIo(_: *const ReadRuntime) ?std.Io {
+        return null;
     }
-else
-    struct {
-        io: std.Io,
 
-        pub fn getIo(self: *const ReadRuntime) ?std.Io {
-            return self.io;
-        }
+    pub fn init(_: anytype) ReadRuntime {
+        return .{};
+    }
+};
 
-        pub fn init(io: std.Io) ReadRuntime {
-            return .{ .io = io };
-        }
-    };
+const HostedReadRuntime = struct {
+    io: std.Io,
+
+    pub fn getIo(self: *const ReadRuntime) ?std.Io {
+        return self.io;
+    }
+
+    pub fn init(io: std.Io) ReadRuntime {
+        return .{ .io = io };
+    }
+};
+
+pub const ReadRuntime = if (builtin.os.tag == .freestanding) FreestandingReadRuntime else HostedReadRuntime;
 
 const CompletedRangeReadFuture = struct {
     allocator: Allocator,
@@ -582,6 +611,8 @@ pub const Storage = struct {
     vtable: *const VTable,
     boundary_dispatch: BoundaryAbi.Dispatch = BoundaryAbi.local_dispatch,
 
+    pub const FreshMappingCachePolicy = enum { preserve_cached, evict_cached };
+
     pub const VTable = struct {
         /// Physical directory for private build files; null disables filesystem staging.
         private_scratch_directory: ?*const fn (*anyopaque) ?[]const u8 = null,
@@ -592,6 +623,10 @@ pub const Storage = struct {
         /// Optional contiguous, file-backed view. The caller owns the mapping
         /// and releases its lease with deinit; no provider lifetime is retained.
         map_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
+        /// Mapping pins the existing backing file without copying it to scratch.
+        direct_immutable_mapping: bool = false,
+        /// Bypasses cached descriptors and resolves the current pathname.
+        map_fresh_immutable_artifact: ?*const fn (*anyopaque, Allocator, []const u8, FreshMappingCachePolicy) anyerror!@import("../../segment_source.zig").MappedArtifact = null,
         open_immutable_source: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!@import("../../segment_source.zig").Source = null,
         /// Artifact-specific reclamation lease with provider-independent
         /// descriptor/runtime ownership. Persistent readers use this capability.
@@ -645,6 +680,9 @@ pub const Storage = struct {
         /// the bytes addressed through this storage implementation.
         supports_host_path_generation_publication: bool = false,
         supports_native_path_locks: bool = false,
+        // False on failure only when the provider proves that no bytes were
+        // appended. Providers without this capability are treated as uncertain.
+        append_file_absolute_checked: ?*const fn (*anyopaque, []const u8, []const u8, bool, *bool) anyerror!void = null,
     };
     const BoundaryAbi = runtime_callback_abi.Boundary(VTable);
 
@@ -718,11 +756,57 @@ pub const Storage = struct {
     /// Optional immutable, lifetime-pinned random access. Unsupported backends
     /// must not emulate this by resolving the current pathname on each read.
     /// The storage owner must outlive the returned source. Each source pins
-    /// one immutable artifact version until close; pathname re-resolution is
-    /// forbidden after opening, including during vacuum and replacement.
+    /// one immutable artifact version until close. Native positional-read
+    /// optimizations may re-resolve a path only after verifying inode identity;
+    /// replacement or unlink must fall back to the pinned mapping.
     pub fn mapImmutableArtifact(self: Storage, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").MappedArtifact {
         const map = self.vtable.map_immutable_artifact orelse return error.MappedArtifactUnsupported;
         return BoundaryAbi.call("map_immutable_artifact", self.boundary_dispatch, map, .{ self.ptr, allocator, path });
+    }
+
+    pub fn mapDirectImmutableArtifact(self: Storage, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").MappedArtifact {
+        if (!self.vtable.direct_immutable_mapping) return error.MappedArtifactUnsupported;
+        return self.mapImmutableArtifact(allocator, path);
+    }
+
+    pub fn mapFreshImmutableArtifact(self: Storage, allocator: Allocator, path: []const u8, cache_policy: FreshMappingCachePolicy) !@import("../../segment_source.zig").MappedArtifact {
+        const map = self.vtable.map_fresh_immutable_artifact orelse return error.MappedArtifactUnsupported;
+        return BoundaryAbi.call("map_fresh_immutable_artifact", self.boundary_dispatch, map, .{ self.ptr, allocator, path, cache_policy });
+    }
+
+    /// Validate the immutable artifact against its publication descriptor.
+    /// A cached inode can be stale after a replacement through another view.
+    /// Retry the current pathname once, without converting operational errors
+    /// into a buffered read. Validation callbacks only examine the bytes.
+    pub fn mapValidatedImmutableArtifact(
+        self: Storage,
+        allocator: Allocator,
+        path: []const u8,
+        direct_only: bool,
+        descriptor: anytype,
+        comptime Reader: type,
+        comptime validate: anytype,
+    ) !?struct { artifact: @import("../../segment_source.zig").MappedArtifact, reader: Reader } {
+        const can_refresh = self.vtable.map_fresh_immutable_artifact != null;
+        var fresh = false;
+        while (true) : (fresh = true) {
+            var artifact = (if (fresh)
+                self.mapFreshImmutableArtifact(allocator, path, .evict_cached)
+            else if (direct_only)
+                self.mapDirectImmutableArtifact(allocator, path)
+            else
+                self.mapImmutableArtifact(allocator, path)) catch |err| switch (err) {
+                error.MappedArtifactUnsupported, error.MappedArtifactUnavailable => return null,
+                error.EmptySegment => if (!fresh and can_refresh) continue else return err,
+                else => return err,
+            };
+            const reader = validate(artifact.bytes, descriptor) catch |err| {
+                artifact.deinit();
+                if (!fresh and can_refresh) continue;
+                return err;
+            };
+            return .{ .artifact = artifact, .reader = reader };
+        }
     }
 
     pub fn openLeasedImmutableSource(self: Storage, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").Source {
@@ -761,6 +845,16 @@ pub const Storage = struct {
     }
 
     pub fn appendFileAbsolute(self: Storage, allocator: Allocator, path: []const u8, contents: []const u8, sync: bool) !void {
+        return self.appendFileAbsoluteChecked(allocator, path, contents, sync, null);
+    }
+
+    pub fn appendFileAbsoluteChecked(self: Storage, allocator: Allocator, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
+        if (may_have_appended) |outcome| {
+            outcome.* = true;
+            if (self.vtable.append_file_absolute_checked) |append_checked| {
+                return BoundaryAbi.call("append_file_absolute_checked", self.boundary_dispatch, append_checked, .{ self.ptr, path, contents, sync, outcome });
+            }
+        }
         if (self.vtable.append_file_absolute) |append_file_absolute| {
             return BoundaryAbi.call("append_file_absolute", self.boundary_dispatch, append_file_absolute, .{ self.ptr, path, contents, sync });
         }
@@ -949,6 +1043,26 @@ pub const Storage = struct {
 
     pub fn supportsNativePathLocks(self: Storage) bool {
         return self.vtable.supports_native_path_locks;
+    }
+
+    /// Best effort for an already published WAL only. Never create, resize,
+    /// truncate or replace a file. Only the owner of this native vtable may
+    /// touch the descriptor and its admission permits directly.
+    pub fn reserveWalExtent(self: Storage, path: []const u8, bytes: u64) bool {
+        if (comptime builtin.os.tag != .linux) return false;
+        if (self.vtable != &ThreadedNativeStorage.threaded_only_vtable or bytes == 0 or bytes > @import("../wal_io_policy.zig").max_extent) return false;
+        const state: *NativeStorageState = @ptrCast(@alignCast(self.ptr));
+        var permit = (state.tryAcquireFdPermits(1) catch return false) orelse return false;
+        defer permit.release();
+        const opts = std.Io.Dir.OpenFileOptions{ .mode = .write_only, .follow_symlinks = false };
+        const file = (if (std.fs.path.isAbsolute(path))
+            std.Io.Dir.openFileAbsolute(permit.io, path, opts)
+        else
+            std.Io.Dir.cwd().openFile(permit.io, path, opts)) catch return false;
+        defer file.close(permit.io);
+        // FALLOC_FL_KEEP_SIZE leaves EOF and the committed prefix untouched
+        // even when a foreground append races the allocation.
+        return std.os.linux.fallocate(file.handle, 1, 0, @intCast(bytes)) == 0;
     }
 
     pub fn supportsHostPathGenerationPublication(self: Storage) bool {
@@ -1312,6 +1426,9 @@ const FdCache = if (!supports_posix_fd_cache)
         pub fn invalidateTree(_: *FdCache, _: u64, _: []const u8) void {}
         pub fn invalidateRename(_: *FdCache, _: u64, _: []const u8, _: []const u8) void {}
         pub fn invalidateNamespace(_: *FdCache, _: u64) void {}
+        fn nextNamespace(_: *FdCache) u64 {
+            return 0;
+        }
         pub fn reserveDescriptors(_: *FdCache, _: std.Io, _: usize) !void {}
         pub fn tryReserveDescriptors(_: *FdCache, _: std.Io, _: usize) bool {
             return false;
@@ -1333,6 +1450,7 @@ else
             path_hash: u64,
             path: [:0]u8,
             fd: std.posix.fd_t,
+            identity: NativeFileIdentity,
             ref_count: usize = 0,
             last_access: u64 = 0,
             invalidated: bool = false,
@@ -1369,6 +1487,9 @@ else
         capacity: usize,
         persistent_reserve: usize,
         persistent_open_headroom: usize,
+        mapping_headroom: usize,
+        mapping_mutex: std.Io.Mutex = .init,
+        mapping_descriptor_active: std.atomic.Value(bool) = .init(false),
         admitted_descriptors: std.atomic.Value(usize) = .init(0),
         persistent_descriptors: std.atomic.Value(usize) = .init(0),
         cache_entry_count: std.atomic.Value(usize) = .init(0),
@@ -1380,6 +1501,7 @@ else
         admission_changed: std.Io.Condition = .init,
         admission_head: ?*AdmissionWaiter = null,
         admission_tail: ?*AdmissionWaiter = null,
+        next_namespace: CounterU64 = .init(1),
         access_clock: CounterU64 = .init(0),
         evict_cursor: std.atomic.Value(usize) = .init(0),
         evict_mutex: std.atomic.Mutex = .unlocked,
@@ -1399,6 +1521,10 @@ else
                 // Creating one lifetime lock can transiently require both the
                 // newly-created descriptor and the final reopened descriptor.
                 .persistent_open_headroom = if (capacity < 4) 0 else 2,
+                // One short-lived mapping descriptor shares the process
+                // budget without displacing a positional reader. Preserve
+                // multi-descriptor admission at tiny emergency limits.
+                .mapping_headroom = if (capacity < 8) 0 else 1,
             };
         }
 
@@ -1425,10 +1551,12 @@ else
         fn snapshotStats(self: *const FdCache) NativeStorageStats {
             return .{
                 .fd_cache_entries = self.cache_entry_count.load(.monotonic),
-                .fd_admitted_descriptors = self.admitted_descriptors.load(.monotonic),
+                .fd_admitted_descriptors = self.admitted_descriptors.load(.monotonic) +
+                    @intFromBool(self.mapping_descriptor_active.load(.monotonic)),
                 .fd_persistent_descriptors = self.persistent_descriptors.load(.monotonic),
                 .fd_admission_capacity = self.capacity,
                 .fd_persistent_reserve = self.persistent_reserve,
+                .fd_mapping_reserve = self.mapping_headroom,
                 .fd_admission_waiters = self.admission_waiters.load(.monotonic),
                 .fd_admission_waits = self.admission_waits.load(.monotonic),
                 .fd_persistent_admission_failures = self.persistent_admission_failures.load(.monotonic),
@@ -1542,22 +1670,47 @@ else
         }
 
         fn retain(self: *FdCache, namespace: u64, io: std.Io, path: []const u8) !*Entry {
+            return self.retainWithAdmission(namespace, io, path, true);
+        }
+
+        fn tryRetain(self: *FdCache, namespace: u64, io: std.Io, path: []const u8) !?*Entry {
+            return self.retainWithAdmission(namespace, io, path, false) catch |err| switch (err) {
+                error.DescriptorAdmissionUnavailable => null,
+                else => return err,
+            };
+        }
+
+        fn retainCached(self: *FdCache, shard: *Shard, namespace: u64, path_hash: u64, path: []const u8, epoch: ?*u64) ?*Entry {
+            const locked = lockAtomic(&shard.mutex);
+            defer if (locked) shard.mutex.unlock();
+            if (epoch) |out| out.* = shard.invalidation_epoch;
+            const entry = self.findEntryLocked(shard, namespace, path_hash, path) orelse return null;
+            entry.ref_count += 1;
+            entry.last_access = self.nextAccessLocked();
+            self.touchEntryLocked(shard, entry);
+            return entry;
+        }
+
+        fn mappingEpoch(shard: *Shard) u64 {
+            const locked = lockAtomic(&shard.mutex);
+            defer if (locked) shard.mutex.unlock();
+            return shard.invalidation_epoch;
+        }
+
+        fn mappingEpochMatches(shard: *Shard, epoch: u64) bool {
+            const locked = lockAtomic(&shard.mutex);
+            defer if (locked) shard.mutex.unlock();
+            return shard.invalidation_epoch == epoch;
+        }
+
+        fn retainWithAdmission(self: *FdCache, namespace: u64, io: std.Io, path: []const u8, wait: bool) !*Entry {
             const path_hash = namespacedPathHash(namespace, path);
             const shard = self.shardForHash(path_hash);
             // Cache hits already own a stable filename and descriptor. Avoid
             // allocating a transient pathname (mmap/munmap in the process-wide
             // page-allocated pool) on every point read. Misses still allocate
             // outside the mutex and recheck both the entry and mutation epoch.
-            {
-                const locked = lockAtomic(&shard.mutex);
-                defer if (locked) shard.mutex.unlock();
-                if (self.findEntryLocked(shard, namespace, path_hash, path)) |existing| {
-                    existing.ref_count += 1;
-                    existing.last_access = self.nextAccessLocked();
-                    self.touchEntryLocked(shard, existing);
-                    return existing;
-                }
-            }
+            if (self.retainCached(shard, namespace, path_hash, path, null)) |entry| return entry;
             const owned_path = try self.allocator.dupeSentinel(u8, path, 0);
             var owned_path_active = true;
             errdefer if (owned_path_active) self.allocator.free(owned_path);
@@ -1577,7 +1730,9 @@ else
                 observed_invalidation_epoch = shard.invalidation_epoch;
                 if (locked) shard.mutex.unlock();
 
-                try self.reserveDescriptors(io, 1);
+                if (wait) {
+                    try self.reserveDescriptors(io, 1);
+                } else if (!self.tryReserveDescriptors(io, 1)) return error.DescriptorAdmissionUnavailable;
                 var descriptor_reserved = true;
                 errdefer if (descriptor_reserved) self.releaseDescriptors(io, 1);
 
@@ -1603,6 +1758,7 @@ else
                     .path_hash = path_hash,
                     .path = owned_path,
                     .fd = fd,
+                    .identity = try nativeFileIdentity(fd),
                     .ref_count = 1,
                     .last_access = self.nextAccessLocked(),
                 };
@@ -1676,9 +1832,25 @@ else
             if (removed) self.signalAdmissionChanged(io);
         }
 
+        fn ordinaryCapacity(self: *const FdCache) usize {
+            return self.capacity - self.mapping_headroom;
+        }
+
+        fn reserveMappingDescriptor(self: *FdCache, io: std.Io) !void {
+            if (self.mapping_headroom == 0) return self.reserveDescriptors(io, 1);
+            try self.mapping_mutex.lock(io);
+            self.mapping_descriptor_active.store(true, .monotonic);
+        }
+
+        fn releaseMappingDescriptor(self: *FdCache, io: std.Io) void {
+            if (self.mapping_headroom == 0) return self.releaseDescriptors(io, 1);
+            self.mapping_descriptor_active.store(false, .monotonic);
+            self.mapping_mutex.unlock(io);
+        }
+
         fn tryReserveDescriptors(self: *FdCache, io: std.Io, count: usize) bool {
             if (count == 0) return true;
-            if (count > self.capacity - self.persistent_reserve) return false;
+            if (count > self.ordinaryCapacity() - self.persistent_reserve) return false;
             self.admission_mutex.lockUncancelable(io);
             defer self.admission_mutex.unlock(io);
             // Do not bypass a queued operation or retain a partial reservation.
@@ -1689,7 +1861,7 @@ else
 
         fn reserveDescriptors(self: *FdCache, io: std.Io, count: usize) !void {
             if (count == 0) return;
-            if (count > self.capacity - self.persistent_reserve) return error.DescriptorAdmissionCapacityTooSmall;
+            if (count > self.ordinaryCapacity() - self.persistent_reserve) return error.DescriptorAdmissionCapacityTooSmall;
             self.admission_mutex.lockUncancelable(io);
             defer self.admission_mutex.unlock(io);
 
@@ -1738,12 +1910,12 @@ else
             if (admitted != persistent) return false;
 
             const unused_reserve = self.persistent_reserve -| persistent;
-            const remaining_capacity = self.capacity -| persistent;
+            const remaining_capacity = self.ordinaryCapacity() -| persistent;
             const open_headroom = if (remaining_capacity >= self.persistent_open_headroom)
                 self.persistent_open_headroom
             else
                 0;
-            const transient_capacity = self.capacity - @max(unused_reserve, open_headroom);
+            const transient_capacity = self.ordinaryCapacity() - @max(unused_reserve, open_headroom);
             return count > transient_capacity -| admitted;
         }
 
@@ -1756,13 +1928,13 @@ else
             // though the aggregate pool still has unused descriptors.
             const persistent = self.persistent_descriptors.load(.acquire);
             const unused_reserve = self.persistent_reserve -| persistent;
-            const remaining_capacity = self.capacity -| persistent;
+            const remaining_capacity = self.ordinaryCapacity() -| persistent;
             const open_headroom = if (remaining_capacity >= self.persistent_open_headroom)
                 self.persistent_open_headroom
             else
                 0;
             const held_headroom = @max(unused_reserve, open_headroom);
-            const transient_capacity = self.capacity - held_headroom;
+            const transient_capacity = self.ordinaryCapacity() - held_headroom;
             if (count > transient_capacity) return false;
             const available_at = transient_capacity - count;
             while (self.admitted_descriptors.load(.acquire) > available_at and self.evictOne()) {}
@@ -1776,11 +1948,11 @@ else
         /// table startup, restore, or shutdown coordination.
         fn reservePersistentDescriptors(self: *FdCache, io: std.Io, count: usize) !void {
             if (count == 0) return;
-            if (count > self.capacity) return error.DescriptorAdmissionCapacityTooSmall;
+            if (count > self.ordinaryCapacity()) return error.DescriptorAdmissionCapacityTooSmall;
 
             self.admission_mutex.lockUncancelable(io);
             defer self.admission_mutex.unlock(io);
-            const available_at = self.capacity - count;
+            const available_at = self.ordinaryCapacity() - count;
             while (self.admitted_descriptors.load(.acquire) > available_at and self.evictOne()) {}
             if (self.admitted_descriptors.load(.acquire) > available_at) {
                 _ = self.persistent_admission_failures.fetchAdd(1, .monotonic);
@@ -1891,11 +2063,12 @@ else
                 }
                 self.unlinkEntryLocked(shard, entry);
                 std.debug.assert(entry.ref_count == 0);
-                _ = self.cache_entry_count.fetchSub(1, .monotonic);
-                _ = self.admitted_descriptors.fetchSub(1, .monotonic);
-                _ = self.admission_epoch.fetchAdd(1, .release);
+                // The OS descriptor remains charged until close completes.
                 entry.deinit(self.allocator);
                 self.allocator.destroy(entry);
+                _ = self.cache_entry_count.fetchSub(1, .monotonic);
+                _ = self.admitted_descriptors.fetchSub(1, .release);
+                _ = self.admission_epoch.fetchAdd(1, .release);
                 return;
             }
             unreachable;
@@ -1939,6 +2112,10 @@ else
             self.linkEntryLocked(shard, entry);
         }
 
+        fn nextNamespace(self: *FdCache) u64 {
+            return self.next_namespace.fetchAdd(1, .monotonic);
+        }
+
         fn nextAccessLocked(self: *FdCache) u64 {
             return self.access_clock.fetchAdd(1, .monotonic) + 1;
         }
@@ -1946,9 +2123,73 @@ else
 
 var process_native_storage_pool_mutex: std.atomic.Mutex = .unlocked;
 var process_native_fd_cache: ?*FdCache = null;
-var native_storage_cache_namespace: @import("antfly_platform").atomic.Value(u64) = .init(1);
+const shared_fd_cache_supported = supports_posix_fd_cache and
+    (builtin.os.tag == .linux or platform.filesystem.capacity_supported);
+const NativeFdCacheRecord = extern struct { layout: u64, cache: *anyopaque };
+const NativeFdCacheCandidate = struct { record: NativeFdCacheRecord, cache: FdCache };
+
+extern fn antfly_platform_native_fd_cache_v2(
+    layout: u64,
+    init: *const fn (u64) callconv(.c) *NativeFdCacheRecord,
+    discard: *const fn (*NativeFdCacheRecord) callconv(.c) void,
+) ?*anyopaque;
+
+fn fdCacheLayoutMix(hash: u64, value: u64) u64 {
+    return (hash ^ value) *% 1099511628211;
+}
+
+fn fdCacheTypeLayout(comptime T: type, seed: u64) u64 {
+    var hash = fdCacheLayoutMix(seed, @sizeOf(T));
+    hash = fdCacheLayoutMix(hash, @alignOf(T));
+    if (@typeInfo(T) == .@"struct") {
+        const fields = @typeInfo(T).@"struct";
+        inline for (fields.field_names, fields.field_types, fields.field_attrs) |name, Field, attrs| {
+            if (!attrs.@"comptime") {
+                hash = fdCacheLayoutMix(hash, name.len);
+                for (name) |byte| hash = fdCacheLayoutMix(hash, byte);
+                hash = fdCacheLayoutMix(hash, @offsetOf(T, name));
+                hash = fdCacheTypeLayout(Field, hash);
+            }
+        }
+    }
+    return hash;
+}
+
+fn fdCacheLayout() u64 {
+    @setEvalBranchQuota(20_000);
+    // Bump the seed when changing invariants that affect how independently
+    // linked consumers operate on the shared state without changing offsets.
+    var hash: u64 = 1;
+    for (builtin.zig_version_string) |byte| hash = fdCacheLayoutMix(hash, byte);
+    inline for (.{ FdCache, FdCache.Shard, FdCache.Entry, FdCache.AdmissionWaiter, Allocator.VTable, std.ArrayListUnmanaged(*FdCache.Entry) }) |T| {
+        hash = fdCacheTypeLayout(T, hash);
+    }
+    return hash;
+}
+
+fn initProcessNativeFdCache(layout: u64) callconv(.c) *NativeFdCacheRecord {
+    const candidate = std.heap.page_allocator.create(NativeFdCacheCandidate) catch @panic("OOM");
+    candidate.record = .{ .layout = layout, .cache = &candidate.cache };
+    candidate.cache = FdCache.init(std.heap.page_allocator, configuredNativeFdAdmissionCapacity());
+    return &candidate.record;
+}
+
+fn discardProcessNativeFdCache(record: *NativeFdCacheRecord) callconv(.c) void {
+    const candidate: *NativeFdCacheCandidate = @alignCast(@fieldParentPtr("record", record));
+    candidate.cache.deinit();
+    std.heap.page_allocator.destroy(candidate);
+}
 
 fn processNativeFdCache() *FdCache {
+    // Each native archive has its own Zig globals. Resolve the shared cache
+    // through the final link so readers and writers can evict one another's
+    // idle entries and the metrics observe the same admission domain.
+    if (comptime shared_fd_cache_supported) {
+        const cache = antfly_platform_native_fd_cache_v2(comptime fdCacheLayout(), &initProcessNativeFdCache, &discardProcessNativeFdCache) orelse
+            @panic("incompatible native descriptor cache layout across linked Antfly archives");
+        return @ptrCast(@alignCast(cache));
+    }
+
     const locked = lockAtomic(&process_native_storage_pool_mutex);
     defer if (locked) process_native_storage_pool_mutex.unlock();
     if (process_native_fd_cache) |cache| return cache;
@@ -1956,8 +2197,7 @@ fn processNativeFdCache() *FdCache {
     // The process admission domain intentionally lives for the process
     // lifetime. This prevents one BackendRuntime from invalidating permits or
     // cached descriptors still owned by another runtime during shutdown.
-    const cache = std.heap.page_allocator.create(FdCache) catch @panic("OOM");
-    cache.* = FdCache.init(std.heap.page_allocator, configuredNativeFdAdmissionCapacity());
+    const cache: *FdCache = @ptrCast(@alignCast(initProcessNativeFdCache(0).cache));
     process_native_fd_cache = cache;
     return cache;
 }
@@ -2044,7 +2284,7 @@ const NativeStorageState = struct {
         // handles must join the same process admission domain; isolated caches
         // are available only through an explicit test pool.
         state.fd_cache = if (pool) |shared| shared.fd_cache else processNativeFdCache();
-        state.cache_namespace = native_storage_cache_namespace.fetchAdd(1, .monotonic);
+        state.cache_namespace = state.fd_cache.nextNamespace();
         return state;
     }
 
@@ -2151,6 +2391,29 @@ const NativeStorageState = struct {
     fn invalidateTree(self: *NativeStorageState, path: []const u8) void {
         self.fdCache().invalidateTree(self.cache_namespace, path);
         self.fdCache().signalAdmissionChanged(self.threaded.io());
+    }
+};
+
+/// Short-lived files created by non-NativeStorage providers still participate
+/// in the process admission domain. Admission is nonblocking so an artifact
+/// writer cannot deadlock while retaining its publication input/output lease.
+pub const ProcessNativeFdPermit = struct {
+    io: std.Io,
+    cache: ?*FdCache = null,
+
+    pub fn acquire(io: std.Io) !ProcessNativeFdPermit {
+        if (comptime supports_posix_fd_cache) {
+            const cache = processNativeFdCache();
+            if (!cache.tryReserveDescriptors(io, 1)) return error.StorageDescriptorPressure;
+            return .{ .io = io, .cache = cache };
+        }
+        return .{ .io = io };
+    }
+
+    pub fn release(self: *ProcessNativeFdPermit) void {
+        const cache = self.cache orelse return;
+        self.cache = null;
+        cache.releaseDescriptors(self.io, 1);
     }
 };
 
@@ -2516,8 +2779,8 @@ const EventedNativeStorage = struct {
         self.state.invalidatePath(path);
         defer self.state.invalidatePath(path);
         switch (self.runtime) {
-            .threaded => |*threaded| try appendFileAbsoluteWithIo(threaded.io(), path, contents, sync),
-            .evented => |*evented| try appendFileAbsoluteWithIo(evented.io(), path, contents, sync),
+            .threaded => |*threaded| try appendFileAbsoluteWithIo(threaded.io(), path, contents, sync, null),
+            .evented => |*evented| try appendFileAbsoluteWithIo(evented.io(), path, contents, sync, null),
         }
     }
 
@@ -2643,6 +2906,9 @@ const ThreadedNativeStorage = struct {
 
     const threaded_only_vtable: Storage.VTable = .{
         .acquire_lease = acquireErasedLease,
+        .map_immutable_artifact = if (supports_posix_fd_cache) NativeMappedArtifact.create else null,
+        .direct_immutable_mapping = supports_posix_fd_cache,
+        .map_fresh_immutable_artifact = if (supports_posix_fd_cache) NativeMappedArtifact.createFresh else null,
         .create_dir_path = createDirPath,
         .read_file_alloc = readFileAlloc,
         .read_file_range_alloc = readFileRangeAlloc,
@@ -2653,6 +2919,7 @@ const ThreadedNativeStorage = struct {
         .read_file_trailer_alloc = readFileTrailerAlloc,
         .write_file_absolute = writeFileAbsolute,
         .append_file_absolute = appendFileAbsolute,
+        .append_file_absolute_checked = appendFileAbsoluteChecked,
         .begin_atomic_write = beginAtomicWrite,
         .begin_cold_sequential_read = beginColdSequentialRead,
         .begin_cold_random_read = beginColdRandomRead,
@@ -2827,12 +3094,22 @@ const ThreadedNativeStorage = struct {
     }
 
     fn appendFileAbsolute(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool) !void {
+        return appendFileAbsoluteImpl(ptr, path, contents, sync, null);
+    }
+
+    fn appendFileAbsoluteChecked(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool, may_have_appended: *bool) !void {
+        may_have_appended.* = false;
+        return appendFileAbsoluteImpl(ptr, path, contents, sync, may_have_appended);
+    }
+
+    fn appendFileAbsoluteImpl(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
         const state: *NativeStorageState = @ptrCast(@alignCast(ptr));
+        @import("../db/write_stall_trace.zig").sourcePhase("lsm_append_descriptor_queue");
         var permit = try state.acquireFdPermits(createPathDescriptorCount(path));
         defer permit.release();
         permit.state.invalidatePath(path);
         defer permit.state.invalidatePath(path);
-        try appendFileAbsoluteWithIo(permit.io, path, contents, sync);
+        try appendFileAbsoluteWithIo(permit.io, path, contents, sync, may_have_appended);
     }
 
     fn beginAtomicWrite(ptr: *anyopaque, allocator: Allocator, path: []const u8) !AtomicWriteSink {
@@ -2981,14 +3258,20 @@ fn listNamesWithIo(allocator: Allocator, io: anytype, path: []const u8, kind: st
     return try names.toOwnedSlice(allocator);
 }
 
-fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool) !void {
+var append_sync_demand: @import("../wal_io_policy.zig").Demand = .{};
+
+fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8, sync: bool, may_have_appended: ?*bool) !void {
+    const trace = @import("../db/write_stall_trace.zig");
+    trace.sourcePhase("lsm_append_open");
     var file = openFilePathForWriteWithIo(io, path, .{ .truncate = false }) catch |err| {
         std.log.err("lsm appendFileAbsolute create failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
         return err;
     };
     defer file.close(io);
 
+    trace.sourcePhase("lsm_append_stat");
     const size = (try file.stat(io)).size;
+    trace.sourcePhase("lsm_append_seek");
     var file_buf: [4096]u8 = undefined;
     var writer = file.writer(io, &file_buf);
     writer.seekTo(size) catch |err| {
@@ -2996,6 +3279,8 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         std.log.err("lsm appendFileAbsolute seek failed path={s} offset={} err={s}", .{ path, size, @errorName(actual) });
         return actual;
     };
+    trace.sourcePhase("lsm_append_write");
+    if (may_have_appended) |outcome| outcome.* = true;
     writer.interface.writeAll(contents) catch |err| {
         const actual = if (err == error.WriteFailed) writer.err orelse err else err;
         std.log.err("lsm appendFileAbsolute write failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
@@ -3006,10 +3291,17 @@ fn appendFileAbsoluteWithIo(io: anytype, path: []const u8, contents: []const u8,
         std.log.err("lsm appendFileAbsolute finish failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(actual) });
         return actual;
     };
-    if (sync) file.sync(io) catch |err| {
-        std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
-        return err;
-    };
+    trace.sourcePhase("lsm_append_written");
+    if (sync) {
+        append_sync_demand.enter();
+        defer append_sync_demand.leave();
+        trace.sourcePhase("lsm_append_fsync");
+        file.sync(io) catch |err| {
+            std.log.err("lsm appendFileAbsolute sync failed path={s} bytes={} err={s}", .{ path, contents.len, @errorName(err) });
+            return err;
+        };
+        trace.sourcePhase("lsm_append_fsynced");
+    }
 }
 
 fn syncFileContentsPathWithIo(io: anytype, path: []const u8) !void {
@@ -3314,6 +3606,183 @@ fn closeFd(fd: std.posix.fd_t) void {
     _ = std.posix.system.close(fd);
 }
 
+pub const NativeFileIdentity = struct {
+    device: u64,
+    inode: u64,
+};
+
+pub fn nativeFileIdentity(fd: std.posix.fd_t) !NativeFileIdentity {
+    if (comptime builtin.os.tag == .linux) {
+        return linuxFileIdentity(fd, "", std.os.linux.AT.EMPTY_PATH);
+    } else {
+        var stat: std.posix.Stat = undefined;
+        while (true) {
+            switch (std.posix.errno(std.posix.system.fstat(fd, &stat))) {
+                .SUCCESS => return .{ .device = @bitCast(@as(i64, stat.dev)), .inode = @intCast(stat.ino) },
+                .INTR => continue,
+                else => |err| return posixStatError(err),
+            }
+        }
+    }
+}
+
+pub fn nativePathIdentity(path: []const u8) !NativeFileIdentity {
+    if (std.fs.path.basename(path).len > 255) return error.NameTooLong;
+    const terminated = try std.posix.toPosixPath(path);
+    if (comptime builtin.os.tag == .linux) {
+        return linuxFileIdentity(std.os.linux.AT.FDCWD, &terminated, 0);
+    } else {
+        var stat: std.c.Stat = undefined;
+        while (true) switch (std.posix.errno(std.c.stat(&terminated, &stat))) {
+            .SUCCESS => return .{ .device = @bitCast(@as(i64, stat.dev)), .inode = @intCast(stat.ino) },
+            .INTR => continue,
+            else => |err| return posixStatError(err),
+        };
+    }
+}
+
+fn linuxFileIdentity(fd: std.posix.fd_t, path: [*:0]const u8, flags: u32) !NativeFileIdentity {
+    const linux = std.os.linux;
+    while (true) {
+        var statx = std.mem.zeroes(linux.Statx);
+        switch (linux.errno(linux.statx(fd, path, flags, .{ .INO = true }, &statx))) {
+            .SUCCESS => {
+                if (!statx.mask.INO) return error.Unexpected;
+                return .{ .device = (@as(u64, statx.dev_major) << 32) | statx.dev_minor, .inode = statx.ino };
+            },
+            .INTR => continue,
+            else => |err| return posixStatError(err),
+        }
+    }
+}
+
+/// The mapping pins the inode; only short positional reads pin descriptors.
+/// Cache entries are shared with ordinary storage and evictable between reads.
+/// Retaining the state lets a generation lease outlive its NativeStorage owner.
+const NativeMappedArtifact = struct {
+    allocator: Allocator,
+    state: *NativeStorageState,
+    path: []u8,
+    identity: NativeFileIdentity,
+
+    fn create(raw: *anyopaque, allocator: Allocator, path: []const u8) !@import("../../segment_source.zig").MappedArtifact {
+        return createWithCache(raw, allocator, path, null);
+    }
+
+    fn createFresh(raw: *anyopaque, allocator: Allocator, path: []const u8, cache_policy: Storage.FreshMappingCachePolicy) !@import("../../segment_source.zig").MappedArtifact {
+        return createWithCache(raw, allocator, path, cache_policy);
+    }
+
+    fn createWithCache(raw: *anyopaque, allocator: Allocator, path: []const u8, cache_policy: ?Storage.FreshMappingCachePolicy) !@import("../../segment_source.zig").MappedArtifact {
+        if (comptime !supports_posix_fd_cache) return error.MappedArtifactUnsupported;
+        const state: *NativeStorageState = @ptrCast(@alignCast(raw));
+        const retained = try state.acquireLease();
+        errdefer retained.release();
+        if (cache_policy == .evict_cached) state.invalidatePath(path);
+        const io = state.threaded.io();
+        const cache = state.fdCache();
+        const namespace = state.cache_namespace;
+        const path_hash = namespacedPathHash(namespace, path);
+        const shard = cache.shardForHash(path_hash);
+        while (true) {
+            var epoch: u64 = undefined;
+            if (cache_policy == null) {
+                if (cache.retainCached(shard, namespace, path_hash, path, &epoch)) |entry| {
+                    defer cache.release(io, entry);
+                    return mapFd(retained, allocator, path, entry.fd, entry.identity);
+                }
+            } else {
+                epoch = FdCache.mappingEpoch(shard);
+            }
+
+            // The mapping owns the inode after mmap. A cold mapping does
+            // not populate the positional descriptor cache.
+            try cache.reserveMappingDescriptor(io);
+            defer cache.releaseMappingDescriptor(io);
+            const fd = try std.posix.openat(std.posix.AT.FDCWD, path, .{
+                .ACCMODE = .RDONLY,
+                .CLOEXEC = true,
+            }, 0);
+            defer closeFd(fd);
+            const identity = try nativeFileIdentity(fd);
+            if (!FdCache.mappingEpochMatches(shard, epoch)) continue;
+            return mapFd(retained, allocator, path, fd, identity);
+        }
+    }
+
+    fn mapFd(state: *NativeStorageState, allocator: Allocator, path: []const u8, fd: std.posix.fd_t, identity: NativeFileIdentity) !@import("../../segment_source.zig").MappedArtifact {
+        var file_stamp: ?[32]u8 = null;
+        const length = if (std.mem.endsWith(u8, path, ".afvb") and
+            (builtin.is_test or @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_VECTOR_METADATA")))
+        blk: {
+            const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+            const stat = file.stat(state.threaded.io()) catch break :blk try fileSizeFromFd(fd);
+            var stamp: [32]u8 = undefined;
+            std.mem.writeInt(u64, stamp[0..8], identity.device, .little);
+            std.mem.writeInt(u64, stamp[8..16], identity.inode, .little);
+            std.mem.writeInt(i128, stamp[16..32], stat.ctime.nanoseconds, .little);
+            file_stamp = stamp;
+            break :blk stat.size;
+        } else try fileSizeFromFd(fd);
+        const size = std.math.cast(usize, length) orelse return error.FileTooBig;
+        if (size == 0) return error.EmptySegment;
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+        const self = try allocator.create(NativeMappedArtifact);
+        errdefer allocator.destroy(self);
+        const bytes = std.posix.mmap(null, size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0) catch |err| switch (err) {
+            error.MemoryMappingNotSupported => return error.MappedArtifactUnavailable,
+            else => return err,
+        };
+        errdefer std.posix.munmap(bytes);
+        const Advice = @import("../dense_perf_experiments.zig").FrozenMappingAdvice;
+        if (Advice.normal(.posting) and std.mem.endsWith(u8, path, ".afps")) {
+            try Advice.apply(bytes, .posting);
+        } else if (Advice.normal(.vector) and std.mem.endsWith(u8, path, ".afvb")) {
+            try Advice.apply(bytes, .vector);
+        } else {
+            std.posix.madvise(bytes.ptr, bytes.len, std.posix.MADV.RANDOM) catch {};
+        }
+        self.* = .{ .allocator = allocator, .state = state, .path = owned_path, .identity = identity };
+        return .{ .bytes = bytes, .file_stamp = file_stamp, .context = self, .release = release, .try_read_into = tryReadInto };
+    }
+
+    fn tryReadInto(raw: *anyopaque, offset: usize, out: []u8) !bool {
+        if (comptime !supports_posix_fd_cache) return false;
+        const self: *NativeMappedArtifact = @ptrCast(@alignCast(raw));
+        const io = self.state.threaded.io();
+        const cache = self.state.fdCache();
+        // Never wait while maintenance may own other descriptor permits.
+        // A missing/replaced path or admission pressure uses the original map.
+        const entry = (cache.tryRetain(self.state.cache_namespace, io, self.path) catch |err| switch (@as(anyerror, err)) {
+            error.FileNotFound,
+            error.NotDir,
+            error.AccessDenied,
+            error.PermissionDenied,
+            error.SymLinkLoop,
+            error.NameTooLong,
+            error.ProcessFdQuotaExceeded,
+            error.SystemFdQuotaExceeded,
+            error.OutOfMemory,
+            error.SystemResources,
+            => return false,
+            else => return err,
+        }) orelse return false;
+        defer cache.release(io, entry);
+        if (!std.meta.eql(self.identity, entry.identity)) return false;
+        try readAllAtOffset(entry.fd, out, offset);
+        return true;
+    }
+
+    fn release(raw: *anyopaque) void {
+        const self: *NativeMappedArtifact = @ptrCast(@alignCast(raw));
+        const allocator = self.allocator;
+        self.state.release();
+        allocator.free(self.path);
+        allocator.destroy(self);
+    }
+};
+
 fn fileSizeFromFd(fd: std.posix.fd_t) !u64 {
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
@@ -3540,7 +4009,7 @@ fn nativeColdSequentialReaderCapacity(state: *const NativeStorageState) usize {
     if (comptime !supports_posix_fd_cache) return 0;
     const cache = state.fdCacheConst();
     const unavailable = cache.persistent_reserve +| 1; // atomic output writer
-    return cache.capacity -| unavailable;
+    return cache.ordinaryCapacity() -| unavailable;
 }
 
 const NativeColdSequentialReader = struct {
@@ -3819,7 +4288,8 @@ const NativeAtomicWriteSink = struct {
     fd: std.posix.fd_t,
     bytes_written: usize = 0,
     cache_intent: AtomicWriteCacheIntent = .normal,
-    last_cold_drain_bytes: usize = 0,
+    last_writeback_bytes: usize = 0,
+    file_sync: ?std.Io.Future(anyerror!void) = null,
 
     fn create(allocator: Allocator, path: []const u8, state: *NativeStorageState) !AtomicWriteSink {
         if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
@@ -3888,39 +4358,30 @@ const NativeAtomicWriteSink = struct {
 
     fn appendSlice(ptr: *anyopaque, bytes: []const u8) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
-        if (self.cache_intent != .cold_sequential) {
+        if (self.cache_intent == .normal) {
             try writeAllAtOffset(self.fd, bytes, @intCast(self.bytes_written));
             self.bytes_written += bytes.len;
             return;
         }
 
         // Callers are allowed to hand the sink an entire multi-gigabyte
-        // immutable block.  Chunk here, below that API boundary, so the cache
-        // residency bound cannot accidentally depend on their buffering.
+        // immutable block.  Chunk here, below that API boundary, so the dirty
+        // writeback window cannot accidentally depend on their buffering.
         var consumed: usize = 0;
         while (consumed < bytes.len) {
-            const since_drain = self.bytes_written - self.last_cold_drain_bytes;
-            const until_drain = cold_atomic_writeback_chunk - since_drain;
+            const since_drain = self.bytes_written - self.last_writeback_bytes;
+            const until_drain = atomic_writeback_chunk - since_drain;
             const chunk_len = @min(bytes.len - consumed, until_drain);
             try writeAllAtOffset(self.fd, bytes[consumed..][0..chunk_len], @intCast(self.bytes_written));
             self.bytes_written += chunk_len;
             consumed += chunk_len;
-            try self.drainColdWritebackIfNeeded();
-        }
-    }
-
-    fn drainColdWritebackIfNeeded(self: *NativeAtomicWriteSink) !void {
-        if (self.cache_intent != .cold_sequential or
-            self.bytes_written - self.last_cold_drain_bytes < cold_atomic_writeback_chunk) return;
-
-        // F_NODIRECT lets macOS aggregate writes efficiently, but dirty pages
-        // cannot be discarded until writeback. Bound that dirty window and
-        // make every completed prefix immediately reclaimable instead of
-        // retaining a multi-gigabyte checkpoint or compaction until close.
-        try fs_paths.syncFileFdPortable(self.fd);
-        self.last_cold_drain_bytes = self.bytes_written;
-        if (builtin.os.tag == .linux) {
-            _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_cold_drain_bytes), std.os.linux.POSIX_FADV.DONTNEED);
+            if (self.bytes_written - self.last_writeback_bytes == atomic_writeback_chunk) {
+                try fs_paths.syncFileFdPortable(self.fd);
+                self.last_writeback_bytes = self.bytes_written;
+                if (builtin.os.tag == .linux and self.cache_intent == .cold_sequential) {
+                    _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_writeback_bytes), std.os.linux.POSIX_FADV.DONTNEED);
+                }
+            }
         }
     }
 
@@ -3953,7 +4414,7 @@ const NativeAtomicWriteSink = struct {
     fn setCacheIntent(ptr: *anyopaque, intent: AtomicWriteCacheIntent) void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         self.cache_intent = intent;
-        self.last_cold_drain_bytes = self.bytes_written;
+        self.last_writeback_bytes = self.bytes_written;
         switch (builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
                 const enabled: usize = if (intent == .cold_sequential) 1 else 0;
@@ -3974,30 +4435,30 @@ const NativeAtomicWriteSink = struct {
     }
 
     fn finish(ptr: *anyopaque) !void {
+        try finishWithParentPolicy(ptr, true);
+    }
+
+    fn finishBeforeParentSync(ptr: *anyopaque) !void {
+        try finishWithParentPolicy(ptr, false);
+    }
+
+    fn finishWithParentPolicy(ptr: *anyopaque, sync_parent: bool) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         defer self.deinit();
 
-        fs_paths.syncFileFdPortable(self.fd) catch |err| {
-            closeFd(self.fd);
-            self.fd = -1;
-            self.state.invalidatePath(self.tmp_path);
-            deleteFilePathPosix(self.tmp_path) catch {};
-            self.state.invalidatePath(self.tmp_path);
-            return err;
-        };
-        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux) {
-            // Dirty pages become discardable only after the durability sync.
-            // Bound each completed compaction/checkpoint output rather than
-            // retaining every prior output until global memory pressure.
-            _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+        if (self.file_sync) |*pending| {
+            std.debug.assert(!sync_parent);
+            pending.await(self.state.threaded.io()) catch |err| {
+                self.discardTemporary();
+                return err;
+            };
+        } else {
+            self.syncAndClose() catch |err| {
+                self.discardTemporary();
+                return err;
+            };
+            // Keep the permit through any parent sync on the synchronous path.
         }
-        closeFd(self.fd);
-        self.fd = -1;
-        // The data-file descriptor is closed, so its existing admission slot
-        // can be transferred directly to the parent-directory descriptor.
-        // Do not relinquish and reacquire it here: another opener could claim
-        // the slot and make finish fail after the rename has already published
-        // the destination.
 
         self.state.invalidateRename(self.tmp_path, self.final_path);
         defer self.state.invalidateRename(self.tmp_path, self.final_path);
@@ -4005,18 +4466,70 @@ const NativeAtomicWriteSink = struct {
             deleteFilePathPosix(self.tmp_path) catch {};
             return err;
         };
-        try syncParentDirectoryPosix(self.final_path);
+        if (sync_parent) try syncParentDirectoryPosix(self.final_path);
+    }
+
+    fn discardTemporary(self: *NativeAtomicWriteSink) void {
+        self.state.invalidatePath(self.tmp_path);
+        deleteFilePathPosix(self.tmp_path) catch {};
+        self.state.invalidatePath(self.tmp_path);
+    }
+
+    fn syncAndClose(self: *NativeAtomicWriteSink) !void {
+        defer {
+            closeFd(self.fd);
+            self.fd = -1;
+        }
+        try fs_paths.syncFileFdPortable(self.fd);
+        if (self.cache_intent == .cold_sequential and builtin.os.tag == .linux)
+            _ = std.os.linux.fadvise(self.fd, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
+    }
+
+    fn syncCheckpointFile(self: *NativeAtomicWriteSink) anyerror!void {
+        // Release admission independently of the checkpoint builder. It may
+        // already be waiting for a descriptor to open the next shard.
+        defer self.fd_permit.release();
+        return self.syncAndClose();
+    }
+
+    // A separate store may be checkpointing for every active tenant. Bound
+    // the additional sync workers across stores as well as per checkpoint.
+    var checkpoint_sync_workers: std.atomic.Value(usize) = .init(0);
+    fn syncOnWorker(self: *NativeAtomicWriteSink) anyerror!void {
+        defer _ = checkpoint_sync_workers.fetchSub(1, .release);
+        return self.syncCheckpointFile();
+    }
+
+    fn startFileSync(ptr: *anyopaque) void {
+        const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
+        std.debug.assert(self.file_sync == null);
+        // Only this inode's fsync and close leave the owner thread. Keep sink
+        // allocation, rename, and all writer/manifest state on the builder.
+        // Under foreground pressure stop launching additional background
+        // workers. Complete this shard inline so even sustained arrivals
+        // cannot starve the checkpoint. Already started syncs still join.
+        if (append_sync_demand.serializeBuilder() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SYNC_PRIORITY")) {
+            self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
+            return;
+        }
+        if (checkpoint_sync_workers.fetchAdd(1, .acquire) < 8) {
+            if (self.state.threaded.io().concurrent(syncOnWorker, .{self})) |future| {
+                self.file_sync = future;
+                return;
+            } else |_| {}
+        }
+        _ = checkpoint_sync_workers.fetchSub(1, .release);
+        self.file_sync = .{ .any_future = null, .result = self.syncCheckpointFile() };
     }
 
     fn abort(ptr: *anyopaque) void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
+        if (self.file_sync) |*pending| pending.await(self.state.threaded.io()) catch {};
         if (self.fd >= 0) {
             closeFd(self.fd);
             self.fd = -1;
         }
-        self.state.invalidatePath(self.tmp_path);
-        deleteFilePathPosix(self.tmp_path) catch {};
-        self.state.invalidatePath(self.tmp_path);
+        self.discardTemporary();
         self.deinit();
     }
 };
@@ -4029,6 +4542,8 @@ const native_atomic_write_sink_vtable: AtomicWriteSink.VTable = .{
     .crc32_range = NativeAtomicWriteSink.crc32Range,
     .set_cache_intent = NativeAtomicWriteSink.setCacheIntent,
     .finish = NativeAtomicWriteSink.finish,
+    .finish_before_parent_sync = NativeAtomicWriteSink.finishBeforeParentSync,
+    .start_file_sync = NativeAtomicWriteSink.startFileSync,
     .abort = NativeAtomicWriteSink.abort,
 };
 
@@ -4723,6 +5238,27 @@ test "cold sequential reader capacity preserves output and persistent admission"
     try std.testing.expectEqual(@as(usize, 1), native.storage().coldSequentialReaderCapacity());
 }
 
+test "native atomic write sink bounds dirty cached sequential output" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("storage");
+    defer tmp.cleanup();
+    var native = try NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}-cached-{d}", .{ tmp.path(), atomic_write_nonce.fetchAdd(1, .monotonic) });
+    var writer = try native.storage().beginAtomicWrite(alloc, path);
+    defer writer.abort();
+    writer.setCacheIntent(.cached_sequential);
+    const data = try alloc.alloc(u8, atomic_writeback_chunk + 1);
+    defer alloc.free(data);
+    @memset(data, 0);
+    try writer.appendSlice(data);
+    const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
+    try std.testing.expectEqual(atomic_writeback_chunk, sink.last_writeback_bytes);
+    try std.testing.expectEqual(data.len, writer.len());
+}
+
 test "native atomic write sink supports patching and crc before finish" {
     if (!supports_native_storage) return error.SkipZigTest;
 
@@ -5146,8 +5682,8 @@ test "persistent path locks use reserved headroom under transient saturation" {
     defer io_impl.deinit();
     const io = io_impl.io();
 
-    try pool.fd_cache.reserveDescriptors(io, 6);
-    const held_descriptors: usize = 6;
+    const held_descriptors = pool.fd_cache.ordinaryCapacity() - pool.fd_cache.persistent_reserve;
+    try pool.fd_cache.reserveDescriptors(io, held_descriptors);
     defer pool.fd_cache.releaseDescriptors(io, held_descriptors);
 
     const nonce = atomic_write_nonce.fetchAdd(1, .monotonic);
@@ -5163,7 +5699,7 @@ test "persistent path locks use reserved headroom under transient saturation" {
     );
     defer lock_file.close();
     const stats = pool.snapshotStats();
-    try std.testing.expectEqual(@as(usize, 7), stats.fd_admitted_descriptors);
+    try std.testing.expectEqual(held_descriptors + 1, stats.fd_admitted_descriptors);
     try std.testing.expectEqual(@as(usize, 1), stats.fd_persistent_descriptors);
     try std.testing.expectEqual(@as(usize, 2), stats.fd_persistent_reserve);
 }
@@ -5223,6 +5759,143 @@ test "transient admission fails fast when only persistent descriptors prevent pr
     defer pool.fd_cache.releaseDescriptors(io, 1);
 }
 
+test "native fd cache keeps cold mappings out of the read working set" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var temp = try TestDirectory.init("mapping");
+    defer temp.cleanup();
+
+    var pool = NativeStoragePool.initWithCapacityForTest(alloc, 2);
+    defer pool.deinit();
+    var native = try NativeStorage.initWithPool(alloc, .threaded, &pool);
+    defer native.deinit();
+    const storage = native.storage();
+    const hot = try std.fmt.allocPrint(alloc, "{s}-hot", .{temp.path()});
+    defer alloc.free(hot);
+    const cold = try std.fmt.allocPrint(alloc, "{s}-cold", .{temp.path()});
+    defer alloc.free(cold);
+    try storage.writeFileAbsolute(hot, "hot");
+    try storage.writeFileAbsolute(cold, "cold");
+
+    var bytes: [3]u8 = undefined;
+    try storage.readFileRangeInto(alloc, hot, 0, &bytes);
+    try std.testing.expectEqualStrings("hot", &bytes);
+    try std.testing.expectEqual(@as(usize, 1), pool.snapshotStats().fd_cache_entries);
+
+    var cold_map = try storage.mapImmutableArtifact(alloc, cold);
+    defer cold_map.deinit();
+    try std.testing.expectEqualStrings("cold", cold_map.bytes);
+    try std.testing.expectEqual(@as(usize, 1), pool.snapshotStats().fd_admitted_descriptors);
+    var hot_map = try storage.mapImmutableArtifact(alloc, hot);
+    defer hot_map.deinit();
+    try std.testing.expectEqualStrings("hot", hot_map.bytes);
+    try std.testing.expectEqual(@as(usize, 1), pool.snapshotStats().fd_cache_entries);
+
+    const cache = native.state.fdCache();
+    for ([_][]const u8{ cold, hot }) |path| {
+        const shard = cache.shardForHash(namespacedPathHash(native.state.cache_namespace, path));
+        const epoch = FdCache.mappingEpoch(shard);
+        var fresh = try storage.mapFreshImmutableArtifact(alloc, path, .preserve_cached);
+        defer fresh.deinit();
+        try std.testing.expectEqual(epoch, FdCache.mappingEpoch(shard));
+        try std.testing.expectEqual(@as(usize, 1), pool.snapshotStats().fd_cache_entries);
+    }
+
+    var positional: [4]u8 = undefined;
+    try std.testing.expect(try cold_map.try_read_into.?(cold_map.context.?, 0, &positional));
+    try std.testing.expectEqualStrings("cold", &positional);
+    try std.testing.expectEqual(@as(usize, 2), pool.snapshotStats().fd_cache_entries);
+}
+
+test "native fd cache preserves saturated positional readers during cold mappings" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var temp = try TestDirectory.init("mapping-saturated");
+    defer temp.cleanup();
+
+    var pool = NativeStoragePool.initWithCapacityForTest(alloc, 8);
+    defer pool.deinit();
+    var native = try NativeStorage.initWithPool(alloc, .threaded, &pool);
+    defer native.deinit();
+    const storage = native.storage();
+    const hot_count = pool.fd_cache.ordinaryCapacity() - pool.fd_cache.persistent_reserve;
+    const hot = try alloc.alloc([]u8, hot_count);
+    defer alloc.free(hot);
+    var created: usize = 0;
+    defer for (hot[0..created]) |path| alloc.free(path);
+    for (hot, 0..) |*path, i| {
+        path.* = try std.fmt.allocPrint(alloc, "{s}-hot-{d}", .{ temp.path(), i });
+        created += 1;
+        try storage.writeFileAbsolute(path.*, "hot");
+    }
+    const cold = try std.fmt.allocPrint(alloc, "{s}-cold", .{temp.path()});
+    defer alloc.free(cold);
+    try storage.writeFileAbsolute(cold, "cold");
+    var bytes: [3]u8 = undefined;
+    for (hot) |path| try storage.readFileRangeInto(alloc, path, 0, &bytes);
+
+    const saturated = pool.snapshotStats();
+    try std.testing.expectEqual(hot_count, saturated.fd_cache_entries);
+    try std.testing.expectEqual(hot_count, saturated.fd_admitted_descriptors);
+
+    // A failed open must also release the mapping slot.
+    const missing = try std.fmt.allocPrint(alloc, "{s}-missing", .{temp.path()});
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, storage.mapImmutableArtifact(alloc, missing));
+    for (0..3) |_| {
+        var artifact = try storage.mapDirectImmutableArtifact(alloc, cold);
+        defer artifact.deinit();
+        try std.testing.expectEqualStrings("cold", artifact.bytes);
+        try std.testing.expectEqual(hot_count, pool.snapshotStats().fd_cache_entries);
+        try std.testing.expectEqual(hot_count, pool.snapshotStats().fd_admitted_descriptors);
+    }
+}
+
+test "native fd cache rejects mismatched layouts" {
+    if (comptime !shared_fd_cache_supported) return error.SkipZigTest;
+    const A = extern struct { admitted: usize, persistent: usize };
+    const B = extern struct { persistent: usize, admitted: usize };
+    try std.testing.expect(comptime fdCacheTypeLayout(A, 1) != fdCacheTypeLayout(B, 1));
+
+    const cache = processNativeFdCache();
+    const incompatible = antfly_platform_native_fd_cache_v2(comptime fdCacheLayout() ^ 1, &initProcessNativeFdCache, &discardProcessNativeFdCache);
+    try std.testing.expect(incompatible == null);
+    try std.testing.expectEqual(cache, processNativeFdCache());
+}
+
+test "native fd pressure reports an unstarted append and permits retry" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    var temp = try TestDirectory.init("storage");
+    defer temp.cleanup();
+    const path = temp.path();
+
+    var pool = NativeStoragePool.initWithCapacityForTest(alloc, 4);
+    defer pool.deinit();
+    var native = try NativeStorage.initWithPool(alloc, .threaded, &pool);
+    defer native.deinit();
+    const storage = native.storage();
+    try storage.appendFileAbsolute(alloc, path, "before", true);
+
+    try pool.fd_cache.reservePersistentDescriptors(std.testing.io, 2);
+    var held = true;
+    defer if (held) pool.fd_cache.releasePersistentDescriptors(std.testing.io, 2);
+    var may_have_appended: bool = undefined;
+    try std.testing.expectError(
+        error.PersistentDescriptorAdmissionExhausted,
+        storage.appendFileAbsoluteChecked(alloc, path, " after", true, &may_have_appended),
+    );
+    try std.testing.expect(!may_have_appended);
+    pool.fd_cache.releasePersistentDescriptors(std.testing.io, 2);
+    held = false;
+
+    try storage.appendFileAbsoluteChecked(alloc, path, " after", true, &may_have_appended);
+    const bytes = try storage.readFileAlloc(alloc, path, 100);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("before after", bytes);
+}
+
 test "persistent path locks honor an explicitly configured pool" {
     if (!supports_posix_fd_cache) return error.SkipZigTest;
 
@@ -5261,7 +5934,7 @@ test "persistent path locks honor an explicitly configured pool" {
 test "persistent locks consume reserved headroom without stranding transient capacity" {
     if (!supports_posix_fd_cache) return error.SkipZigTest;
 
-    var pool = NativeStoragePool.initWithCapacityForTest(std.testing.allocator, 42);
+    var pool = NativeStoragePool.initWithCapacityForTest(std.testing.allocator, 43);
     defer pool.deinit();
     var io_impl = std.Io.Threaded.init(std.testing.allocator, .{});
     defer io_impl.deinit();
@@ -5297,7 +5970,7 @@ test "shared native fd cache blocks before opening more than 64 files across sto
     const store_count = 3;
     var pool = NativeStoragePool.initWithCapacityForTest(std.testing.allocator, capacity);
     defer pool.deinit();
-    const transient_capacity = capacity - pool.snapshotStats().fd_persistent_reserve;
+    const transient_capacity = pool.fd_cache.ordinaryCapacity() - pool.fd_cache.persistent_reserve;
     var stores: [store_count]NativeStorage = undefined;
     var stores_initialized: usize = 0;
     defer while (stores_initialized > 0) {
@@ -5790,4 +6463,24 @@ test "generation tree accounting respects directory boundaries (#1210)" {
     defer a.free(file);
     try native_storage.writeFileAbsolute(file, "123456789");
     try std.testing.expectEqual(@as(u64, 9), try native_storage.treeBytes(a, path));
+}
+
+test "sealed vector WAL recovers multiple extents without exposing reserved tails" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var temp = try TestDirectory.init("keep-size-wal");
+    defer temp.cleanup();
+    const path = temp.path();
+    var native = try NativeStorage.init(a, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    try std.testing.expect(!storage.reserveWalExtent(path, 1 << 20));
+    try storage.appendFileAbsolute(a, path, "prefix", true);
+    try std.testing.expect(!storage.reserveWalExtent(path, 25 << 20));
+    if (!storage.reserveWalExtent(path, 8 << 20)) return error.SkipZigTest;
+    try std.testing.expectEqual(6, try storage.fileSize(path));
+    try storage.appendFileAbsolute(a, path, "suffix", true);
+    const data = try storage.readFileAlloc(a, path, 13);
+    defer a.free(data);
+    try std.testing.expectEqualStrings("prefixsuffix", data);
 }

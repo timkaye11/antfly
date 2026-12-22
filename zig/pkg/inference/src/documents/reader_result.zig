@@ -54,6 +54,62 @@ fn origin(a: A, value: V, parent: c.Origin) !c.Origin {
     return ir.inheritOrigin(declared, parent);
 }
 
+const documents = @import("antfly_documents").types;
+
+fn validAttribution(proof: documents.ReaderAttribution) bool {
+    if (proof.model.len == 0 or proof.model.len > 512 or (proof.revision.len != 40 and proof.revision.len != 64)) return false;
+    for (proof.model) |byte| if (byte <= ' ' or byte == 0x7f or byte == '@') return false;
+    for (proof.revision) |byte| if (!std.ascii.isHex(byte)) return false;
+    return true;
+}
+
+fn attribution(a: A, value: ?V) error{OutOfMemory}!?documents.ReaderAttribution {
+    const item = present(value) orelse return null;
+    const proof = typed(documents.ReaderAttribution, a, item) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDocumentModelResult => return null,
+    };
+    return if (validAttribution(proof)) proof else null;
+}
+
+fn readerEvidence(a: A, value: ?V) error{OutOfMemory}![]const documents.ReaderEvidence {
+    const items = present(value) orelse return &.{};
+    if (items != .array or items.array.items.len > 16) return &.{};
+    const evidence = typed([]const documents.ReaderEvidence, a, items) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidDocumentModelResult => return &.{},
+    };
+    for (evidence) |proof| {
+        if (proof.kind == .native_text) {
+            if (proof.reader_alias != null or proof.reader_attribution != null) return &.{};
+        } else {
+            const name = proof.reader_alias orelse return &.{};
+            if (name.len == 0 or name.len > 512) return &.{};
+            for (name) |byte| if (byte <= ' ' or byte == 0x7f) return &.{};
+            if (proof.reader_attribution) |reader| if (!validAttribution(reader)) return &.{};
+        }
+    }
+    return evidence;
+}
+
+fn hasReaderOverrides(regions: []const c.Region) bool {
+    for (regions) |region| {
+        if (region.reader_attribution != null or region.reader_evidence.len != 0 or region.validated or hasReaderOverrides(region.children)) return true;
+    }
+    return false;
+}
+
+/// A pin can identify a leaf response that supplies no model metadata. A
+/// composed response owns its contributor map, including unknown ranges.
+pub fn applyConfiguredAttribution(candidate: *executor.Candidate, configured: ?documents.ReaderAttribution) void {
+    if (candidate.base_reader_attribution != null or hasReaderOverrides(candidate.regions)) {
+        candidate.base_reader_attribution = candidate.base_reader_attribution orelse candidate.reader_attribution;
+        candidate.reader_attribution = null;
+        return;
+    }
+    candidate.reader_attribution = candidate.reader_attribution orelse configured;
+}
+
 pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, byte_limit: usize, transform: c.Transform, offset: [2]f64) !executor.Candidate {
     var root = if (result.document_json) |json| try parse(a, json) else V{ .object = .{} };
     if (root != .object) return error.InvalidDocumentModelResult;
@@ -63,9 +119,7 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     if (!root.object.contains("regions")) if (result.regions_json) |json| try root.object.put(a, "regions", try parse(a, json));
     if (!root.object.contains("fields")) if (result.fields_json) |json| try root.object.put(a, "fields", try parse(a, json));
     _ = try output.measure(root, byte_limit);
-    var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
-    try budget.checkRegions(present(field(root, "regions")), 0);
-    try budget.checkTables(present(field(root, "tables")));
+    try validateStructures(root, limit);
     const content = try text(field(root, "text").?);
     if (!std.mem.eql(u8, content, result.text)) return error.InvalidDocumentModelResult;
     const parent_origin = try origin(a, root, binding.output_origin);
@@ -77,9 +131,14 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     return .{
         .text = content,
         .model = binding.model,
+        .reader_attribution = try attribution(a, field(root, "reader_attribution")),
+        .base_reader_attribution = try attribution(a, field(root, "base_reader_attribution")),
+        .reader_evidence = try readerEvidence(a, field(root, "reader_evidence")),
         .origin = parent_origin,
         .regions = regions,
         .tables = tables,
+        .blocks = if (present(field(root, "blocks"))) |items| try typed([]const @import("antfly_documents").tabular.Block, a, items) else &.{},
+        .findings = if (present(field(root, "findings"))) |items| try typed([]const []const u8, a, items) else &.{},
         .fields = present(field(root, "fields")),
         // Neither a flattened completion nor a structured status may upgrade
         // an incomplete report supplied by the other representation.
@@ -93,6 +152,10 @@ pub fn validateStructures(root: V, limit: usize) !void {
     var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
     try budget.checkRegions(present(field(root, "regions")), 0);
     try budget.checkTables(present(field(root, "tables")));
+    for ([_][]const u8{ "blocks", "findings" }) |key| if (present(field(root, key))) |items| {
+        if (items != .array) return error.InvalidDocumentModelResult;
+        if (items.array.items.len > limit) return error.DocumentRegionLimitExceeded;
+    };
 }
 
 const Budget = struct {
@@ -148,6 +211,8 @@ fn decodeRegions(a: A, value: ?V, parent_origin: c.Origin, model: []const u8) er
             .confidence = decoded.confidence,
             .label = try optionalText(field(item, "label")),
             .model = (try optionalText(field(item, "model"))) orelse model,
+            .reader_attribution = try attribution(a, field(item, "reader_attribution")),
+            .reader_evidence = try readerEvidence(a, field(item, "reader_evidence")),
             .validated = decoded.validated,
             .text_start = decoded.text_start,
             .text_end = decoded.text_end,
@@ -163,14 +228,25 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
     const items = (value orelse return &.{}).array.items;
     const tables = try a.alloc(c.Table, items.len);
     const Shape = struct { id: usize, region_id: ?usize = null, projection: bool = false, rows: usize, columns: usize };
-    const Cell = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null };
+    const CellShape = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null, header: ?bool = null, shared_formula_id: ?u32 = null };
     for (items, tables) |item, *table| {
         const shape = try typed(Shape, a, item);
         const raw_cells = field(item, "cells").?.array.items;
         const cells = try a.alloc(c.Cell, raw_cells.len);
         for (raw_cells, cells) |raw, *cell| {
-            const decoded = try typed(Cell, a, raw);
-            cell.* = .{ .row = decoded.row, .column = decoded.column, .row_span = decoded.row_span, .column_span = decoded.column_span, .bbox = decoded.bbox, .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult) };
+            const geometry = try typed(CellShape, a, raw);
+            cell.* = .{
+                .row = geometry.row,
+                .column = geometry.column,
+                .row_span = geometry.row_span,
+                .column_span = geometry.column_span,
+                .bbox = geometry.bbox,
+                .header = geometry.header,
+                .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult),
+                .shared_formula_id = geometry.shared_formula_id,
+                .formula = try optionalText(field(raw, "formula")),
+                .value = present(field(raw, "value")),
+            };
         }
         table.* = .{ .id = shape.id, .region_id = shape.region_id, .projection = shape.projection, .rows = shape.rows, .columns = shape.columns, .cells = cells, .origin = try origin(a, item, parent_origin) };
         try table.validate();
@@ -287,4 +363,24 @@ test "document reader allocation failures release partial structured decoding" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "reader reports preserve mixed contributors across the native adapter boundary" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const binding: c.Binding = .{ .name = "reader", .model = "router", .operation = .read };
+    const configured: documents.ReaderAttribution = .{ .model = "router", .revision = "0123456789abcdef0123456789abcdef01234567", .revision_source = .configured };
+    const json =
+        \\{"text":"A B","status":"complete","base_reader_attribution":{"model":"acme/initial:safetensors","revision":"0123456789abcdef0123456789abcdef01234567","revision_source":"configured"},"regions":[{"text":"B","text_start":2,"text_end":3,"validated":true,"reader_attribution":{"model":"acme/replacement:safetensors","revision":"1123456789abcdef0123456789abcdef01234567","revision_source":"configured"},"reader_evidence":[{"kind":"native_text"}]}]}
+    ;
+    var composed = try decode(a, .{ .text = "A B", .document_json = json }, binding, 16, 16384, .{}, .{ 0, 0 });
+    applyConfiguredAttribution(&composed, configured);
+    try std.testing.expect(composed.reader_attribution == null);
+    try std.testing.expectEqualStrings("acme/initial:safetensors", composed.base_reader_attribution.?.model);
+    try std.testing.expectEqualStrings("acme/replacement:safetensors", composed.regions[0].reader_attribution.?.model);
+    try std.testing.expectEqual(.native_text, composed.regions[0].reader_evidence[0].kind);
+    var plain = try decode(a, .{ .text = "A B" }, binding, 16, 16384, .{}, .{ 0, 0 });
+    applyConfiguredAttribution(&plain, configured);
+    try std.testing.expectEqualStrings("router", plain.reader_attribution.?.model);
 }

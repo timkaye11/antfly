@@ -189,11 +189,22 @@ accepts video. Without a declaration, video requests to that target are rejected
 Local Gemma 4 generators with a projector accept one video per request, alongside
 text but not image or audio parts anywhere in that request. Earlier turns can contain
 text. `context_management` rejects video, because it only plans text. Generators
-sample one frame per second: CUDA takes
-H.264, HEVC, and AV1 MP4 up to 60 seconds, and CPU and Metal take the
-[portable codecs](../../zig/lib/video/VIDEO.md) up to 32 uniformly spaced frames.
-When CUDA rejects a clip, portable decoding reserves host scratch only for the
-fallback. Portable decoding charges the invocation's host, combined, and scratch
+target one frame per second and uniformly cap the selection at 32 across the clip.
+Compatible E2B, E4B, and 12B projectors can also consume audio embedded in that video.
+MP4 accepts supported AAC and ALAC tracks. For WebM with Opus or Vorbis,
+the first audio track must carry its codec initialization data. A silent video
+and a model with a vision-only projector use the selected frames alone.
+Admission estimates video tokens from the clip’s presentation timestamps and
+reserves audio tokens for a selected soundtrack. Before prefill, generation
+checks the text, timestamp labels, projected frames and audio tokens together
+against the context limit. Both decoding routes accept up to 256 MiB of
+compressed input. Portable generation can use timestamps beyond one minute when
+the codec and request budgets allow. NVDEC accepts compatible progressive H.264,
+HEVC and AV1 MP4 with up to 60 seconds of elapsed video, 18,000 samples and 4096
+pixels per coded axis. CPU and Metal take the
+[portable codecs](../../zig/lib/video/VIDEO.md).
+When NVDEC is unavailable or declines the clip, CUDA tries a portable decoder
+under a separate host scratch reservation. Portable decoding charges the invocation's host, combined, and scratch
 budgets in both serving and the native CLI, and serving also holds shared session
 admission. Explicit memory caps remain authoritative; decoder failures release
 the reservations before returning.
@@ -203,6 +214,175 @@ on any host. HEVC needs hardware decoding: VideoToolbox on a Mac or NVDEC on an
 NVIDIA GPU. Elsewhere, or for an HEVC clip no available decoder accepts, the request
 returns 400 `VIDEO_CODEC_UNAVAILABLE`; transcode the clip to H.264 or AV1, or run on
 a host with hardware HEVC decoding.
+
+## Fixed headers for remote inference connections
+
+Set `connections.<id>.inference.headers` to send operator-defined headers
+to the configured provider endpoint. Header values can use `${secret:...}`
+references that Antfly resolves at invocation time. Authentication, HTTP
+protocol, and Antfly control headers are reserved. The inference transport
+disables redirects.
+
+```yaml
+connections:
+  private-openai:
+    kind: inference
+    capabilities: [models.generate, models.extract, models.embed]
+    inference:
+      provider: openai
+      url: https://gateway.internal/openai/v1
+      api_key: ${secret:gateway.openai}
+      allow_private_ips: true
+      headers:
+        X-Billing-Team: search
+  private-anthropic:
+    kind: inference
+    capabilities: [models.generate, models.extract]
+    inference:
+      provider: anthropic
+      url: https://gateway.internal/anthropic/v1
+      api_key: ${secret:gateway.anthropic}
+      allow_private_ips: true
+      headers:
+        X-Billing-Team: search
+```
+
+Set each URL to the base path the gateway exposes for that provider. The
+OpenAI generator appends `/chat/completions`, and the Anthropic generator
+appends `/messages`. The same connection can serve streaming generation and
+generated extraction. Set `tls_ca_file` when the gateway uses a private CA.
+
+The deployment operator configures the gateway URL, credential and header
+references, allowed inference tasks, network policy, and billing mappings.
+Application callers select a permitted model and supply task inputs and
+generation options. Antfly resolves the connection and secrets, applies the
+outbound policy, and derives billing headers from authenticated identity or
+the trusted workload binding. The upstream gateway owns provider selection
+behind its endpoint, account budgets, and billing reconciliation.
+
+These headers apply to model discovery and to buffered and streaming inference
+invocations through the Antfly connection. OpenAI and Anthropic connections
+with an explicit endpoint support the same headers for generation and model
+discovery. OpenAI connections also apply them to embeddings, image
+reading, transcription, and speech synthesis. A generated extraction request can select
+an OpenAI or Anthropic connection through `generator.model` when that
+connection grants `models.extract`. These requests are restricted to the
+configured origin. OpenRouter, Ollama, Cohere, and Gemini connections also apply
+this policy to model discovery and their supported generation, embedding, or
+reranking operations. Vertex and Bedrock apply the connection policy to model
+API calls and discovery. Their credential exchanges use their own transport.
+Rewrites through a managed generator require `models.rewrite`. Each input
+uses the connection's generation endpoint and attribution policy.
+Typed decisions use the connection policy on their decision endpoints.
+Generated decisions select an operator-managed generator through
+`generator.model` and require `models.decide` on the connection. The selected
+model must support the requested constrained output and probability mode. Table query
+evaluations use the named decider, generator, or embedder connection and derive
+attribution from the authenticated query identity. Retrieval, research, and query
+builder agents can select managed generators in their generation chains. Each
+fallback link resolves its own connection and attribution. A durable research
+job records the submitting principal, tenant, and project. Resuming the job
+requires the same authenticated scope, and Antfly resolves the current
+connection policy and credentials when it calls the provider.
+Managed Cohere and Vertex reranking, OpenAI and Vertex reading and
+transcription, and OpenAI, Vertex, and ElevenLabs speech synthesis
+also use scoped transport when the connection uses the provider's default
+endpoint. Table queries can select the same reranking policy with
+`reranker.model: connections/<connection>/models/<model>`. The reranker provider
+must match the connection, and Antfly uses the authenticated query identity to
+resolve attribution. Set `account_id` on a Cloudflare Workers AI connection and
+`gateway_id` when using AI Gateway routing. An explicit `url` uses the
+adapter's endpoint shape. Generation, embedding, and reading take an API
+base URL. Typed decisions, native extraction, reranking, transcription, and
+synthesis take a complete Workers AI invocation URL.
+Pioneer native extraction takes an API base URL. Native extraction requests
+with inline inputs require `models.extract` on the connection.
+Cloudflare connections using the provider's default endpoint get the account
+model catalog automatically. Set `discovery_url` to the complete model search
+URL for a custom gateway. Discovery uses the connection credentials, fixed
+headers, and network policy.
+The configured endpoint uses the deployment's DNS and routing. For a gateway
+with a private CA, set `tls_ca_file` to an absolute path to a PEM CA bundle on
+the Antfly host. The connection uses that bundle in place of the system roots
+and verifies the configured HTTPS hostname.
+Set `allow_private_ips: false` for endpoints that must resolve to globally
+routable addresses. Antfly vets the address it connects to. Set
+`allow_private_ips: true` to authorize a configured private provider origin.
+Omitting the field preserves legacy inference behavior. On supported vendor
+operations, a connection with no URL can apply fixed headers, attribution, and
+the private-IP policy to the provider's resolved default endpoint. A custom
+CA bundle requires an explicit HTTPS URL. Content downloads continue to use
+the remote-content policy.
+
+Set `attribution.header` to the gateway's billing header. Use
+`attribution.principals` to map authenticated Antfly usernames to billing
+values, `attribution.tenants` to map tenant IDs, or `attribution.projects` to
+map `<tenant_id>/<project_id>` pairs. All maps accept secret references.
+
+Antfly reads `tenant_id` and optional `project_id` from the authenticated
+identity's metadata. Keep those attributes under your authentication
+administrator's control. When a connection has a tenant or project map and
+the authenticated identity includes a tenant, Antfly selects the corresponding
+tenant or project entry. An unknown project receives HTTP 403. An identity
+without a tenant can use an explicit username mapping. Anonymous and unmapped
+callers receive HTTP 403.
+
+Model discovery sends fixed headers only. Durable document jobs preserve the
+authenticated attribution identity at submission and look up the billing value
+in current connection policy on each retry. Attempt logs include
+`billing_principal_hash` for the authenticated username, `billing_scope_hash`
+when a tenant or project mapping applies, and `billing_workload_hash` when
+a storage workload mapping applies. The hashes are scoped to the connection.
+Managed embedding HTTP calls generate a request ID for transport attempts
+when an invocation ID is unavailable. Retries within one HTTP request share
+that ID and increment the attempt number. Each log entry also includes a
+`transport_attempt_id` that distinguishes physical attempts across durable
+worker restarts. Logs omit raw scope IDs, billing values, and credentials.
+
+Semantic search applies the authenticated attribution identity when the
+index selects a connection-qualified embedding model. Storage-owned
+enrichment uses `attribution.workloads` with keys
+`index_embed/<physical-table>`, `index_extract/<physical-table>`,
+`index_generate/<physical-table>`, `index_decide/<physical-table>`,
+`index_transcribe/<physical-table>`, or `index_read/<physical-table>`.
+The worker obtains the physical table
+from its durable catalog binding. Managed embedding workers resolve header
+secret references for each outbound request.
+
+Managed generation and schema extraction can select an operator connection
+with a model reference such as `connections/private-gateway/models/gpt-4.1`.
+Set the producer's provider to match the connection. Configure the endpoint,
+credentials, and provider routing fields on the connection. For custom
+OpenAI, Anthropic, OpenRouter, and Gemini endpoints, set an explicit
+`api_key` or secret reference so an instance-wide provider credential is
+only used with the provider's default endpoint.
+
+Native Antfly, Cloudflare, and Pioneer extraction producers use the same
+connection reference in their top-level `model` field. Grant `models.extract`
+and configure the endpoint and any required `api_key` on the connection. For Cloudflare, also set `account_id` and, if
+needed, `gateway_id` on the connection. The producer supplies its extraction
+schema and options. Inline endpoint and credential fields are rejected for
+connection-qualified native extraction.
+
+SQL decisions and decision enrichment also support operator connections.
+Set `generator.model` for generated decisions and `model` for typed decisions.
+The connection must grant `models.decide`. SQL uses the authenticated user's
+attribution. Background decision enrichment uses the physical table's
+`index_decide` workload mapping.
+
+Reading and transcription enrichment can use a qualified `model` and a
+connection that grants `models.read` or `models.transcribe`, respectively.
+The connection owns the endpoint and credentials.
+
+A named generator can set its `model` to a connection-qualified ID. The
+alias keeps its generation defaults, and the connection supplies its
+transport and billing policy. The same alias can serve as a chain link or
+as a generator for extraction, decisions, or rewriting when the connection
+grants that task. A rewriter keeps its configured instructions.
+A fallback chain can also put a connection-qualified model directly in a
+link's `generator` field. Each hop uses the selected connection's endpoint,
+credentials, TLS policy, and attribution. Attempt numbers continue across the
+chain under the original request ID.
 
 ## Direct Anthropic generation
 
@@ -375,15 +555,15 @@ and their ordering are retained. Native trained and embedding deciders accept te
 batches. Generated deciders preserve message and image evidence through constrained
 generation, batching, and selective repair when the selected model supports both
 images and the requested output mode. Native generated requests accept the same
-evidence through `decision_method: "generated"`. Native trained runtime batches
-remain text-only. Jev batches require inline PNG/JPEG images;
+evidence through `decision_method: "generated"`. The direct CUDA inference node also accepts GLiDE-27B
+batches with text and inline still images. See the [model guide](../guides/models/glide.mdx#run-glide-27b-on-cuda). Jev batches require inline PNG/JPEG images;
 HTTP(S) image URLs in the example above require an OpenAI decider.
 
 Existing string inputs continue to work. Message order and content order are
 preserved. Inputs allow only user messages, `input_text`, and `input_image`;
 audio, files, tools, and other roles fail validation. Limits are 128 messages,
-128 images, and 1 MiB of serialized evidence per call. Native trained and
-embedding-similarity deciders reject message inputs explicitly.
+128 images, and 1 MiB of serialized evidence per call. Named gateway adapters for native trained and embedding-similarity
+deciders accept text inputs.
 `gateway_capabilities.images` reports support on named hosted deciders and
 qualified hosted generators with a configured image-token bound. Native generated
 deciders report unknown unless explicitly declared; execution checks the selected
@@ -484,6 +664,20 @@ IDs and temporal evidence. Composed readers bind `transcribers/<name>` with
 `input: audio`; hosted network calls require `allow_remote: true` throughout
 the composition. Provider credentials stay in deployment configuration.
 
+Image-capable Antfly generators also serve image requests through
+`/read` and appear in the reader catalog. They use the generation executor
+with a default literal-transcription prompt when the request omits a prompt.
+Document audio bindings use a transcriber or a generator with audio input.
+Document extraction binds a structured extractor that accepts the resulting
+text and schema.
+
+The reader catalog advertises the deployed listener's JSON and framed
+request-size limits under `inference_capabilities.transport_limits`. Batch
+media and pixel limits also apply. A composed image reader supports framed
+image attachments on `/read` and reports the outcome of each page. Native
+indexing publishes accepted page text and retains available PDF text and OCR
+coverage information when a page is unresolved.
+
 Durable `/read/jobs` submissions use the same model resolution and recognition
 defaults as synchronous `/read`, including `readers/`, `transcribers/`, and
 `generators/` targets. Request options, including explicit `false`, override
@@ -534,7 +728,7 @@ The TypeScript `AntflyClient.inference` API shares database authentication.
 `models()` lists canonical targets; `invoke(operation, body, signal)` returns the
 live response, including SSE or audio, and issues each mutation once. The
 existing typed `InferenceClient` and generated API client remain available.
-Antfarm's **Models → Gateway** playground lists the same IDs and supports
+Antfarm's **Inference gateway** page (`/gateway`, under Models in the sidebar) lists the same IDs and supports
 cancellation, streamed output and synthesized audio. Chat samples enable streaming
 only when the selected model explicitly advertises gateway streaming support.
 Delayed discovery and catalog refreshes preserve edited JSON and explicit operation
@@ -661,8 +855,8 @@ calls release their reservation; successful calls activate the reserved handle.
 The native owner preallocates publication storage, so activation does not allocate. Use a single replica
 when owner-affinity routing is unavailable.
 
-The proxy serves canonical `/ai/v1/decisions`; `/ai/v1/decide` remains a legacy
-alias using the same scoped `decide` policy operation. Operator operations also
+The gateway and Colony proxy serve both `/ai/v1/decisions` and its imperative
+alias `/ai/v1/decide`. Both use the same scoped `decide` policy operation. Operator operations also
 include read, rewrite, dictate, transcription sessions, synthesis and
 prediction. Capability leases remain bound to authorization, operation, route
 generation and endpoint incarnation.
@@ -753,3 +947,49 @@ Once SSE headers commit, a timeout or disconnect terminates the stream; a second
 JSON response would corrupt it. Retain the initial `X-Request-ID` for correlation
 and treat an incomplete stream as an unknown outcome. Stalled streams consume the
 same total invocation budget as streams that keep producing output.
+
+### Moving an existing provider API to equivalent ingress
+
+A database operator can keep the logical provider URL in existing recipes and
+configure a different HTTPS ingress for future inference. Set the following
+environment variable on the API nodes that admit declarations and the workers
+that execute them, then restart those processes:
+
+```sh
+ANTFLY_PROVIDER_EQUIVALENT_ROUTE="https://public.example/ai/v1 https://private.example/ai/v1"
+```
+
+Both bases must refer to the same logical deployment, including authorization
+audience, tenant isolation, available model revisions, and inference behavior.
+The operator attests that equivalence for **every** caller of the logical base
+in the process. The transport forwards the request's provider credentials.
+Keep separate deployments, mutable aliases pointing to different weights, and
+credentials selecting different tenants outside this mapping. Presigned URLs
+and providers that sign the original HTTP host require their own adapter support.
+
+Use the exact logical base spelling from the existing configuration. The pair
+accepts HTTPS DNS names with an optional port and an explicit API path without
+a trailing slash. The client preserves the operation path and query, verifies
+TLS for the destination, and disables redirects and ambient cookies for mapped
+requests. The mapping applies to provider HTTP clients, including named
+inference connections. It does not change endpoint selection for unrelated bases.
+
+For an existing corpus, install the binding on each node before changing a
+declaration. When the physical base is also the instance default, artifact
+admission can recognize a route-only edit to a pinned Antfly model. It compares
+the proposed adapter settings against the installed declaration of the same
+name and kind. On a match it retains the original logical recipe, byte for
+byte. Catalog identity, accepted generations and downstream consumers continue
+to use that recipe. Future requests use the bound transport. Keep the binding
+installed across restarts. Admission logs a successful match as
+`reuse=attested_ingress` with the artifact or index name.
+
+For example, an existing OCR reader with `provider: antfly`, a model pinned to
+a commit digest, and `url: https://public.example/ai/v1` can be submitted with
+the URL omitted when the instance default is `https://private.example/ai/v1`.
+Embedding declarations can also pin the computation with the adapter’s 64-character
+lowercase hexadecimal `model_identity` digest. Changing the prompt, auth
+reference, revision or another producer setting uses
+ordinary catalog admission. A mutable model alias or a different deployment
+cannot establish equivalence through its model name. Use the existing logical
+recipe when an adapter cannot prove that a change is confined to transport.

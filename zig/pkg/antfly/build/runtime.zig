@@ -18,6 +18,7 @@ const AntflyRootImports = @import("../../../build_support/antfly/imports.zig").A
 
 pub const RuntimeArtifactRole = @import("../../../build_support/antfly/runtime_roles.zig").RuntimeArtifactRole;
 
+const shared_library = @import("../../../build_support/embedded/shared_library.zig");
 const runtime_memory = @import("runtime_memory.zig");
 pub const RuntimeLibraryUnit = runtime_memory.RuntimeLibraryUnit;
 const runtimeCompileMaxRss = runtime_memory.runtimeCompileMaxRss;
@@ -53,11 +54,11 @@ comptime {
 }
 
 pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(*std.Build.Module, void)) void {
-    @import("../../../build_support/embedded/shared_library.zig").setStripRecursively(module, visited);
+    shared_library.setStripRecursively(module, visited);
 }
 
 pub fn stripBuildGraph(b: *std.Build) void {
-    @import("../../../build_support/embedded/shared_library.zig").stripBuildGraph(b);
+    shared_library.stripBuildGraph(b);
 }
 const addMacosSdkPaths = @import("antfly_platform").addMacosSdkPaths;
 
@@ -80,6 +81,7 @@ pub const AddRuntimeOptions = struct {
     native_inference: *std.Build.Step.Compile,
 };
 pub const AddRuntimeResult = struct {
+    runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile,
     antfly_main_tests: *std.Build.Step.Compile,
     antfly_main: *std.Build.Step.Compile,
     run_linked_inference_abi_integration: *std.Build.Step.Run,
@@ -128,9 +130,10 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const antfly_main = b.addExecutable(.{
         .name = "antfly",
         .root_module = antfly_main_mod,
-        .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
+        .use_llvm = shared_library.llvmBackend(target.result),
     });
 
+    var runtime_bitcode: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
     var runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
@@ -153,6 +156,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .storage_kernel => .all,
             .local_query => .common,
         };
+        if (unit == .distributed) role_mod.addImport("quepaxa", role_imports.quepaxa);
         switch (unit) {
             .cli => role_imports.configureCli(role_mod, link_libc),
             .inference => role_imports.configureInference(b, role_mod, link_libc),
@@ -168,7 +172,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .serverless => role_imports.configureServerless(b, role_mod, link_libc),
         }
         if (unit == .local_query) {
-            const tests = b.addTest(.{ .name = "local-query-dispatch-tests", .root_module = role_mod, .filters = &.{"opaque query dispatcher"} });
+            const tests = b.addTest(.{ .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple }, .name = "local-query-dispatch-tests", .root_module = role_mod, .filters = &.{"opaque query dispatcher"} });
             const run = b.addRunArtifact(tests);
             run.has_side_effects = true;
             b.step("local-query-dispatch-test", "Verify opaque query capabilities without storage layouts").dependOn(&run.step);
@@ -213,17 +217,22 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // Both products consume the same three coarse compute exports. The
         // Apache owner is already PIC and storage-free, and receives the
         // same sanitizer setting as the server.
-        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core) 4 * 1024 * 1024 * 1024 else runtimeCompileMaxRss(unit, .{
+        const memory_profile: runtime_memory.CompileMemoryProfile = .{
             .host = b.graph.host.result,
             .target = target.result,
             .optimize = if (unit == .cli) cli_optimize else optimize,
             .strip = strip,
             .cpu_inference = options.cpu_inference,
             .sanitize_thread = sanitize_thread,
+            .linux_cpu_debug_archives = production_antfly_imports.linux_cpu_debug_archives,
             .macos_metal_blas_release = production_antfly_imports.darwin_release_memory,
             .macos_shared_storage_sdk27 = production_antfly_imports.darwin_shared_storage_sdk27,
             .linux_macos_sdk26_release = production_antfly_imports.darwin_cross_release_memory,
-        });
+        };
+        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core)
+            4 * 1024 * 1024 * 1024
+        else
+            runtimeCompileMaxRss(unit, memory_profile);
         const role_artifact = if (unit == .enrichment_compute) blk: {
             // Reuse the implementation without replacing the runtime's
             // measured profile reservation with the embedded default.
@@ -236,7 +245,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
                 b.fmt("antfly-runtime-{s}", .{@tagName(unit)}),
             .root_module = role_mod,
             .linkage = .static,
-            .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
+            .use_llvm = shared_library.llvmBackend(target.result),
             .max_rss = compile_max_rss,
         });
         // Final images select their inference provider. Source-level owner
@@ -260,6 +269,14 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             // the executable retains the runtime entry points as well.
             role_artifact.link_function_sections = true;
             role_artifact.link_data_sections = true;
+        }
+        // The AArch64 Debug API is also too large for one ELF text section.
+        if (unit == .api_kernel and shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
+            role_artifact.link_function_sections = true;
+        if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) {
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-api-bitcode", runtime_memory.api_bitcode_max_rss);
+        } else if (unit == .storage_kernel and production_antfly_imports.linux_cpu_debug_archives and !strip) {
+            runtime_bitcode[@backingInt(unit)] = shared_library.stageArchive(b, role_artifact, "antfly-storage-kernel-bitcode", shared_library.linux_storage_bitcode_rss);
         }
         // Zig's build runner uses these claims to run as many LLVM codegen
         // steps concurrently as fit in available RAM. The server storage
@@ -300,12 +317,12 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         client.addOptions("capi_build_options", capi_options);
         client.addImport("antfly_storage_root", client);
         const probe_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage_owner_linkage_probe.zig"), .target = target, .optimize = optimize });
-        probe_mod.addImport("storage_client", @import("../../../build_support/embedded/shared_library.zig").storageConsumerModule(b, client));
+        probe_mod.addImport("storage_client", shared_library.storageConsumerModule(b, client));
         probe_mod.linkLibrary(owner);
         production_antfly_imports.build_info.link(probe_mod);
         probe_mod.linkLibrary(options.native_inference);
         probe_mod.linkLibrary(options.native_enrichment);
-        const run = @import("../../../build_support/embedded/shared_library.zig").addStorageProbe(b, probe_mod, "storage-server-owner-linkage-probe");
+        const run = shared_library.addStorageProbe(b, probe_mod, "storage-server-owner-linkage-probe");
         _ = run.addOutputDirectoryArg("storage-server-owner-linkage");
         run.has_side_effects = true;
         b.top_level_steps.get("storage-owner-linkage-test").?.step.dependOn(&run.step);
@@ -328,7 +345,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     const linked_inference_abi_integration = b.addExecutable(.{
         .name = "linked-inference-abi-integration",
         .root_module = linked_inference_abi_integration_mod,
-        .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
+        .use_llvm = shared_library.llvmBackend(target.result),
     });
     linked_inference_abi_integration.root_module.linkLibrary(
         runtime_library_artifacts[@backingInt(RuntimeLibraryUnit.inference)].?,
@@ -348,7 +365,9 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
     // the shared physical owner. Mach-O also permits this dependency order.
     if (options.native_storage) |owner| antfly_main.root_module.linkLibrary(owner);
 
-    if (runtime_artifact_role) |role| {
+    const additional_role = if (runtime_artifact_role == .inference) null else runtime_artifact_role;
+    for ([_]?RuntimeArtifactRole{ .inference, additional_role }) |maybe_role| {
+        const role = maybe_role orelse continue;
         const role_options = b.addOptions();
         role_options.addOption(RuntimeArtifactRole, "role", role);
 
@@ -369,7 +388,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         const role_exe = b.addExecutable(.{
             .name = b.fmt("antfly-{s}", .{role_name}),
             .root_module = role_mod,
-            .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
+            .use_llvm = shared_library.llvmBackend(target.result),
         });
         role_exe.link_gc_sections = true;
         switch (role) {
@@ -403,8 +422,12 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             setStripRecursively(role_mod, &visited);
         }
         const install_role = b.addInstallArtifact(role_exe, .{});
-        const role_step = b.step("runtime-artifact", "Build and install one focused server runtime artifact");
-        role_step.dependOn(&install_role.step);
+        if (role == .inference) {
+            b.step("inference-artifact", "Build and install the inference-only Antfly executable").dependOn(&install_role.step);
+        }
+        if (runtime_artifact_role == role) {
+            b.step("runtime-artifact", "Build and install one focused server runtime artifact").dependOn(&install_role.step);
+        }
     }
     if (strip) {
         var visited = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
@@ -417,5 +440,6 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         .antfly_main = antfly_main,
         .run_linked_inference_abi_integration = run_linked_inference_abi_integration,
         .runtime_library_artifacts = runtime_library_artifacts,
+        .runtime_bitcode = runtime_bitcode,
     };
 }

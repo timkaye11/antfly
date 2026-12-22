@@ -44,6 +44,8 @@ const graph_document_hydration_batch_size: usize = 4096;
 pub const NamedResultSet = struct {
     name: []const u8,
     hits: []const types.SearchHit,
+    /// A captured pre-rerank list whose hit bodies have already been released.
+    member_ids: ?[]const []const u8 = null,
     total_hits: u32,
     total_hits_relation: types.TotalHitsRelation = .exact,
     resolved_doc_set: ?*const doc_set.ResolvedDocSet = null,
@@ -108,6 +110,8 @@ pub const PatternQueryExecutor = struct {
         budgets: RequestGraphBudgets,
         scope: graph_query_mod.ExecutionScope,
     ) anyerror![]graph_pattern_mod.PatternMatch = null,
+    /// Lists every visible document for a `.all` anchor relation.
+    enumerate_visible_doc_ids: ?VisibleDocIdEnumerator = null,
     aggregate_conjunctive: ?*const fn (
         ctx: ?*anyopaque,
         alloc: Allocator,
@@ -236,7 +240,19 @@ pub const DocSetDocIdResolver = struct {
     ) anyerror!?[][]u8 = null,
     identity_read_generation: ?u64 = null,
     allow_qualified_identities: bool = false,
+    /// Enumerates a complete `.all` relation (a MATCH over the whole table),
+    /// bounded by the request's remaining anchor allowance.
+    enumerate_visible: ?VisibleDocIdEnumerator = null,
+    request: ?*const types.SearchRequest = null,
+    budget: ?*graph_pattern_mod.WorkBudget = null,
 };
+
+pub const VisibleDocIdEnumerator = *const fn (
+    ctx: ?*anyopaque,
+    alloc: Allocator,
+    req: *const types.SearchRequest,
+    budget: *graph_pattern_mod.WorkBudget,
+) anyerror![][]u8;
 
 pub const SearchGraphExecutor = struct {
     ctx: ?*anyopaque,
@@ -383,7 +399,8 @@ pub fn executeGraphQueries(
     var base_resolved_doc_set: ?doc_set.ResolvedDocSet = null;
     defer if (base_resolved_doc_set) |*set| set.deinit(alloc);
     var base_resolved_doc_set_ref: ?*const doc_set.ResolvedDocSet = null;
-    const match_all_anchor = graphQueriesNeedAllDocuments(graph_queries);
+    const match_all_anchor = req.query == .match_all and (req.full_text == null or req.full_text.? == .match_all) and
+        req.dense == null and req.sparse == null and graphQueriesNeedAllDocuments(graph_queries);
     if (match_all_anchor) {
         base_resolved_doc_set = .all;
         base_resolved_doc_set_ref = &base_resolved_doc_set.?;
@@ -572,291 +589,6 @@ fn graphResultHasQualifiedIdentity(result: types.GraphSearchResult) bool {
     return false;
 }
 
-pub fn applyGraphUnion(alloc: Allocator, result: *types.SearchResult) !void {
-    try requireTableLocalGraphExpandHits(result.graph_results);
-    var ordinal_complete = true;
-    for (result.hits) |hit| {
-        if (hit.doc_ordinal == null) {
-            ordinal_complete = false;
-            break;
-        }
-    }
-    if (ordinal_complete) {
-        for (result.graph_results) |graph_result| {
-            for (graph_result.hits) |hit| {
-                if (hit.doc_ordinal == null) {
-                    ordinal_complete = false;
-                    break;
-                }
-            }
-            if (!ordinal_complete) break;
-        }
-    }
-    if (ordinal_complete) return try applyGraphUnionByOrdinal(alloc, result);
-
-    var seen = std.StringHashMapUnmanaged(void).empty;
-    defer seen.deinit(alloc);
-
-    var merged = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (merged.items) |*hit| hit.deinit(alloc);
-        merged.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        try seen.put(alloc, hit.id, {});
-        try merged.append(alloc, try hit.clone(alloc));
-    }
-
-    for (result.graph_results) |graph_result| {
-        for (graph_result.hits) |hit| {
-            const gop = try seen.getOrPut(alloc, hit.id);
-            if (gop.found_existing) continue;
-            try merged.append(alloc, try hit.clone(alloc));
-        }
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, merged.items);
-    merged.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    result.total_hits = @intCast(result.hits.len);
-}
-
-fn applyGraphUnionByOrdinal(alloc: Allocator, result: *types.SearchResult) !void {
-    var seen = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, void).empty;
-    defer seen.deinit(alloc);
-
-    var merged = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (merged.items) |*hit| hit.deinit(alloc);
-        merged.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        try seen.put(alloc, hit.doc_ordinal.?, {});
-        try merged.append(alloc, try hit.clone(alloc));
-    }
-
-    for (result.graph_results) |graph_result| {
-        for (graph_result.hits) |hit| {
-            const gop = try seen.getOrPut(alloc, hit.doc_ordinal.?);
-            if (gop.found_existing) continue;
-            try merged.append(alloc, try hit.clone(alloc));
-        }
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, merged.items);
-    merged.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    result.total_hits = @intCast(result.hits.len);
-}
-
-pub fn applyGraphIntersection(alloc: Allocator, result: *types.SearchResult) !void {
-    try requireTableLocalGraphExpandHits(result.graph_results);
-    var ordinal_complete = true;
-    for (result.hits) |hit| {
-        if (hit.doc_ordinal == null) {
-            ordinal_complete = false;
-            break;
-        }
-    }
-    if (ordinal_complete) {
-        for (result.graph_results) |graph_result| {
-            for (graph_result.hits) |hit| {
-                if (hit.doc_ordinal == null) {
-                    ordinal_complete = false;
-                    break;
-                }
-            }
-            if (!ordinal_complete) break;
-        }
-    }
-    if (ordinal_complete) {
-        var graph_ordinals = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, void).empty;
-        defer graph_ordinals.deinit(alloc);
-        for (result.graph_results) |graph_result| {
-            for (graph_result.hits) |hit| try graph_ordinals.put(alloc, hit.doc_ordinal.?, {});
-        }
-        try applyGraphIntersectionWithOrdinalSet(alloc, result, &graph_ordinals);
-        return;
-    }
-
-    var graph_ids = std.StringHashMapUnmanaged(void).empty;
-    defer graph_ids.deinit(alloc);
-    for (result.graph_results) |graph_result| {
-        for (graph_result.hits) |hit| try graph_ids.put(alloc, hit.id, {});
-    }
-
-    var filtered = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (filtered.items) |*hit| hit.deinit(alloc);
-        filtered.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        if (!graph_ids.contains(hit.id)) continue;
-        try filtered.append(alloc, try hit.clone(alloc));
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, filtered.items);
-    filtered.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    result.total_hits = @intCast(result.hits.len);
-}
-
-fn requireTableLocalGraphExpandHits(graph_results: []const types.GraphSearchResult) !void {
-    for (graph_results) |graph_result| {
-        for (graph_result.hits) |hit| {
-            if (hit.source_table != null) return error.UnsupportedQueryRequest;
-        }
-    }
-}
-
-fn applyGraphIntersectionWithOrdinalSet(
-    alloc: Allocator,
-    result: *types.SearchResult,
-    graph_ordinals: *const std.AutoHashMapUnmanaged(doc_set.DocOrdinal, void),
-) !void {
-    var filtered = std.ArrayListUnmanaged(types.SearchHit).empty;
-    errdefer {
-        for (filtered.items) |*hit| hit.deinit(alloc);
-        filtered.deinit(alloc);
-    }
-
-    for (result.hits) |hit| {
-        if (!graph_ordinals.contains(hit.doc_ordinal.?)) continue;
-        try filtered.append(alloc, try hit.clone(alloc));
-    }
-
-    const owned_hits = try alloc.dupe(types.SearchHit, filtered.items);
-    filtered.deinit(alloc);
-
-    for (result.hits) |*hit| hit.deinit(alloc);
-    if (result.hits.len > 0) alloc.free(result.hits);
-    result.hits = owned_hits;
-    result.total_hits = @intCast(result.hits.len);
-}
-
-pub fn applyGraphExpandStrategy(
-    alloc: Allocator,
-    result: *types.SearchResult,
-    strategy: ?graph_query_mod.ExpandStrategy,
-) !void {
-    const mode = strategy orelse return;
-    switch (mode) {
-        .@"union" => try applyGraphUnion(alloc, result),
-        .intersection => try applyGraphIntersection(alloc, result),
-    }
-}
-
-test "applyGraphUnion deduplicates by ordinals when hit pages are complete" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "doc:a"),
-        .doc_ordinal = 7,
-    };
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 2),
-        .total_hits = 2,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "graph-alias:a"),
-        .doc_ordinal = 7,
-    };
-    result.graph_results[0].hits[1] = .{
-        .id = try alloc.dupe(u8, "doc:b"),
-        .doc_ordinal = 9,
-    };
-
-    try applyGraphUnion(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 2), result.total_hits);
-    try std.testing.expectEqual(@as(usize, 2), result.hits.len);
-    try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
-    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 7), result.hits[0].doc_ordinal);
-    try std.testing.expectEqualStrings("doc:b", result.hits[1].id);
-    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 9), result.hits[1].doc_ordinal);
-}
-
-test "applyGraphIntersection uses ordinals when hit pages are complete" {
-    const alloc = std.testing.allocator;
-
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 2),
-        .total_hits = 2,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-
-    result.hits[0] = .{
-        .id = try alloc.dupe(u8, "doc:a"),
-        .doc_ordinal = 1,
-    };
-    result.hits[1] = .{
-        .id = try alloc.dupe(u8, "doc:b"),
-        .doc_ordinal = 2,
-    };
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "graph-alias:b"),
-        .doc_ordinal = 2,
-    };
-
-    try applyGraphIntersection(alloc, &result);
-
-    try std.testing.expectEqual(@as(u32, 1), result.total_hits);
-    try std.testing.expectEqual(@as(usize, 1), result.hits.len);
-    try std.testing.expectEqualStrings("doc:b", result.hits[0].id);
-    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 2), result.hits[0].doc_ordinal);
-}
-
-test "legacy expand rejects table-qualified graph hits" {
-    const alloc = std.testing.allocator;
-    var result = types.SearchResult{
-        .alloc = alloc,
-        .hits = try alloc.alloc(types.SearchHit, 0),
-        .total_hits = 0,
-        .graph_results = try alloc.alloc(types.GraphSearchResult, 1),
-    };
-    defer result.deinit();
-    result.graph_results[0] = .{
-        .name = try alloc.dupe(u8, "neighbors"),
-        .hits = try alloc.alloc(types.SearchHit, 1),
-        .total_hits = 1,
-    };
-    result.graph_results[0].hits[0] = .{
-        .id = try alloc.dupe(u8, "shared"),
-        .source_table = try alloc.dupe(u8, "people"),
-    };
-
-    try std.testing.expectError(error.UnsupportedQueryRequest, applyGraphUnion(alloc, &result));
-    try std.testing.expectError(error.UnsupportedQueryRequest, applyGraphIntersection(alloc, &result));
-}
-
 pub fn cloneNamedSetAsResult(alloc: Allocator, set: NamedResultSet, include_stored: bool) !types.SearchResult {
     var hits = try alloc.alloc(types.SearchHit, set.hits.len);
     var initialized: usize = 0;
@@ -898,7 +630,7 @@ pub fn fuseNamedSets(
     // Intern every member into a private fusion key: public ids and parent
     // ordinals can both be shared by distinct direct embedding members.
     const member_mode = req.return_mode == .member or req.return_mode == .chunk;
-    const ordinal_complete = !member_mode and namedSetsHaveCompleteOrdinals(named_sets);
+    const ordinal_complete = !member_mode and try namedSetsHaveCompleteOrdinals(alloc, named_sets);
     var member_entries: MemberFusionMap = .empty;
     defer {
         var it = member_entries.valueIterator();
@@ -908,7 +640,7 @@ pub fn fuseNamedSets(
     var members_by_key = std.StringHashMapUnmanaged(types.SearchHit).empty;
     defer members_by_key.deinit(alloc);
     var ordinal_fusion_keys = std.AutoHashMapUnmanaged(doc_set.DocOrdinal, OrdinalFusionEntry).empty;
-    defer freeOrdinalFusionKeys(alloc, &ordinal_fusion_keys);
+    defer ordinal_fusion_keys.deinit(alloc);
     var fusion_key_entries = std.StringHashMapUnmanaged(OrdinalFusionEntry).empty;
     defer fusion_key_entries.deinit(alloc);
     var ordinal_by_id = std.StringHashMapUnmanaged(?doc_set.DocOrdinal).empty;
@@ -1074,7 +806,20 @@ fn memberFusionKeyForHit(
 ) ![]const u8 {
     const identity = member_identity.Identity.fromHit(hit);
     if (entries.get(identity)) |entry| return entry.key;
-    const key = try std.fmt.allocPrint(alloc, "__member:{d}", .{entries.count()});
+    // The fusion key also breaks score ties. Encode the public id first, then
+    // disambiguate equal ids by table and canonical artifact identity.
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(alloc);
+    const append = @import("../../internal_keys.zig").appendEncodedComponent;
+    try append(&buffer, alloc, hit.id);
+    try buffer.append(alloc, @intFromBool(hit.source_table != null));
+    if (hit.source_table) |table| try append(&buffer, alloc, table);
+    if (hit.artifact_ref) |ref| {
+        const public_id = try @import("../artifact_ids.zig").artifactPublicIdAlloc(alloc, ref);
+        defer alloc.free(public_id);
+        try buffer.appendSlice(alloc, public_id);
+    }
+    const key = try buffer.toOwnedSlice(alloc);
     errdefer alloc.free(key);
     try entries.put(alloc, identity, .{ .key = key });
     errdefer _ = entries.remove(identity);
@@ -1124,16 +869,15 @@ fn recordAncestorPayload(
     if (gop.value_ptr.artifact_ref == null) gop.value_ptr.artifact_ref = hit.artifact_ref;
 }
 
-fn namedSetsHaveCompleteOrdinals(named_sets: []const NamedResultSet) bool {
-    for (named_sets, 0..) |set, set_index| {
+fn namedSetsHaveCompleteOrdinals(alloc: Allocator, named_sets: []const NamedResultSet) !bool {
+    var ordinals: std.StringHashMapUnmanaged(doc_set.DocOrdinal) = .empty;
+    defer ordinals.deinit(alloc);
+    for (named_sets) |set| {
         for (set.hits) |hit| {
-            if (hit.doc_ordinal == null) return false;
-            for (named_sets[set_index..]) |other_set| {
-                for (other_set.hits) |other| {
-                    if (!std.mem.eql(u8, hit.id, other.id)) continue;
-                    if (other.doc_ordinal == null or other.doc_ordinal.? != hit.doc_ordinal.?) return false;
-                }
-            }
+            const ordinal = hit.doc_ordinal orelse return false;
+            const slot = try ordinals.getOrPut(alloc, hit.id);
+            if (slot.found_existing and slot.value_ptr.* != ordinal) return false;
+            slot.value_ptr.* = ordinal;
         }
     }
     return true;
@@ -1148,8 +892,7 @@ fn ordinalFusionEntryForHit(
     const ordinal = hit.doc_ordinal orelse return error.UnsupportedQueryRequest;
     if (ordinal_entries.get(ordinal)) |entry| return entry;
 
-    const key = try std.fmt.allocPrint(alloc, "__doc_ord:{d}", .{ordinal});
-    errdefer alloc.free(key);
+    const key = hit.id;
     const entry = OrdinalFusionEntry{
         .key = key,
         .representative_doc_id = hit.id,
@@ -1159,15 +902,6 @@ fn ordinalFusionEntryForHit(
     errdefer _ = ordinal_entries.remove(ordinal);
     try key_entries.put(alloc, key, entry);
     return entry;
-}
-
-fn freeOrdinalFusionKeys(
-    alloc: Allocator,
-    ordinal_entries: *std.AutoHashMapUnmanaged(doc_set.DocOrdinal, OrdinalFusionEntry),
-) void {
-    var it = ordinal_entries.valueIterator();
-    while (it.next()) |entry| alloc.free(@constCast(entry.key));
-    ordinal_entries.deinit(alloc);
 }
 
 fn lookupDocOrdinalForGraphHit(
@@ -1318,6 +1052,9 @@ pub fn executeSinglePatternQueryWithSets(
         .ctx = executor.ctx,
         .func = executor.resolve_doc_set_doc_ids,
         .identity_read_generation = req.identity_read_generation,
+        .enumerate_visible = executor.enumerate_visible_doc_ids,
+        .request = &req,
+        .budget = budgets.work,
     });
     defer freeOwnedKeySlice(alloc, start_keys);
     if (!executor.predicate_aware and searchRequestHasGraphPredicates(req)) {
@@ -1362,6 +1099,9 @@ pub fn executeSinglePatternQueryWithSets(
             .ctx = executor.ctx,
             .func = executor.resolve_doc_set_doc_ids,
             .identity_read_generation = req.identity_read_generation,
+            .enumerate_visible = executor.enumerate_visible_doc_ids,
+            .request = &req,
+            .budget = budgets.work,
         })
     else
         try alloc.alloc([]u8, 0);
@@ -1544,7 +1284,7 @@ test "distinct graph aggregates include table identity" {
 }
 
 fn patternQueryNeedsHits(req: types.SearchRequest, named: *const types.NamedGraphQuery) bool {
-    if (named.query.include_documents or req.expand_strategy != null) return true;
+    if (named.query.include_documents) return true;
     // Conjunctive MATCH dependencies select an explicit binding and resolve
     // directly from GraphPatternMatch rows. Only the older linear pattern IR
     // has unbound dependency flattening, so derive this from plan semantics
@@ -1597,7 +1337,6 @@ test "pattern hit shaping is lazy but preserves graph dependencies" {
     var with_documents = seed;
     with_documents.query.include_documents = true;
     try std.testing.expect(patternQueryNeedsHits(.{ .graph_queries = &.{with_documents} }, &with_documents));
-    try std.testing.expect(patternQueryNeedsHits(.{ .graph_queries = &.{seed}, .expand_strategy = .@"union" }, &seed));
 
     const canonical_seed = types.NamedGraphQuery{
         .name = "canonical_seed",
@@ -2135,7 +1874,7 @@ fn buildGraphNodeHits(
             .id = id,
             .source_table = source_table,
             .doc_ordinal = doc_ordinal,
-            .score = @floatCast(node.distance),
+            .score = @floatCast(if (graph_query.retriever_score) |ranked| try ranked.score(ranked.ctx, node) else node.distance),
             .stored_data = stored_data,
         };
         initialized += 1;
@@ -2747,6 +2486,52 @@ fn resolveGraphSelectorScoped(alloc: Allocator, selector: graph_query_mod.NodeSe
     };
 }
 
+const PatternNumberContext = enum { predicate, boolean, literal };
+
+pub fn normalizePatternNumbers(value: *std.json.Value) !void {
+    try normalizePatternNumberTree(value, .predicate, 0);
+}
+
+fn normalizePatternNumberTree(value: *std.json.Value, context: PatternNumberContext, depth: usize) !void {
+    if (depth > 128) return error.InvalidArgument;
+    switch (value.*) {
+        .number_string => |raw| value.* = std.json.Value.parseFromNumberSlice(raw),
+        .array => |array| for (array.items) |*item| try normalizePatternNumberTree(item, context, depth + 1),
+        .object => |*object| {
+            var it = object.iterator();
+            while (it.next()) |entry| {
+                const key = entry.key_ptr.*;
+                if (context == .predicate and std.mem.eql(u8, key, "range")) continue;
+                const child: PatternNumberContext = if (context == .predicate and std.mem.eql(u8, key, "bool"))
+                    .boolean
+                else if ((context == .predicate and (std.mem.eql(u8, key, "conjuncts") or std.mem.eql(u8, key, "disjuncts"))) or
+                    (context == .boolean and (std.mem.eql(u8, key, "must") or std.mem.eql(u8, key, "should") or std.mem.eql(u8, key, "must_not") or std.mem.eql(u8, key, "filter"))))
+                    .predicate
+                else
+                    .literal;
+                try normalizePatternNumberTree(entry.value_ptr, child, depth + 1);
+            }
+        },
+        else => {},
+    }
+}
+
+pub fn parsePatternJsonLeaky(alloc: Allocator, json: []const u8) !std.json.Value {
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, json, .{ .parse_numbers = false, .allocate = .alloc_always });
+    try normalizePatternNumbers(&value);
+    return value;
+}
+
+pub fn exactStandardRangeBound(value: std.json.Value) ?@import("../../../section/typed_doc_values.zig").NumericValue {
+    const typed = @import("../../../section/typed_doc_values.zig");
+    if (typed.exactNumericValueFromJson(value)) |exact| return exact;
+    if (value != .number_string) return null;
+    const projected = typed.numericValueFromJson(value) orelse return null;
+    if (projected != .f64_val) return null;
+    const order = compareStoredRangeNumber(value, .{ .float = projected.f64_val }) catch return null;
+    return if (order == .eq) projected else null;
+}
+
 pub fn storedDocMatchesPatternFilter(alloc: Allocator, key: []const u8, stored: []const u8, filter_query_json: []const u8) !bool {
     var prepared = try PreparedPatternFilter.init(alloc, filter_query_json);
     defer prepared.deinit();
@@ -2764,36 +2549,31 @@ pub fn jsonDocMatchesPatternFilter(alloc: Allocator, key: []const u8, doc: std.j
 /// constant-time. A plan may be reused for any number of documents while the
 /// caller provides per-document scratch allocation to `matches*`.
 pub const PreparedPatternFilter = struct {
-    arena: std.heap.ArenaAllocator,
+    // Logical matchers retain this allocator for lazy regex VM storage. Keep
+    // its address stable when the prepared filter moves into a cache or plan.
+    arena: *std.heap.ArenaAllocator,
     compiled: CompiledPatternFilter,
     selector: ?*const @import("json_projection_plan.zig").Selector,
 
+    fn empty(backing_alloc: Allocator) !PreparedPatternFilter {
+        const arena = try backing_alloc.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(backing_alloc);
+        return .{ .arena = arena, .compiled = undefined, .selector = null };
+    }
+
     pub fn init(backing_alloc: Allocator, filter_query_json: []const u8) !PreparedPatternFilter {
-        var out = PreparedPatternFilter{
-            .arena = std.heap.ArenaAllocator.init(backing_alloc),
-            .compiled = undefined,
-            .selector = null,
-        };
-        errdefer out.arena.deinit();
+        var out = try empty(backing_alloc);
+        errdefer out.deinit();
         const arena_alloc = out.arena.allocator();
-        const filter_query = try std.json.parseFromSliceLeaky(
-            std.json.Value,
-            arena_alloc,
-            filter_query_json,
-            .{ .allocate = .alloc_always },
-        );
+        const filter_query = try parsePatternJsonLeaky(arena_alloc, filter_query_json);
         out.compiled = try compilePatternFilter(arena_alloc, filter_query);
         out.selector = try out.compiled.selector(arena_alloc);
         return out;
     }
 
     pub fn initValue(backing_alloc: Allocator, filter_query: std.json.Value) !PreparedPatternFilter {
-        var out = PreparedPatternFilter{
-            .arena = std.heap.ArenaAllocator.init(backing_alloc),
-            .compiled = undefined,
-            .selector = null,
-        };
-        errdefer out.arena.deinit();
+        var out = try empty(backing_alloc);
+        errdefer out.deinit();
         const arena_alloc = out.arena.allocator();
         // Parsing an existing Value returns it unchanged, even with alloc_always.
         // Compiled predicates must outlive the caller's JSON parser.
@@ -2804,7 +2584,10 @@ pub const PreparedPatternFilter = struct {
     }
 
     pub fn deinit(self: *PreparedPatternFilter) void {
-        self.arena.deinit();
+        const arena = self.arena;
+        const backing_alloc = arena.child_allocator;
+        arena.deinit();
+        backing_alloc.destroy(arena);
         self.* = undefined;
     }
 
@@ -2823,9 +2606,13 @@ pub const PreparedPatternFilter = struct {
             try view.prepareProjectionWithOptions(selector, .all, .any_container, .{ .defer_fanout = true });
             return self.compiled.matchesWith(arena.allocator(), key, &view);
         };
-        var parsed = try std.json.parseFromSlice(std.json.Value, scratch_alloc, stored, .{});
+        const exact = self.compiled.hasStandardRange();
+        var parsed = try std.json.parseFromSlice(std.json.Value, scratch_alloc, stored, .{ .parse_numbers = !exact });
         defer parsed.deinit();
-        return try self.compiled.matches(scratch_alloc, key, parsed.value);
+        return if (exact)
+            self.compiled.matchesPreservedNumbers(scratch_alloc, key, parsed.value)
+        else
+            self.compiled.matches(scratch_alloc, key, parsed.value);
     }
 
     pub fn matchesJson(
@@ -2967,6 +2754,64 @@ test "prepared pattern filters own source JSON" {
     ));
 }
 
+const LogicalFilterLifetime = struct {
+    const query =
+        \\{"value":{"kind":"matches","field":"payload.text","text":"^(Connection|Network)-[A-Z][a-z]+$"}}
+    ;
+    const stored =
+        \\{"payload":{"text":["ignored","Connection-Refused"]}}
+    ;
+    noinline fn prepare(a: Allocator, from_value: bool) !PreparedPatternFilter {
+        if (!from_value) {
+            const bytes = try a.dupe(u8, query);
+            defer a.free(bytes);
+            return PreparedPatternFilter.init(a, bytes);
+        }
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, query, .{ .allocate = .alloc_always });
+        defer parsed.deinit();
+        return PreparedPatternFilter.initValue(a, parsed.value);
+    }
+    fn exercise(a: Allocator, from_value: bool) !void {
+        var original = try prepare(a, from_value);
+        var transferred = false;
+        defer if (!transferred) original.deinit();
+        const moved = try a.create(PreparedPatternFilter);
+        defer a.destroy(moved);
+        moved.* = original;
+        transferred = true;
+        original = undefined;
+        defer moved.deinit();
+        try std.testing.expect(moved.compiled == .logical_value);
+        const matcher = moved.compiled.logical_value;
+        // Assert retained identity directly: immediate unit evaluation can
+        // accidentally reuse the dead builder stack and hide the real bug.
+        try std.testing.expectEqual(@intFromPtr(moved.arena), @intFromPtr(matcher.budget.backing.ptr));
+        try std.testing.expect(!matcher.runner.?.storage_ready);
+        try std.testing.expect(try moved.matchesStored(a, "allowed", stored));
+        try std.testing.expect(matcher.runner.?.storage_ready);
+        try std.testing.expect(!try moved.matchesStored(a, "denied", "{\"payload\":{\"text\":\"Connection.Refused\"}}"));
+        try std.testing.expect(try moved.matchesStored(a, "allowed-again", stored));
+    }
+};
+
+test "prepared pattern filters retain lazy regex allocator ownership across moves JSON retirement and every allocation failure" {
+    for ([_]bool{ false, true }) |from_value| {
+        try LogicalFilterLifetime.exercise(std.testing.allocator, from_value);
+        try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, LogicalFilterLifetime.exercise, .{from_value});
+    }
+}
+
+test "prepared pattern filters keep lazy regex owners stable through graph cache admission and reuse" {
+    const a = std.testing.allocator;
+    var cache = PreparedPatternFilterCache.init(a);
+    defer cache.deinit();
+    const filter = try cache.getOrPrepare(LogicalFilterLifetime.query);
+    try std.testing.expectEqual(@intFromPtr(filter.arena), @intFromPtr(filter.compiled.logical_value.budget.backing.ptr));
+    try std.testing.expect(try filter.matchesStored(a, "allowed", LogicalFilterLifetime.stored));
+    try std.testing.expectEqual(filter, try cache.getOrPrepare(LogicalFilterLifetime.query));
+    try std.testing.expect(!try filter.matchesStored(a, "missing", "{}"));
+}
+
 test "prepared pattern filters address large authenticated payloads without scratch allocations" {
     const alloc = std.testing.allocator;
     const json = try alloc.alloc(u8, 1024 * 1024 + 2);
@@ -2979,7 +2824,7 @@ test "prepared pattern filters address large authenticated payloads without scra
     @memset(vector, 0);
     std.mem.writeInt(u32, vector[vector.len - 4 ..][0..4], @bitCast(@as(f32, 7)), .little);
     const columns = [_]runtime_schema.RelationalColumn{
-        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true },
+        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any },
         .{ .name = "embedding", .path = "embedding", .column_type = .dense_vector },
     };
     const schema: runtime_schema.TableSchema = .{ .version = 1, .storage_mode = .relational, .relational_columns = &columns };
@@ -3054,7 +2899,7 @@ test "prepared pattern filters preserve dense vector logical array semantics" {
 
 test "prepared pattern filters preserve document numeric semantics in lazy ordinal cells" {
     const alloc = std.testing.allocator;
-    const columns = [_]runtime_schema.RelationalColumn{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true }};
+    const columns = [_]runtime_schema.RelationalColumn{.{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any }};
     const table = runtime_schema.TableSchema{ .version = 1, .storage_mode = .relational, .relational_columns = &columns };
     var layout = try relational_row_codec.PhysicalLayout.init(alloc, table);
     defer layout.deinit();
@@ -3086,7 +2931,7 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
     const columns = [_]runtime_schema.RelationalColumn{
         .{ .name = "tenant", .path = "tenant", .column_type = .string, .required = true },
         .{ .name = "count", .path = "count", .column_type = .integer, .required = true },
-        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true },
+        .{ .name = "payload", .path = "payload", .column_type = .json, .is_json = true, .json_kind = .any },
     };
     const schema: runtime_schema.TableSchema = .{
         .version = 3,
@@ -3128,9 +2973,16 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
 pub const PreparedPatternFilterCache = struct {
     alloc: Allocator,
     entries: std.StringHashMapUnmanaged(*PreparedPatternFilter) = .empty,
+    /// The request's parsed filters; a node filter found here is compiled
+    /// from its parsed pattern tree instead of parsing the string.
+    parsed: ?*const @import("predicate.zig").ParsedSet = null,
 
     pub fn init(alloc: Allocator) PreparedPatternFilterCache {
         return .{ .alloc = alloc };
+    }
+
+    pub fn initParsed(alloc: Allocator, parsed: ?*const @import("predicate.zig").ParsedSet) PreparedPatternFilterCache {
+        return .{ .alloc = alloc, .parsed = parsed };
     }
 
     pub fn deinit(self: *PreparedPatternFilterCache) void {
@@ -3151,7 +3003,10 @@ pub const PreparedPatternFilterCache = struct {
 
         const prepared = try self.alloc.create(PreparedPatternFilter);
         errdefer self.alloc.destroy(prepared);
-        prepared.* = try PreparedPatternFilter.init(self.alloc, filter_query_json);
+        prepared.* = if (@import("predicate.zig").lookup(self.parsed, filter_query_json)) |parsed|
+            try PreparedPatternFilter.initValue(self.alloc, parsed.pattern)
+        else
+            try PreparedPatternFilter.init(self.alloc, filter_query_json);
         errdefer prepared.deinit();
         try self.entries.put(self.alloc, filter_query_json, prepared);
         return prepared;
@@ -3484,6 +3339,22 @@ pub const CompiledPatternFilter = union(enum) {
         }
     }
 
+    pub fn hasStandardRange(self: CompiledPatternFilter) bool {
+        switch (self) {
+            .field_matcher => |matcher| return matcher.predicate == .standard_range,
+            .conjuncts, .disjuncts => |children| {
+                for (children) |child| if (child.hasStandardRange()) return true;
+            },
+            .bool_query => |boolean| {
+                for ([_][]const CompiledPatternFilter{ boolean.must, boolean.should, boolean.must_not }) |children| {
+                    for (children) |child| if (child.hasStandardRange()) return true;
+                }
+            },
+            else => {},
+        }
+        return false;
+    }
+
     pub fn needsStoredDoc(self: CompiledPatternFilter) bool {
         return switch (self) {
             .match_all, .match_none, .doc_id => false,
@@ -3545,10 +3416,29 @@ pub const CompiledPatternFilter = union(enum) {
     pub fn matches(self: CompiledPatternFilter, alloc: Allocator, key: []const u8, doc: std.json.Value) !bool {
         return self.matchesWith(alloc, key, doc);
     }
+    const PreservedNumbers = struct { root: std.json.Value };
+
+    pub fn matchesPreservedNumbers(self: CompiledPatternFilter, alloc: Allocator, key: []const u8, root: std.json.Value) !bool {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        return self.matchesWith(scratch.allocator(), key, PreservedNumbers{ .root = root });
+    }
+
+    fn ordinaryStoredValue(alloc: Allocator, value: std.json.Value) !std.json.Value {
+        var ordinary = switch (value) {
+            .object, .array => try owned_json.clone(alloc, value),
+            else => value,
+        };
+        try normalizePatternNumberTree(&ordinary, .literal, 0);
+        return ordinary;
+    }
+
     fn matchesWith(self: CompiledPatternFilter, alloc: Allocator, key: []const u8, doc: anytype) anyerror!bool {
         return switch (self) {
             .logical_value => |matcher| if (comptime @TypeOf(doc) == *JsonView)
                 try matcher.document(try doc.materialize(&doc.root))
+            else if (comptime @TypeOf(doc) == PreservedNumbers)
+                try matcher.document(try ordinaryStoredValue(alloc, doc.root))
             else
                 try matcher.document(doc),
             .match_all => true,
@@ -3598,7 +3488,15 @@ pub const CompiledPatternFilter = union(enum) {
                         .dotted, .json_pointer => |parts| parts,
                     };
                     if (matcher.predicate == .exists) break :blk try doc.hasPath(parts, pointer);
-                    try doc.collect(parts, pointer, &values);
+                    if (matcher.predicate == .standard_range)
+                        try doc.collectExactNumbers(parts, pointer, &values)
+                    else
+                        try doc.collect(parts, pointer, &values);
+                } else if (comptime @TypeOf(doc) == PreservedNumbers) {
+                    try matcher.path.collectValues(alloc, doc.root, &values);
+                    if (matcher.predicate != .standard_range) {
+                        for (values.items) |*value| value.* = try ordinaryStoredValue(alloc, value.*);
+                    }
                 } else try matcher.path.collectValues(alloc, doc, &values);
                 break :blk try matcher.predicate.matches(alloc, values.items);
             },
@@ -3800,10 +3698,13 @@ fn matcherMatchesOrdinal(
         }
     }
 
-    if (cell.is_json and path.remaining.len != 0) {
+    if (cell.is_json and (path.remaining.len != 0 or matcher.predicate == .standard_range)) {
         const view = try evaluation.jsonView(cell);
         var values = std.ArrayListUnmanaged(std.json.Value).empty;
-        try view.collect(path.remaining, path.pointer, &values);
+        if (matcher.predicate == .standard_range)
+            try view.collectExactNumbers(path.remaining, path.pointer, &values)
+        else
+            try view.collect(path.remaining, path.pointer, &values);
         return try matcher.predicate.matches(alloc, values.items);
     }
 
@@ -4756,6 +4657,19 @@ fn jsonValuesContainStandardRange(values: []const std.json.Value, range_query: s
     return false;
 }
 
+fn isStandardRangeNumber(value: std.json.Value) bool {
+    return switch (value) {
+        .integer, .float, .number_string => true,
+        else => false,
+    };
+}
+
+fn compareStoredRangeNumber(value: std.json.Value, bound: std.json.Value) !std.math.Order {
+    const order = @import("../../../sql/json_order.zig");
+    var budget: order.Budget = .{};
+    return order.compareRangeNumbers(value, bound, &budget);
+}
+
 fn jsonValueMatchesStandardRange(value: std.json.Value, lower: ?PatternJsonRangeBound, upper: ?PatternJsonRangeBound) !bool {
     if (value == .array) {
         for (value.array.items) |item| {
@@ -4763,6 +4677,40 @@ fn jsonValueMatchesStandardRange(value: std.json.Value, lower: ?PatternJsonRange
         }
         return false;
     }
+    const numeric = @import("../../../section/typed_doc_values.zig");
+    if (numeric.exactNumericValueFromJson(value)) |candidate| {
+        const min = if (lower) |bound| numeric.exactNumericValueFromJson(bound.value) else null;
+        const max = if (upper) |bound| numeric.exactNumericValueFromJson(bound.value) else null;
+        if ((lower == null or min != null) and (upper == null or max != null)) {
+            if (min) |bound| {
+                const order = numeric.compareNumericValues(candidate, bound);
+                if (order == .lt or (order == .eq and !lower.?.inclusive)) return false;
+            }
+            if (max) |bound| {
+                const order = numeric.compareNumericValues(candidate, bound);
+                if (order == .gt or (order == .eq and !upper.?.inclusive)) return false;
+            }
+            return true;
+        }
+    }
+
+    // JSON numeric spellings outside the typed domain still have a numeric
+    // order. Temporal strings retain their separate date semantics.
+    if (isStandardRangeNumber(value) and
+        (lower == null or isStandardRangeNumber(lower.?.value)) and
+        (upper == null or isStandardRangeNumber(upper.?.value)))
+    {
+        if (lower) |bound| {
+            const order = try compareStoredRangeNumber(value, bound.value);
+            if (order == .lt or (order == .eq and !bound.inclusive)) return false;
+        }
+        if (upper) |bound| {
+            const order = try compareStoredRangeNumber(value, bound.value);
+            if (order == .gt or (order == .eq and !bound.inclusive)) return false;
+        }
+        return true;
+    }
+
     // Temporal strings and typed nanosecond columns share one signed order.
     // Ordinary numeric predicates retain scalar comparison; wide integer
     // timestamp representations use the same signed order as temporal strings.
@@ -4781,35 +4729,26 @@ fn jsonValueMatchesStandardRange(value: std.json.Value, lower: ?PatternJsonRange
             }
         }
     }
-    if (value == .integer or value == .float) {
-        // Keep integers exact, including mixed integer/float comparisons.
-        // This is the same scalar order used by relational predicate indexes.
-        if (lower) |bound| {
-            if (bound.value != .integer and bound.value != .float) return error.InvalidArgument;
-            const order = try @import("../../../sql/scalar.zig").compare(value, bound.value);
-            if (order == .lt or (!bound.inclusive and order == .eq)) return false;
-        }
-        if (upper) |bound| {
-            if (bound.value != .integer and bound.value != .float) return error.InvalidArgument;
-            const order = try @import("../../../sql/scalar.zig").compare(value, bound.value);
-            if (order == .gt or (!bound.inclusive and order == .eq)) return false;
-        }
-        return true;
-    }
+    if (isStandardRangeNumber(value)) return error.InvalidArgument;
 
     if (jsonDateNsFromValue(value)) |candidate| {
         const min_value = if (lower) |bound| jsonDateNsFromValue(bound.value) catch null else null;
         const max_value = if (upper) |bound| jsonDateNsFromValue(bound.value) catch null else null;
-        if (min_value != null or max_value != null) {
-            if (min_value) |min| {
-                if (candidate < min or (!(lower.?.inclusive) and candidate == min)) return false;
-            }
-            if (max_value) |max| {
-                if (candidate > max or (!(upper.?.inclusive) and candidate == max)) return false;
-            }
+        if ((min_value != null or max_value != null) and
+            (lower == null or min_value != null) and (upper == null or max_value != null))
+        {
+            if (min_value) |min| if (candidate < min or (!lower.?.inclusive and candidate == min)) return false;
+            if (max_value) |max| if (candidate > max or (!upper.?.inclusive and candidate == max)) return false;
             return true;
         }
     } else |_| {}
+
+    // Numeric bounds can match only numeric values or the temporal forms
+    // handled above. Never order a stored string against a numeric token.
+    if (lower) |bound| if (isStandardRangeNumber(bound.value)) return false;
+    if (upper) |bound| if (isStandardRangeNumber(bound.value)) return false;
+    if (lower) |bound| if (std.meta.activeTag(value) != std.meta.activeTag(bound.value)) return false;
+    if (upper) |bound| if (std.meta.activeTag(value) != std.meta.activeTag(bound.value)) return false;
 
     var candidate_buf: [64]u8 = undefined;
     const candidate = jsonScalarTermSlice(value, &candidate_buf) catch return false;
@@ -5075,11 +5014,12 @@ fn jsonValuesContainGeoShape(alloc: Allocator, values: []const std.json.Value, g
 }
 
 fn jsonNumberFromValue(value: std.json.Value) !f64 {
-    return switch (value) {
-        .integer => |number| @floatFromInt(number),
-        .float => |number| number,
-        else => error.InvalidArgument,
-    };
+    // Lake columns carry IEEE non-finite values that JSON documents cannot
+    // spell. The matcher compares them unordered, and kernels decline
+    // non-finite bounds; doc-value parsing below stays finite-only.
+    if (value == .float and !std.math.isFinite(value.float)) return value.float;
+    const column = @import("../../../section/typed_doc_values.zig");
+    return column.numericValueAsF64(column.numericValueFromJson(value) orelse return error.InvalidArgument);
 }
 
 fn jsonI64FromValue(value: std.json.Value) !i64 {
@@ -5313,6 +5253,10 @@ pub fn resolveGraphSelectorFromSets(
                     return error.UnsupportedQueryRequest;
                 break :blk try resolveMatchBindingKeys(alloc, graph_result.matches, binding, result_ref.limit);
             }
+            if (set.member_ids) |ids| {
+                const count = if (result_ref.limit == 0) ids.len else @min(result_ref.limit, ids.len);
+                break :blk try cloneOwnedStringSlice(alloc, ids[0..count]);
+            }
             if (set.graph_result) |graph_result| {
                 if (graph_result.aggregates.len > 0) return error.InvalidQueryRequest;
                 // Non-pattern graph operations expose their composable output
@@ -5331,6 +5275,9 @@ pub fn resolveGraphSelectorFromSets(
             }
             if (result_ref.limit == 0) {
                 if (set.resolved_doc_set_complete) if (set.resolved_doc_set) |resolved_doc_set| {
+                    if (resolved_doc_set.* == .all) if (doc_set_resolver.enumerate_visible) |enumerate| if (doc_set_resolver.budget) |budget| {
+                        break :blk try enumerate(doc_set_resolver.ctx, alloc, doc_set_resolver.request orelse return error.InvalidArgument, budget);
+                    };
                     const resolve = doc_set_resolver.func orelse return error.UnsupportedQueryRequest;
                     const doc_ids = (try resolve(
                         doc_set_resolver.ctx,
@@ -5420,7 +5367,7 @@ fn findNamedSet(named_sets: []const NamedResultSet, name: []const u8) ?NamedResu
     return null;
 }
 
-fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
+pub fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?NamedResultSet {
     if (findNamedSet(named_sets, ref)) |set| return set;
     if (std.mem.eql(u8, ref, "$query_results")) return findNamedSet(named_sets, "$fused_results");
     if (std.mem.eql(u8, ref, "$full_text_results")) return findNamedSet(named_sets, "full_text");
@@ -5433,6 +5380,9 @@ fn findNamedSetByRef(named_sets: []const NamedResultSet, ref: []const u8) ?Named
     }
     if (std.mem.startsWith(u8, ref, "$graph_results.")) {
         return findNamedSet(named_sets, ref["$graph_results.".len..]);
+    }
+    if (std.mem.startsWith(u8, ref, "$retriever_results.")) {
+        return findNamedSet(named_sets, ref["$retriever_results.".len..]);
     }
     return null;
 }
@@ -6668,14 +6618,13 @@ test "fuseNamedSets preserves source hit ordinals" {
     const id_b = try alloc.dupe(u8, "doc:b");
     defer alloc.free(id_b);
     const hits = [_]types.SearchHit{
-        .{ .id = id_a, .doc_ordinal = 11, .score = 1.0 },
+        .{ .id = id_a, .doc_ordinal = 99, .score = 1.0 },
         .{ .id = id_b, .doc_ordinal = 12, .score = 0.5 },
     };
-    const named_sets = [_]NamedResultSet{.{
-        .name = "dense",
-        .hits = &hits,
-        .total_hits = hits.len,
-    }};
+    const named_sets = [_]NamedResultSet{
+        .{ .name = "dense", .hits = hits[1..], .total_hits = 1 },
+        .{ .name = "text", .hits = hits[0..1], .total_hits = 1 },
+    };
 
     const Harness = struct {
         fn loadProjectedDocument(
@@ -6699,7 +6648,7 @@ test "fuseNamedSets preserves source hit ordinals" {
 
     try std.testing.expectEqual(@as(usize, 2), result.hits.len);
     try std.testing.expectEqualStrings("doc:a", result.hits[0].id);
-    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 11), result.hits[0].doc_ordinal);
+    try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 99), result.hits[0].doc_ordinal);
     try std.testing.expectEqualStrings("doc:b", result.hits[1].id);
     try std.testing.expectEqual(@as(?doc_set.DocOrdinal, 12), result.hits[1].doc_ordinal);
     try std.testing.expectEqual(types.TotalHitsRelation.exact, result.total_hits_relation);

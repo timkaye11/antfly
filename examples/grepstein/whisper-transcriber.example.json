@@ -1,0 +1,4 @@
+{
+  "provider": "antfly",
+  "model": "openai/whisper-small:safetensors"
+}

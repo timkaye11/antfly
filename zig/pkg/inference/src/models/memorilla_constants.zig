@@ -15,4 +15,4 @@
 
 // Allocation contract shared with the low-level CUDA owner without importing
 // model parsing, resource controllers, or execution-control dependencies.
-pub const cuda_kernel_workspace_bytes: usize = 526_336;
+pub const cuda_kernel_workspace_bytes: usize = @import("../ops/cuda/kernels.zig").fixed_workspace_bytes;

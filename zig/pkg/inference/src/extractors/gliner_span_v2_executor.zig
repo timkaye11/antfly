@@ -23,6 +23,7 @@
 //! model temperature 1. Activation, thresholds, top_k and constraints are the
 //! shared boundary presentation.
 
+const compute_provider = @import("../backends/compute_provider.zig");
 const std = @import("std");
 const wire = @import("extraction_v2.zig");
 const processor = @import("../pipelines/gliner_boundary_processor.zig");
@@ -62,8 +63,11 @@ pub const Options = struct {
     specialty_profile: ?@import("../models/gliner_specialty_qualification.zig").Profile = null,
     /// Admitted accelerator classification rows per physical forward.
     classification_batch_items: usize = 1,
+    /// Padded tokens per physical classification forward, shared with admission.
+    classification_batch_tokens: usize = std.math.maxInt(usize),
     /// Trusted, caller-owned logits from a drained shared classification forward.
     classification_results: ?[]const ItemLogits = null,
+    compiled_session: ?@import("../backends/session.zig").Session = null,
     /// Physical PII encoder/head rows, admitted with padded word/label geometry.
     extraction_batch_items: usize = 1,
     max_response_bytes: usize = 64 * 1024 * 1024,
@@ -524,7 +528,10 @@ pub fn prepareItem(allocator: Allocator, tokenizer: Tokenizer, item: *const wire
     defer lengths.deinit(allocator);
     const ranges = try planTaskRanges(allocator, classifications.len, split_budget, &lengths, PromptLengths.measure);
     errdefer allocator.free(ranges);
-    if (ranges.len > options.max_sequences_per_item) return error.ExtractionSchemaLimitExceeded;
+    if (ranges.len > options.max_sequences_per_item) {
+        if (options.failure) |failure| failure.limit = .{ .name = "sequences_per_input", .used = ranges.len, .allowed = options.max_sequences_per_item };
+        return error.ExtractionSchemaLimitExceeded;
+    }
     const batches = try allocator.alloc(processor.PreparedBatch, ranges.len);
     var prepared: usize = 0;
     errdefer {
@@ -554,6 +561,80 @@ pub const ItemLogits = struct {
 };
 
 /// Classifier logits for every task of a prepared item, grouped in schema order.
+/// Operation boundary for eager-task and compiled-task qualification. The
+/// provider owns the encoder/head and returns only final classifier logits.
+pub fn classificationSessionLogits(session: @import("../backends/session.zig").Session, a: Allocator, sample: processor.Sample, counts: []const usize, control: ?Control) ![][]f64 {
+    const seq = sample.input_ids.len;
+    const labels = sample.classification_labels.len;
+    var expected: usize = 0;
+    for (counts) |n| {
+        if (n == 0) return error.InvalidExtractionInput;
+        expected = try std.math.add(usize, expected, n);
+    }
+    if (expected != labels or seq == 0 or labels == 0) return error.InvalidExtractionInput;
+    const bytes = try std.math.mul(usize, try std.math.add(usize, seq, labels), 4 * @sizeOf(i64));
+    var reservation = try session.withAdmissionControl(control).admitRetainedMedia(bytes, 0);
+    defer reservation.deinit();
+    const attention = try a.alloc(i64, seq);
+    defer a.free(attention);
+    @memset(attention, 1);
+    const positions = try a.alloc(i64, labels);
+    defer a.free(positions);
+    const mask = try a.alloc(i64, labels);
+    defer a.free(mask);
+    @memset(mask, 1);
+    for (positions, sample.classification_labels) |*position, label| position.* = @intCast(label.marker_index);
+    var inputs = try @import("../architectures/frontends/marker_classifier.zig").Inputs.init(a, 1, seq, labels, sample.input_ids, attention, positions, mask);
+    defer inputs.deinit();
+    const outputs = try session.runWithControl(&inputs.values, a, control);
+    defer a.free(outputs);
+    defer for (outputs) |*output| output.deinit();
+    if (outputs.len != 1 or outputs[0].dtype != .f32 or !std.mem.eql(i64, outputs[0].shape, &.{ 1, @as(i64, @intCast(labels)) })) return error.InvalidExtractionOutput;
+    const logits = outputs[0].asFloat32();
+    for (logits) |value| if (!std.math.isFinite(value)) return error.InvalidExtractionOutput;
+    const rows = try a.alloc([]f64, counts.len);
+    var built: usize = 0;
+    errdefer {
+        for (rows[0..built]) |row| a.free(row);
+        a.free(rows);
+    }
+    var offset: usize = 0;
+    for (counts) |n| {
+        const row = try a.alloc(f64, n);
+        for (row, logits[offset..][0..n]) |*value, logit| value.* = logit;
+        rows[built] = row;
+        built += 1;
+        offset += n;
+    }
+    return rows;
+}
+
+/// Execute the same marker-classifier stage as typed decisions. Task schema
+/// splitting and presentation stay here; the session owns compilation, provider
+/// placement, stage admission and parameter lifetime.
+fn compiledItemLogits(session: @import("../backends/session.zig").Session, a: Allocator, item: *const wire.Item, prepared: *const PreparedItem, control: ?Control) !ItemLogits {
+    if (prepared.document != null) return error.UnsupportedGlinerSpanV2Task;
+    const rows = try a.alloc([]f64, item.compiled.schema.classifications.len);
+    var built: usize = 0;
+    errdefer {
+        for (rows[0..built]) |row| a.free(row);
+        a.free(rows);
+    }
+    for (prepared.ranges, prepared.batches) |range, batch| {
+        const counts = try a.alloc(usize, range.end - range.start);
+        defer a.free(counts);
+        for (item.compiled.schema.classifications[range.start..range.end], counts) |classification, *count| count.* = classification.task.labels.len;
+        const chunk = try classificationSessionLogits(session, a, batch.samples[0], counts, control);
+        defer a.free(chunk);
+        for (chunk) |row| {
+            rows[built] = row;
+            built += 1;
+        }
+    }
+    if (built != rows.len) return error.InvalidExtractionOutput;
+    return .{ .rows = rows, .prompt_tokens = prepared.prompt_tokens, .sequences = prepared.ranges.len };
+}
+
 pub fn preparedItemLogits(
     cb: *const compute.ComputeBackend,
     allocator: Allocator,
@@ -883,10 +964,31 @@ pub fn plan(allocator: Allocator, tokenizer: Tokenizer, request: *const wire.Req
         try progress(options, index, "tokenizing");
         var processor_options = item.options.preprocessing(options.processor);
         processor_options.control = options.control;
-        out.* = try prepareItem(allocator, tokenizer, item, processor_options, options);
+        var overflow: usize = 0;
+        processor_options.overflow_tokens = &overflow;
+        out.* = prepareItem(allocator, tokenizer, item, processor_options, options) catch |err| {
+            if (options.failure) |failure| {
+                // Window planning can stop inside this input. Include earlier
+                // inputs in the request count without tokenizing the suffix.
+                if (err == error.ExtractionRequestLimitExceeded) {
+                    if (failure.limit) |*limit| {
+                        limit.used +|= prompt_tokens;
+                        limit.lower_bound = limit.lower_bound or index + 1 < items.len;
+                    }
+                }
+                if (err == error.BoundarySequenceLimitExceeded) {
+                    const allowed = if (options.specialty_profile != null) @min(512, processor_options.max_sequence_tokens) else processor_options.max_sequence_tokens;
+                    failure.limit = .{ .name = "sequence_tokens", .used = @max(overflow, allowed +| 1), .allowed = allowed, .lower_bound = true };
+                }
+            }
+            return err;
+        };
         prepared += 1;
         prompt_tokens = std.math.add(usize, prompt_tokens, out.prompt_tokens) catch return error.ExtractionRequestLimitExceeded;
-        if (prompt_tokens > options.max_request_tokens) return error.ExtractionRequestLimitExceeded;
+        if (prompt_tokens > options.max_request_tokens) {
+            if (options.failure) |failure| failure.limit = .{ .name = "request_tokens", .used = prompt_tokens, .allowed = options.max_request_tokens, .lower_bound = index + 1 < items.len };
+            return error.ExtractionRequestLimitExceeded;
+        }
     }
     return .{ .items = items, .prompt_tokens = prompt_tokens };
 }
@@ -988,7 +1090,31 @@ fn executePiiBatches(cb: *const compute.ComputeBackend, allocator: Allocator, co
 pub fn classificationBatchItems(request: *const wire.Request, request_plan: *const Plan, options: Options) usize {
     if (options.classification_batch_items <= 1 or request.items.len <= 1 or !canBatchClassifications(request, request_plan)) return 1;
     const admitted = if (options.specialty_profile == .gliguard) @min(options.classification_batch_items, 8) else options.classification_batch_items;
-    return @min(admitted, request.items.len);
+    const token_limited = if (options.classification_batch_tokens == std.math.maxInt(usize))
+        admitted
+    else
+        @max(1, options.classification_batch_tokens / @max(1, maxPlannedSequenceTokens(request_plan)));
+    return @min(admitted, token_limited, request.items.len);
+}
+
+test "GLiNER Decide Metal classification batches respect padded token admission" {
+    const a = std.testing.allocator;
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"m","schema":{"classifications":[{"name":"intent","labels":["sales","support"]}]},"inputs":[{"content":"a"},{"content":"b"},{"content":"c"},{"content":"d"},{"content":"e"},{"content":"f"},{"content":"g"},{"content":"h"}]}
+    , .{});
+    defer request.deinit();
+    var ids: [384]i64 = @splat(1);
+    var samples: [1]processor.Sample = undefined;
+    samples[0].input_ids = &ids;
+    var batches: [1]processor.PreparedBatch = undefined;
+    batches[0].samples = &samples;
+    var ranges = [_]TaskRange{.{ .start = 0, .end = 1 }};
+    var items: [8]PreparedItem = undefined;
+    for (&items) |*item| item.* = .{ .batches = &batches, .ranges = &ranges, .prompt_tokens = 384 };
+    const prepared = Plan{ .items = &items, .prompt_tokens = 8 * 384 };
+    const policy = @import("../models/gliner_decide_qualification.zig").MetalExecutionPolicy{};
+    const options = Options{ .classification_batch_items = policy.batch_items, .classification_batch_tokens = policy.padded_batch_tokens };
+    try std.testing.expectEqual(@as(usize, 2), classificationBatchItems(&request, &prepared, options));
 }
 
 test "gliner span v2 batch admission preserves serial scratch for split tasks" {
@@ -1052,22 +1178,29 @@ fn plannedClassificationBatch(cb: *const compute.ComputeBackend, allocator: Allo
 pub fn executePlanned(cb: ?*const compute.ComputeBackend, allocator: Allocator, config: EncoderConfig, request: *const wire.Request, request_plan: *const Plan, options: Options) ![]u8 {
     if (options.classification_results) |results| {
         if (cb != null or results.len != request.items.len or !canBatchClassifications(request, request_plan)) return error.InvalidExtractionInput;
-    } else {
+    } else if (options.compiled_session == null) {
         const backend = cb orelse return error.InvalidExtractionInput;
         if (backend.kind() != .native and backend.kind() != .metal and backend.kind() != .cuda and backend.kind() != .wasm) return error.UnsupportedExtractionBackend;
     }
     if (request_plan.items.len != request.items.len) return error.InvalidExtractionInput;
-    if (options.classification_batch_items == 0) return error.InvalidExtractionInput;
+    if (options.compiled_session) |session| {
+        if (session.backend() != .pjrt) return error.UnsupportedExtractionBackend;
+        if (cb != null or options.classification_results != null) return error.InvalidExtractionInput;
+        for (request.items, request_plan.items) |item, prepared| {
+            if (item.compiled.schema.entities.len != 0 or item.compiled.schema.relations.len != 0 or prepared.document != null) return error.UnsupportedGlinerSpanV2Task;
+        }
+    }
+    if (options.classification_batch_items == 0 or options.classification_batch_tokens == 0) return error.InvalidExtractionInput;
     if (options.extraction_batch_items == 0) return error.InvalidExtractionInput;
     if (options.decide_request != null and request.items.len != 1) return error.InvalidExtractionInput;
     var writer = wire.ResponseWriter.init(allocator, options.max_response_bytes, request.items.len);
     defer writer.deinit();
     try writer.begin(request.model);
-    if (options.classification_results == null and (cb.?.kind() == .cuda or cb.?.kind() == .metal) and extractionBatchItems(request, request_plan, options) > 1) {
+    if (options.compiled_session == null and options.classification_results == null and (cb.?.kind() == .cuda or cb.?.kind() == .metal) and extractionBatchItems(request, request_plan, options) > 1) {
         try executePiiBatches(cb.?, allocator, config, request, request_plan, options, &writer);
         return writer.finish(request_plan.prompt_tokens);
     }
-    const batched: ?[]const ItemLogits = if (options.classification_results) |results| results else if (options.classification_results == null and (cb.?.kind() == .cuda or cb.?.kind() == .metal) and classificationBatchItems(request, request_plan, options) > 1)
+    const batched: ?[]const ItemLogits = if (options.classification_results) |results| results else if (options.compiled_session == null and options.classification_results == null and (cb.?.kind() == .cuda or cb.?.kind() == .metal) and classificationBatchItems(request, request_plan, options) > 1)
         try plannedClassificationBatch(cb.?, allocator, config, request, request_plan, options)
     else
         null;
@@ -1117,7 +1250,7 @@ pub fn executePlanned(cb: ?*const compute.ComputeBackend, allocator: Allocator, 
             try writer.append(item.*, sample);
             continue;
         }
-        var logits = if (batched) |items| items[index] else try preparedItemLogits(cb.?, allocator, config, item, prepared_item, null);
+        var logits = if (batched) |items| items[index] else if (options.compiled_session) |session| try compiledItemLogits(session, allocator, item, prepared_item, options.control) else try preparedItemLogits(cb.?, allocator, config, item, prepared_item, null);
         defer if (batched == null) logits.deinit(allocator);
         const const_rows = try allocator.alloc([]const f64, logits.rows.len);
         defer allocator.free(const_rows);
@@ -1244,7 +1377,9 @@ fn testDecideParity(directory: []const u8, backend: enum { native, metal, cuda }
     const session = switch (backend) {
         .native => try factory.createNativeSession(a, directory),
         .metal => try factory.createMetalSession(a, directory),
-        .cuda => try factory.createCudaSession(a, directory),
+        // This oracle records the original FP32 encoder, or the packed Q8
+        // checkpoint's existing route. Test automatic BF16 against its own oracle.
+        .cuda => try factory.createGlinerCudaSessionWithPrecision(a, directory, .fp32),
     };
     defer session.close();
     const session_config = try factory.getGlinerSpanConfig(session);
@@ -1270,7 +1405,7 @@ fn testDecideParity(directory: []const u8, backend: enum { native, metal, cuda }
     defer if (watchdog) |owner| owner.destroy();
     if (watchdog) |owner| try owner.start(std.testing.io);
     const control = Control{ .hard_cancellation = if (watchdog) |owner| owner.boundary() else null, .deadline_ns = @import("antfly_platform").time.monotonicNs() + 600 * std.time.ns_per_s };
-    var managed = try factory.getManagedComputeBackend(session, a, null, control);
+    var managed = try compute_provider.acquire(session, a, null, control);
     defer managed.deinit();
     const cb = &managed.backend;
 
@@ -1388,7 +1523,7 @@ test "gliner span v2 GLiNER2.5-Decide CountLSTM v1 entity head parity" {
         .deberta => |value| value,
         else => return error.TestUnexpectedResult,
     };
-    var managed = try factory.getManagedComputeBackend(session, a, null, null);
+    var managed = try compute_provider.acquire(session, a, null, null);
     defer managed.deinit();
     const cb = &managed.backend;
     // "My name is Clara and I live in Berkeley, California." with
@@ -1501,7 +1636,7 @@ test "gliner span v2 GLiNER2.5-Decide Metal latency profile" {
         var min_ns: u64 = std.math.maxInt(u64);
         for (0..iterations + 2) |iteration| {
             const start = nowNs();
-            var managed = try factory.getManagedComputeBackend(session, a, null, control);
+            var managed = try compute_provider.acquire(session, a, null, control);
             defer managed.deinit();
             // Measurement only: without execution control the encoder skips
             // its per-2-layer cancellation submit-and-wait.
@@ -1561,7 +1696,7 @@ test "gliner span v2 GLiNER2.5-Decide splits an over-budget prompt across sequen
     defer a.free(tokenizer_bytes);
     const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, tokenizer_bytes);
     defer tokenizer.tokenizer().deinitTokenizer();
-    var managed = try factory.getManagedComputeBackend(session, a, null, null);
+    var managed = try compute_provider.acquire(session, a, null, null);
     defer managed.deinit();
 
     const raw =
@@ -1633,7 +1768,7 @@ test "gliner span v2 GLiNER2.5-Decide execute serves the wire response and enfor
     defer a.free(tokenizer_bytes);
     const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, tokenizer_bytes);
     defer tokenizer.tokenizer().deinitTokenizer();
-    var managed = try factory.getManagedComputeBackend(session, a, null, null);
+    var managed = try compute_provider.acquire(session, a, null, null);
     defer managed.deinit();
 
     var request = try wire.parseJson(a,
@@ -1671,7 +1806,12 @@ test "gliner span v2 GLiNER2.5-Decide execute serves the wire response and enfor
     defer lengths.deinit(a);
     const budget = @max(try lengths.measure(0, 1), try lengths.measure(1, 2));
     try std.testing.expect(try lengths.measure(0, 2) > budget);
-    try expectExecuteError(error.ExtractionSchemaLimitExceeded, execute(&managed.backend, a, config, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1 }));
+    var failure: wire.FailureContext = .{};
+    try expectExecuteError(error.ExtractionSchemaLimitExceeded, execute(&managed.backend, a, config, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("sequences_per_input", failure.limit.?.name);
+    try std.testing.expectEqual(2, failure.limit.?.used);
+    try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("request_tokens", failure.limit.?.name);
 }
 
 fn expectExecuteError(expected: anyerror, result: anyerror![]u8) !void {
@@ -1730,53 +1870,172 @@ test "gliner specialty profiles restrict tasks and preserve overlap omission" {
     try std.testing.expectError(error.UnsupportedGlinerSpanV2Task, preflight(&guard, .{ .specialty_profile = .pii }));
 }
 
+const CountingTokenizer = struct {
+    preparations: usize = 0,
+    invalid_marker: bool = false,
+    const names = [_][]const u8{ "[P]", "[C]", "[E]", "[R]", "[L]", "[SEP_STRUCT]", "[SEP_TEXT]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]" };
+    fn tokenizer(self: *@This()) Tokenizer {
+        return .{ .ptr = self, .vtable = &.{
+            .encode = encode,
+            .encodeInto = encodeInto,
+            .encodeForModel = undefined,
+            .encodeGeneration = undefined,
+            .decode = undefined,
+            .specialTokens = specialTokens,
+            .allSpecialTokenIds = specialIds,
+            .vocabSize = vocabSize,
+            .deinit = undefined,
+        } };
+    }
+    fn encode(raw: *anyopaque, allocator: Allocator, text: []const u8) ![]i32 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        if (std.mem.eql(u8, text, names[0])) self.preparations += 1;
+        for (names, 0..) |name, i| if (std.mem.eql(u8, text, name)) {
+            const ids = try allocator.alloc(i32, 1);
+            ids[0] = if (self.invalid_marker) 1 else @intCast(300 + i);
+            return ids;
+        };
+        const ids = try allocator.alloc(i32, text.len);
+        for (text, ids) |byte, *id| id.* = @as(i32, byte) + 10;
+        return ids;
+    }
+    fn encodeInto(raw: *anyopaque, allocator: Allocator, text: []const u8, out: *std.ArrayListUnmanaged(i32)) !void {
+        const ids = try encode(raw, allocator, text);
+        defer allocator.free(ids);
+        try out.appendSlice(allocator, ids);
+    }
+    fn specialTokens(_: *anyopaque) @import("inference_tokenizer").SpecialTokens {
+        return .{ .unk_id = 1 };
+    }
+    fn specialIds(_: *anyopaque, allocator: Allocator) ![]u32 {
+        const ids = try allocator.alloc(u32, names.len);
+        for (ids, 0..) |*id, i| id.* = @intCast(300 + i);
+        return ids;
+    }
+    fn vocabSize(_: *anyopaque) usize {
+        return 512;
+    }
+};
+
+test "gliner span v2 diagnostics count split sequences and request tokens without model execution" {
+    const a = std.testing.allocator;
+    var tokenizer = CountingTokenizer{};
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"x","labels":["yes","no"]},{"name":"y","labels":["yes","no"]}]},"inputs":[{"content":"hello"}]}
+    , .{});
+    defer request.deinit();
+    var lengths = try PromptLengths.init(a, tokenizer.tokenizer(), &request.items[0], (Options{}).processor);
+    defer lengths.deinit(a);
+    const budget = @max(try lengths.measure(0, 1), try lengths.measure(1, 2));
+    var failure: wire.FailureContext = .{};
+    try std.testing.expectError(error.ExtractionSchemaLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_prompt_tokens = budget, .max_sequences_per_item = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("sequences_per_input", failure.limit.?.name);
+    try std.testing.expectEqual(2, failure.limit.?.used);
+    try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = 1, .failure = &failure }));
+    try std.testing.expectEqualStrings("request_tokens", failure.limit.?.name);
+}
+
+test "gliner span v2 partial request diagnostics include prior inputs and flag unencoded suffixes" {
+    const a = std.testing.allocator;
+    var tokenizer = CountingTokenizer{};
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"x","labels":["yes","no"]}]},
+        \\"inputs":[{"content":"a"},{"content":"a much longer input","options":{"long_document":{"mode":"window"}}},{"content":"remaining"}]}
+    , .{});
+    defer request.deinit();
+    var full = try plan(a, tokenizer.tokenizer(), &request, .{});
+    defer full.deinit(a);
+    const first = full.items[0].prompt_tokens;
+    const second = full.items[1].prompt_tokens;
+    try std.testing.expect(second > first);
+    var failure: wire.FailureContext = .{};
+    for ([_]usize{ first, second }) |allowed| {
+        try std.testing.expectError(error.ExtractionRequestLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .max_request_tokens = allowed, .failure = &failure }));
+        try std.testing.expectEqual(1, failure.input_index.?);
+        try std.testing.expectEqual(first + second, failure.limit.?.used);
+        try std.testing.expect(failure.limit.?.lower_bound);
+    }
+}
+
+test "gliner span v2 window admission rejects oversized examples once and recovers" {
+    const a = std.testing.allocator;
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(a);
+    try json.appendSlice(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"],"examples":[
+    );
+    const examples_start = json.items.len;
+    for (0..24) |n| {
+        if (n != 0) try json.append(a, ',');
+        try json.print(a, "{{\"input\":\"Quarterly vendor review number {d} was moved to Thursday.\",\"label\":\"yes\"}}", .{n});
+    }
+    const suffix =
+        \\]}]},"inputs":[{"content":"The nightly build passed on all platforms."}],"options":{"long_document":{"mode":"window"}}}
+    ;
+    try json.appendSlice(a, suffix);
+    var tokenizer = CountingTokenizer{};
+    {
+        var request = try wire.parseJson(a, json.items, .{});
+        defer request.deinit();
+        var failure: wire.FailureContext = .{};
+        try std.testing.expectError(error.BoundarySequenceLimitExceeded, plan(a, tokenizer.tokenizer(), &request, .{ .failure = &failure }));
+        try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
+        try std.testing.expectEqualStrings("tokenizing", failure.stage);
+        try std.testing.expectEqualStrings("sequence_tokens", failure.limit.?.name);
+        try std.testing.expect(failure.limit.?.used > failure.limit.?.allowed);
+        try std.testing.expectEqual(413, wire.errorDetails(error.BoundarySequenceLimitExceeded).?.status);
+    }
+    json.shrinkRetainingCapacity(examples_start);
+    try json.appendSlice(a, suffix);
+    var request = try wire.parseJson(a, json.items, .{});
+    defer request.deinit();
+    var valid = try plan(a, tokenizer.tokenizer(), &request, .{});
+    defer valid.deinit(a);
+    const item = &request.items[0];
+    // The first batch fits. The last word overflows even at minimum
+    // stride, so each retry must release its completed batches exactly once.
+    item.options.long_document.window_words = 5;
+    item.options.long_document.overlap_words = 1;
+    var text: [610]u8 = @splat('x');
+    @memcpy(text[0..10], "a b c d e ");
+    item.text = &text;
+    try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, .{ .max_sequence_tokens = 512 }, .{}));
+}
+
+test "gliner span v2 window retries can advance one source word" {
+    const a = std.testing.allocator;
+    var request = try wire.parseJson(a,
+        \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"]}]},"inputs":[{"content":"aaaaaaaa bbbbbbbb."}],"options":{"long_document":{"mode":"window"}}}
+    , .{});
+    defer request.deinit();
+    const item = &request.items[0];
+    for ([_]processor.WordSplitter{ .char, .whitespace }) |splitter| {
+        item.text = "aaaaaaaa bbbbbbbb";
+        item.options.word_splitter = splitter;
+        item.options.long_document.window_words = if (splitter == .char) 2 else 3;
+        item.options.long_document.overlap_words = 0;
+        var tokenizer: CountingTokenizer = .{};
+        const processor_options: processor.Options = .{ .word_splitter = splitter };
+        var full = try prepareItem(a, tokenizer.tokenizer(), item, processor_options, .{});
+        defer full.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), full.batches.len);
+        const sample = full.batches[0].samples[0];
+        var bounded = processor_options;
+        bounded.max_sequence_tokens = sample.words[sample.prefix_word_count].input_start;
+        tokenizer.preparations = 0;
+        try std.testing.expectError(error.BoundarySequenceLimitExceeded, prepareItem(a, tokenizer.tokenizer(), item, bounded, .{}));
+        try std.testing.expectEqual(@as(usize, 1), tokenizer.preparations);
+
+        bounded.max_sequence_tokens = sample.input_ids.len - 1;
+        var split = try prepareItem(a, tokenizer.tokenizer(), item, bounded, .{});
+        defer split.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), split.batches.len);
+        try std.testing.expectEqualStrings("aaaaaaaa", try split.document.?.windowText(0));
+        try std.testing.expectEqualStrings("bbbbbbbb", try split.document.?.windowText(1));
+    }
+}
+
 test "gliner span v2 disabled task splitting prepares only the composed prompt" {
-    const CountingTokenizer = struct {
-        preparations: usize = 0,
-        invalid_marker: bool = false,
-        const names = [_][]const u8{ "[P]", "[C]", "[E]", "[R]", "[L]", "[SEP_STRUCT]", "[SEP_TEXT]", "[DESCRIPTION]", "[EXAMPLE]", "[OUTPUT]" };
-        fn tokenizer(self: *@This()) Tokenizer {
-            return .{ .ptr = self, .vtable = &.{
-                .encode = encode,
-                .encodeInto = encodeInto,
-                .encodeForModel = undefined,
-                .encodeGeneration = undefined,
-                .decode = undefined,
-                .specialTokens = specialTokens,
-                .allSpecialTokenIds = specialIds,
-                .vocabSize = vocabSize,
-                .deinit = undefined,
-            } };
-        }
-        fn encode(raw: *anyopaque, allocator: Allocator, text: []const u8) ![]i32 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (std.mem.eql(u8, text, names[0])) self.preparations += 1;
-            for (names, 0..) |name, i| if (std.mem.eql(u8, text, name)) {
-                const ids = try allocator.alloc(i32, 1);
-                ids[0] = if (self.invalid_marker) 1 else @intCast(300 + i);
-                return ids;
-            };
-            const ids = try allocator.alloc(i32, text.len);
-            for (text, ids) |byte, *id| id.* = @as(i32, byte) + 10;
-            return ids;
-        }
-        fn encodeInto(raw: *anyopaque, allocator: Allocator, text: []const u8, out: *std.ArrayListUnmanaged(i32)) !void {
-            const ids = try encode(raw, allocator, text);
-            defer allocator.free(ids);
-            try out.appendSlice(allocator, ids);
-        }
-        fn specialTokens(_: *anyopaque) @import("inference_tokenizer").SpecialTokens {
-            return .{ .unk_id = 1 };
-        }
-        fn specialIds(_: *anyopaque, allocator: Allocator) ![]u32 {
-            const ids = try allocator.alloc(u32, names.len);
-            for (ids, 0..) |*id, i| id.* = @intCast(300 + i);
-            return ids;
-        }
-        fn vocabSize(_: *anyopaque) usize {
-            return 512;
-        }
-    };
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"guard","schema":{"classifications":[{"name":"one","labels":["yes","no"]},{"name":"two","labels":["yes","no"]},{"name":"three","labels":["yes","no"]},{"name":"four","labels":["yes","no"]},{"name":"five","labels":["yes","no"]},{"name":"six","labels":["yes","no"]}]},"inputs":[{"content":"hello world"}]}
@@ -1867,10 +2126,20 @@ test "gliner specialty scratch reserves prepared span geometry and every physica
     const markers: [42]usize = undefined;
     var groups = [_]processor.Group{std.mem.zeroes(processor.Group)};
     groups[0].child_markers = markers[0..2];
-    var samples: [1]processor.Sample = undefined;
-    samples[0].input_ids = &ids;
-    samples[0].words = words[0..8];
-    samples[0].groups = &groups;
+    var samples = [_]processor.Sample{.{
+        .original_text = pii.items[0].text,
+        .schema_fingerprint = @splat(0),
+        .input_ids = &ids,
+        .words = words[0..8],
+        .groups = &groups,
+        .queries = &.{},
+        .classification_labels = &.{},
+        .enum_choices = &.{},
+        .prefix_word_count = 0,
+        .body_word_count = 8,
+        .terminal_period_added = false,
+        .is_joint_ie = false,
+    }};
     var batches: [1]processor.PreparedBatch = undefined;
     batches[0].samples = &samples;
     var ranges = [_]TaskRange{.{ .start = 0, .end = 0 }};
@@ -1878,6 +2147,7 @@ test "gliner specialty scratch reserves prepared span geometry and every physica
     var request_plan = Plan{ .items = &items, .prompt_tokens = 512 };
     const small = try plannedDeviceScratchUpperBound(config, &pii, &request_plan, .{ .specialty_profile = .pii });
     samples[0].words = &words;
+    samples[0].body_word_count = words.len;
     groups[0].child_markers = &markers;
     const large = try plannedDeviceScratchUpperBound(config, &pii, &request_plan, .{ .specialty_profile = .pii });
     const encoder = try deviceScratchUpperBound(config, 512);

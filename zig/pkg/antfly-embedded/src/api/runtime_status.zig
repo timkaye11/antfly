@@ -60,6 +60,9 @@ pub const RuntimeStatusMetadata = struct {
     // latest accepted table target. Serving authority remains index-scoped in
     // DBIndexStats and is intentionally unaffected by this bit.
     target_observation_complete: bool = true,
+    /// Durable execution mode and native cut sampled with this owner status.
+    /// Unknown is not native, and a native sequence is never a Raft index.
+    source_authority: ?@import("../storage/source_authority.zig").State = null,
     store_id: u64 = 0,
     node_id: u64 = 0,
 
@@ -137,12 +140,7 @@ pub const LocalTableRuntimeStatus = struct {
     }
 };
 
-pub const LsmStorageStats = struct {
-    maintenance: lsm_backend.Backend.MaintenanceStats = .{},
-    write: lsm_backend.Backend.WriteStats = .{},
-    maintenance_score: u64 = 0,
-    maintenance_debt_hint: u64 = 0,
-};
+pub const LsmStorageStats = lsm_backend.Backend.Status;
 
 pub fn statusHasRuntimeFacts(status: LocalTableRuntimeStatus) bool {
     return switch (status.metadata.source) {
@@ -155,7 +153,22 @@ pub fn statusRuntimeFresh(status: LocalTableRuntimeStatus) bool {
     return statusHasRuntimeFacts(status) and status.metadata.freshness == .fresh;
 }
 
+/// A sample of the two local cold-open reservations. Never persisted in
+/// runtime facts or used to satisfy a read barrier or index coverage proof.
+pub const OpeningGroups = struct {
+    pub const Group = struct { id: u64, primary_readable: bool };
+    slots: [2]?Group = @splat(null),
+
+    pub fn find(self: @This(), id: u64) ?Group {
+        for (self.slots) |slot| if (slot) |g| {
+            if (g.id == id) return g;
+        };
+        return null;
+    }
+};
+
 pub const LocalTableRuntimeStatuses = struct {
+    opening: OpeningGroups = .{},
     items: []LocalTableRuntimeStatus = &.{},
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
@@ -176,7 +189,7 @@ pub const LocalTableRuntimeStatuses = struct {
             items[i] = try item.clone(alloc);
             initialized += 1;
         }
-        return .{ .items = items };
+        return .{ .items = items, .opening = self.opening };
     }
 };
 
@@ -863,9 +876,13 @@ pub const TableRuntimeSnapshotCache = struct {
         alloc: std.mem.Allocator,
         topology_revision: u64,
         complete_catalog: bool,
+        invalidation_epoch: u64,
         observation_generation: u64,
         target_observation_revision: u64,
-        table_epochs: std.StringHashMapUnmanaged(TableEpoch) = .empty,
+        table_epochs: std.StringHashMapUnmanaged(struct {
+            epoch: TableEpoch,
+            removal_candidate: bool,
+        }) = .empty,
 
         pub fn deinit(self: *@This()) void {
             var it = self.table_epochs.keyIterator();
@@ -1653,10 +1670,21 @@ pub const TableRuntimeSnapshotCache = struct {
         table_names: []const []const u8,
         complete_catalog: bool,
     ) !CatalogToken {
+        return self.captureCatalogEpochs(alloc, table_names, complete_catalog, true);
+    }
+
+    /// Capture deletion and publication authority before reading the catalog.
+    /// A filtered retry only observes the requested existing table lifetimes.
+    pub fn beginCatalogRead(self: *@This(), alloc: std.mem.Allocator, filter: ?[]const []const u8) !CatalogToken {
+        return self.captureCatalogEpochs(alloc, filter orelse &.{}, filter == null, false);
+    }
+
+    fn captureCatalogEpochs(self: *@This(), alloc: std.mem.Allocator, table_names: []const []const u8, complete_catalog: bool, initialize_missing: bool) !CatalogToken {
         var token: CatalogToken = .{
             .alloc = alloc,
             .topology_revision = 0,
             .complete_catalog = complete_catalog,
+            .invalidation_epoch = 0,
             .observation_generation = 0,
             .target_observation_revision = 0,
         };
@@ -1666,6 +1694,7 @@ pub const TableRuntimeSnapshotCache = struct {
         defer self.mutation_barrier.unlockShared(std.Options.debug_io);
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
+        token.invalidation_epoch = self.next_invalidation_epoch;
         token.topology_revision = self.topology_revision;
         token.observation_generation = self.takeObservationGenerationLocked();
         token.target_observation_revision = self.target_observation_revision;
@@ -1679,16 +1708,33 @@ pub const TableRuntimeSnapshotCache = struct {
             var cached_it = self.tables.iterator();
             while (cached_it.next()) |entry| {
                 const owned_name = try alloc.dupe(u8, entry.key_ptr.*);
-                token.table_epochs.putAssumeCapacityNoClobber(owned_name, entry.value_ptr.*.epoch);
+                token.table_epochs.putAssumeCapacityNoClobber(owned_name, .{ .epoch = entry.value_ptr.*.epoch, .removal_candidate = true });
             }
         }
         for (table_names) |table_name| {
-            const state = try self.ensureTableLocked(table_name);
             if (token.table_epochs.contains(table_name)) continue;
+            const state = self.tables.get(table_name) orelse if (initialize_missing) try self.ensureTableLocked(table_name) else continue;
             const owned_name = try alloc.dupe(u8, table_name);
-            token.table_epochs.putAssumeCapacityNoClobber(owned_name, state.epoch);
+            token.table_epochs.putAssumeCapacityNoClobber(owned_name, .{ .epoch = state.epoch, .removal_candidate = complete_catalog });
         }
         return token;
+    }
+
+    /// An initially cold table can join the observation only while its lifetime
+    /// has no competing publication or invalidation. Otherwise publishRefresh
+    /// rejects its row and the collector takes a fresh observation.
+    pub fn observeCatalogTable(self: *@This(), token: *CatalogToken, name: []const u8) !void {
+        if (token.table_epochs.contains(name)) return;
+        self.mutation_barrier.lockSharedUncancelable(std.Options.debug_io);
+        defer self.mutation_barrier.unlockShared(std.Options.debug_io);
+        lockAtomic(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.tables.contains(name) or self.next_invalidation_epoch != token.invalidation_epoch) return;
+        try token.table_epochs.ensureUnusedCapacity(token.alloc, 1);
+        const owned = try token.alloc.dupe(u8, name);
+        errdefer token.alloc.free(owned);
+        const state = try self.ensureTableLocked(name);
+        token.table_epochs.putAssumeCapacityNoClobber(owned, .{ .epoch = state.epoch, .removal_candidate = false });
     }
 
     /// Publishes one owned observation in O(indexes in that group), independent
@@ -2371,7 +2417,7 @@ pub const TableRuntimeSnapshotCache = struct {
 
         const now_ns = platform_time.monotonicNs();
         for (snapshots) |*snapshot_entry| {
-            const expected_epoch = catalog_token.table_epochs.get(snapshot_entry.table_name);
+            const expected_epoch = if (catalog_token.table_epochs.get(snapshot_entry.table_name)) |captured| captured.epoch else null;
             const state = self.lockExistingTableMutation(snapshot_entry.table_name);
             if (expected_epoch == null or state == null or !std.meta.eql(expected_epoch.?, state.?.epoch)) {
                 if (state) |value| self.unlockTableMutation(value);
@@ -2433,7 +2479,9 @@ pub const TableRuntimeSnapshotCache = struct {
         var it = self.tables.iterator();
         while (it.next()) |entry| {
             if (seen_tables.contains(entry.key_ptr.*)) continue;
-            const expected_epoch = catalog_token.table_epochs.get(entry.key_ptr.*) orelse continue;
+            const captured = catalog_token.table_epochs.get(entry.key_ptr.*) orelse continue;
+            if (!captured.removal_candidate) continue;
+            const expected_epoch = captured.epoch;
             const retired_state = entry.value_ptr.*;
             if (!std.meta.eql(expected_epoch, retired_state.epoch)) continue;
             if (!advanced_invalidation_epoch) {
@@ -4810,6 +4858,7 @@ fn preserveIndexArtifactVisibility(dst: *db_mod.types.DBIndexStats, cached: db_m
     dst.term_count = cached.term_count;
     dst.edge_count = cached.edge_count;
     dst.graph_counts_pending = cached.graph_counts_pending;
+    dst.graph_relation_drops = cached.graph_relation_drops;
     dst.node_count = cached.node_count;
     dst.root_node = cached.root_node;
     dst.publication_target_count = cached.publication_target_count;
@@ -5144,31 +5193,11 @@ fn cloneResolverReplayDiagnostics(alloc: std.mem.Allocator, stats: db_mod.types.
     var resolvers = try alloc.alloc(db_mod.types.ResolverReplayDiagnostic, stats.resolvers.len);
     var initialized: usize = 0;
     errdefer {
-        for (resolvers[0..initialized]) |resolver| {
-            alloc.free(resolver.name);
-            alloc.free(resolver.table);
-            alloc.free(resolver.source_artifact);
-            alloc.free(resolver.resolution_artifact);
-        }
+        for (resolvers[0..initialized]) |resolver| resolver.deinit(alloc);
         if (resolvers.len > 0) alloc.free(resolvers);
     }
-
     for (stats.resolvers, 0..) |resolver, i| {
-        const name = try alloc.dupe(u8, resolver.name);
-        errdefer alloc.free(name);
-        const table = try alloc.dupe(u8, resolver.table);
-        errdefer alloc.free(table);
-        const source_artifact = try alloc.dupe(u8, resolver.source_artifact);
-        errdefer alloc.free(source_artifact);
-        const resolution_artifact = try alloc.dupe(u8, resolver.resolution_artifact);
-        errdefer alloc.free(resolution_artifact);
-        // Copy every scalar fence before replacing borrowed identity strings.
-        // New publication clocks must survive every cache/snapshot round trip.
-        resolvers[i] = resolver;
-        resolvers[i].name = name;
-        resolvers[i].table = table;
-        resolvers[i].source_artifact = source_artifact;
-        resolvers[i].resolution_artifact = resolution_artifact;
+        resolvers[i] = try resolver.clone(alloc);
         initialized += 1;
     }
 
@@ -5324,7 +5353,7 @@ fn testSyntheticSnapshotStatsOwnership(alloc: std.mem.Allocator) !void {
         .{ .name = "new", .kind = .full_text },
         .{ .name = "keep", .kind = .graph },
     };
-    var resolver = [_]types.ResolverReplayDiagnostic{.{ .name = "resolver", .table = "docs", .source_artifact = "source", .resolution_artifact = "resolved" }};
+    var resolver = [_]types.ResolverReplayDiagnostic{.{ .name = "resolver", .table = "docs", .source_artifact = "source", .resolution_artifact = "resolved", .candidate_key_prefix = "source/ours/" }};
     var expected = seedSnapshotValues(types.DBStats{});
     expected.schema_index_state = "ready";
     expected.index_count = previous_indexes.len;
@@ -6065,6 +6094,43 @@ fn consumerTests() type {
             var logs = (try cache.snapshot(alloc, "logs")).?;
             defer logs.deinit(alloc);
             try std.testing.expectEqual(@as(u64, 9), logs.items[0].stats.doc_count);
+        }
+
+        test "catalog read preserves newer publications and expires observed absences" {
+            const a = std.testing.allocator;
+            var cache = TableRuntimeSnapshotCache.init(a);
+            defer cache.deinit();
+            _ = try cache.capturePublicationToken("gone");
+            var observed = try cache.beginCatalogRead(a, null);
+            defer observed.deinit();
+            try cache.observeCatalogTable(&observed, "cold");
+            try std.testing.expect(observed.table_epochs.contains("cold"));
+
+            const token = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(token, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&observed, "new");
+
+            try std.testing.expect(!observed.table_epochs.contains("new"));
+
+            var result = try cache.publishRefresh(&observed, &.{});
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.removed_tables);
+            var preserved = (try cache.snapshot(a, "new")).?;
+            defer preserved.deinit(a);
+
+            var stale = try cache.beginCatalogRead(a, null);
+            defer stale.deinit();
+            cache.invalidateTable("new");
+            const new = try cache.capturePublicationToken("new");
+            _ = try cache.publishGroup(new, "new", .{ .group_id = 7, .stats = .{} });
+            try cache.observeCatalogTable(&stale, "possibly-recreated");
+            try std.testing.expect(!stale.table_epochs.contains("possibly-recreated"));
+            var deferred = try cache.publishRefresh(&stale, &.{});
+            defer deferred.deinit();
+            try std.testing.expect(deferred.removals_deferred);
+            var snapshot = (try cache.snapshot(a, "new")).?;
+            defer snapshot.deinit(a);
+            try std.testing.expectEqual(@as(u64, 7), snapshot.items[0].group_id);
         }
 
         test "runtime status cache stable absence removal retires the old table epoch" {
@@ -12312,7 +12378,7 @@ test "resolver curation status cloning preserves every namespace publication fen
     defer if (source_live) source.deinit();
     const scratch = source.allocator();
     const rows = try scratch.alloc(db_mod.types.ResolverReplayDiagnostic, 1);
-    rows[0] = .{ .name = try scratch.dupe(u8, "selected"), .table = try scratch.dupe(u8, "entities"), .source_artifact = try scratch.dupe(u8, "source"), .resolution_artifact = try scratch.dupe(u8, "resolved"), .config_generation = 7, .effective_generation = 9, .curation_revision = 11, .namespace_curation_generation = 13, .namespace_curation_table_id = 42, .namespace_curation_missing = true };
+    rows[0] = .{ .name = try scratch.dupe(u8, "selected"), .table = try scratch.dupe(u8, "entities"), .source_artifact = try scratch.dupe(u8, "source"), .resolution_artifact = try scratch.dupe(u8, "resolved"), .candidate_key_prefix = try scratch.dupe(u8, "source/ours/"), .config_generation = 7, .effective_generation = 9, .curation_revision = 11, .namespace_curation_generation = 13, .namespace_curation_table_id = 42, .namespace_curation_missing = true };
     const snapshot: LocalTableRuntimeStatus = .{ .group_id = 5, .stats = .{ .resolver_replay = .{ .resolvers = rows } } };
     var cloned = try snapshot.clone(a);
     defer cloned.deinit(a);
@@ -12320,6 +12386,7 @@ test "resolver curation status cloning preserves every namespace publication fen
     source_live = false;
     const actual = cloned.stats.resolver_replay.resolvers[0];
     try std.testing.expectEqualStrings("selected", actual.name);
+    try std.testing.expectEqualStrings("source/ours/", actual.candidate_key_prefix);
     try std.testing.expectEqual(@as(u64, 7), actual.config_generation);
     try std.testing.expectEqual(@as(u64, 9), actual.effective_generation);
     try std.testing.expectEqual(@as(u64, 11), actual.curation_revision);

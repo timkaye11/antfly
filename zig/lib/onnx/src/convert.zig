@@ -15,7 +15,7 @@
 
 // Recursive graph conversion engine.
 //
-// Converts an ONNX GraphProto into a termite Graph by walking from
+// Converts an ONNX GraphProto into an ml Graph by walking from
 // outputs back to inputs, converting each ONNX node via ops.zig,
 // and memoizing results to avoid duplicate work. The recursive walk
 // naturally produces topological order (dependencies before dependents).
@@ -39,7 +39,9 @@ const NodeProto = proto.NodeProto;
 const TensorProto = proto.TensorProto;
 const ValueInfoProto = proto.ValueInfoProto;
 
-pub const ConvertError = ops.ConvertError || error{
+pub const CheckpointError = error{ Timeout, Canceled, Cancelled };
+
+pub const ConvertError = ops.ConvertError || CheckpointError || error{
     OutputNotFound,
     NodeNotFound,
     InputNotProvided,
@@ -98,6 +100,10 @@ pub const Model = struct {
     base_dir: ?[]const u8 = null,
     /// Borrowed only for synchronous conversion and initializer loading.
     external_reader: ?tensor_mod.ExternalDataReader = null,
+    conversion_checkpoint: ?struct {
+        context: *const anyopaque,
+        check: *const fn (*const anyopaque) CheckpointError!void,
+    } = null,
 
     // Pre-built indexes (populated in init)
     output_to_node: std.StringHashMapUnmanaged(u32),
@@ -109,7 +115,8 @@ pub const Model = struct {
     }
 
     /// Initialize a Model with a base directory for resolving external data.
-    /// `base_dir` is borrowed and must outlive the Model.
+    /// `base_dir` is borrowed and must outlive the Model. Proto ownership
+    /// transfers only on success; the caller still owns it on failure.
     pub fn initWithBaseDir(
         allocator: std.mem.Allocator,
         onnx_model: proto.ModelProto,
@@ -124,6 +131,11 @@ pub const Model = struct {
             .input_set = .empty,
         };
 
+        errdefer {
+            self.output_to_node.deinit(allocator);
+            self.initializer_map.deinit(allocator);
+            self.input_set.deinit(allocator);
+        }
         const onnx_graph = self.onnx.graph orelse return self;
 
         // Build output_name → node_index map
@@ -157,7 +169,8 @@ pub const Model = struct {
     /// accessed during conversion, then cached. For large models with many
     /// weights this avoids up-front TensorProto construction for weights
     /// that the converter never touches.
-    /// `base_dir` is borrowed and must outlive the Model.
+    /// `base_dir` is borrowed and must outlive the Model. Proto ownership
+    /// transfers only on success; the caller still owns it on failure.
     pub fn initFromLazy(
         allocator: std.mem.Allocator,
         lazy_model: proto.LazyModelProto,
@@ -397,7 +410,7 @@ pub const Model = struct {
         return tensor_mod.extractFloat32WithReader(allocator, tensor, self.base_dir, self.external_reader);
     }
 
-    /// Convert the ONNX graph to a termite Graph.
+    /// Convert the ONNX graph to an ml Graph.
     /// `graph_inputs` maps ONNX input names to pre-created NodeIds.
     pub fn buildGraph(
         self: *Model,
@@ -410,7 +423,7 @@ pub const Model = struct {
         errdefer inference_graph.deinit();
         var builder = Builder.init(&inference_graph);
 
-        // Memoization: ONNX output name → termite NodeId
+        // Memoization: ONNX output name → graph NodeId
         var converted: std.StringHashMapUnmanaged(NodeId) = .empty;
         defer converted.deinit(allocator);
 
@@ -424,29 +437,7 @@ pub const Model = struct {
         var param_names = std.ArrayListUnmanaged([]const u8).empty;
         defer param_names.deinit(allocator);
 
-        // Convert each output
-        var output_ids = std.ArrayListUnmanaged(NodeId).empty;
-        defer output_ids.deinit(allocator);
-
-        for (onnx_graph.outputs) |*output| {
-            if (output.name.len == 0) continue;
-            const node_id = try self.recursiveConvert(
-                allocator,
-                &builder,
-                &converted,
-                &param_names,
-                onnx_graph,
-                output.name,
-            );
-            try output_ids.append(allocator, node_id);
-            try inference_graph.markOutput(node_id);
-        }
-
-        return .{
-            .graph = inference_graph,
-            .output_ids = try output_ids.toOwnedSlice(allocator),
-            .parameter_names = try param_names.toOwnedSlice(allocator),
-        };
+        return self.finishConversion(allocator, &inference_graph, &builder, &converted, &param_names, onnx_graph);
     }
 
     /// Convert the ONNX graph creating parameter nodes for inputs automatically.
@@ -476,6 +467,18 @@ pub const Model = struct {
         dim_overrides: ?*const DimOverrides,
         input_shapes: ?*const std.StringHashMapUnmanaged(Shape),
     ) ConvertError!ConvertResult {
+        return self.convertToGraphWithBindings(allocator, dim_overrides, input_shapes, null);
+    }
+
+    pub const BooleanBinding = struct { name: []const u8, value: bool };
+
+    pub fn convertToGraphWithBindings(
+        self: *Model,
+        allocator: std.mem.Allocator,
+        dim_overrides: ?*const DimOverrides,
+        input_shapes: ?*const std.StringHashMapUnmanaged(Shape),
+        boolean: ?BooleanBinding,
+    ) ConvertError!ConvertResult {
         const onnx_graph = self.graph() orelse return error.OutputNotFound;
 
         var inference_graph = Graph.init(allocator);
@@ -495,34 +498,43 @@ pub const Model = struct {
 
             const shape = (if (input_shapes) |shapes| shapes.get(input.name) else null) orelse
                 inputShapeWithOverrides(input, dim_overrides) orelse Shape.init(.f32, &.{1});
+            if (boolean) |binding| if (std.mem.eql(u8, input.name, binding.name)) {
+                if (shape.dtype != .bool_ or shape.numElements() != 1) return error.ShapeMismatch;
+                const value = [_]u8{@intFromBool(binding.value)};
+                try converted.put(allocator, input.name, try builder.tensorConstBytes(&value, shape));
+                continue;
+            };
             const node_id = try builder.parameter(input.name, shape);
             try converted.put(allocator, input.name, node_id);
             try param_names.append(allocator, input.name);
         }
 
-        // Convert each output
+        return self.finishConversion(allocator, &inference_graph, &builder, &converted, &param_names, onnx_graph);
+    }
+
+    /// Complete either input-binding API with the same exactly-once output
+    /// conversion and result ownership transfer. The caller owns graph errors.
+    fn finishConversion(
+        self: *Model,
+        allocator: std.mem.Allocator,
+        inference_graph: *Graph,
+        builder: *Builder,
+        converted: *std.StringHashMapUnmanaged(NodeId),
+        param_names: *std.ArrayListUnmanaged([]const u8),
+        onnx_graph: *const GraphProto,
+    ) ConvertError!ConvertResult {
         var output_ids = std.ArrayListUnmanaged(NodeId).empty;
         defer output_ids.deinit(allocator);
-
         for (onnx_graph.outputs) |*output| {
             if (output.name.len == 0) continue;
-            const node_id = try self.recursiveConvert(
-                allocator,
-                &builder,
-                &converted,
-                &param_names,
-                onnx_graph,
-                output.name,
-            );
+            const node_id = try self.recursiveConvert(allocator, builder, converted, param_names, onnx_graph, output.name);
             try output_ids.append(allocator, node_id);
             try inference_graph.markOutput(node_id);
         }
-
-        return .{
-            .graph = inference_graph,
-            .output_ids = try output_ids.toOwnedSlice(allocator),
-            .parameter_names = try param_names.toOwnedSlice(allocator),
-        };
+        const owned_outputs = try output_ids.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_outputs);
+        const owned_parameters = try param_names.toOwnedSlice(allocator);
+        return .{ .graph = inference_graph.*, .output_ids = owned_outputs, .parameter_names = owned_parameters };
     }
 
     fn recursiveConvert(
@@ -534,6 +546,7 @@ pub const Model = struct {
         onnx_graph: *const GraphProto,
         name: []const u8,
     ) ConvertError!NodeId {
+        if (self.conversion_checkpoint) |checkpoint| try checkpoint.check(checkpoint.context);
         // Already converted?
         if (converted.get(name)) |id| {
             if (id == null_node) {
@@ -545,7 +558,10 @@ pub const Model = struct {
 
         // Is it an initializer (weight)?
         if (self.initializer_map.get(name)) |init_idx| {
-            const tensor = self.initializerAt(init_idx) catch return error.NodeNotFound;
+            const tensor = self.initializerAt(init_idx) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.NodeNotFound,
+            };
             const shape = try tensor_mod.tensorShape(tensor);
             const count = tensor_mod.numElements(tensor.dims);
 
@@ -609,6 +625,8 @@ pub const Model = struct {
         try converted.put(allocator, name, null_node);
         errdefer _ = converted.remove(name);
 
+        if (node.inputs.len > 16) return error.UnsupportedOp;
+
         // Recursively convert all inputs (up to 16 for ops like BatchNorm with 5)
         var input_ids: [16]NodeId = @splat(null_node);
         for (node.inputs, 0..) |input_name, i| {
@@ -625,6 +643,7 @@ pub const Model = struct {
                 onnx_graph,
                 input_name,
             ) catch |e| {
+                if (e == error.Timeout or e == error.Canceled or e == error.Cancelled) return e;
                 log.warn("{s} ({s}): failed to convert input '{s}': {}", .{
                     node.op_type, name, input_name, e,
                 });
@@ -636,9 +655,29 @@ pub const Model = struct {
         // Pass the parent `converted` map as an outer scope so that
         // If/Loop/Scan bodies can resolve implicit captures by name.
         const num_inputs = @min(node.inputs.len, 16);
-        var extra_outputs: [7]NodeId = @splat(null_node);
-        const extra_slice = if (node.outputs.len > 1) extra_outputs[0..@min(node.outputs.len - 1, 7)] else extra_outputs[0..0];
-        const parent_scope = ops.NameScope{ .map = converted };
+        const extra_count = node.outputs.len -| 1;
+        var inline_extras: [7]NodeId = undefined;
+        const extra_slice = if (extra_count <= inline_extras.len) inline_extras[0..extra_count] else try allocator.alloc(NodeId, extra_count);
+        defer if (extra_count > inline_extras.len) allocator.free(extra_slice);
+        @memset(extra_slice, null_node);
+        const Capture = struct {
+            model: *Model,
+            allocator: std.mem.Allocator,
+            builder: *Builder,
+            converted: *std.StringHashMapUnmanaged(NodeId),
+            names: *std.ArrayListUnmanaged([]const u8),
+            graph: *const GraphProto,
+
+            fn resolve(raw: *anyopaque, captured: []const u8) ops.ConvertError!NodeId {
+                const ctx: *@This() = @ptrCast(@alignCast(raw));
+                return ctx.model.recursiveConvert(ctx.allocator, ctx.builder, ctx.converted, ctx.names, ctx.graph, captured) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.MissingInput,
+                };
+            }
+        };
+        var capture: Capture = .{ .model = self, .allocator = allocator, .builder = builder, .converted = converted, .names = param_names, .graph = onnx_graph };
+        const parent_scope = ops.NameScope{ .map = converted, .capture = .{ .context = &capture, .resolve = Capture.resolve } };
         const result_id = ops.convertNodeWithScope(
             allocator,
             builder,
@@ -662,12 +701,13 @@ pub const Model = struct {
                 const extra_id = if (ei < extra_slice.len and extra_slice[ei] != null_node)
                     extra_slice[ei]
                 else
-                    result_id; // fallback to primary if not populated
+                    return error.UnsupportedOp;
                 try converted.put(allocator, out_name, extra_id);
             }
         }
 
-        return result_id;
+        // The recursive walk may have requested a secondary output first.
+        return converted.get(name) orelse error.OutputNotFound;
     }
 };
 
@@ -683,7 +723,7 @@ fn inputShapeWithOverrides(info: *const ValueInfoProto, overrides: ?*const DimOv
     const type_proto = info.type_proto orelse return null;
     const tensor_type = type_proto.tensor_type orelse return null;
     const shape_proto = tensor_type.shape orelse return null;
-    const dtype = tensor_mod.onnxDTypeToTermite(tensor_type.elem_type) catch return null;
+    const dtype = tensor_mod.onnxDTypeToGraphDType(tensor_type.elem_type) catch return null;
 
     if (shape_proto.dims.len > 8) return null;
     var dims: [8]i64 = @splat(0);
@@ -918,8 +958,8 @@ test "Model.loadInitializerData loads external small constants" {
     const values = [_]f32{ 0.25, 0.5, 0.75, 1.0 };
     const raw = std.mem.sliceAsBytes(&values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_model_ext.bin";
-    const full_path = "/tmp/termite_onnx_model_ext.bin";
+    const file_name = "antfly_onnx_model_ext.bin";
+    const full_path = "/tmp/antfly_onnx_model_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
@@ -969,8 +1009,8 @@ test "Model.convertToGraph inlines external small constants when base_dir is set
     const bias_values = [_]f32{ 0.1, 0.2, 0.3, 0.4 };
     const bias_raw = std.mem.sliceAsBytes(&bias_values);
     const base_dir = "/tmp";
-    const file_name = "termite_onnx_convert_ext.bin";
-    const full_path = "/tmp/termite_onnx_convert_ext.bin";
+    const file_name = "antfly_onnx_convert_ext.bin";
+    const full_path = "/tmp/antfly_onnx_convert_ext.bin";
     {
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
@@ -1525,7 +1565,7 @@ test "end-to-end: multi-node graph with optimization passes" {
         model.input_set.deinit(allocator);
     }
 
-    // Convert to termite graph
+    // Convert to an ml graph
     var result = try model.convertToGraph(allocator);
     defer result.deinit(allocator);
 
@@ -1553,7 +1593,7 @@ test "Model.initFromLazy: convertToGraph round-trips via lazy parser" {
     const allocator = std.testing.allocator;
 
     // Build a small ONNX model via the export serializer, then parse it
-    // back through the lazy path and convert to a termite graph.
+    // back through the lazy path and convert to an ml graph.
     const @"export" = @import("export.zig");
 
     var graph = ml.graph.Graph.init(allocator);
@@ -1694,7 +1734,7 @@ fn readModelFile(allocator: std.mem.Allocator, path: []const u8) ![]const u8 {
 test "integration: PaddleOCR det.onnx parse and convert" {
     const allocator = std.testing.allocator;
 
-    const data = try readModelFile(allocator, "/Users/ajroetker/.termite/models/readers/monkt/paddleocr-onnx/det.onnx");
+    const data = try readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/readers/monkt/paddleocr-onnx/det.onnx");
     defer allocator.free(data);
 
     // Parse
@@ -1729,7 +1769,7 @@ test "integration: PaddleOCR det.onnx parse and convert" {
 test "integration: GPT-2 decoder_model.onnx parse and convert" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/openai-community/gpt2/onnx/decoder_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/openai-community/gpt2/onnx/decoder_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1778,7 +1818,7 @@ test "integration: GPT-2 decoder_model.onnx parse and convert" {
 test "integration: clipclap text_model position_ids initializer metadata" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1787,7 +1827,7 @@ test "integration: clipclap text_model position_ids initializer metadata" {
     var model = try Model.initFromLazy(
         allocator,
         try proto.parseLazyModelProto(allocator, data),
-        "/Users/ajroetker/.termite/models/antflydb/clipclap",
+        "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap",
     );
     defer model.deinit();
 
@@ -1808,7 +1848,7 @@ test "integration: clipclap text_model position_ids initializer metadata" {
 test "integration: clipclap text_model emits fused_sdpa" {
     const allocator = std.testing.allocator;
 
-    const data = readModelFile(allocator, "/Users/ajroetker/.termite/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
+    const data = readModelFile(allocator, "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap/text_model.onnx") catch |e| switch (e) {
         error.SkipZigTest => return e,
         else => return e,
     };
@@ -1817,7 +1857,7 @@ test "integration: clipclap text_model emits fused_sdpa" {
     var model = try Model.initFromLazy(
         allocator,
         try proto.parseLazyModelProto(allocator, data),
-        "/Users/ajroetker/.termite/models/antflydb/clipclap",
+        "/Users/ajroetker/.antfly/inference/models/antflydb/clipclap",
     );
     defer model.deinit();
 
@@ -1904,4 +1944,31 @@ test "Model.convertToGraphWithInputShapes binds unnamed request dimensions" {
         }
     }
     try std.testing.expect(found);
+}
+
+test "Model conversion returns secondary outputs requested before the primary" {
+    const a = std.testing.allocator;
+    var inputs = [_][]const u8{"x"};
+    var outputs = [_][]const u8{ "first", "second" };
+    var attributes = [_]proto.AttributeProto{.{ .name = "axis", .i = 0, .attr_type = .int }};
+    var nodes = [_]NodeProto{.{ .op_type = "Split", .inputs = &inputs, .outputs = &outputs, .attributes = &attributes }};
+    var x = [_]f32{ 1, 2, 3, 4 };
+    var dims = [_]i64{4};
+    var initializers = [_]TensorProto{.{ .name = "x", .data_type = .float32, .dims = &dims, .raw_data = std.mem.sliceAsBytes(&x) }};
+    var output_info = [_]ValueInfoProto{ .{ .name = "second" }, .{ .name = "first" } };
+    var model = try Model.init(a, .{ .graph = .{ .nodes = &nodes, .initializers = &initializers, .outputs = &output_info } });
+    defer {
+        model.output_to_node.deinit(a);
+        model.initializer_map.deinit(a);
+        model.input_set.deinit(a);
+    }
+    var converted = try model.convertToGraph(a);
+    defer converted.deinit(a);
+    try std.testing.expect(converted.output_ids[0] != converted.output_ids[1]);
+    const second = converted.graph.node(converted.output_ids[0]);
+    const first = converted.graph.node(converted.output_ids[1]);
+    try std.testing.expectEqual(@as(i64, 2), second.op.slice.starts[0]);
+    try std.testing.expectEqual(@as(i64, 0), first.op.slice.starts[0]);
+    nodes[0].op_type = "Identity";
+    try std.testing.expectError(error.UnsupportedOp, model.convertToGraph(a));
 }

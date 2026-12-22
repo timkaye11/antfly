@@ -24,16 +24,78 @@
 //   { "tensor_name": { "dtype": "F32", "shape": [768, 512], "data_offsets": [0, 1572864] } }
 
 const std = @import("std");
+const Uncontrolled = c_file.Uncontrolled;
 const Tensor = @import("../backends/tensor.zig").Tensor;
 const DType = @import("../backends/tensor.zig").DType;
 
 pub const max_header_size = 100 * 1024 * 1024; // 100MB sanity limit
+
+pub const Encoding = enum { dense, e4m3fn };
+
+pub const HeaderOptions = struct {
+    allow_e4m3fn: bool = false,
+    max_tensors: ?usize = null,
+};
+
+/// Admission can limit the entire inventory, including the index, every
+/// shard length prefix and every physical tensor in the opened shard headers.
+pub const MetadataBudget = struct {
+    bytes: usize,
+    tensors: usize,
+
+    pub fn openReader(self: *MetadataBudget, allocator: std.mem.Allocator, path: []const u8) !MMapReader {
+        if (self.bytes < 8) return error.MetadataBudgetExceeded;
+        var reader = MMapReader.openFileAbsoluteWithOptions(allocator, path, std.math.maxInt(usize), self.bytes - 8, .{ .max_tensors = self.tensors }) catch |err| switch (err) {
+            error.HeaderTooLarge => return error.MetadataBudgetExceeded,
+            else => return err,
+        };
+        self.bytes -= @intCast(reader.data_offset);
+        self.tensors -= reader.header.tensors.count();
+        if (reader.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+        return reader;
+    }
+};
+
+/// Count entries without retaining names, shapes or a JSON value tree.
+fn checkTensorCount(allocator: std.mem.Allocator, bytes: []const u8, index: bool, limit: usize) !void {
+    var scanner = std.json.Scanner.initCompleteInput(allocator, bytes);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return error.InvalidHeader;
+    var count: usize = 0;
+    while (try scanner.peekNextTokenType() == .string) {
+        const key = try scanner.nextAllocMax(allocator, .alloc_if_needed, bytes.len);
+        defer if (key == .allocated_string) allocator.free(key.allocated_string);
+        const name = if (key == .string) key.string else key.allocated_string;
+        if (index and std.mem.eql(u8, name, "weight_map")) {
+            if (try scanner.next() != .object_begin) return error.InvalidWeightMap;
+            while (try scanner.peekNextTokenType() == .string) {
+                if (count == limit) return error.MetadataBudgetExceeded;
+                count += 1;
+                try scanner.skipValue(); // tensor name
+                if (try scanner.peekNextTokenType() != .string) return error.InvalidWeightMap;
+                try scanner.skipValue(); // shard filename
+            }
+            if (try scanner.next() != .object_end) return error.InvalidWeightMap;
+        } else {
+            if (!index and !std.mem.eql(u8, name, "__metadata__")) {
+                if (count == limit) return error.MetadataBudgetExceeded;
+                count += 1;
+            }
+            switch (try scanner.peekNextTokenType()) {
+                .object_end, .array_end, .end_of_document => return error.InvalidHeader,
+                else => try scanner.skipValue(),
+            }
+        }
+    }
+    if (try scanner.next() != .object_end) return error.InvalidHeader;
+}
 
 pub const TensorMeta = struct {
     dtype: DType,
     shape: []const i64,
     data_start: u64,
     data_end: u64,
+    encoding: Encoding = .dense,
 };
 
 pub const Header = struct {
@@ -58,6 +120,7 @@ pub const Header = struct {
 
     pub fn tensorNames(self: *const Header, allocator: std.mem.Allocator) ![][]const u8 {
         var names = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer names.deinit(allocator);
         var it = self.tensors.iterator();
         while (it.next()) |entry| {
             try names.append(allocator, entry.key_ptr.*);
@@ -69,6 +132,11 @@ pub const Header = struct {
 /// Parse a SafeTensors file header from raw bytes.
 /// Returns the header and the byte offset where tensor data begins.
 pub fn parseHeader(allocator: std.mem.Allocator, file_bytes: []const u8) !struct { header: Header, data_offset: u64 } {
+    const parsed = try parseHeaderWithOptions(allocator, file_bytes, .{});
+    return .{ .header = parsed.header, .data_offset = parsed.data_offset };
+}
+
+pub fn parseHeaderWithOptions(allocator: std.mem.Allocator, file_bytes: []const u8, options: HeaderOptions) !struct { header: Header, data_offset: u64 } {
     if (file_bytes.len < 8) return error.FileTooSmall;
 
     const header_size = std.mem.readInt(u64, file_bytes[0..8], .little);
@@ -79,6 +147,7 @@ pub fn parseHeader(allocator: std.mem.Allocator, file_bytes: []const u8) !struct
     if (file_bytes.len < total_header) return error.FileTruncated;
 
     const json_bytes = file_bytes[8..@intCast(total_header)];
+    if (options.max_tensors) |limit| try checkTensorCount(allocator, json_bytes, false, limit);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
@@ -128,7 +197,9 @@ pub fn parseHeader(allocator: std.mem.Allocator, file_bytes: []const u8) !struct
 
         if (val != .object) continue;
 
-        const dtype = parseDType(jsonString(val.object.get("dtype"))) orelse return error.UnsupportedDType;
+        const dtype_name = jsonString(val.object.get("dtype")) orelse return error.UnsupportedDType;
+        const e4m3fn = options.allow_e4m3fn and std.mem.eql(u8, dtype_name, "F8_E4M3");
+        const dtype = if (e4m3fn) .u8 else parseDType(dtype_name) orelse return error.UnsupportedDType;
         const shape = try parseShape(allocator, val.object.get("shape") orelse return error.MissingShape);
         errdefer allocator.free(shape);
         const offsets = val.object.get("data_offsets") orelse return error.MissingOffsets;
@@ -143,6 +214,7 @@ pub fn parseHeader(allocator: std.mem.Allocator, file_bytes: []const u8) !struct
             .shape = shape,
             .data_start = data_start,
             .data_end = data_end,
+            .encoding = if (e4m3fn) .e4m3fn else .dense,
         });
     }
 
@@ -256,9 +328,7 @@ pub const MMapReader = struct {
         };
     }
 
-    pub fn readTensor(self: *const MMapReader, name: []const u8) !Tensor {
-        const meta = self.header.tensors.get(name) orelse return error.TensorNotFound;
-
+    fn validatedTensorBytes(self: *const MMapReader, meta: TensorMeta) ![]const u8 {
         if (meta.data_start > meta.data_end) return error.InvalidOffset;
         const abs_start = std.math.add(u64, self.data_offset, meta.data_start) catch return error.DataOutOfBounds;
         const abs_end = std.math.add(u64, self.data_offset, meta.data_end) catch return error.DataOutOfBounds;
@@ -270,10 +340,29 @@ pub const MMapReader = struct {
         }
         const expected_bytes = std.math.mul(usize, elements, meta.dtype.byteSize()) catch return error.InvalidShape;
         if (meta.data_end - meta.data_start != expected_bytes) return error.InvalidTensorSize;
+        return self.file_bytes[@intCast(abs_start)..@intCast(abs_end)];
+    }
 
-        const raw = self.file_bytes[@intCast(abs_start)..@intCast(abs_end)];
+    /// A proven alias of this actual mapped source, without reading/copying its
+    /// payload. Borrowed synthetic buffers and unaligned tensors earn no credit.
+    pub fn mappedF32Bytes(self: *const MMapReader, name: []const u8) !usize {
+        const meta = self.header.tensors.get(name) orelse return error.TensorNotFound;
+        if (meta.dtype != .f32 or self.mmap_region == null) return 0;
+        const raw = try self.validatedTensorBytes(meta);
+        return if (@intFromPtr(raw.ptr) % @alignOf(f32) == 0) raw.len else 0;
+    }
 
-        if ((self.mmap_region != null or self.borrow_tensor_data) and @intFromPtr(raw.ptr) % meta.dtype.byteSize() == 0) {
+    /// Shared by the reader and pre-admission accounting for retained copies.
+    pub fn borrowsDenseBytes(self: *const MMapReader, raw: []const u8, dtype: DType) bool {
+        return (self.mmap_region != null or self.borrow_tensor_data) and @intFromPtr(raw.ptr) % dtype.byteSize() == 0;
+    }
+
+    pub fn readTensor(self: *const MMapReader, name: []const u8) !Tensor {
+        const meta = self.header.tensors.get(name) orelse return error.TensorNotFound;
+        if (meta.encoding != .dense) return error.UnsupportedDType;
+        const raw = try self.validatedTensorBytes(meta);
+
+        if (self.borrowsDenseBytes(raw, meta.dtype)) {
             // Data is mmap'd — return borrowed view (no copy).
             return .{
                 .data = @constCast(raw),
@@ -303,6 +392,12 @@ pub const MMapReader = struct {
         };
     }
 
+    /// The encoding is carried in the header and interpreted by the caller's
+    /// packed-weight adapter. Bytes borrow the reader's source lifetime.
+    pub fn rawTensorBytes(self: *const MMapReader, name: []const u8) ![]const u8 {
+        return self.validatedTensorBytes(self.header.tensors.get(name) orelse return error.TensorNotFound);
+    }
+
     /// Open a SafeTensors file by absolute path using mmap.
     pub fn openFileAbsolute(allocator: std.mem.Allocator, path: []const u8) !MMapReader {
         return openFileAbsoluteLimited(allocator, path, std.math.maxInt(usize), max_header_size);
@@ -311,12 +406,16 @@ pub const MMapReader = struct {
     /// The supplied allocator owns parsed metadata until deinit. Callers can
     /// impose an independent heap budget without copying the mapped payload.
     pub fn openFileAbsoluteLimited(allocator: std.mem.Allocator, path: []const u8, max_file_bytes: usize, max_header_bytes: usize) !MMapReader {
+        return openFileAbsoluteWithOptions(allocator, path, max_file_bytes, max_header_bytes, .{});
+    }
+
+    pub fn openFileAbsoluteWithOptions(allocator: std.mem.Allocator, path: []const u8, max_file_bytes: usize, max_header_bytes: usize, options: HeaderOptions) !MMapReader {
         var mmap_region = try c_file.MmapRegion.initLimited(allocator, path, max_file_bytes);
         errdefer mmap_region.deinit();
 
         if (mmap_region.data.len < 8) return error.FileTooSmall;
         if (std.mem.readInt(u64, mmap_region.data[0..8], .little) > max_header_bytes) return error.HeaderTooLarge;
-        const result = try parseHeader(allocator, mmap_region.data);
+        const result = try parseHeaderWithOptions(allocator, mmap_region.data, options);
         // Header parse done — switch to random-access advice for inference.
         mmap_region.adviseRandom();
         return .{
@@ -344,6 +443,11 @@ pub const ShardedIndex = struct {
     weight_map: std.StringHashMapUnmanaged([]const u8), // tensor name -> shard filename
     allocator: std.mem.Allocator,
 
+    pub fn loadLimited(allocator: std.mem.Allocator, json_bytes: []const u8, max_tensors: usize) !ShardedIndex {
+        try checkTensorCount(allocator, json_bytes, true, max_tensors);
+        return load(allocator, json_bytes);
+    }
+
     pub fn load(allocator: std.mem.Allocator, json_bytes: []const u8) !ShardedIndex {
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
         defer parsed.deinit();
@@ -368,7 +472,10 @@ pub const ShardedIndex = struct {
             const tensor_name = try allocator.dupe(u8, entry.key_ptr.*);
             errdefer allocator.free(tensor_name);
             const filename = switch (entry.value_ptr.*) {
-                .string => |s| try allocator.dupe(u8, s),
+                .string => |name| blk: {
+                    try validateShardPath(name);
+                    break :blk try allocator.dupe(u8, name);
+                },
                 else => return error.InvalidWeightMap,
             };
             errdefer allocator.free(filename);
@@ -401,6 +508,11 @@ fn tensorIntervalLessThan(_: void, lhs: TensorInterval, rhs: TensorInterval) boo
 /// materializing tensor payloads. The file is mmap'd, so only the bounded JSON
 /// header and filesystem pages needed by the kernel are touched.
 pub fn validateReader(allocator: std.mem.Allocator, reader: *const MMapReader) !void {
+    return validateReaderWithControl(allocator, reader, Uncontrolled{});
+}
+
+fn validateReaderWithControl(allocator: std.mem.Allocator, reader: *const MMapReader, control: anytype) !void {
+    try control.check();
     if (reader.header.tensors.count() == 0) return error.EmptyTensorSet;
     const data_bytes: u64 = @intCast(reader.file_bytes.len - @as(usize, @intCast(reader.data_offset)));
     const intervals = try allocator.alloc(TensorInterval, reader.header.tensors.count());
@@ -409,6 +521,7 @@ pub fn validateReader(allocator: std.mem.Allocator, reader: *const MMapReader) !
     var interval_index: usize = 0;
     var tensor_it = reader.header.tensors.iterator();
     while (tensor_it.next()) |entry| : (interval_index += 1) {
+        try control.check();
         const tensor = entry.value_ptr.*;
         if (tensor.data_start > tensor.data_end or tensor.data_end > data_bytes)
             return error.DataOutOfBounds;
@@ -428,19 +541,15 @@ pub fn validateReader(allocator: std.mem.Allocator, reader: *const MMapReader) !
         intervals[interval_index] = .{ .start = tensor.data_start, .end = tensor.data_end };
     }
 
+    try control.check();
     std.mem.sort(TensorInterval, intervals, {}, tensorIntervalLessThan);
     var covered_end: u64 = 0;
     for (intervals) |interval| {
+        try control.check();
         if (interval.start != covered_end) return error.InvalidTensorLayout;
         covered_end = interval.end;
     }
     if (covered_end != data_bytes) return error.InvalidTensorLayout;
-}
-
-fn validateFile(allocator: std.mem.Allocator, path: []const u8) !void {
-    var reader = try MMapReader.openFileAbsolute(allocator, path);
-    defer reader.deinit();
-    return validateReader(allocator, &reader);
 }
 
 fn validateShardPath(path: []const u8) !void {
@@ -513,7 +622,6 @@ pub fn inspectArtifactDependencies(
     var index_it = index.weight_map.iterator();
     while (index_it.next()) |entry| {
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (seen_shards.contains(shard_name)) continue;
         try seen_shards.put(allocator, shard_name, {});
         const shard_path = try std.fs.path.join(allocator, &.{ model_dir, shard_name });
@@ -536,9 +644,22 @@ pub fn validateArtifactSet(
     single_path: ?[]const u8,
     index_path: ?[]const u8,
 ) !void {
-    if (single_path) |path| return validateFile(allocator, path);
+    return validateArtifactSetWithControl(allocator, single_path, index_path, Uncontrolled{});
+}
+
+pub fn validateArtifactSetWithControl(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: anytype) !void {
+    return validateArtifactSetWithOptions(allocator, single_path, index_path, control, .{});
+}
+
+pub fn validateArtifactSetWithOptions(allocator: std.mem.Allocator, single_path: ?[]const u8, index_path: ?[]const u8, control: anytype, options: HeaderOptions) !void {
+    try control.check();
+    if (single_path) |path| {
+        var reader = try MMapReader.openFileAbsoluteWithOptions(allocator, path, std.math.maxInt(usize), max_header_size, options);
+        defer reader.deinit();
+        return validateReaderWithControl(allocator, &reader, control);
+    }
     const path = index_path orelse return error.NoSafetensorsArtifact;
-    const index_bytes = try c_file.readFileMax(allocator, path, max_header_size);
+    const index_bytes = try c_file.readFileWithControl(allocator, control.io orelse std.Options.debug_io, path, control);
     defer allocator.free(index_bytes);
     var index = try ShardedIndex.load(allocator, index_bytes);
     defer index.deinit();
@@ -561,8 +682,8 @@ pub fn validateArtifactSet(
     const model_dir = std.fs.path.dirname(path) orelse return error.InvalidPath;
     var index_it = index.weight_map.iterator();
     while (index_it.next()) |entry| {
+        try control.check();
         const shard_name = entry.value_ptr.*;
-        try validateShardPath(shard_name);
         if (plans.getPtr(shard_name)) |plan| {
             try plan.tensor_names.append(allocator, entry.key_ptr.*);
             continue;
@@ -578,10 +699,12 @@ pub fn validateArtifactSet(
 
     var plan_it = plans.valueIterator();
     while (plan_it.next()) |plan| {
-        var reader = try MMapReader.openFileAbsolute(allocator, plan.path);
+        try control.check();
+        var reader = try MMapReader.openFileAbsoluteWithOptions(allocator, plan.path, std.math.maxInt(usize), max_header_size, options);
         defer reader.deinit();
-        try validateReader(allocator, &reader);
+        try validateReaderWithControl(allocator, &reader, control);
         for (plan.tensor_names.items) |tensor_name| {
+            try control.check();
             if (!reader.header.tensors.contains(tensor_name))
                 return error.IndexTensorMissingFromShard;
         }
@@ -704,6 +827,7 @@ fn exerciseBorrowedSnapshot(a: std.mem.Allocator) !void {
     var tensor = try reader.readTensor("weights");
     defer tensor.deinit();
     try std.testing.expect(!tensor.owns_data and !tensor.owns_shape);
+    try std.testing.expectEqual(@as(usize, 0), try reader.mappedF32Bytes("weights"));
     try std.testing.expectEqual(@intFromPtr(&bytes) + 8 + header_size, @intFromPtr(tensor.data.ptr));
     try std.testing.expectEqualSlices(f32, &.{ 1, -2 }, tensor.asFloat32());
     try std.testing.expectError(error.HeaderTooLarge, MMapReader.fromBorrowedBytesLimited(a, &bytes, 1));
@@ -738,11 +862,65 @@ test "safetensors unaligned mapped payload becomes an aligned owned tensor" {
     var reader = try MMapReader.openFileAbsoluteLimited(a, absolute, 1024, 1024);
     defer reader.deinit();
     try std.testing.expect(@intFromPtr(reader.file_bytes[reader.data_offset..].ptr) % 4 != 0);
+    try std.testing.expectEqual(@as(usize, 0), try reader.mappedF32Bytes("weights"));
     var tensor = try reader.readTensor("weights");
     defer tensor.deinit();
     try std.testing.expect(tensor.owns_data and tensor.owns_shape);
     try std.testing.expect(tensor.isAlignedFor(f32));
     try std.testing.expectEqualSlices(f32, &values, tensor.asFloat32());
+}
+
+test "GLiDE CUDA metadata admission bounds the index and charges each physical shard once" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const index =
+        \\{"weight_map":{"a":"one","b":"two"}}
+    ;
+    const first =
+        \\{"__metadata__":{"format":"pt"},"a":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}
+    ;
+    const second =
+        \\{"b":{"dtype":"BF16","shape":[1],"data_offsets":[0,2]}}
+    ;
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "index.json", .data = index });
+    inline for (.{ "one", "two" }, .{ first, second }) |path, json| {
+        var raw: [8 + json.len + 2]u8 = @splat(0);
+        std.mem.writeInt(u64, raw[0..8], json.len, .little);
+        @memcpy(raw[8..][0..json.len], json);
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = path, .data = &raw });
+    }
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, "index.json", a);
+    defer a.free(path);
+    const budget: MetadataBudget = .{ .bytes = index.len + 8 + first.len + 8 + second.len, .tensors = 2 };
+    const reader = try ShardedReader.initAbsoluteWithBudget(a, path, budget);
+    defer reader.deinit();
+    _ = try reader.findTensorMeta("a");
+    const after_first = reader.metadata_budget.?;
+    _ = try reader.findTensorMeta("a");
+    try std.testing.expectEqual(after_first, reader.metadata_budget.?);
+    _ = try reader.findTensorMeta("b");
+    try std.testing.expectEqual(MetadataBudget{ .bytes = 0, .tensors = 0 }, reader.metadata_budget.?);
+
+    try std.testing.expectError(error.MetadataBudgetExceeded, ShardedReader.initAbsoluteWithBudget(a, path, .{ .bytes = index.len - 1, .tensors = 2 }));
+    try std.testing.expectError(error.MetadataBudgetExceeded, ShardedReader.initAbsoluteWithBudget(a, path, .{ .bytes = budget.bytes, .tensors = 1 }));
+
+    // Oversized shard declaration followed by invalid JSON: the budget guard
+    // must run before parsing. Reading the earlier shard uses some of it up.
+    const limited = try ShardedReader.initAbsoluteWithBudget(a, path, .{ .bytes = budget.bytes - 1, .tensors = 2 });
+    defer limited.deinit();
+    _ = try limited.findTensorMeta("a");
+    var invalid: [8 + second.len]u8 = @splat('!');
+    std.mem.writeInt(u64, invalid[0..8], second.len, .little);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "two", .data = &invalid });
+    try std.testing.expectError(error.MetadataBudgetExceeded, limited.findTensorMeta("b"));
+}
+
+test "GLiDE CUDA metadata admission checks tensor count before materializing a header" {
+    const a = std.testing.allocator;
+    try checkTensorCount(a, "{\"__metadata__\":{},\"a\":{}}", false, 1);
+    try std.testing.expectError(error.MetadataBudgetExceeded, checkTensorCount(a, "{\"a\":{},\"b\":malformed}", false, 1));
+    try std.testing.expectError(error.MetadataBudgetExceeded, checkTensorCount(a, "{\"weight_map\":{\"a\":\"one\",\"b\":malformed}}", true, 1));
 }
 
 test "sharded index" {
@@ -841,4 +1019,123 @@ test "artifact validation rejects shard path traversal" {
         error.InvalidShardPath,
         validateArtifactSet(allocator, null, index_path),
     );
+    try std.testing.expectError(error.InvalidShardPath, ShardedReader.initAbsolute(allocator, index_path));
 }
+
+pub const ShardedReader = struct {
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    index: ShardedIndex,
+    readers: std.StringHashMapUnmanaged(*MMapReader),
+    keep_file_cache: bool = false,
+    metadata_budget: ?MetadataBudget = null,
+    options: HeaderOptions,
+
+    pub fn initAbsolute(allocator: std.mem.Allocator, index_path: []const u8) !*ShardedReader {
+        return initAbsoluteWithOptions(allocator, index_path, .{});
+    }
+
+    pub fn initAbsoluteWithOptions(allocator: std.mem.Allocator, index_path: []const u8, options: HeaderOptions) !*ShardedReader {
+        return initShards(allocator, index_path, options, null);
+    }
+
+    pub fn initAbsoluteWithBudget(allocator: std.mem.Allocator, index_path: []const u8, budget: MetadataBudget) !*ShardedReader {
+        return initShards(allocator, index_path, .{}, budget);
+    }
+
+    fn initShards(allocator: std.mem.Allocator, index_path: []const u8, options: HeaderOptions, budget: ?MetadataBudget) !*ShardedReader {
+        const self = try allocator.create(ShardedReader);
+        errdefer allocator.destroy(self);
+
+        var remaining = budget;
+        const index_bytes = if (remaining) |limit|
+            c_file.readFileMax(allocator, index_path, limit.bytes) catch |err| switch (err) {
+                error.FileTooLarge => return error.MetadataBudgetExceeded,
+                else => return err,
+            }
+        else
+            try c_file.readFile(allocator, index_path);
+        defer allocator.free(index_bytes);
+        if (remaining) |*limits| limits.bytes -= index_bytes.len;
+
+        const model_dir_slice = std.fs.path.dirname(index_path) orelse return error.InvalidPath;
+        const model_dir = try allocator.dupe(u8, model_dir_slice);
+        errdefer allocator.free(model_dir);
+        self.* = .{
+            .allocator = allocator,
+            .model_dir = model_dir,
+            .options = options,
+            .index = if (remaining) |limits| try ShardedIndex.loadLimited(allocator, index_bytes, limits.tensors) else try ShardedIndex.load(allocator, index_bytes),
+            .readers = .{},
+            .metadata_budget = remaining,
+        };
+        return self;
+    }
+
+    pub fn findTensorMeta(self: *ShardedReader, name: []const u8) !struct {
+        reader: *MMapReader,
+        meta: TensorMeta,
+    } {
+        const resolved = try self.findTensorMetaWithShard(name);
+        return .{ .reader = resolved.reader, .meta = resolved.meta };
+    }
+
+    pub fn findTensorMetaWithShard(self: *ShardedReader, name: []const u8) !struct {
+        shard_name: []const u8,
+        reader: *MMapReader,
+        meta: TensorMeta,
+    } {
+        const shard_name = self.index.weight_map.get(name) orelse return error.TensorNotFound;
+        const reader = try self.getOrOpenReader(shard_name);
+        const meta = reader.header.tensors.get(name) orelse return error.TensorNotFound;
+        return .{ .shard_name = shard_name, .reader = reader, .meta = meta };
+    }
+
+    fn getOrOpenReader(self: *ShardedReader, shard_name: []const u8) !*MMapReader {
+        if (self.readers.get(shard_name)) |reader| return reader;
+
+        const shard_path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.model_dir, shard_name });
+        defer self.allocator.free(shard_path);
+
+        const reader = try self.allocator.create(MMapReader);
+        errdefer self.allocator.destroy(reader);
+        var budget = self.metadata_budget;
+        reader.* = if (budget) |*remaining|
+            try remaining.openReader(self.allocator, shard_path)
+        else
+            try MMapReader.openFileAbsoluteWithOptions(self.allocator, shard_path, std.math.maxInt(usize), max_header_size, self.options);
+        errdefer reader.deinit();
+
+        const key = try self.allocator.dupe(u8, shard_name);
+        errdefer self.allocator.free(key);
+        try self.readers.put(self.allocator, key, reader);
+        self.metadata_budget = budget;
+        return reader;
+    }
+
+    pub fn listNames(self: *ShardedReader, allocator: std.mem.Allocator) ![][]const u8 {
+        var names = std.ArrayListUnmanaged([]const u8).empty;
+        errdefer names.deinit(allocator);
+        var it = self.index.weight_map.iterator();
+        while (it.next()) |entry| {
+            try names.append(allocator, entry.key_ptr.*);
+        }
+        return try names.toOwnedSlice(allocator);
+    }
+
+    pub fn deinit(self: *ShardedReader) void {
+        var reader_it = self.readers.iterator();
+        while (reader_it.next()) |entry| {
+            if (self.keep_file_cache) {
+                if (entry.value_ptr.*.mmap_region) |*region| region.preserveFileCacheOnDeinit();
+            }
+            entry.value_ptr.*.deinit();
+            self.allocator.destroy(entry.value_ptr.*);
+            self.allocator.free(entry.key_ptr.*);
+        }
+        self.readers.deinit(self.allocator);
+        self.index.deinit();
+        self.allocator.free(self.model_dir);
+        self.allocator.destroy(self);
+    }
+};
