@@ -8213,18 +8213,19 @@ pub const CudaCompute = struct {
 
     /// Memorilla span head: full (non-causal) F32 self-attention over
     /// token-major `[seq, heads * 128]` q/k/v (one sequence), on the tiled
-    /// prefill kernel (`KernelModule.launchMemorillaFullAttentionF32`).
-    pub fn memorillaFullAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, seq_len: usize, num_heads: usize) !CT {
-        const count = try checkedMul(seq_len, try checkedMul(num_heads, 128));
+    /// prefill kernel (`KernelModule.launchFullAttentionD128F32`).
+    pub fn fullAttentionD128F32(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, seq_len: usize, num_heads: usize) !CT {
+        const width = try checkedMul(num_heads, @import("../../tile/families/dense_gqa_d128.zig").head_dim);
+        const count = try checkedMul(seq_len, width);
         for ([_]CT{ q_ct, k_ct, v_ct }) |value| {
             try ensureF32(tensorFromCt(value));
             try ensureCount(tensorFromCt(value), count);
         }
-        const shape = try allocShape2(self.allocator, seq_len, num_heads * 128);
+        const shape = try allocShape2(self.allocator, seq_len, width);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
-        errdefer device.free(&self.ctx);
-        try self.kernels.launchMemorillaFullAttentionF32(&self.ctx, device, tensorFromCt(q_ct).buffer, tensorFromCt(k_ct).buffer, tensorFromCt(v_ct).buffer, 1, seq_len, num_heads);
+        var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+        errdefer releaseDeviceBuffer(self, &device);
+        try self.kernels.launchFullAttentionD128F32(&self.ctx, device, tensorFromCt(q_ct).buffer, tensorFromCt(k_ct).buffer, tensorFromCt(v_ct).buffer, 1, seq_len, num_heads);
         self.stats.launch_attention += 1;
         return createTensor(self, device, shape, count);
     }
@@ -14883,7 +14884,7 @@ fn loraUpAdd(ctx: *anyopaque, base: CT, down: CT, up: CT, rows: usize, rank: usi
     errdefer releaseDeviceBuffer(self, &device);
     var scope = beginPrefillProfile(self, .elementwise, rows);
     defer if (scope) |*active| active.end();
-    if (!try self.kernels.launchMemorillaLoraUpAddF32(&self.ctx, device, base_tensor.buffer, down_tensor.buffer, up_tensor.buffer, scale, rows, out_dim, rank)) {
+    if (!try self.kernels.launchLoraUpAddF32(&self.ctx, device, base_tensor.buffer, down_tensor.buffer, up_tensor.buffer, scale, rows, out_dim, rank)) {
         releaseDeviceBuffer(self, &device);
         self.allocator.free(shape);
         return null;

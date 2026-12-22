@@ -32,10 +32,13 @@ contract (binding order, params struct, grid, threads).
 
 ## Memorilla on CUDA
 
-`families/memorilla.zig` defines the SM 12.1 attention schedules and the
-encoder LoRA update. The CUDA launcher uses the same tile sizes, rank bound
-and entry points as the generator. The span head uses the F32 schedule with
-all keys visible. Causal research prefill can also use BF16 tensor cores.
+`families/dense_gqa_d128.zig` defines the SM 12.1 attention schedules and
+`families/lora_up_add_f32.zig` defines the encoder LoRA update. They share
+the existing Memorilla image and exported symbols for compatibility.
+The CUDA launcher uses the same tile sizes, rank bound and entry points as
+the generator. The span head uses the F32 schedule with all keys visible.
+Causal research prefill can also use BF16 tensor cores. Both schedules write
+zeros for queries that precede the first key, including fully masked tiles.
 
 From `zig/pkg/inference`, run `scripts/build_memorilla_tiled_prefill.sh` to
 regenerate the CUDA source and embedded PTX. Verify both outputs with

@@ -387,7 +387,7 @@ fn forwardDevice(owner: *Owner, cb: *const CB, a: A, features: []const f32, coun
             const attended = if (cb.kind() == .metal)
                 (try cb.scaledDotProductAttentionFull(q, k, v, null, 1, n, g.heads, h / g.heads)) orelse return error.UnsupportedMemorillaBackend
             else if (comptime build_options.enable_cuda)
-                try owner.compute.?.memorillaFullAttention(q, k, v, n, g.heads)
+                try owner.compute.?.fullAttentionD128F32(q, k, v, n, g.heads)
             else
                 return error.CudaNotEnabled;
             defer cb.free(attended);

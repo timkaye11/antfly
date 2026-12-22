@@ -451,6 +451,8 @@ pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.pt
 pub const paged_causal_tiles_entries = .{ .d128 = "antfly_paged_causal_prefill_f16_d128_m128n64", .d256 = "antfly_paged_causal_prefill_f16_d256_m64n64" };
 pub const paged_causal_tiles_f16 = nativeProfile("paged_causal_prefill_f16_m128n64", "paged_causal_prefill_f16_m128n64.ptx", "paged_causal_prefill_f16_m128n64.cu", 80, paged_causal_tiles_entries, &.{ "--fmad=false", "-std=c++17" });
 
+// Preserve the existing standalone image name and three driver symbols for
+// the Memorilla runner. The attention and adapter schedules are independent.
 pub const memorilla_entries = .{
     .tiled = "memorilla_gqa_prefill_tiled_f32",
     .flash = "memorilla_gqa_prefill_flash_bf16",

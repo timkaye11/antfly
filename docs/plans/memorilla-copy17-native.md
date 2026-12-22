@@ -1647,7 +1647,7 @@ Changes:
      upload in `session_factory`, the checks in `requireMemorillaProfile`,
      `requireCudaExecutionStats` and `memorilla_generation.Decoder.validate`).
    - `ANTFLY_MEMORILLA_RESEARCH_FAST_PREFILL=1`: dense multi-row attention runs
-     the tiled F32 kernel from `src/tile/families/memorilla.zig` with 32x32
+     the tiled F32 kernel from `src/tile/families/dense_gqa_d128.zig` with 32x32
      query/key tiles in shared memory, online softmax and head_dim 128.
      `scripts/build_memorilla_tiled_prefill.sh` generates the source and
      sm_121 PTX with the pinned CUDA 13.0 toolchain for driver 580.

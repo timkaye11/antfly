@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Generated from src/tile/families/memorilla.zig.
+// Generated from src/tile/families/dense_gqa_d128.zig.
 // F32 in and out. Dense attention without a mask, bias or sliding window.
 // One block = 32 query rows of one (batch, head); 256 threads. Q (pre-scaled)
 // stays in shared memory; 32-key tiles of K, then V, stream through one shared
@@ -21,13 +21,13 @@
 // score is computed once. Layouts match antfly_gqa_attention_f32:
 // q/dst [batch, q_seq, heads, 128], k/v [batch, kv_seq, kv_heads, 128].
 
-#define MEMORILLA_D 128
-#define MEMORILLA_BQ 32
-#define MEMORILLA_BK 32
-#define MEMORILLA_THREADS 256
-#define MEMORILLA_NEG_INF __int_as_float(0xff800000)
+#define DENSE_GQA_D 128
+#define DENSE_GQA_BQ 32
+#define DENSE_GQA_BK 32
+#define DENSE_GQA_THREADS 256
+#define DENSE_GQA_NEG_INF __int_as_float(0xff800000)
 
-extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_prefill_tiled_f32(
+extern "C" __global__ void __launch_bounds__(DENSE_GQA_THREADS) memorilla_gqa_prefill_tiled_f32(
     float* __restrict__ dst,
     const float* __restrict__ q,
     const float* __restrict__ k,
@@ -40,30 +40,30 @@ extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_pr
     unsigned int query_position_offset,
     unsigned int kv_position_offset)
 {
-    __shared__ float qs[MEMORILLA_BQ][MEMORILLA_D];
-    __shared__ float kvs[MEMORILLA_BK][MEMORILLA_D + 1];
-    __shared__ float ss[MEMORILLA_BQ][MEMORILLA_BK + 1];
-    __shared__ float row_m[MEMORILLA_BQ];
-    __shared__ float row_l[MEMORILLA_BQ];
-    __shared__ float row_scale[MEMORILLA_BQ];
+    __shared__ float qs[DENSE_GQA_BQ][DENSE_GQA_D];
+    __shared__ float kvs[DENSE_GQA_BK][DENSE_GQA_D + 1];
+    __shared__ float ss[DENSE_GQA_BQ][DENSE_GQA_BK + 1];
+    __shared__ float row_m[DENSE_GQA_BQ];
+    __shared__ float row_l[DENSE_GQA_BQ];
+    __shared__ float row_scale[DENSE_GQA_BQ];
 
     const unsigned int tid = threadIdx.x;
-    const unsigned int q0 = blockIdx.x * MEMORILLA_BQ;
+    const unsigned int q0 = blockIdx.x * DENSE_GQA_BQ;
     const unsigned int head = blockIdx.y;
     const unsigned int b = blockIdx.z;
     if (b >= batch || head >= num_heads || q0 >= q_seq_len || num_kv_heads == 0u || (num_heads % num_kv_heads) != 0u) return;
     const unsigned int kv_head = head / (num_heads / num_kv_heads);
-    const size_t q_hidden = (size_t)num_heads * MEMORILLA_D;
-    const size_t kv_hidden = (size_t)num_kv_heads * MEMORILLA_D;
-    const float scale = rsqrtf((float)MEMORILLA_D);
+    const size_t q_hidden = (size_t)num_heads * DENSE_GQA_D;
+    const size_t kv_hidden = (size_t)num_kv_heads * DENSE_GQA_D;
+    const float scale = rsqrtf((float)DENSE_GQA_D);
 
-    for (unsigned int i = tid; i < MEMORILLA_BQ * MEMORILLA_D; i += MEMORILLA_THREADS) {
-        const unsigned int r = i / MEMORILLA_D, c = i % MEMORILLA_D;
+    for (unsigned int i = tid; i < DENSE_GQA_BQ * DENSE_GQA_D; i += DENSE_GQA_THREADS) {
+        const unsigned int r = i / DENSE_GQA_D, c = i % DENSE_GQA_D;
         const unsigned int qi = q0 + r;
-        qs[r][c] = qi < q_seq_len ? q[((size_t)b * q_seq_len + qi) * q_hidden + (size_t)head * MEMORILLA_D + c] * scale : 0.0f;
+        qs[r][c] = qi < q_seq_len ? q[((size_t)b * q_seq_len + qi) * q_hidden + (size_t)head * DENSE_GQA_D + c] * scale : 0.0f;
     }
-    if (tid < MEMORILLA_BQ) {
-        row_m[tid] = MEMORILLA_NEG_INF;
+    if (tid < DENSE_GQA_BQ) {
+        row_m[tid] = DENSE_GQA_NEG_INF;
         row_l[tid] = 0.0f;
         row_scale[tid] = 1.0f;
     }
@@ -75,29 +75,28 @@ extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_pr
     __syncthreads();
 
     // Keys visible to the tile's last query (absolute positions, causal).
-    const unsigned int q_last = min(q0 + MEMORILLA_BQ, q_seq_len) - 1u;
+    const unsigned int q_last = min(q0 + DENSE_GQA_BQ, q_seq_len) - 1u;
     const long long last_visible = (long long)query_position_offset + q_last - (long long)kv_position_offset;
-    if (last_visible < 0) return;
-    const unsigned int kv_end = (unsigned int)min((long long)kv_seq_len, last_visible + 1);
+    const unsigned int kv_end = last_visible < 0 ? 0u : (unsigned int)min((long long)kv_seq_len, last_visible + 1);
 
-    for (unsigned int k0 = 0; k0 < kv_end; k0 += MEMORILLA_BK) {
-        for (unsigned int i = tid; i < MEMORILLA_BK * MEMORILLA_D; i += MEMORILLA_THREADS) {
-            const unsigned int r = i / MEMORILLA_D, c = i % MEMORILLA_D;
+    for (unsigned int k0 = 0; k0 < kv_end; k0 += DENSE_GQA_BK) {
+        for (unsigned int i = tid; i < DENSE_GQA_BK * DENSE_GQA_D; i += DENSE_GQA_THREADS) {
+            const unsigned int r = i / DENSE_GQA_D, c = i % DENSE_GQA_D;
             const unsigned int ki = k0 + r;
-            kvs[r][c] = ki < kv_seq_len ? k[((size_t)b * kv_seq_len + ki) * kv_hidden + (size_t)kv_head * MEMORILLA_D + c] : 0.0f;
+            kvs[r][c] = ki < kv_seq_len ? k[((size_t)b * kv_seq_len + ki) * kv_hidden + (size_t)kv_head * DENSE_GQA_D + c] : 0.0f;
         }
         __syncthreads();
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const unsigned int e = tid + MEMORILLA_THREADS * j;
+            const unsigned int e = tid + DENSE_GQA_THREADS * j;
             const unsigned int r = e >> 5, kc = e & 31u;
             float dot = 0.0f;
 #pragma unroll 8
-            for (int c = 0; c < MEMORILLA_D; ++c) dot = fmaf(qs[r][c], kvs[kc][c], dot);
+            for (int c = 0; c < DENSE_GQA_D; ++c) dot = fmaf(qs[r][c], kvs[kc][c], dot);
             const unsigned long long qpos = (unsigned long long)query_position_offset + q0 + r;
             const unsigned long long kpos = (unsigned long long)kv_position_offset + k0 + kc;
             const bool valid = (q0 + r) < q_seq_len && (k0 + kc) < kv_seq_len && kpos <= qpos;
-            ss[r][kc] = valid ? dot : MEMORILLA_NEG_INF;
+            ss[r][kc] = valid ? dot : DENSE_GQA_NEG_INF;
         }
         __syncthreads();
         {
@@ -111,14 +110,14 @@ extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_pr
                 for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
                 const float m_old = row_m[r];
                 const float m_new = fmaxf(m_old, mx);
-                const float p = (s == MEMORILLA_NEG_INF) ? 0.0f : expf(s - m_new);
+                const float p = (s == DENSE_GQA_NEG_INF) ? 0.0f : expf(s - m_new);
                 float sum = p;
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
                 ss[r][lane] = p;
                 __syncwarp();
                 if (lane == 0) {
-                    const float alpha = (m_old == MEMORILLA_NEG_INF) ? 0.0f : expf(m_old - m_new);
+                    const float alpha = (m_old == DENSE_GQA_NEG_INF) ? 0.0f : expf(m_old - m_new);
                     row_scale[r] = alpha;
                     row_l[r] = row_l[r] * alpha + sum;
                     row_m[r] = m_new;
@@ -126,16 +125,16 @@ extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_pr
             }
         }
         __syncthreads();
-        for (unsigned int i = tid; i < MEMORILLA_BK * MEMORILLA_D; i += MEMORILLA_THREADS) {
-            const unsigned int r = i / MEMORILLA_D, c = i % MEMORILLA_D;
+        for (unsigned int i = tid; i < DENSE_GQA_BK * DENSE_GQA_D; i += DENSE_GQA_THREADS) {
+            const unsigned int r = i / DENSE_GQA_D, c = i % DENSE_GQA_D;
             const unsigned int ki = k0 + r;
-            kvs[r][c] = ki < kv_seq_len ? v[((size_t)b * kv_seq_len + ki) * kv_hidden + (size_t)kv_head * MEMORILLA_D + c] : 0.0f;
+            kvs[r][c] = ki < kv_seq_len ? v[((size_t)b * kv_seq_len + ki) * kv_hidden + (size_t)kv_head * DENSE_GQA_D + c] : 0.0f;
         }
         __syncthreads();
         const float alpha = row_scale[orow];
 #pragma unroll
         for (int j = 0; j < 16; ++j) acc[j] *= alpha;
-        for (int kc = 0; kc < MEMORILLA_BK; ++kc) {
+        for (int kc = 0; kc < DENSE_GQA_BK; ++kc) {
             const float p = ss[orow][kc];
 #pragma unroll
             for (int j = 0; j < 16; ++j) acc[j] = fmaf(p, kvs[kc][ocol + j], acc[j]);
@@ -147,7 +146,7 @@ extern "C" __global__ void __launch_bounds__(MEMORILLA_THREADS) memorilla_gqa_pr
     if (qi < q_seq_len) {
         const float l = row_l[orow];
         const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-        float* out = dst + ((size_t)b * q_seq_len + qi) * q_hidden + (size_t)head * MEMORILLA_D + ocol;
+        float* out = dst + ((size_t)b * q_seq_len + qi) * q_hidden + (size_t)head * DENSE_GQA_D + ocol;
 #pragma unroll
         for (int j = 0; j < 16; ++j) out[j] = acc[j] * inv;
     }
@@ -240,7 +239,7 @@ extern "C" __global__ void __launch_bounds__(MFA_THREADS) memorilla_gqa_prefill_
     float o[16][4];
 #pragma unroll
     for (int n = 0; n < 16; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
-    float m0 = MEMORILLA_NEG_INF, m1 = MEMORILLA_NEG_INF, l0 = 0.f, l1 = 0.f;
+    float m0 = DENSE_GQA_NEG_INF, m1 = DENSE_GQA_NEG_INF, l0 = 0.f, l1 = 0.f;
 
     const unsigned int q_last = min(q0 + MFA_BM, q_seq_len) - 1u;
     const long long last_visible = (long long)query_position_offset + q_last - (long long)kv_position_offset;
@@ -277,7 +276,7 @@ extern "C" __global__ void __launch_bounds__(MFA_THREADS) memorilla_gqa_prefill_
         }
 
         // Scale, causal/bounds mask, online softmax (rows g and g + 8).
-        float mx0 = MEMORILLA_NEG_INF, mx1 = MEMORILLA_NEG_INF;
+        float mx0 = DENSE_GQA_NEG_INF, mx1 = DENSE_GQA_NEG_INF;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
 #pragma unroll
@@ -285,8 +284,8 @@ extern "C" __global__ void __launch_bounds__(MFA_THREADS) memorilla_gqa_prefill_
                 const unsigned int ki = k0 + n * 8u + t * 2u + j;
                 const long long kpos = (long long)kv_position_offset + ki;
                 const bool in = ki < kv_seq_len;
-                s[n][j] = (in && kpos <= qpos0) ? s[n][j] * scale_log2 : MEMORILLA_NEG_INF;
-                s[n][2 + j] = (in && kpos <= qpos1) ? s[n][2 + j] * scale_log2 : MEMORILLA_NEG_INF;
+                s[n][j] = (in && kpos <= qpos0) ? s[n][j] * scale_log2 : DENSE_GQA_NEG_INF;
+                s[n][2 + j] = (in && kpos <= qpos1) ? s[n][2 + j] * scale_log2 : DENSE_GQA_NEG_INF;
                 mx0 = fmaxf(mx0, s[n][j]);
                 mx1 = fmaxf(mx1, s[n][2 + j]);
             }
@@ -296,15 +295,15 @@ extern "C" __global__ void __launch_bounds__(MFA_THREADS) memorilla_gqa_prefill_
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
         mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
         const float mn0 = fmaxf(m0, mx0), mn1 = fmaxf(m1, mx1);
-        const float alpha0 = (m0 == MEMORILLA_NEG_INF) ? 0.f : exp2f(m0 - mn0);
-        const float alpha1 = (m1 == MEMORILLA_NEG_INF) ? 0.f : exp2f(m1 - mn1);
+        const float alpha0 = (m0 == DENSE_GQA_NEG_INF) ? 0.f : exp2f(m0 - mn0);
+        const float alpha1 = (m1 == DENSE_GQA_NEG_INF) ? 0.f : exp2f(m1 - mn1);
         float sum0 = 0.f, sum1 = 0.f;
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                s[n][j] = (s[n][j] == MEMORILLA_NEG_INF) ? 0.f : exp2f(s[n][j] - mn0);
-                s[n][2 + j] = (s[n][2 + j] == MEMORILLA_NEG_INF) ? 0.f : exp2f(s[n][2 + j] - mn1);
+                s[n][j] = (s[n][j] == DENSE_GQA_NEG_INF) ? 0.f : exp2f(s[n][j] - mn0);
+                s[n][2 + j] = (s[n][2 + j] == DENSE_GQA_NEG_INF) ? 0.f : exp2f(s[n][2 + j] - mn1);
                 sum0 += s[n][j];
                 sum1 += s[n][2 + j];
             }
@@ -365,7 +364,7 @@ extern "C" __global__ void __launch_bounds__(MFA_THREADS) memorilla_gqa_prefill_
         for (int n = 0; n < 16; ++n) *reinterpret_cast<float2*>(out + n * 8) = make_float2(o[n][2] * inv1, o[n][3] * inv1);
     }
 }
-
+// Generated from src/tile/families/lora_up_add_f32.zig.
 // Rank-r adapter epilogue: out = base + scale * down @ up^T,
 // F32, base/out [rows, out_dim], down [rows, rank], up [out_dim, rank],
 // rank <= 64. One block = 8 rows x 256 output columns; the 8 down rows sit in

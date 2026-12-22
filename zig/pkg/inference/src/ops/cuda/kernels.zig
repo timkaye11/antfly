@@ -1281,7 +1281,8 @@ pub const GqaAttentionRequest = struct {
     }
 };
 
-const memorilla = @import("../../tile/families/memorilla.zig");
+const dense_gqa = @import("../../tile/families/dense_gqa_d128.zig");
+const lora_up_add = @import("../../tile/families/lora_up_add_f32.zig").schedule;
 const standalone = @import("../../tile/cuda_standalone.zig");
 const embedded = @import("embedded_module.zig");
 const MemorillaProgram = embedded.EmbeddedModule(struct {
@@ -10746,7 +10747,7 @@ pub const KernelModule = struct {
     /// SM 12.1 adapter update `out = base + scale * down @ up^T`, F32,
     /// `base/out [rows, out_dim]`, `down [rows, rank]`, `up [out_dim, rank]`,
     /// rank <= 64. False when the module is unavailable.
-    pub fn launchMemorillaLoraUpAddF32(
+    pub fn launchLoraUpAddF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
         out: buffer_mod.DeviceBuffer,
@@ -10758,7 +10759,7 @@ pub const KernelModule = struct {
         out_dim: usize,
         rank: usize,
     ) driver_mod.Error!bool {
-        if (rank == 0 or rank > memorilla.lora.max_rank or rows == 0 or out_dim == 0) return false;
+        if (rank == 0 or rank > lora_up_add.max_rank or rows == 0 or out_dim == 0) return false;
         _ = self.memorillaTiledPrefill(ctx) orelse return false;
         const function = self.memorilla_program.function(.lora) orelse return false;
         const count = try checkedTensorElements(rows, out_dim);
@@ -10775,8 +10776,15 @@ pub const KernelModule = struct {
         var out_u32 = try toU32(out_dim);
         var rank_u32 = try toU32(rank);
         var params = launch_abi.addresses(.{ &out_ptr, &base_ptr, &down_ptr, &up_ptr, &scale_value, &rows_u32, &out_u32, &rank_u32 });
-        try launch3d(function, ctx, (rows - 1) / memorilla.lora.rows + 1, (out_dim - 1) / memorilla.lora.threads + 1, 1, memorilla.lora.threads, &params);
+        try launch3d(function, ctx, (rows - 1) / lora_up_add.rows + 1, (out_dim - 1) / lora_up_add.threads + 1, 1, lora_up_add.threads, &params);
         return true;
+    }
+
+    fn launchDenseGqaD128(ctx: *context_mod.CudaContext, function: driver_mod.CUfunction, args: *GqaAttentionRequest.Wire, flash: bool) driver_mod.Error!void {
+        var params = launch_abi.addresses(.{ &args.dst, &args.q, &args.k, &args.v, &args.batch, &args.q_seq_len, &args.kv_seq_len, &args.num_heads, &args.num_kv_heads, &args.query_position_offset, &args.kv_position_offset });
+        const rows: usize = if (flash) dense_gqa.flash.rows else dense_gqa.tiled.rows;
+        const threads: usize = if (flash) dense_gqa.flash.threads else dense_gqa.tiled.threads;
+        try launch3d(function, ctx, (args.q_seq_len - 1) / rows + 1, args.num_heads, args.batch, threads, &params);
     }
 
     /// Full (non-causal) multi-head F32 self-attention for the Memorilla span
@@ -10785,7 +10793,7 @@ pub const KernelModule = struct {
     /// positions; placing every query after the last key
     /// (`query_position_offset = seq_len`, keys at 0) makes every key visible
     /// to every query. SM 12.1 only.
-    pub fn launchMemorillaFullAttentionF32(
+    pub fn launchFullAttentionD128F32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
         dst: buffer_mod.DeviceBuffer,
@@ -10797,23 +10805,22 @@ pub const KernelModule = struct {
         num_heads: usize,
     ) driver_mod.Error!void {
         const function = self.memorillaTiledPrefill(ctx) orelse return error.CudaKernelUnavailable;
-        const count = try checkedTensorElements(try checkedTensorElements(batch, seq_len), try checkedTensorElements(num_heads, memorilla.head_dim));
-        try checkBytes(dst, count);
-        try checkBytes(q, count);
-        try checkBytes(k, count);
-        try checkBytes(v, count);
-        if (count == 0) return;
-        var dst_ptr = dst.ptr;
-        var q_ptr = q.ptr;
-        var k_ptr = k.ptr;
-        var v_ptr = v.ptr;
-        var batch_u32 = try toU32(batch);
-        var seq_u32 = try toU32(seq_len);
-        var heads_u32 = try toU32(num_heads);
-        var query_offset_u32 = try toU32(seq_len);
-        var kv_offset_u32: u32 = 0;
-        var params = launch_abi.addresses(.{ &dst_ptr, &q_ptr, &k_ptr, &v_ptr, &batch_u32, &seq_u32, &seq_u32, &heads_u32, &heads_u32, &query_offset_u32, &kv_offset_u32 });
-        try launch3d(function, ctx, (seq_len + memorilla.tiled.rows - 1) / memorilla.tiled.rows, num_heads, batch, memorilla.tiled.threads, &params);
+        const request = GqaAttentionRequest{
+            .dst = dst,
+            .q = q,
+            .k = k,
+            .v = v,
+            .batch = batch,
+            .q_seq_len = seq_len,
+            .kv_seq_len = seq_len,
+            .num_heads = num_heads,
+            .num_kv_heads = num_heads,
+            .head_dim = dense_gqa.head_dim,
+            .query_position_offset = seq_len,
+        };
+        if (try request.preflight(.dense) == 0) return;
+        var args = try request.wire(false);
+        try launchDenseGqaD128(ctx, function, &args, false);
     }
 
     pub fn launchGqaAttentionF32(
@@ -10854,14 +10861,12 @@ pub const KernelModule = struct {
         // Generated decode consumes device-resident scalar parameters and is
         // intentionally reachable only from launchGqaAttentionDecodeScalarsF32.
         // This host-scalar entry point must keep its normal decode topology.
-        if (self.memorilla_research_fast_prefill and r.head_dim == memorilla.head_dim and r.q_seq_len > 1 and r.mask_len == 0 and r.bias_mode == 0 and
+        if (self.memorilla_research_fast_prefill and r.head_dim == dense_gqa.head_dim and r.q_seq_len > 1 and r.mask_len == 0 and r.bias_mode == 0 and
             r.sliding_window == 0 and r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0)
         {
             const flash = self.memorillaFlashPrefill(ctx);
             if (flash orelse self.memorillaTiledPrefill(ctx)) |function| {
-                var tiled_params = launch_abi.addresses(.{ &arguments.dst, &arguments.q, &arguments.k, &arguments.v, &arguments.batch, &arguments.q_seq_len, &arguments.kv_seq_len, &arguments.num_heads, &arguments.num_kv_heads, &arguments.query_position_offset, &arguments.kv_position_offset });
-                const tile: usize = if (flash != null) memorilla.flash.rows else memorilla.tiled.rows;
-                try launch3d(function, ctx, (r.q_seq_len + tile - 1) / tile, r.num_heads, r.batch, if (flash != null) memorilla.flash.threads else memorilla.tiled.threads, &tiled_params);
+                try launchDenseGqaD128(ctx, function, &arguments, flash != null);
                 self.noteGqaPrefillRouteActive(.prefill_tiled, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
                 return .prefill_tiled;
             }
@@ -18722,8 +18727,8 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
     var module = try KernelModule.load(&ctx);
     defer module.unload(&ctx);
 
-    const rows = memorilla.flash.rows + 1;
-    const dim = memorilla.head_dim;
+    const rows = dense_gqa.flash.rows + 1;
+    const dim = dense_gqa.head_dim;
     var host: [rows * dim]f32 = undefined;
     const Buffer = buffer_mod.DeviceBuffer;
     var zeros = try Buffer.alloc(&ctx, @sizeOf(@TypeOf(host)));
@@ -18739,7 +18744,7 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
     try values.copyFromHost(&ctx, std.mem.asBytes(&host));
 
     // Zero scores give the mean row index of the visible prefix.
-    try module.launchMemorillaFullAttentionF32(&ctx, output, zeros, zeros, values, 1, rows, 1);
+    try module.launchFullAttentionD128F32(&ctx, output, zeros, zeros, values, 1, rows, 1);
     try output.copyToHost(&ctx, std.mem.asBytes(&host));
     try ctx.synchronize();
     for (host) |x| try std.testing.expectApproxEqAbs(@as(f32, (rows - 1) / 2), x, 1e-5);
@@ -18761,15 +18766,44 @@ test "Memorilla generated CUDA kernels cover partial tiles and full versus causa
     try ctx.synchronize();
     for (host, 0..) |x, i| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(i / dim)) / 2, x, 1e-5);
 
-    const width = memorilla.lora.threads + 3;
-    const n = memorilla.lora.rows + 1;
+    // The first 32 queries precede the first key. Pre-fill the destination
+    // so a whole block returning without writing zero cannot pass by accident.
+    const shifted = GqaAttentionRequest{
+        .dst = output,
+        .q = zeros,
+        .k = zeros,
+        .v = values,
+        .batch = 1,
+        .q_seq_len = rows,
+        .kv_seq_len = rows,
+        .num_heads = 1,
+        .num_kv_heads = 1,
+        .head_dim = dim,
+        .kv_position_offset = dense_gqa.tiled.rows,
+    };
+    var shifted_args = try shifted.wire(false);
+    inline for (.{ .tiled, .flash }) |entry| {
+        @memset(&host, 123);
+        try output.copyFromHost(&ctx, std.mem.asBytes(&host));
+        const function = module.memorilla_program.function(entry) orelse return error.CudaKernelUnavailable;
+        try KernelModule.launchDenseGqaD128(&ctx, function, &shifted_args, entry == .flash);
+        try output.copyToHost(&ctx, std.mem.asBytes(&host));
+        try ctx.synchronize();
+        for (host, 0..) |x, i| {
+            const last_key = (i / dim) -| shifted.kv_position_offset;
+            try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(last_key)) / 2, x, 1e-5);
+        }
+    }
+
+    const width = lora_up_add.threads + 3;
+    const n = lora_up_add.rows + 1;
     @memset(&host, 2);
     try values.copyFromHost(&ctx, std.mem.asBytes(&host));
-    try std.testing.expect(try module.launchMemorillaLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, 7));
+    try std.testing.expect(try module.launchLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, 7));
     try output.copyToHost(&ctx, std.mem.asBytes(&host));
     try ctx.synchronize();
     for (host[0 .. n * width]) |x| try std.testing.expectEqual(@as(f32, 14), x);
-    try std.testing.expect(!try module.launchMemorillaLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, memorilla.lora.max_rank + 1));
+    try std.testing.expect(!try module.launchLoraUpAddF32(&ctx, output, zeros, values, values, 0.5, n, width, lora_up_add.max_rank + 1));
 }
 
 test "Qwen3 generation CUDA primitive gate requires device decode and QK normalization" {
