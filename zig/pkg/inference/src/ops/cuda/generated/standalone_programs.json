@@ -938,7 +938,7 @@
       "delta128_key_adjoint_f32",
       "delta128_gate_adjoint_f32",
       "antfly_delta_f32_d128_t64_prefix",
-      "antfly_delta_f32_d128_t64_pack",
+      "antfly_delta_f32_d128_t64_pack_pair",
       "antfly_delta_f32_d128_t64_decay",
       "antfly_delta_f32_d128_t64_innovation",
       "antfly_delta_f32_d128_t64_update"

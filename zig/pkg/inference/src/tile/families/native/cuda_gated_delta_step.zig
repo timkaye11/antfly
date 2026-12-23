@@ -77,9 +77,9 @@ pub const chunk = struct {
         \\        state[2*i] = 0.0f;
         \\        state[2*i+1] = 0.0f;
         \\        if (c == 0 && blockIdx.x%T == 0) {
-        \\            tables[h] = system + h*T*T;
-        \\            tables[vh+h] = kb + h*T*D;
-        \\            tables[2*vh+h] = vb + h*T*D;
+        \\            tables[h] = tables[vh+h] = system + h*T*T;
+        \\            tables[2*vh+h] = kb + h*T*D;
+        \\            tables[3*vh+h] = vb + h*T*D;
         \\        }
         \\    }
         \\    if (t >= n) { q[i] = k[i] = kb[i] = vb[i] = 0.0f; return; }
@@ -120,7 +120,8 @@ pub const chunk = struct {
         \\    float* state, float* core, unsigned first, unsigned n, unsigned heads) {
         \\    const unsigned h = blockIdx.x/T, t = first + blockIdx.x%T, c = threadIdx.x;
         \\    const unsigned i = blockIdx.x*D+c;
-        \\    if (t < n) core[(t*heads+h)*D+c] = inter[i] + intra[i];
+        \\    if (t < n) core[(t*heads+h)*D+c] = (first == 0 ? 0.0f : inter[i]) + intra[i];
+        \\    if (n-first <= T) return;
         \\    const float decay = expf(prefix[(h+1)*T-1]);
         \\    #pragma unroll
         \\    for (unsigned j = 2*i; j < 2*i+2; ++j) state[j] = {{state}};

@@ -28,7 +28,7 @@ const VectorRowNorm = catalog.VectorRowNorm;
 const Chunk = catalog.DeltaChunk;
 const CT = ops.CT;
 const tensor = cuda.tensorFromCt;
-const Program = embedded.EmbeddedModule(struct {
+pub const Program = embedded.EmbeddedModule(struct {
     pub const image = embedded.profile(catalog.bidirectional_delta_training).image;
 }, catalog.bidirectional_delta_training_entries);
 
@@ -45,7 +45,6 @@ pub const Device = struct {
     bf16_vision: bool = false,
     projection_workspace: ?CT = null,
     vision_sdpa: bool = false,
-    program: Program = .{},
     vision_plans: [2][2]regions.Program(regions.Vision),
     adapter_forward: regions.Program(regions.DenseAdapter),
     adapter_backward: regions.Program(regions.DenseAdapter),
@@ -66,7 +65,7 @@ pub const Device = struct {
     pub fn init(cb: *ops.ComputeBackend) !Device {
         if (!cb.isDirect(.cuda)) return error.ExpectedCudaBackend;
         const compute: *cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        var d = Device{
+        const d = Device{
             .cb = cb,
             .compute = compute,
             .vision_plans = .{
@@ -85,12 +84,11 @@ pub const Device = struct {
             .delta_backward = try regions.delta(compute.allocator, true),
         };
         _ = try cuda.trainingBlas(d.compute);
-        try d.program.init(&d.compute.ctx);
+        try d.compute.delta_training.init(&d.compute.ctx);
         return d;
     }
     pub fn deinit(d: *Device) void {
         if (d.projection_workspace) |workspace| d.cb.free(workspace);
-        d.program.deinit(&d.compute.ctx);
     }
 };
 
@@ -143,7 +141,7 @@ pub const Frame = struct {
             comptime if (@sizeOf(@TypeOf(values[i])) != 4 and @sizeOf(@TypeOf(values[i])) != 8) @compileError("unexpected CUDA ABI");
             refs[i] = @ptrCast(&args[i]);
         }
-        try f.d.program.launch(&f.d.compute.ctx, entry, try size(grid), 1, threads, &refs);
+        try f.d.compute.delta_training.launch(&f.d.compute.ctx, entry, try size(grid), 1, threads, &refs);
     }
     pub fn reshape(f: *Frame, x: CT, r: usize, c: usize) !CT {
         return f.own((try f.d.cb.reshape2d(x, r, c)) orelse return error.InvalidShape);
@@ -301,6 +299,27 @@ pub const Frame = struct {
         return out;
     }
 
+    /// One immutable activation feeding several projections. Its packed
+    /// storage belongs to this frame, independent of the BLAS staging
+    /// buffer, which other operations can overwrite between consumers.
+    pub const ProjectionGroup = struct {
+        source: ?CT = null,
+        bf16_input: ?CT = null,
+
+        pub fn linear(group: *ProjectionGroup, f: *Frame, x: CT, w: CT, m: usize, k: usize, n: usize) !CT {
+            if (!f.d.bf16_decoder or f.narrow() == 0 or tensor(w).dtype != .bf16)
+                return f.project(x, w, null, m, k, n);
+            try check(x, try std.math.mul(usize, m, k));
+            if (count(w) != try std.math.mul(usize, k, n)) return error.InvalidShape;
+            if (group.source == null) {
+                group.bf16_input = try f.own(try cuda.packSourceBf16(f.d.cb, x));
+                group.source = x;
+            }
+            if (group.source != x) return error.InvalidTrainingGraph;
+            return f.bf16Projection(x, group.bf16_input, w, m, k, n, .{});
+        }
+    };
+
     pub fn project(f: *Frame, x: CT, w: CT, bias: ?CT, m: usize, k: usize, n: usize) !CT {
         try check(x, m * k);
         if (count(w) != k * n) return error.InvalidShape;
@@ -336,11 +355,11 @@ pub const Frame = struct {
             return f.publish(try f.own(try f.d.cb.linear(x, w, b, m, k, n)));
         }
         if (f.d.bf16_decoder and f.narrow() != 0 and tensor(w).dtype == .bf16) {
-            return f.bf16Projection(x, w, m, k, n, .{});
+            return f.bf16Projection(x, null, w, m, k, n, .{});
         }
         return f.publish(try f.own(try f.d.cb.linearNoBias(x, w, m, k, n)));
     }
-    fn bf16Projection(f: *Frame, x: CT, w: CT, m: usize, k: usize, n: usize, program: @import("libraries.zig").Bf16GemmProgram) !CT {
+    fn bf16Projection(f: *Frame, x: CT, bf16_input: ?CT, w: CT, m: usize, k: usize, n: usize, program: @import("libraries.zig").Bf16GemmProgram) !CT {
         // The classic BF16-output GEMM can select a different reduction
         // from the general inference projection. Widen only after it
         // has published the result. Both temporaries stay on this stream.
@@ -351,7 +370,7 @@ pub const Frame = struct {
         const out = try f.alloc(m, n);
         const packed_out = try f.alloc(m, (n + 1) / 2);
         defer f.release(packed_out);
-        const input = (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), m, k)) orelse return error.CudaKernelUnavailable;
+        const input = if (bf16_input) |v| tensor(v).buffer else (try cuda.stageBf16ActivationForCublasLt(c, tensor(x), m, k)) orelse return error.CudaKernelUnavailable;
         // Workspace capacity affects the reduction chosen for narrow
         // projections. Bind it only for this GEMM, but keep its backing
         // alive across frames for reuse on the training stream.
@@ -377,7 +396,7 @@ pub const Frame = struct {
         // dX = dY W. Interpret the same physical matrix as the transpose
         // of the forward weight without allocating a transposed copy.
         if (f.d.bf16_decoder and f.narrow() != 0 and weight.dtype == .bf16)
-            return f.bf16Projection(dy, w, m, n, k, .{ .weight_layout = .column_major });
+            return f.bf16Projection(dy, null, w, m, n, k, .{ .weight_layout = .column_major });
         const out = try f.alloc(m, k);
         const c = f.d.compute;
         const lt = if (c.cublaslt) |*blas| blas else return error.CudaKernelUnavailable;
@@ -506,6 +525,8 @@ pub const Frame = struct {
         reg.set(.down_weight, w.down);
         const h = w.hidden;
         const k = w.intermediate;
+        var gate_up = ProjectionGroup{};
+        defer if (gate_up.bf16_input) |v| f.release(v);
         var other: ?CT = null;
         for (program.steps()) |step| {
             const a = reg.get(step.args[0]);
@@ -514,7 +535,7 @@ pub const Frame = struct {
                 .rms, .rms_vjp => try f.norm(a, reg.get(b), null, if (step.op == .rms_vjp) reg.get(step.args[2]) else null, h, w.eps, w.offset),
                 .mixer, .mixer_vjp => try mixer.applyMixer(a, if (step.op == .mixer_vjp) reg.get(step.args[2]) else null),
                 .residual => try f.add(a, reg.get(b)),
-                .linear => if (b == .down_weight) try f.project(a, reg.get(b), null, w.rows, k, h) else try f.project(a, reg.get(b), null, w.rows, h, k),
+                .linear => if (b == .down_weight) try f.project(a, reg.get(b), null, w.rows, k, h) else try gate_up.linear(f, a, reg.get(b), w.rows, h, k),
                 .linear_input_vjp => try f.inputGrad(a, reg.get(b), w.rows, k, h),
                 .gate_input_vjp => try f.inputGrad(a, reg.get(b), w.rows, h, k),
                 .up_input_vjp => try f.inputGrad(other orelse return error.InvalidTrainingGraph, reg.get(b), w.rows, h, k),
@@ -646,7 +667,7 @@ pub const Frame = struct {
             0;
         var values = inputs ++ .{ptr(lse)};
         var args = abi.fields(&values);
-        try c.ctx.launchKernel(f.d.program.function(entry), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
+        try c.ctx.launchKernel(f.d.compute.delta_training.function(entry), 1, tiles, heads, OnlineAttention.threads, 1, 1, shared, c.ctx.stream, &args, null);
         c.ctx.noteKernelLaunch();
         const context = try f.alloc(p.n, p.heads * p.dim);
         defer f.release(context);
@@ -897,7 +918,7 @@ pub const Frame = struct {
         defer f.release(system);
         const weights_qk = try f.alloc(h * t, t);
         defer f.release(weights_qk);
-        const tables = try f.alloc(3 * h, @sizeOf(u64) / @sizeOf(f32));
+        const tables = try f.alloc(4 * h, @sizeOf(u64) / @sizeOf(f32));
         defer f.release(tables);
         const c = f.d.compute;
         const blas = try cuda.trainingBlas(c);
@@ -912,17 +933,20 @@ pub const Frame = struct {
             try blas.batched(stream, @ptrFromInt(ptr(system)), @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(k)), h, t, d, t, false, true);
             try blas.batched(stream, @ptrFromInt(ptr(weights_qk)), @ptrFromInt(ptr(q)), @ptrFromInt(ptr(k)), h, t, d, t, false, true);
             try f.launch(.chunk_decay, h * t, d, .{ decay, ptr(q), ptr(k), ptr(kb), ptr(system), ptr(weights_qk) });
-            for (1..3) |table| {
-                const rhs = ptr(tables) + table * h * @sizeOf(u64);
-                try blas.solveUnitLowerBatchedF32(stream, @ptrFromInt(ptr(tables)), @ptrFromInt(rhs), h, t, d);
+            // Both RHS batches share the same read-only triangular systems.
+            // With zero initial state, K's solve and both state reads vanish.
+            const rhs_offset: usize = if (first == 0) 3 else 2;
+            const rhs = ptr(tables) + rhs_offset * h * @sizeOf(u64);
+            try blas.solveUnitLowerBatchedF32(stream, @ptrFromInt(ptr(tables)), @ptrFromInt(rhs), if (first == 0) h else 2 * h, t, d);
+            if (first != 0) {
+                // Consume kb before reusing it for the inter-chunk output.
+                try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
+                try f.launch(.chunk_innovation, h * t, d, .{ ptr(vb), ptr(tmp) });
+                try blas.batched(stream, @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(q)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
             }
-            // The prediction consumes kb. Reuse it for inter-chunk output,
-            // then reuse Q for the intra-chunk contribution.
-            try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
-            try f.launch(.chunk_innovation, h * t, d, .{ ptr(vb), ptr(tmp) });
-            try blas.batched(stream, @ptrFromInt(ptr(kb)), @ptrFromInt(ptr(q)), @ptrFromInt(ptr(state)), h, t, d, d, false, false);
             try blas.batched(stream, @ptrFromInt(ptr(q)), @ptrFromInt(ptr(weights_qk)), @ptrFromInt(ptr(vb)), h, t, t, d, false, false);
-            try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(k)), @ptrFromInt(ptr(vb)), h, d, t, d, true, false);
+            if (p.n - first > t)
+                try blas.batched(stream, @ptrFromInt(ptr(tmp)), @ptrFromInt(ptr(k)), @ptrFromInt(ptr(vb)), h, d, t, d, true, false);
             try f.launch(.chunk_update, h * t, d, .{ ptr(kb), ptr(q), decay, ptr(tmp), ptr(state), ptr(core), start, rows, heads });
         }
     }

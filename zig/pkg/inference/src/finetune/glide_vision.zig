@@ -895,7 +895,10 @@ test "GLiDE CUDA BF16 decoder reuses projection workspace across frame retiremen
         const x = try a.alloc(f32, rows * k);
         defer a.free(x);
         for (x, 0..) |*v, i| v.* = 1 + @as(f32, @floatFromInt(i % 251)) / 256;
-        const output = try f.project(try upload(&f, x, rows, k), w, null, rows, k, n);
+        const source = try upload(&f, x, rows, k);
+        var group = Frame.ProjectionGroup{};
+        const output = try group.linear(&f, source, w, rows, k, n);
+        const packed_input = group.bf16_input.?;
         const y = try cb.toFloat32(output, a);
         defer a.free(y);
         for (y, 0..) |v, i| try std.testing.expectEqual(roundBf16(x[i / n * k + i % n]), v);
@@ -908,6 +911,14 @@ test "GLiDE CUDA BF16 decoder reuses projection workspace across frame retiremen
             const expected = if (i % k < n) y[i / k * n + i % k] else 0;
             try std.testing.expectEqual(expected, v);
         }
+        // The adjoint staged a different input. Sibling projections must
+        // still see the original activation, even if the scratch was reused.
+        const sibling = try group.linear(&f, source, w, rows, k, n);
+        try std.testing.expect(packed_input == group.bf16_input.?);
+        const second = try cb.toFloat32(sibling, a);
+        defer a.free(second);
+        try std.testing.expectEqualSlices(f32, y, second);
+        try std.testing.expectError(error.InvalidTrainingGraph, group.linear(&f, input_grad, w, rows, k, n));
         try std.testing.expect(d.projection_workspace != null);
         if (workspace) |previous| try std.testing.expect(previous == d.projection_workspace.?);
         workspace = d.projection_workspace;

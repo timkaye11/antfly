@@ -217,10 +217,10 @@ def compare(name, actual, expected):
     print(name, (actual - expected).abs().max().item())
 
 
-def qualify_chunk_scan(launch):
+def qualify_chunk_scan(launch, n):
     # Compare every output with a tokenwise recurrence. Use slow decay to
     # carry state across both boundaries and include beta=0 at a boundary.
-    n, kh, vh, dim = 131, 2, 6, 128
+    kh, vh, dim = 2, 6, 128
     tile = 64
     chunks = (n + tile - 1) // tile
     qkv = torch.randn(n, 2 * kh + vh, dim, device="cuda")
@@ -228,7 +228,7 @@ def qualify_chunk_scan(launch):
     q.copy_(F.normalize(q, dim=-1) / dim**0.5)
     k.copy_(F.normalize(k, dim=-1))
     a, b = torch.randn(2, n, vh, device="cuda").bfloat16()
-    b[64] = -100
+    b[min(n - 1, 64)] = -100
     log_a = torch.full((vh,), -4.0, device="cuda")
     bias = torch.zeros_like(log_a)
     decay = (-log_a.exp() * F.softplus(a.float() + bias)).exp()
@@ -261,13 +261,14 @@ def qualify_chunk_scan(launch):
     )
     out = torch.full((chunks * tile, vh, dim), -1.0, device="cuda")
     state.fill_(float("nan"))
-    tables = torch.empty(3, vh, device="cuda", dtype=torch.int64)
+    storage = torch.full((6, vh), -1, device="cuda", dtype=torch.int64)
+    tables = storage[1:-1]
     query, key, kb, vb = empty(4, vh, tile, dim)
     system = empty(vh, tile, tile)
     for j in range(chunks):
         start = j * tile
         launch(
-            "antfly_delta_f32_d128_t64_pack",
+            "antfly_delta_f32_d128_t64_pack_pair",
             vh * tile,
             dim,
             qkv,
@@ -285,7 +286,7 @@ def qualify_chunk_scan(launch):
             vh,
         )
         assert tables.tolist() == [
-            [mat.data_ptr() for mat in batch] for batch in (system, kb, vb)
+            [mat.data_ptr() for mat in batch] for batch in (system, system, kb, vb)
         ]
         torch.bmm(kb, key.mT, out=system)
         att = query @ key.mT
@@ -300,21 +301,25 @@ def qualify_chunk_scan(launch):
             system,
             att,
         )
-        for rhs in (kb, vb):
+        for rhs in ((kb, vb) if j else (vb,)):
             rhs.copy_(
                 torch.linalg.solve_triangular(
                     system, rhs, upper=False, unitriangular=True
                 )
             )
-        launch("antfly_delta_f32_d128_t64_innovation", vh * tile, dim, vb, kb @ state)
+        if j:
+            launch("antfly_delta_f32_d128_t64_innovation", vh * tile, dim, vb, kb @ state)
+        last = j == chunks - 1
+        if last:
+            saved = state.clone()
         launch(
             "antfly_delta_f32_d128_t64_update",
             vh * tile,
             dim,
-            query @ state,
+            query @ state if j else torch.full_like(query, float("nan")),
             att @ vb,
             prefix[j],
-            key.mT @ vb,
+            torch.full_like(state, float("nan")) if last else key.mT @ vb,
             state,
             out,
             start,
@@ -322,6 +327,8 @@ def qualify_chunk_scan(launch):
             vh,
         )
     assert (out[n:] == -1).all()
+    assert torch.equal(state, saved)
+    assert (storage[[0, -1]] == -1).all()
     compare("chunk scan", out[:n], torch.stack(expected))
 
 
@@ -854,7 +861,8 @@ def main():
         qualify_online_attention(launch)
         qualify_vector_norm(launch)
         qualify_chunk_prefix(launch)
-        qualify_chunk_scan(launch)
+        for n in (1, 64, 65, 128, 131):
+            qualify_chunk_scan(launch, n)
         qualify_bf16_rotary(launch)
         qualify_bf16_encoder(launch)
     finally:

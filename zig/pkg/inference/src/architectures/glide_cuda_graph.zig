@@ -75,9 +75,9 @@ pub const DecoderLayer = struct {
 
     // These raw projections are read-only in both mixers. The saved frame
     // owns them through the corresponding input adjoint, including failures.
-    fn mixerInput(l: DecoderLayer, index: usize, x: CT, w: CT, width: usize, backward: bool) !CT {
+    fn mixerInput(l: DecoderLayer, group: *Frame.ProjectionGroup, index: usize, x: CT, w: CT, width: usize, backward: bool) !CT {
         if (backward) if (l.saved) |s| return s.inputs[index];
-        const value = try l.f.project(x, w, null, l.n, l.config.hidden_size, width);
+        const value = try group.linear(l.f, x, w, l.n, l.config.hidden_size, width);
         if (l.saved) |s| s.inputs[index] = try s.block.owner.own(l.f.take(value));
         return value;
     }
@@ -109,6 +109,7 @@ pub const DecoderLayer = struct {
         return l.f.norm(x, w, null, dy, dim, l.config.norm_eps, l.config.norm_weight_offset);
     }
     fn recurrent(l: DecoderLayer, x: CT, dy: ?CT) !CT {
+        var group = Frame.ProjectionGroup{};
         const f = l.f;
         const c = l.config;
         const kh: usize = c.qwen35_linear_num_key_heads;
@@ -120,7 +121,7 @@ pub const DecoderLayer = struct {
         var v: [4]CT = undefined;
         inline for (names, 0..) |name, i| {
             weights[i] = try l.weight("linear_attn.in_proj_" ++ name ++ ".weight");
-            v[i] = try l.mixerInput(i, x, weights[i], widths[i], dy != null);
+            v[i] = try l.mixerInput(&group, i, x, weights[i], widths[i], dy != null);
         }
         const out = try l.weight("linear_attn.out_proj.weight");
         const result = try f.delta(.{ .n = l.n, .kh = kh, .vh = vh, .mixed = v[0], .z = v[1], .b = v[2], .a = v[3], .conv = try l.weight("linear_attn.conv1d.weight"), .log_a = try l.weight("linear_attn.A_log"), .bias = try l.weight("linear_attn.dt_bias"), .w = try l.weight("linear_attn.norm.weight"), .eps = c.norm_eps }, if (dy) |g| try f.inputGrad(g, out, l.n, vh * 128, h) else null);
@@ -128,6 +129,7 @@ pub const DecoderLayer = struct {
         return mixerInputGrad(f, l.n, h, 4, result.grad, weights, widths);
     }
     fn full(l: DecoderLayer, x: CT, dy: ?CT) !CT {
+        var group = Frame.ProjectionGroup{};
         const f = l.f;
         const c = l.config;
         const n = l.n;
@@ -143,11 +145,11 @@ pub const DecoderLayer = struct {
         const ow = try l.weight("self_attn.o_proj.weight");
         const qnw = try l.weight("self_attn.q_norm.weight");
         const knw = try l.weight("self_attn.k_norm.weight");
-        const qg = try f.reshape(try l.mixerInput(0, x, qw, 2 * qd, dy != null), n * heads, 2 * d);
+        const qg = try f.reshape(try l.mixerInput(&group, 0, x, qw, 2 * qd, dy != null), n * heads, 2 * d);
         const q = try sliced(f, qg, 0, d);
         const gate = try f.reshape(try sliced(f, qg, d, 2 * d), n, qd);
-        const k = try l.mixerInput(1, x, kw, kd, dy != null);
-        const v = try l.mixerInput(2, x, vw, kd, dy != null);
+        const k = try l.mixerInput(&group, 1, x, kw, kd, dy != null);
+        const v = try l.mixerInput(&group, 2, x, vw, kd, dy != null);
         const s = c.mrope_section;
         const p = Frame.Attention{ .n = n, .heads = heads, .kv = kv, .dim = d, .rotary = 2 * (s[0] + s[1] + s[2]), .theta = c.rope_theta, .height = @intCast(s[1]), .width = @intCast(s[2]), .pos = l.pos };
         const attention = try f.selfAttention(p, try l.rms(q, qnw, null, d), try l.rms(k, knw, null, d), v, dy != null);

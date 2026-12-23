@@ -5307,6 +5307,7 @@ pub const CudaCompute = struct {
         in_use: bool = false,
         buffer: buffer_mod.DeviceBuffer = .{},
     } = .{},
+    delta_training: @import("bidirectional_delta_training.zig").Program = .{},
     training_math: ?@import("training_math.zig").Module = null,
     boundary_attention: ?@import("boundary_attention.zig").Module = null,
     // This exclusion protects only constant map/policy metadata. Numerical
@@ -7779,6 +7780,7 @@ pub const CudaCompute = struct {
         }
         self.embedding_gemma2.cudnn = null;
         self.embedding_gemma2.weights_validated = false;
+        self.delta_training.deinit(&self.ctx);
         if (self.training_math) |*math| math.deinit(&self.ctx);
         self.training_math = null;
         if (self.boundary_attention) |*attention| attention.deinit(&self.ctx);
