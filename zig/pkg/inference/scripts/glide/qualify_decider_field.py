@@ -226,11 +226,29 @@ def score(job, test, base, merged, dev):
     return scores
 
 
+def field_environment(bf16):
+    """Use the same precision for the base and both reloaded evaluations."""
+    env = os.environ.copy()
+    env.pop("ANTFLY_DECIDER_CUDA_NF4", None)
+    env.pop("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER", None)
+    if bf16:
+        env.pop("ANTFLY_GLIDE_CUDA_FP32", None)
+    for key in (
+        "ANTFLY_CUDA_TRAINING_BF16_DECODER",
+        "ANTFLY_CUDA_TRAINING_BF16_VISION",
+        "ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16",
+    ):
+        env[key] = "1" if bf16 else "0"
+    return env
+
+
 def run(args):
     data, out = args.data.resolve(), args.output.resolve()
     vision = args.method == "vision"
-    if args.vision_eval and not vision:
-        raise ValueError("--vision-eval requires vision tuning")
+    if (args.vision_eval or args.vision_bf16) and not vision:
+        raise ValueError("Vision options require vision tuning")
+    if args.vision_bf16 and args.vision_eval == "inference":
+        raise ValueError("BF16 requires training arithmetic for development scores")
     if vision and not all(
         row.get("image_paths") for row in qual.records(data / "train.jsonl")
     ):
@@ -254,11 +272,12 @@ def run(args):
             vision_cache_mib=1024,
             vision_eval=args.vision_eval or "training",
         )
+        if args.vision_bf16:
+            job["vision_precision"] = "bf16"
     out.mkdir(parents=True)
     path = out / "job.json"
     path.write_text(json.dumps(job, indent=2))
-    env = os.environ.copy()
-    env.pop("ANTFLY_DECIDER_CUDA_NF4", None)
+    env = field_environment(args.vision_bf16)
     subprocess.run([args.trainer, path], env=env, check=True)
 
     def teacher(model, split, name):
@@ -302,9 +321,14 @@ if __name__ == "__main__":
     bench.add_argument("--merge", default="merge-glide")
     bench.add_argument("--epochs", type=int, default=4)
     bench.add_argument(
+        "--vision-bf16",
+        action="store_true",
+        help="Use the experimental BF16 vision and decoder paths for training and reload",
+    )
+    bench.add_argument(
         "--vision-eval",
         choices=("training", "inference"),
-        help="Choose FP32 training or deployment arithmetic for vision development scores",
+        help="Choose training or deployment arithmetic for vision development scores",
     )
     args = parser.parse_args()
     if args.action == "prepare":

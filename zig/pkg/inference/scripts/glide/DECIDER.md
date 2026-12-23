@@ -1,5 +1,8 @@
 # Perplexity Decider v1.2 on CUDA
 
+See the [GB10 follow-up review](../../../../../docs/design/inference/decider-bf16-qualification.md)
+for the current regression results, held-out vision LoRA experiment and serving cost.
+
 Use a local, unmodified BF16 safetensors checkpoint with Antfly's typed decision
 API and the CUDA backend. Keep the tokenizer, config, shard index, all model
 shards, `readout.safetensors`, `decision_config.json` and `joint_config.json`

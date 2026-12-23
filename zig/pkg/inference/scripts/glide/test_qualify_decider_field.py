@@ -19,9 +19,11 @@ import hashlib
 import io
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import qualify_decider_field as field
@@ -32,6 +34,36 @@ class FieldTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_field_precision_applies_to_training_and_both_teacher_runs(self):
+        flags = (
+            "ANTFLY_CUDA_TRAINING_BF16_DECODER",
+            "ANTFLY_CUDA_TRAINING_BF16_VISION",
+            "ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16",
+        )
+        order = "ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER"
+        fp32 = "ANTFLY_GLIDE_CUDA_FP32"
+        with patch.dict(os.environ, dict.fromkeys((*flags, order, fp32), "1")):
+            for enabled in (False, True):
+                env = field.field_environment(enabled)
+                self.assertNotIn(order, env)
+                self.assertEqual(fp32 in env, not enabled)
+                self.assertEqual({env[k] for k in flags}, {str(int(enabled))})
+            self.assertEqual(os.environ[order], "1")
+
+    def test_bf16_rejects_incompatible_jobs_before_creating_output(self):
+        out = self.root / "run"
+        for method, mode in (("readout", None), ("lora", None), ("vision", "inference")):
+            args = SimpleNamespace(
+                data=self.root,
+                output=out,
+                method=method,
+                vision_eval=mode,
+                vision_bf16=True,
+            )
+            with self.assertRaises(ValueError):
+                field.run(args)
+            self.assertFalse(out.exists())
 
     def test_download_rejects_bad_content_without_publishing(self):
         digest = hashlib.sha256(b"correct").hexdigest()
